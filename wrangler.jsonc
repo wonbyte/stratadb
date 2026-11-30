@@ -23,10 +23,12 @@
   },
   // SHARD_MAP: the shard map is published here as a routing hint.
   // CONFIG: runtime settings an operator can change without a deploy.
-  // No `id`: Wrangler creates each namespace on first deploy (automatic
-  // provisioning) and keeps it linked to the Worker, so each environment
-  // gets its own namespaces.
+  // BACKUPS (R2): change log segments and snapshots of every shard.
+  // No `id` or bucket name: Wrangler creates each resource on first deploy
+  // (automatic provisioning) and keeps it linked to the Worker, so each
+  // environment gets its own namespaces and its own bucket.
   "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
+  "r2_buckets": [{ "binding": "BACKUPS" }],
   // Declarative Durable Object class lifecycle. This replaces the legacy
   // `migrations` array; the two cannot be combined. Because of this field,
   // every deploy must use `wrangler deploy`: `wrangler versions upload` and
@@ -55,6 +57,7 @@
         ]
       },
       "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
+      "r2_buckets": [{ "binding": "BACKUPS" }],
       "secrets": {
         "required": ["API_TOKEN"]
       }
@@ -69,6 +72,7 @@
         ]
       },
       "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
+      "r2_buckets": [{ "binding": "BACKUPS" }],
       "secrets": {
         "required": ["API_TOKEN"]
       }

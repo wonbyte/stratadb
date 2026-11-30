@@ -40,6 +40,20 @@ export function allShardNames(): string[] {
   return shardNames(MAX_TEST_SHARDS);
 }
 
+/**
+ * Deletes every object in the backup bucket. Shard names repeat from test
+ * to test, so leftovers would be read as part of a later test's backup.
+ */
+export async function emptyBackups(): Promise<void> {
+  for (;;) {
+    const page = await env.BACKUPS.list();
+    if (page.objects.length === 0) {
+      return;
+    }
+    await env.BACKUPS.delete(page.objects.map((object) => object.key));
+  }
+}
+
 /** Brings every object of a namespace that has ever existed into memory. */
 async function wakeAll(namespace: DurableObjectNamespace): Promise<void> {
   for (const id of await listDurableObjectIds(namespace)) {
@@ -58,7 +72,8 @@ async function wakeAll(namespace: DurableObjectNamespace): Promise<void> {
  *    it is called. An object that a test evicted would keep its data (for
  *    example the Directory would still hold a map while every shard had
  *    been wiped). So every object is woken first.
- *  - `reset()` does not clear KV, so the published map is deleted by hand.
+ *  - `reset()` does not clear KV or R2, so the published map and the
+ *    backup bucket are emptied by hand.
  */
 export async function resetCluster(): Promise<void> {
   await wakeAll(env.SHARD);
@@ -66,6 +81,7 @@ export async function resetCluster(): Promise<void> {
   await wakeAll(env.COORDINATOR);
   await reset();
   await env.SHARD_MAP.delete(SHARD_MAP_KV_KEY);
+  await emptyBackups();
   clearMapCache();
 }
 

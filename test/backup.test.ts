@@ -1,0 +1,727 @@
+import {
+  evictDurableObject,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { listSnapshots, restoreFromBackup, writeSnapshot } from "../src/backup";
+import {
+  LOGGED_TABLES,
+  readUnshipped,
+  type ChangeRecord,
+  type ColumnValue,
+} from "../src/changelog";
+import type { Result } from "../src/errors";
+import { SNAPSHOT_EVERY_RECORDS, type Shard } from "../src/shard";
+import {
+  directory,
+  emptyBackups,
+  finishRebalance,
+  planRebalance,
+  resetCluster,
+  shardStub,
+  status,
+} from "./cluster";
+import { call, callJson, freshShard, unassignedShard, unique } from "./helpers";
+
+type ShardStub = DurableObjectStub<Shard>;
+
+const REQUEST_ID = "test-request";
+
+beforeEach(emptyBackups);
+
+function valueOf<T>(result: Result<T>): T {
+  if (!result.ok) {
+    throw new Error(`expected success, got ${result.error.code}`);
+  }
+  return result.value;
+}
+
+/** The name a shard stub was created with (its prefix in the bucket). */
+async function nameOf(shard: ShardStub): Promise<string> {
+  return (await shard.backupStatus()).shard;
+}
+
+/** Reads every row of every logged table, for an exact comparison. */
+function dump(shard: ShardStub): Promise<Record<string, ColumnValue[][]>> {
+  return runInDurableObject(shard, (_instance: Shard, state) => {
+    const tables: Record<string, ColumnValue[][]> = {};
+    for (const spec of LOGGED_TABLES) {
+      tables[spec.name] = [
+        ...state.storage.sql
+          .exec(
+            `SELECT ${spec.columns.join(", ")} FROM ${spec.name}
+             ORDER BY ${spec.primaryKey.join(", ")}`,
+          )
+          .raw<ColumnValue[]>(),
+      ];
+    }
+    return tables;
+  });
+}
+
+let transferCounter = 0;
+
+/**
+ * Applies a mix of every kind of change the shard supports: key-value
+ * writes, overwrites, deletes, a multi-key commit, accounts, transfers and
+ * a prepared (undecided) transfer leg.
+ */
+async function writeMixedData(shard: ShardStub, round: string): Promise<void> {
+  const any = { kind: "any" } as const;
+  for (let index = 0; index < 12; index++) {
+    valueOf(await shard.putValue(`${round}-key-${index}`, `v${index}`, any));
+  }
+  valueOf(await shard.putValue(`${round}-key-0`, "overwritten", any));
+  valueOf(await shard.deleteValue(`${round}-key-1`, any));
+  valueOf(
+    await shard.commitKeys(
+      {
+        reads: [],
+        writes: [
+          { key: `{${round}}:a`, value: "1" },
+          { key: `{${round}}:b`, value: "2" },
+        ],
+        idempotencyKey: `${round}-commit`,
+        fingerprint: round,
+      },
+      REQUEST_ID,
+    ),
+  );
+
+  valueOf(await shard.createAccount("bank", "system"));
+  for (const user of [`${round}-alice`, `${round}-bob`]) {
+    valueOf(await shard.createAccount(user, "user"));
+    transferCounter += 1;
+    valueOf(
+      await shard.transfer(
+        {
+          transferId: `fund-${transferCounter}`,
+          fromAccount: "bank",
+          toAccount: user,
+          amount: 100,
+        },
+        REQUEST_ID,
+      ),
+    );
+  }
+  transferCounter += 1;
+  valueOf(
+    await shard.transfer(
+      {
+        transferId: `pay-${transferCounter}`,
+        fromAccount: `${round}-alice`,
+        toAccount: `${round}-bob`,
+        amount: 30,
+      },
+      REQUEST_ID,
+    ),
+  );
+  valueOf(
+    await shard.prepareTransfer(
+      {
+        transferId: `${round}-held`,
+        accountId: `${round}-bob`,
+        counterparty: "elsewhere",
+        amount: -5,
+      },
+      REQUEST_ID,
+    ),
+  );
+}
+
+/** Restores `source` into a brand-new shard and returns that shard. */
+async function rebuild(
+  source: ShardStub,
+  target: { lsn?: number; time?: number } = {},
+): Promise<ShardStub> {
+  const copy = unassignedShard();
+  valueOf(await copy.restoreFrom(await nameOf(source), target));
+  return copy;
+}
+
+async function expectIdentical(
+  copy: ShardStub,
+  original: ShardStub,
+): Promise<void> {
+  expect(await copy.digest()).toEqual(await original.digest());
+  expect(await dump(copy)).toEqual(await dump(original));
+}
+
+describe("change capture", () => {
+  it("covers every data table of the shard, column for column", async () => {
+    const shard = await freshShard();
+    const schema = await runInDurableObject(
+      shard,
+      (_instance: Shard, state) => {
+        const sql = state.storage.sql;
+        const internal = new Set([
+          "changelog",
+          "backup_state",
+          "schema_version",
+        ]);
+        const tables = sql
+          .exec<{
+            name: string;
+          }>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name",
+          )
+          .toArray()
+          .map((row) => row.name)
+          .filter((name) => !internal.has(name));
+        return tables.map((name) => ({
+          name,
+          columns: sql
+            .exec<{ name: string }>(
+              `SELECT name FROM pragma_table_info('${name}')`,
+            )
+            .toArray()
+            .map((row) => row.name),
+          triggers: sql
+            .exec<{
+              n: number;
+            }>(
+              "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?",
+              name,
+            )
+            .one().n,
+        }));
+      },
+    );
+    // A table missing from LOGGED_TABLES would be silently absent from
+    // every backup. This fails the moment one is added without it.
+    expect(schema.map((table) => table.name)).toEqual(
+      LOGGED_TABLES.map((spec) => spec.name).sort(),
+    );
+    for (const table of schema) {
+      const spec = LOGGED_TABLES.find((spec) => spec.name === table.name);
+      expect(table.columns, table.name).toEqual(spec?.columns);
+      expect(table.triggers, table.name).toBe(3);
+    }
+  });
+
+  it("logs each change with the next LSN, in the same transaction", async () => {
+    const shard = await freshShard();
+    const before = (await shard.backupStatus()).currentLsn;
+    valueOf(await shard.putValue("k", "v", { kind: "any" }));
+    const after = (await shard.backupStatus()).currentLsn;
+    // One key version plus the slot's sequence row.
+    expect(after).toBe(before + 2);
+  });
+
+  it("logs nothing for a transaction that rolled back", async () => {
+    const shard = await freshShard();
+    valueOf(await shard.createAccount("alice", "user"));
+    valueOf(await shard.createAccount("bob", "user"));
+    const before = (await shard.backupStatus()).currentLsn;
+    const failed = await shard.transfer(
+      {
+        transferId: "t1",
+        fromAccount: "alice",
+        toAccount: "bob",
+        amount: 5,
+      },
+      REQUEST_ID,
+    );
+    expect(failed.ok).toBe(false);
+    expect((await shard.backupStatus()).currentLsn).toBe(before);
+  });
+
+  it("keeps LSNs gap-free and in order", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const records = await runInDurableObject(shard, (_instance: Shard, state) =>
+      readUnshipped(state.storage.sql, 100_000, Number.MAX_SAFE_INTEGER),
+    );
+    // Shipping may already have taken a prefix; what remains is contiguous.
+    const lsns = records.map((record) => record.lsn);
+    for (let index = 1; index < lsns.length; index++) {
+      expect(lsns[index]).toBe((lsns[index - 1] as number) + 1);
+    }
+  });
+});
+
+describe("log shipping", () => {
+  it("ships pending records from the alarm and then holds none", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    // The write armed the alarm; run it now instead of waiting.
+    await runDurableObjectAlarm(shard);
+    await shard.flushLog();
+    const status = await shard.backupStatus();
+    expect(status.pendingRecords).toBe(0);
+    expect(status.shippedLsn).toBe(status.currentLsn);
+
+    const listed = await env.BACKUPS.list({
+      prefix: `shards/${status.shard}/log/`,
+    });
+    expect(listed.objects.length).toBeGreaterThan(0);
+  });
+
+  it("keeps unshipped records across an eviction", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const pending = (await shard.backupStatus()).pendingRecords;
+    await evictDurableObject(shard);
+    const after = await shard.backupStatus();
+    // Nothing is lost: each record is either still pending or shipped.
+    expect(after.pendingRecords + after.shippedLsn).toBeGreaterThanOrEqual(
+      pending,
+    );
+    await shard.flushLog();
+    await expectIdentical(await rebuild(shard), shard);
+  });
+
+  it("arms the alarm on a write, so shipping needs no other trigger", async () => {
+    const shard = await freshShard();
+    valueOf(await shard.putValue("k", "v", { kind: "any" }));
+    const alarm = await runInDurableObject(shard, (_instance: Shard, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(alarm).not.toBeNull();
+  });
+});
+
+describe("rebuilding a shard from R2 alone", () => {
+  it("matches the original exactly, from the log only", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+
+    const copy = unassignedShard();
+    const report = valueOf(await copy.restoreFrom(await nameOf(shard), {}));
+    expect(report.snapshotStartLsn).toBeNull();
+    expect(report.restoredLsn).toBe((await shard.backupStatus()).currentLsn);
+    await expectIdentical(copy, shard);
+  });
+
+  it("matches the original exactly, from a snapshot plus the log after it", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const manifest = await shard.takeSnapshot();
+    await writeMixedData(shard, "r2");
+    await shard.flushLog();
+
+    const copy = unassignedShard();
+    const report = valueOf(await copy.restoreFrom(await nameOf(shard), {}));
+    expect(report.snapshotStartLsn).toBe(manifest.startLsn);
+    expect(report.snapshotRows).toBe(manifest.rows);
+    // Only the changes after the snapshot had to be replayed.
+    expect(report.replayedRecords).toBe(
+      (await shard.backupStatus()).currentLsn - manifest.startLsn,
+    );
+    await expectIdentical(copy, shard);
+  });
+
+  it("gives a copy that works: same values, balances and audit", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const copy = await rebuild(shard);
+
+    expect(valueOf(await copy.getValue("r1-key-0", null)).value).toBe(
+      "overwritten",
+    );
+    expect(valueOf(await copy.getValue("r1-key-1", null)).value).toBeNull();
+    expect(valueOf(await copy.getAccount("r1-alice")).balance).toBe(70);
+    expect(await copy.auditLedger()).toEqual(await shard.auditLedger());
+    // Old versions came along, so snapshot reads work on the copy too.
+    const original = valueOf(await shard.readKeys(["r1-key-0"], null));
+    const first = valueOf(
+      await copy.readKeys(["r1-key-0"], original.snapshot - 1),
+    );
+    expect(first.items[0]?.value).toBe("v0");
+  });
+
+  it("is exact even when the snapshot was taken while writes went on", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const name = await nameOf(shard);
+
+    // Take the snapshot through a bucket that changes the data during
+    // every upload: pages then reflect different moments (a fuzzy
+    // snapshot), which is exactly what happens on a busy shard.
+    let writesDuringSnapshot = 0;
+    await runInDurableObject(shard, async (instance: Shard, state) => {
+      const meddling: R2Bucket = Object.create(env.BACKUPS) as R2Bucket;
+      meddling.put = (async (key: string, value: string) => {
+        writesDuringSnapshot += 1;
+        instance.putValue(`during-${writesDuringSnapshot}`, "x", {
+          kind: "any",
+        });
+        instance.deleteValue("r1-key-2", { kind: "any" });
+        instance.putValue("r1-key-3", `changed-${writesDuringSnapshot}`, {
+          kind: "any",
+        });
+        return env.BACKUPS.put(key, value);
+      }) as R2Bucket["put"];
+      await writeSnapshot(meddling, name, state.storage.sql);
+    });
+    expect(writesDuringSnapshot).toBeGreaterThan(3);
+    await writeMixedData(shard, "r2");
+    await shard.flushLog();
+
+    const copy = unassignedShard();
+    const report = valueOf(await copy.restoreFrom(name, {}));
+    expect(report.snapshotStartLsn).not.toBeNull();
+    await expectIdentical(copy, shard);
+  });
+
+  it("copes with overlapping log segments left by a crash mid-shipping", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const name = await nameOf(shard);
+    // A shipping run uploaded the first few records and then died before
+    // it could remove them locally.
+    await runInDurableObject(shard, async (_instance: Shard, state) => {
+      const head = readUnshipped(state.storage.sql, 5, Number.MAX_SAFE_INTEGER);
+      const first = head[0] as ChangeRecord;
+      const last = head.at(-1) as ChangeRecord;
+      const pad = (lsn: number): string => String(lsn).padStart(16, "0");
+      await env.BACKUPS.put(
+        `shards/${name}/log/${pad(first.lsn)}-${pad(last.lsn)}.ndjson`,
+        head.map((record) => `${JSON.stringify(record)}\n`).join(""),
+      );
+    });
+    // The next run starts from the same LSN and uploads a longer segment.
+    await shard.flushLog();
+    await expectIdentical(await rebuild(shard), shard);
+  });
+
+  it("refuses a backup with a hole in the log", async () => {
+    const shard = await freshShard();
+    for (let batch = 0; batch < 3; batch++) {
+      valueOf(await shard.putValue(`k${batch}`, "v", { kind: "any" }));
+      await shard.flushLog();
+    }
+    const name = await nameOf(shard);
+    const { objects } = await env.BACKUPS.list({
+      prefix: `shards/${name}/log/`,
+    });
+    expect(objects.length).toBeGreaterThanOrEqual(3);
+    // Lose a segment from the middle.
+    await env.BACKUPS.delete((objects[1] as R2Object).key);
+
+    const result = await unassignedShard().restoreFrom(name, {});
+    expect(result.ok === false && result.error.code).toBe("backup_incomplete");
+  });
+
+  it("refuses to restore over a shard that already holds data", async () => {
+    const source = await freshShard();
+    await writeMixedData(source, "r1");
+    await source.flushLog();
+    const occupied = await freshShard();
+    const result = await occupied.restoreFrom(await nameOf(source), {});
+    expect(result.ok === false && result.error.code).toBe(
+      "restore_target_not_empty",
+    );
+  });
+
+  it("restores nothing from a shard that has no backup", async () => {
+    const copy = unassignedShard();
+    const report = valueOf(await copy.restoreFrom(unique("never-existed"), {}));
+    expect(report).toEqual({
+      snapshotStartLsn: null,
+      snapshotRows: 0,
+      replayedRecords: 0,
+      restoredLsn: 0,
+    });
+  });
+});
+
+describe("point-in-time restore", () => {
+  it("rebuilds the shard as of an earlier LSN", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const then = (await shard.backupStatus()).currentLsn;
+    const dumpThen = await dump(shard);
+    const digestThen = await shard.digest();
+
+    await writeMixedData(shard, "r2");
+    valueOf(await shard.deleteValue("r1-key-5", { kind: "any" }));
+    await shard.flushLog();
+
+    const copy = await rebuild(shard, { lsn: then });
+    expect(await copy.digest()).toEqual(digestThen);
+    expect(await dump(copy)).toEqual(dumpThen);
+    // The later changes are not there.
+    expect(valueOf(await copy.getValue("r2-key-0", null)).value).toBeNull();
+    expect(valueOf(await copy.getValue("r1-key-5", null)).value).toBe("v5");
+  });
+
+  it("uses only a snapshot that ended before the target", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const early = await shard.takeSnapshot();
+    await writeMixedData(shard, "r2");
+    const then = (await shard.backupStatus()).currentLsn;
+    const dumpThen = await dump(shard);
+    await writeMixedData(shard, "r3");
+    // A later snapshot exists but describes a state after the target.
+    await shard.takeSnapshot();
+    await shard.flushLog();
+
+    const copy = unassignedShard();
+    const report = valueOf(
+      await copy.restoreFrom(await nameOf(shard), { lsn: then }),
+    );
+    expect(report.snapshotStartLsn).toBe(early.startLsn);
+    expect(report.restoredLsn).toBe(then);
+    expect(await dump(copy)).toEqual(dumpThen);
+  });
+
+  it("rebuilds the shard as of a point in time", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const dumpThen = await dump(shard);
+    // Real time has to pass: record timestamps come from the clock.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const time = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await writeMixedData(shard, "r2");
+    await shard.flushLog();
+
+    const copy = await rebuild(shard, { time });
+    expect(await dump(copy)).toEqual(dumpThen);
+  });
+
+  it("restores to the empty state for an LSN of zero", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const copy = await rebuild(shard, { lsn: 0 });
+    const tables = await dump(copy);
+    expect(Object.values(tables).every((rows) => rows.length === 0)).toBe(true);
+  });
+});
+
+describe("snapshots", () => {
+  it("records start and end LSNs and is listed once complete", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const manifest = await shard.takeSnapshot();
+    expect(manifest.endLsn).toBeGreaterThanOrEqual(manifest.startLsn);
+    expect(manifest.rows).toBeGreaterThan(20);
+    expect(await listSnapshots(env.BACKUPS, await nameOf(shard))).toEqual([
+      manifest,
+    ]);
+    // A complete snapshot implies the log up to its end is in R2.
+    const status = await shard.backupStatus();
+    expect(status.shippedLsn).toBeGreaterThanOrEqual(manifest.endLsn);
+    expect(status.snapshotLsn).toBe(manifest.endLsn);
+  });
+
+  it("ignores a snapshot that has no manifest (it never completed)", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const manifest = await shard.takeSnapshot();
+    await shard.flushLog();
+    const name = await nameOf(shard);
+    const pad = String(manifest.startLsn).padStart(16, "0");
+    await env.BACKUPS.delete(`shards/${name}/snapshots/${pad}/manifest.json`);
+
+    const copy = unassignedShard();
+    const report = valueOf(await copy.restoreFrom(name, {}));
+    // Fell back to the log alone, and is still exact.
+    expect(report.snapshotStartLsn).toBeNull();
+    await expectIdentical(copy, shard);
+  });
+
+  it("is taken by the alarm once enough has changed", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    // Pretend the last snapshot was a long time (many records) ago.
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "UPDATE backup_state SET snapshot_lsn = ?",
+        -SNAPSHOT_EVERY_RECORDS,
+      );
+    });
+    await runDurableObjectAlarm(shard);
+    const snapshots = await listSnapshots(env.BACKUPS, await nameOf(shard));
+    expect(snapshots).toHaveLength(1);
+    await expectIdentical(await rebuild(shard), shard);
+  });
+
+  it("restoreFromBackup can be driven directly against any database", async () => {
+    // The restore logic does not depend on being inside a particular
+    // shard: here it rebuilds into another object's storage by hand.
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const name = await nameOf(shard);
+    const copy = unassignedShard();
+    const report = await runInDurableObject(copy, (_instance: Shard, state) =>
+      restoreFromBackup(
+        env.BACKUPS,
+        name,
+        state.storage.sql,
+        (apply) => state.storage.transactionSync(apply),
+        {},
+      ),
+    );
+    expect(report.restoredLsn).toBe((await shard.backupStatus()).currentLsn);
+    expect(await dump(copy)).toEqual(await dump(shard));
+  });
+});
+
+describe("a whole cluster", () => {
+  it("can have every shard rebuilt after rebalancing and cross-shard transfers", async () => {
+    await resetCluster();
+    // Real traffic through the Worker: keys, accounts on several shards,
+    // transfers between them (two-phase commit), then a rebalance.
+    for (let index = 0; index < 40; index++) {
+      const put = await call(`/kv/cluster-key-${index}`, {
+        method: "PUT",
+        body: `value-${index}`,
+      });
+      await put.body?.cancel();
+    }
+    const accounts = Array.from({ length: 8 }, (_, index) => `acct-${index}`);
+    await (
+      await callJson("PUT", "/ledger/accounts/bank", { kind: "system" })
+    ).body?.cancel();
+    for (const account of accounts) {
+      await (
+        await callJson("PUT", `/ledger/accounts/${account}`, {})
+      ).body?.cancel();
+      const funded = await callJson(
+        "POST",
+        "/ledger/transfers",
+        { fromAccount: "bank", toAccount: account, amount: 100 },
+        { "idempotency-key": `fund-${account}` },
+      );
+      expect(funded.status).toBe(201);
+      await funded.body?.cancel();
+    }
+    for (const [index, account] of accounts.entries()) {
+      const to = accounts[(index + 3) % accounts.length] as string;
+      const paid = await callJson(
+        "POST",
+        "/ledger/transfers",
+        { fromAccount: account, toAccount: to, amount: 10 + index },
+        { "idempotency-key": `pay-${account}` },
+      );
+      expect(paid.status).toBe(201);
+      await paid.body?.cancel();
+    }
+    await planRebalance(5);
+    await finishRebalance();
+    expect((await status()).moves).toEqual([]);
+    await directory().getMap();
+
+    for (const name of [
+      "shard-0",
+      "shard-1",
+      "shard-2",
+      "shard-3",
+      "shard-4",
+    ]) {
+      const original = shardStub(name);
+      await original.flushLog();
+      const copy = shardStub(`${name}-rebuilt`);
+      valueOf(await copy.restoreFrom(name, {}));
+      expect(await copy.digest(), name).toEqual(await original.digest());
+      expect(await copy.auditLedger(), name).toEqual(
+        await original.auditLedger(),
+      );
+    }
+  }, 60_000);
+});
+
+describe("backup routes", () => {
+  it("snapshots a shard and restores it into a new one over HTTP", async () => {
+    const source = unique("src-shard");
+    const shard = env.SHARD.getByName(source);
+    await shard.assignSlots([1, 2, 3], 1);
+    await writeMixedDataInSlots(shard);
+
+    const snapshot = await call(`/admin/shards/${source}/snapshot`, {
+      method: "POST",
+    });
+    expect(snapshot.status).toBe(201);
+    expect(await snapshot.json()).toMatchObject({
+      startLsn: expect.any(Number),
+    });
+
+    const target = unique("dst-shard");
+    const restore = await callJson("POST", `/admin/shards/${target}/restore`, {
+      from: source,
+    });
+    expect(restore.status).toBe(200);
+    expect(await restore.json()).toMatchObject({
+      restoredLsn: expect.any(Number),
+    });
+
+    const [original, copy] = await Promise.all(
+      [source, target].map(async (name) => {
+        const response = await call(`/admin/shards/${name}/backup`);
+        expect(response.status).toBe(200);
+        return response.json<{ digest: unknown; status: { shard: string } }>();
+      }),
+    );
+    expect(copy?.digest).toEqual(original?.digest);
+    expect(copy?.status.shard).toBe(target);
+
+    const again = await callJson("POST", `/admin/shards/${target}/restore`, {
+      from: source,
+    });
+    expect(again.status).toBe(409);
+    await again.body?.cancel();
+  });
+
+  it.each([
+    ["a missing source", {}],
+    ["a malformed source", { from: "not valid" }],
+    ["a negative lsn", { from: "s", lsn: -1 }],
+    ["a string time", { from: "s", time: "yesterday" }],
+  ])("answers 400 for a restore with %s", async (_label, body) => {
+    const response = await callJson(
+      "POST",
+      `/admin/shards/${unique("dst")}/restore`,
+      body,
+    );
+    expect(response.status).toBe(400);
+    await response.body?.cancel();
+  });
+
+  it("answers 400 for a malformed shard name and 404 for an unknown action", async () => {
+    const badName = await call("/admin/shards/bad%20name/backup");
+    expect(badName.status).toBe(400);
+    await badName.body?.cancel();
+    const unknown = await call(`/admin/shards/${unique("s")}/nothing`);
+    expect(unknown.status).toBe(404);
+    await unknown.body?.cancel();
+  });
+
+  it("reports that platform recovery is unavailable in local development", async () => {
+    const name = unique("s");
+    const bookmark = await call(`/admin/shards/${name}/bookmark`);
+    // Supported on Cloudflare; here the runtime has no such storage.
+    expect([200, 501]).toContain(bookmark.status);
+    await bookmark.body?.cancel();
+
+    const invalid = await callJson("POST", `/admin/shards/${name}/recover`, {});
+    expect(invalid.status).toBe(400);
+    await invalid.body?.cancel();
+    const both = await callJson("POST", `/admin/shards/${name}/recover`, {
+      bookmark: "b",
+      time: 1,
+    });
+    expect(both.status).toBe(400);
+    await both.body?.cancel();
+  });
+});
+
+/** A small data set confined to the slots the shard was assigned. */
+async function writeMixedDataInSlots(shard: ShardStub): Promise<void> {
+  const any = { kind: "any" } as const;
+  let written = 0;
+  for (let index = 0; written < 10; index++) {
+    const result = await shard.putValue(`routed-${index}`, `v${index}`, any);
+    if (result.ok) {
+      written += 1;
+    }
+  }
+}

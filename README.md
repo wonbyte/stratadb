@@ -14,7 +14,8 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 | 6    | Cross-shard transactions (two-phase commit)        | done    |
 | 7    | Versions, conditional writes, transactions, MVCC   | done    |
 | 8    | Cached read path, read-your-writes, runtime config | done    |
-| 9+   | Durability, verification, hardening                | pending |
+| 9    | Change log and snapshots in R2, restore, PITR      | done    |
+| 10+  | Verification, observability and hardening          | pending |
 
 ## Develop
 
@@ -250,6 +251,44 @@ Participants are addressed by account through the stale-map-aware router,
 and holds are copied along when a slot moves, so a rebalance in the middle
 of a transfer does not strand it.
 
+## Backup and restore
+
+Every shard keeps a **change log**: SQLite triggers on each data table
+append a record for every insert, update and delete, in the same
+transaction as the change. Nothing can change data without being logged,
+and a rolled-back transaction leaves no record. Records are numbered with a
+gap-free log sequence number (LSN).
+
+The shard's alarm copies the log to **R2** about a second after each write,
+and takes a **snapshot** of all tables after every 50,000 changes. From R2
+alone a shard can be rebuilt as of any point in its history: the newest
+snapshot before the target is loaded and the log after it is replayed, with
+a check that no LSN is missing. Snapshots are taken while writes continue;
+replaying the full-row log records on top makes the result exact.
+
+| Request                            | Purpose                                         |
+| ---------------------------------- | ----------------------------------------------- |
+| `GET /admin/shards/<s>/backup`     | LSNs shipped and snapshotted, and a data digest |
+| `POST /admin/shards/<s>/snapshot`  | take a snapshot now                             |
+| `POST /admin/shards/<new>/restore` | rebuild into a new, empty shard                 |
+| `GET /admin/shards/<s>/bookmark`   | platform recovery bookmark (second line)        |
+| `POST /admin/shards/<s>/recover`   | rewind a shard in place with platform recovery  |
+
+`restore` takes `{ "from": "<shard>", "lsn"?: n, "time"?: ms }` and never
+touches the source. It refuses a target that already holds data. The
+rebuilt shard is a copy, outside the shard map: compare its digest with the
+original (`.../backup`) and decide what to do with it.
+
+Things to know:
+
+- Up to about one second of acknowledged writes exists only in the Durable
+  Object, not yet in R2. The platform's own replication and 30-day
+  point-in-time recovery cover that window; `recover` exposes it.
+- Nothing in R2 is ever deleted by stratadb. Apply a lifecycle rule to the
+  bucket if history should expire, and keep at least one snapshot.
+- Platform recovery (`bookmark`, `recover`) does not exist in local
+  development and is therefore not covered by the test suite.
+
 ## Layout
 
 | File                         | Purpose                                             |
@@ -269,6 +308,9 @@ of a transfer does not strand it.
 | `src/directory.ts`           | Directory Durable Object: map authority, slot moves |
 | `src/slots.ts`               | Per-shard slot ownership states                     |
 | `src/slot-data.ts`           | Paged export, import and purge of a slot            |
+| `src/changelog.ts`           | Trigger-based change log, replay, digests           |
+| `src/backup.ts`              | Log shipping, snapshots and restore with R2         |
+| `src/routes-backup.ts`       | Backup and restore operator routes                  |
 | `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
 | `src/holds.ts`               | Participant side: prepare, commit, abort            |
 | `src/retry.ts`               | The one retry policy (backoff, jitter, no overload) |

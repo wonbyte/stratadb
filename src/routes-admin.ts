@@ -5,6 +5,7 @@
  *   POST /admin/rebalance    spread slots evenly over { "shardCount": n }
  *   GET  /admin/config       the runtime configuration this Worker is using
  *   PUT  /admin/config       replace the runtime configuration
+ *   ...  /admin/shards/<name>/...   backups of one shard (routes-backup.ts)
  */
 
 import {
@@ -21,6 +22,7 @@ import {
 } from "./http";
 import { loadConfig, saveConfig, validateConfig } from "./config";
 import { withRetry } from "./retry";
+import { handleShardAdmin } from "./routes-backup";
 
 function directory(env: Cloudflare.Env): DurableObjectStub<Directory> {
   return env.DIRECTORY.getByName(DIRECTORY_NAME);
@@ -76,6 +78,10 @@ export function handleAdmin(
   ctx: RequestContext,
   segments: readonly string[],
 ): Promise<Response> | Response | null {
+  const [first, name, action, ...rest] = segments;
+  if (first === "shards" && name !== undefined && action !== undefined) {
+    return rest.length === 0 ? handleShardAdmin(ctx, name, action) : null;
+  }
   if (segments.length !== 1) {
     return null;
   }

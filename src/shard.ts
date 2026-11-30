@@ -24,7 +24,24 @@
 
 import { DurableObject } from "cloudflare:workers";
 import type { Coordinator, Decision } from "./coordinator";
-import { capture, type Result } from "./errors";
+import {
+  restoreFromBackup,
+  shipLog,
+  writeSnapshot,
+  type RestoreReport,
+  type RestoreTarget,
+  type SnapshotManifest,
+} from "./backup";
+import {
+  CHANGELOG_MIGRATION_STATEMENTS,
+  currentLsn,
+  digestTables,
+  readBackupState,
+  unshippedCount,
+  type BackupState,
+  type TableDigest,
+} from "./changelog";
+import { capture, DomainError, type Result } from "./errors";
 import {
   abortLeg,
   commitLeg,
@@ -112,7 +129,35 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "two-phase commit holds",
     statements: HOLDS_MIGRATION_STATEMENTS,
   },
+  {
+    version: 5,
+    name: "change log, triggers and backup state",
+    statements: CHANGELOG_MIGRATION_STATEMENTS,
+  },
 ];
+
+/**
+ * How long change records wait to be shipped to R2, in milliseconds. A
+ * short batching window: long enough to put many writes in one object,
+ * short enough that little is at risk if the object's storage were lost.
+ */
+export const LOG_SHIP_DELAY_MS = 1_000;
+/** Log segments one alarm run uploads before yielding to a fresh run. */
+const SHIP_SEGMENTS_PER_ALARM = 8;
+/**
+ * A snapshot is taken once this many changes have been logged since the
+ * last one, which bounds how much log a restore has to replay.
+ */
+export const SNAPSHOT_EVERY_RECORDS = 50_000;
+
+/** How far logging, shipping and snapshots have got on one shard. */
+export interface BackupStatus extends BackupState {
+  readonly shard: string;
+  /** The LSN of the newest change. */
+  readonly currentLsn: number;
+  /** Change records not yet in R2. */
+  readonly pendingRecords: number;
+}
 
 /**
  * How long a prepared leg waits for the coordinator's decision before this
@@ -157,6 +202,12 @@ export type WriteCondition =
 /** A SQLite-backed shard. See the module comment for its concurrency rules. */
 export class Shard extends DurableObject<Cloudflare.Env> {
   private readonly sql: SqlStorage;
+
+  /**
+   * When the pending alarm is due, if this instance set one. A cache only
+   * (see `armShipping`); never relied on for correctness.
+   */
+  private alarmAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -215,7 +266,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return capture(() =>
       // The read of the current version and the write are in one
       // synchronous transaction, so no other request can slip in between.
-      this.ctx.storage.transactionSync(() => {
+      this.write(() => {
         const existed = this.currentVersion(key) !== null;
         const { snapshot } = this.commitOne(key, value, condition);
         return {
@@ -232,7 +283,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   deleteValue(key: string, condition: WriteCondition): Result<DeleteResult> {
     return capture(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.write(() => {
         const existed = this.currentVersion(key) !== null;
         const { snapshot } = this.commitOne(key, null, condition);
         return { existed, snapshot };
@@ -254,7 +305,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   commitKeys(commit: KvCommit, requestId: string): Result<KvCommitOutcome> {
     const result = capture(() =>
-      this.ctx.storage.transactionSync(() =>
+      this.write(() =>
         commitKeys(this.sql, commit, "transaction_conflict", Date.now()),
       ),
     );
@@ -281,9 +332,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     kind: AccountKind,
   ): Result<CreateAccountOutcome> {
     return capture(() =>
-      this.ctx.storage.transactionSync(() =>
-        createAccount(this.sql, accountId, kind),
-      ),
+      this.write(() => createAccount(this.sql, accountId, kind)),
     );
   }
 
@@ -304,7 +353,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     requestId: string,
   ): Result<TransferOutcome> {
     const result = capture(() =>
-      this.ctx.storage.transactionSync(() => applyTransfer(this.sql, request)),
+      this.write(() => applyTransfer(this.sql, request)),
     );
     log("info", "transfer", {
       requestId,
@@ -331,14 +380,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     requestId: string,
   ): Promise<Result<PrepareOutcome>> {
     const result = capture(() =>
-      this.ctx.storage.transactionSync(() =>
+      this.write(() =>
         prepareLeg(this.sql, leg, Date.now() + IN_DOUBT_TIMEOUT_MS),
       ),
     );
     this.logLeg("prepare", leg.transferId, leg.accountId, requestId, result);
     // A storage operation: awaiting it does not let other requests in, and
     // it commits together with the hold written above.
-    await this.scheduleHoldCheck();
+    await this.scheduleAlarm();
     return result;
   }
 
@@ -349,9 +398,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     requestId: string,
   ): Result<void> {
     const result = capture(() =>
-      this.ctx.storage.transactionSync(() =>
-        commitLeg(this.sql, transferId, accountId),
-      ),
+      this.write(() => commitLeg(this.sql, transferId, accountId)),
     );
     this.logLeg("commit", transferId, accountId, requestId, result);
     return result;
@@ -364,25 +411,31 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     requestId: string,
   ): Result<void> {
     const result = capture(() =>
-      this.ctx.storage.transactionSync(() =>
-        abortLeg(this.sql, transferId, accountId),
-      ),
+      this.write(() => abortLeg(this.sql, transferId, accountId)),
     );
     this.logLeg("abort", transferId, accountId, requestId, result);
     return result;
   }
 
   /**
-   * In-doubt resolution. Runs when a hold has waited longer than expected
-   * for its decision: the coordinator may have crashed, or a prepare may
-   * have arrived after the transaction was already over. Each due hold's
-   * coordinator is asked what it decided, and the answer is applied.
+   * The shard's one alarm does all of its background work, in order:
+   *
+   *  1. In-doubt resolution. A hold that has waited longer than expected
+   *     for its decision (the coordinator may have crashed, or a prepare
+   *     may have arrived after the transaction was over) is settled by
+   *     asking its coordinator.
+   *  2. Log shipping. Unshipped change records are copied to R2.
+   *  3. A snapshot, when enough has changed since the last one.
+   *
+   * One alarm per object, so the work lives in tables (holds, changelog)
+   * and the alarm is pointed at whichever is due first.
    *
    * Never throws (a throwing alarm is dropped by the platform after 6
-   * retries): each hold handles its own errors, and the alarm is always
-   * set again while holds remain.
+   * retries): each part handles its own errors, and the alarm is always
+   * set again while work remains.
    */
   override async alarm(): Promise<void> {
+    this.alarmAt = null;
     try {
       for (const hold of dueHolds(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
         await this.resolveHold(hold);
@@ -390,7 +443,155 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     } catch (error) {
       log("error", "in-doubt resolution failed", errorFields(error));
     }
-    await this.scheduleHoldCheck();
+    try {
+      await shipLog(
+        this.env.BACKUPS,
+        this.shardName(),
+        this.sql,
+        SHIP_SEGMENTS_PER_ALARM,
+      );
+      const { snapshotLsn } = readBackupState(this.sql);
+      if (currentLsn(this.sql) - snapshotLsn >= SNAPSHOT_EVERY_RECORDS) {
+        await writeSnapshot(this.env.BACKUPS, this.shardName(), this.sql);
+      }
+    } catch (error) {
+      log("error", "backup to R2 failed", {
+        shard: this.shardName(),
+        ...errorFields(error),
+      });
+    }
+    await this.scheduleAlarm();
+  }
+
+  // ---------------------------------------------------------------------
+  // Backup and restore. See changelog.ts and backup.ts.
+  // ---------------------------------------------------------------------
+
+  /** Reports how far logging, shipping and snapshots have got. */
+  backupStatus(): BackupStatus {
+    return {
+      shard: this.shardName(),
+      currentLsn: currentLsn(this.sql),
+      pendingRecords: unshippedCount(this.sql),
+      ...readBackupState(this.sql),
+    };
+  }
+
+  /**
+   * Ships every pending change record to R2 now, instead of waiting for
+   * the alarm. For operators before maintenance, and for tests.
+   */
+  async flushLog(): Promise<BackupStatus> {
+    while (unshippedCount(this.sql) > 0) {
+      await shipLog(this.env.BACKUPS, this.shardName(), this.sql, 1);
+    }
+    return this.backupStatus();
+  }
+
+  /** Writes a complete snapshot of this shard to R2 now. */
+  takeSnapshot(): Promise<SnapshotManifest> {
+    return writeSnapshot(this.env.BACKUPS, this.shardName(), this.sql);
+  }
+
+  /**
+   * Rebuilds this shard from the R2 backup of `sourceShard`, as of
+   * `target`. Only an untouched shard may be restored into: restoring over
+   * live data would silently mix two histories.
+   *
+   * The rebuilt shard is a copy for inspection or recovery. It is not in
+   * the shard map, so it receives no traffic until an operator decides
+   * what to do with it.
+   */
+  async restoreFrom(
+    sourceShard: string,
+    target: RestoreTarget,
+  ): Promise<Result<RestoreReport>> {
+    if (currentLsn(this.sql) > 0) {
+      return {
+        ok: false,
+        error: {
+          code: "restore_target_not_empty",
+          reason: `shard ${this.shardName()} already holds data; restore into a new shard name`,
+        },
+      };
+    }
+    try {
+      const report = await restoreFromBackup(
+        this.env.BACKUPS,
+        sourceShard,
+        this.sql,
+        (apply) => this.write(apply),
+        target,
+      );
+      log("info", "shard restored from backup", {
+        shard: this.shardName(),
+        sourceShard,
+        ...report,
+      });
+      return { ok: true, value: report };
+    } catch (error) {
+      if (error instanceof DomainError) {
+        return {
+          ok: false,
+          error: { code: error.code, reason: error.message },
+        };
+      }
+      throw error;
+    }
+  }
+
+  /** Fingerprints this shard's data, to compare a rebuilt copy with it. */
+  digest(): Record<string, TableDigest> {
+    return digestTables(this.sql);
+  }
+
+  /**
+   * The platform's own point-in-time recovery, as a second line of defence
+   * behind the R2 backup: a bookmark naming the current state of this
+   * object's storage (retained by Cloudflare for 30 days).
+   *
+   * Not available in local development, where this reports
+   * `recovery_unavailable`. NOT verified by the test suite for that reason.
+   */
+  async platformBookmark(): Promise<Result<string>> {
+    try {
+      return { ok: true, value: await this.ctx.storage.getCurrentBookmark() };
+    } catch (error) {
+      return recoveryUnavailable(error);
+    }
+  }
+
+  /**
+   * Arranges for this object's storage to be rewound, at its next restart,
+   * to a bookmark or to a point in time. Returns a bookmark for the state
+   * just before the rewind, so the rewind itself can be undone. Nothing
+   * changes until {@link restartForRecovery} is called.
+   *
+   * Not available in local development. NOT verified by the test suite.
+   */
+  async stagePlatformRecovery(target: {
+    bookmark?: string;
+    time?: number;
+  }): Promise<Result<string>> {
+    try {
+      const bookmark =
+        target.bookmark ??
+        (await this.ctx.storage.getBookmarkForTime(target.time ?? Date.now()));
+      return {
+        ok: true,
+        value: await this.ctx.storage.onNextSessionRestoreBookmark(bookmark),
+      };
+    } catch (error) {
+      return recoveryUnavailable(error);
+    }
+  }
+
+  /**
+   * Restarts this object so that a staged recovery takes effect. The call
+   * itself fails with an exception: that is the restart.
+   */
+  restartForRecovery(): void {
+    this.ctx.abort("restarting to complete point-in-time recovery");
   }
 
   /** Lists one page of an account's entries. See {@link listEntries}. */
@@ -415,14 +616,12 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /** Bootstrap: take ownership of slots this shard has no record of. */
   assignSlots(slots: readonly number[], mapVersion: number): void {
-    this.ctx.storage.transactionSync(() =>
-      assignSlots(this.sql, slots, mapVersion),
-    );
+    this.write(() => assignSlots(this.sql, slots, mapVersion));
   }
 
   /** Source: stop serving `slot` so that it can be copied. */
   beginSlotExport(slot: number): Result<void> {
-    return capture(() => beginExport(this.sql, slot));
+    return capture(() => this.write(() => beginExport(this.sql, slot)));
   }
 
   /** Source: read one page of the frozen slot. */
@@ -440,7 +639,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   beginSlotImport(slot: number): Result<void> {
     return capture(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.write(() => {
         const wasImporting = this.slotIs(slot, "importing");
         beginImport(this.sql, slot);
         if (!wasImporting) {
@@ -453,7 +652,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /** Target: store one page. Applying the same page twice is harmless. */
   importSlotPage(slot: number, page: SlotPage): Result<void> {
     return capture(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.write(() => {
         requireState(this.sql, slot, "importing", "import a page into");
         importSlotPage(this.sql, slot, page);
       }),
@@ -465,8 +664,10 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * that arrived with the slot need this shard's alarm to watch them.
    */
   async activateSlot(slot: number, mapVersion: number): Promise<Result<void>> {
-    const result = capture(() => activateSlot(this.sql, slot, mapVersion));
-    await this.scheduleHoldCheck();
+    const result = capture(() =>
+      this.write(() => activateSlot(this.sql, slot, mapVersion)),
+    );
+    await this.scheduleAlarm();
     return result;
   }
 
@@ -477,7 +678,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   releaseSlot(slot: number, mapVersion: number): Result<void> {
     return capture(() =>
-      this.ctx.storage.transactionSync(() => {
+      this.write(() => {
         if (releaseSlot(this.sql, slot, mapVersion)) {
           purgeSlot(this.sql, slot);
         }
@@ -506,9 +707,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         this.coordinator(hold.transferId).resolve(),
       );
       const applied = capture(() =>
-        this.ctx.storage.transactionSync(() =>
-          this.applyDecision(hold, decision),
-        ),
+        this.write(() => this.applyDecision(hold, decision)),
       );
       log("info", "in-doubt hold resolved", {
         transferId: hold.transferId,
@@ -540,18 +739,64 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Points the alarm at the earliest hold check, or leaves it unset when
-   * there are no holds. One alarm per object: the holds table is the queue
-   * and the alarm only ever targets its head. The minimum delay keeps a
-   * hold that cannot be resolved right now from spinning the alarm.
+   * Runs a write in one synchronous SQLite transaction and makes sure the
+   * alarm will ship the change records it produced. Every write of this
+   * class goes through here, so no change can be left unshipped for lack
+   * of an alarm.
    */
-  private async scheduleHoldCheck(): Promise<void> {
-    const next = nextHoldCheck(this.sql);
-    if (next !== null) {
-      await this.ctx.storage.setAlarm(
-        Math.max(next, Date.now() + IN_DOUBT_RETRY_DELAY_MS),
-      );
+  private write<T>(apply: () => T): T {
+    const result = this.ctx.storage.transactionSync(apply);
+    this.armShipping();
+    return result;
+  }
+
+  /**
+   * Ensures an alarm is pending no later than one shipping delay from now.
+   *
+   * `alarmAt` is an in-memory note of the pending alarm, kept only to avoid
+   * a storage write on every request. Losing it on eviction is harmless:
+   * the alarm itself is durable, and the next write simply sets it again.
+   */
+  private armShipping(): void {
+    const wanted = Date.now() + LOG_SHIP_DELAY_MS;
+    if (this.alarmAt !== null && this.alarmAt <= wanted) {
+      return;
     }
+    this.alarmAt = wanted;
+    // A storage write, queued with the transaction that just committed and
+    // covered by the same output gate. waitUntil keeps the promise owned.
+    this.ctx.waitUntil(this.ctx.storage.setAlarm(wanted));
+  }
+
+  /**
+   * Points the alarm at whichever work is due first: the earliest hold
+   * check, or shipping when records are waiting. Leaves it unset when
+   * there is nothing to do. The minimum delay keeps a hold that cannot be
+   * resolved right now from spinning the alarm.
+   */
+  private async scheduleAlarm(): Promise<void> {
+    const now = Date.now();
+    const holdCheck = nextHoldCheck(this.sql);
+    const candidates = [
+      ...(holdCheck === null
+        ? []
+        : [Math.max(holdCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
+      ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
+    ];
+    if (candidates.length === 0) {
+      return;
+    }
+    this.alarmAt = Math.min(...candidates);
+    await this.ctx.storage.setAlarm(this.alarmAt);
+  }
+
+  /**
+   * The name this shard was addressed by; its prefix in the backup bucket.
+   * Shards are always reached by name, so the fallback to the id is only
+   * for completeness.
+   */
+  private shardName(): string {
+    return this.ctx.id.name ?? this.ctx.id.toString();
   }
 
   /** A fresh stub per call: a stub may be broken after an exception. */
@@ -620,4 +865,17 @@ function describeTransferResult(result: Result<TransferOutcome>): string {
     return result.error.code;
   }
   return result.value.replayed ? "replayed" : "committed";
+}
+
+/** Reports that platform point-in-time recovery cannot be used here. */
+function recoveryUnavailable(error: unknown): Result<never> {
+  return {
+    ok: false,
+    error: {
+      code: "recovery_unavailable",
+      reason: `platform point-in-time recovery is not available: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    },
+  };
 }

@@ -124,6 +124,24 @@ async function checkShardMap() {
   check(status.map.slots.length === 256, "the shard map must cover 256 slots");
 }
 
+// Read-only: confirms that a shard is logging changes and shipping them
+// to R2. (Restores are not exercised by the smoke test.)
+async function checkBackups() {
+  const report = expectStatus(
+    await request("GET", "/admin/shards/shard-0/backup"),
+    [200],
+    "backup status",
+  );
+  check(
+    report.status.shippedLsn <= report.status.currentLsn,
+    "a shard cannot have shipped more than it has logged",
+  );
+  check(
+    typeof report.digest.kv_versions.hash === "string",
+    "the backup status must include a data digest",
+  );
+}
+
 // Whether the Cache API stores anything depends on the deployment, so this
 // checks what must hold either way: reads are correct, the cache status is
 // reported, and a writer never reads anything older than its own write.
@@ -311,6 +329,7 @@ const steps = [
         ["read path", checkReadPath],
         ["concurrency control", checkConcurrencyControl],
         ["ledger", checkLedger],
+        ["backups", checkBackups],
       ]),
 ];
 
