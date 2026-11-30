@@ -1,3 +1,4 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
 import { clearConfigCache, CONFIG_KV_KEY, DEFAULT_CONFIG } from "../src/config";
@@ -25,7 +26,11 @@ function callWith(
     ...init,
     headers,
   }) as WorkerRequest;
-  return worker.fetch(request, { ...env, ...overrides });
+  return worker.fetch(
+    request,
+    { ...env, ...overrides },
+    createExecutionContext(),
+  );
 }
 
 describe("routeNameOf", () => {
@@ -173,7 +178,11 @@ describe("request metrics", () => {
   it("records failures too, including unauthenticated requests", async () => {
     const { points, METRICS } = recordingMetrics();
     const request = new Request("https://stratadb.test/") as WorkerRequest;
-    const response = await worker.fetch(request, { ...env, METRICS });
+    const response = await worker.fetch(
+      request,
+      { ...env, METRICS },
+      createExecutionContext(),
+    );
     await response.body?.cancel();
     expect(response.status).toBe(401);
     expect(points[0]?.blobs).toEqual(["/", "GET", "401", "4xx", ""]);
@@ -238,7 +247,11 @@ describe("rate limiting", () => {
     const request = new Request("https://stratadb.test/", {
       headers: { ...FROM_INTERNET, authorization: "Bearer wrong" },
     }) as WorkerRequest;
-    const response = await worker.fetch(request, { ...env, RATE_LIMITER });
+    const response = await worker.fetch(
+      request,
+      { ...env, RATE_LIMITER },
+      createExecutionContext(),
+    );
     expect(response.status).toBe(429);
     await response.body?.cancel();
   });

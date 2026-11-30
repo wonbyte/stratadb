@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploys one environment and sets its API_TOKEN secret in the same step.
+# Deploys one environment and sets its secrets in the same step.
 #
 # Usage: scripts/deploy.sh <environment>   (an entry under "env" in wrangler.jsonc)
 #
@@ -7,17 +7,25 @@
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   read by Wrangler
 #   API_TOKEN                                     the bearer token clients of
 #                                                 this environment must send
+#   ADMIN_TOKEN                                   the bearer token for the
+#                                                 operator routes (/admin)
 #
-# Why the secret travels with the deploy: `wrangler deploy --secrets-file`
-# uploads the secret together with the code, so a brand-new environment is
-# never live without its token, and the value in the GitHub environment is
-# the single source of truth.
+# Why the secrets travel with the deploy: `wrangler deploy --secrets-file`
+# uploads them together with the code, so a brand-new environment is never
+# live without its tokens, and the values in the GitHub environment are the
+# single source of truth.
 set -euo pipefail
 
 environment="${1:?usage: scripts/deploy.sh <environment>}"
 
-if [ -z "${API_TOKEN:-}" ]; then
-  echo "deploy: the API_TOKEN secret is not set for the '${environment}' GitHub environment" >&2
+for secret in API_TOKEN ADMIN_TOKEN; do
+  if [ -z "${!secret:-}" ]; then
+    echo "deploy: the ${secret} secret is not set for the '${environment}' GitHub environment" >&2
+    exit 2
+  fi
+done
+if [ "${API_TOKEN}" = "${ADMIN_TOKEN}" ]; then
+  echo "deploy: API_TOKEN and ADMIN_TOKEN must be different values" >&2
   exit 2
 fi
 
@@ -31,7 +39,10 @@ SECRETS_FILE="${secrets_file}" node -e '
   const { writeFileSync } = require("node:fs");
   writeFileSync(
     process.env.SECRETS_FILE,
-    JSON.stringify({ API_TOKEN: process.env.API_TOKEN })
+    JSON.stringify({
+      API_TOKEN: process.env.API_TOKEN,
+      ADMIN_TOKEN: process.env.ADMIN_TOKEN,
+    })
   );
 '
 

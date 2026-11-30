@@ -159,6 +159,7 @@ async function readLatest(
       // each other's cache entries.
       origin: ctx.url.origin,
       now: Date.now,
+      background: ctx.waitUntil,
     },
     key,
     {

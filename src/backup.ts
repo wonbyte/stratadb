@@ -6,8 +6,9 @@
  * Objects, all under `shards/<shard name>/`:
  *
  *   log/<first LSN>-<last LSN>.ndjson      an immutable run of change records
- *   snapshots/<start LSN>/part-<n>.ndjson  rows of the tables
- *   snapshots/<start LSN>/manifest.json    written LAST; marks it complete
+ *   snapshots/<start LSN>-<run id>/part-<n>.ndjson  rows of the tables
+ *   snapshots/<start LSN>-<run id>/manifest.json    written LAST; marks it
+ *                                                   complete
  *
  * LSNs in keys are zero-padded so that listing returns them in order.
  *
@@ -66,6 +67,14 @@ const MANIFEST_NAME = "manifest.json";
 
 /** Describes a complete snapshot. */
 export interface SnapshotManifest {
+  /**
+   * The snapshot's directory under `snapshots/`: the zero-padded start LSN
+   * followed by a random run id. The run id keeps two snapshots that start
+   * at the same LSN (a retried request overlapping the first attempt, or the
+   * alarm and an operator) from writing into each other's parts. Manifests
+   * written before this field existed use the padded start LSN alone.
+   */
+  readonly id?: string;
   /** The newest LSN before the first row was read. Replay starts after it. */
   readonly startLsn: number;
   /** The newest LSN after the last row was read. Exact from here on. */
@@ -196,7 +205,8 @@ export async function writeSnapshot(
   sql: SqlStorage,
 ): Promise<SnapshotManifest> {
   const startLsn = currentLsn(sql);
-  const prefix = `${snapshotPrefix(shardName)}${pad(startLsn)}/`;
+  const id = `${pad(startLsn)}-${crypto.randomUUID()}`;
+  const prefix = `${snapshotPrefix(shardName)}${id}/`;
   let parts = 0;
   let rows = 0;
   for (const spec of LOGGED_TABLES) {
@@ -228,15 +238,17 @@ export async function writeSnapshot(
   while (readBackupState(sql).shippedLsn < endLsn) {
     await shipLog(bucket, shardName, sql, 1);
   }
+  const endAt = Date.now();
   const manifest: SnapshotManifest = {
+    id,
     startLsn,
     endLsn,
-    endAt: Date.now(),
+    endAt,
     parts,
     rows,
   };
   await bucket.put(`${prefix}${MANIFEST_NAME}`, JSON.stringify(manifest));
-  recordSnapshot(sql, endLsn);
+  recordSnapshot(sql, endLsn, endAt);
   return manifest;
 }
 
@@ -319,7 +331,7 @@ export async function restoreFromBackup(
   );
   let snapshotRows = 0;
   if (snapshot !== null) {
-    const prefix = `${snapshotPrefix(sourceShard)}${pad(snapshot.startLsn)}/`;
+    const prefix = `${snapshotPrefix(sourceShard)}${snapshot.id ?? pad(snapshot.startLsn)}/`;
     for (let part = 0; part < snapshot.parts; part++) {
       const rows = parseNdjson<TableRow>(
         await readObject(bucket, `${prefix}part-${pad(part)}.ndjson`),

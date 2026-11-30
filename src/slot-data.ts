@@ -59,6 +59,7 @@ export interface HoldRecord {
   readonly counterparty: string;
   readonly amount: number;
   readonly checkAt: number;
+  readonly attempt: number;
 }
 
 /**
@@ -273,8 +274,9 @@ function exportHolds(
         counterparty: string;
         amount: number;
         check_at: number;
+        attempt: number;
       }>(
-        `SELECT transfer_id, counterparty, amount, check_at FROM holds
+        `SELECT transfer_id, counterparty, amount, check_at, attempt FROM holds
          WHERE account_id = ? ORDER BY transfer_id`,
         accountId,
       )
@@ -285,6 +287,7 @@ function exportHolds(
         counterparty: row.counterparty,
         amount: row.amount,
         checkAt: row.check_at,
+        attempt: row.attempt,
       })),
   );
   const last = accountIds.at(-1);
@@ -451,14 +454,15 @@ export function importSlotPage(
   for (const row of page.holds) {
     sql.exec(
       `INSERT OR REPLACE INTO holds
-         (account_id, transfer_id, slot, counterparty, amount, check_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (account_id, transfer_id, slot, counterparty, amount, check_at, attempt)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       row.accountId,
       row.transferId,
       slot,
       row.counterparty,
       row.amount,
       row.checkAt,
+      row.attempt,
     );
   }
 }

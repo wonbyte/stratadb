@@ -50,11 +50,18 @@ function debit(transferId: string, amount: number): TransferLeg {
     accountId: "alice",
     counterparty: "remote",
     amount: -amount,
+    attempt: 1,
   };
 }
 
 function credit(transferId: string, amount: number): TransferLeg {
-  return { transferId, accountId: "alice", counterparty: "remote", amount };
+  return {
+    transferId,
+    accountId: "alice",
+    counterparty: "remote",
+    amount,
+    attempt: 1,
+  };
 }
 
 async function balanceOf(
@@ -124,7 +131,7 @@ describe("prepare", () => {
     }
     expect((await shard.auditLedger()).pendingHolds).toBe(1);
 
-    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    valueOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID));
     expect(
       valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID)),
     ).toBe("applied");
@@ -144,7 +151,7 @@ describe("prepare", () => {
         "idempotency_conflict",
       );
     }
-    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    valueOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID));
     expect(
       codeOf(await shard.prepareTransfer(debit("x1", 71), REQUEST_ID)),
     ).toBe("idempotency_conflict");
@@ -174,7 +181,7 @@ describe("prepare", () => {
     expect(
       codeOf(await shard.prepareTransfer(debit("x2", 31), REQUEST_ID)),
     ).toBe("insufficient_funds");
-    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    valueOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID));
     expect(await balanceOf(shard, "alice")).toBe(30);
   });
 });
@@ -184,7 +191,7 @@ describe("commit and abort", () => {
     const shard = await openShard();
     valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
     for (let repeat = 0; repeat < 3; repeat++) {
-      valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+      valueOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID));
     }
     expect(await balanceOf(shard, "alice")).toBe(30);
     const history = valueOf(await shard.listEntries("alice", 0, 10));
@@ -205,7 +212,7 @@ describe("commit and abort", () => {
     const before = await shard.auditLedger();
     valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
     for (let repeat = 0; repeat < 3; repeat++) {
-      valueOf(await shard.abortTransfer("x1", "alice", REQUEST_ID));
+      valueOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID));
     }
     expect(await shard.auditLedger()).toEqual(before);
     // The funds are spendable again.
@@ -216,25 +223,69 @@ describe("commit and abort", () => {
 
   it("abort of a leg that was never prepared is a no-op", async () => {
     const shard = await openShard();
-    expect(codeOf(await shard.abortTransfer("x1", "alice", REQUEST_ID))).toBe(
+    expect(codeOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID))).toBe(
       "ok",
     );
   });
 
   it("refuses to commit a leg that was never prepared", async () => {
     const shard = await openShard();
-    expect(codeOf(await shard.commitTransfer("x1", "alice", REQUEST_ID))).toBe(
-      "transfer_not_prepared",
-    );
+    expect(
+      codeOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID)),
+    ).toBe("transfer_not_prepared");
     expect(await balanceOf(shard, "alice")).toBe(100);
   });
 
   it("an abort that arrives after the commit does not undo it", async () => {
     const shard = await openShard();
     valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
-    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
-    valueOf(await shard.abortTransfer("x1", "alice", REQUEST_ID));
+    valueOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID));
+    valueOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID));
     expect(await balanceOf(shard, "alice")).toBe(30);
+  });
+});
+
+describe("attempts", () => {
+  it("only commits or aborts the hold of the same attempt", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    const later = { ...debit("x1", 70), attempt: 2 };
+
+    // An abort or commit for another attempt does not touch this hold.
+    valueOf(await shard.abortTransfer(later, REQUEST_ID));
+    expect((await shard.auditLedger()).pendingHolds).toBe(1);
+    expect(codeOf(await shard.commitTransfer(later, REQUEST_ID))).toBe(
+      "transfer_not_prepared",
+    );
+    expect(await balanceOf(shard, "alice")).toBe(100);
+
+    valueOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID));
+    expect(await balanceOf(shard, "alice")).toBe(30);
+  });
+
+  it("lets a newer attempt adopt a hold, and an older one never take it back", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    const second = { ...debit("x1", 70), attempt: 2 };
+    expect(valueOf(await shard.prepareTransfer(second, REQUEST_ID))).toBe(
+      "prepared",
+    );
+    // A late prepare from attempt 1 must not downgrade the hold...
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    // ...so attempt 1's abort cannot remove what attempt 2 relies on.
+    valueOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID));
+    expect((await shard.auditLedger()).pendingHolds).toBe(1);
+    valueOf(await shard.commitTransfer(second, REQUEST_ID));
+    expect(await balanceOf(shard, "alice")).toBe(30);
+  });
+
+  it("refuses to commit a different leg under the same transfer id", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    expect(
+      codeOf(await shard.commitTransfer(debit("x1", 71), REQUEST_ID)),
+    ).toBe("transfer_not_prepared");
+    expect(await balanceOf(shard, "alice")).toBe(100);
   });
 });
 
@@ -248,6 +299,7 @@ describe("single-shard transfers and holds", () => {
           accountId: "alice",
           counterparty: "bob",
           amount: -10,
+          attempt: 1,
         },
         REQUEST_ID,
       ),
@@ -269,14 +321,21 @@ describe("single-shard transfers and holds", () => {
         accountId: "alice",
         counterparty: "bob",
         amount: -10,
+        attempt: 1,
       },
-      { transferId: "x1", accountId: "bob", counterparty: "alice", amount: 10 },
+      {
+        transferId: "x1",
+        accountId: "bob",
+        counterparty: "alice",
+        amount: 10,
+        attempt: 1,
+      },
     ];
     for (const leg of legs) {
       valueOf(await shard.prepareTransfer(leg, REQUEST_ID));
     }
     for (const leg of legs) {
-      valueOf(await shard.commitTransfer("x1", leg.accountId, REQUEST_ID));
+      valueOf(await shard.commitTransfer(leg, REQUEST_ID));
     }
     const replay = valueOf(
       await shard.transfer(

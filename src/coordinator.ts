@@ -71,6 +71,13 @@ export interface TxnRecord {
   readonly requestId: string;
   /** How many alarm runs have failed in a row. */
   readonly recoveryAttempts: number;
+  /**
+   * Which attempt this is: 1 for the first, one more each time an aborted
+   * transfer id is used again. Every leg and hold carries it, and every
+   * state change compares it, so nothing from a superseded attempt (a slow
+   * driver, a late prepare, an old hold) can act on the current one.
+   */
+  readonly attempt: number;
 }
 
 /**
@@ -133,6 +140,13 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
        )`,
     ],
   },
+  {
+    version: 2,
+    name: "attempt number",
+    statements: [
+      "ALTER TABLE txn ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+    ],
+  },
 ];
 
 type TxnRow = {
@@ -147,6 +161,7 @@ type TxnRow = {
   request_id: string;
   recovery_attempts: number;
   purge_at: number | null;
+  attempt: number;
 };
 
 function toRecord(row: TxnRow): TxnRecord {
@@ -165,6 +180,7 @@ function toRecord(row: TxnRow): TxnRecord {
     replayed: row.replayed === 1,
     requestId: row.request_id,
     recoveryAttempts: row.recovery_attempts,
+    attempt: row.attempt,
   };
 }
 
@@ -181,18 +197,36 @@ function sameTransfer(a: TransferRequest, b: TransferRequest): boolean {
   );
 }
 
-/** The two legs of a transfer: the debit first, then the credit. */
-function legsOf(transfer: TransferRequest): [TransferLeg, TransferLeg] {
-  const { transferId, fromAccount, toAccount, amount } = transfer;
+/** The two legs of an attempt: the debit first, then the credit. */
+function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
+  const { transferId, fromAccount, toAccount, amount } = record.transfer;
+  const { attempt } = record;
   return [
     {
       transferId,
       accountId: fromAccount,
       counterparty: toAccount,
       amount: -amount,
+      attempt,
     },
-    { transferId, accountId: toAccount, counterparty: fromAccount, amount },
+    {
+      transferId,
+      accountId: toAccount,
+      counterparty: fromAccount,
+      amount,
+      attempt,
+    },
   ];
+}
+
+function sameLeg(a: TransferLeg, b: TransferLeg): boolean {
+  return (
+    a.transferId === b.transferId &&
+    a.accountId === b.accountId &&
+    a.counterparty === b.counterparty &&
+    a.amount === b.amount &&
+    a.attempt === b.attempt
+  );
 }
 
 /** A participant's answer to prepare. */
@@ -273,15 +307,22 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * Answers a participant that holds a prepared leg and has not heard the
    * decision. Read-only.
    *
-   * "No record" answers abort: a record is always written before the first
-   * prepare is sent, so a missing record means the transaction is over and
-   * forgotten. That cannot be a commit the asker missed, because a commit
-   * removes both holds before the record is ever deleted.
+   * The asker names the exact leg it holds, attempt included, and is told
+   * "commit" only if that leg belongs to the CURRENT attempt and that
+   * attempt has decided to commit. A hold from a superseded attempt, or one
+   * that does not match the stored transfer, is told to abort: committing it
+   * would apply a transfer nobody decided.
+   *
+   * "No record" answers abort too: a record is always written before the
+   * first prepare is sent, so a missing record means the transaction is
+   * over and forgotten. That cannot be a commit the asker missed, because a
+   * commit removes both holds before the record is ever deleted.
    */
-  resolve(): Decision {
+  resolve(leg: TransferLeg): Decision {
     const record = this.read();
     if (
       record === null ||
+      !legsOf(record).some((known) => sameLeg(known, leg)) ||
       record.state === "aborting" ||
       record.state === "aborted"
     ) {
@@ -321,7 +362,8 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
     const existing = this.read();
     // An aborted attempt applied nothing, so the id may be used again, even
-    // for different parameters. Any other state binds the id to its request.
+    // for different parameters, as a NEW attempt. Any other state binds the
+    // id to its request.
     if (existing !== null && existing.state !== "aborted") {
       if (!sameTransfer(existing.transfer, request)) {
         throw new DomainError(
@@ -333,13 +375,15 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
     this.sql.exec(
       `INSERT OR REPLACE INTO txn
-         (id, transfer_id, from_account, to_account, amount, state, request_id)
-       VALUES (1, ?, ?, ?, ?, 'preparing', ?)`,
+         (id, transfer_id, from_account, to_account, amount, state, request_id,
+          attempt)
+       VALUES (1, ?, ?, ?, ?, 'preparing', ?, ?)`,
       request.transferId,
       request.fromAccount,
       request.toAccount,
       request.amount,
       requestId,
+      (existing?.attempt ?? 0) + 1,
     );
     return this.require();
   }
@@ -425,28 +469,57 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
   /**
    * Phase one: collect both votes, then decide. The decision is written by
-   * a compare-and-set on `preparing`, so if two runs collect votes at the
-   * same time, exactly one decision is recorded and both follow it.
+   * a compare-and-set on this attempt still `preparing`, so if two runs
+   * collect votes at the same time, exactly one decision is recorded and
+   * both follow it.
+   *
+   * A run that loses that race may have prepared a leg AFTER the winner
+   * already delivered an abort (its prepare was slower). That hold would
+   * otherwise sit, blocking the account's funds, until the shard's in-doubt
+   * check. So a losing run that finds this attempt aborting or aborted, or
+   * superseded by a newer attempt, aborts the legs it prepared itself. The
+   * abort only removes a hold of exactly this leg and attempt.
    */
   private async prepare(record: TxnRecord): Promise<void> {
+    const legs = legsOf(record);
     const votes = await Promise.all(
-      legsOf(record.transfer).map((leg) => this.vote(leg, record.requestId)),
+      legs.map((leg) => this.vote(leg, record.requestId)),
     );
     const refusal = votes.find((vote) => !vote.yes);
     if (refusal !== undefined && !refusal.yes) {
       this.decide("aborting", refusal.failure, false, record);
-      return;
+    } else {
+      // Both legs already in the ledger: an earlier run (whose record has
+      // since been purged) or the single-shard path committed this transfer.
+      const alreadyApplied = votes.every(
+        (vote) => vote.yes && vote.outcome === "applied",
+      );
+      this.decide(
+        alreadyApplied ? "committed" : "committing",
+        null,
+        alreadyApplied,
+        record,
+      );
     }
-    // Both legs already in the ledger: an earlier run (whose record has
-    // since been purged) or the single-shard path committed this transfer.
-    const alreadyApplied = votes.every(
-      (vote) => vote.yes && vote.outcome === "applied",
-    );
-    this.decide(
-      alreadyApplied ? "committed" : "committing",
-      null,
-      alreadyApplied,
-      record,
+
+    const now = this.require();
+    const stillThisAttempt = now.attempt === record.attempt;
+    const goingAhead =
+      stillThisAttempt &&
+      (now.state === "committing" || now.state === "committed");
+    if (!goingAhead && now.state !== "preparing") {
+      await Promise.all(
+        legs
+          .filter((_, index) => votes[index]?.yes === true)
+          .map((leg) => this.abortLeg(leg, record.requestId)),
+      );
+    }
+  }
+
+  /** Delivers an abort for one leg. Idempotent and attempt-aware. */
+  private async abortLeg(leg: TransferLeg, requestId: string): Promise<void> {
+    await callOwner(this.env, [leg.accountId], (shard) =>
+      shard.abortTransfer(leg, requestId),
     );
   }
 
@@ -469,7 +542,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  /** The decision point. Only takes effect if still `preparing`. */
+  /** The decision point. Only takes effect if this attempt is still `preparing`. */
   private decide(
     state: TxnState,
     failure: Failure | null,
@@ -479,12 +552,13 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const { rowsWritten } = this.sql.exec(
       `UPDATE txn SET state = ?, failure_code = ?, failure_reason = ?,
                       replayed = ?, purge_at = ?
-       WHERE state = 'preparing'`,
+       WHERE state = 'preparing' AND attempt = ?`,
       state,
       failure?.code ?? null,
       failure?.reason ?? null,
       replayed ? 1 : 0,
       isTerminal(state) ? Date.now() + TXN_RETENTION_MS : null,
+      record.attempt,
     );
     if (rowsWritten > 0) {
       log("info", "transfer decided", {
@@ -507,19 +581,20 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   ): Promise<void> {
     const { transferId } = record.transfer;
     await Promise.all(
-      legsOf(record.transfer).map((leg) =>
+      legsOf(record).map((leg) =>
         callOwner(this.env, [leg.accountId], (shard) =>
           terminal === "committed"
-            ? shard.commitTransfer(transferId, leg.accountId, record.requestId)
-            : shard.abortTransfer(transferId, leg.accountId, record.requestId),
+            ? shard.commitTransfer(leg, record.requestId)
+            : shard.abortTransfer(leg, record.requestId),
         ),
       ),
     );
     this.sql.exec(
-      "UPDATE txn SET state = ?, purge_at = ? WHERE state = ?",
+      "UPDATE txn SET state = ?, purge_at = ? WHERE state = ? AND attempt = ?",
       terminal,
       Date.now() + TXN_RETENTION_MS,
       record.state,
+      record.attempt,
     );
     log("info", "transfer finished", {
       transferId,
@@ -602,7 +677,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         .exec<TxnRow>(
           `SELECT transfer_id, from_account, to_account, amount, state,
                   failure_code, failure_reason, replayed, request_id,
-                  recovery_attempts, purge_at
+                  recovery_attempts, purge_at, attempt
            FROM txn`,
         )
         .toArray()[0] ?? null

@@ -56,7 +56,7 @@
   // Secrets the Worker cannot run without. Values are never stored here:
   // locally they come from .dev.vars, in deployments from Wrangler secrets.
   "secrets": {
-    "required": ["API_TOKEN"]
+    "required": ["API_TOKEN", "ADMIN_TOKEN"]
   },
   // Bindings (`durable_objects`, `kv_namespaces`) and `secrets` are not
   // inherited by environments, so they are repeated in each one.
@@ -94,7 +94,7 @@
         }
       ],
       "secrets": {
-        "required": ["API_TOKEN"]
+        "required": ["API_TOKEN", "ADMIN_TOKEN"]
       }
     }
   }

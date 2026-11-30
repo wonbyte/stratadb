@@ -107,7 +107,12 @@ async function route(ctx: RequestContext): Promise<Response> {
     await loadConfig(ctx.env),
     ctx.requestId,
   );
-  await requireBearerToken(ctx.request, ctx.env, ctx.requestId);
+  await requireBearerToken(
+    ctx.request,
+    ctx.env,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+    ctx.requestId,
+  );
   await refuseWritesWhenReadOnly(ctx);
   if (path === "/") {
     return dispatch(ctx, {
@@ -146,7 +151,7 @@ async function respond(ctx: RequestContext): Promise<Response> {
 }
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, executionContext): Promise<Response> {
     // Date.now() is used for the duration only, never for ordering.
     const startedAt = Date.now();
     const ctx: RequestContext = {
@@ -154,6 +159,7 @@ export default {
       env,
       url: new URL(request.url),
       requestId: requestIdFor(request),
+      waitUntil: (work) => executionContext.waitUntil(work),
     };
     const trace = traceOf(request);
     const response = await respond(ctx);

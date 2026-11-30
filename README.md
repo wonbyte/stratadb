@@ -54,7 +54,9 @@ Every push to `main` runs `.github/workflows/deploy.yml`:
 2. **production**: waits for approval, deploys, then a read-only smoke test
    (`scripts/smoke.mjs --read-only`).
 
-Pull requests run the gate only (`.github/workflows/ci.yml`).
+Pull requests run the gate only (`.github/workflows/ci.yml`). Pull
+requests from forks always run on a GitHub-hosted runner, never on ember,
+whose runners also carry the production deploy's secrets.
 
 There is no staging environment, so nothing exercises a new version on
 Cloudflare before production gets it. The gate runs the whole test suite
@@ -69,13 +71,15 @@ In the repository's **Settings**:
 | Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template     |
 | Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                             |
 | Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)           |
-| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32`                                |
+| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)             |
+| Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators)    |
 | Environment `production`, variable | `WORKER_URL`            | `https://stratadb-production.<subdomain>.workers.dev` |
 
 Add yourself as a **required reviewer** on the `production` environment to
-get the approval step. The deploy uploads the environment's `API_TOKEN` to
-the Worker, so the GitHub environment secret is the single source of truth:
-to rotate the token, change the secret and re-run the Deploy workflow.
+get the approval step. The deploy uploads both tokens to the Worker, so the
+GitHub environment secrets are the single source of truth: to rotate one,
+change its secret and re-run the Deploy workflow. The deploy refuses to run
+if either is missing or if they are the same.
 
 ### Rules
 
@@ -93,7 +97,11 @@ to rotate the token, change the secret and re-run the Deploy workflow.
 Every error has the shape `{ "error", "reason", "requestId" }`. Every
 response carries an `x-request-id` header.
 
-Every route except `GET /health` requires `Authorization: Bearer <API_TOKEN>`.
+Every route except `GET /health` requires a bearer token in the
+`Authorization` header: `ADMIN_TOKEN` for operator routes below `/admin`,
+`API_TOKEN` for everything else. Neither token opens the other's routes, so
+an application never holds a credential that can rebalance, reconfigure or
+restore the cluster.
 
 ### Key-value
 
@@ -284,28 +292,27 @@ snapshot before the target is loaded and the log after it is replayed, with
 a check that no LSN is missing. Snapshots are taken while writes continue;
 replaying the full-row log records on top makes the result exact.
 
-| Request                            | Purpose                                         |
-| ---------------------------------- | ----------------------------------------------- |
-| `GET /admin/shards/<s>/backup`     | LSNs shipped and snapshotted, and a data digest |
-| `POST /admin/shards/<s>/snapshot`  | take a snapshot now                             |
-| `POST /admin/shards/<new>/restore` | rebuild into a new, empty shard                 |
-| `GET /admin/shards/<s>/bookmark`   | platform recovery bookmark (second line)        |
-| `POST /admin/shards/<s>/recover`   | rewind a shard in place with platform recovery  |
+| Request                            | Purpose                                                         |
+| ---------------------------------- | --------------------------------------------------------------- |
+| `GET /admin/shards/<s>/backup`     | LSNs shipped and snapshotted; `?digest=true` adds a data digest |
+| `POST /admin/shards/<s>/snapshot`  | take a snapshot now                                             |
+| `POST /admin/shards/<new>/restore` | rebuild into a new, empty shard                                 |
 
 `restore` takes `{ "from": "<shard>", "lsn"?: n, "time"?: ms }` and never
 touches the source. It refuses a target that already holds data. The
 rebuilt shard is a copy, outside the shard map: compare its digest with the
-original (`.../backup`) and decide what to do with it.
+original (`.../backup?digest=true`) and decide what to do with it.
 
 Things to know:
 
 - Up to about one second of acknowledged writes exists only in the Durable
-  Object, not yet in R2. The platform's own replication and 30-day
-  point-in-time recovery cover that window; `recover` exposes it.
+  Object, not yet in R2. The platform's own replication covers that window.
 - Nothing in R2 is ever deleted by stratadb. Apply a lifecycle rule to the
   bucket if history should expire, and keep at least one snapshot.
-- Platform recovery (`bookmark`, `recover`) does not exist in local
-  development and is therefore not covered by the test suite.
+- There is no route to rewind a live shard with the platform's own
+  point-in-time recovery: done in place, it would break slot ownership, the
+  change log in R2 and the read cache. The runbook explains why and what
+  to do instead.
 
 ## Observability and limits
 
@@ -339,7 +346,8 @@ it goes live, or `npm run dev` locally):
 
 ```sh
 LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
-LOAD_API_TOKEN=<token> \
+LOAD_API_TOKEN=<API_TOKEN> \
+LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
 node scripts/load.mjs --duration=60 --concurrency=32
 ```
 

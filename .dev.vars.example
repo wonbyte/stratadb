@@ -1,3 +1,4 @@
 # Copy to .dev.vars for local development (`npm run dev`).
 # .dev.vars is ignored by git; never commit real secrets.
 API_TOKEN=local-dev-token
+ADMIN_TOKEN=local-admin-token

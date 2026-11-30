@@ -114,12 +114,14 @@ function legsOf(transfer: TransferRequest): {
       accountId: fromAccount,
       counterparty: toAccount,
       amount: -amount,
+      attempt: 1,
     },
     credit: {
       transferId,
       accountId: toAccount,
       counterparty: fromAccount,
       amount,
+      attempt: 1,
     },
   };
 }
@@ -372,11 +374,7 @@ const COMMIT_CRASH_POINTS: [string, CrashPoint][] = [
       await recordOnly(transfer);
       await decide(transfer);
       const { debit } = legsOf(transfer);
-      await ownerStub(debit.accountId).commitTransfer(
-        transfer.transferId,
-        debit.accountId,
-        REQUEST_ID,
-      );
+      await ownerStub(debit.accountId).commitTransfer(debit, REQUEST_ID);
     },
   ],
   [
@@ -385,11 +383,7 @@ const COMMIT_CRASH_POINTS: [string, CrashPoint][] = [
       await recordOnly(transfer);
       await decide(transfer);
       const { credit } = legsOf(transfer);
-      await ownerStub(credit.accountId).commitTransfer(
-        transfer.transferId,
-        credit.accountId,
-        REQUEST_ID,
-      );
+      await ownerStub(credit.accountId).commitTransfer(credit, REQUEST_ID);
     },
   ],
   [
@@ -398,11 +392,7 @@ const COMMIT_CRASH_POINTS: [string, CrashPoint][] = [
       await recordOnly(transfer);
       await decide(transfer);
       for (const leg of Object.values(legsOf(transfer))) {
-        await ownerStub(leg.accountId).commitTransfer(
-          transfer.transferId,
-          leg.accountId,
-          REQUEST_ID,
-        );
+        await ownerStub(leg.accountId).commitTransfer(leg, REQUEST_ID);
       }
     },
   ],
@@ -438,11 +428,7 @@ const ABORT_CRASH_POINTS: [string, CrashPoint][] = [
       await recordOnly(transfer);
       await decide(transfer);
       const { credit } = legsOf(transfer);
-      await ownerStub(credit.accountId).abortTransfer(
-        transfer.transferId,
-        credit.accountId,
-        REQUEST_ID,
-      );
+      await ownerStub(credit.accountId).abortTransfer(credit, REQUEST_ID);
     },
   ],
 ];
@@ -556,6 +542,115 @@ async function makeHoldsDue(shard: DurableObjectStub<Shard>): Promise<void> {
     state.storage.sql.exec("UPDATE holds SET check_at = 0");
   });
 }
+
+describe("attempts of a reused transfer id", () => {
+  /**
+   * The reviewer's money-loss scenario. Attempt 1 (alice -> a missing
+   * account) aborts, but a slow, superseded prepare leaves a hold on alice
+   * behind. The id is then reused for a different transfer (attempt 2),
+   * which decides to commit. When alice's shard asks about its leftover
+   * hold, it must be told to abort: committing it would debit alice for a
+   * transfer nobody decided, with no matching credit anywhere.
+   */
+  it("never commits a hold left behind by an earlier, aborted attempt", async () => {
+    const { bank, alice, bob } = await openAccounts();
+    const ghost = uniqueOnShard("ghost", "shard-1");
+    const transferId = unique("reused");
+
+    const first = await postTransfer({
+      transferId,
+      fromAccount: alice,
+      toAccount: ghost,
+      amount: 40,
+    });
+    expect(first.status).toBe(404);
+    await first.body?.cancel();
+    expect(await txnOf(transferId)).toMatchObject({
+      state: "aborted",
+      attempt: 1,
+    });
+
+    // The late prepare of attempt 1 lands after the abort.
+    const leftover: TransferLeg = {
+      transferId,
+      accountId: alice,
+      counterparty: ghost,
+      amount: -40,
+      attempt: 1,
+    };
+    await prepareLeg(leftover);
+    expect(await pendingHolds()).toBe(1);
+
+    // The id is reused for bank -> bob, which gets as far as committing.
+    const second = {
+      transferId,
+      fromAccount: bank,
+      toAccount: bob,
+      amount: 25,
+    };
+    await recordOnly(second);
+    expect(await txnOf(transferId)).toMatchObject({ attempt: 2 });
+    expect(await decide(second)).toBe("committing");
+
+    // Alice's shard settles its leftover hold.
+    await makeHoldsDue(ownerStub(alice));
+    await runDurableObjectAlarm(ownerStub(alice));
+    expect(await balanceOf(alice)).toBe(FUNDING);
+
+    // The second attempt still completes normally.
+    await runDurableObjectAlarm(coordinatorStub(transferId));
+    expect((await txnOf(transferId))?.state).toBe("committed");
+    expect(await balanceOf(bob)).toBe(25);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("answers abort for a leg that does not match the current attempt", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    expect(await decide(transfer)).toBe("committing");
+    const coordinator = coordinatorStub(transfer.transferId);
+    const { debit } = legsOf(transfer);
+
+    expect(await coordinator.resolve(debit)).toBe("commit");
+    for (const stranger of [
+      { ...debit, attempt: 2 },
+      { ...debit, amount: -41 },
+      { ...debit, counterparty: "someone-else" },
+      { ...debit, accountId: "someone-else" },
+    ]) {
+      expect(await coordinator.resolve(stranger)).toBe("abort");
+    }
+    // Finish, so the test leaves no holds behind.
+    await runDurableObjectAlarm(coordinator);
+  });
+
+  it("cleans up a hold that a run prepared after its attempt was aborted", async () => {
+    const { alice } = await openAccounts();
+    const ghost = uniqueOnShard("ghost", "shard-1");
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: ghost,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    // Two runs of the same phase at once, as when the recovery alarm
+    // overlaps the inline run. Whichever loses the race must not leave
+    // alice's funds held.
+    const coordinator = coordinatorStub(transfer.transferId);
+    await Promise.all([coordinator.advance(), coordinator.advance()]);
+    await runDurableObjectAlarm(coordinator);
+    expect((await txnOf(transfer.transferId))?.state).toBe("aborted");
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(alice)).toBe(FUNDING);
+  });
+});
 
 describe("in-doubt resolution by a participant", () => {
   it("aborts a hold whose coordinator has no record of the transaction", async () => {

@@ -239,6 +239,29 @@ describe("duplicate delivery of a single-key write", () => {
     expect((await read(shard, "k")).value).toBe("new");
   });
 
+  it("reports a replayed create as created, as the original was", async () => {
+    const shard = await freshShard();
+    const key = autoKey();
+    const first = valueOf(
+      await shard.putValue("new", "v", { kind: "any" }, key),
+    );
+    const retry = valueOf(
+      await shard.putValue("new", "v", { kind: "any" }, key),
+    );
+    expect(first.outcome).toBe("created");
+    expect(retry).toEqual({ ...first, replayed: true });
+  });
+
+  it("reports a replayed delete as having found the key", async () => {
+    const shard = await freshShard();
+    await put(shard, "k", "v");
+    const key = autoKey();
+    const first = valueOf(await shard.deleteValue("k", { kind: "any" }, key));
+    const retry = valueOf(await shard.deleteValue("k", { kind: "any" }, key));
+    expect(first.existed).toBe(true);
+    expect(retry).toEqual({ ...first, replayed: true });
+  });
+
   it("rejects a key reused for a different write", async () => {
     const shard = await freshShard();
     const key = autoKey();

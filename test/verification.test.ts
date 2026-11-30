@@ -135,6 +135,43 @@ describe("invariant checker", () => {
     expect(report.consistent).toBe(false);
   });
 
+  it("does not flag one transfer id used on two unrelated pairs of accounts", async () => {
+    // A transfer id is unique per account, so the same id may name two
+    // separate transfers between different accounts. Grouping legs by id
+    // alone would report both as broken.
+    const home = "shard-2";
+    const [bank1, bank2, a, b] = ["bank1", "bank2", "a", "b"].map((name) =>
+      uniqueOnShard(name, home),
+    ) as [string, string, string, string];
+    for (const bank of [bank1, bank2]) {
+      await (
+        await callJson("PUT", `/ledger/accounts/${bank}`, { kind: "system" })
+      ).body?.cancel();
+    }
+    for (const account of [a, b]) {
+      await (
+        await callJson("PUT", `/ledger/accounts/${account}`, {})
+      ).body?.cancel();
+    }
+    const id = unique("shared-id");
+    for (const [from, to] of [
+      [bank1, a],
+      [bank2, b],
+    ] as const) {
+      const response = await callJson(
+        "POST",
+        "/ledger/transfers",
+        { fromAccount: from, toAccount: to, amount: 5 },
+        { "idempotency-key": id },
+      );
+      expect(response.status).toBe(201);
+      await response.body?.cancel();
+    }
+    const report = await audit();
+    expect(report.unpairedTransfers).toEqual([]);
+    expect(report.consistent).toBe(true);
+  });
+
   it("detects a slot owned by two shards, and one owned by the wrong shard", async () => {
     await directory().getMap();
     // Slot 0 belongs to shard-0. Make shard-1 claim it as well.

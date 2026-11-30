@@ -28,6 +28,7 @@
  */
 
 import type { KvItem } from "./kv";
+import { errorFields, log } from "./log";
 
 /** The small part of the Cache API this module uses. Injectable for tests. */
 export interface CacheStore {
@@ -74,6 +75,12 @@ export interface ReadDeps {
   readonly origin: string;
   /** Current time in milliseconds. Injectable: used for pointer age only. */
   readonly now: () => number;
+  /**
+   * Keeps work alive after the response has been sent (the Worker's
+   * `waitUntil`). Cache writes go here: the reader does not need them, and
+   * a slow or failing cache must never delay or fail a read.
+   */
+  readonly background: (work: Promise<unknown>) => void;
 }
 
 /** What the client asked for. */
@@ -201,17 +208,31 @@ async function readStale(
       };
 }
 
+/** Writes one entry in the background, logging instead of failing. */
+function putInBackground(
+  deps: ReadDeps,
+  url: string,
+  response: Response,
+): void {
+  deps.background(
+    deps.store.put(url, response).catch((error: unknown) => {
+      log("warn", "cache write failed", errorFields(error));
+    }),
+  );
+}
+
 /** Records what the shard just confirmed, for later readers. */
-async function remember(
+function remember(
   deps: ReadDeps,
   key: string,
   latest: LatestRead,
   previous: Pointer | null,
   options: ReadOptions,
-): Promise<void> {
+): void {
   const { item, snapshot } = latest;
   if (!latest.unchanged && item.version !== null && item.value !== null) {
-    await deps.store.put(
+    putInBackground(
+      deps,
       valueUrl(deps.origin, key, item.version),
       cacheable(item.value, VALUE_TTL_SECONDS),
     );
@@ -225,7 +246,8 @@ async function remember(
     return;
   }
   const pointer: Pointer = { version: item.version, snapshot, storedAt: now };
-  await deps.store.put(
+  putInBackground(
+    deps,
     pointerUrl(deps.origin, key),
     cacheable(JSON.stringify(pointer), options.pointerTtlSeconds),
   );
@@ -254,7 +276,7 @@ export async function readThroughCache(
   const latest = await deps.loadLatest(
     knownValue === null ? null : knownVersion,
   );
-  await remember(deps, key, latest, pointer, options);
+  remember(deps, key, latest, pointer, options);
 
   if (latest.unchanged) {
     return {

@@ -280,6 +280,7 @@ describe("slot move protocol", () => {
       accountId: alice,
       counterparty: "someone-else",
       amount: -60,
+      attempt: 1,
     };
     expect(valueOf(await source.prepareTransfer(leg, "r1"))).toBe("prepared");
 
@@ -297,7 +298,7 @@ describe("slot move protocol", () => {
       ),
     ).toBe("insufficient_funds");
     // And the decision can be delivered there.
-    valueOf(await target.commitTransfer("x1", alice, "r3"));
+    valueOf(await target.commitTransfer(leg, "r3"));
     expect(valueOf(await target.getAccount(alice)).balance).toBe(40);
     expect((await target.auditLedger()).pendingHolds).toBe(0);
   });

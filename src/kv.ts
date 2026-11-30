@@ -245,6 +245,15 @@ function versionAt(
   );
 }
 
+/**
+ * Whether `key` had a live (non-deleted) value just before commit `seq`.
+ * Lets a replayed write report what the original write saw.
+ */
+export function liveBefore(sql: SqlStorage, key: string, seq: number): boolean {
+  const row = versionAt(sql, key, seq - 1);
+  return row !== null && row.value !== null;
+}
+
 /** A tombstone reads as "absent": no value and no version. */
 function itemAt(sql: SqlStorage, key: string, snapshot: number): KvItem {
   const row = versionAt(sql, key, snapshot);
@@ -416,6 +425,10 @@ function writeVersion(
  * handed a view with a hole in it.
  */
 function collectGarbage(sql: SqlStorage, slot: number, now: number): void {
+  // Oldest first within each key. A deleted key's tombstone and the value
+  // before it can expire together; if a batch ended between them, deleting
+  // the tombstone first would bring the deleted value back. In this order
+  // a batch can only end with the tombstone still in place.
   const cutoff = now - VERSION_RETENTION_MS;
   const expired = sql
     .exec<{ key: string; seq: number; superseded_seq: number | null }>(
@@ -423,7 +436,8 @@ function collectGarbage(sql: SqlStorage, slot: number, now: number): void {
        WHERE slot = ? AND (
          (superseded_at IS NOT NULL AND superseded_at < ?) OR
          (superseded_seq IS NULL AND value IS NULL AND written_at < ?)
-       ) LIMIT ?`,
+       )
+       ORDER BY key, seq LIMIT ?`,
       slot,
       cutoff,
       cutoff,
