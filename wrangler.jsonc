@@ -70,8 +70,19 @@
           { "name": "COORDINATOR", "class_name": "Coordinator" }
         ]
       },
-      "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
-      "r2_buckets": [{ "binding": "BACKUPS" }],
+      // Pinned to the resources the first deploy created, so that every later
+      // deploy (from any machine or runner) binds the same data instead of
+      // relying on automatic provisioning to find them again.
+      "kv_namespaces": [
+        { "binding": "SHARD_MAP", "id": "2d28c9f808b744feb907b309fca3a758" },
+        { "binding": "CONFIG", "id": "0197f574a1c44b18a70e6ad298a044f8" }
+      ],
+      // Named explicitly. Without a name, a deploy to an account where R2 is
+      // not enabled skips creating the bucket and fails later with the
+      // unhelpful "cannot inherit bindings" (code 10057).
+      "r2_buckets": [
+        { "binding": "BACKUPS", "bucket_name": "stratadb-production-backups" }
+      ],
       "analytics_engine_datasets": [
         { "binding": "METRICS", "dataset": "stratadb_requests_production" }
       ],
