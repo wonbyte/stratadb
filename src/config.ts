@@ -26,6 +26,8 @@ export interface RuntimeConfig {
    * maintenance, not for guaranteeing that no write is in flight.
    */
   readonly readOnly: boolean;
+  /** Whether per-client rate limiting is applied (see rate-limit.ts). */
+  readonly rateLimitEnabled: boolean;
 }
 
 /** The KV key holding the configuration. */
@@ -39,6 +41,7 @@ export const DEFAULT_CONFIG: RuntimeConfig = {
   cacheEnabled: true,
   maxStaleSeconds: 30,
   readOnly: false,
+  rateLimitEnabled: true,
 };
 
 /**
@@ -52,12 +55,18 @@ export const CONFIG_CACHE_TTL_MS = 30_000;
  * @throws DomainError `invalid_request` naming the offending field.
  */
 export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
-  const { cacheEnabled, maxStaleSeconds, readOnly } = value;
+  const { cacheEnabled, maxStaleSeconds, readOnly, rateLimitEnabled } = value;
   if (typeof cacheEnabled !== "boolean") {
     throw new DomainError("invalid_request", "cacheEnabled must be a boolean");
   }
   if (typeof readOnly !== "boolean") {
     throw new DomainError("invalid_request", "readOnly must be a boolean");
+  }
+  if (typeof rateLimitEnabled !== "boolean") {
+    throw new DomainError(
+      "invalid_request",
+      "rateLimitEnabled must be a boolean",
+    );
   }
   if (
     typeof maxStaleSeconds !== "number" ||
@@ -70,7 +79,7 @@ export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
       `maxStaleSeconds must be an integer between 0 and ${MAX_STALE_SECONDS_LIMIT}`,
     );
   }
-  return { cacheEnabled, maxStaleSeconds, readOnly };
+  return { cacheEnabled, maxStaleSeconds, readOnly, rateLimitEnabled };
 }
 
 /**

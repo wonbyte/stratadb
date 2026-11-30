@@ -18,6 +18,14 @@ import {
   type RequestContext,
 } from "./http";
 import { log } from "./log";
+import {
+  recordRequest,
+  routeNameOf,
+  traceOf,
+  TRACEPARENT_HEADER,
+  traceparentOf,
+} from "./observability";
+import { enforceRateLimit } from "./rate-limit";
 import { handleAdmin } from "./routes-admin";
 import { handleKv } from "./routes-kv";
 import { handleLedger } from "./routes-ledger";
@@ -92,6 +100,13 @@ async function route(ctx: RequestContext): Promise<Response> {
   if (path === "/health") {
     return dispatch(ctx, { GET: () => jsonResponse(200, { status: "ok" }) });
   }
+  // Before authentication, so that guessing tokens is throttled as well.
+  await enforceRateLimit(
+    ctx.request,
+    ctx.env,
+    await loadConfig(ctx.env),
+    ctx.requestId,
+  );
   await requireBearerToken(ctx.request, ctx.env, ctx.requestId);
   await refuseWritesWhenReadOnly(ctx);
   if (path === "/") {
@@ -132,25 +147,43 @@ async function respond(ctx: RequestContext): Promise<Response> {
 
 export default {
   async fetch(request, env): Promise<Response> {
+    // Date.now() is used for the duration only, never for ordering.
+    const startedAt = Date.now();
     const ctx: RequestContext = {
       request,
       env,
       url: new URL(request.url),
       requestId: requestIdFor(request),
     };
+    const trace = traceOf(request);
     const response = await respond(ctx);
+
     response.headers.set(REQUEST_ID_HEADER, ctx.requestId);
+    response.headers.set(TRACEPARENT_HEADER, traceparentOf(trace));
+    // Responses are JSON or plain text; never let a browser guess otherwise.
+    response.headers.set("x-content-type-options", "nosniff");
     // Nothing this API returns may be stored by a browser or proxy unless a
     // route says otherwise (key-value reads allow revalidated reuse). A
     // balance, above all, must never be replayed from an HTTP cache.
     if (!response.headers.has("cache-control")) {
       response.headers.set("cache-control", "no-store");
     }
+
+    const metric = {
+      route: routeNameOf(ctx.url.pathname),
+      method: request.method,
+      status: response.status,
+      durationMs: Date.now() - startedAt,
+      cache: response.headers.get("x-stratadb-cache") ?? "",
+    };
+    recordRequest(env, metric);
+    // The path is not logged: it contains keys and account ids, which may
+    // be sensitive. The route name and the request id identify the request.
     log("info", "request", {
       requestId: ctx.requestId,
-      method: request.method,
-      path: ctx.url.pathname,
-      status: response.status,
+      traceId: trace.traceId,
+      spanId: trace.spanId,
+      ...metric,
     });
     return response;
   },

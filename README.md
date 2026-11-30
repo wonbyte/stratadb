@@ -5,18 +5,22 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 
 ## Status
 
-| Step | Scope                                                            | State   |
-| ---- | ---------------------------------------------------------------- | ------- |
-| 1-2  | Worker, one SQLite shard, key-value API                          | done    |
-| 3    | Double-entry ledger, idempotency, migrations                     | done    |
-| 4    | CI/CD, authentication, staging and production                    | done    |
-| 5    | Sharding, shard map, rebalancing                                 | done    |
-| 6    | Cross-shard transactions (two-phase commit)                      | done    |
-| 7    | Versions, conditional writes, transactions, MVCC                 | done    |
-| 8    | Cached read path, read-your-writes, runtime config               | done    |
-| 9    | Change log and snapshots in R2, restore, PITR                    | done    |
-| 10   | Fault injection, invariant and linearizability checks, load test | done    |
-| 11   | Observability and hardening                                      | pending |
+| Step | Scope                                                            | State |
+| ---- | ---------------------------------------------------------------- | ----- |
+| 1-2  | Worker, one SQLite shard, key-value API                          | done  |
+| 3    | Double-entry ledger, idempotency, migrations                     | done  |
+| 4    | CI/CD, authentication, staging and production                    | done  |
+| 5    | Sharding, shard map, rebalancing                                 | done  |
+| 6    | Cross-shard transactions (two-phase commit)                      | done  |
+| 7    | Versions, conditional writes, transactions, MVCC                 | done  |
+| 8    | Cached read path, read-your-writes, runtime config               | done  |
+| 9    | Change log and snapshots in R2, restore, PITR                    | done  |
+| 10   | Fault injection, invariant and linearizability checks, load test | done  |
+| 11   | Tracing, metrics, rate limiting, runbook                         | done  |
+
+Operating instructions are in [docs/runbook.md](docs/runbook.md), which
+also lists what could only be verified locally and still needs a first run
+on staging.
 
 ## Develop
 
@@ -203,11 +207,12 @@ the retry reports what happened.
 The runtime configuration lives in Workers KV and can be changed without a
 deploy. Changes reach all locations within about a minute.
 
-| Field             | Default | Meaning                                              |
-| ----------------- | ------- | ---------------------------------------------------- |
-| `cacheEnabled`    | `true`  | whether key-value reads may use the Cache API        |
-| `maxStaleSeconds` | `30`    | cap on `max-stale` a client may ask for; 0 disables  |
-| `readOnly`        | `false` | maintenance mode: writes answer 503 with Retry-After |
+| Field              | Default | Meaning                                              |
+| ------------------ | ------- | ---------------------------------------------------- |
+| `cacheEnabled`     | `true`  | whether key-value reads may use the Cache API        |
+| `maxStaleSeconds`  | `30`    | cap on `max-stale` a client may ask for; 0 disables  |
+| `readOnly`         | `false` | maintenance mode: writes answer 503 with Retry-After |
+| `rateLimitEnabled` | `true`  | whether per-client rate limiting is applied          |
 
 ## Sharding
 
@@ -298,6 +303,22 @@ Things to know:
 - Platform recovery (`bookmark`, `recover`) does not exist in local
   development and is therefore not covered by the test suite.
 
+## Observability and limits
+
+- **Logs.** One JSON object per line. The Worker's `request` line has the
+  route name, status, duration, cache status, `requestId` and `traceId`;
+  the same `requestId` is on the log lines of every Durable Object the
+  request changed data in, and a transfer's id is on the coordinator's and
+  both shards' lines. Paths are not logged (they contain keys).
+- **Tracing.** An incoming W3C `traceparent` is continued; every response
+  carries `traceparent` and `x-request-id`.
+- **Metrics.** One Analytics Engine data point per request (by route, never
+  by key) and per cross-shard transfer. Queries are in the runbook.
+- **Rate limiting.** 600 requests per minute per client address, before
+  authentication; 429 with `Retry-After` beyond that. `/health` is exempt.
+- **Responses** carry `x-content-type-options: nosniff` and are `no-store`
+  unless a route allows revalidated reuse.
+
 ## Verification
 
 | What                    | Where                           | Checks                                                         |
@@ -343,6 +364,9 @@ requests failed.
 | `src/backup.ts`              | Log shipping, snapshots and restore with R2         |
 | `src/routes-backup.ts`       | Backup and restore operator routes                  |
 | `src/audit.ts`               | Cluster-wide invariant checker                      |
+| `src/observability.ts`       | Trace context and Analytics Engine metrics          |
+| `src/rate-limit.ts`          | Per-client rate limiting                            |
+| `docs/runbook.md`            | Operating instructions                              |
 | `scripts/load.mjs`           | Load test with invariant verification               |
 | `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
 | `src/holds.ts`               | Participant side: prepare, commit, abort            |

@@ -24,11 +24,25 @@
   // SHARD_MAP: the shard map is published here as a routing hint.
   // CONFIG: runtime settings an operator can change without a deploy.
   // BACKUPS (R2): change log segments and snapshots of every shard.
+  // METRICS (Analytics Engine): one data point per request and transfer.
+  // RATE_LIMITER: requests per client address; the limit is set here and
+  // changes with a deploy. Each environment has its own namespace_id, so
+  // staging traffic never counts against production.
   // No `id` or bucket name: Wrangler creates each resource on first deploy
   // (automatic provisioning) and keeps it linked to the Worker, so each
   // environment gets its own namespaces and its own bucket.
   "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
   "r2_buckets": [{ "binding": "BACKUPS" }],
+  "analytics_engine_datasets": [
+    { "binding": "METRICS", "dataset": "stratadb_requests" }
+  ],
+  "ratelimits": [
+    {
+      "name": "RATE_LIMITER",
+      "namespace_id": "1000",
+      "simple": { "limit": 600, "period": 60 }
+    }
+  ],
   // Declarative Durable Object class lifecycle. This replaces the legacy
   // `migrations` array; the two cannot be combined. Because of this field,
   // every deploy must use `wrangler deploy`: `wrangler versions upload` and
@@ -58,6 +72,16 @@
       },
       "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
       "r2_buckets": [{ "binding": "BACKUPS" }],
+      "analytics_engine_datasets": [
+        { "binding": "METRICS", "dataset": "stratadb_requests_staging" }
+      ],
+      "ratelimits": [
+        {
+          "name": "RATE_LIMITER",
+          "namespace_id": "1001",
+          "simple": { "limit": 600, "period": 60 }
+        }
+      ],
       "secrets": {
         "required": ["API_TOKEN"]
       }
@@ -73,6 +97,16 @@
       },
       "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
       "r2_buckets": [{ "binding": "BACKUPS" }],
+      "analytics_engine_datasets": [
+        { "binding": "METRICS", "dataset": "stratadb_requests_production" }
+      ],
+      "ratelimits": [
+        {
+          "name": "RATE_LIMITER",
+          "namespace_id": "1002",
+          "simple": { "limit": 600, "period": 60 }
+        }
+      ],
       "secrets": {
         "required": ["API_TOKEN"]
       }

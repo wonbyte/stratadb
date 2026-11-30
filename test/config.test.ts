@@ -22,6 +22,7 @@ const CUSTOM: RuntimeConfig = {
   cacheEnabled: false,
   maxStaleSeconds: 7,
   readOnly: true,
+  rateLimitEnabled: false,
 };
 
 describe("validateConfig", () => {
@@ -33,6 +34,7 @@ describe("validateConfig", () => {
     ["a missing field", { cacheEnabled: true, readOnly: false }],
     ["a non-boolean cacheEnabled", { ...CUSTOM, cacheEnabled: "yes" }],
     ["a non-boolean readOnly", { ...CUSTOM, readOnly: 1 }],
+    ["a non-boolean rateLimitEnabled", { ...CUSTOM, rateLimitEnabled: "on" }],
     ["a negative maxStaleSeconds", { ...CUSTOM, maxStaleSeconds: -1 }],
     ["a fractional maxStaleSeconds", { ...CUSTOM, maxStaleSeconds: 1.5 }],
     [

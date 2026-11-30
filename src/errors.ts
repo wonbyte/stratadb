@@ -33,6 +33,7 @@ export const ERROR_CODES = [
   "stale_map",
   "slot_migrating",
   "slot_state_conflict",
+  "rate_limited",
   "read_only",
   "backup_incomplete",
   "restore_target_not_empty",

@@ -61,6 +61,7 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   stale_map: 503,
   slot_migrating: 503,
   slot_state_conflict: 500,
+  rate_limited: 429,
   read_only: 503,
   backup_incomplete: 409,
   restore_target_not_empty: 409,
@@ -116,8 +117,9 @@ function domainErrorHeaders(
     // RFC 9110 requires a 401 to say which authentication scheme to use.
     return { "www-authenticate": "Bearer" };
   }
-  // Every 503 tells the client when to come back.
-  return STATUS_BY_CODE[code] === 503 ? retryAfter : {};
+  // Every 503 and 429 tells the client when to come back.
+  const status = STATUS_BY_CODE[code];
+  return status === 503 || status === 429 ? retryAfter : {};
 }
 
 /**

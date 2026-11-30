@@ -44,6 +44,7 @@ import type { PrepareOutcome, TransferLeg } from "./holds";
 import type { TransferOutcome, TransferRequest } from "./ledger";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
+import { recordTransfer } from "./observability";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "./retry";
 import { callOwner } from "./router";
 import { validateAmount, validateId } from "./validation";
@@ -525,6 +526,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       requestId: record.requestId,
       state: terminal,
     });
+    recordTransfer(
+      this.env,
+      terminal,
+      record.failure?.code ?? "",
+      record.recoveryAttempts,
+    );
   }
 
   // ---------------------------------------------------------------------
