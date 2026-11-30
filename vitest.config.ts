@@ -4,6 +4,13 @@ import { defineConfig } from "vitest/config";
 // Tests run inside workerd (the real Workers runtime) through the Cloudflare
 // Vitest plugin, so Durable Objects, SQLite storage and RPC behave as they do
 // in production. Bindings come from wrangler.jsonc.
+//
+// API_TOKEN is a required secret (wrangler.jsonc, `secrets.required`). The
+// plugin resolves required secrets from .dev.vars, .env or the process
+// environment; setting it here gives the tests a fixed value on every
+// machine, including CI, without a secrets file.
+process.env["API_TOKEN"] = "test-api-token";
+
 export default defineConfig({
   plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })],
   test: {

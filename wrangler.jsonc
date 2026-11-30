@@ -1,5 +1,11 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
+  // The top level is used by local development (`wrangler dev`) and by the
+  // tests. Real deployments always name an environment:
+  //   wrangler deploy --env staging
+  //   wrangler deploy --env production
+  // Each environment is a separate Worker, so each has its own Durable
+  // Object data. Nothing is shared between staging and production.
   "name": "stratadb",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-28",
@@ -12,8 +18,38 @@
     "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
   },
   // Declarative Durable Object class lifecycle. This replaces the legacy
-  // `migrations` array; the two cannot be combined.
+  // `migrations` array; the two cannot be combined. Because of this field,
+  // every deploy must use `wrangler deploy`: `wrangler versions upload` and
+  // gradual rollouts are rejected, and a rollback cannot cross a deploy that
+  // changed this block.
   "exports": {
     "Shard": { "type": "durable-object", "storage": "sqlite" }
+  },
+  // Secrets the Worker cannot run without. Values are never stored here:
+  // locally they come from .dev.vars, in deployments from Wrangler secrets.
+  "secrets": {
+    "required": ["API_TOKEN"]
+  },
+  // `durable_objects` and `secrets` are not inherited by environments, so
+  // both are repeated in each one.
+  "env": {
+    "staging": {
+      "name": "stratadb-staging",
+      "durable_objects": {
+        "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
+      },
+      "secrets": {
+        "required": ["API_TOKEN"]
+      }
+    },
+    "production": {
+      "name": "stratadb-production",
+      "durable_objects": {
+        "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
+      },
+      "secrets": {
+        "required": ["API_TOKEN"]
+      }
+    }
   }
 }

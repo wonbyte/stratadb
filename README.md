@@ -9,27 +9,77 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 | ---- | -------------------------------------------------- | ------- |
 | 1-2  | Worker, one SQLite shard, key-value API            | done    |
 | 3    | Double-entry ledger, idempotency, migrations       | done    |
-| 4    | CI/CD, authentication, staging and production      | pending |
+| 4    | CI/CD, authentication, staging and production      | done    |
 | 5+   | Sharding, cross-shard transactions, MVCC, and more | pending |
 
 ## Develop
 
-Requires Node.js 22.12 or newer.
+Requires Node.js 22.12 or newer (CI uses the version in `.nvmrc`).
 
 ```sh
 npm ci
-npm run check   # types, formatting and the full test suite
-npm run dev     # local Worker on http://localhost:8787
+npm run check                    # types, formatting and the full test suite
+cp .dev.vars.example .dev.vars   # local API token, ignored by git
+npm run dev                      # local Worker on http://localhost:8787
 ```
+
+Dependency install scripts are approved per package and version in
+`package.json` (`allowScripts`). After a dependency bump, run
+`npm install-scripts ls` and approve `esbuild` and `workerd` again if listed.
 
 `npm run check` is the gate: it must pass before every commit. After changing
 `wrangler.jsonc`, run `npm run types` to regenerate
 `worker-configuration.d.ts` (never edit that file by hand).
 
+## Deploying
+
+There are two deployed environments, each a separate Worker with its own
+Durable Object data: `stratadb-staging` and `stratadb-production`.
+
+Every push to `main` runs `.github/workflows/deploy.yml`:
+
+1. **check**: the gate (`npm run check`).
+2. **staging**: deploy, then the full smoke test (`scripts/smoke.mjs`).
+3. **production**: waits for approval, deploys, then a read-only smoke test.
+
+Pull requests run the gate only (`.github/workflows/ci.yml`).
+
+### One-time setup
+
+In the repository's **Settings**:
+
+| Where                              | Name                    | Value                                                 |
+| ---------------------------------- | ----------------------- | ----------------------------------------------------- |
+| Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template     |
+| Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                             |
+| Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)           |
+| Environment `staging`, secret      | `API_TOKEN`             | `openssl rand -hex 32`                                |
+| Environment `staging`, variable    | `WORKER_URL`            | `https://stratadb-staging.<subdomain>.workers.dev`    |
+| Environment `production`, secret   | `API_TOKEN`             | a different `openssl rand -hex 32`                    |
+| Environment `production`, variable | `WORKER_URL`            | `https://stratadb-production.<subdomain>.workers.dev` |
+
+Add yourself as a **required reviewer** on the `production` environment to
+get the approval step. The deploy uploads each environment's `API_TOKEN` to
+its Worker, so the GitHub environment secret is the single source of truth:
+to rotate a token, change the secret and re-run the Deploy workflow.
+
+### Rules
+
+- Always deploy with `wrangler deploy` (the workflow does). The configuration
+  declares Durable Object classes in `exports`, so `wrangler versions upload`
+  and gradual rollouts are rejected by Cloudflare.
+- A rollback cannot cross a deploy that changed the `exports` block. Treat
+  such deploys as one-way and ship them on their own.
+- Schema and RPC changes must work with the previous code version (expand
+  first, contract in a later deploy), because a rollback runs old code
+  against new data.
+
 ## API
 
 Every error has the shape `{ "error", "reason", "requestId" }`. Every
 response carries an `x-request-id` header.
+
+Every route except `GET /health` requires `Authorization: Bearer <API_TOKEN>`.
 
 ### Key-value
 
@@ -67,6 +117,7 @@ parameters is a 409.
 | File                   | Purpose                                             |
 | ---------------------- | --------------------------------------------------- |
 | `src/index.ts`         | Worker entry: routing, request ids, access log      |
+| `src/auth.ts`          | Bearer-token authentication                         |
 | `src/http.ts`          | Responses, error-to-HTTP mapping, bounded bodies    |
 | `src/routes-kv.ts`     | Key-value routes                                    |
 | `src/routes-ledger.ts` | Ledger routes                                       |
@@ -78,3 +129,5 @@ parameters is a 409.
 | `src/errors.ts`        | Error codes, `Result`, `DomainError`                |
 | `src/validation.ts`    | Limits and validators shared by Worker and shard    |
 | `src/log.ts`           | Structured JSON logs                                |
+| `scripts/deploy.sh`    | Deploys one environment together with its secret    |
+| `scripts/smoke.mjs`    | Smoke test against a deployed Worker                |

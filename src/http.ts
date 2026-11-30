@@ -100,7 +100,10 @@ export function errorResponse(
  */
 export function toErrorResponse(error: unknown, requestId: string): Response {
   if (error instanceof DomainError) {
-    return errorResponse(error.code, error.message, requestId);
+    // RFC 9110 requires a 401 to say which authentication scheme to use.
+    const headers =
+      error.code === "unauthorized" ? { "www-authenticate": "Bearer" } : {};
+    return errorResponse(error.code, error.message, requestId, headers);
   }
   const retryAfter = { "retry-after": String(RETRY_AFTER_SECONDS) };
   if (error instanceof OverloadedError) {

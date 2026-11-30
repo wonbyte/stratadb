@@ -24,9 +24,22 @@ export function freshShard(): DurableObjectStub<Shard> {
   return env.SHARD.getByName(unique("test-shard"));
 }
 
-/** Sends a request through the Worker's fetch handler. */
-export function call(path: string, init?: RequestInit): Promise<Response> {
+/** Sends a request through the Worker's fetch handler, with no credentials. */
+export function callAnonymous(
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
   return exports.default.fetch(new Request(`${ORIGIN}${path}`, init));
+}
+
+/**
+ * Sends an authenticated request through the Worker's fetch handler, using
+ * the token that vitest.config.ts binds as the API_TOKEN secret.
+ */
+export function call(path: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  headers.set("authorization", `Bearer ${env.API_TOKEN}`);
+  return callAnonymous(path, { ...init, headers });
 }
 
 /** Sends a JSON request through the Worker. */

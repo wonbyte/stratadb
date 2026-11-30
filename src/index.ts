@@ -6,6 +6,7 @@
  * and all transactional logic live in the Shard Durable Object.
  */
 
+import { requireBearerToken } from "./auth";
 import { DomainError } from "./errors";
 import {
   dispatch,
@@ -44,16 +45,23 @@ function notFound(): never {
   throw new DomainError("not_found", "no such route");
 }
 
-/** Maps a request to its handler. */
-function route(ctx: RequestContext): Promise<Response> | Response {
+/**
+ * Maps a request to its handler.
+ *
+ * /health is the only route that skips authentication, so that uptime
+ * checks need no credentials. Authentication runs before any other routing,
+ * which also means an anonymous caller cannot probe which paths exist.
+ */
+async function route(ctx: RequestContext): Promise<Response> {
   const path = ctx.url.pathname;
+  if (path === "/health") {
+    return dispatch(ctx, { GET: () => jsonResponse(200, { status: "ok" }) });
+  }
+  await requireBearerToken(ctx.request, ctx.env, ctx.requestId);
   if (path === "/") {
     return dispatch(ctx, {
       GET: () => jsonResponse(200, { service: "stratadb" }),
     });
-  }
-  if (path === "/health") {
-    return dispatch(ctx, { GET: () => jsonResponse(200, { status: "ok" }) });
   }
   if (path.startsWith(KV_PREFIX)) {
     // Everything after the prefix is the key, so keys may contain slashes.
