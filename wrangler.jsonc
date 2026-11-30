@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "stratadb",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  // Workers Logs: every console.log line (the structured JSON logs) is kept
+  // and searchable in the dashboard.
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
+  },
+  // Declarative Durable Object class lifecycle. This replaces the legacy
+  // `migrations` array; the two cannot be combined.
+  "exports": {
+    "Shard": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

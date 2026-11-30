@@ -1,0 +1,24 @@
+{
+  "name": "stratadb",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A sharded, transactional, distributed key-value and ledger database on Cloudflare",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "types": "wrangler types",
+    "format": "prettier --write .",
+    "test": "vitest run",
+    "check": "wrangler types --check && tsc && tsc -p test && prettier --check . && vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.1",
+    "prettier": "3.10.1",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.169.1"
+  }
+}

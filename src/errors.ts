@@ -1,0 +1,92 @@
+/**
+ * The error model shared by the Worker and the Durable Objects.
+ *
+ * Why a result type instead of thrown exceptions across RPC: a remote call
+ * has three outcomes -- success, a definite domain failure ("insufficient
+ * funds"), and an infrastructure failure whose outcome is unknown (the
+ * object was evicted, the network dropped). Exceptions that cross a Durable
+ * Object RPC boundary lose their custom properties, so a thrown domain error
+ * would be indistinguishable from an infrastructure error. Returning domain
+ * failures as plain data keeps the two apart: anything that still throws out
+ * of a stub call is infrastructure and goes through the retry policy.
+ */
+
+/** Every domain error code the system can report. Mapped to HTTP in http.ts. */
+export const ERROR_CODES = [
+  "invalid_request",
+  "unauthorized",
+  "not_found",
+  "method_not_allowed",
+  "payload_too_large",
+  "account_not_found",
+  "account_conflict",
+  "transfer_not_found",
+  "insufficient_funds",
+  "balance_limit_exceeded",
+  "idempotency_conflict",
+  "overloaded",
+  "unavailable",
+  "internal",
+] as const;
+
+/** A stable, machine-readable error identifier. */
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+/**
+ * A domain failure as plain data. This is what travels over RPC, so it must
+ * stay structured-cloneable: no class instances, no functions.
+ */
+export interface Failure {
+  readonly code: ErrorCode;
+  /** Human-readable explanation. Safe to show to API clients. */
+  readonly reason: string;
+}
+
+/** The outcome of an operation that can fail for domain reasons. */
+export type Result<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: Failure };
+
+/**
+ * A domain error raised inside one isolate. Thrown to unwind the call stack
+ * (and to roll back a `transactionSync`), then converted to a {@link Failure}
+ * at the RPC boundary by {@link capture}, or to an HTTP response by the
+ * Worker.
+ */
+export class DomainError extends Error {
+  /** The machine-readable code for this failure. */
+  readonly code: ErrorCode;
+
+  constructor(code: ErrorCode, reason: string) {
+    super(reason);
+    this.name = "DomainError";
+    this.code = code;
+  }
+}
+
+/**
+ * Runs `operation` and converts a thrown {@link DomainError} into a failed
+ * {@link Result}. Any other exception is a bug or an infrastructure fault and
+ * is rethrown untouched so that it is never mistaken for a domain outcome.
+ */
+export function capture<T>(operation: () => T): Result<T> {
+  try {
+    return { ok: true, value: operation() };
+  } catch (error) {
+    if (error instanceof DomainError) {
+      return { ok: false, error: { code: error.code, reason: error.message } };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Returns the value of a successful {@link Result} or rethrows the failure as
+ * a {@link DomainError} in the calling isolate.
+ */
+export function unwrap<T>(result: Result<T>): T {
+  if (result.ok) {
+    return result.value;
+  }
+  throw new DomainError(result.error.code, result.error.reason);
+}
