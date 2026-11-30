@@ -74,11 +74,15 @@ export interface KvCommit {
   readonly reads: readonly KvRead[];
   readonly writes: readonly KvWrite[];
   /**
-   * Makes the commit safe to retry. Stored with the result in the same
-   * transaction as the writes; a retry returns that result. Null only for
-   * single-key writes that are idempotent by nature.
+   * Makes the commit safe to retry, and applied at most once. Stored with
+   * the result in the same transaction as the writes; a retry (or a
+   * duplicated delivery) returns that result instead of writing again.
+   *
+   * Every commit has one. That includes a plain, unconditional put: applied
+   * twice with another client's write in between, it would silently undo
+   * that write.
    */
-  readonly idempotencyKey: string | null;
+  readonly idempotencyKey: string;
   /**
    * A digest of the request, so that reuse of an idempotency key for a
    * different commit is detected. Computed by the Worker.
@@ -109,8 +113,21 @@ export const MAX_READ_KEYS = 64;
  */
 export const VERSION_RETENTION_MS = 5 * 60 * 1_000;
 
-/** How long a commit's idempotency record is kept, in milliseconds. */
-export const COMMIT_RECORD_RETENTION_MS = 24 * 60 * 60 * 1_000;
+/**
+ * How long the idempotency record of a commit is kept when the CLIENT chose
+ * the key, in milliseconds: the window in which the client may retry.
+ */
+export const CLIENT_KEY_RETENTION_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Prefix of the keys the Worker generates for single-key writes that came
+ * without an `Idempotency-Key` header. They only protect the Worker's own
+ * retries of one HTTP request, which are over within seconds.
+ */
+export const AUTO_KEY_PREFIX = "auto:";
+
+/** How long the record of a Worker-generated key is kept, in milliseconds. */
+export const AUTO_KEY_RETENTION_MS = 5 * 60 * 1_000;
 
 /**
  * Most rows one commit cleans up afterwards. Garbage collection piggybacks
@@ -148,7 +165,7 @@ export const KV_MIGRATION_STATEMENTS: Migration["statements"] = [
      idempotency_key TEXT NOT NULL,
      fingerprint TEXT NOT NULL,
      seq INTEGER NOT NULL,
-     created_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL,
      PRIMARY KEY (slot, idempotency_key)
    ) WITHOUT ROWID`,
 ];
@@ -310,9 +327,7 @@ function validateCommit(commit: KvCommit): void {
       );
     }
   }
-  if (commit.idempotencyKey !== null) {
-    validateId(commit.idempotencyKey, "Idempotency-Key");
-  }
+  validateId(commit.idempotencyKey, "Idempotency-Key");
 }
 
 /** Returns the stored result of an earlier commit with the same key. */
@@ -321,9 +336,6 @@ function findReplay(
   slot: number,
   commit: KvCommit,
 ): KvCommitOutcome | null {
-  if (commit.idempotencyKey === null) {
-    return null;
-  }
   const row = sql
     .exec<{ fingerprint: string; seq: number }>(
       "SELECT fingerprint, seq FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
@@ -399,7 +411,7 @@ function writeVersion(
 /**
  * Deletes a bounded number of versions nobody may read any more:
  * superseded versions past their retention, current tombstones past
- * theirs, and old idempotency records. Raising the snapshot floor in the
+ * theirs, and expired idempotency records. Raising the snapshot floor in the
  * same transaction guarantees a reader is told "expired" rather than being
  * handed a view with a hole in it.
  */
@@ -438,10 +450,10 @@ function collectGarbage(sql: SqlStorage, slot: number, now: number): void {
   sql.exec(
     `DELETE FROM kv_commits WHERE (slot, idempotency_key) IN (
        SELECT slot, idempotency_key FROM kv_commits
-       WHERE slot = ? AND created_at < ? LIMIT ?
+       WHERE slot = ? AND expires_at < ? LIMIT ?
      )`,
     slot,
-    now - COMMIT_RECORD_RETENTION_MS,
+    now,
     GC_BATCH_ROWS,
   );
 }
@@ -487,17 +499,18 @@ export function commitKeys(
   for (const write of commit.writes) {
     writeVersion(sql, slot, write, seq, now);
   }
-  if (commit.idempotencyKey !== null) {
-    sql.exec(
-      `INSERT INTO kv_commits (slot, idempotency_key, fingerprint, seq, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      slot,
-      commit.idempotencyKey,
-      commit.fingerprint,
-      seq,
-      now,
-    );
-  }
+  const retention = commit.idempotencyKey.startsWith(AUTO_KEY_PREFIX)
+    ? AUTO_KEY_RETENTION_MS
+    : CLIENT_KEY_RETENTION_MS;
+  sql.exec(
+    `INSERT INTO kv_commits (slot, idempotency_key, fingerprint, seq, expires_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    slot,
+    commit.idempotencyKey,
+    commit.fingerprint,
+    seq,
+    now + retention,
+  );
   collectGarbage(sql, slot, now);
   return { snapshot: seq, replayed: false };
 }

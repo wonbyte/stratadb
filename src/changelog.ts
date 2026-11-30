@@ -69,7 +69,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
   },
   {
     name: "kv_commits",
-    columns: ["slot", "idempotency_key", "fingerprint", "seq", "created_at"],
+    columns: ["slot", "idempotency_key", "fingerprint", "seq", "expires_at"],
     primaryKey: ["slot", "idempotency_key"],
   },
   {

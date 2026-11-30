@@ -26,6 +26,7 @@ import {
   readBodyText,
   type RequestContext,
 } from "./http";
+import { AUTO_KEY_PREFIX } from "./kv";
 import { log } from "./log";
 import {
   defaultCacheStore,
@@ -33,8 +34,9 @@ import {
   type CachedRead,
 } from "./read-cache";
 import { callOwner } from "./router";
+import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import type { WriteCondition } from "./shard";
-import { MAX_VALUE_BYTES, validateKey } from "./validation";
+import { MAX_VALUE_BYTES, validateId, validateKey } from "./validation";
 
 /** Query parameter selecting a snapshot for GET. */
 const SNAPSHOT_PARAM = "snapshot";
@@ -211,16 +213,44 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
   return new Response(value, { status: 200, headers });
 }
 
+/**
+ * Returns the idempotency key a single-key write is sent to the shard with.
+ *
+ * A client may supply one in `Idempotency-Key`; its own retries (after a
+ * 503, say) are then safe for a day. Without one, the write gets a key that
+ * is unique to this HTTP request. That protects the retries the Worker
+ * itself makes after a transient failure, so that one HTTP request is never
+ * applied twice.
+ */
+function writeIdempotencyKey(request: Request): string {
+  const supplied = request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) {
+    return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
+  }
+  validateId(supplied, "Idempotency-Key");
+  return supplied;
+}
+
+/**
+ * Answers 201 or 200 with the new version. A retried write (same
+ * `Idempotency-Key`) answers 200 with `Idempotent-Replayed: true`.
+ */
 async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
+  const idempotencyKey = writeIdempotencyKey(ctx.request);
   const value = await readBodyText(ctx.request, MAX_VALUE_BYTES);
   const result = await callOwner(ctx.env, [key], (shard) =>
-    shard.putValue(key, value, condition),
+    shard.putValue(key, value, condition, idempotencyKey),
   );
+  const { outcome, version, replayed } = result;
   return jsonResponse(
-    result.outcome === "created" ? 201 : 200,
-    { key, ...result },
-    { etag: etag(result.version), [SNAPSHOT_HEADER]: String(result.version) },
+    outcome === "created" && !replayed ? 201 : 200,
+    { key, outcome, version },
+    {
+      etag: etag(version),
+      [SNAPSHOT_HEADER]: String(version),
+      ...(replayed ? { [REPLAYED_HEADER]: "true" } : {}),
+    },
   );
 }
 
@@ -234,8 +264,9 @@ async function deleteValue(
   key: string,
 ): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
+  const idempotencyKey = writeIdempotencyKey(ctx.request);
   const result = await callOwner(ctx.env, [key], (shard) =>
-    shard.deleteValue(key, condition),
+    shard.deleteValue(key, condition, idempotencyKey),
   );
   return new Response(null, {
     status: 204,

@@ -5,9 +5,11 @@
  *   POST /admin/rebalance    spread slots evenly over { "shardCount": n }
  *   GET  /admin/config       the runtime configuration this Worker is using
  *   PUT  /admin/config       replace the runtime configuration
+ *   GET  /admin/audit        cluster-wide invariant check (?deep=true)
  *   ...  /admin/shards/<name>/...   backups of one shard (routes-backup.ts)
  */
 
+import { auditCluster } from "./audit";
 import {
   DIRECTORY_NAME,
   type Directory,
@@ -56,6 +58,16 @@ async function postRebalance(ctx: RequestContext): Promise<Response> {
   return jsonResponse(202, plan);
 }
 
+/**
+ * Runs the cluster-wide invariant checker. `?deep=true` also checks that
+ * every transfer has a matching debit and credit, which reads every entry.
+ * Always 200: the verdict is the `consistent` field of the body.
+ */
+async function getAudit(ctx: RequestContext): Promise<Response> {
+  const deep = ctx.url.searchParams.get("deep") === "true";
+  return jsonResponse(200, await auditCluster(ctx.env, deep));
+}
+
 async function getConfig(ctx: RequestContext): Promise<Response> {
   return jsonResponse(200, await loadConfig(ctx.env));
 }
@@ -90,6 +102,9 @@ export function handleAdmin(
   }
   if (segments[0] === "rebalance") {
     return dispatch(ctx, { POST: postRebalance });
+  }
+  if (segments[0] === "audit") {
+    return dispatch(ctx, { GET: getAudit });
   }
   if (segments[0] === "config") {
     return dispatch(ctx, { GET: getConfig, PUT: putConfig });

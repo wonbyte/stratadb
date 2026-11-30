@@ -61,9 +61,11 @@ import {
   getAccount,
   LEDGER_MIGRATION_STATEMENTS,
   listEntries,
+  listEntryLegs,
   type Account,
   type AccountKind,
   type CreateAccountOutcome,
+  type EntryLegPage,
   type EntryPage,
   type LedgerAudit,
   type TransferOutcome,
@@ -82,7 +84,7 @@ import {
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
-import { slotOf } from "./partition";
+import { hash32, slotOf } from "./partition";
 import { withRetry } from "./retry";
 import {
   exportSlotPage,
@@ -178,6 +180,8 @@ export interface PutResult {
   readonly outcome: PutOutcome;
   /** The key's new version. */
   readonly version: number;
+  /** True when this was a retry of a write that had already been applied. */
+  readonly replayed: boolean;
 }
 
 /** The result of a single-key delete. */
@@ -186,6 +190,8 @@ export interface DeleteResult {
   readonly existed: boolean;
   /** The slot sequence of the delete. */
   readonly snapshot: number;
+  /** True when this was a retry of a delete that had already been applied. */
+  readonly replayed: boolean;
 }
 
 /**
@@ -255,38 +261,60 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Writes one key if `condition` holds. An unconditional put is
-   * idempotent: repeating it leaves the same value.
+   * Writes one key if `condition` holds, at most once per idempotency key.
+   *
+   * Why even a plain put needs a key: a call whose reply is lost is sent
+   * again, and so can arrive twice. A conditional put would then fail its
+   * own condition; an unconditional one would be applied twice, and if
+   * another client wrote in between, the second application would silently
+   * undo that write. With the key, the second arrival finds the stored
+   * result of the first and changes nothing.
    */
   putValue(
     key: string,
     value: string,
     condition: WriteCondition,
+    idempotencyKey: string,
   ): Result<PutResult> {
     return capture(() =>
       // The read of the current version and the write are in one
       // synchronous transaction, so no other request can slip in between.
       this.write(() => {
         const existed = this.currentVersion(key) !== null;
-        const { snapshot } = this.commitOne(key, value, condition);
+        const { snapshot, replayed } = this.commitOne(
+          key,
+          value,
+          condition,
+          idempotencyKey,
+        );
         return {
           outcome: existed ? "updated" : "created",
           version: snapshot,
+          replayed,
         };
       }),
     );
   }
 
   /**
-   * Deletes one key if `condition` holds. Idempotent when unconditional:
-   * deleting a missing key succeeds.
+   * Deletes one key if `condition` holds, at most once per idempotency key
+   * (see {@link putValue}). Deleting a missing key succeeds.
    */
-  deleteValue(key: string, condition: WriteCondition): Result<DeleteResult> {
+  deleteValue(
+    key: string,
+    condition: WriteCondition,
+    idempotencyKey: string,
+  ): Result<DeleteResult> {
     return capture(() =>
       this.write(() => {
         const existed = this.currentVersion(key) !== null;
-        const { snapshot } = this.commitOne(key, null, condition);
-        return { existed, snapshot };
+        const { snapshot, replayed } = this.commitOne(
+          key,
+          null,
+          condition,
+          idempotencyKey,
+        );
+        return { existed, snapshot, replayed };
       }),
     );
   }
@@ -608,6 +636,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return auditLedger(this.sql);
   }
 
+  /** One page of this shard's entries, for the cluster-wide pairing check. */
+  listEntryLegs(
+    after: { readonly accountId: string; readonly version: number } | null,
+  ): EntryLegPage {
+    return listEntryLegs(this.sql, after);
+  }
+
   // ---------------------------------------------------------------------
   // Slot ownership and migration. Called only by the Directory, which
   // drives the transitions in the order documented in slots.ts. Every
@@ -831,6 +866,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     key: string,
     value: string | null,
     condition: WriteCondition,
+    idempotencyKey: string,
   ): KvCommitOutcome {
     const reads: KvRead[] =
       condition.kind === "any"
@@ -846,8 +882,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       {
         reads,
         writes: [{ key, value }],
-        idempotencyKey: null,
-        fingerprint: "",
+        idempotencyKey,
+        // Enough to tell a retry from a key reused for another write. A
+        // cheap synchronous hash, since this runs inside the transaction.
+        fingerprint: [
+          key,
+          condition.kind,
+          condition.kind === "version" ? condition.version : "",
+          value === null ? "delete" : hash32(value),
+        ].join("|"),
       },
       "precondition_failed",
       Date.now(),

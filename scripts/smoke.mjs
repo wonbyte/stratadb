@@ -124,6 +124,23 @@ async function checkShardMap() {
   check(status.map.slots.length === 256, "the shard map must cover 256 slots");
 }
 
+// Read-only: the cluster's own invariant checker must report it sound.
+// The deep check (every transfer paired) is left to the load test, since
+// its cost grows with the size of the ledger.
+async function checkAudit() {
+  const audit = expectStatus(
+    await request("GET", "/admin/audit"),
+    [200],
+    "cluster audit",
+  );
+  check(audit.balanceSum === 0, "all balances must sum to zero");
+  check(
+    audit.doublyOwnedSlots.length === 0,
+    "no slot may be owned by two shards",
+  );
+  check(audit.consistent, "the cluster audit must report consistent");
+}
+
 // Read-only: confirms that a shard is logging changes and shipping them
 // to R2. (Restores are not exercised by the smoke test.)
 async function checkBackups() {
@@ -330,6 +347,7 @@ const steps = [
         ["concurrency control", checkConcurrencyControl],
         ["ledger", checkLedger],
         ["backups", checkBackups],
+        ["audit", checkAudit],
       ]),
 ];
 

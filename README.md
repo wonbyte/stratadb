@@ -5,17 +5,18 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 
 ## Status
 
-| Step | Scope                                              | State   |
-| ---- | -------------------------------------------------- | ------- |
-| 1-2  | Worker, one SQLite shard, key-value API            | done    |
-| 3    | Double-entry ledger, idempotency, migrations       | done    |
-| 4    | CI/CD, authentication, staging and production      | done    |
-| 5    | Sharding, shard map, rebalancing                   | done    |
-| 6    | Cross-shard transactions (two-phase commit)        | done    |
-| 7    | Versions, conditional writes, transactions, MVCC   | done    |
-| 8    | Cached read path, read-your-writes, runtime config | done    |
-| 9    | Change log and snapshots in R2, restore, PITR      | done    |
-| 10+  | Verification, observability and hardening          | pending |
+| Step | Scope                                                            | State   |
+| ---- | ---------------------------------------------------------------- | ------- |
+| 1-2  | Worker, one SQLite shard, key-value API                          | done    |
+| 3    | Double-entry ledger, idempotency, migrations                     | done    |
+| 4    | CI/CD, authentication, staging and production                    | done    |
+| 5    | Sharding, shard map, rebalancing                                 | done    |
+| 6    | Cross-shard transactions (two-phase commit)                      | done    |
+| 7    | Versions, conditional writes, transactions, MVCC                 | done    |
+| 8    | Cached read path, read-your-writes, runtime config               | done    |
+| 9    | Change log and snapshots in R2, restore, PITR                    | done    |
+| 10   | Fault injection, invariant and linearizability checks, load test | done    |
+| 11   | Observability and hardening                                      | pending |
 
 ## Develop
 
@@ -95,6 +96,13 @@ Every route except `GET /health` requires `Authorization: Bearer <API_TOKEN>`.
 | `DELETE /kv/<key>` | 204                     | idempotent: 204 even if missing     |
 
 Keys are at most 512 bytes of UTF-8 and may contain slashes.
+
+Every write is applied **at most once**. A `PUT` or `DELETE` may carry an
+`Idempotency-Key` header; repeating the request with the same key (after a
+timeout or a 503, say) returns the stored result with
+`Idempotent-Replayed: true` instead of writing again. Without the header
+the Worker generates a key per request, which protects its own internal
+retries; a client that retries on its own should send one.
 
 Every value has a **version**, returned as an `ETag`. Writes can be made
 conditional, and a failed condition answers 412 and changes nothing:
@@ -184,12 +192,13 @@ the retry reports what happened.
 
 ### Operations
 
-| Request                 | Success | Notes                                       |
-| ----------------------- | ------- | ------------------------------------------- |
-| `GET /admin/shard-map`  | 200     | the authoritative map and moves in progress |
-| `POST /admin/rebalance` | 202     | body `{ "shardCount": n }`, 1 to 64         |
-| `GET /admin/config`     | 200     | the runtime configuration in use            |
-| `PUT /admin/config`     | 200     | replace the runtime configuration           |
+| Request                 | Success | Notes                                          |
+| ----------------------- | ------- | ---------------------------------------------- |
+| `GET /admin/shard-map`  | 200     | the authoritative map and moves in progress    |
+| `POST /admin/rebalance` | 202     | body `{ "shardCount": n }`, 1 to 64            |
+| `GET /admin/audit`      | 200     | invariant check; `?deep=true` checks transfers |
+| `GET /admin/config`     | 200     | the runtime configuration in use               |
+| `PUT /admin/config`     | 200     | replace the runtime configuration              |
 
 The runtime configuration lives in Workers KV and can be changed without a
 deploy. Changes reach all locations within about a minute.
@@ -289,6 +298,28 @@ Things to know:
 - Platform recovery (`bookmark`, `recover`) does not exist in local
   development and is therefore not covered by the test suite.
 
+## Verification
+
+| What                    | Where                           | Checks                                                         |
+| ----------------------- | ------------------------------- | -------------------------------------------------------------- |
+| Invariant checker       | `GET /admin/audit?deep=true`    | money conserved, every transfer whole, each slot has one owner |
+| Fault injection         | `test/chaos.ts`                 | dropped requests and replies, duplicates, overload, evictions  |
+| Linearizability checker | `test/linearizability.ts`       | concurrent histories of one key against a register model       |
+| Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
+| Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
+
+Run the load test against staging:
+
+```sh
+LOAD_URL=https://stratadb-staging.<subdomain>.workers.dev \
+LOAD_API_TOKEN=<staging token> \
+node scripts/load.mjs --duration=60 --concurrency=32
+```
+
+It exits non-zero if any acknowledged transfer or increment is missing or
+doubled, if the cluster audit is not consistent, or if more than 1% of
+requests failed.
+
 ## Layout
 
 | File                         | Purpose                                             |
@@ -311,6 +342,8 @@ Things to know:
 | `src/changelog.ts`           | Trigger-based change log, replay, digests           |
 | `src/backup.ts`              | Log shipping, snapshots and restore with R2         |
 | `src/routes-backup.ts`       | Backup and restore operator routes                  |
+| `src/audit.ts`               | Cluster-wide invariant checker                      |
+| `scripts/load.mjs`           | Load test with invariant verification               |
 | `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
 | `src/holds.ts`               | Participant side: prepare, commit, abort            |
 | `src/retry.ts`               | The one retry policy (backoff, jitter, no overload) |

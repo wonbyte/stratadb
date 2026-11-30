@@ -142,13 +142,23 @@ describe("slot move protocol", () => {
 
     const pages = await moveSlot(source, target, SLOT, 2);
 
-    // 2 full pages and a partial one of key versions, then a final page
-    // that found the remaining tables empty.
+    // 2 full pages and a partial one of key versions, then the same again
+    // for the idempotency records of those writes.
     expect(pages.map((page) => page.kv.length)).toEqual([
       EXPORT_PAGE_ROWS,
       EXPORT_PAGE_ROWS,
       30,
       0,
+      0,
+      0,
+    ]);
+    expect(pages.map((page) => page.commits.length)).toEqual([
+      0,
+      0,
+      0,
+      EXPORT_PAGE_ROWS,
+      EXPORT_PAGE_ROWS,
+      30,
     ]);
     // The first page carries the slot's sequence state: one commit per key.
     expect(pages[0]?.meta).toEqual({ seq: keys.length, snapshotFloor: 0 });

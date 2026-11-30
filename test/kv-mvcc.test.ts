@@ -14,6 +14,7 @@ import {
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
 import {
+  autoKey,
   freshShard,
   keysInSlot,
   moveSlot,
@@ -59,7 +60,8 @@ async function put(
   key: string,
   value: string,
 ): Promise<number> {
-  return valueOf(await shard.putValue(key, value, { kind: "any" })).version;
+  return valueOf(await shard.putValue(key, value, { kind: "any" }, autoKey()))
+    .version;
 }
 
 describe("versions", () => {
@@ -87,16 +89,21 @@ describe("versions", () => {
   it("never reuses a version after delete and re-create", async () => {
     const shard = await freshShard();
     const first = await put(shard, "k", "one");
-    valueOf(await shard.deleteValue("k", { kind: "any" }));
+    valueOf(await shard.deleteValue("k", { kind: "any" }, autoKey()));
     expect((await read(shard, "k")).version).toBeNull();
     const recreated = await put(shard, "k", "one");
     // The same value, but a client holding the old version must not be
     // able to mistake the new key for the one it read.
     expect(recreated).toBeGreaterThan(first);
-    const stale = await shard.putValue("k", "x", {
-      kind: "version",
-      version: first,
-    });
+    const stale = await shard.putValue(
+      "k",
+      "x",
+      {
+        kind: "version",
+        version: first,
+      },
+      unique("write"),
+    );
     expect(codeOf(stale)).toBe("precondition_failed");
   });
 
@@ -114,9 +121,19 @@ describe("versions", () => {
 describe("conditional writes", () => {
   it("creates only when absent", async () => {
     const shard = await freshShard();
-    const created = await shard.putValue("k", "one", { kind: "absent" });
+    const created = await shard.putValue(
+      "k",
+      "one",
+      { kind: "absent" },
+      unique("write"),
+    );
     expect(valueOf(created).outcome).toBe("created");
-    const again = await shard.putValue("k", "two", { kind: "absent" });
+    const again = await shard.putValue(
+      "k",
+      "two",
+      { kind: "absent" },
+      unique("write"),
+    );
     expect(codeOf(again)).toBe("precondition_failed");
     expect((await read(shard, "k")).value).toBe("one");
   });
@@ -124,23 +141,38 @@ describe("conditional writes", () => {
   it("writes only when the version still matches", async () => {
     const shard = await freshShard();
     const version = await put(shard, "k", "one");
-    const ok = await shard.putValue("k", "two", { kind: "version", version });
+    const ok = await shard.putValue(
+      "k",
+      "two",
+      { kind: "version", version },
+      unique("write"),
+    );
     expect(valueOf(ok).outcome).toBe("updated");
     // The same condition again is now stale.
-    const stale = await shard.putValue("k", "three", {
-      kind: "version",
-      version,
-    });
+    const stale = await shard.putValue(
+      "k",
+      "three",
+      {
+        kind: "version",
+        version,
+      },
+      unique("write"),
+    );
     expect(codeOf(stale)).toBe("precondition_failed");
     expect((await read(shard, "k")).value).toBe("two");
   });
 
   it("refuses a version condition on an absent key", async () => {
     const shard = await freshShard();
-    const result = await shard.putValue("k", "v", {
-      kind: "version",
-      version: 1,
-    });
+    const result = await shard.putValue(
+      "k",
+      "v",
+      {
+        kind: "version",
+        version: 1,
+      },
+      unique("write"),
+    );
     expect(codeOf(result)).toBe("precondition_failed");
     expect((await read(shard, "k")).value).toBeNull();
   });
@@ -149,16 +181,70 @@ describe("conditional writes", () => {
     const shard = await freshShard();
     const version = await put(shard, "k", "one");
     await put(shard, "k", "two");
-    const stale = await shard.deleteValue("k", { kind: "version", version });
+    const stale = await shard.deleteValue(
+      "k",
+      { kind: "version", version },
+      unique("write"),
+    );
     expect(codeOf(stale)).toBe("precondition_failed");
     expect((await read(shard, "k")).value).toBe("two");
     const current = (await read(shard, "k")).version as number;
     expect(
       valueOf(
-        await shard.deleteValue("k", { kind: "version", version: current }),
+        await shard.deleteValue(
+          "k",
+          { kind: "version", version: current },
+          unique("write"),
+        ),
       ).existed,
     ).toBe(true);
     expect((await read(shard, "k")).value).toBeNull();
+  });
+});
+
+describe("duplicate delivery of a single-key write", () => {
+  it("applies a put once, however often it arrives", async () => {
+    const shard = await freshShard();
+    const key = autoKey();
+    const first = valueOf(
+      await shard.putValue("k", "v1", { kind: "any" }, key),
+    );
+    const second = valueOf(
+      await shard.putValue("k", "v1", { kind: "any" }, key),
+    );
+    expect(first.replayed).toBe(false);
+    expect(second).toMatchObject({ version: first.version, replayed: true });
+  });
+
+  it("does not let a late duplicate undo a newer write", async () => {
+    const shard = await freshShard();
+    const key = autoKey();
+    valueOf(await shard.putValue("k", "mine", { kind: "any" }, key));
+    // Another client writes after that...
+    await put(shard, "k", "theirs");
+    // ...and then the first write is delivered a second time (its reply
+    // was lost and it was retried). Applied again, it would silently
+    // overwrite the newer value.
+    valueOf(await shard.putValue("k", "mine", { kind: "any" }, key));
+    expect((await read(shard, "k")).value).toBe("theirs");
+  });
+
+  it("does not let a late duplicate of a delete remove a re-created key", async () => {
+    const shard = await freshShard();
+    await put(shard, "k", "old");
+    const key = autoKey();
+    valueOf(await shard.deleteValue("k", { kind: "any" }, key));
+    await put(shard, "k", "new");
+    valueOf(await shard.deleteValue("k", { kind: "any" }, key));
+    expect((await read(shard, "k")).value).toBe("new");
+  });
+
+  it("rejects a key reused for a different write", async () => {
+    const shard = await freshShard();
+    const key = autoKey();
+    valueOf(await shard.putValue("k", "one", { kind: "any" }, key));
+    const reused = await shard.putValue("k", "two", { kind: "any" }, key);
+    expect(codeOf(reused)).toBe("idempotency_conflict");
   });
 });
 
@@ -179,6 +265,7 @@ describe("lost update", () => {
         seen.version === null
           ? { kind: "absent" }
           : { kind: "version", version: seen.version },
+        unique("write"),
       );
       if (result.ok) {
         return attempt;
@@ -203,8 +290,18 @@ describe("lost update", () => {
     const version = await put(shard, "counter", "0");
     // Two clients both read version `version`, both try to write "1".
     const results = await Promise.all([
-      shard.putValue("counter", "1", { kind: "version", version }),
-      shard.putValue("counter", "1", { kind: "version", version }),
+      shard.putValue(
+        "counter",
+        "1",
+        { kind: "version", version },
+        unique("write"),
+      ),
+      shard.putValue(
+        "counter",
+        "1",
+        { kind: "version", version },
+        unique("write"),
+      ),
     ]);
     expect(results.map(codeOf).sort()).toEqual(["ok", "precondition_failed"]);
   });
@@ -311,7 +408,7 @@ describe("write skew", () => {
     ).toBe("transaction_conflict");
 
     // Read alice at her version, then she is deleted.
-    valueOf(await shard.deleteValue(ALICE, { kind: "any" }));
+    valueOf(await shard.deleteValue(ALICE, { kind: "any" }, autoKey()));
     expect(
       codeOf(
         await shard.commitKeys(
@@ -508,7 +605,7 @@ describe("snapshot reads", () => {
       ),
     ).snapshot;
     await put(shard, "{s}:a", "a2");
-    valueOf(await shard.deleteValue("{s}:b", { kind: "any" }));
+    valueOf(await shard.deleteValue("{s}:b", { kind: "any" }, autoKey()));
     await put(shard, "{s}:c", "c1");
 
     const then = valueOf(
@@ -667,7 +764,7 @@ describe("garbage collection of old versions", () => {
   it("removes the tombstone of a key deleted long ago", async () => {
     const shard = await freshShard();
     await put(shard, "{g}:a", "v1");
-    valueOf(await shard.deleteValue("{g}:a", { kind: "any" }));
+    valueOf(await shard.deleteValue("{g}:a", { kind: "any" }, autoKey()));
     await ageEverything(shard);
     await put(shard, "{g}:other", "x");
     // Only the unrelated key remains; the deleted key left no rows behind.
@@ -715,10 +812,15 @@ describe("history and a slot move", () => {
     // A condition on the pre-move version is correctly stale.
     expect(
       codeOf(
-        await target.putValue("{m}:a", "x", {
-          kind: "version",
-          version: committed.snapshot,
-        }),
+        await target.putValue(
+          "{m}:a",
+          "x",
+          {
+            kind: "version",
+            version: committed.snapshot,
+          },
+          unique("write"),
+        ),
       ),
     ).toBe("precondition_failed");
   });

@@ -72,6 +72,7 @@ describe("bearer authentication", () => {
       ["/admin/shards/shard-0/snapshot", { method: "POST" }],
       ["/admin/shards/shard-9/restore", { method: "POST", body: "{}" }],
       ["/admin/shards/shard-0/recover", { method: "POST", body: "{}" }],
+      ["/admin/audit", { method: "GET" }],
       ["/admin/config", { method: "GET" }],
       ["/admin/config", { method: "PUT", body: "{}" }],
       ["/admin/shard-map", { method: "GET" }],

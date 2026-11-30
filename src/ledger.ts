@@ -630,3 +630,61 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     consistent,
   };
 }
+
+/** One entry reduced to what a cross-shard pairing check needs. */
+export interface EntryLeg {
+  readonly transferId: string;
+  /** Signed amount: negative for the debit leg. */
+  readonly amount: number;
+}
+
+/** A page of entry legs, in (account, version) order. */
+export interface EntryLegPage {
+  readonly legs: readonly EntryLeg[];
+  /** Pass back to continue; null when the shard has no more entries. */
+  readonly next: {
+    readonly accountId: string;
+    readonly version: number;
+  } | null;
+}
+
+/** Most entry legs one audit page returns. */
+export const MAX_LEG_PAGE_SIZE = 1_000;
+
+/**
+ * Lists the entries of ALL accounts on this shard, a page at a time, for
+ * the cluster-wide check that every transfer has exactly one debit and one
+ * credit that cancel out. Read-only and, like the audit, not gated on slot
+ * ownership.
+ */
+export function listEntryLegs(
+  sql: SqlStorage,
+  after: { readonly accountId: string; readonly version: number } | null,
+): EntryLegPage {
+  const rows = sql
+    .exec<{
+      account_id: string;
+      version: number;
+      transfer_id: string;
+      amount: number;
+    }>(
+      `SELECT account_id, version, transfer_id, amount FROM entries
+       WHERE (account_id, version) > (?, ?)
+       ORDER BY account_id, version LIMIT ?`,
+      after?.accountId ?? "",
+      after?.version ?? 0,
+      MAX_LEG_PAGE_SIZE,
+    )
+    .toArray();
+  const last = rows.at(-1);
+  return {
+    legs: rows.map((row) => ({
+      transferId: row.transfer_id,
+      amount: row.amount,
+    })),
+    next:
+      rows.length < MAX_LEG_PAGE_SIZE || last === undefined
+        ? null
+        : { accountId: last.account_id, version: last.version },
+  };
+}

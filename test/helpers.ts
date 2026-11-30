@@ -136,6 +136,14 @@ export function seededRandom(seed: number): () => number {
  * that are not about versions do not have to mention them.
  */
 
+/**
+ * Returns a fresh idempotency key of the kind the Worker generates for a
+ * write that came without one.
+ */
+export function autoKey(): string {
+  return unique("auto:test");
+}
+
 /** Reads the current value of a key; null when it does not exist. */
 export async function get(
   shard: DurableObjectStub<Shard>,
@@ -151,7 +159,7 @@ export async function put(
   key: string,
   value: string,
 ): Promise<Result<PutOutcome>> {
-  const result = await shard.putValue(key, value, { kind: "any" });
+  const result = await shard.putValue(key, value, { kind: "any" }, autoKey());
   return result.ok ? { ok: true, value: result.value.outcome } : result;
 }
 
@@ -160,7 +168,7 @@ export async function del(
   shard: DurableObjectStub<Shard>,
   key: string,
 ): Promise<Result<boolean>> {
-  const result = await shard.deleteValue(key, { kind: "any" });
+  const result = await shard.deleteValue(key, { kind: "any" }, autoKey());
   return result.ok ? { ok: true, value: result.value.existed } : result;
 }
 

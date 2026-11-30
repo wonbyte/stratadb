@@ -45,6 +45,21 @@ export function routingKey(key: string): string {
 }
 
 /**
+ * FNV-1a over the UTF-8 bytes of `text`, as an unsigned 32-bit integer.
+ * Not cryptographic; used to spread keys over slots and to fingerprint
+ * requests cheaply inside synchronous code.
+ */
+export function hash32(text: string): number {
+  let hash = FNV_OFFSET_BASIS;
+  for (const byte of encoder.encode(text)) {
+    hash ^= byte;
+    // Math.imul keeps the multiplication in 32 bits; >>> 0 makes it unsigned.
+    hash = Math.imul(hash, FNV_PRIME) >>> 0;
+  }
+  return hash;
+}
+
+/**
  * Returns the slot of a key or account id.
  *
  * Uses FNV-1a over the UTF-8 bytes: synchronous (so a shard can re-check
@@ -52,17 +67,12 @@ export function routingKey(key: string): string {
  * and in every Durable Object. It is not a cryptographic hash, and does not
  * need to be: it only spreads keys.
  *
- * THIS FUNCTION (and `routingKey`) MUST NEVER CHANGE once data exists. It
- * decides where data lives, so any change would make existing data
- * unreachable.
+ * THIS FUNCTION (and `routingKey`, and `hash32`) MUST NEVER CHANGE once
+ * data exists. It decides where data lives, so any change would make
+ * existing data unreachable.
  */
 export function slotOf(text: string): number {
-  let hash = FNV_OFFSET_BASIS;
-  for (const byte of encoder.encode(routingKey(text))) {
-    hash ^= byte;
-    // Math.imul keeps the multiplication in 32 bits; >>> 0 makes it unsigned.
-    hash = Math.imul(hash, FNV_PRIME) >>> 0;
-  }
+  const hash = hash32(routingKey(text));
   // Fold the high bits into the low bits before reducing: the low bits of
   // FNV alone are its weakest.
   return ((hash ^ (hash >>> 16)) >>> 0) % SLOT_COUNT;

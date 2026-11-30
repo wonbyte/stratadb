@@ -23,7 +23,14 @@ import {
   shardStub,
   status,
 } from "./cluster";
-import { call, callJson, freshShard, unassignedShard, unique } from "./helpers";
+import {
+  autoKey,
+  call,
+  callJson,
+  freshShard,
+  unassignedShard,
+  unique,
+} from "./helpers";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -71,10 +78,19 @@ let transferCounter = 0;
 async function writeMixedData(shard: ShardStub, round: string): Promise<void> {
   const any = { kind: "any" } as const;
   for (let index = 0; index < 12; index++) {
-    valueOf(await shard.putValue(`${round}-key-${index}`, `v${index}`, any));
+    valueOf(
+      await shard.putValue(
+        `${round}-key-${index}`,
+        `v${index}`,
+        any,
+        autoKey(),
+      ),
+    );
   }
-  valueOf(await shard.putValue(`${round}-key-0`, "overwritten", any));
-  valueOf(await shard.deleteValue(`${round}-key-1`, any));
+  valueOf(
+    await shard.putValue(`${round}-key-0`, "overwritten", any, autoKey()),
+  );
+  valueOf(await shard.deleteValue(`${round}-key-1`, any, autoKey()));
   valueOf(
     await shard.commitKeys(
       {
@@ -204,10 +220,10 @@ describe("change capture", () => {
   it("logs each change with the next LSN, in the same transaction", async () => {
     const shard = await freshShard();
     const before = (await shard.backupStatus()).currentLsn;
-    valueOf(await shard.putValue("k", "v", { kind: "any" }));
+    valueOf(await shard.putValue("k", "v", { kind: "any" }, autoKey()));
     const after = (await shard.backupStatus()).currentLsn;
-    // One key version plus the slot's sequence row.
-    expect(after).toBe(before + 2);
+    // One key version, the slot's sequence row, and the idempotency record.
+    expect(after).toBe(before + 3);
   });
 
   it("logs nothing for a transaction that rolled back", async () => {
@@ -275,7 +291,7 @@ describe("log shipping", () => {
 
   it("arms the alarm on a write, so shipping needs no other trigger", async () => {
     const shard = await freshShard();
-    valueOf(await shard.putValue("k", "v", { kind: "any" }));
+    valueOf(await shard.putValue("k", "v", { kind: "any" }, autoKey()));
     const alarm = await runInDurableObject(shard, (_instance: Shard, state) =>
       state.storage.getAlarm(),
     );
@@ -347,13 +363,23 @@ describe("rebuilding a shard from R2 alone", () => {
       const meddling: R2Bucket = Object.create(env.BACKUPS) as R2Bucket;
       meddling.put = (async (key: string, value: string) => {
         writesDuringSnapshot += 1;
-        instance.putValue(`during-${writesDuringSnapshot}`, "x", {
-          kind: "any",
-        });
-        instance.deleteValue("r1-key-2", { kind: "any" });
-        instance.putValue("r1-key-3", `changed-${writesDuringSnapshot}`, {
-          kind: "any",
-        });
+        instance.putValue(
+          `during-${writesDuringSnapshot}`,
+          "x",
+          {
+            kind: "any",
+          },
+          autoKey(),
+        );
+        instance.deleteValue("r1-key-2", { kind: "any" }, autoKey());
+        instance.putValue(
+          "r1-key-3",
+          `changed-${writesDuringSnapshot}`,
+          {
+            kind: "any",
+          },
+          autoKey(),
+        );
         return env.BACKUPS.put(key, value);
       }) as R2Bucket["put"];
       await writeSnapshot(meddling, name, state.storage.sql);
@@ -392,7 +418,9 @@ describe("rebuilding a shard from R2 alone", () => {
   it("refuses a backup with a hole in the log", async () => {
     const shard = await freshShard();
     for (let batch = 0; batch < 3; batch++) {
-      valueOf(await shard.putValue(`k${batch}`, "v", { kind: "any" }));
+      valueOf(
+        await shard.putValue(`k${batch}`, "v", { kind: "any" }, autoKey()),
+      );
       await shard.flushLog();
     }
     const name = await nameOf(shard);
@@ -439,7 +467,7 @@ describe("point-in-time restore", () => {
     const digestThen = await shard.digest();
 
     await writeMixedData(shard, "r2");
-    valueOf(await shard.deleteValue("r1-key-5", { kind: "any" }));
+    valueOf(await shard.deleteValue("r1-key-5", { kind: "any" }, autoKey()));
     await shard.flushLog();
 
     const copy = await rebuild(shard, { lsn: then });
@@ -719,7 +747,12 @@ async function writeMixedDataInSlots(shard: ShardStub): Promise<void> {
   const any = { kind: "any" } as const;
   let written = 0;
   for (let index = 0; written < 10; index++) {
-    const result = await shard.putValue(`routed-${index}`, `v${index}`, any);
+    const result = await shard.putValue(
+      `routed-${index}`,
+      `v${index}`,
+      any,
+      autoKey(),
+    );
     if (result.ok) {
       written += 1;
     }
