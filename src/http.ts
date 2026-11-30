@@ -46,7 +46,10 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   insufficient_funds: 422,
   balance_limit_exceeded: 422,
   idempotency_conflict: 409,
-  cross_shard_unsupported: 501,
+  // Reaches a client only if a transfer is retried while its first attempt
+  // is still being decided and cannot be joined; retrying later resolves it.
+  transfer_in_progress: 503,
+  transfer_not_prepared: 500,
   rebalance_in_progress: 409,
   // The next three are routing-internal. The Worker normally resolves them
   // by refreshing its map and retrying; they only reach a client when that

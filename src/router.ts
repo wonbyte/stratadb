@@ -95,17 +95,20 @@ async function hintedMap(source: MapSource): Promise<ShardMap> {
   return remember(hint ?? (await source.readAuthoritative()));
 }
 
-/** Returns the one shard that owns all of `keys` according to `map`. */
-function commonOwner(map: ShardMap, keys: readonly string[]): string {
+/**
+ * Returned by {@link callSharedOwner} when the keys do not all live on one
+ * shard, so no single shard can serve the request.
+ */
+export const NOT_COLOCATED = Symbol("not colocated");
+
+/**
+ * Returns the one shard that owns all of `keys` according to `map`, or null
+ * when they are spread over several shards.
+ */
+function sharedOwner(map: ShardMap, keys: readonly string[]): string | null {
   const owners = new Set(keys.map((key) => ownerOfSlot(map, slotOf(key))));
   const [owner, ...others] = owners;
-  if (owner === undefined || others.length > 0) {
-    throw new DomainError(
-      "cross_shard_unsupported",
-      "the accounts live on different shards; cross-shard transfers are not supported yet",
-    );
-  }
-  return owner;
+  return owner === undefined || others.length > 0 ? null : owner;
 }
 
 /** Options for {@link callOwner}; the defaults are right outside tests. */
@@ -116,8 +119,9 @@ export interface RoutingOptions {
 }
 
 /**
- * Calls an IDEMPOTENT method on the shard that owns `keys` and unwraps its
- * Result.
+ * Calls an IDEMPOTENT method on the shard that owns ALL of `keys`, and
+ * unwraps its Result. Returns {@link NOT_COLOCATED} without calling
+ * anything when the keys live on different shards.
  *
  * `call` gets a brand-new stub on every attempt (a stub may be broken after
  * an exception). Infrastructure failures go through the shared retry policy.
@@ -132,12 +136,12 @@ export interface RoutingOptions {
  *   slot was still not reachable after {@link MAX_ROUTING_ATTEMPTS}.
  * @throws OverloadedError, RetriesExhaustedError for infrastructure faults.
  */
-export async function callOwner<T>(
+export async function callSharedOwner<T>(
   env: Cloudflare.Env,
   keys: readonly string[],
   call: (shard: DurableObjectStub<Shard>) => Promise<Result<T>>,
   options: RoutingOptions = {},
-): Promise<T> {
+): Promise<T | typeof NOT_COLOCATED> {
   const source = options.source ?? mapSourceFor(env);
   const sleep = options.sleep ?? DEFAULT_RETRY_POLICY.sleep;
 
@@ -146,7 +150,10 @@ export async function callOwner<T>(
       attempt === 1
         ? await hintedMap(source)
         : remember(await source.readAuthoritative());
-    const shardName = commonOwner(map, keys);
+    const shardName = sharedOwner(map, keys);
+    if (shardName === null) {
+      return NOT_COLOCATED;
+    }
     const result = await withRetry(() => call(env.SHARD.getByName(shardName)));
     if (result.ok) {
       return result.value;
@@ -161,4 +168,22 @@ export async function callOwner<T>(
     "unavailable",
     "the data is being moved between shards; retry shortly",
   );
+}
+
+/**
+ * Calls an IDEMPOTENT method on the shard that owns `key` and unwraps its
+ * Result. See {@link callSharedOwner} for retries and errors.
+ */
+export async function callOwner<T>(
+  env: Cloudflare.Env,
+  keys: readonly [string],
+  call: (shard: DurableObjectStub<Shard>) => Promise<Result<T>>,
+  options: RoutingOptions = {},
+): Promise<T> {
+  const value = await callSharedOwner(env, keys, call, options);
+  if (value === NOT_COLOCATED) {
+    // Unreachable: one key always has exactly one owner.
+    throw new Error("a single key cannot span shards");
+  }
+  return value;
 }

@@ -135,6 +135,8 @@ export interface LedgerAudit {
   readonly mismatchedAccounts: number;
   /** User accounts below zero. */
   readonly overdrawnUserAccounts: number;
+  /** Prepared cross-shard legs awaiting a decision. Zero when quiescent. */
+  readonly pendingHolds: number;
   /** True when every local check passes. */
   readonly consistent: boolean;
 }
@@ -219,7 +221,11 @@ function findAccount(sql: SqlStorage, accountId: string): Account | null {
   return row === undefined ? null : toAccount(row);
 }
 
-function requireAccount(sql: SqlStorage, accountId: string): Account {
+/**
+ * Reads an account that must exist.
+ * @throws DomainError `account_not_found`.
+ */
+export function requireAccount(sql: SqlStorage, accountId: string): Account {
   const account = findAccount(sql, accountId);
   if (account === null) {
     throw new DomainError(
@@ -231,7 +237,7 @@ function requireAccount(sql: SqlStorage, accountId: string): Account {
 }
 
 /** Finds the entry a transfer left in one account's history, or null. */
-function findEntry(
+export function findEntry(
   sql: SqlStorage,
   accountId: string,
   transferId: string,
@@ -251,7 +257,7 @@ function findEntry(
  * Validates an account id and checks that this shard owns its slot.
  * @throws DomainError `invalid_request`, `stale_map`, `slot_migrating`.
  */
-function ownedAccountSlot(sql: SqlStorage, accountId: string): number {
+export function ownedAccountSlot(sql: SqlStorage, accountId: string): number {
   validateId(accountId, "accountId");
   const slot = slotOf(accountId);
   requireOwned(sql, slot);
@@ -350,22 +356,88 @@ function isReplay(sql: SqlStorage, request: TransferRequest): boolean {
   return true;
 }
 
-/** Rejects a transfer that would overdraw or overflow either account. */
-function assertBalancesAllowed(
-  from: Account,
-  to: Account,
+/**
+ * Funds reserved on an account by cross-shard transfers that are prepared
+ * but not yet decided (see holds.ts). Both numbers are positive totals.
+ */
+export interface HeldTotals {
+  /** Money promised to leave the account. */
+  readonly debits: number;
+  /** Money promised to arrive in the account. */
+  readonly credits: number;
+}
+
+/** Sums the holds on an account. */
+export function heldTotals(sql: SqlStorage, accountId: string): HeldTotals {
+  return sql
+    .exec<{ debits: number; credits: number }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN amount < 0 THEN -amount END), 0) AS debits,
+         COALESCE(SUM(CASE WHEN amount > 0 THEN amount END), 0) AS credits
+       FROM holds WHERE account_id = ?`,
+      accountId,
+    )
+    .one();
+}
+
+/** Whether a prepared, undecided leg of `transferId` exists on the account. */
+export function hasHold(
+  sql: SqlStorage,
+  accountId: string,
+  transferId: string,
+): boolean {
+  return (
+    sql
+      .exec(
+        "SELECT 1 FROM holds WHERE account_id = ? AND transfer_id = ?",
+        accountId,
+        transferId,
+      )
+      .toArray().length > 0
+  );
+}
+
+/**
+ * Rejects taking `amount` out of an account.
+ *
+ * Held debits count as already spent: a prepared transfer has been promised
+ * that money, and the promise must hold whatever happens in between. Held
+ * credits do NOT count as available: they may still be aborted.
+ *
+ * @throws DomainError `insufficient_funds`, `balance_limit_exceeded`.
+ */
+export function assertCanDebit(
+  account: Account,
   amount: number,
+  held: HeldTotals,
 ): void {
-  if (from.kind === "user" && from.balance < amount) {
+  const available = account.balance - held.debits;
+  if (account.kind === "user" && available < amount) {
     throw new DomainError(
       "insufficient_funds",
-      `account ${from.accountId} has insufficient funds`,
+      `account ${account.accountId} has insufficient funds`,
     );
   }
-  if (
-    from.balance - amount < -MAX_BALANCE_MINOR ||
-    to.balance + amount > MAX_BALANCE_MINOR
-  ) {
+  if (available - amount < -MAX_BALANCE_MINOR) {
+    throw new DomainError(
+      "balance_limit_exceeded",
+      `transfer would move a balance beyond ${MAX_BALANCE_MINOR} minor units`,
+    );
+  }
+}
+
+/**
+ * Rejects putting `amount` into an account when that could push the balance
+ * past the cap. Held credits count, so prepared transfers can always commit.
+ *
+ * @throws DomainError `balance_limit_exceeded`.
+ */
+export function assertCanCredit(
+  account: Account,
+  amount: number,
+  held: HeldTotals,
+): void {
+  if (account.balance + held.credits + amount > MAX_BALANCE_MINOR) {
     throw new DomainError(
       "balance_limit_exceeded",
       `transfer would move a balance beyond ${MAX_BALANCE_MINOR} minor units`,
@@ -374,7 +446,7 @@ function assertBalancesAllowed(
 }
 
 /** Sets a new balance, bumps the version and appends the history entry. */
-function postEntry(
+export function postEntry(
   sql: SqlStorage,
   account: Account,
   slot: number,
@@ -417,8 +489,8 @@ function postEntry(
  *
  * @throws DomainError `invalid_request`, `account_not_found`,
  *   `insufficient_funds`, `balance_limit_exceeded`, `idempotency_conflict`,
- *   and `stale_map` or `slot_migrating` if either account's slot is not
- *   owned by this shard.
+ *   `transfer_in_progress`, and `stale_map` or `slot_migrating` if either
+ *   account's slot is not owned by this shard.
  */
 export function applyTransfer(
   sql: SqlStorage,
@@ -428,15 +500,29 @@ export function applyTransfer(
   const fromSlot = ownedAccountSlot(sql, request.fromAccount);
   const toSlot = ownedAccountSlot(sql, request.toAccount);
 
+  const { transferId, amount } = request;
+
+  // The same transfer is in flight through the coordinator (the accounts
+  // were on different shards when it started). Applying it here as well
+  // would race the coordinator's decision, so this path steps aside.
+  if (
+    hasHold(sql, request.fromAccount, transferId) ||
+    hasHold(sql, request.toAccount, transferId)
+  ) {
+    throw new DomainError(
+      "transfer_in_progress",
+      `transfer ${transferId} is being processed`,
+    );
+  }
   if (isReplay(sql, request)) {
     return { transfer: request, replayed: true };
   }
 
   const from = requireAccount(sql, request.fromAccount);
   const to = requireAccount(sql, request.toAccount);
-  assertBalancesAllowed(from, to, request.amount);
+  assertCanDebit(from, amount, heldTotals(sql, from.accountId));
+  assertCanCredit(to, amount, heldTotals(sql, to.accountId));
 
-  const { transferId, amount } = request;
   postEntry(sql, from, fromSlot, transferId, to.accountId, -amount);
   postEntry(sql, to, toSlot, transferId, from.accountId, amount);
   return { transfer: request, replayed: false };
@@ -528,6 +614,7 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     sql,
     "SELECT COUNT(*) AS n FROM accounts WHERE kind = 'user' AND balance < 0",
   );
+  const pendingHolds = count(sql, "SELECT COUNT(*) AS n FROM holds");
   const consistent =
     balanceSum === entrySum &&
     mismatchedAccounts === 0 &&
@@ -539,6 +626,7 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     entrySum,
     mismatchedAccounts,
     overdrawnUserAccounts,
+    pendingHolds,
     consistent,
   };
 }

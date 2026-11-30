@@ -22,6 +22,7 @@ import { handleKv } from "./routes-kv";
 import { handleLedger } from "./routes-ledger";
 
 // Durable Object classes must be exported from the Worker's entry module.
+export { Coordinator } from "./coordinator";
 export { Directory } from "./directory";
 export { Shard } from "./shard";
 

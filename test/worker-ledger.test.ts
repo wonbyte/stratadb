@@ -17,9 +17,9 @@ import {
  * account ids, and audits (which cover whole shards) only assert facts that
  * hold no matter what other tests did.
  *
- * Transfers between accounts on different shards are not supported until
- * the cross-shard transaction step, so tests that move money place their
- * accounts on one shard with `uniqueOnShard`.
+ * Most tests here place their accounts on one shard with `uniqueOnShard`,
+ * to exercise the single-shard path; coordinator.test.ts covers transfers
+ * that span shards.
  */
 
 /** The shard the money-moving tests in this file use. */
@@ -234,15 +234,16 @@ describe("transfers over HTTP", () => {
     expect(await errorCode(response)).toBe("account_not_found");
   });
 
-  it("answers 501 for accounts on different shards, moving nothing", async () => {
+  it("commits a transfer between accounts on different shards", async () => {
     const { users } = await openAccounts(1, 100);
     const [alice] = users as [string];
     const elsewhere = uniqueOnShard("user", "shard-2");
     await (await createAccount(elsewhere)).body?.cancel();
     const response = await postTransfer(unique("pay"), alice, elsewhere, 10);
-    expect(response.status).toBe(501);
-    expect(await errorCode(response)).toBe("cross_shard_unsupported");
-    expect((await readAccount(alice)).balance).toBe(100);
+    expect(response.status).toBe(201);
+    await response.body?.cancel();
+    expect((await readAccount(alice)).balance).toBe(90);
+    expect((await readAccount(elsewhere)).balance).toBe(10);
   });
 
   it("no longer exposes transfers by id", async () => {

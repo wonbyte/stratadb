@@ -17,7 +17,8 @@
   "durable_objects": {
     "bindings": [
       { "name": "SHARD", "class_name": "Shard" },
-      { "name": "DIRECTORY", "class_name": "Directory" }
+      { "name": "DIRECTORY", "class_name": "Directory" },
+      { "name": "COORDINATOR", "class_name": "Coordinator" }
     ]
   },
   // The shard map is published here as a routing hint. No `id`: Wrangler
@@ -31,7 +32,8 @@
   // changed this block.
   "exports": {
     "Shard": { "type": "durable-object", "storage": "sqlite" },
-    "Directory": { "type": "durable-object", "storage": "sqlite" }
+    "Directory": { "type": "durable-object", "storage": "sqlite" },
+    "Coordinator": { "type": "durable-object", "storage": "sqlite" }
   },
   // Secrets the Worker cannot run without. Values are never stored here:
   // locally they come from .dev.vars, in deployments from Wrangler secrets.
@@ -46,7 +48,8 @@
       "durable_objects": {
         "bindings": [
           { "name": "SHARD", "class_name": "Shard" },
-          { "name": "DIRECTORY", "class_name": "Directory" }
+          { "name": "DIRECTORY", "class_name": "Directory" },
+          { "name": "COORDINATOR", "class_name": "Coordinator" }
         ]
       },
       "kv_namespaces": [{ "binding": "SHARD_MAP" }],
@@ -59,7 +62,8 @@
       "durable_objects": {
         "bindings": [
           { "name": "SHARD", "class_name": "Shard" },
-          { "name": "DIRECTORY", "class_name": "Directory" }
+          { "name": "DIRECTORY", "class_name": "Directory" },
+          { "name": "COORDINATOR", "class_name": "Coordinator" }
         ]
       },
       "kv_namespaces": [{ "binding": "SHARD_MAP" }],

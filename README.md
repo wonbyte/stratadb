@@ -11,7 +11,8 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 | 3    | Double-entry ledger, idempotency, migrations  | done    |
 | 4    | CI/CD, authentication, staging and production | done    |
 | 5    | Sharding, shard map, rebalancing              | done    |
-| 6+   | Cross-shard transactions, MVCC, and more      | pending |
+| 6    | Cross-shard transactions (two-phase commit)   | done    |
+| 7+   | MVCC, read path, durability, verification     | pending |
 
 ## Develop
 
@@ -114,8 +115,13 @@ parameters is a 409. A transfer id is unique per account: the record of a
 transfer lives in the two accounts' histories, so it moves with them when
 data is rebalanced.
 
-A transfer between accounts on different shards answers 501 until
-cross-shard transactions (step 6) are in place.
+Failed transfers are not remembered: a transfer that was refused (for
+example for insufficient funds) changed nothing, so the same key may be
+sent again later.
+
+A 503 on a transfer means its outcome is unknown to the caller. Retry with
+the same key: the transfer is completed in the background either way, and
+the retry reports what happened.
 
 ### Operations
 
@@ -148,6 +154,33 @@ requests for it wait briefly and otherwise answer 503 with `Retry-After`.
 Each step is persisted before it is acted on and is idempotent, and the
 Directory's alarm resumes unfinished moves after any crash or eviction.
 
+## Cross-shard transfers
+
+When both accounts live on one shard, a transfer is a single local SQLite
+transaction. Otherwise a **Coordinator** Durable Object, one per transfer
+id, runs two-phase commit:
+
+1. **Prepare.** Each account's shard checks its side of the transfer and
+   reserves it as a durable _hold_. Held debits count as spent and held
+   credits count toward the balance cap, so a prepared leg can always be
+   committed later.
+2. **Decide.** The coordinator records commit (both said yes) or abort in
+   its own SQLite, exactly once, before telling anyone.
+3. **Finish.** Both shards turn the hold into a ledger entry, or drop it.
+
+Every step is persisted before it is acted on and every message is
+idempotent. Recovery has two independent paths:
+
+- the coordinator's alarm repeats the outstanding step until the transfer
+  is over (a decided transfer is never given up; an undecided one is
+  aborted after a bounded number of attempts);
+- each shard's alarm asks the coordinator about any hold that has waited
+  too long, and applies the answer.
+
+Participants are addressed by account through the stale-map-aware router,
+and holds are copied along when a slot moves, so a rebalance in the middle
+of a transfer does not strand it.
+
 ## Layout
 
 | File                   | Purpose                                             |
@@ -164,6 +197,8 @@ Directory's alarm resumes unfinished moves after any crash or eviction.
 | `src/directory.ts`     | Directory Durable Object: map authority, slot moves |
 | `src/slots.ts`         | Per-shard slot ownership states                     |
 | `src/slot-data.ts`     | Paged export, import and purge of a slot            |
+| `src/coordinator.ts`   | Coordinator Durable Object: two-phase commit        |
+| `src/holds.ts`         | Participant side: prepare, commit, abort            |
 | `src/retry.ts`         | The one retry policy (backoff, jitter, no overload) |
 | `src/shard.ts`         | Shard Durable Object: RPC surface over SQLite       |
 | `src/ledger.ts`        | Double-entry ledger logic and audit                 |

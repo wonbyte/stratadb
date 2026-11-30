@@ -39,12 +39,21 @@ export interface EntryRecord {
   readonly balanceAfter: number;
 }
 
+/** A prepared, undecided transfer leg in transit (see holds.ts). */
+export interface HoldRecord {
+  readonly accountId: string;
+  readonly transferId: string;
+  readonly counterparty: string;
+  readonly amount: number;
+  readonly checkAt: number;
+}
+
 /**
  * Where an export stands. Tables are exported one after another (`phase`);
  * within a table, rows after (`key`, `version`) in primary-key order.
  */
 export interface SlotCursor {
-  readonly phase: "kv" | "accounts" | "entries";
+  readonly phase: "kv" | "accounts" | "entries" | "holds";
   readonly key: string;
   readonly version: number;
 }
@@ -54,6 +63,7 @@ export interface SlotPage {
   readonly kv: readonly KvRecord[];
   readonly accounts: readonly AccountRecord[];
   readonly entries: readonly EntryRecord[];
+  readonly holds: readonly HoldRecord[];
   /** Cursor for the next page, or null when the slot is fully exported. */
   readonly next: SlotCursor | null;
 }
@@ -75,7 +85,7 @@ export const EXPORT_PAGE_ROWS = 200;
  */
 export const EXPORT_PAGE_BYTES = 512 * 1024;
 
-const EMPTY_PAGE = { kv: [], accounts: [], entries: [] };
+const EMPTY_PAGE = { kv: [], accounts: [], entries: [], holds: [] };
 
 function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
   const kv: KvRecord[] = [];
@@ -173,11 +183,61 @@ function exportEntries(
     balanceAfter: row.balance_after,
   }));
   const last = entries.at(-1);
-  const next: SlotCursor | null =
+  const next: SlotCursor =
     entries.length < EXPORT_PAGE_ROWS || last === undefined
-      ? null
+      ? { phase: "holds", key: "", version: 0 }
       : { phase: "entries", key: last.accountId, version: last.version };
   return { ...EMPTY_PAGE, entries, next };
+}
+
+/**
+ * Holds travel with their slot: a transfer that was prepared on the source
+ * must still be committable (or abortable) on the target. An account has
+ * few holds at a time, so they are paged by account id only; all holds of
+ * one account always travel in the same page.
+ */
+function exportHolds(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const accountIds = sql
+    .exec<{ account_id: string }>(
+      `SELECT DISTINCT account_id FROM holds
+       WHERE slot = ? AND account_id > ? ORDER BY account_id LIMIT ?`,
+      slot,
+      cursor.key,
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray()
+    .map((row) => row.account_id);
+  const holds = accountIds.flatMap((accountId) =>
+    sql
+      .exec<{
+        transfer_id: string;
+        counterparty: string;
+        amount: number;
+        check_at: number;
+      }>(
+        `SELECT transfer_id, counterparty, amount, check_at FROM holds
+         WHERE account_id = ? ORDER BY transfer_id`,
+        accountId,
+      )
+      .toArray()
+      .map((row): HoldRecord => ({
+        accountId,
+        transferId: row.transfer_id,
+        counterparty: row.counterparty,
+        amount: row.amount,
+        checkAt: row.check_at,
+      })),
+  );
+  const last = accountIds.at(-1);
+  const next: SlotCursor | null =
+    accountIds.length < EXPORT_PAGE_ROWS || last === undefined
+      ? null
+      : { phase: "holds", key: last, version: 0 };
+  return { ...EMPTY_PAGE, holds, next };
 }
 
 /**
@@ -196,6 +256,8 @@ export function exportSlotPage(
       return exportAccounts(sql, slot, cursor);
     case "entries":
       return exportEntries(sql, slot, cursor);
+    case "holds":
+      return exportHolds(sql, slot, cursor);
   }
 }
 
@@ -241,6 +303,19 @@ export function importSlotPage(
       row.balanceAfter,
     );
   }
+  for (const row of page.holds) {
+    sql.exec(
+      `INSERT OR REPLACE INTO holds
+         (account_id, transfer_id, slot, counterparty, amount, check_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      row.accountId,
+      row.transferId,
+      slot,
+      row.counterparty,
+      row.amount,
+      row.checkAt,
+    );
+  }
 }
 
 /**
@@ -251,5 +326,6 @@ export function importSlotPage(
 export function purgeSlot(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM kv WHERE slot = ?", slot);
   sql.exec("DELETE FROM entries WHERE slot = ?", slot);
+  sql.exec("DELETE FROM holds WHERE slot = ?", slot);
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
 }

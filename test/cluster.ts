@@ -3,7 +3,12 @@
  * shards, KV and the Worker's router.
  */
 
-import { evictDurableObject, reset, runInDurableObject } from "cloudflare:test";
+import {
+  evictDurableObject,
+  listDurableObjectIds,
+  reset,
+  runInDurableObject,
+} from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import {
   DIRECTORY_NAME,
@@ -15,7 +20,7 @@ import type { Result } from "../src/errors";
 import type { LedgerAudit } from "../src/ledger";
 import { clearMapCache } from "../src/router";
 import type { Shard } from "../src/shard";
-import { shardNames } from "../src/shard-map";
+import { SHARD_MAP_KV_KEY, shardNames } from "../src/shard-map";
 
 /** More shards than any test in this suite creates. */
 const MAX_TEST_SHARDS = 8;
@@ -35,12 +40,32 @@ export function allShardNames(): string[] {
   return shardNames(MAX_TEST_SHARDS);
 }
 
+/** Brings every object of a namespace that has ever existed into memory. */
+async function wakeAll(namespace: DurableObjectNamespace): Promise<void> {
+  for (const id of await listDurableObjectIds(namespace)) {
+    await runInDurableObject(namespace.get(id), () => undefined);
+  }
+}
+
 /**
- * Wipes all storage and the Worker's in-memory map cache, so each test
- * starts from a cluster that has never been bootstrapped.
+ * Wipes all Durable Object storage, the published shard map and the
+ * Worker's in-memory map cache, so each test starts from a cluster that has
+ * never been bootstrapped.
+ *
+ * Two things about the test harness, both observed in @cloudflare/
+ * vitest-plugin 1.10.1 rather than documented:
+ *  - `reset()` only deletes the storage of objects that are in memory when
+ *    it is called. An object that a test evicted would keep its data (for
+ *    example the Directory would still hold a map while every shard had
+ *    been wiped). So every object is woken first.
+ *  - `reset()` does not clear KV, so the published map is deleted by hand.
  */
 export async function resetCluster(): Promise<void> {
+  await wakeAll(env.SHARD);
+  await wakeAll(env.DIRECTORY);
+  await wakeAll(env.COORDINATOR);
   await reset();
+  await env.SHARD_MAP.delete(SHARD_MAP_KV_KEY);
   clearMapCache();
 }
 

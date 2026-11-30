@@ -77,7 +77,7 @@ function rowsHeld(shard: ShardStub, slot: number): Promise<number> {
           n: number;
         }>(`SELECT COUNT(*) AS n FROM ${table} WHERE slot = ?`, slot)
         .one().n;
-    return count("kv") + count("accounts") + count("entries");
+    return count("kv") + count("accounts") + count("entries") + count("holds");
   });
 }
 
@@ -176,11 +176,13 @@ describe("slot move protocol", () => {
 
     const pages = await moveSlot(source, target, SLOT, 2);
 
-    // 2 full pages and a partial one of kv, then accounts, then entries.
+    // 2 full pages and a partial one of kv, then one page each for
+    // accounts, entries and holds.
     expect(pages.map((page) => page.kv.length)).toEqual([
       EXPORT_PAGE_ROWS,
       EXPORT_PAGE_ROWS,
       30,
+      0,
       0,
       0,
     ]);
@@ -277,6 +279,51 @@ describe("slot move protocol", () => {
     expect(
       codeOf(await target.transfer({ ...request, amount: 71 }, "r3")),
     ).toBe("idempotency_conflict");
+  });
+
+  it("moves prepared holds, so a transfer in flight can finish on the target", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    const [alice] = keysInSlot(SLOT, 1, "acct") as [string];
+    valueOf(await source.createAccount("bank", "system"));
+    valueOf(await source.createAccount(alice, "user"));
+    valueOf(
+      await source.transfer(
+        {
+          transferId: "fund",
+          fromAccount: "bank",
+          toAccount: alice,
+          amount: 100,
+        },
+        "test-request",
+      ),
+    );
+    // Alice's leg of a cross-shard transfer is prepared, then her slot moves.
+    const leg = {
+      transferId: "x1",
+      accountId: alice,
+      counterparty: "someone-else",
+      amount: -60,
+    };
+    expect(valueOf(await source.prepareTransfer(leg, "r1"))).toBe("prepared");
+
+    await moveSlot(source, target, SLOT, 2);
+
+    expect((await target.auditLedger()).pendingHolds).toBe(1);
+    expect((await source.auditLedger()).pendingHolds).toBe(0);
+    // The promise still binds on the new owner: only 40 is spendable.
+    expect(
+      codeOf(
+        await target.prepareTransfer(
+          { ...leg, transferId: "x2", amount: -41 },
+          "r2",
+        ),
+      ),
+    ).toBe("insufficient_funds");
+    // And the decision can be delivered there.
+    valueOf(await target.commitTransfer("x1", alice, "r3"));
+    expect(valueOf(await target.getAccount(alice)).balance).toBe(40);
+    expect((await target.auditLedger()).pendingHolds).toBe(0);
   });
 
   it("is frozen on the source and closed on the target during the copy", async () => {
@@ -398,6 +445,7 @@ describe("slot move protocol", () => {
         kv: [],
         accounts: [],
         entries: [],
+        holds: [],
         next: null,
       }),
       // An owner must not start importing over live data.

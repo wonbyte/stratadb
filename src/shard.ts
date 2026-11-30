@@ -23,7 +23,20 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
+import type { Coordinator, Decision } from "./coordinator";
 import { capture, type Result } from "./errors";
+import {
+  abortLeg,
+  commitLeg,
+  deferHold,
+  dueHolds,
+  HOLDS_MIGRATION_STATEMENTS,
+  nextHoldCheck,
+  prepareLeg,
+  type Hold,
+  type PrepareOutcome,
+  type TransferLeg,
+} from "./holds";
 import {
   applyTransfer,
   auditLedger,
@@ -39,9 +52,10 @@ import {
   type TransferOutcome,
   type TransferRequest,
 } from "./ledger";
-import { log } from "./log";
+import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import { slotOf } from "./partition";
+import { withRetry } from "./retry";
 import {
   exportSlotPage,
   importSlotPage,
@@ -92,7 +106,23 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "ledger tables",
     statements: LEDGER_MIGRATION_STATEMENTS,
   },
+  {
+    version: 4,
+    name: "two-phase commit holds",
+    statements: HOLDS_MIGRATION_STATEMENTS,
+  },
 ];
+
+/**
+ * How long a prepared leg waits for the coordinator's decision before this
+ * shard starts asking for it, in milliseconds. Comfortably longer than a
+ * healthy transaction takes, so the inquiry only runs when something broke.
+ */
+export const IN_DOUBT_TIMEOUT_MS = 30_000;
+/** Pause between inquiries about a hold that is still undecided. */
+const IN_DOUBT_RETRY_DELAY_MS = 10_000;
+/** Holds looked into per alarm run, to bound the work of one run. */
+const IN_DOUBT_BATCH_SIZE = 50;
 
 /** Whether a put created a new key or replaced an existing one. */
 export type PutOutcome = "created" | "updated";
@@ -203,6 +233,84 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return result;
   }
 
+  // ---------------------------------------------------------------------
+  // Two-phase commit participant. Called by the Coordinator of a
+  // cross-shard transfer; see holds.ts for the protocol.
+  // ---------------------------------------------------------------------
+
+  /**
+   * Phase one: reserve one leg of a transfer. The hold is durable before
+   * the reply leaves this object, so "prepared" is a promise that survives
+   * eviction. Also arms the alarm that will ask the coordinator for the
+   * decision if none arrives.
+   */
+  async prepareTransfer(
+    leg: TransferLeg,
+    requestId: string,
+  ): Promise<Result<PrepareOutcome>> {
+    const result = capture(() =>
+      this.ctx.storage.transactionSync(() =>
+        prepareLeg(this.sql, leg, Date.now() + IN_DOUBT_TIMEOUT_MS),
+      ),
+    );
+    this.logLeg("prepare", leg.transferId, leg.accountId, requestId, result);
+    // A storage operation: awaiting it does not let other requests in, and
+    // it commits together with the hold written above.
+    await this.scheduleHoldCheck();
+    return result;
+  }
+
+  /** Phase two: turn the hold into a ledger entry. Idempotent. */
+  commitTransfer(
+    transferId: string,
+    accountId: string,
+    requestId: string,
+  ): Result<void> {
+    const result = capture(() =>
+      this.ctx.storage.transactionSync(() =>
+        commitLeg(this.sql, transferId, accountId),
+      ),
+    );
+    this.logLeg("commit", transferId, accountId, requestId, result);
+    return result;
+  }
+
+  /** Phase two: drop the hold. Idempotent. */
+  abortTransfer(
+    transferId: string,
+    accountId: string,
+    requestId: string,
+  ): Result<void> {
+    const result = capture(() =>
+      this.ctx.storage.transactionSync(() =>
+        abortLeg(this.sql, transferId, accountId),
+      ),
+    );
+    this.logLeg("abort", transferId, accountId, requestId, result);
+    return result;
+  }
+
+  /**
+   * In-doubt resolution. Runs when a hold has waited longer than expected
+   * for its decision: the coordinator may have crashed, or a prepare may
+   * have arrived after the transaction was already over. Each due hold's
+   * coordinator is asked what it decided, and the answer is applied.
+   *
+   * Never throws (a throwing alarm is dropped by the platform after 6
+   * retries): each hold handles its own errors, and the alarm is always
+   * set again while holds remain.
+   */
+  override async alarm(): Promise<void> {
+    try {
+      for (const hold of dueHolds(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
+        await this.resolveHold(hold);
+      }
+    } catch (error) {
+      log("error", "in-doubt resolution failed", errorFields(error));
+    }
+    await this.scheduleHoldCheck();
+  }
+
   /** Lists one page of an account's entries. See {@link listEntries}. */
   listEntries(
     accountId: string,
@@ -270,9 +378,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     );
   }
 
-  /** Target: the copy is complete and the new map is committed; serve. */
-  activateSlot(slot: number, mapVersion: number): Result<void> {
-    return capture(() => activateSlot(this.sql, slot, mapVersion));
+  /**
+   * Target: the copy is complete and the new map is committed; serve. Holds
+   * that arrived with the slot need this shard's alarm to watch them.
+   */
+  async activateSlot(slot: number, mapVersion: number): Promise<Result<void>> {
+    const result = capture(() => activateSlot(this.sql, slot, mapVersion));
+    await this.scheduleHoldCheck();
+    return result;
   }
 
   /**
@@ -296,6 +409,89 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   // ---------------------------------------------------------------------
+
+  /**
+   * Asks the coordinator of one hold for its decision and applies it.
+   *
+   * The call to the coordinator is an await on another object, so other
+   * requests may run meanwhile (including the very commit or abort this is
+   * asking about). The decision is therefore applied in a fresh synchronous
+   * transaction that re-reads the hold; commit and abort are idempotent.
+   */
+  private async resolveHold(hold: Hold): Promise<void> {
+    try {
+      const decision = await withRetry(() =>
+        this.coordinator(hold.transferId).resolve(),
+      );
+      const applied = capture(() =>
+        this.ctx.storage.transactionSync(() =>
+          this.applyDecision(hold, decision),
+        ),
+      );
+      log("info", "in-doubt hold resolved", {
+        transferId: hold.transferId,
+        accountId: hold.accountId,
+        shard: this.ctx.id.name,
+        decision,
+        // A failure here means the slot is frozen or has moved away; the
+        // hold travels with it and its new owner will resolve it.
+        outcome: applied.ok ? "ok" : applied.error.code,
+      });
+    } catch (error) {
+      log("warn", "in-doubt inquiry failed", {
+        transferId: hold.transferId,
+        ...errorFields(error),
+      });
+    }
+  }
+
+  private applyDecision(hold: Hold, decision: Decision): void {
+    if (decision === "commit") {
+      commitLeg(this.sql, hold.transferId, hold.accountId);
+    } else if (decision === "abort") {
+      abortLeg(this.sql, hold.transferId, hold.accountId);
+    } else {
+      // Still undecided: look again later, and let other holds go first.
+      requireOwned(this.sql, slotOf(hold.accountId));
+      deferHold(this.sql, hold, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
+    }
+  }
+
+  /**
+   * Points the alarm at the earliest hold check, or leaves it unset when
+   * there are no holds. One alarm per object: the holds table is the queue
+   * and the alarm only ever targets its head. The minimum delay keeps a
+   * hold that cannot be resolved right now from spinning the alarm.
+   */
+  private async scheduleHoldCheck(): Promise<void> {
+    const next = nextHoldCheck(this.sql);
+    if (next !== null) {
+      await this.ctx.storage.setAlarm(
+        Math.max(next, Date.now() + IN_DOUBT_RETRY_DELAY_MS),
+      );
+    }
+  }
+
+  /** A fresh stub per call: a stub may be broken after an exception. */
+  private coordinator(transferId: string): DurableObjectStub<Coordinator> {
+    return this.env.COORDINATOR.getByName(transferId);
+  }
+
+  private logLeg(
+    phase: string,
+    transferId: string,
+    accountId: string,
+    requestId: string,
+    result: Result<unknown>,
+  ): void {
+    log("info", `transfer ${phase}`, {
+      requestId,
+      transferId,
+      accountId,
+      shard: this.ctx.id.name,
+      outcome: result.ok ? (result.value ?? "ok") : result.error.code,
+    });
+  }
 
   /** Validates a key and checks that this shard owns its slot. */
   private ownedKeySlot(key: string): number {

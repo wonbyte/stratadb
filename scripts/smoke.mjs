@@ -124,21 +124,70 @@ async function checkShardMap() {
   check(status.map.slots.length === 256, "the shard map must cover 256 slots");
 }
 
-// Transfers are not exercised here yet: two arbitrary accounts usually live
-// on different shards, and cross-shard transfers arrive with the
-// transaction coordinator. Until then this checks account routing only.
+// The accounts are named after the run, so they land on arbitrary shards:
+// most runs exercise the cross-shard (two-phase commit) path, some the
+// single-shard path. Both must give the same results.
 async function checkLedger() {
-  const accounts = [`smoke-${runId}-alice`, `smoke-${runId}-bob`];
-  for (const account of accounts) {
-    const path = `/ledger/accounts/${account}`;
-    expectStatus(await sendJson("PUT", path, {}), [200, 201], "create account");
-    const read = expectStatus(
-      await request("GET", path),
-      [200],
-      "read account",
+  const bank = "smoke-bank";
+  const alice = `smoke-${runId}-alice`;
+  const bob = `smoke-${runId}-bob`;
+  const accountPath = (id) => `/ledger/accounts/${id}`;
+
+  expectStatus(
+    await sendJson("PUT", accountPath(bank), { kind: "system" }),
+    [200, 201],
+    "create system account",
+  );
+  for (const account of [alice, bob]) {
+    expectStatus(
+      await sendJson("PUT", accountPath(account), {}),
+      [200, 201],
+      "create user account",
     );
-    check(read.balance === 0, "a new account must have a zero balance");
   }
+
+  const transfer = (id, fromAccount, toAccount, amount) =>
+    sendJson(
+      "POST",
+      "/ledger/transfers",
+      { fromAccount, toAccount, amount },
+      { "idempotency-key": id },
+    );
+
+  expectStatus(
+    await transfer(`smoke-${runId}-fund`, bank, alice, 100),
+    [200, 201],
+    "funding transfer",
+  );
+  expectStatus(
+    await transfer(`smoke-${runId}-pay`, alice, bob, 40),
+    [200, 201],
+    "payment",
+  );
+
+  // The same request again must be a replay that moves no money.
+  const replay = await transfer(`smoke-${runId}-pay`, alice, bob, 40);
+  expectStatus(replay, [200], "replayed payment");
+  check(
+    replay.headers.get("idempotent-replayed") === "true",
+    "a replay must carry Idempotent-Replayed: true",
+  );
+
+  const overdraft = await transfer(`smoke-${runId}-over`, alice, bob, 1_000);
+  expectStatus(overdraft, [422], "overdraft");
+
+  const aliceAccount = expectStatus(
+    await request("GET", accountPath(alice)),
+    [200],
+    "read account",
+  );
+  const bobAccount = expectStatus(
+    await request("GET", accountPath(bob)),
+    [200],
+    "read account",
+  );
+  check(aliceAccount.balance === 60, "alice must hold 60 after the payment");
+  check(bobAccount.balance === 40, "bob must hold 40 after the payment");
 }
 
 const steps = [
