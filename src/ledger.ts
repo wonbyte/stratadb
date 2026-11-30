@@ -5,14 +5,25 @@
  *  - An account holds an integer balance in minor units. Floats are never
  *    used for money.
  *  - A transfer moves an amount from one account to another. It is recorded
- *    as one row in `transfers` plus two rows in `entries`: a debit (negative)
- *    on the source and a credit (positive) on the destination. The two
- *    entries of a transfer always sum to zero.
+ *    as two entries: a debit (negative) in the source account's history and
+ *    a credit (positive) in the destination's. Each entry names the transfer
+ *    id and the counterparty, so either entry alone describes the transfer.
  *  - "user" accounts can never go negative. "system" accounts can: they
  *    stand for the outside world (a bank, a mint), and money enters the
  *    ledger as a transfer from a system account. Because money only ever
- *    moves between accounts, the sum of ALL balances is always exactly zero.
- *    That is the invariant the tests and the audit check.
+ *    moves between accounts, the sum of ALL balances across ALL shards is
+ *    always exactly zero. That is the invariant the tests and audits check.
+ *
+ * Why everything hangs off the account
+ *  Slots move between shards, and an account moves with its slot. So all
+ *  durable facts about an account -- balance, version, history and the ids
+ *  of the transfers already applied to it -- live in rows keyed by the
+ *  account and tagged with its slot. There is deliberately no shard-wide
+ *  transfer table or sequence: it would be left behind by a move.
+ *
+ * Ordering
+ *  Each account has a version that increases by one per entry. Entries are
+ *  ordered by that version. Nothing is ordered by wall-clock time.
  *
  * Concurrency
  *  Every function here is synchronous and is called inside the Durable
@@ -22,15 +33,22 @@
  *  another transfer. There must never be an `await` in this module.
  *
  * Idempotency
- *  The client-chosen transfer id is the idempotency key. It is stored in the
- *  same transaction as the balance changes (UNIQUE column on `transfers`), so
+ *  The client-chosen transfer id is the idempotency key. An account's
+ *  history holds at most one entry per transfer id (a UNIQUE index), and
+ *  that entry is written in the same transaction as the balance change, so
  *  "the effect happened" and "the key is remembered" can never disagree. A
- *  retry with the same id and the same parameters returns the stored
- *  transfer without moving money again.
+ *  retry with the same id and parameters returns the stored transfer without
+ *  moving money again. Because the record lives in the accounts' histories,
+ *  it follows the accounts when a slot moves to another shard.
+ *
+ *  Scope: a transfer id is unique per account. Reusing an id for a transfer
+ *  that touches either of the same accounts is detected as a conflict.
  */
 
 import { DomainError } from "./errors";
 import type { Migration } from "./migrations";
+import { slotOf } from "./partition";
+import { requireOwned } from "./slots";
 import { MAX_BALANCE_MINOR, validateAmount, validateId } from "./validation";
 
 /** Whether an account may hold a negative balance. */
@@ -60,10 +78,7 @@ export interface TransferRequest {
 }
 
 /** A committed transfer. */
-export interface Transfer extends TransferRequest {
-  /** Position in this shard's transfer log. Strictly increasing. */
-  readonly seq: number;
-}
+export type Transfer = TransferRequest;
 
 /** Result of {@link createAccount}. */
 export interface CreateAccountOutcome {
@@ -81,9 +96,11 @@ export interface TransferOutcome {
 
 /** One line of an account's history. */
 export interface Entry {
-  /** The transfer's sequence number; also the pagination cursor. */
-  readonly seq: number;
+  /** The account's version right after this entry; the pagination cursor. */
+  readonly version: number;
   readonly transferId: string;
+  /** The other account of the transfer. */
+  readonly counterparty: string;
   /** Signed change in minor units: negative for a debit. */
   readonly amount: number;
   /** The account's balance right after this entry. */
@@ -97,21 +114,28 @@ export interface EntryPage {
   readonly nextAfter: number | null;
 }
 
-/** Totals and consistency checks over the whole ledger of a shard. */
+/**
+ * Totals and consistency checks over the ledger rows of ONE shard.
+ *
+ * A single shard's balances need not sum to zero: the other side of a
+ * transfer may live on another shard, or have moved there. The global
+ * invariant is that `balanceSum` added up over all shards is zero.
+ */
 export interface LedgerAudit {
   readonly accountCount: number;
-  readonly transferCount: number;
-  /** Sum of all balances. Zero in a consistent ledger. */
+  readonly entryCount: number;
+  /** Sum of the balances on this shard. */
   readonly balanceSum: number;
-  /** Sum of all entries. Zero in a consistent ledger. */
+  /** Sum of the entries on this shard. Equals `balanceSum` when consistent. */
   readonly entrySum: number;
-  /** Transfers whose entries are not exactly one debit plus one credit. */
-  readonly unbalancedTransfers: number;
-  /** Accounts whose balance differs from the sum of their entries. */
+  /**
+   * Accounts whose balance differs from the sum of their entries, or whose
+   * version differs from their number of entries.
+   */
   readonly mismatchedAccounts: number;
   /** User accounts below zero. */
   readonly overdrawnUserAccounts: number;
-  /** True when every check above passes. */
+  /** True when every local check passes. */
   readonly consistent: boolean;
 }
 
@@ -124,30 +148,28 @@ export const MAX_ENTRY_PAGE_SIZE = 200;
 export const LEDGER_MIGRATION_STATEMENTS: Migration["statements"] = [
   `CREATE TABLE accounts (
      account_id TEXT PRIMARY KEY,
+     slot INTEGER NOT NULL,
      kind TEXT NOT NULL CHECK (kind IN ('user', 'system')),
      balance INTEGER NOT NULL,
      version INTEGER NOT NULL,
      CHECK (kind = 'system' OR balance >= 0)
    ) WITHOUT ROWID`,
-  // AUTOINCREMENT guarantees a sequence number is never reused, even if the
-  // newest row were ever deleted. Ordering inside a shard uses `seq`, never
-  // the wall clock.
-  `CREATE TABLE transfers (
-     seq INTEGER PRIMARY KEY AUTOINCREMENT,
-     transfer_id TEXT NOT NULL UNIQUE,
-     from_account TEXT NOT NULL,
-     to_account TEXT NOT NULL,
-     amount INTEGER NOT NULL CHECK (amount > 0),
-     created_at INTEGER NOT NULL
-   )`,
+  `CREATE INDEX accounts_by_slot ON accounts (slot, account_id)`,
+  // `slot` is repeated on every entry so a slot's history can be exported
+  // and deleted with one indexed range scan when the slot moves.
   `CREATE TABLE entries (
      account_id TEXT NOT NULL,
-     transfer_seq INTEGER NOT NULL,
-     amount INTEGER NOT NULL,
+     version INTEGER NOT NULL,
+     slot INTEGER NOT NULL,
+     transfer_id TEXT NOT NULL,
+     counterparty TEXT NOT NULL,
+     amount INTEGER NOT NULL CHECK (amount != 0),
      balance_after INTEGER NOT NULL,
-     PRIMARY KEY (account_id, transfer_seq)
+     PRIMARY KEY (account_id, version)
    ) WITHOUT ROWID`,
-  `CREATE INDEX entries_by_transfer ON entries (transfer_seq)`,
+  // At most one entry per transfer id per account: the idempotency record.
+  `CREATE UNIQUE INDEX entries_by_transfer ON entries (account_id, transfer_id)`,
+  `CREATE INDEX entries_by_slot ON entries (slot, account_id, version)`,
 ];
 
 type AccountRow = {
@@ -157,12 +179,12 @@ type AccountRow = {
   version: number;
 };
 
-type TransferRow = {
-  seq: number;
+type EntryRow = {
+  version: number;
   transfer_id: string;
-  from_account: string;
-  to_account: string;
+  counterparty: string;
   amount: number;
+  balance_after: number;
 };
 
 function toAccount(row: AccountRow): Account {
@@ -175,13 +197,13 @@ function toAccount(row: AccountRow): Account {
   };
 }
 
-function toTransfer(row: TransferRow): Transfer {
+function toEntry(row: EntryRow): Entry {
   return {
-    seq: row.seq,
+    version: row.version,
     transferId: row.transfer_id,
-    fromAccount: row.from_account,
-    toAccount: row.to_account,
+    counterparty: row.counterparty,
     amount: row.amount,
+    balanceAfter: row.balance_after,
   };
 }
 
@@ -208,15 +230,32 @@ function requireAccount(sql: SqlStorage, accountId: string): Account {
   return account;
 }
 
-function findTransfer(sql: SqlStorage, transferId: string): Transfer | null {
-  const rows = sql
-    .exec<TransferRow>(
-      "SELECT seq, transfer_id, from_account, to_account, amount FROM transfers WHERE transfer_id = ?",
+/** Finds the entry a transfer left in one account's history, or null. */
+function findEntry(
+  sql: SqlStorage,
+  accountId: string,
+  transferId: string,
+): Entry | null {
+  const row = sql
+    .exec<EntryRow>(
+      `SELECT version, transfer_id, counterparty, amount, balance_after
+       FROM entries WHERE account_id = ? AND transfer_id = ?`,
+      accountId,
       transferId,
     )
-    .toArray();
-  const row = rows[0];
-  return row === undefined ? null : toTransfer(row);
+    .toArray()[0];
+  return row === undefined ? null : toEntry(row);
+}
+
+/**
+ * Validates an account id and checks that this shard owns its slot.
+ * @throws DomainError `invalid_request`, `stale_map`, `slot_migrating`.
+ */
+function ownedAccountSlot(sql: SqlStorage, accountId: string): number {
+  validateId(accountId, "accountId");
+  const slot = slotOf(accountId);
+  requireOwned(sql, slot);
+  return slot;
 }
 
 /**
@@ -226,14 +265,15 @@ function findTransfer(sql: SqlStorage, transferId: string): Transfer | null {
  * succeeds and reports `created: false`, so a retry after an unknown outcome
  * is harmless.
  *
- * @throws DomainError `account_conflict` if it exists with a different kind.
+ * @throws DomainError `account_conflict` if it exists with a different kind;
+ *   `stale_map` or `slot_migrating` if this shard cannot serve the account.
  */
 export function createAccount(
   sql: SqlStorage,
   accountId: string,
   kind: AccountKind,
 ): CreateAccountOutcome {
-  validateId(accountId, "accountId");
+  const slot = ownedAccountSlot(sql, accountId);
   const existing = findAccount(sql, accountId);
   if (existing !== null) {
     if (existing.kind !== kind) {
@@ -245,8 +285,9 @@ export function createAccount(
     return { account: existing, created: false };
   }
   sql.exec(
-    "INSERT INTO accounts (account_id, kind, balance, version) VALUES (?, ?, 0, 0)",
+    "INSERT INTO accounts (account_id, slot, kind, balance, version) VALUES (?, ?, ?, 0, 0)",
     accountId,
+    slot,
     kind,
   );
   return {
@@ -257,27 +298,11 @@ export function createAccount(
 
 /**
  * Reads an account.
- * @throws DomainError `account_not_found`.
+ * @throws DomainError `account_not_found`, `stale_map`, `slot_migrating`.
  */
 export function getAccount(sql: SqlStorage, accountId: string): Account {
-  validateId(accountId, "accountId");
+  ownedAccountSlot(sql, accountId);
   return requireAccount(sql, accountId);
-}
-
-/**
- * Reads a committed transfer by its id.
- * @throws DomainError `transfer_not_found`.
- */
-export function getTransfer(sql: SqlStorage, transferId: string): Transfer {
-  validateId(transferId, "transferId");
-  const transfer = findTransfer(sql, transferId);
-  if (transfer === null) {
-    throw new DomainError(
-      "transfer_not_found",
-      `transfer ${transferId} does not exist`,
-    );
-  }
-  return transfer;
 }
 
 function validateTransferRequest(request: TransferRequest): void {
@@ -294,22 +319,35 @@ function validateTransferRequest(request: TransferRequest): void {
 }
 
 /**
- * Handles a transfer id that was already committed: the same parameters are
- * a retry and get the stored result; different parameters mean the client
- * reused a key for a different operation, which is always a client bug.
+ * Decides whether this transfer id was already applied.
+ *
+ * Both accounts' histories are consulted. A same-shard transfer writes both
+ * entries atomically, so for a genuine retry both exist and both match the
+ * request. Any other combination means the id was used before for a
+ * different transfer touching one of these accounts: a client bug, reported
+ * as a conflict rather than silently executed.
+ *
+ * @returns true for a replay, false when the transfer is new.
+ * @throws DomainError `idempotency_conflict`.
  */
-function replayOf(existing: Transfer, request: TransferRequest): Transfer {
-  const sameRequest =
-    existing.fromAccount === request.fromAccount &&
-    existing.toAccount === request.toAccount &&
-    existing.amount === request.amount;
-  if (!sameRequest) {
+function isReplay(sql: SqlStorage, request: TransferRequest): boolean {
+  const debit = findEntry(sql, request.fromAccount, request.transferId);
+  const credit = findEntry(sql, request.toAccount, request.transferId);
+  if (debit === null && credit === null) {
+    return false;
+  }
+  const matches =
+    debit?.counterparty === request.toAccount &&
+    debit.amount === -request.amount &&
+    credit?.counterparty === request.fromAccount &&
+    credit.amount === request.amount;
+  if (!matches) {
     throw new DomainError(
       "idempotency_conflict",
       `transfer ${request.transferId} was already used with different parameters`,
     );
   }
-  return existing;
+  return true;
 }
 
 /** Rejects a transfer that would overdraw or overflow either account. */
@@ -339,78 +377,78 @@ function assertBalancesAllowed(
 function postEntry(
   sql: SqlStorage,
   account: Account,
-  transferSeq: number,
+  slot: number,
+  transferId: string,
+  counterparty: string,
   signedAmount: number,
 ): void {
   const balanceAfter = account.balance + signedAmount;
+  const version = account.version + 1;
   sql.exec(
-    "UPDATE accounts SET balance = ?, version = version + 1 WHERE account_id = ?",
+    "UPDATE accounts SET balance = ?, version = ? WHERE account_id = ?",
     balanceAfter,
+    version,
     account.accountId,
   );
   sql.exec(
-    "INSERT INTO entries (account_id, transfer_seq, amount, balance_after) VALUES (?, ?, ?, ?)",
+    `INSERT INTO entries
+       (account_id, version, slot, transfer_id, counterparty, amount, balance_after)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     account.accountId,
-    transferSeq,
+    version,
+    slot,
+    transferId,
+    counterparty,
     signedAmount,
     balanceAfter,
   );
 }
 
 /**
- * Moves money between two accounts of this shard.
+ * Moves money between two accounts that both live on this shard.
  *
- * MUST be called inside `transactionSync`: the transfer row, both balance
- * updates and both entries commit together or not at all. A thrown
- * DomainError rolls everything back.
+ * MUST be called inside `transactionSync`: both balance updates and both
+ * entries commit together or not at all. A thrown DomainError rolls
+ * everything back.
  *
  * Only committed transfers are remembered. A transfer that failed (for
  * example with `insufficient_funds`) changed nothing, so evaluating a retry
  * of it from scratch is safe: it can never apply an effect twice.
  *
  * @throws DomainError `invalid_request`, `account_not_found`,
- *   `insufficient_funds`, `balance_limit_exceeded`, `idempotency_conflict`.
+ *   `insufficient_funds`, `balance_limit_exceeded`, `idempotency_conflict`,
+ *   and `stale_map` or `slot_migrating` if either account's slot is not
+ *   owned by this shard.
  */
 export function applyTransfer(
   sql: SqlStorage,
   request: TransferRequest,
 ): TransferOutcome {
   validateTransferRequest(request);
+  const fromSlot = ownedAccountSlot(sql, request.fromAccount);
+  const toSlot = ownedAccountSlot(sql, request.toAccount);
 
-  const existing = findTransfer(sql, request.transferId);
-  if (existing !== null) {
-    return { transfer: replayOf(existing, request), replayed: true };
+  if (isReplay(sql, request)) {
+    return { transfer: request, replayed: true };
   }
 
   const from = requireAccount(sql, request.fromAccount);
   const to = requireAccount(sql, request.toAccount);
   assertBalancesAllowed(from, to, request.amount);
 
-  // RETURNING hands back the sequence number SQLite assigned. Date.now() is
-  // stored for humans and logs only; nothing orders by it.
-  const { seq } = sql
-    .exec<{ seq: number }>(
-      `INSERT INTO transfers (transfer_id, from_account, to_account, amount, created_at)
-       VALUES (?, ?, ?, ?, ?) RETURNING seq`,
-      request.transferId,
-      request.fromAccount,
-      request.toAccount,
-      request.amount,
-      Date.now(),
-    )
-    .one();
-  postEntry(sql, from, seq, -request.amount);
-  postEntry(sql, to, seq, request.amount);
-
-  return { transfer: { ...request, seq }, replayed: false };
+  const { transferId, amount } = request;
+  postEntry(sql, from, fromSlot, transferId, to.accountId, -amount);
+  postEntry(sql, to, toSlot, transferId, from.accountId, amount);
+  return { transfer: request, replayed: false };
 }
 
 /**
- * Lists an account's entries in sequence order, one page at a time.
+ * Lists an account's entries in version order, one page at a time.
  *
- * @param after return entries with a sequence number greater than this.
+ * @param after return entries with a version greater than this.
  * @param limit page size, 1 to {@link MAX_ENTRY_PAGE_SIZE}.
- * @throws DomainError `account_not_found`, `invalid_request`.
+ * @throws DomainError `account_not_found`, `invalid_request`, `stale_map`,
+ *   `slot_migrating`.
  */
 export function listEntries(
   sql: SqlStorage,
@@ -418,7 +456,7 @@ export function listEntries(
   after: number,
   limit: number,
 ): EntryPage {
-  validateId(accountId, "accountId");
+  ownedAccountSlot(sql, accountId);
   if (!Number.isSafeInteger(after) || after < 0) {
     throw new DomainError(
       "invalid_request",
@@ -440,31 +478,20 @@ export function listEntries(
   // One extra row is fetched to learn whether another page exists without a
   // second query.
   const rows = sql
-    .exec<{
-      seq: number;
-      transfer_id: string;
-      amount: number;
-      balance_after: number;
-    }>(
-      `SELECT e.transfer_seq AS seq, t.transfer_id, e.amount, e.balance_after
-       FROM entries e JOIN transfers t ON t.seq = e.transfer_seq
-       WHERE e.account_id = ? AND e.transfer_seq > ?
-       ORDER BY e.transfer_seq LIMIT ?`,
+    .exec<EntryRow>(
+      `SELECT version, transfer_id, counterparty, amount, balance_after
+       FROM entries WHERE account_id = ? AND version > ?
+       ORDER BY version LIMIT ?`,
       accountId,
       after,
       limit + 1,
     )
     .toArray();
 
-  const entries = rows.slice(0, limit).map((row) => ({
-    seq: row.seq,
-    transferId: row.transfer_id,
-    amount: row.amount,
-    balanceAfter: row.balance_after,
-  }));
+  const entries = rows.slice(0, limit).map(toEntry);
   const last = entries.at(-1);
   const hasMore = rows.length > limit && last !== undefined;
-  return { entries, nextAfter: hasMore ? last.seq : null };
+  return { entries, nextAfter: hasMore ? last.version : null };
 }
 
 function count(sql: SqlStorage, query: string): number {
@@ -472,12 +499,13 @@ function count(sql: SqlStorage, query: string): number {
 }
 
 /**
- * Checks every ledger invariant of this shard with aggregate queries.
- * Read-only. Used by tests now and by the invariant checker later.
+ * Checks the ledger rows of this shard with aggregate queries. Read-only,
+ * and deliberately NOT gated on slot ownership: an audit must be able to
+ * look at everything a shard holds, including slots in mid-move.
  */
 export function auditLedger(sql: SqlStorage): LedgerAudit {
   const accountCount = count(sql, "SELECT COUNT(*) AS n FROM accounts");
-  const transferCount = count(sql, "SELECT COUNT(*) AS n FROM transfers");
+  const entryCount = count(sql, "SELECT COUNT(*) AS n FROM entries");
   const balanceSum = count(
     sql,
     "SELECT COALESCE(SUM(balance), 0) AS n FROM accounts",
@@ -486,21 +514,14 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     sql,
     "SELECT COALESCE(SUM(amount), 0) AS n FROM entries",
   );
-  const unbalancedTransfers = count(
-    sql,
-    `SELECT COUNT(*) AS n FROM (
-       SELECT t.seq FROM transfers t
-       LEFT JOIN entries e ON e.transfer_seq = t.seq
-       GROUP BY t.seq
-       HAVING COUNT(e.account_id) != 2 OR COALESCE(SUM(e.amount), 0) != 0
-     )`,
-  );
   const mismatchedAccounts = count(
     sql,
     `SELECT COUNT(*) AS n FROM accounts a
      WHERE a.balance != (
        SELECT COALESCE(SUM(e.amount), 0) FROM entries e
        WHERE e.account_id = a.account_id
+     ) OR a.version != (
+       SELECT COUNT(*) FROM entries e WHERE e.account_id = a.account_id
      )`,
   );
   const overdrawnUserAccounts = count(
@@ -508,17 +529,14 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     "SELECT COUNT(*) AS n FROM accounts WHERE kind = 'user' AND balance < 0",
   );
   const consistent =
-    balanceSum === 0 &&
-    entrySum === 0 &&
-    unbalancedTransfers === 0 &&
+    balanceSum === entrySum &&
     mismatchedAccounts === 0 &&
     overdrawnUserAccounts === 0;
   return {
     accountCount,
-    transferCount,
+    entryCount,
     balanceSum,
     entrySum,
-    unbalancedTransfers,
     mismatchedAccounts,
     overdrawnUserAccounts,
     consistent,

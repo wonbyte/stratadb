@@ -15,29 +15,41 @@
     "enabled": true
   },
   "durable_objects": {
-    "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
+    "bindings": [
+      { "name": "SHARD", "class_name": "Shard" },
+      { "name": "DIRECTORY", "class_name": "Directory" }
+    ]
   },
+  // The shard map is published here as a routing hint. No `id`: Wrangler
+  // creates the namespace on first deploy (automatic provisioning) and keeps
+  // it linked to the Worker, so each environment gets its own namespace.
+  "kv_namespaces": [{ "binding": "SHARD_MAP" }],
   // Declarative Durable Object class lifecycle. This replaces the legacy
   // `migrations` array; the two cannot be combined. Because of this field,
   // every deploy must use `wrangler deploy`: `wrangler versions upload` and
   // gradual rollouts are rejected, and a rollback cannot cross a deploy that
   // changed this block.
   "exports": {
-    "Shard": { "type": "durable-object", "storage": "sqlite" }
+    "Shard": { "type": "durable-object", "storage": "sqlite" },
+    "Directory": { "type": "durable-object", "storage": "sqlite" }
   },
   // Secrets the Worker cannot run without. Values are never stored here:
   // locally they come from .dev.vars, in deployments from Wrangler secrets.
   "secrets": {
     "required": ["API_TOKEN"]
   },
-  // `durable_objects` and `secrets` are not inherited by environments, so
-  // both are repeated in each one.
+  // Bindings (`durable_objects`, `kv_namespaces`) and `secrets` are not
+  // inherited by environments, so they are repeated in each one.
   "env": {
     "staging": {
       "name": "stratadb-staging",
       "durable_objects": {
-        "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
+        "bindings": [
+          { "name": "SHARD", "class_name": "Shard" },
+          { "name": "DIRECTORY", "class_name": "Directory" }
+        ]
       },
+      "kv_namespaces": [{ "binding": "SHARD_MAP" }],
       "secrets": {
         "required": ["API_TOKEN"]
       }
@@ -45,8 +57,12 @@
     "production": {
       "name": "stratadb-production",
       "durable_objects": {
-        "bindings": [{ "name": "SHARD", "class_name": "Shard" }]
+        "bindings": [
+          { "name": "SHARD", "class_name": "Shard" },
+          { "name": "DIRECTORY", "class_name": "Directory" }
+        ]
       },
+      "kv_namespaces": [{ "binding": "SHARD_MAP" }],
       "secrets": {
         "required": ["API_TOKEN"]
       }

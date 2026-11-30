@@ -5,7 +5,6 @@
  *   GET  /ledger/accounts/<id>           read an account
  *   GET  /ledger/accounts/<id>/entries   page through an account's history
  *   POST /ledger/transfers               move money (Idempotency-Key header)
- *   GET  /ledger/transfers/<id>          read a committed transfer
  */
 
 import { DomainError } from "./errors";
@@ -21,7 +20,7 @@ import {
   type AccountKind,
   type TransferRequest,
 } from "./ledger";
-import { callShard, SINGLE_SHARD_NAME } from "./shard-client";
+import { callOwner } from "./router";
 import { validateAmount, validateId } from "./validation";
 
 /** Request header carrying the client-chosen transfer id. */
@@ -50,7 +49,7 @@ async function putAccount(
 ): Promise<Response> {
   const body = await readJsonObject(ctx.request);
   const kind = parseKind(body["kind"]);
-  const outcome = await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
+  const outcome = await callOwner(ctx.env, [accountId], (shard) =>
     shard.createAccount(accountId, kind),
   );
   return jsonResponse(outcome.created ? 201 : 200, outcome.account);
@@ -60,7 +59,7 @@ async function getAccount(
   ctx: RequestContext,
   accountId: string,
 ): Promise<Response> {
-  const account = await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
+  const account = await callOwner(ctx.env, [accountId], (shard) =>
     shard.getAccount(accountId),
   );
   return jsonResponse(200, account);
@@ -87,7 +86,7 @@ async function getEntries(
 ): Promise<Response> {
   const after = integerParam(ctx.url, "after", 0);
   const limit = integerParam(ctx.url, "limit", DEFAULT_ENTRY_PAGE_SIZE);
-  const page = await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
+  const page = await callOwner(ctx.env, [accountId], (shard) =>
     shard.listEntries(accountId, after, limit),
   );
   return jsonResponse(200, page);
@@ -120,22 +119,13 @@ async function parseTransferRequest(
  */
 async function postTransfer(ctx: RequestContext): Promise<Response> {
   const transferRequest = await parseTransferRequest(ctx.request);
-  const outcome = await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
+  const { fromAccount, toAccount } = transferRequest;
+  const outcome = await callOwner(ctx.env, [fromAccount, toAccount], (shard) =>
     shard.transfer(transferRequest, ctx.requestId),
   );
   return outcome.replayed
     ? jsonResponse(200, outcome.transfer, { [REPLAYED_HEADER]: "true" })
     : jsonResponse(201, outcome.transfer);
-}
-
-async function getTransfer(
-  ctx: RequestContext,
-  transferId: string,
-): Promise<Response> {
-  const transfer = await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
-    shard.getTransfer(transferId),
-  );
-  return jsonResponse(200, transfer);
 }
 
 /**
@@ -155,10 +145,6 @@ export function handleLedger(
   }
   if (id === undefined) {
     return null;
-  }
-  if (collection === "transfers" && child === undefined) {
-    validateId(id, "transferId");
-    return dispatch(ctx, { GET: () => getTransfer(ctx, id) });
   }
   if (collection !== "accounts") {
     return null;

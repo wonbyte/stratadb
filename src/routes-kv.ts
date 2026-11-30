@@ -9,15 +9,13 @@ import {
   readBodyText,
   type RequestContext,
 } from "./http";
-import { callShard, SINGLE_SHARD_NAME } from "./shard-client";
+import { callOwner } from "./router";
 import { MAX_VALUE_BYTES, validateKey } from "./validation";
 
 const TEXT_HEADERS = { "content-type": "text/plain; charset=utf-8" };
 
 async function getValue(ctx: RequestContext, key: string): Promise<Response> {
-  const value = await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
-    shard.getValue(key),
-  );
+  const value = await callOwner(ctx.env, [key], (shard) => shard.getValue(key));
   if (value === null) {
     throw new DomainError("not_found", "key does not exist");
   }
@@ -26,7 +24,7 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
 
 async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const value = await readBodyText(ctx.request, MAX_VALUE_BYTES);
-  const outcome = await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
+  const outcome = await callOwner(ctx.env, [key], (shard) =>
     shard.putValue(key, value),
   );
   return jsonResponse(outcome === "created" ? 201 : 200, { key, outcome });
@@ -41,9 +39,7 @@ async function deleteValue(
   ctx: RequestContext,
   key: string,
 ): Promise<Response> {
-  await callShard(ctx.env, SINGLE_SHARD_NAME, (shard) =>
-    shard.deleteValue(key),
-  );
+  await callOwner(ctx.env, [key], (shard) => shard.deleteValue(key));
   return new Response(null, { status: 204 });
 }
 

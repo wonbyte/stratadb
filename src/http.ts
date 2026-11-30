@@ -43,10 +43,17 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   payload_too_large: 413,
   account_not_found: 404,
   account_conflict: 409,
-  transfer_not_found: 404,
   insufficient_funds: 422,
   balance_limit_exceeded: 422,
   idempotency_conflict: 409,
+  cross_shard_unsupported: 501,
+  rebalance_in_progress: 409,
+  // The next three are routing-internal. The Worker normally resolves them
+  // by refreshing its map and retrying; they only reach a client when that
+  // is exhausted, and then mean "try again shortly".
+  stale_map: 503,
+  slot_migrating: 503,
+  slot_state_conflict: 500,
   overloaded: 503,
   unavailable: 503,
   internal: 500,
@@ -89,6 +96,19 @@ export function errorResponse(
   );
 }
 
+/** Extra headers some statuses require. */
+function domainErrorHeaders(
+  code: ErrorCode,
+  retryAfter: Record<string, string>,
+): Record<string, string> {
+  if (code === "unauthorized") {
+    // RFC 9110 requires a 401 to say which authentication scheme to use.
+    return { "www-authenticate": "Bearer" };
+  }
+  // Every 503 tells the client when to come back.
+  return STATUS_BY_CODE[code] === 503 ? retryAfter : {};
+}
+
 /**
  * Converts anything a handler threw into an HTTP response.
  *
@@ -99,13 +119,15 @@ export function errorResponse(
  *  - Anything else: a bug. Logged with its stack, reported as a bare 500.
  */
 export function toErrorResponse(error: unknown, requestId: string): Response {
-  if (error instanceof DomainError) {
-    // RFC 9110 requires a 401 to say which authentication scheme to use.
-    const headers =
-      error.code === "unauthorized" ? { "www-authenticate": "Bearer" } : {};
-    return errorResponse(error.code, error.message, requestId, headers);
-  }
   const retryAfter = { "retry-after": String(RETRY_AFTER_SECONDS) };
+  if (error instanceof DomainError) {
+    return errorResponse(
+      error.code,
+      error.message,
+      requestId,
+      domainErrorHeaders(error.code, retryAfter),
+    );
+  }
   if (error instanceof OverloadedError) {
     log("warn", "shard overloaded", { requestId });
     return errorResponse(

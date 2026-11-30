@@ -1,22 +1,38 @@
 import { evictDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import type { Account, EntryPage, Transfer } from "../src/ledger";
-import { SINGLE_SHARD_NAME } from "../src/shard-client";
+import type { Account, EntryPage, LedgerAudit, Transfer } from "../src/ledger";
+import { INITIAL_SHARD_COUNT, shardNames } from "../src/shard-map";
 import {
   call,
   callJson,
   seededRandom,
   unique,
+  uniqueOnShard,
   type ErrorBody,
 } from "./helpers";
 
 /**
- * Every request in this file lands on the one production shard name, and
- * storage is shared by all tests in the file. So each test uses its own
- * account ids, and audits (which cover the whole shard) only assert facts
- * that hold no matter what other tests did.
+ * Storage is shared by all tests in this file, so each test uses its own
+ * account ids, and audits (which cover whole shards) only assert facts that
+ * hold no matter what other tests did.
+ *
+ * Transfers between accounts on different shards are not supported until
+ * the cross-shard transaction step, so tests that move money place their
+ * accounts on one shard with `uniqueOnShard`.
  */
+
+/** The shard the money-moving tests in this file use. */
+const HOME_SHARD = "shard-1";
+
+/** Audits every shard of the initial map. */
+function auditAllShards(): Promise<LedgerAudit[]> {
+  return Promise.all(
+    shardNames(INITIAL_SHARD_COUNT).map((name) =>
+      env.SHARD.getByName(name).auditLedger(),
+    ),
+  );
+}
 
 async function createAccount(
   accountId: string,
@@ -54,11 +70,11 @@ async function openAccounts(
   count: number,
   funding: number,
 ): Promise<{ bank: string; users: string[] }> {
-  const bank = unique("bank");
+  const bank = uniqueOnShard("bank", HOME_SHARD);
   await (await createAccount(bank, "system")).body?.cancel();
   const users: string[] = [];
   for (let index = 0; index < count; index++) {
-    const user = unique("user");
+    const user = uniqueOnShard("user", HOME_SHARD);
     users.push(user);
     await (await createAccount(user)).body?.cancel();
     const funded = await postTransfer(`fund-${user}`, bank, user, funding);
@@ -174,10 +190,6 @@ describe("transfers over HTTP", () => {
 
     expect((await readAccount(alice)).balance).toBe(600);
     expect((await readAccount(bob)).balance).toBe(1_400);
-
-    const fetched = await call(`/ledger/transfers/${transferId}`);
-    expect(fetched.status).toBe(200);
-    expect(await fetched.json()).toEqual(transfer);
   });
 
   it("replays a retried request (200) without moving money again", async () => {
@@ -216,20 +228,27 @@ describe("transfers over HTTP", () => {
   it("answers 404 when an account does not exist", async () => {
     const { users } = await openAccounts(1, 100);
     const [alice] = users as [string];
-    const response = await postTransfer(
-      unique("pay"),
-      alice,
-      unique("ghost"),
-      1,
-    );
+    const ghost = uniqueOnShard("ghost", HOME_SHARD);
+    const response = await postTransfer(unique("pay"), alice, ghost, 1);
     expect(response.status).toBe(404);
     expect(await errorCode(response)).toBe("account_not_found");
   });
 
-  it("answers 404 for an unknown transfer id", async () => {
+  it("answers 501 for accounts on different shards, moving nothing", async () => {
+    const { users } = await openAccounts(1, 100);
+    const [alice] = users as [string];
+    const elsewhere = uniqueOnShard("user", "shard-2");
+    await (await createAccount(elsewhere)).body?.cancel();
+    const response = await postTransfer(unique("pay"), alice, elsewhere, 10);
+    expect(response.status).toBe(501);
+    expect(await errorCode(response)).toBe("cross_shard_unsupported");
+    expect((await readAccount(alice)).balance).toBe(100);
+  });
+
+  it("no longer exposes transfers by id", async () => {
     const response = await call(`/ledger/transfers/${unique("ghost")}`);
     expect(response.status).toBe(404);
-    expect(await errorCode(response)).toBe("transfer_not_found");
+    expect(await errorCode(response)).toBe("not_found");
   });
 
   it("requires the Idempotency-Key header", async () => {
@@ -315,7 +334,7 @@ describe("invariant through the Worker", () => {
     // Safe: the index is always below users.length.
     const pick = (): string =>
       users[Math.floor(random() * users.length)] as string;
-    const shard = env.SHARD.getByName(SINGLE_SHARD_NAME);
+    const shard = env.SHARD.getByName(HOME_SHARD);
     const expected = new Map(users.map((user) => [user, FUNDING]));
     const statusCounts = new Map<number, number>();
 
@@ -367,9 +386,10 @@ describe("invariant through the Worker", () => {
       }
 
       await evictDurableObject(shard);
-      const audit = await shard.auditLedger();
-      expect(audit.consistent).toBe(true);
-      expect(audit.balanceSum).toBe(0);
+      const audits = await auditAllShards();
+      expect(audits.every((audit) => audit.consistent)).toBe(true);
+      // The global invariant: all balances on all shards sum to zero.
+      expect(audits.reduce((sum, audit) => sum + audit.balanceSum, 0)).toBe(0);
     }
 
     // All three outcomes must have occurred for the test to mean anything.

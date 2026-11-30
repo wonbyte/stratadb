@@ -62,7 +62,7 @@ async function balanceOf(
 
 describe("accounts", () => {
   it("creates an account with a zero balance and version 0", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     expect(valueOf(await shard.createAccount("alice", "user"))).toEqual({
       account: { accountId: "alice", kind: "user", balance: 0, version: 0 },
       created: true,
@@ -70,7 +70,7 @@ describe("accounts", () => {
   });
 
   it("treats a repeated create as a successful retry", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice"], 500);
     const retry = valueOf(await shard.createAccount("alice", "user"));
     expect(retry.created).toBe(false);
@@ -79,7 +79,7 @@ describe("accounts", () => {
   });
 
   it("rejects creating an existing account with a different kind", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await shard.createAccount("alice", "user");
     expect(codeOf(await shard.createAccount("alice", "system"))).toBe(
       "account_conflict",
@@ -87,21 +87,21 @@ describe("accounts", () => {
   });
 
   it("reports a missing account", async () => {
-    expect(codeOf(await freshShard().getAccount("nobody"))).toBe(
+    expect(codeOf(await (await freshShard()).getAccount("nobody"))).toBe(
       "account_not_found",
     );
   });
 
   it("rejects a malformed account id", async () => {
-    expect(codeOf(await freshShard().createAccount("no spaces", "user"))).toBe(
-      "invalid_request",
-    );
+    expect(
+      codeOf(await (await freshShard()).createAccount("no spaces", "user")),
+    ).toBe("invalid_request");
   });
 });
 
 describe("transfers", () => {
   it("moves money and records a debit and a credit", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 1_000);
 
     const outcome = valueOf(
@@ -134,20 +134,27 @@ describe("transfers", () => {
 
     const aliceEntries = valueOf(await shard.listEntries("alice", 0, 10));
     expect(aliceEntries.entries.at(-1)).toEqual({
-      seq: outcome.transfer.seq,
+      version: 2,
       transferId: "t1",
+      counterparty: "bob",
       amount: -250,
       balanceAfter: 750,
     });
-    expect(valueOf(await shard.getTransfer("t1"))).toEqual(outcome.transfer);
+    const bobEntries = valueOf(await shard.listEntries("bob", 0, 10));
+    expect(bobEntries.entries.at(-1)).toEqual({
+      version: 2,
+      transferId: "t1",
+      counterparty: "alice",
+      amount: 250,
+      balanceAfter: 1_250,
+    });
   });
 
-  it("assigns strictly increasing sequence numbers", async () => {
-    const shard = freshShard();
+  it("numbers an account's entries 1, 2, 3, ... with its version", async () => {
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 100);
-    const seqs: number[] = [];
     for (let index = 0; index < 5; index++) {
-      const outcome = valueOf(
+      valueOf(
         await shard.transfer(
           {
             transferId: `t${index}`,
@@ -158,14 +165,16 @@ describe("transfers", () => {
           REQUEST_ID,
         ),
       );
-      seqs.push(outcome.transfer.seq);
     }
-    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
-    expect(new Set(seqs).size).toBe(seqs.length);
+    const page = valueOf(await shard.listEntries("alice", 0, 10));
+    expect(page.entries.map((entry) => entry.version)).toEqual([
+      1, 2, 3, 4, 5, 6,
+    ]);
+    expect(valueOf(await shard.getAccount("alice")).version).toBe(6);
   });
 
   it("lets a system account go negative but never a user account", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 100);
     expect(await balanceOf(shard, "bank")).toBe(-200);
 
@@ -179,7 +188,7 @@ describe("transfers", () => {
   });
 
   it("allows spending a balance down to exactly zero", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 100);
     valueOf(
       await shard.transfer(
@@ -196,7 +205,7 @@ describe("transfers", () => {
   });
 
   it("leaves no trace of a failed transfer", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice"], 100);
     const before = await shard.auditLedger();
 
@@ -222,7 +231,6 @@ describe("transfers", () => {
     expect(codeOf(missingSource)).toBe("account_not_found");
 
     expect(await shard.auditLedger()).toEqual(before);
-    expect(codeOf(await shard.getTransfer("t1"))).toBe("transfer_not_found");
   });
 
   it.each([
@@ -233,7 +241,7 @@ describe("transfers", () => {
     ["transfer to self", { toAccount: "alice" }],
     ["malformed transfer id", { transferId: "bad id" }],
   ])("rejects %s", async (_label, override) => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 100);
     const request: TransferRequest = {
       transferId: "t1",
@@ -248,7 +256,7 @@ describe("transfers", () => {
   });
 
   it("refuses to push a balance past the safe-integer cap", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await shard.createAccount("bank", "system");
     await shard.createAccount("vault", "user");
     // Seed balances right at the cap directly; reaching it through the API
@@ -276,7 +284,7 @@ describe("idempotency", () => {
   };
 
   it("applies a retried transfer exactly once", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 1_000);
 
     const first = valueOf(await shard.transfer(request, REQUEST_ID));
@@ -290,7 +298,7 @@ describe("idempotency", () => {
   });
 
   it("replays even when the balance could no longer cover the amount", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 300);
     valueOf(await shard.transfer(request, REQUEST_ID));
     expect(await balanceOf(shard, "alice")).toBe(0);
@@ -302,7 +310,7 @@ describe("idempotency", () => {
   });
 
   it("rejects reuse of a transfer id with different parameters", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 1_000);
     valueOf(await shard.transfer(request, REQUEST_ID));
 
@@ -310,6 +318,8 @@ describe("idempotency", () => {
       { ...request, amount: 301 },
       { ...request, toAccount: "bank" },
       { ...request, fromAccount: "bank" },
+      // The same id in the opposite direction is a different transfer too.
+      { ...request, fromAccount: "bob", toAccount: "alice" },
     ]) {
       expect(codeOf(await shard.transfer(changed, REQUEST_ID))).toBe(
         "idempotency_conflict",
@@ -319,7 +329,7 @@ describe("idempotency", () => {
   });
 
   it("does not remember a failed transfer, so a later retry can succeed", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 0);
     expect(codeOf(await shard.transfer(request, REQUEST_ID))).toBe(
       "insufficient_funds",
@@ -341,7 +351,7 @@ describe("idempotency", () => {
   });
 
   it("commits once when the same transfer is sent many times at once", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 1_000);
     const outcomes = await Promise.all(
       Array.from({ length: 20 }, () => shard.transfer(request, REQUEST_ID)),
@@ -355,7 +365,7 @@ describe("idempotency", () => {
   });
 
   it("remembers a transfer across an eviction", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 1_000);
     const first = valueOf(await shard.transfer(request, REQUEST_ID));
     await evictDurableObject(shard);
@@ -367,7 +377,7 @@ describe("idempotency", () => {
 
 describe("entry pagination", () => {
   it("pages through an account's history without gaps or repeats", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 1_000);
     for (let index = 0; index < 7; index++) {
       await shard.transfer(
@@ -401,7 +411,7 @@ describe("entry pagination", () => {
   });
 
   it("returns an empty final page for an account with no entries", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await shard.createAccount("alice", "user");
     expect(valueOf(await shard.listEntries("alice", 0, 10))).toEqual({
       entries: [],
@@ -410,7 +420,7 @@ describe("entry pagination", () => {
   });
 
   it("validates the page parameters and the account", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await shard.createAccount("alice", "user");
     expect(codeOf(await shard.listEntries("alice", 0, 0))).toBe(
       "invalid_request",
@@ -429,7 +439,7 @@ describe("entry pagination", () => {
 
 describe("audit", () => {
   it("detects a balance that was changed outside a transfer", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["alice"], 100);
     expect((await shard.auditLedger()).consistent).toBe(true);
 
@@ -444,16 +454,35 @@ describe("audit", () => {
     expect(audit.mismatchedAccounts).toBe(1);
   });
 
-  it("detects a transfer with a missing entry", async () => {
-    const shard = freshShard();
+  it("detects a missing entry", async () => {
+    const shard = await freshShard();
     await openAccounts(shard, ["alice"], 100);
     await runInDurableObject(shard, (_instance: Shard, state) => {
       state.storage.sql.exec("DELETE FROM entries WHERE account_id = 'bank'");
     });
     const audit = await shard.auditLedger();
     expect(audit.consistent).toBe(false);
-    expect(audit.unbalancedTransfers).toBe(1);
+    // The bank's balance and version no longer match its (empty) history.
+    expect(audit.mismatchedAccounts).toBe(1);
     expect(audit.entrySum).toBe(100);
+  });
+
+  it("detects a user account below zero", async () => {
+    const shard = await freshShard();
+    await openAccounts(shard, ["alice"], 100);
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      // Rebuild the table without its CHECK constraint to plant the fault.
+      state.storage.sql.exec("ALTER TABLE accounts RENAME TO accounts_old");
+      state.storage.sql.exec(
+        "CREATE TABLE accounts AS SELECT * FROM accounts_old",
+      );
+      state.storage.sql.exec(
+        "UPDATE accounts SET balance = -1 WHERE account_id = 'alice'",
+      );
+    });
+    const audit = await shard.auditLedger();
+    expect(audit.overdrawnUserAccounts).toBe(1);
+    expect(audit.consistent).toBe(false);
   });
 });
 
@@ -472,7 +501,7 @@ describe("invariant under concurrency, retries and eviction", () => {
   const MAX_AMOUNT = 900;
 
   it("keeps the sum of all balances at zero and applies each transfer once", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ACCOUNTS, FUNDING);
     const random = seededRandom(20261130);
     const pick = (): string =>
@@ -537,8 +566,9 @@ describe("invariant under concurrency, retries and eviction", () => {
       const audit = await shard.auditLedger();
       expect(audit.consistent).toBe(true);
       expect(audit.balanceSum).toBe(0);
-      // Funding transfers plus every distinct committed transfer, no more.
-      expect(audit.transferCount).toBe(ACCOUNTS.length + committedIds.size);
+      // Two entries for each funding transfer and each distinct committed
+      // transfer, and not one more.
+      expect(audit.entryCount).toBe(2 * (ACCOUNTS.length + committedIds.size));
     }
 
     // The test is only meaningful if both paths were exercised.
@@ -559,7 +589,7 @@ describe("invariant under concurrency, retries and eviction", () => {
   });
 
   it("gives every duplicate of a committed transfer the same result", async () => {
-    const shard = freshShard();
+    const shard = await freshShard();
     await openAccounts(shard, ["a", "b"], 10_000);
     const requests = Array.from({ length: 30 }, (_, index) => ({
       transferId: `t${index % 10}`,
@@ -570,14 +600,13 @@ describe("invariant under concurrency, retries and eviction", () => {
     const outcomes = await Promise.all(
       requests.map((request) => shard.transfer(request, REQUEST_ID)),
     );
-    const seqById = new Map<string, number>();
-    for (const outcome of outcomes) {
-      const { transfer } = valueOf(outcome);
-      const known = seqById.get(transfer.transferId);
-      expect(known ?? transfer.seq).toBe(transfer.seq);
-      seqById.set(transfer.transferId, transfer.seq);
-    }
-    expect(seqById.size).toBe(10);
+    const committed = outcomes.filter((outcome) => !valueOf(outcome).replayed);
+    expect(committed).toHaveLength(10);
+    // Each transfer id left exactly one entry in the receiving account.
+    const history = valueOf(await shard.listEntries("b", 1, 100));
+    expect(history.entries.map((entry) => entry.transferId).sort()).toEqual(
+      Array.from({ length: 10 }, (_, index) => `t${index}`).sort(),
+    );
     // 1 + 2 + ... + 10 = 55 moved exactly once.
     expect(await balanceOf(shard, "b")).toBe(10_055);
   });

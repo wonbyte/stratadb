@@ -5,12 +5,13 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 
 ## Status
 
-| Step | Scope                                              | State   |
-| ---- | -------------------------------------------------- | ------- |
-| 1-2  | Worker, one SQLite shard, key-value API            | done    |
-| 3    | Double-entry ledger, idempotency, migrations       | done    |
-| 4    | CI/CD, authentication, staging and production      | done    |
-| 5+   | Sharding, cross-shard transactions, MVCC, and more | pending |
+| Step | Scope                                         | State   |
+| ---- | --------------------------------------------- | ------- |
+| 1-2  | Worker, one SQLite shard, key-value API       | done    |
+| 3    | Double-entry ledger, idempotency, migrations  | done    |
+| 4    | CI/CD, authentication, staging and production | done    |
+| 5    | Sharding, shard map, rebalancing              | done    |
+| 6+   | Cross-shard transactions, MVCC, and more      | pending |
 
 ## Develop
 
@@ -95,8 +96,8 @@ Keys are at most 512 bytes of UTF-8 and may contain slashes.
 
 Amounts are integers in minor units (for example cents). "user" accounts
 cannot go negative; "system" accounts can, and money enters the ledger as a
-transfer from a system account. The sum of all balances is therefore always
-zero.
+transfer from a system account. The sum of all balances, across all shards,
+is therefore always zero.
 
 | Request                             | Success                  |
 | ----------------------------------- | ------------------------ |
@@ -104,13 +105,48 @@ zero.
 | `GET /ledger/accounts/<id>`         | 200                      |
 | `GET /ledger/accounts/<id>/entries` | 200, `?after=&limit=`    |
 | `POST /ledger/transfers`            | 201, or 200 on a replay  |
-| `GET /ledger/transfers/<id>`        | 200                      |
 
 `POST /ledger/transfers` requires an `Idempotency-Key` header, which becomes
 the transfer id, and a JSON body `{ "fromAccount", "toAccount", "amount" }`.
 Repeating a request with the same key returns the stored transfer with
 `Idempotent-Replayed: true` and moves no money. Reusing a key with different
-parameters is a 409.
+parameters is a 409. A transfer id is unique per account: the record of a
+transfer lives in the two accounts' histories, so it moves with them when
+data is rebalanced.
+
+A transfer between accounts on different shards answers 501 until
+cross-shard transactions (step 6) are in place.
+
+### Operations
+
+| Request                 | Success | Notes                                       |
+| ----------------------- | ------- | ------------------------------------------- |
+| `GET /admin/shard-map`  | 200     | the authoritative map and moves in progress |
+| `POST /admin/rebalance` | 202     | body `{ "shardCount": n }`, 1 to 64         |
+
+## Sharding
+
+Every key and account id hashes to one of 256 fixed **slots**. Shards own
+slots, and the **shard map** (slot to shard, with a version) says who owns
+what.
+
+- The **Directory** Durable Object holds the authoritative map and is the
+  only place it changes.
+- A copy is published to **Workers KV**. KV is eventually consistent, so
+  that copy is a routing hint only and may be minutes old.
+- Every **shard** durably records the slots it owns and rejects requests for
+  any other slot. The Worker then fetches the map from the Directory and
+  retries, a bounded number of times.
+
+Rebalancing moves one slot at a time: the source shard freezes the slot,
+its rows are copied in pages to the target, the Directory commits a new map
+version, the target starts serving, and the source deletes its copy. The
+source stops serving before the target starts, so a key is never writable
+on two shards. While a slot is frozen (normally well under a second),
+requests for it wait briefly and otherwise answer 503 with `Retry-After`.
+
+Each step is persisted before it is acted on and is idempotent, and the
+Directory's alarm resumes unfinished moves after any crash or eviction.
 
 ## Layout
 
@@ -121,7 +157,13 @@ parameters is a 409.
 | `src/http.ts`          | Responses, error-to-HTTP mapping, bounded bodies    |
 | `src/routes-kv.ts`     | Key-value routes                                    |
 | `src/routes-ledger.ts` | Ledger routes                                       |
-| `src/shard-client.ts`  | Shard selection and the retry-wrapped RPC call      |
+| `src/routes-admin.ts`  | Operator routes                                     |
+| `src/router.ts`        | Shard map cache, routing and stale-map retry        |
+| `src/partition.ts`     | Key to slot hashing                                 |
+| `src/shard-map.ts`     | Shard map type, validation and rebalance planning   |
+| `src/directory.ts`     | Directory Durable Object: map authority, slot moves |
+| `src/slots.ts`         | Per-shard slot ownership states                     |
+| `src/slot-data.ts`     | Paged export, import and purge of a slot            |
 | `src/retry.ts`         | The one retry policy (backoff, jitter, no overload) |
 | `src/shard.ts`         | Shard Durable Object: RPC surface over SQLite       |
 | `src/ledger.ts`        | Double-entry ledger logic and audit                 |

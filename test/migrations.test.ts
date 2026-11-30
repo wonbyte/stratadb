@@ -28,7 +28,7 @@ const NEXT_VERSION = SHARD_MIGRATIONS.length + 1;
 
 describe("runMigrations", () => {
   it("has applied every shard migration by the time a request runs", async () => {
-    await runInDurableObject(freshShard(), (_instance: Shard, state) => {
+    await runInDurableObject(await freshShard(), (_instance: Shard, state) => {
       expect(appliedVersions(state.storage)).toEqual(
         SHARD_MIGRATIONS.map((migration) => migration.version),
       );
@@ -36,7 +36,7 @@ describe("runMigrations", () => {
   });
 
   it("is a no-op when run again", async () => {
-    await runInDurableObject(freshShard(), (_instance: Shard, state) => {
+    await runInDurableObject(await freshShard(), (_instance: Shard, state) => {
       const before = appliedVersions(state.storage);
       expect(runMigrations(state.storage, SHARD_MIGRATIONS)).toBe(
         SHARD_MIGRATIONS.length,
@@ -46,7 +46,7 @@ describe("runMigrations", () => {
   });
 
   it("applies only the migrations that are new", async () => {
-    await runInDurableObject(freshShard(), (_instance: Shard, state) => {
+    await runInDurableObject(await freshShard(), (_instance: Shard, state) => {
       const extended: Migration[] = [
         ...SHARD_MIGRATIONS,
         {
@@ -62,7 +62,7 @@ describe("runMigrations", () => {
   });
 
   it("rolls back a migration that fails part-way and records nothing", async () => {
-    await runInDurableObject(freshShard(), (_instance: Shard, state) => {
+    await runInDurableObject(await freshShard(), (_instance: Shard, state) => {
       const broken: Migration[] = [
         ...SHARD_MIGRATIONS,
         {
@@ -84,7 +84,7 @@ describe("runMigrations", () => {
   });
 
   it("tolerates a schema newer than the code (rollback of a deploy)", async () => {
-    await runInDurableObject(freshShard(), (_instance: Shard, state) => {
+    await runInDurableObject(await freshShard(), (_instance: Shard, state) => {
       const newer: Migration[] = [
         ...SHARD_MIGRATIONS,
         { version: NEXT_VERSION, name: "from the future", statements: [] },
@@ -96,7 +96,7 @@ describe("runMigrations", () => {
   });
 
   it("rejects a migration list with a gap or wrong order", async () => {
-    await runInDurableObject(freshShard(), (_instance: Shard, state) => {
+    await runInDurableObject(await freshShard(), (_instance: Shard, state) => {
       const gap: Migration[] = [
         ...SHARD_MIGRATIONS,
         { version: NEXT_VERSION + 1, name: "skips one", statements: [] },

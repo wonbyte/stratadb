@@ -7,7 +7,13 @@
  */
 
 import { env, exports } from "cloudflare:workers";
+import { SLOT_COUNT, slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
+import {
+  INITIAL_SHARD_COUNT,
+  initialShardMap,
+  ownerOfSlot,
+} from "../src/shard-map";
 
 const ORIGIN = "https://stratadb.test";
 
@@ -19,9 +25,49 @@ export function unique(prefix: string): string {
   return `${prefix}-${counter}`;
 }
 
-/** Returns a stub for a shard that only the calling test uses. */
-export function freshShard(): DurableObjectStub<Shard> {
+/** Every slot number, for giving a test shard the whole key space. */
+export const ALL_SLOTS: readonly number[] = Array.from(
+  { length: SLOT_COUNT },
+  (_, slot) => slot,
+);
+
+/**
+ * Returns a stub for a shard that only the calling test uses and that owns
+ * no slots yet, so it rejects every data request.
+ */
+export function unassignedShard(): DurableObjectStub<Shard> {
   return env.SHARD.getByName(unique("test-shard"));
+}
+
+/**
+ * Returns a stub for a shard that only the calling test uses and that owns
+ * every slot, so shard-level tests can use any key or account id.
+ */
+export async function freshShard(): Promise<DurableObjectStub<Shard>> {
+  const shard = unassignedShard();
+  await shard.assignSlots(ALL_SLOTS, 1);
+  return shard;
+}
+
+/** The map a brand-new cluster starts with. */
+export const INITIAL_MAP = initialShardMap(INITIAL_SHARD_COUNT);
+
+/** Returns the shard that owns `id` in the initial map. */
+export function initialOwner(id: string): string {
+  return ownerOfSlot(INITIAL_MAP, slotOf(id));
+}
+
+/**
+ * Returns an unused id that the initial map places on `shardName`. Lets
+ * Worker-level tests pick accounts that share a shard.
+ */
+export function uniqueOnShard(prefix: string, shardName: string): string {
+  for (;;) {
+    const id = unique(prefix);
+    if (initialOwner(id) === shardName) {
+      return id;
+    }
+  }
 }
 
 /** Sends a request through the Worker's fetch handler, with no credentials. */

@@ -1,0 +1,119 @@
+/**
+ * Helpers for tests that run a whole cluster: the Directory, several
+ * shards, KV and the Worker's router.
+ */
+
+import { evictDurableObject, reset, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import {
+  DIRECTORY_NAME,
+  type Directory,
+  type DirectoryStatus,
+  type RebalancePlan,
+} from "../src/directory";
+import type { Result } from "../src/errors";
+import type { LedgerAudit } from "../src/ledger";
+import { clearMapCache } from "../src/router";
+import type { Shard } from "../src/shard";
+import { shardNames } from "../src/shard-map";
+
+/** More shards than any test in this suite creates. */
+const MAX_TEST_SHARDS = 8;
+
+/** Returns a stub for the Directory. */
+export function directory(): DurableObjectStub<Directory> {
+  return env.DIRECTORY.getByName(DIRECTORY_NAME);
+}
+
+/** Returns a stub for a real (routed) shard. */
+export function shardStub(name: string): DurableObjectStub<Shard> {
+  return env.SHARD.getByName(name);
+}
+
+/** The shards a test may have touched. */
+export function allShardNames(): string[] {
+  return shardNames(MAX_TEST_SHARDS);
+}
+
+/**
+ * Wipes all storage and the Worker's in-memory map cache, so each test
+ * starts from a cluster that has never been bootstrapped.
+ */
+export async function resetCluster(): Promise<void> {
+  await reset();
+  clearMapCache();
+}
+
+/** Reads the Directory's status. */
+export function status(): Promise<DirectoryStatus> {
+  return directory().status();
+}
+
+/**
+ * Plans a rebalance but removes the alarm that would carry it out, so the
+ * test decides when each step runs (with `directory().stepMoves()`).
+ *
+ * Without this, the real alarm fires in the background and races the test.
+ * Planning and removing the alarm happen inside one Durable Object turn
+ * with only storage operations between them, so the alarm cannot fire in
+ * the gap.
+ */
+export function planRebalance(
+  shardCount: number,
+): Promise<Result<RebalancePlan>> {
+  return runInDurableObject(directory(), async (instance: Directory, state) => {
+    const plan = await instance.rebalance(shardCount);
+    await state.storage.deleteAlarm();
+    return plan;
+  });
+}
+
+/**
+ * Steps the Directory until no work is left. Correct whether or not an
+ * alarm is also running: every step is idempotent.
+ */
+export async function finishRebalance(): Promise<void> {
+  while ((await directory().stepMoves()) !== "idle") {
+    // One state transition per call.
+  }
+}
+
+/** Evicts an object if it is running; an idle object is already evicted. */
+export async function evictIfRunning(stub: DurableObjectStub): Promise<void> {
+  try {
+    await evictDurableObject(stub);
+  } catch {
+    // Not running: nothing in memory to drop.
+  }
+}
+
+/** Evicts the Directory and every shard. */
+export async function evictEverything(): Promise<void> {
+  await evictIfRunning(directory());
+  for (const name of allShardNames()) {
+    await evictIfRunning(shardStub(name));
+  }
+}
+
+/** Audits every shard. */
+export function auditAll(): Promise<LedgerAudit[]> {
+  return Promise.all(
+    allShardNames().map((name) => shardStub(name).auditLedger()),
+  );
+}
+
+/**
+ * For every slot, counts the shards that currently have it in the `owned`
+ * state. The core safety property is that no count ever exceeds one.
+ */
+export async function ownerCounts(): Promise<Map<number, number>> {
+  const counts = new Map<number, number>();
+  for (const name of allShardNames()) {
+    for (const record of await shardStub(name).listSlots()) {
+      if (record.state === "owned") {
+        counts.set(record.slot, (counts.get(record.slot) ?? 0) + 1);
+      }
+    }
+  }
+  return counts;
+}

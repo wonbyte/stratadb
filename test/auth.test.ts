@@ -66,6 +66,8 @@ describe("bearer authentication", () => {
       [`/ledger/accounts/${unique("a")}/entries`, { method: "GET" }],
       ["/ledger/transfers", { method: "POST", body: "{}" }],
       [`/ledger/transfers/${unique("t")}`, { method: "GET" }],
+      ["/admin/shard-map", { method: "GET" }],
+      ["/admin/rebalance", { method: "POST", body: "{}" }],
       ["/no-such-route", { method: "GET" }],
     ];
     for (const [path, init] of requests) {
