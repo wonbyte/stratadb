@@ -13,10 +13,18 @@
 // Every write is idempotent, so re-running a failed job is always safe.
 // Exits with a non-zero status on the first failed check.
 
-/** How many times to poll /health while a new deployment propagates. */
-const HEALTH_ATTEMPTS = 10;
+/**
+ * Consecutive healthy answers required before the checks start. A new
+ * workers.dev address takes a little while to reach every Cloudflare
+ * location: until it has, some requests are answered 404 by the edge
+ * without reaching the Worker at all. One healthy answer is not enough to
+ * know it has settled.
+ */
+const HEALTH_STREAK = 5;
+/** How long to keep polling /health before giving up, in milliseconds. */
+const HEALTH_DEADLINE_MS = 120_000;
 /** Pause between health polls, in milliseconds. */
-const HEALTH_RETRY_DELAY_MS = 3_000;
+const HEALTH_RETRY_DELAY_MS = 2_000;
 /** Per-request timeout, in milliseconds. */
 const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -77,24 +85,33 @@ function expectStatus(response, allowed, what) {
 }
 
 async function waitForHealth() {
-  for (let attempt = 1; ; attempt++) {
+  const deadline = Date.now() + HEALTH_DEADLINE_MS;
+  let streak = 0;
+  for (;;) {
     try {
       const response = await request("GET", "/health", { anonymous: true });
-      if (response.status === 200) {
-        return;
+      streak = response.status === 200 ? streak + 1 : 0;
+      if (response.status !== 200) {
+        console.log(`smoke: /health answered ${response.status}`);
       }
-      console.log(`smoke: /health answered ${response.status}`);
     } catch (error) {
+      streak = 0;
       console.log(`smoke: /health failed: ${error.message}`);
     }
-    check(attempt < HEALTH_ATTEMPTS, "the Worker never became healthy");
+    if (streak >= HEALTH_STREAK) {
+      return;
+    }
+    check(Date.now() < deadline, "the Worker never became healthy");
     await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_DELAY_MS));
   }
 }
 
 async function checkAuthentication() {
   const anonymous = await request("GET", "/", { anonymous: true });
-  check(anonymous.status === 401, "a request without a token must get 401");
+  check(
+    anonymous.status === 401,
+    `a request without a token must get 401, got ${anonymous.status}: ${anonymous.text.slice(0, 200)}`,
+  );
   const authenticated = await request("GET", "/");
   expectStatus(authenticated, [200], "authenticated GET /");
 }
