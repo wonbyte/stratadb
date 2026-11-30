@@ -3,13 +3,18 @@ import { describe, expect, it } from "vitest";
 import type { ErrorCode, Result } from "../src/errors";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
+import { EXPORT_PAGE_ROWS, FIRST_SLOT_CURSOR } from "../src/slot-data";
 import {
-  EXPORT_PAGE_ROWS,
-  FIRST_SLOT_CURSOR,
-  type SlotCursor,
-  type SlotPage,
-} from "../src/slot-data";
-import { ALL_SLOTS, freshShard, unassignedShard } from "./helpers";
+  ALL_SLOTS,
+  copySlot,
+  del,
+  freshShard,
+  get,
+  keysInSlot,
+  moveSlot,
+  put,
+  unassignedShard,
+} from "./helpers";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -24,50 +29,6 @@ function valueOf<T>(result: Result<T>): T {
   return result.value;
 }
 
-/** Returns `count` distinct keys that all hash to `slot`. */
-function keysInSlot(slot: number, count: number, prefix = "key"): string[] {
-  const keys: string[] = [];
-  for (let index = 0; keys.length < count; index++) {
-    const key = `${prefix}-${index}`;
-    if (slotOf(key) === slot) {
-      keys.push(key);
-    }
-  }
-  return keys;
-}
-
-/** Copies every page of `slot` from `source` to `target`; returns the pages. */
-async function copySlot(
-  source: ShardStub,
-  target: ShardStub,
-  slot: number,
-): Promise<SlotPage[]> {
-  const pages: SlotPage[] = [];
-  let cursor: SlotCursor | null = FIRST_SLOT_CURSOR;
-  while (cursor !== null) {
-    const page: SlotPage = valueOf(await source.exportSlotPage(slot, cursor));
-    valueOf(await target.importSlotPage(slot, page));
-    pages.push(page);
-    cursor = page.next;
-  }
-  return pages;
-}
-
-/** Runs the whole move protocol for one slot, as the Directory would. */
-async function moveSlot(
-  source: ShardStub,
-  target: ShardStub,
-  slot: number,
-  version: number,
-): Promise<SlotPage[]> {
-  valueOf(await source.beginSlotExport(slot));
-  valueOf(await target.beginSlotImport(slot));
-  const pages = await copySlot(source, target, slot);
-  valueOf(await target.activateSlot(slot, version));
-  valueOf(await source.releaseSlot(slot, version));
-  return pages;
-}
-
 /** Counts the rows a shard physically holds for a slot, in all tables. */
 function rowsHeld(shard: ShardStub, slot: number): Promise<number> {
   return runInDurableObject(shard, (_instance: Shard, state) => {
@@ -77,7 +38,12 @@ function rowsHeld(shard: ShardStub, slot: number): Promise<number> {
           n: number;
         }>(`SELECT COUNT(*) AS n FROM ${table} WHERE slot = ?`, slot)
         .one().n;
-    return count("kv") + count("accounts") + count("entries") + count("holds");
+    return (
+      count("kv_versions") +
+      count("accounts") +
+      count("entries") +
+      count("holds")
+    );
   });
 }
 
@@ -93,9 +59,9 @@ describe("ownership check", () => {
       amount: 1,
     };
     const results = [
-      await shard.getValue("k"),
-      await shard.putValue("k", "v"),
-      await shard.deleteValue("k"),
+      await get(shard, "k"),
+      await put(shard, "k", "v"),
+      await del(shard, "k"),
       await shard.createAccount("alice", "user"),
       await shard.getAccount("alice"),
       await shard.listEntries("alice", 0, 10),
@@ -109,9 +75,9 @@ describe("ownership check", () => {
   it("serves only the slots it was assigned", async () => {
     const shard = unassignedShard();
     await shard.assignSlots([SLOT], 1);
-    expect(codeOf(await shard.putValue("probe", "v"))).toBe("ok");
+    expect(codeOf(await put(shard, "probe", "v"))).toBe("ok");
     const [elsewhere] = keysInSlot((SLOT + 1) % 256, 1) as [string];
-    expect(codeOf(await shard.putValue(elsewhere, "v"))).toBe("stale_map");
+    expect(codeOf(await put(shard, elsewhere, "v"))).toBe("stale_map");
   });
 
   it("rejects a transfer when only one account's slot is owned", async () => {
@@ -129,7 +95,7 @@ describe("ownership check", () => {
 
   it("validates before it checks ownership", async () => {
     const shard = unassignedShard();
-    expect(codeOf(await shard.getValue(""))).toBe("invalid_request");
+    expect(codeOf(await get(shard, ""))).toBe("invalid_request");
   });
 
   it("records ownership durably, across eviction", async () => {
@@ -139,7 +105,7 @@ describe("ownership check", () => {
     expect(await shard.listSlots()).toEqual([
       { slot: SLOT, state: "owned", mapVersion: 7 },
     ]);
-    expect(codeOf(await shard.putValue("probe", "v"))).toBe("ok");
+    expect(codeOf(await put(shard, "probe", "v"))).toBe("ok");
   });
 });
 
@@ -161,7 +127,7 @@ describe("assignSlots", () => {
     await moveSlot(source, target, SLOT, 2);
     // A late, duplicated bootstrap message must change nothing.
     await source.assignSlots(ALL_SLOTS, 1);
-    expect(codeOf(await source.putValue("probe", "v"))).toBe("stale_map");
+    expect(codeOf(await put(source, "probe", "v"))).toBe("stale_map");
   });
 });
 
@@ -171,23 +137,23 @@ describe("slot move protocol", () => {
     const target = unassignedShard();
     const keys = keysInSlot(SLOT, EXPORT_PAGE_ROWS * 2 + 30);
     for (const key of keys) {
-      valueOf(await source.putValue(key, `value of ${key}`));
+      valueOf(await put(source, key, `value of ${key}`));
     }
 
     const pages = await moveSlot(source, target, SLOT, 2);
 
-    // 2 full pages and a partial one of kv, then one page each for
-    // accounts, entries and holds.
+    // 2 full pages and a partial one of key versions, then a final page
+    // that found the remaining tables empty.
     expect(pages.map((page) => page.kv.length)).toEqual([
       EXPORT_PAGE_ROWS,
       EXPORT_PAGE_ROWS,
       30,
       0,
-      0,
-      0,
     ]);
+    // The first page carries the slot's sequence state: one commit per key.
+    expect(pages[0]?.meta).toEqual({ seq: keys.length, snapshotFloor: 0 });
     for (const key of keys) {
-      expect(await target.getValue(key)).toEqual({
+      expect(await get(target, key)).toEqual({
         ok: true,
         value: `value of ${key}`,
       });
@@ -204,7 +170,7 @@ describe("slot move protocol", () => {
     // about half a megabyte each.
     const value = "x".repeat(60_000);
     for (const key of keys) {
-      valueOf(await source.putValue(key, value));
+      valueOf(await put(source, key, value));
     }
     const pages = await moveSlot(source, target, SLOT, 2);
     const kvPages = pages.filter((page) => page.kv.length > 0);
@@ -213,7 +179,7 @@ describe("slot move protocol", () => {
       expect(page.kv.length).toBeLessThan(12);
     }
     for (const key of keys) {
-      expect(valueOf(await target.getValue(key))).toBe(value);
+      expect(valueOf(await get(target, key))).toBe(value);
     }
   });
 
@@ -329,40 +295,40 @@ describe("slot move protocol", () => {
   it("is frozen on the source and closed on the target during the copy", async () => {
     const source = await freshShard();
     const target = unassignedShard();
-    valueOf(await source.putValue("probe", "before"));
+    valueOf(await put(source, "probe", "before"));
 
     valueOf(await source.beginSlotExport(SLOT));
     valueOf(await target.beginSlotImport(SLOT));
     await copySlot(source, target, SLOT);
 
     for (const shard of [source, target]) {
-      expect(codeOf(await shard.getValue("probe"))).toBe("slot_migrating");
-      expect(codeOf(await shard.putValue("probe", "x"))).toBe("slot_migrating");
-      expect(codeOf(await shard.deleteValue("probe"))).toBe("slot_migrating");
+      expect(codeOf(await get(shard, "probe"))).toBe("slot_migrating");
+      expect(codeOf(await put(shard, "probe", "x"))).toBe("slot_migrating");
+      expect(codeOf(await del(shard, "probe"))).toBe("slot_migrating");
     }
     // Other slots of the source are unaffected.
     const [other] = keysInSlot((SLOT + 1) % 256, 1) as [string];
-    expect(codeOf(await source.putValue(other, "v"))).toBe("ok");
+    expect(codeOf(await put(source, other, "v"))).toBe("ok");
 
     valueOf(await target.activateSlot(SLOT, 2));
     // Target serves; source is still frozen until it is released.
-    expect(valueOf(await target.getValue("probe"))).toBe("before");
-    expect(codeOf(await source.getValue("probe"))).toBe("slot_migrating");
+    expect(valueOf(await get(target, "probe"))).toBe("before");
+    expect(codeOf(await get(source, "probe"))).toBe("slot_migrating");
 
     valueOf(await source.releaseSlot(SLOT, 2));
-    expect(codeOf(await source.getValue("probe"))).toBe("stale_map");
+    expect(codeOf(await get(source, "probe"))).toBe("stale_map");
   });
 
   it("never has the slot writable on both shards, at any step", async () => {
     const source = await freshShard();
     const target = unassignedShard();
-    valueOf(await source.putValue("probe", "v0"));
+    valueOf(await put(source, "probe", "v0"));
 
     /** Tries a write on both shards and returns how many accepted it. */
     const acceptedWrites = async (value: string): Promise<number> => {
       const results = [
-        await source.putValue("probe", value),
-        await target.putValue("probe", value),
+        await put(source, "probe", value),
+        await put(target, "probe", value),
       ];
       return results.filter((result) => result.ok).length;
     };
@@ -384,14 +350,14 @@ describe("slot move protocol", () => {
     }
     // Writable on the source, then on neither, then on the target only.
     expect(accepted).toEqual([1, 0, 0, 0, 1, 1]);
-    expect(valueOf(await target.getValue("probe"))).toBe("w5");
+    expect(valueOf(await get(target, "probe"))).toBe("w5");
   });
 
   it("keeps the frozen state across eviction", async () => {
     const source = await freshShard();
     valueOf(await source.beginSlotExport(SLOT));
     await evictDurableObject(source);
-    expect(codeOf(await source.putValue("probe", "v"))).toBe("slot_migrating");
+    expect(codeOf(await put(source, "probe", "v"))).toBe("slot_migrating");
   });
 
   it("can repeat every step without changing the outcome", async () => {
@@ -399,7 +365,7 @@ describe("slot move protocol", () => {
     const target = unassignedShard();
     const keys = keysInSlot(SLOT, 5);
     for (const key of keys) {
-      valueOf(await source.putValue(key, key));
+      valueOf(await put(source, key, key));
     }
     for (let repeat = 0; repeat < 2; repeat++) {
       valueOf(await source.beginSlotExport(SLOT));
@@ -416,7 +382,7 @@ describe("slot move protocol", () => {
       valueOf(await source.releaseSlot(SLOT, 2));
     }
     for (const key of keys) {
-      expect(valueOf(await target.getValue(key))).toBe(key);
+      expect(valueOf(await get(target, key))).toBe(key);
     }
     // The second activate did not change the recorded version.
     expect(
@@ -427,11 +393,11 @@ describe("slot move protocol", () => {
   it("clears leftovers when a slot comes back to a former owner", async () => {
     const first = await freshShard();
     const second = unassignedShard();
-    valueOf(await first.putValue("probe", "one"));
+    valueOf(await put(first, "probe", "one"));
     await moveSlot(first, second, SLOT, 2);
-    valueOf(await second.putValue("probe", "two"));
+    valueOf(await put(second, "probe", "two"));
     await moveSlot(second, first, SLOT, 3);
-    expect(valueOf(await first.getValue("probe"))).toBe("two");
+    expect(valueOf(await get(first, "probe"))).toBe("two");
     expect(await rowsHeld(second, SLOT)).toBe(0);
   });
 
@@ -446,6 +412,8 @@ describe("slot move protocol", () => {
         accounts: [],
         entries: [],
         holds: [],
+        commits: [],
+        meta: null,
         next: null,
       }),
       // An owner must not start importing over live data.
@@ -460,6 +428,6 @@ describe("slot move protocol", () => {
       new Array(conflicts.length).fill("slot_state_conflict"),
     );
     // Nothing was disturbed.
-    expect(codeOf(await owner.putValue("probe", "v"))).toBe("ok");
+    expect(codeOf(await put(owner, "probe", "v"))).toBe("ok");
   });
 });

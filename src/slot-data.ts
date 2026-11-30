@@ -13,12 +13,25 @@
  * times.
  */
 
+import { readSlotMeta, writeSlotMeta, type KvSlotMeta } from "./kv";
 import type { AccountKind } from "./ledger";
 
-/** A key-value row in transit. */
+/** One version of a key in transit (see kv.ts). A null value is a tombstone. */
 export interface KvRecord {
   readonly key: string;
-  readonly value: string;
+  readonly seq: number;
+  readonly value: string | null;
+  readonly writtenAt: number;
+  readonly supersededSeq: number | null;
+  readonly supersededAt: number | null;
+}
+
+/** The idempotency record of a key-value commit in transit. */
+export interface KvCommitRecord {
+  readonly idempotencyKey: string;
+  readonly fingerprint: string;
+  readonly seq: number;
+  readonly createdAt: number;
 }
 
 /** An account row in transit. */
@@ -53,24 +66,30 @@ export interface HoldRecord {
  * within a table, rows after (`key`, `version`) in primary-key order.
  */
 export interface SlotCursor {
-  readonly phase: "kv" | "accounts" | "entries" | "holds";
+  readonly phase: "meta" | "kv" | "accounts" | "entries" | "holds" | "commits";
   readonly key: string;
   readonly version: number;
 }
 
-/** One page of a slot's data. Only the current phase's array is filled. */
+/** One page of a slot's data. Only one table's array is filled per page. */
 export interface SlotPage {
   readonly kv: readonly KvRecord[];
   readonly accounts: readonly AccountRecord[];
   readonly entries: readonly EntryRecord[];
   readonly holds: readonly HoldRecord[];
+  readonly commits: readonly KvCommitRecord[];
+  /**
+   * The slot's commit sequence and snapshot floor. Sent on the first page
+   * only; null on all others.
+   */
+  readonly meta: KvSlotMeta | null;
   /** Cursor for the next page, or null when the slot is fully exported. */
   readonly next: SlotCursor | null;
 }
 
 /** The cursor of the first page. The empty key sorts before every real key. */
 export const FIRST_SLOT_CURSOR: SlotCursor = {
-  phase: "kv",
+  phase: "meta",
   key: "",
   version: 0,
 };
@@ -85,8 +104,26 @@ export const EXPORT_PAGE_ROWS = 200;
  */
 export const EXPORT_PAGE_BYTES = 512 * 1024;
 
-const EMPTY_PAGE = { kv: [], accounts: [], entries: [], holds: [] };
+const EMPTY_PAGE = {
+  kv: [],
+  accounts: [],
+  entries: [],
+  holds: [],
+  commits: [],
+  meta: null,
+};
 
+/**
+ * The starting phase has no rows of its own; it only marks the first page,
+ * which is the one that carries the slot's sequence state (so that versions
+ * keep their meaning on the target, whose next commit continues the same
+ * sequence).
+ */
+function exportMeta(_sql: SqlStorage, _slot: number): SlotPage {
+  return { ...EMPTY_PAGE, next: { phase: "kv", key: "", version: 0 } };
+}
+
+/** Every version of every key: history moves along, so snapshots survive. */
 function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
   const kv: KvRecord[] = [];
   let bytes = 0;
@@ -94,25 +131,43 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
   // Iterating lets the loop stop early on the byte budget without loading
   // the rest. Stopping early is safe: there is no await in this function,
   // so the cursor is never left open across one.
-  for (const row of sql.exec<{ key: string; value: string }>(
-    "SELECT key, value FROM kv WHERE slot = ? AND key > ? ORDER BY key LIMIT ?",
+  for (const row of sql.exec<{
+    key: string;
+    seq: number;
+    value: string | null;
+    written_at: number;
+    superseded_seq: number | null;
+    superseded_at: number | null;
+  }>(
+    `SELECT key, seq, value, written_at, superseded_seq, superseded_at
+     FROM kv_versions
+     WHERE slot = ? AND (key, seq) > (?, ?)
+     ORDER BY key, seq LIMIT ?`,
     slot,
     cursor.key,
+    cursor.version,
     EXPORT_PAGE_ROWS + 1,
   )) {
     if (kv.length === EXPORT_PAGE_ROWS || bytes >= EXPORT_PAGE_BYTES) {
       exhausted = false;
       break;
     }
-    kv.push({ key: row.key, value: row.value });
+    kv.push({
+      key: row.key,
+      seq: row.seq,
+      value: row.value,
+      writtenAt: row.written_at,
+      supersededSeq: row.superseded_seq,
+      supersededAt: row.superseded_at,
+    });
     // String length undercounts multi-byte text, which is fine for a budget.
-    bytes += row.key.length + row.value.length;
+    bytes += row.key.length + (row.value?.length ?? 0);
   }
   const last = kv.at(-1);
   const next: SlotCursor =
     exhausted || last === undefined
       ? { phase: "accounts", key: "", version: 0 }
-      : { phase: "kv", key: last.key, version: 0 };
+      : { phase: "kv", key: last.key, version: last.seq };
   return { ...EMPTY_PAGE, kv, next };
 }
 
@@ -233,23 +288,57 @@ function exportHolds(
       })),
   );
   const last = accountIds.at(-1);
-  const next: SlotCursor | null =
+  const next: SlotCursor =
     accountIds.length < EXPORT_PAGE_ROWS || last === undefined
-      ? null
+      ? { phase: "commits", key: "", version: 0 }
       : { phase: "holds", key: last, version: 0 };
   return { ...EMPTY_PAGE, holds, next };
 }
 
-/**
- * Reads one page of a slot's data, starting after `cursor`. The caller must
- * have checked that the slot is in the `exporting` state.
- */
-export function exportSlotPage(
+/** Idempotency records move too: a retried commit must still be a replay. */
+function exportCommits(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const commits = sql
+    .exec<{
+      idempotency_key: string;
+      fingerprint: string;
+      seq: number;
+      created_at: number;
+    }>(
+      `SELECT idempotency_key, fingerprint, seq, created_at FROM kv_commits
+       WHERE slot = ? AND idempotency_key > ?
+       ORDER BY idempotency_key LIMIT ?`,
+      slot,
+      cursor.key,
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray()
+    .map((row): KvCommitRecord => ({
+      idempotencyKey: row.idempotency_key,
+      fingerprint: row.fingerprint,
+      seq: row.seq,
+      createdAt: row.created_at,
+    }));
+  const last = commits.at(-1);
+  const next: SlotCursor | null =
+    commits.length < EXPORT_PAGE_ROWS || last === undefined
+      ? null
+      : { phase: "commits", key: last.idempotencyKey, version: 0 };
+  return { ...EMPTY_PAGE, commits, next };
+}
+
+/** Reads one page of one table. */
+function exportPhase(
   sql: SqlStorage,
   slot: number,
   cursor: SlotCursor,
 ): SlotPage {
   switch (cursor.phase) {
+    case "meta":
+      return exportMeta(sql, slot);
     case "kv":
       return exportKv(sql, slot, cursor);
     case "accounts":
@@ -258,7 +347,42 @@ export function exportSlotPage(
       return exportEntries(sql, slot, cursor);
     case "holds":
       return exportHolds(sql, slot, cursor);
+    case "commits":
+      return exportCommits(sql, slot, cursor);
   }
+}
+
+function hasRows(page: SlotPage): boolean {
+  return (
+    page.kv.length > 0 ||
+    page.accounts.length > 0 ||
+    page.entries.length > 0 ||
+    page.holds.length > 0 ||
+    page.commits.length > 0
+  );
+}
+
+/**
+ * Reads one page of a slot's data, starting after `cursor`. The caller must
+ * have checked that the slot is in the `exporting` state.
+ *
+ * Tables with nothing (more) to send are skipped within the same call, so
+ * a page always carries rows unless it is the last one. Most slots hold
+ * only some kinds of data, and many are empty; without the skipping, every
+ * slot would cost one round trip per table. The slot's sequence state
+ * rides along on whichever page turns out to be the first.
+ */
+export function exportSlotPage(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const meta = cursor.phase === "meta" ? readSlotMeta(sql, slot) : null;
+  let page = exportPhase(sql, slot, cursor);
+  while (!hasRows(page) && page.next !== null) {
+    page = exportPhase(sql, slot, page.next);
+  }
+  return { ...page, meta };
 }
 
 /**
@@ -271,12 +395,33 @@ export function importSlotPage(
   slot: number,
   page: SlotPage,
 ): void {
+  if (page.meta !== null) {
+    writeSlotMeta(sql, slot, page.meta);
+  }
   for (const row of page.kv) {
     sql.exec(
-      "INSERT OR REPLACE INTO kv (key, value, slot) VALUES (?, ?, ?)",
+      `INSERT OR REPLACE INTO kv_versions
+         (key, seq, slot, value, written_at, superseded_seq, superseded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       row.key,
-      row.value,
+      row.seq,
       slot,
+      row.value,
+      row.writtenAt,
+      row.supersededSeq,
+      row.supersededAt,
+    );
+  }
+  for (const row of page.commits) {
+    sql.exec(
+      `INSERT OR REPLACE INTO kv_commits
+         (slot, idempotency_key, fingerprint, seq, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      slot,
+      row.idempotencyKey,
+      row.fingerprint,
+      row.seq,
+      row.createdAt,
     );
   }
   for (const row of page.accounts) {
@@ -324,7 +469,9 @@ export function importSlotPage(
  * `transactionSync` together with the ownership change it belongs to.
  */
 export function purgeSlot(sql: SqlStorage, slot: number): void {
-  sql.exec("DELETE FROM kv WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_versions WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_slots WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_commits WHERE slot = ?", slot);
   sql.exec("DELETE FROM entries WHERE slot = ?", slot);
   sql.exec("DELETE FROM holds WHERE slot = ?", slot);
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);

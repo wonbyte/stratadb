@@ -52,6 +52,16 @@ import {
   type TransferOutcome,
   type TransferRequest,
 } from "./ledger";
+import {
+  commitKeys,
+  KV_MIGRATION_STATEMENTS,
+  readKeys,
+  type KvCommit,
+  type KvCommitOutcome,
+  type KvItem,
+  type KvRead,
+  type KvSnapshot,
+} from "./kv";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import { slotOf } from "./partition";
@@ -76,7 +86,6 @@ import {
   SLOTS_MIGRATION_STATEMENTS,
   type SlotRecord,
 } from "./slots";
-import { validateKey, validateValue } from "./validation";
 
 /**
  * The shard's schema history. Append only; never edit a shipped entry.
@@ -89,17 +98,8 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 2,
-    name: "key-value table",
-    statements: [
-      // `slot` is stored so a slot's rows can be exported and deleted with
-      // one indexed range scan when the slot moves to another shard.
-      `CREATE TABLE kv (
-         key TEXT PRIMARY KEY,
-         value TEXT NOT NULL,
-         slot INTEGER NOT NULL
-       ) WITHOUT ROWID`,
-      "CREATE INDEX kv_by_slot ON kv (slot, key)",
-    ],
+    name: "versioned key-value tables",
+    statements: KV_MIGRATION_STATEMENTS,
   },
   {
     version: 3,
@@ -127,6 +127,24 @@ const IN_DOUBT_BATCH_SIZE = 50;
 /** Whether a put created a new key or replaced an existing one. */
 export type PutOutcome = "created" | "updated";
 
+/** The result of a single-key put. */
+export interface PutResult {
+  readonly outcome: PutOutcome;
+  /** The key's new version. */
+  readonly version: number;
+}
+
+/**
+ * When a single-key write may proceed:
+ *  - "any": always;
+ *  - "absent": only if the key does not exist (create, never overwrite);
+ *  - "version": only if the key is still at that version (no lost update).
+ */
+export type WriteCondition =
+  | { readonly kind: "any" }
+  | { readonly kind: "absent" }
+  | { readonly kind: "version"; readonly version: number };
+
 /** A SQLite-backed shard. See the module comment for its concurrency rules. */
 export class Shard extends DurableObject<Cloudflare.Env> {
   private readonly sql: SqlStorage;
@@ -142,51 +160,85 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   // Key-value
   // ---------------------------------------------------------------------
 
-  /** Reads a value. Returns null when the key does not exist. */
-  getValue(key: string): Result<string | null> {
-    return capture(() => {
-      this.ownedKeySlot(key);
-      const rows = this.sql
-        .exec<{ value: string }>("SELECT value FROM kv WHERE key = ?", key)
-        .toArray();
-      return rows[0]?.value ?? null;
-    });
-  }
-
   /**
-   * Writes a value. Idempotent: repeating the same put leaves the same state
-   * (only the reported outcome changes from "created" to "updated").
+   * Reads one key, now or at a snapshot of its slot. An absent key is
+   * reported with a null value and version.
    */
-  putValue(key: string, value: string): Result<PutOutcome> {
+  getValue(key: string, snapshot: number | null): Result<KvItem> {
     return capture(() => {
-      const slot = this.ownedKeySlot(key);
-      validateValue(value);
-      // The existence check and the write are both synchronous, so no other
-      // request can slip in between them.
-      return this.ctx.storage.transactionSync(() => {
-        const existed = this.keyExists(key);
-        this.sql.exec(
-          `INSERT INTO kv (key, value, slot) VALUES (?, ?, ?)
-           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-          key,
-          value,
-          slot,
-        );
-        return existed ? "updated" : "created";
-      });
+      const [item] = readKeys(this.sql, [key], snapshot).items;
+      // readKeys returns exactly one item per requested key.
+      return item as KvItem;
     });
   }
 
   /**
-   * Deletes a key. Idempotent: deleting a missing key succeeds.
+   * Writes one key if `condition` holds. An unconditional put is
+   * idempotent: repeating it leaves the same value.
+   */
+  putValue(
+    key: string,
+    value: string,
+    condition: WriteCondition,
+  ): Result<PutResult> {
+    return capture(() =>
+      // The read of the current version and the write are in one
+      // synchronous transaction, so no other request can slip in between.
+      this.ctx.storage.transactionSync(() => {
+        const existed = this.currentVersion(key) !== null;
+        const { snapshot } = this.commitOne(key, value, condition);
+        return {
+          outcome: existed ? "updated" : "created",
+          version: snapshot,
+        };
+      }),
+    );
+  }
+
+  /**
+   * Deletes one key if `condition` holds. Idempotent when unconditional:
+   * deleting a missing key succeeds.
    * @returns whether the key existed.
    */
-  deleteValue(key: string): Result<boolean> {
-    return capture(() => {
-      this.ownedKeySlot(key);
-      const cursor = this.sql.exec("DELETE FROM kv WHERE key = ?", key);
-      return cursor.rowsWritten > 0;
+  deleteValue(key: string, condition: WriteCondition): Result<boolean> {
+    return capture(() =>
+      this.ctx.storage.transactionSync(() => {
+        const existed = this.currentVersion(key) !== null;
+        this.commitOne(key, null, condition);
+        return existed;
+      }),
+    );
+  }
+
+  /** Reads several keys of one slot at one snapshot. See {@link readKeys}. */
+  readKeys(
+    keys: readonly string[],
+    snapshot: number | null,
+  ): Result<KvSnapshot> {
+    return capture(() => readKeys(this.sql, keys, snapshot));
+  }
+
+  /**
+   * Commits a multi-key transaction against one slot, refusing it if any
+   * key it read has changed. See {@link commitKeys}.
+   */
+  commitKeys(commit: KvCommit, requestId: string): Result<KvCommitOutcome> {
+    const result = capture(() =>
+      this.ctx.storage.transactionSync(() =>
+        commitKeys(this.sql, commit, "transaction_conflict", Date.now()),
+      ),
+    );
+    log("info", "kv commit", {
+      requestId,
+      transactionId: commit.idempotencyKey,
+      shard: this.ctx.id.name,
+      outcome: !result.ok
+        ? result.error.code
+        : result.value.replayed
+          ? "replayed"
+          : "committed",
     });
+    return result;
   }
 
   // ---------------------------------------------------------------------
@@ -493,22 +545,42 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     });
   }
 
-  /** Validates a key and checks that this shard owns its slot. */
-  private ownedKeySlot(key: string): number {
-    validateKey(key);
-    const slot = slotOf(key);
-    requireOwned(this.sql, slot);
-    return slot;
+  /** The current version of a key, or null when it does not exist. */
+  private currentVersion(key: string): number | null {
+    // readKeys returns exactly one item per requested key.
+    return (readKeys(this.sql, [key], null).items[0] as KvItem).version;
+  }
+
+  /** A single-key commit whose only "read" is the write condition. */
+  private commitOne(
+    key: string,
+    value: string | null,
+    condition: WriteCondition,
+  ): KvCommitOutcome {
+    const reads: KvRead[] =
+      condition.kind === "any"
+        ? []
+        : [
+            {
+              key,
+              version: condition.kind === "absent" ? null : condition.version,
+            },
+          ];
+    return commitKeys(
+      this.sql,
+      {
+        reads,
+        writes: [{ key, value }],
+        idempotencyKey: null,
+        fingerprint: "",
+      },
+      "precondition_failed",
+      Date.now(),
+    );
   }
 
   private slotIs(slot: number, state: SlotRecord["state"]): boolean {
     return findSlot(this.sql, slot)?.state === state;
-  }
-
-  private keyExists(key: string): boolean {
-    return (
-      this.sql.exec("SELECT 1 FROM kv WHERE key = ?", key).toArray().length > 0
-    );
   }
 }
 

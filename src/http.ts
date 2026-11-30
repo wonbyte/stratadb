@@ -46,6 +46,10 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   insufficient_funds: 422,
   balance_limit_exceeded: 422,
   idempotency_conflict: 409,
+  precondition_failed: 412,
+  transaction_conflict: 409,
+  keys_not_colocated: 422,
+  snapshot_expired: 410,
   // Reaches a client only if a transfer is retried while its first attempt
   // is still being decided and cannot be joined; retrying later resolves it.
   transfer_in_progress: 503,
@@ -247,8 +251,9 @@ export async function readBodyText(
  */
 export async function readJsonObject(
   request: Request,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
 ): Promise<Record<string, unknown>> {
-  const text = await readBodyText(request, MAX_JSON_BODY_BYTES);
+  const text = await readBodyText(request, maxBytes);
   if (text.trim() === "") {
     return {};
   }

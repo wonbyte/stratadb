@@ -190,7 +190,9 @@ describe("rebalance", () => {
         (_instance: Shard, state) => {
           // Every row a shard holds must be in a slot the map gives it.
           const held = state.storage.sql
-            .exec<{ slot: number }>("SELECT slot FROM kv")
+            .exec<{ slot: number }>(
+              "SELECT slot FROM kv_versions WHERE superseded_seq IS NULL",
+            )
             .toArray();
           for (const { slot } of held) {
             expect(ownerOfSlot(map, slot)).toBe(name);

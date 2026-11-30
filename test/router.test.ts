@@ -24,7 +24,7 @@ import {
   shardStub,
   status,
 } from "./cluster";
-import { call, callJson, INITIAL_MAP, type ErrorBody } from "./helpers";
+import { call, callJson, type ErrorBody, get, INITIAL_MAP } from "./helpers";
 
 beforeEach(resetCluster);
 
@@ -38,7 +38,7 @@ function keyInSlot(slot: number): string {
   }
 }
 
-async function put(key: string, value: string): Promise<Response> {
+async function httpPut(key: string, value: string): Promise<Response> {
   const response = await call(`/kv/${key}`, { method: "PUT", body: value });
   await response.body?.cancel();
   return response;
@@ -83,7 +83,7 @@ describe("map sources", () => {
   it("asks the Directory when KV has no map, then uses the cache", async () => {
     const { source, reads } = countingSource();
     for (let request = 0; request < 3; request++) {
-      await callOwner(env, ["k"], (shard) => shard.getValue("k"), { source });
+      await callOwner(env, ["k"], (shard) => get(shard, "k"), { source });
     }
     // One hint read (empty), one authoritative read, then cached.
     expect(reads).toEqual({ hint: 1, authoritative: 1 });
@@ -93,7 +93,7 @@ describe("map sources", () => {
     await directory().getMap();
     clearMapCache();
     const { source, reads } = countingSource();
-    await callOwner(env, ["k"], (shard) => shard.getValue("k"), { source });
+    await callOwner(env, ["k"], (shard) => get(shard, "k"), { source });
     expect(reads).toEqual({ hint: 1, authoritative: 0 });
   });
 
@@ -102,7 +102,7 @@ describe("map sources", () => {
     await env.SHARD_MAP.put(SHARD_MAP_KV_KEY, JSON.stringify({ version: "x" }));
     clearMapCache();
     const { source, reads } = countingSource();
-    await callOwner(env, ["k"], (shard) => shard.getValue("k"), { source });
+    await callOwner(env, ["k"], (shard) => get(shard, "k"), { source });
     expect(reads).toEqual({ hint: 1, authoritative: 1 });
   });
 });
@@ -113,7 +113,7 @@ describe("stale shard map", () => {
     const move = await startRebalance();
     const key = keyInSlot(move.slot);
     // (The slot is not frozen yet: no step has run.)
-    expect((await put(key, "before")).status).toBe(201);
+    expect((await httpPut(key, "before")).status).toBe(201);
     await finishRebalance();
 
     // KV "has not caught up": it still serves version 1, and this isolate
@@ -128,12 +128,12 @@ describe("stale shard map", () => {
 
     // Writes are corrected the same way and land on the new owner only.
     clearMapCache();
-    expect((await put(key, "after")).status).toBe(200);
-    expect(await shardStub(move.to).getValue(key)).toEqual({
+    expect((await httpPut(key, "after")).status).toBe(200);
+    expect(await get(shardStub(move.to), key)).toEqual({
       ok: true,
       value: "after",
     });
-    const onOldOwner = await shardStub(move.from).getValue(key);
+    const onOldOwner = await get(shardStub(move.from), key);
     expect(onOldOwner.ok === false && onOldOwner.error.code).toBe("stale_map");
   });
 
@@ -147,7 +147,7 @@ describe("stale shard map", () => {
     const { source, reads } = countingSource({
       readHint: () => Promise.resolve(stale),
     });
-    const value = await callOwner(env, [key], (shard) => shard.getValue(key), {
+    const value = await callOwner(env, [key], (shard) => get(shard, key), {
       source,
     });
     expect(value).toBeNull();
@@ -155,7 +155,7 @@ describe("stale shard map", () => {
 
     // The corrected map is now cached: no further lookups, even though the
     // hint source is still stale.
-    await callOwner(env, [key], (shard) => shard.getValue(key), { source });
+    await callOwner(env, [key], (shard) => get(shard, key), { source });
     expect(reads).toEqual({ hint: 1, authoritative: 1 });
   });
 
@@ -165,7 +165,7 @@ describe("stale shard map", () => {
     await finishRebalance();
     clearMapCache();
     // Warm the cache with the truth.
-    await callOwner(env, [key], (shard) => shard.getValue(key));
+    await callOwner(env, [key], (shard) => get(shard, key));
 
     let shardCalls = 0;
     await callOwner(
@@ -173,7 +173,7 @@ describe("stale shard map", () => {
       [key],
       (shard) => {
         shardCalls += 1;
-        return shard.getValue(key);
+        return get(shard, key);
       },
       { source: countingSource().source },
     );
@@ -194,7 +194,7 @@ describe("stale shard map", () => {
       readAuthoritative: () => Promise.resolve(wrong),
     });
     try {
-      await callOwner(env, [key], (shard) => shard.getValue(key), { source });
+      await callOwner(env, [key], (shard) => get(shard, key), { source });
       expect.unreachable();
     } catch (error) {
       expect(error).toBeInstanceOf(DomainError);
@@ -213,7 +213,7 @@ describe("rebalance in progress", () => {
     const move = await startRebalance();
     const frozenKey = keyInSlot(move.slot);
     const otherKey = keyInSlot((move.slot + 1) % 256);
-    expect((await put(frozenKey, "v1")).status).toBe(201);
+    expect((await httpPut(frozenKey, "v1")).status).toBe(201);
 
     // First step: the source freezes the slot and the target opens it.
     expect(await directory().stepMoves()).toBe("advanced");
@@ -228,30 +228,30 @@ describe("rebalance in progress", () => {
 
     // The rejected write changed nothing anywhere.
     for (const name of [move.from, move.to]) {
-      const direct = await shardStub(name).getValue(frozenKey);
+      const direct = await get(shardStub(name), frozenKey);
       expect(direct.ok === false && direct.error.code).toBe("slot_migrating");
     }
 
     // Other slots are unaffected while the move is in progress.
-    expect((await put(otherKey, "fine")).status).toBe(201);
+    expect((await httpPut(otherKey, "fine")).status).toBe(201);
 
     // Once the move completes, the same request succeeds on the new owner
     // and still sees the value written before the move.
     await finishRebalance();
     const after = await call(`/kv/${frozenKey}`);
     expect(await after.text()).toBe("v1");
-    expect((await put(frozenKey, "v2")).status).toBe(200);
+    expect((await httpPut(frozenKey, "v2")).status).toBe(200);
   });
 
   it("waits out a short freeze instead of failing", async () => {
     const move = await startRebalance();
     const key = keyInSlot(move.slot);
-    expect((await put(key, "v1")).status).toBe(201);
+    expect((await httpPut(key, "v1")).status).toBe(201);
     expect(await directory().stepMoves()).toBe("advanced");
 
     // The "sleep" between attempts is where the move finishes.
     let sleeps = 0;
-    const value = await callOwner(env, [key], (shard) => shard.getValue(key), {
+    const value = await callOwner(env, [key], (shard) => get(shard, key), {
       sleep: async () => {
         sleeps += 1;
         await finishRebalance();
@@ -267,7 +267,7 @@ describe("rebalance in progress", () => {
     await directory().stepMoves();
     let sleeps = 0;
     try {
-      await callOwner(env, [key], (shard) => shard.getValue(key), {
+      await callOwner(env, [key], (shard) => get(shard, key), {
         sleep: () => {
           sleeps += 1;
           return noSleep();

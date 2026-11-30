@@ -23,6 +23,28 @@ const FNV_PRIME = 0x01000193;
 const encoder = new TextEncoder();
 
 /**
+ * Returns the part of a key that decides its slot.
+ *
+ * Normally that is the whole key. A key containing a non-empty "{tag}"
+ * hashes only the tag (the text between the first "{" and the next "}"),
+ * so all keys with the same tag share a slot. That is how a client keeps
+ * related keys together: they then live on the same shard, move together,
+ * and can be read and written in one transaction. For example
+ * "{order:42}:header" and "{order:42}:lines" are always colocated.
+ *
+ * (The convention is the one Redis Cluster calls hash tags.)
+ */
+export function routingKey(key: string): string {
+  const open = key.indexOf("{");
+  if (open === -1) {
+    return key;
+  }
+  const close = key.indexOf("}", open + 1);
+  // "{}" has no tag: hash the whole key, so such keys still spread out.
+  return close > open + 1 ? key.slice(open + 1, close) : key;
+}
+
+/**
  * Returns the slot of a key or account id.
  *
  * Uses FNV-1a over the UTF-8 bytes: synchronous (so a shard can re-check
@@ -30,12 +52,13 @@ const encoder = new TextEncoder();
  * and in every Durable Object. It is not a cryptographic hash, and does not
  * need to be: it only spreads keys.
  *
- * THIS FUNCTION MUST NEVER CHANGE once data exists. It decides where data
- * lives, so any change would make existing data unreachable.
+ * THIS FUNCTION (and `routingKey`) MUST NEVER CHANGE once data exists. It
+ * decides where data lives, so any change would make existing data
+ * unreachable.
  */
 export function slotOf(text: string): number {
   let hash = FNV_OFFSET_BASIS;
-  for (const byte of encoder.encode(text)) {
+  for (const byte of encoder.encode(routingKey(text))) {
     hash ^= byte;
     // Math.imul keeps the multiplication in 32 bits; >>> 0 makes it unsigned.
     hash = Math.imul(hash, FNV_PRIME) >>> 0;

@@ -20,6 +20,7 @@ import { log } from "./log";
 import { handleAdmin } from "./routes-admin";
 import { handleKv } from "./routes-kv";
 import { handleLedger } from "./routes-ledger";
+import { handleTransactions } from "./routes-transactions";
 
 // Durable Object classes must be exported from the Worker's entry module.
 export { Coordinator } from "./coordinator";
@@ -29,6 +30,7 @@ export { Shard } from "./shard";
 const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
 const ADMIN_PREFIX = "/admin/";
+const TRANSACTIONS_PREFIX = "/transactions/";
 
 /**
  * Percent-decodes one piece of a URL path.
@@ -74,6 +76,10 @@ async function route(ctx: RequestContext): Promise<Response> {
   if (path.startsWith(LEDGER_PREFIX)) {
     const segments = path.slice(LEDGER_PREFIX.length).split("/");
     return handleLedger(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  if (path.startsWith(TRANSACTIONS_PREFIX)) {
+    const segments = path.slice(TRANSACTIONS_PREFIX.length).split("/");
+    return handleTransactions(ctx, segments.map(decodePath)) ?? notFound();
   }
   if (path.startsWith(ADMIN_PREFIX)) {
     const segments = path.slice(ADMIN_PREFIX.length).split("/");

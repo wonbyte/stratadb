@@ -124,6 +124,82 @@ async function checkShardMap() {
   check(status.map.slots.length === 256, "the shard map must cover 256 slots");
 }
 
+async function checkConcurrencyControl() {
+  // Unlike the ledger check, this one must start from keys that do not
+  // exist, so its names are unique to this process, not just to the run.
+  const unique = `${runId}-${Date.now()}`;
+  // The hash tag puts both keys in one slot, so they can share a commit.
+  const tag = `{smoke-${unique}}`;
+  const [a, b] = [`${tag}:a`, `${tag}:b`];
+  const commit = (body, idempotencyKey) =>
+    sendJson("POST", "/transactions/commit", body, {
+      "idempotency-key": idempotencyKey,
+    });
+
+  const created = expectStatus(
+    await commit(
+      {
+        writes: [
+          { key: a, value: "1" },
+          { key: b, value: "1" },
+        ],
+      },
+      `smoke-${unique}-txn-1`,
+    ),
+    [200],
+    "multi-key commit",
+  );
+  const view = expectStatus(
+    await sendJson("POST", "/transactions/read", { keys: [a, b] }),
+    [200],
+    "snapshot read",
+  );
+  check(
+    view.items.every((item) => item.value === "1"),
+    "both keys of the commit must be readable",
+  );
+  check(view.snapshot >= created.snapshot, "snapshots must not go backwards");
+
+  // A conditional write on a stale version must be refused.
+  const path = `/kv/${encodeURIComponent(a)}`;
+  const stale = `"${view.items[0].version}"`;
+  expectStatus(
+    await request("PUT", path, { body: "2", headers: { "if-match": stale } }),
+    [200],
+    "conditional put",
+  );
+  expectStatus(
+    await request("PUT", path, { body: "3", headers: { "if-match": stale } }),
+    [412],
+    "conditional put on a stale version",
+  );
+
+  // A commit whose read set is out of date must be refused.
+  const reads = view.items.map(({ key, version }) => ({ key, version }));
+  expectStatus(
+    await commit(
+      { reads, writes: [{ key: b, value: "9" }] },
+      `smoke-${unique}-txn-2`,
+    ),
+    [409],
+    "commit with a stale read",
+  );
+
+  expectStatus(
+    await commit(
+      {
+        writes: [
+          { key: a, delete: true },
+          { key: b, delete: true },
+        ],
+      },
+      `smoke-${unique}-txn-3`,
+    ),
+    [200],
+    "cleanup commit",
+  );
+}
+
 // The accounts are named after the run, so they land on arbitrary shards:
 // most runs exercise the cross-shard (two-phase commit) path, some the
 // single-shard path. Both must give the same results.
@@ -198,6 +274,7 @@ const steps = [
     : [
         ["shard map", checkShardMap],
         ["key-value", checkKeyValue],
+        ["concurrency control", checkConcurrencyControl],
         ["ledger", checkLedger],
       ]),
 ];

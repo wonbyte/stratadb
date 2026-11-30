@@ -5,14 +5,15 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 
 ## Status
 
-| Step | Scope                                         | State   |
-| ---- | --------------------------------------------- | ------- |
-| 1-2  | Worker, one SQLite shard, key-value API       | done    |
-| 3    | Double-entry ledger, idempotency, migrations  | done    |
-| 4    | CI/CD, authentication, staging and production | done    |
-| 5    | Sharding, shard map, rebalancing              | done    |
-| 6    | Cross-shard transactions (two-phase commit)   | done    |
-| 7+   | MVCC, read path, durability, verification     | pending |
+| Step | Scope                                            | State   |
+| ---- | ------------------------------------------------ | ------- |
+| 1-2  | Worker, one SQLite shard, key-value API          | done    |
+| 3    | Double-entry ledger, idempotency, migrations     | done    |
+| 4    | CI/CD, authentication, staging and production    | done    |
+| 5    | Sharding, shard map, rebalancing                 | done    |
+| 6    | Cross-shard transactions (two-phase commit)      | done    |
+| 7    | Versions, conditional writes, transactions, MVCC | done    |
+| 8+   | Read path, durability, verification, hardening   | pending |
 
 ## Develop
 
@@ -87,11 +88,42 @@ Every route except `GET /health` requires `Authorization: Bearer <API_TOKEN>`.
 
 | Request            | Success                 | Notes                               |
 | ------------------ | ----------------------- | ----------------------------------- |
-| `GET /kv/<key>`    | 200, the value as text  | 404 when missing                    |
+| `GET /kv/<key>`    | 200, the value as text  | 404 when missing; `?snapshot=n`     |
 | `PUT /kv/<key>`    | 201 created, 200 update | body is the value, at most 65,536 B |
 | `DELETE /kv/<key>` | 204                     | idempotent: 204 even if missing     |
 
 Keys are at most 512 bytes of UTF-8 and may contain slashes.
+
+Every value has a **version**, returned as an `ETag`. Writes can be made
+conditional, and a failed condition answers 412 and changes nothing:
+
+- `If-Match: "<version>"` writes only if the key is still at that version.
+  Read, remember the ETag, write back with `If-Match`: no lost updates.
+- `If-None-Match: *` creates the key but never overwrites it.
+
+### Transactions
+
+| Request                     | Success | Body                                             |
+| --------------------------- | ------- | ------------------------------------------------ |
+| `POST /transactions/read`   | 200     | `{ "keys": [...], "snapshot"?: n }`              |
+| `POST /transactions/commit` | 200     | `{ "reads": [{key, version}], "writes": [...] }` |
+
+A read returns `{ snapshot, items: [{ key, value, version }] }`: a
+consistent view of the keys at one point in the slot's history. Old
+versions are kept for five minutes, so a `snapshot` number can be read again
+during that time (410 afterwards).
+
+A commit applies all `writes` (`{ key, value }` or `{ key, delete: true }`)
+atomically, but only if every key in `reads` is still at the listed version
+(`null` for a key that must still be absent); otherwise it answers 409 and
+writes nothing. List everything the transaction read, not only what it
+writes: that is what prevents write skew. Commits require an
+`Idempotency-Key` header and are replayed like transfers.
+
+All keys of one read or commit must share a **slot**. Put a hash tag in the
+key to guarantee that: keys with the same `{tag}`, such as
+`{order:42}:header` and `{order:42}:lines`, always live together (422
+otherwise). At most 64 keys read and 16 written per call.
 
 ### Ledger
 
@@ -183,28 +215,30 @@ of a transfer does not strand it.
 
 ## Layout
 
-| File                   | Purpose                                             |
-| ---------------------- | --------------------------------------------------- |
-| `src/index.ts`         | Worker entry: routing, request ids, access log      |
-| `src/auth.ts`          | Bearer-token authentication                         |
-| `src/http.ts`          | Responses, error-to-HTTP mapping, bounded bodies    |
-| `src/routes-kv.ts`     | Key-value routes                                    |
-| `src/routes-ledger.ts` | Ledger routes                                       |
-| `src/routes-admin.ts`  | Operator routes                                     |
-| `src/router.ts`        | Shard map cache, routing and stale-map retry        |
-| `src/partition.ts`     | Key to slot hashing                                 |
-| `src/shard-map.ts`     | Shard map type, validation and rebalance planning   |
-| `src/directory.ts`     | Directory Durable Object: map authority, slot moves |
-| `src/slots.ts`         | Per-shard slot ownership states                     |
-| `src/slot-data.ts`     | Paged export, import and purge of a slot            |
-| `src/coordinator.ts`   | Coordinator Durable Object: two-phase commit        |
-| `src/holds.ts`         | Participant side: prepare, commit, abort            |
-| `src/retry.ts`         | The one retry policy (backoff, jitter, no overload) |
-| `src/shard.ts`         | Shard Durable Object: RPC surface over SQLite       |
-| `src/ledger.ts`        | Double-entry ledger logic and audit                 |
-| `src/migrations.ts`    | Numbered, forward-only schema migrations            |
-| `src/errors.ts`        | Error codes, `Result`, `DomainError`                |
-| `src/validation.ts`    | Limits and validators shared by Worker and shard    |
-| `src/log.ts`           | Structured JSON logs                                |
-| `scripts/deploy.sh`    | Deploys one environment together with its secret    |
-| `scripts/smoke.mjs`    | Smoke test against a deployed Worker                |
+| File                         | Purpose                                             |
+| ---------------------------- | --------------------------------------------------- |
+| `src/index.ts`               | Worker entry: routing, request ids, access log      |
+| `src/auth.ts`                | Bearer-token authentication                         |
+| `src/http.ts`                | Responses, error-to-HTTP mapping, bounded bodies    |
+| `src/routes-kv.ts`           | Key-value routes                                    |
+| `src/routes-ledger.ts`       | Ledger routes                                       |
+| `src/routes-transactions.ts` | Multi-key read and commit routes                    |
+| `src/routes-admin.ts`        | Operator routes                                     |
+| `src/router.ts`              | Shard map cache, routing and stale-map retry        |
+| `src/partition.ts`           | Key to slot hashing                                 |
+| `src/shard-map.ts`           | Shard map type, validation and rebalance planning   |
+| `src/directory.ts`           | Directory Durable Object: map authority, slot moves |
+| `src/slots.ts`               | Per-shard slot ownership states                     |
+| `src/slot-data.ts`           | Paged export, import and purge of a slot            |
+| `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
+| `src/holds.ts`               | Participant side: prepare, commit, abort            |
+| `src/retry.ts`               | The one retry policy (backoff, jitter, no overload) |
+| `src/shard.ts`               | Shard Durable Object: RPC surface over SQLite       |
+| `src/kv.ts`                  | Versioned key-value store: commits, snapshots, GC   |
+| `src/ledger.ts`              | Double-entry ledger logic and audit                 |
+| `src/migrations.ts`          | Numbered, forward-only schema migrations            |
+| `src/errors.ts`              | Error codes, `Result`, `DomainError`                |
+| `src/validation.ts`          | Limits and validators shared by Worker and shard    |
+| `src/log.ts`                 | Structured JSON logs                                |
+| `scripts/deploy.sh`          | Deploys one environment together with its secret    |
+| `scripts/smoke.mjs`          | Smoke test against a deployed Worker                |

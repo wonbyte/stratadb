@@ -7,8 +7,14 @@
  */
 
 import { env, exports } from "cloudflare:workers";
+import { unwrap, type Result } from "../src/errors";
 import { SLOT_COUNT, slotOf } from "../src/partition";
-import type { Shard } from "../src/shard";
+import type { PutOutcome, Shard } from "../src/shard";
+import {
+  FIRST_SLOT_CURSOR,
+  type SlotCursor,
+  type SlotPage,
+} from "../src/slot-data";
 import {
   INITIAL_SHARD_COUNT,
   initialShardMap,
@@ -122,4 +128,85 @@ export function seededRandom(seed: number): () => number {
     mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
     return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
   };
+}
+
+/**
+ * Shorthands for the unconditional single-key operations of a shard, which
+ * most tests use. They return what the operation boils down to, so tests
+ * that are not about versions do not have to mention them.
+ */
+
+/** Reads the current value of a key; null when it does not exist. */
+export async function get(
+  shard: DurableObjectStub<Shard>,
+  key: string,
+): Promise<Result<string | null>> {
+  const result = await shard.getValue(key, null);
+  return result.ok ? { ok: true, value: result.value.value } : result;
+}
+
+/** Writes a key unconditionally; reports whether it was created or updated. */
+export async function put(
+  shard: DurableObjectStub<Shard>,
+  key: string,
+  value: string,
+): Promise<Result<PutOutcome>> {
+  const result = await shard.putValue(key, value, { kind: "any" });
+  return result.ok ? { ok: true, value: result.value.outcome } : result;
+}
+
+/** Deletes a key unconditionally; reports whether it existed. */
+export function del(
+  shard: DurableObjectStub<Shard>,
+  key: string,
+): Promise<Result<boolean>> {
+  return shard.deleteValue(key, { kind: "any" });
+}
+
+/** Returns `count` distinct keys that all hash to `slot`. */
+export function keysInSlot(
+  slot: number,
+  count: number,
+  prefix = "key",
+): string[] {
+  const keys: string[] = [];
+  for (let index = 0; keys.length < count; index++) {
+    const key = `${prefix}-${index}`;
+    if (slotOf(key) === slot) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/** Copies every page of `slot` from `source` to `target`; returns the pages. */
+export async function copySlot(
+  source: DurableObjectStub<Shard>,
+  target: DurableObjectStub<Shard>,
+  slot: number,
+): Promise<SlotPage[]> {
+  const pages: SlotPage[] = [];
+  let cursor: SlotCursor | null = FIRST_SLOT_CURSOR;
+  while (cursor !== null) {
+    const page: SlotPage = unwrap(await source.exportSlotPage(slot, cursor));
+    unwrap(await target.importSlotPage(slot, page));
+    pages.push(page);
+    cursor = page.next;
+  }
+  return pages;
+}
+
+/** Runs the whole move protocol for one slot, as the Directory would. */
+export async function moveSlot(
+  source: DurableObjectStub<Shard>,
+  target: DurableObjectStub<Shard>,
+  slot: number,
+  version: number,
+): Promise<SlotPage[]> {
+  unwrap(await source.beginSlotExport(slot));
+  unwrap(await target.beginSlotImport(slot));
+  const pages = await copySlot(source, target, slot);
+  unwrap(await target.activateSlot(slot, version));
+  unwrap(await source.releaseSlot(slot, version));
+  return pages;
 }

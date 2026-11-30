@@ -78,16 +78,21 @@ describe("/kv/<key>", () => {
 
     const created = await call(kvPath(key), { method: "PUT", body: "one" });
     expect(created.status).toBe(201);
-    expect(await created.json()).toEqual({ key, outcome: "created" });
+    const createdBody = await created.json<{ version: number }>();
+    expect(createdBody).toMatchObject({ key, outcome: "created" });
+    expect(created.headers.get("etag")).toBe(`"${createdBody.version}"`);
 
     const read = await call(kvPath(key));
     expect(read.status).toBe(200);
     expect(read.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(read.headers.get("etag")).toBe(`"${createdBody.version}"`);
     expect(await read.text()).toBe("one");
 
     const updated = await call(kvPath(key), { method: "PUT", body: "two" });
     expect(updated.status).toBe(200);
-    expect(await updated.json()).toEqual({ key, outcome: "updated" });
+    const updatedBody = await updated.json<{ version: number }>();
+    expect(updatedBody).toMatchObject({ key, outcome: "updated" });
+    expect(updatedBody.version).toBeGreaterThan(createdBody.version);
     expect(await (await call(kvPath(key))).text()).toBe("two");
 
     const deleted = await call(kvPath(key), { method: "DELETE" });

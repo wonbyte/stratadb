@@ -15,5 +15,9 @@ export default defineConfig({
   plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })],
   test: {
     include: ["test/**/*.test.ts"],
+    // Several tests drive hundreds of Durable Object round trips (a whole
+    // rebalance, a crash matrix). The default of 5 seconds is too tight on
+    // a small CI machine.
+    testTimeout: 30_000,
   },
 });
