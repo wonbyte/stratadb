@@ -124,6 +124,40 @@ async function checkShardMap() {
   check(status.map.slots.length === 256, "the shard map must cover 256 slots");
 }
 
+// Whether the Cache API stores anything depends on the deployment, so this
+// checks what must hold either way: reads are correct, the cache status is
+// reported, and a writer never reads anything older than its own write.
+async function checkReadPath() {
+  const path = `/kv/${encodeURIComponent(`smoke-read/${runId}`)}`;
+  const statuses = ["hit", "miss", "stale", "bypass"];
+
+  expectStatus(await request("PUT", path, { body: "one" }), [200, 201], "put");
+  for (let read = 0; read < 3; read++) {
+    const response = await request("GET", path);
+    check(response.text === "one", "a read must return the stored value");
+    check(
+      statuses.includes(response.headers.get("x-stratadb-cache")),
+      "a read must report how it used the cache",
+    );
+  }
+
+  const written = await request("PUT", path, { body: "two" });
+  expectStatus(written, [200], "second put");
+  const mine = written.headers.get("x-stratadb-snapshot");
+  check(mine !== null, "a write must report its snapshot");
+  const read = await request("GET", path, {
+    headers: {
+      "cache-control": "max-stale=30",
+      "x-stratadb-min-snapshot": mine,
+    },
+  });
+  check(
+    read.text === "two",
+    "a stale-tolerant read must still include the caller's own write",
+  );
+  expectStatus(await request("DELETE", path), [204], "cleanup delete");
+}
+
 async function checkConcurrencyControl() {
   // Unlike the ledger check, this one must start from keys that do not
   // exist, so its names are unique to this process, not just to the run.
@@ -274,6 +308,7 @@ const steps = [
     : [
         ["shard map", checkShardMap],
         ["key-value", checkKeyValue],
+        ["read path", checkReadPath],
         ["concurrency control", checkConcurrencyControl],
         ["ledger", checkLedger],
       ]),

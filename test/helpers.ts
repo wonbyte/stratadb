@@ -156,11 +156,12 @@ export async function put(
 }
 
 /** Deletes a key unconditionally; reports whether it existed. */
-export function del(
+export async function del(
   shard: DurableObjectStub<Shard>,
   key: string,
 ): Promise<Result<boolean>> {
-  return shard.deleteValue(key, { kind: "any" });
+  const result = await shard.deleteValue(key, { kind: "any" });
+  return result.ok ? { ok: true, value: result.value.existed } : result;
 }
 
 /** Returns `count` distinct keys that all hash to `slot`. */

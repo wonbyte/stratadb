@@ -68,6 +68,8 @@ describe("bearer authentication", () => {
       [`/ledger/transfers/${unique("t")}`, { method: "GET" }],
       ["/transactions/read", { method: "POST", body: "{}" }],
       ["/transactions/commit", { method: "POST", body: "{}" }],
+      ["/admin/config", { method: "GET" }],
+      ["/admin/config", { method: "PUT", body: "{}" }],
       ["/admin/shard-map", { method: "GET" }],
       ["/admin/rebalance", { method: "POST", body: "{}" }],
       ["/no-such-route", { method: "GET" }],

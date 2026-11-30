@@ -64,6 +64,7 @@ import {
 } from "./kv";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
+import type { LatestRead } from "./read-cache";
 import { slotOf } from "./partition";
 import { withRetry } from "./retry";
 import {
@@ -134,6 +135,14 @@ export interface PutResult {
   readonly version: number;
 }
 
+/** The result of a single-key delete. */
+export interface DeleteResult {
+  /** Whether the key existed. */
+  readonly existed: boolean;
+  /** The slot sequence of the delete. */
+  readonly snapshot: number;
+}
+
 /**
  * When a single-key write may proceed:
  *  - "any": always;
@@ -173,6 +182,28 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * Reads the latest value of one key for the Worker's cached read path.
+   *
+   * `knownVersion` is the version the Worker already holds a cached value
+   * for. If the key is still at that version the value is not sent again
+   * (`unchanged: true`): the round trip confirms freshness without moving
+   * the data. This is the same idea as an HTTP conditional GET.
+   */
+  readLatest(key: string, knownVersion: number | null): Result<LatestRead> {
+    return capture(() => {
+      const view = readKeys(this.sql, [key], null);
+      // readKeys returns exactly one item per requested key.
+      const item = view.items[0] as KvItem;
+      const unchanged = item.version !== null && item.version === knownVersion;
+      return {
+        item: unchanged ? { ...item, value: null } : item,
+        snapshot: view.snapshot,
+        unchanged,
+      };
+    });
+  }
+
+  /**
    * Writes one key if `condition` holds. An unconditional put is
    * idempotent: repeating it leaves the same value.
    */
@@ -198,14 +229,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /**
    * Deletes one key if `condition` holds. Idempotent when unconditional:
    * deleting a missing key succeeds.
-   * @returns whether the key existed.
    */
-  deleteValue(key: string, condition: WriteCondition): Result<boolean> {
+  deleteValue(key: string, condition: WriteCondition): Result<DeleteResult> {
     return capture(() =>
       this.ctx.storage.transactionSync(() => {
         const existed = this.currentVersion(key) !== null;
-        this.commitOne(key, null, condition);
-        return existed;
+        const { snapshot } = this.commitOne(key, null, condition);
+        return { existed, snapshot };
       }),
     );
   }

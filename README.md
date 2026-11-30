@@ -5,15 +5,16 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 
 ## Status
 
-| Step | Scope                                            | State   |
-| ---- | ------------------------------------------------ | ------- |
-| 1-2  | Worker, one SQLite shard, key-value API          | done    |
-| 3    | Double-entry ledger, idempotency, migrations     | done    |
-| 4    | CI/CD, authentication, staging and production    | done    |
-| 5    | Sharding, shard map, rebalancing                 | done    |
-| 6    | Cross-shard transactions (two-phase commit)      | done    |
-| 7    | Versions, conditional writes, transactions, MVCC | done    |
-| 8+   | Read path, durability, verification, hardening   | pending |
+| Step | Scope                                              | State   |
+| ---- | -------------------------------------------------- | ------- |
+| 1-2  | Worker, one SQLite shard, key-value API            | done    |
+| 3    | Double-entry ledger, idempotency, migrations       | done    |
+| 4    | CI/CD, authentication, staging and production      | done    |
+| 5    | Sharding, shard map, rebalancing                   | done    |
+| 6    | Cross-shard transactions (two-phase commit)        | done    |
+| 7    | Versions, conditional writes, transactions, MVCC   | done    |
+| 8    | Cached read path, read-your-writes, runtime config | done    |
+| 9+   | Durability, verification, hardening                | pending |
 
 ## Develop
 
@@ -101,6 +102,31 @@ conditional, and a failed condition answers 412 and changes nothing:
   Read, remember the ETag, write back with `If-Match`: no lost updates.
 - `If-None-Match: *` creates the key but never overwrites it.
 
+Reads can be answered with help from the Cache API without ever being
+stale. Each response says how it was served in `x-stratadb-cache`:
+
+| Value    | Meaning                                                        |
+| -------- | -------------------------------------------------------------- |
+| `miss`   | the value came from the shard                                  |
+| `hit`    | the shard confirmed the version; the value came from the cache |
+| `stale`  | served from the cache alone, because the client allowed it     |
+| `bypass` | the cache was not used (snapshot read, or switched off)        |
+
+By default every read is confirmed with the shard, so it is exactly as
+fresh as an uncached read; a `GET` with `If-None-Match` answers 304 when
+nothing changed. A client that prefers speed may send
+`Cache-Control: max-stale=<seconds>` and is then answered from the cache
+without asking the shard, at most that many seconds out of date (capped by
+the operator).
+
+**Read-your-writes.** Every read and write returns the slot snapshot it was
+served at in `x-stratadb-snapshot`. Send that number back as
+`x-stratadb-min-snapshot` on a stale-tolerant read and the answer is
+guaranteed to include your write.
+
+Ledger balances never use any cache: they are always read from the shard
+that owns the account, and every non-key-value response is `no-store`.
+
 ### Transactions
 
 | Request                     | Success | Body                                             |
@@ -161,6 +187,17 @@ the retry reports what happened.
 | ----------------------- | ------- | ------------------------------------------- |
 | `GET /admin/shard-map`  | 200     | the authoritative map and moves in progress |
 | `POST /admin/rebalance` | 202     | body `{ "shardCount": n }`, 1 to 64         |
+| `GET /admin/config`     | 200     | the runtime configuration in use            |
+| `PUT /admin/config`     | 200     | replace the runtime configuration           |
+
+The runtime configuration lives in Workers KV and can be changed without a
+deploy. Changes reach all locations within about a minute.
+
+| Field             | Default | Meaning                                              |
+| ----------------- | ------- | ---------------------------------------------------- |
+| `cacheEnabled`    | `true`  | whether key-value reads may use the Cache API        |
+| `maxStaleSeconds` | `30`    | cap on `max-stale` a client may ask for; 0 disables  |
+| `readOnly`        | `false` | maintenance mode: writes answer 503 with Retry-After |
 
 ## Sharding
 
@@ -224,6 +261,8 @@ of a transfer does not strand it.
 | `src/routes-ledger.ts`       | Ledger routes                                       |
 | `src/routes-transactions.ts` | Multi-key read and commit routes                    |
 | `src/routes-admin.ts`        | Operator routes                                     |
+| `src/read-cache.ts`          | Cached read path over the Cache API                 |
+| `src/config.ts`              | Runtime configuration in Workers KV                 |
 | `src/router.ts`              | Shard map cache, routing and stale-map retry        |
 | `src/partition.ts`           | Key to slot hashing                                 |
 | `src/shard-map.ts`           | Shard map type, validation and rebalance planning   |

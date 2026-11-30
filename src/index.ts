@@ -7,6 +7,7 @@
  */
 
 import { requireBearerToken } from "./auth";
+import { loadConfig } from "./config";
 import { DomainError } from "./errors";
 import {
   dispatch,
@@ -51,6 +52,34 @@ function notFound(): never {
   throw new DomainError("not_found", "no such route");
 }
 
+/** Methods that never change data. */
+const READ_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/** The one POST route that only reads. */
+const READ_ONLY_POST_PATH = "/transactions/read";
+
+/**
+ * Enforces the operator's maintenance switch (config.ts): while it is on,
+ * requests that would change data are refused with 503. Admin routes stay
+ * usable, otherwise the switch could not be turned off again.
+ */
+async function refuseWritesWhenReadOnly(ctx: RequestContext): Promise<void> {
+  const path = ctx.url.pathname;
+  if (
+    READ_METHODS.has(ctx.request.method) ||
+    path === READ_ONLY_POST_PATH ||
+    path.startsWith(ADMIN_PREFIX)
+  ) {
+    return;
+  }
+  if ((await loadConfig(ctx.env)).readOnly) {
+    throw new DomainError(
+      "read_only",
+      "the service is in read-only mode for maintenance; retry later",
+    );
+  }
+}
+
 /**
  * Maps a request to its handler.
  *
@@ -64,6 +93,7 @@ async function route(ctx: RequestContext): Promise<Response> {
     return dispatch(ctx, { GET: () => jsonResponse(200, { status: "ok" }) });
   }
   await requireBearerToken(ctx.request, ctx.env, ctx.requestId);
+  await refuseWritesWhenReadOnly(ctx);
   if (path === "/") {
     return dispatch(ctx, {
       GET: () => jsonResponse(200, { service: "stratadb" }),
@@ -110,6 +140,12 @@ export default {
     };
     const response = await respond(ctx);
     response.headers.set(REQUEST_ID_HEADER, ctx.requestId);
+    // Nothing this API returns may be stored by a browser or proxy unless a
+    // route says otherwise (key-value reads allow revalidated reuse). A
+    // balance, above all, must never be replayed from an HTTP cache.
+    if (!response.headers.has("cache-control")) {
+      response.headers.set("cache-control", "no-store");
+    }
     log("info", "request", {
       requestId: ctx.requestId,
       method: request.method,

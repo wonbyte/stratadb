@@ -21,10 +21,12 @@
       { "name": "COORDINATOR", "class_name": "Coordinator" }
     ]
   },
-  // The shard map is published here as a routing hint. No `id`: Wrangler
-  // creates the namespace on first deploy (automatic provisioning) and keeps
-  // it linked to the Worker, so each environment gets its own namespace.
-  "kv_namespaces": [{ "binding": "SHARD_MAP" }],
+  // SHARD_MAP: the shard map is published here as a routing hint.
+  // CONFIG: runtime settings an operator can change without a deploy.
+  // No `id`: Wrangler creates each namespace on first deploy (automatic
+  // provisioning) and keeps it linked to the Worker, so each environment
+  // gets its own namespaces.
+  "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
   // Declarative Durable Object class lifecycle. This replaces the legacy
   // `migrations` array; the two cannot be combined. Because of this field,
   // every deploy must use `wrangler deploy`: `wrangler versions upload` and
@@ -52,7 +54,7 @@
           { "name": "COORDINATOR", "class_name": "Coordinator" }
         ]
       },
-      "kv_namespaces": [{ "binding": "SHARD_MAP" }],
+      "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
       "secrets": {
         "required": ["API_TOKEN"]
       }
@@ -66,7 +68,7 @@
           { "name": "COORDINATOR", "class_name": "Coordinator" }
         ]
       },
-      "kv_namespaces": [{ "binding": "SHARD_MAP" }],
+      "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
       "secrets": {
         "required": ["API_TOKEN"]
       }

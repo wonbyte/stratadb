@@ -3,6 +3,8 @@
  *
  *   GET  /admin/shard-map    the authoritative map and moves in progress
  *   POST /admin/rebalance    spread slots evenly over { "shardCount": n }
+ *   GET  /admin/config       the runtime configuration this Worker is using
+ *   PUT  /admin/config       replace the runtime configuration
  */
 
 import {
@@ -17,6 +19,7 @@ import {
   readJsonObject,
   type RequestContext,
 } from "./http";
+import { loadConfig, saveConfig, validateConfig } from "./config";
 import { withRetry } from "./retry";
 
 function directory(env: Cloudflare.Env): DurableObjectStub<Directory> {
@@ -51,6 +54,21 @@ async function postRebalance(ctx: RequestContext): Promise<Response> {
   return jsonResponse(202, plan);
 }
 
+async function getConfig(ctx: RequestContext): Promise<Response> {
+  return jsonResponse(200, await loadConfig(ctx.env));
+}
+
+/**
+ * Replaces the whole configuration. Other Workers pick the change up as KV
+ * propagates and their in-memory copies expire: allow about a minute.
+ * Idempotent: storing the same configuration twice changes nothing.
+ */
+async function putConfig(ctx: RequestContext): Promise<Response> {
+  const config = validateConfig(await readJsonObject(ctx.request));
+  await saveConfig(ctx.env, config);
+  return jsonResponse(200, config);
+}
+
 /**
  * Routes a path below /admin. Returns null when no admin route matches.
  */
@@ -66,6 +84,9 @@ export function handleAdmin(
   }
   if (segments[0] === "rebalance") {
     return dispatch(ctx, { POST: postRebalance });
+  }
+  if (segments[0] === "config") {
+    return dispatch(ctx, { GET: getConfig, PUT: putConfig });
   }
   return null;
 }

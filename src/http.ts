@@ -61,6 +61,7 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   stale_map: 503,
   slot_migrating: 503,
   slot_state_conflict: 500,
+  read_only: 503,
   overloaded: 503,
   unavailable: 503,
   internal: 500,

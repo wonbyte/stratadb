@@ -156,7 +156,7 @@ describe("conditional writes", () => {
     expect(
       valueOf(
         await shard.deleteValue("k", { kind: "version", version: current }),
-      ),
+      ).existed,
     ).toBe(true);
     expect((await read(shard, "k")).value).toBeNull();
   });
