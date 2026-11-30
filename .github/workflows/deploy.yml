@@ -9,7 +9,7 @@
 # One-time setup (see README.md, "Deploying"):
 #   Repository secrets     CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
 #   Repository variable    RUNNER (optional; the self-hosted runner label)
-#   Environment "production"  secret API_TOKEN, variable WORKER_URL,
+#   Environment "production"  secrets API_TOKEN and ADMIN_TOKEN, variable WORKER_URL,
 #                             and required reviewers for the approval step
 
 name: Deploy
@@ -20,10 +20,11 @@ on:
   # Adds a "Run workflow" button, for re-deploying without a new commit.
   workflow_dispatch:
 
-# One deployment run at a time, in order. A newer push waits for the older
-# run to finish (including its approval) instead of overtaking it, so
-# production can never end up on an older commit than the one before.
-# Runs are never cancelled half-way through a deploy.
+# One deployment at a time. A deploy that has started is never cancelled.
+# If several pushes arrive while one is running, GitHub keeps only the
+# newest waiting run and cancels the older waiting ones, so intermediate
+# commits may never be deployed on their own: production goes straight to
+# the newest commit, which contains them.
 concurrency:
   group: deploy
   cancel-in-progress: false
@@ -58,6 +59,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           API_TOKEN: ${{ secrets.API_TOKEN }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
 
       # Liveness, authentication, the shard map, backup status and the
       # cluster audit. No test data is ever written to production.
@@ -66,3 +68,4 @@ jobs:
         env:
           SMOKE_URL: ${{ vars.WORKER_URL }}
           SMOKE_API_TOKEN: ${{ secrets.API_TOKEN }}
+          SMOKE_ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}

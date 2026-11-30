@@ -19,7 +19,17 @@ jobs:
     # runners ("ember"). When it is not set, the job falls back to a
     # GitHub-hosted runner, so the pipeline keeps working if ember is down:
     # delete the variable and re-run.
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    #
+    # Pull requests from forks always run on a GitHub-hosted runner. Their
+    # code is not trusted, and the ember runners also run the production
+    # deploy, which holds the Cloudflare and API tokens.
+    runs-on: >-
+      ${{
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name != github.repository)
+        && 'ubuntu-latest'
+        || vars.RUNNER || 'ubuntu-latest'
+      }}
     # Always bounded: a hung job on a self-hosted runner costs money.
     timeout-minutes: 15
     steps:

@@ -1,14 +1,16 @@
 // Smoke test: exercises a DEPLOYED stratadb Worker over real HTTP.
 //
 // Usage:
-//   SMOKE_URL=https://... SMOKE_API_TOKEN=... node scripts/smoke.mjs
-//   SMOKE_URL=https://... SMOKE_API_TOKEN=... node scripts/smoke.mjs --read-only
+//   SMOKE_URL=https://... SMOKE_API_TOKEN=... SMOKE_ADMIN_TOKEN=... \
+//     node scripts/smoke.mjs [--read-only]
 //
-// `--read-only` checks liveness, authentication, the shard map, backup
-// status and the cluster audit without writing any test data: this is what
-// the deploy workflow runs against production. The full run also writes
-// keys (deleted again) and ledger accounts (permanent), and is meant for
-// local development or a deployment that holds no real data yet.
+// `--read-only` checks liveness, authentication (including that the data
+// token cannot open operator routes), the shard map and backup status,
+// without writing any test data or scanning whole shards: this is what the
+// deploy workflow runs against production. The full run also writes keys
+// (deleted again) and ledger accounts (permanent) and runs the cluster
+// audit, and is meant for local development or a deployment that holds no
+// real data yet.
 //
 // Every write is idempotent, so re-running a failed job is always safe.
 // Exits with a non-zero status on the first failed check.
@@ -18,18 +20,21 @@
  * workers.dev address takes a little while to reach every Cloudflare
  * location: until it has, some requests are answered 404 by the edge
  * without reaching the Worker at all. One healthy answer is not enough to
- * know it has settled.
+ * know it has settled; ten in a row, three seconds apart (half a minute of
+ * uninterrupted health), has been in practice. A first deploy after the
+ * Worker was deleted and re-created needed more than five.
  */
-const HEALTH_STREAK = 5;
+const HEALTH_STREAK = 10;
 /** How long to keep polling /health before giving up, in milliseconds. */
-const HEALTH_DEADLINE_MS = 120_000;
+const HEALTH_DEADLINE_MS = 180_000;
 /** Pause between health polls, in milliseconds. */
-const HEALTH_RETRY_DELAY_MS = 2_000;
+const HEALTH_RETRY_DELAY_MS = 3_000;
 /** Per-request timeout, in milliseconds. */
 const REQUEST_TIMEOUT_MS = 15_000;
 
 const baseUrl = requireEnv("SMOKE_URL").replace(/\/+$/, "");
 const apiToken = requireEnv("SMOKE_API_TOKEN");
+const adminToken = requireEnv("SMOKE_ADMIN_TOKEN");
 const readOnly = process.argv.includes("--read-only");
 
 // Unique per workflow run and attempt, so runs never collide and a re-run
@@ -46,6 +51,11 @@ function requireEnv(name) {
   return value;
 }
 
+/** Operator routes take the admin token; everything else the API token. */
+function tokenFor(path) {
+  return path.startsWith("/admin/") ? adminToken : apiToken;
+}
+
 /** Throws with a readable message when a check fails. */
 function check(condition, message) {
   if (!condition) {
@@ -58,7 +68,7 @@ async function request(method, path, { body, headers = {}, anonymous } = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
     method,
     headers: {
-      ...(anonymous ? {} : { authorization: `Bearer ${apiToken}` }),
+      ...(anonymous ? {} : { authorization: `Bearer ${tokenFor(path)}` }),
       ...headers,
     },
     body,
@@ -114,6 +124,16 @@ async function checkAuthentication() {
   );
   const authenticated = await request("GET", "/");
   expectStatus(authenticated, [200], "authenticated GET /");
+  // The data token must not open operator routes.
+  const wrongScope = await fetch(`${baseUrl}/admin/shard-map`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  await wrongScope.text();
+  check(
+    wrongScope.status === 401,
+    `the API token must not open /admin routes, got ${wrongScope.status}`,
+  );
 }
 
 async function checkKeyValue() {
@@ -173,8 +193,8 @@ async function checkBackups() {
     "a shard cannot have shipped more than it has logged",
   );
   check(
-    typeof report.digest.kv_versions.hash === "string",
-    "the backup status must include a data digest",
+    report.digest === null,
+    "the backup status must not compute a digest unless asked",
   );
 }
 
@@ -354,17 +374,21 @@ async function checkLedger() {
   check(bobAccount.balance === 40, "bob must hold 40 after the payment");
 }
 
-// The first group only reads. The second writes test data: keys (which it
-// deletes again) and ledger accounts (which it cannot delete).
+// The first group is cheap and only reads. The second writes test data:
+// keys (which it deletes again) and ledger accounts (which it cannot
+// delete), and runs the full audit.
 const steps = [
   ["health", waitForHealth],
   ["authentication", checkAuthentication],
   ["shard map", checkShardMap],
   ["backups", checkBackups],
-  ["audit", checkAudit],
   ...(readOnly
     ? []
     : [
+        // The audit scans every account and entry of every shard, blocking
+        // each shard while it runs. Fine on a test deployment; too costly
+        // to run against production on every deploy.
+        ["audit", checkAudit],
         ["key-value", checkKeyValue],
         ["read path", checkReadPath],
         ["concurrency control", checkConcurrencyControl],

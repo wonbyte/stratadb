@@ -2,7 +2,7 @@
 // checks that nothing was lost or invented.
 //
 // Usage:
-//   LOAD_URL=https://... LOAD_API_TOKEN=... node scripts/load.mjs \
+//   LOAD_URL=https://... LOAD_API_TOKEN=... LOAD_ADMIN_TOKEN=... node scripts/load.mjs \
 //     [--duration=30] [--concurrency=16] [--accounts=20] [--max-error-rate=0.01]
 //
 // NOT for a deployment that holds real data: it writes keys and accounts
@@ -55,6 +55,7 @@ function requireEnv(name) {
 
 const baseUrl = requireEnv("LOAD_URL").replace(/\/+$/, "");
 const apiToken = requireEnv("LOAD_API_TOKEN");
+const adminToken = requireEnv("LOAD_ADMIN_TOKEN");
 const DURATION_SECONDS = option("duration", 30);
 const CONCURRENCY = option("concurrency", 16);
 const ACCOUNT_COUNT = option("accounts", 20);
@@ -91,7 +92,10 @@ async function send(kind, method, path, { body, headers = {} } = {}) {
   try {
     const response = await fetch(`${baseUrl}${path}`, {
       method,
-      headers: { authorization: `Bearer ${apiToken}`, ...headers },
+      headers: {
+        authorization: `Bearer ${path.startsWith("/admin/") ? adminToken : apiToken}`,
+        ...headers,
+      },
       body,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });

@@ -141,6 +141,7 @@ async function writeMixedData(shard: ShardStub, round: string): Promise<void> {
         accountId: `${round}-bob`,
         counterparty: "elsewhere",
         amount: -5,
+        attempt: 1,
       },
       REQUEST_ID,
     ),
@@ -315,7 +316,7 @@ describe("rebuilding a shard from R2 alone", () => {
   it("matches the original exactly, from a snapshot plus the log after it", async () => {
     const shard = await freshShard();
     await writeMixedData(shard, "r1");
-    const manifest = await shard.takeSnapshot();
+    const manifest = valueOf(await shard.takeSnapshot());
     await writeMixedData(shard, "r2");
     await shard.flushLog();
 
@@ -435,6 +436,22 @@ describe("rebuilding a shard from R2 alone", () => {
     expect(result.ok === false && result.error.code).toBe("backup_incomplete");
   });
 
+  it("lets only one of two concurrent restores into the same shard run", async () => {
+    const source = await freshShard();
+    await writeMixedData(source, "r1");
+    await source.flushLog();
+    const name = await nameOf(source);
+    const target = unassignedShard();
+    const results = await Promise.all([
+      target.restoreFrom(name, {}),
+      target.restoreFrom(name, {}),
+    ]);
+    expect(
+      results.map((result) => (result.ok ? "ok" : result.error.code)).sort(),
+    ).toEqual(["ok", "restore_target_not_empty"]);
+    await expectIdentical(target, source);
+  });
+
   it("refuses to restore over a shard that already holds data", async () => {
     const source = await freshShard();
     await writeMixedData(source, "r1");
@@ -481,13 +498,13 @@ describe("point-in-time restore", () => {
   it("uses only a snapshot that ended before the target", async () => {
     const shard = await freshShard();
     await writeMixedData(shard, "r1");
-    const early = await shard.takeSnapshot();
+    const early = valueOf(await shard.takeSnapshot());
     await writeMixedData(shard, "r2");
     const then = (await shard.backupStatus()).currentLsn;
     const dumpThen = await dump(shard);
     await writeMixedData(shard, "r3");
     // A later snapshot exists but describes a state after the target.
-    await shard.takeSnapshot();
+    valueOf(await shard.takeSnapshot());
     await shard.flushLog();
 
     const copy = unassignedShard();
@@ -528,7 +545,7 @@ describe("snapshots", () => {
   it("records start and end LSNs and is listed once complete", async () => {
     const shard = await freshShard();
     await writeMixedData(shard, "r1");
-    const manifest = await shard.takeSnapshot();
+    const manifest = valueOf(await shard.takeSnapshot());
     expect(manifest.endLsn).toBeGreaterThanOrEqual(manifest.startLsn);
     expect(manifest.rows).toBeGreaterThan(20);
     expect(await listSnapshots(env.BACKUPS, await nameOf(shard))).toEqual([
@@ -543,17 +560,62 @@ describe("snapshots", () => {
   it("ignores a snapshot that has no manifest (it never completed)", async () => {
     const shard = await freshShard();
     await writeMixedData(shard, "r1");
-    const manifest = await shard.takeSnapshot();
+    const manifest = valueOf(await shard.takeSnapshot());
     await shard.flushLog();
     const name = await nameOf(shard);
-    const pad = String(manifest.startLsn).padStart(16, "0");
-    await env.BACKUPS.delete(`shards/${name}/snapshots/${pad}/manifest.json`);
+    await env.BACKUPS.delete(
+      `shards/${name}/snapshots/${manifest.id}/manifest.json`,
+    );
 
     const copy = unassignedShard();
     const report = valueOf(await copy.restoreFrom(name, {}));
     // Fell back to the log alone, and is still exact.
     expect(report.snapshotStartLsn).toBeNull();
     await expectIdentical(copy, shard);
+  });
+
+  it("gives every snapshot its own directory, even at the same LSN", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const first = valueOf(await shard.takeSnapshot());
+    const second = valueOf(await shard.takeSnapshot());
+    expect(second.startLsn).toBe(first.startLsn);
+    expect(second.id).not.toBe(first.id);
+    expect(await listSnapshots(env.BACKUPS, await nameOf(shard))).toHaveLength(
+      2,
+    );
+    await expectIdentical(await rebuild(shard), shard);
+  });
+
+  it("refuses a second snapshot while one is running", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const results = await Promise.all([
+      shard.takeSnapshot(),
+      shard.takeSnapshot(),
+    ]);
+    const codes = results.map((result) =>
+      result.ok ? "ok" : result.error.code,
+    );
+    expect(codes.sort()).toEqual(["ok", "snapshot_in_progress"]);
+  });
+
+  it("does not snapshot again within the minimum interval", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    valueOf(await shard.takeSnapshot());
+    // Plenty of changes since, but the last snapshot was just now.
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "UPDATE backup_state SET snapshot_lsn = ?",
+        -SNAPSHOT_EVERY_RECORDS,
+      );
+    });
+    await runDurableObjectAlarm(shard);
+    expect(await listSnapshots(env.BACKUPS, await nameOf(shard))).toHaveLength(
+      1,
+    );
   });
 
   it("is taken by the alarm once enough has changed", async () => {
@@ -684,13 +746,18 @@ describe("backup routes", () => {
 
     const [original, copy] = await Promise.all(
       [source, target].map(async (name) => {
-        const response = await call(`/admin/shards/${name}/backup`);
+        const response = await call(`/admin/shards/${name}/backup?digest=true`);
         expect(response.status).toBe(200);
         return response.json<{ digest: unknown; status: { shard: string } }>();
       }),
     );
     expect(copy?.digest).toEqual(original?.digest);
     expect(copy?.status.shard).toBe(target);
+    expect(copy?.digest).not.toBeNull();
+
+    // Without ?digest=true the status comes without the expensive scan.
+    const plain = await call(`/admin/shards/${target}/backup`);
+    expect((await plain.json<{ digest: unknown }>()).digest).toBeNull();
 
     const again = await callJson("POST", `/admin/shards/${target}/restore`, {
       from: source,
@@ -721,24 +788,6 @@ describe("backup routes", () => {
     const unknown = await call(`/admin/shards/${unique("s")}/nothing`);
     expect(unknown.status).toBe(404);
     await unknown.body?.cancel();
-  });
-
-  it("reports that platform recovery is unavailable in local development", async () => {
-    const name = unique("s");
-    const bookmark = await call(`/admin/shards/${name}/bookmark`);
-    // Supported on Cloudflare; here the runtime has no such storage.
-    expect([200, 501]).toContain(bookmark.status);
-    await bookmark.body?.cancel();
-
-    const invalid = await callJson("POST", `/admin/shards/${name}/recover`, {});
-    expect(invalid.status).toBe(400);
-    await invalid.body?.cancel();
-    const both = await callJson("POST", `/admin/shards/${name}/recover`, {
-      bookmark: "b",
-      time: 1,
-    });
-    expect(both.status).toBe(400);
-    await both.body?.cancel();
   });
 });
 

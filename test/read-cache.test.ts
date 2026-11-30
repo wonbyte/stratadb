@@ -12,21 +12,27 @@ const KEY = "greeting";
 
 /** An in-memory stand-in for the Cache API that records what it is asked. */
 class FakeStore implements CacheStore {
-  readonly entries = new Map<string, string>();
+  /**
+   * Bodies by URL. A write is recorded the moment it starts (its body is
+   * read later), so a read that follows finds it even though cache writes
+   * now run in the background.
+   */
+  readonly entries = new Map<string, string | Promise<string>>();
   puts = 0;
   /** When false, `put` stores nothing -- as the real cache is allowed to. */
   storing = true;
 
-  match(url: string): Promise<Response | undefined> {
-    const body = this.entries.get(url);
-    return Promise.resolve(body === undefined ? undefined : new Response(body));
+  async match(url: string): Promise<Response | undefined> {
+    const body = await this.entries.get(url);
+    return body === undefined ? undefined : new Response(body);
   }
 
-  async put(url: string, response: Response): Promise<void> {
+  put(url: string, response: Response): Promise<void> {
     this.puts += 1;
     if (this.storing) {
-      this.entries.set(url, await response.text());
+      this.entries.set(url, response.text());
     }
+    return Promise.resolve();
   }
 }
 
@@ -73,6 +79,9 @@ function setup(): {
     loadLatest: shard.loadLatest,
     origin: "https://cache.test",
     now: () => clock.now,
+    // Cache writes run in the background; the fake store records them as
+    // soon as they start, which is all these tests look at.
+    background: (work) => void work,
   };
   return { store, shard, clock, deps };
 }
@@ -213,6 +222,29 @@ describe("confirmed reads (the default)", () => {
     expect(
       [...store.entries.keys()].some((url) => url.includes("/pointer/")),
     ).toBe(false);
+  });
+});
+
+describe("cache failures", () => {
+  it("still answers the read when a cache write fails", async () => {
+    const { store, shard, deps } = setup();
+    store.put = () => Promise.reject(new Error("cache is broken"));
+    shard.write("hello");
+    const read = await readThroughCache(deps, KEY, CONSISTENT);
+    expect(read).toMatchObject({ item: { value: "hello" }, cache: "miss" });
+  });
+
+  it("does not wait for cache writes before answering", async () => {
+    const { store, shard, deps } = setup();
+    let release: () => void = () => undefined;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    store.put = () => blocked;
+    shard.write("hello");
+    const read = await readThroughCache(deps, KEY, CONSISTENT);
+    expect(read.item.value).toBe("hello");
+    release();
   });
 });
 

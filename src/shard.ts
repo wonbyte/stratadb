@@ -37,6 +37,8 @@ import {
   currentLsn,
   digestTables,
   readBackupState,
+  retriggerStatements,
+  SNAPSHOT_TIME_MIGRATION_STATEMENTS,
   unshippedCount,
   type BackupState,
   type TableDigest,
@@ -47,6 +49,7 @@ import {
   commitLeg,
   deferHold,
   dueHolds,
+  HOLD_ATTEMPT_MIGRATION_STATEMENTS,
   HOLDS_MIGRATION_STATEMENTS,
   nextHoldCheck,
   prepareLeg,
@@ -74,6 +77,7 @@ import {
 import {
   commitKeys,
   KV_MIGRATION_STATEMENTS,
+  liveBefore,
   readKeys,
   type KvCommit,
   type KvCommitOutcome,
@@ -84,7 +88,8 @@ import {
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
-import { hash32, slotOf } from "./partition";
+import { sha256Hex } from "./digest";
+import { slotOf } from "./partition";
 import { withRetry } from "./retry";
 import {
   exportSlotPage,
@@ -136,6 +141,19 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "change log, triggers and backup state",
     statements: CHANGELOG_MIGRATION_STATEMENTS,
   },
+  {
+    version: 6,
+    name: "attempt number on holds",
+    statements: [
+      ...HOLD_ATTEMPT_MIGRATION_STATEMENTS,
+      ...retriggerStatements("holds"),
+    ],
+  },
+  {
+    version: 7,
+    name: "time of the newest snapshot",
+    statements: SNAPSHOT_TIME_MIGRATION_STATEMENTS,
+  },
 ];
 
 /**
@@ -148,9 +166,22 @@ export const LOG_SHIP_DELAY_MS = 1_000;
 const SHIP_SEGMENTS_PER_ALARM = 8;
 /**
  * A snapshot is taken once this many changes have been logged since the
- * last one, which bounds how much log a restore has to replay.
+ * last one, which bounds how much log a restore has to replay...
  */
 export const SNAPSHOT_EVERY_RECORDS = 50_000;
+/**
+ * ...but no more often than this, in milliseconds. A snapshot copies the
+ * whole shard, so on a large, busy shard a records-only rule would copy
+ * gigabytes every few minutes. Replaying up to an hour of log is cheap by
+ * comparison.
+ */
+export const SNAPSHOT_MIN_INTERVAL_MS = 60 * 60 * 1_000;
+/**
+ * Unshipped change records above which the alarm logs an error on every
+ * run. Records accumulate in the shard (counting against its storage) for
+ * as long as R2 cannot be written, so this needs a person's attention.
+ */
+export const BACKUP_BACKLOG_ALERT_RECORDS = 10_000;
 
 /** How far logging, shipping and snapshots have got on one shard. */
 export interface BackupStatus extends BackupState {
@@ -215,6 +246,16 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   private alarmAt: number | null = null;
 
+  /**
+   * Whether this instance is writing a snapshot. In memory only: after an
+   * eviction a snapshot in progress is gone too, so there is nothing to
+   * guard against.
+   */
+  private snapshotRunning = false;
+
+  /** Whether this instance is restoring into itself. In memory only. */
+  private restoring = false;
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -270,12 +311,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * undo that write. With the key, the second arrival finds the stored
    * result of the first and changes nothing.
    */
-  putValue(
+  async putValue(
     key: string,
     value: string,
     condition: WriteCondition,
     idempotencyKey: string,
-  ): Result<PutResult> {
+  ): Promise<Result<PutResult>> {
+    // Computed before the transaction: hashing is asynchronous, and nothing
+    // has been read yet, so letting other requests in here is harmless.
+    const fingerprint = await writeFingerprint(key, value, condition);
     return capture(() =>
       // The read of the current version and the write are in one
       // synchronous transaction, so no other request can slip in between.
@@ -286,9 +330,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           value,
           condition,
           idempotencyKey,
+          fingerprint,
         );
+        // A replay reports what the ORIGINAL write found, not what is
+        // there now (which is, at the least, the original write itself).
+        const created = replayed
+          ? !liveBefore(this.sql, key, snapshot)
+          : !existed;
         return {
-          outcome: existed ? "updated" : "created",
+          outcome: created ? "created" : "updated",
           version: snapshot,
           replayed,
         };
@@ -300,20 +350,25 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * Deletes one key if `condition` holds, at most once per idempotency key
    * (see {@link putValue}). Deleting a missing key succeeds.
    */
-  deleteValue(
+  async deleteValue(
     key: string,
     condition: WriteCondition,
     idempotencyKey: string,
-  ): Result<DeleteResult> {
+  ): Promise<Result<DeleteResult>> {
+    const fingerprint = await writeFingerprint(key, null, condition);
     return capture(() =>
       this.write(() => {
-        const existed = this.currentVersion(key) !== null;
+        const existedNow = this.currentVersion(key) !== null;
         const { snapshot, replayed } = this.commitOne(
           key,
           null,
           condition,
           idempotencyKey,
+          fingerprint,
         );
+        const existed = replayed
+          ? liveBefore(this.sql, key, snapshot)
+          : existedNow;
         return { existed, snapshot, replayed };
       }),
     );
@@ -419,29 +474,23 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return result;
   }
 
-  /** Phase two: turn the hold into a ledger entry. Idempotent. */
-  commitTransfer(
-    transferId: string,
-    accountId: string,
-    requestId: string,
-  ): Result<void> {
-    const result = capture(() =>
-      this.write(() => commitLeg(this.sql, transferId, accountId)),
-    );
-    this.logLeg("commit", transferId, accountId, requestId, result);
+  /**
+   * Phase two: turn the hold for exactly this leg (and attempt) into a
+   * ledger entry. Idempotent.
+   */
+  commitTransfer(leg: TransferLeg, requestId: string): Result<void> {
+    const result = capture(() => this.write(() => commitLeg(this.sql, leg)));
+    this.logLeg("commit", leg.transferId, leg.accountId, requestId, result);
     return result;
   }
 
-  /** Phase two: drop the hold. Idempotent. */
-  abortTransfer(
-    transferId: string,
-    accountId: string,
-    requestId: string,
-  ): Result<void> {
-    const result = capture(() =>
-      this.write(() => abortLeg(this.sql, transferId, accountId)),
-    );
-    this.logLeg("abort", transferId, accountId, requestId, result);
+  /**
+   * Phase two: drop the hold for exactly this leg (and attempt). Idempotent;
+   * a hold of another attempt is left alone.
+   */
+  abortTransfer(leg: TransferLeg, requestId: string): Result<void> {
+    const result = capture(() => this.write(() => abortLeg(this.sql, leg)));
+    this.logLeg("abort", leg.transferId, leg.accountId, requestId, result);
     return result;
   }
 
@@ -478,14 +527,20 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         this.sql,
         SHIP_SEGMENTS_PER_ALARM,
       );
-      const { snapshotLsn } = readBackupState(this.sql);
-      if (currentLsn(this.sql) - snapshotLsn >= SNAPSHOT_EVERY_RECORDS) {
-        await writeSnapshot(this.env.BACKUPS, this.shardName(), this.sql);
+      if (this.snapshotDue()) {
+        await this.runSnapshot();
       }
     } catch (error) {
       log("error", "backup to R2 failed", {
         shard: this.shardName(),
         ...errorFields(error),
+      });
+    }
+    const backlog = unshippedCount(this.sql);
+    if (backlog >= BACKUP_BACKLOG_ALERT_RECORDS) {
+      log("error", "backup backlog: change records are not reaching R2", {
+        shard: this.shardName(),
+        pendingRecords: backlog,
       });
     }
     await this.scheduleAlarm();
@@ -516,9 +571,45 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return this.backupStatus();
   }
 
-  /** Writes a complete snapshot of this shard to R2 now. */
-  takeSnapshot(): Promise<SnapshotManifest> {
-    return writeSnapshot(this.env.BACKUPS, this.shardName(), this.sql);
+  /**
+   * Writes a complete snapshot of this shard to R2 now.
+   * @returns `snapshot_in_progress` when one is already running.
+   */
+  async takeSnapshot(): Promise<Result<SnapshotManifest>> {
+    if (this.snapshotRunning) {
+      return {
+        ok: false,
+        error: {
+          code: "snapshot_in_progress",
+          reason: `a snapshot of ${this.shardName()} is already running`,
+        },
+      };
+    }
+    return { ok: true, value: await this.runSnapshot() };
+  }
+
+  /** Whether the alarm should take a snapshot now. */
+  private snapshotDue(): boolean {
+    const { snapshotLsn, snapshotAt } = readBackupState(this.sql);
+    return (
+      !this.snapshotRunning &&
+      currentLsn(this.sql) - snapshotLsn >= SNAPSHOT_EVERY_RECORDS &&
+      Date.now() - snapshotAt >= SNAPSHOT_MIN_INTERVAL_MS
+    );
+  }
+
+  /**
+   * Runs one snapshot, never two at once in this instance. Each snapshot
+   * also gets its own directory in R2 (see backup.ts), so even a second one
+   * running elsewhere (after an eviction) cannot mix its parts with this.
+   */
+  private async runSnapshot(): Promise<SnapshotManifest> {
+    this.snapshotRunning = true;
+    try {
+      return await writeSnapshot(this.env.BACKUPS, this.shardName(), this.sql);
+    } finally {
+      this.snapshotRunning = false;
+    }
   }
 
   /**
@@ -534,15 +625,19 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     sourceShard: string,
     target: RestoreTarget,
   ): Promise<Result<RestoreReport>> {
-    if (currentLsn(this.sql) > 0) {
+    // The emptiness check alone is not enough: the restore awaits R2, so a
+    // second restore arriving meanwhile would also find the shard empty and
+    // both would write into it.
+    if (this.restoring || currentLsn(this.sql) > 0) {
       return {
         ok: false,
         error: {
           code: "restore_target_not_empty",
-          reason: `shard ${this.shardName()} already holds data; restore into a new shard name`,
+          reason: `shard ${this.shardName()} already holds data or is being restored; restore into a new shard name`,
         },
       };
     }
+    this.restoring = true;
     try {
       const report = await restoreFromBackup(
         this.env.BACKUPS,
@@ -565,61 +660,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         };
       }
       throw error;
+    } finally {
+      this.restoring = false;
     }
   }
 
   /** Fingerprints this shard's data, to compare a rebuilt copy with it. */
   digest(): Record<string, TableDigest> {
     return digestTables(this.sql);
-  }
-
-  /**
-   * The platform's own point-in-time recovery, as a second line of defence
-   * behind the R2 backup: a bookmark naming the current state of this
-   * object's storage (retained by Cloudflare for 30 days).
-   *
-   * Not available in local development, where this reports
-   * `recovery_unavailable`. NOT verified by the test suite for that reason.
-   */
-  async platformBookmark(): Promise<Result<string>> {
-    try {
-      return { ok: true, value: await this.ctx.storage.getCurrentBookmark() };
-    } catch (error) {
-      return recoveryUnavailable(error);
-    }
-  }
-
-  /**
-   * Arranges for this object's storage to be rewound, at its next restart,
-   * to a bookmark or to a point in time. Returns a bookmark for the state
-   * just before the rewind, so the rewind itself can be undone. Nothing
-   * changes until {@link restartForRecovery} is called.
-   *
-   * Not available in local development. NOT verified by the test suite.
-   */
-  async stagePlatformRecovery(target: {
-    bookmark?: string;
-    time?: number;
-  }): Promise<Result<string>> {
-    try {
-      const bookmark =
-        target.bookmark ??
-        (await this.ctx.storage.getBookmarkForTime(target.time ?? Date.now()));
-      return {
-        ok: true,
-        value: await this.ctx.storage.onNextSessionRestoreBookmark(bookmark),
-      };
-    } catch (error) {
-      return recoveryUnavailable(error);
-    }
-  }
-
-  /**
-   * Restarts this object so that a staged recovery takes effect. The call
-   * itself fails with an exception: that is the restart.
-   */
-  restartForRecovery(): void {
-    this.ctx.abort("restarting to complete point-in-time recovery");
   }
 
   /** Lists one page of an account's entries. See {@link listEntries}. */
@@ -739,7 +787,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   private async resolveHold(hold: Hold): Promise<void> {
     try {
       const decision = await withRetry(() =>
-        this.coordinator(hold.transferId).resolve(),
+        this.coordinator(hold.transferId).resolve(holdLeg(hold)),
       );
       const applied = capture(() =>
         this.write(() => this.applyDecision(hold, decision)),
@@ -763,9 +811,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   private applyDecision(hold: Hold, decision: Decision): void {
     if (decision === "commit") {
-      commitLeg(this.sql, hold.transferId, hold.accountId);
+      commitLeg(this.sql, holdLeg(hold));
     } else if (decision === "abort") {
-      abortLeg(this.sql, hold.transferId, hold.accountId);
+      abortLeg(this.sql, holdLeg(hold));
     } else {
       // Still undecided: look again later, and let other holds go first.
       requireOwned(this.sql, slotOf(hold.accountId));
@@ -867,6 +915,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     value: string | null,
     condition: WriteCondition,
     idempotencyKey: string,
+    fingerprint: string,
   ): KvCommitOutcome {
     const reads: KvRead[] =
       condition.kind === "any"
@@ -883,14 +932,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         reads,
         writes: [{ key, value }],
         idempotencyKey,
-        // Enough to tell a retry from a key reused for another write. A
-        // cheap synchronous hash, since this runs inside the transaction.
-        fingerprint: [
-          key,
-          condition.kind,
-          condition.kind === "version" ? condition.version : "",
-          value === null ? "delete" : hash32(value),
-        ].join("|"),
+        fingerprint,
       },
       "precondition_failed",
       Date.now(),
@@ -910,15 +952,20 @@ function describeTransferResult(result: Result<TransferOutcome>): string {
   return result.value.replayed ? "replayed" : "committed";
 }
 
-/** Reports that platform point-in-time recovery cannot be used here. */
-function recoveryUnavailable(error: unknown): Result<never> {
-  return {
-    ok: false,
-    error: {
-      code: "recovery_unavailable",
-      reason: `platform point-in-time recovery is not available: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    },
-  };
+/** The leg a hold reserves, without its scheduling field, for RPC. */
+function holdLeg(hold: Hold): TransferLeg {
+  const { transferId, accountId, counterparty, amount, attempt } = hold;
+  return { transferId, accountId, counterparty, amount, attempt };
+}
+
+/**
+ * Fingerprints a single-key write (key, value or deletion, and condition),
+ * so a reused idempotency key with a different write is refused.
+ */
+function writeFingerprint(
+  key: string,
+  value: string | null,
+  condition: WriteCondition,
+): Promise<string> {
+  return sha256Hex(JSON.stringify([key, value, condition]));
 }

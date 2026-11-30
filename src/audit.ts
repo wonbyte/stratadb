@@ -18,7 +18,7 @@
  */
 
 import { DIRECTORY_NAME, type DirectoryStatus } from "./directory";
-import type { EntryLegPage, LedgerAudit } from "./ledger";
+import type { EntryLeg, EntryLegPage, LedgerAudit } from "./ledger";
 import { SLOT_COUNT } from "./partition";
 import { withRetry } from "./retry";
 import { slotsByShard } from "./shard-map";
@@ -81,6 +81,20 @@ function countStates(
   return counts;
 }
 
+/** Separates the parts of a pair key; cannot occur in an id. */
+const PAIR_SEPARATOR = " ";
+
+/**
+ * Identifies one transfer for the pairing check: its id together with its
+ * two accounts. A transfer id only has to be unique per account (see
+ * ledger.ts), so the same id may legitimately name two transfers between
+ * unrelated accounts; grouping by id alone would report both as broken.
+ */
+function pairKey(leg: EntryLeg): string {
+  const [first, second] = [leg.accountId, leg.counterparty].sort();
+  return [leg.transferId, first, second].join(PAIR_SEPARATOR);
+}
+
 /**
  * Sums every transfer's legs across the given shards.
  * @returns the ids of transfers that are not one debit plus one credit
@@ -100,8 +114,9 @@ async function findUnpairedTransfers(
         env.SHARD.getByName(name).listEntryLegs(cursor),
       );
       for (const leg of page.legs) {
-        const total = totals.get(leg.transferId) ?? { sum: 0, legs: 0 };
-        totals.set(leg.transferId, {
+        const key = pairKey(leg);
+        const total = totals.get(key) ?? { sum: 0, legs: 0 };
+        totals.set(key, {
           sum: total.sum + leg.amount,
           legs: total.legs + 1,
         });
@@ -116,7 +131,7 @@ async function findUnpairedTransfers(
   }
   const unpaired = [...totals]
     .filter(([, total]) => total.legs !== 2 || total.sum !== 0)
-    .map(([transferId]) => transferId);
+    .map(([key]) => key.slice(0, key.indexOf(PAIR_SEPARATOR)));
   return { unpaired, truncated: false };
 }
 

@@ -18,6 +18,7 @@
 
 import { DIRECTORY_NAME } from "./directory";
 import { DomainError, type Result } from "./errors";
+import { errorFields, log } from "./log";
 import { slotOf } from "./partition";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "./retry";
 import type { Shard } from "./shard";
@@ -86,13 +87,48 @@ function remember(map: ShardMap): ShardMap {
 }
 
 /** Returns the best map available without asking the Directory if possible. */
-async function hintedMap(source: MapSource): Promise<ShardMap> {
+/**
+ * Reads the hint, treating a failure like a missing hint. The hint only
+ * saves a Directory call; a KV error must never fail the request it was
+ * meant to speed up.
+ */
+async function readHintSafely(source: MapSource): Promise<ShardMap | null> {
+  try {
+    return await source.readHint();
+  } catch (error) {
+    log("warn", "shard map hint unavailable; asking the Directory", {
+      ...errorFields(error),
+    });
+    return null;
+  }
+}
+
+/** Returns the best map available without asking the Directory if possible. */
+async function hintedMap(
+  source: MapSource,
+  readAuthoritative: () => Promise<ShardMap>,
+): Promise<ShardMap> {
   // Date.now() is used for cache expiry only, never for ordering.
   if (cached !== null && Date.now() - cached.loadedAt < MAP_CACHE_TTL_MS) {
     return cached.map;
   }
-  const hint = await source.readHint();
-  return remember(hint ?? (await source.readAuthoritative()));
+  const hint = await readHintSafely(source);
+  return remember(hint ?? (await readAuthoritative()));
+}
+
+/**
+ * The Directory read in flight in this isolate, shared by every request
+ * that needs one at the same moment. The Directory is a single Durable
+ * Object; after a slot moves, every request that hits the old owner needs
+ * the new map, and without this each of them would ask separately.
+ */
+let authoritativeInFlight: Promise<ShardMap> | null = null;
+
+function sharedAuthoritativeRead(source: MapSource): Promise<ShardMap> {
+  authoritativeInFlight ??= source.readAuthoritative().finally(() => {
+    authoritativeInFlight = null;
+  });
+  return authoritativeInFlight;
 }
 
 /**
@@ -144,12 +180,17 @@ export async function callSharedOwner<T>(
 ): Promise<T | typeof NOT_COLOCATED> {
   const source = options.source ?? mapSourceFor(env);
   const sleep = options.sleep ?? DEFAULT_RETRY_POLICY.sleep;
+  // Coalescing applies to the production source only: an injected test
+  // source must see exactly the reads its test makes.
+  const readAuthoritative = (): Promise<ShardMap> =>
+    options.source === undefined
+      ? sharedAuthoritativeRead(source)
+      : source.readAuthoritative();
 
+  let map = await hintedMap(source, readAuthoritative);
+  // Whether `map` came from the Directory during THIS call.
+  let fresh = false;
   for (let attempt = 1; attempt <= MAX_ROUTING_ATTEMPTS; attempt++) {
-    const map =
-      attempt === 1
-        ? await hintedMap(source)
-        : remember(await source.readAuthoritative());
     const shardName = sharedOwner(map, keys);
     if (shardName === null) {
       return NOT_COLOCATED;
@@ -159,9 +200,18 @@ export async function callSharedOwner<T>(
       return result.value;
     }
     if (result.error.code === "slot_migrating") {
+      // The map was right about where the slot is; it is just frozen. Wait,
+      // and ask the Directory only if this map did not already come from it.
       await sleep(backoffDelayMs(attempt, DEFAULT_RETRY_POLICY));
+      if (fresh) {
+        continue;
+      }
     } else if (result.error.code !== "stale_map") {
       throw new DomainError(result.error.code, result.error.reason);
+    }
+    if (attempt < MAX_ROUTING_ATTEMPTS) {
+      map = remember(await readAuthoritative());
+      fresh = true;
     }
   }
   throw new DomainError(

@@ -358,3 +358,44 @@ describe("admin routes", () => {
     await unknown.body?.cancel();
   });
 });
+
+describe("review fixes", () => {
+  it("routes through the Directory when reading the KV hint fails", async () => {
+    await directory().getMap();
+    clearMapCache();
+    const { source, reads } = countingSource({
+      readHint: () => Promise.reject(new Error("KV is unavailable")),
+    });
+    const value = await callOwner(
+      env,
+      ["k"],
+      (shard) => shard.getValue("k", null),
+      {
+        source,
+      },
+    );
+    expect(value).toMatchObject({ key: "k", value: null });
+    expect(reads).toEqual({ hint: 1, authoritative: 1 });
+  });
+
+  it("asks the Directory once, not on every attempt, while a slot is frozen", async () => {
+    const move = await startRebalance();
+    const key = keyInSlot(move.slot);
+    await directory().stepMoves();
+    clearMapCache();
+    // A stale hint sends the first attempt to the right (frozen) shard.
+    const { source, reads } = countingSource({
+      readHint: () => Promise.resolve(INITIAL_MAP),
+    });
+    try {
+      await callOwner(env, [key], (shard) => shard.getValue(key, null), {
+        source,
+        sleep: noSleep,
+      });
+      expect.unreachable();
+    } catch (error) {
+      expect((error as DomainError).code).toBe("unavailable");
+    }
+    expect(reads).toEqual({ hint: 1, authoritative: 1 });
+  });
+});

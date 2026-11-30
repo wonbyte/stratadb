@@ -85,12 +85,15 @@ export function callAnonymous(
 }
 
 /**
- * Sends an authenticated request through the Worker's fetch handler, using
- * the token that vitest.config.ts binds as the API_TOKEN secret.
+ * Sends an authenticated request through the Worker's fetch handler, with
+ * the token the route needs: the ADMIN_TOKEN secret for operator routes
+ * below /admin, the API_TOKEN secret for everything else (both bound by
+ * vitest.config.ts).
  */
 export function call(path: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
-  headers.set("authorization", `Bearer ${env.API_TOKEN}`);
+  const token = path.startsWith("/admin/") ? env.ADMIN_TOKEN : env.API_TOKEN;
+  headers.set("authorization", `Bearer ${token}`);
   return callAnonymous(path, { ...init, headers });
 }
 

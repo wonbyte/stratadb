@@ -22,6 +22,7 @@
  * at every step instead.
  */
 
+import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import worker from "../src/index";
 
@@ -160,7 +161,7 @@ export function chaoticWorker(
       ...init,
       headers,
     }) as Parameters<typeof worker.fetch>[0];
-    return worker.fetch(request, chaosEnv);
+    return worker.fetch(request, chaosEnv, createExecutionContext());
   };
 }
 

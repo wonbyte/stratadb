@@ -14,6 +14,7 @@
  * {hash tag} in the key (see partition.ts).
  */
 
+import { sha256Hex } from "./digest";
 import { DomainError } from "./errors";
 import {
   dispatch,
@@ -32,6 +33,13 @@ import { MAX_VALUE_BYTES, validateId } from "./validation";
  * request or RPC limit.
  */
 export const MAX_COMMIT_BODY_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Largest snapshot-read body accepted, in bytes: room for the maximum
+ * number of maximum-length keys, with JSON escaping (a key can need up to
+ * six bytes per UTF-8 byte when written as a \uXXXX escape).
+ */
+export const MAX_READ_BODY_BYTES = 64 * 1024;
 
 function invalid(reason: string): DomainError {
   return new DomainError("invalid_request", reason);
@@ -87,25 +95,20 @@ function parseWrite(item: unknown): KvWrite {
  * Digests the transaction, so the shard can tell a retry (same key, same
  * transaction) from a key reused for something else.
  */
-async function fingerprintOf(
+function fingerprintOf(
   reads: readonly KvRead[],
   writes: readonly KvWrite[],
 ): Promise<string> {
-  const canonical = JSON.stringify([
-    reads.map((read) => [read.key, read.version]),
-    writes.map((write) => [write.key, write.value]),
-  ]);
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(canonical),
+  return sha256Hex(
+    JSON.stringify([
+      reads.map((read) => [read.key, read.version]),
+      writes.map((write) => [write.key, write.value]),
+    ]),
   );
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 async function postRead(ctx: RequestContext): Promise<Response> {
-  const body = await readJsonObject(ctx.request);
+  const body = await readJsonObject(ctx.request, MAX_READ_BODY_BYTES);
   const keys = arrayField(body, "keys");
   if (!keys.every((key): key is string => typeof key === "string")) {
     throw invalid("keys must be an array of strings");

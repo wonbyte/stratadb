@@ -48,6 +48,15 @@ export interface TransferLeg {
   readonly counterparty: string;
   /** Signed change in minor units: negative for the debit leg. */
   readonly amount: number;
+  /**
+   * Which attempt of the transfer this leg belongs to (see coordinator.ts).
+   * An aborted transfer id may be tried again, so one id can have several
+   * attempts over time. A hold remembers its attempt, and commit, abort and
+   * the in-doubt inquiry only act on a hold of the attempt they are about.
+   * Without this, a hold left behind by an aborted attempt could be
+   * committed under a later attempt with different accounts.
+   */
+  readonly attempt: number;
 }
 
 /**
@@ -78,12 +87,21 @@ export const HOLDS_MIGRATION_STATEMENTS: Migration["statements"] = [
   `CREATE INDEX holds_by_check ON holds (check_at)`,
 ];
 
+/**
+ * Adds the attempt number to holds. Rows from before it count as attempt 1,
+ * which is what every transfer's first attempt is.
+ */
+export const HOLD_ATTEMPT_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE holds ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+];
+
 type HoldRow = {
   account_id: string;
   transfer_id: string;
   counterparty: string;
   amount: number;
   check_at: number;
+  attempt: number;
 };
 
 function toHold(row: HoldRow): Hold {
@@ -93,10 +111,12 @@ function toHold(row: HoldRow): Hold {
     counterparty: row.counterparty,
     amount: row.amount,
     checkAt: row.check_at,
+    attempt: row.attempt,
   };
 }
 
-const HOLD_COLUMNS = "account_id, transfer_id, counterparty, amount, check_at";
+const HOLD_COLUMNS =
+  "account_id, transfer_id, counterparty, amount, check_at, attempt";
 
 function findHold(
   sql: SqlStorage,
@@ -139,6 +159,11 @@ function sameLeg(
   return known.counterparty === leg.counterparty && known.amount === leg.amount;
 }
 
+/** Whether `hold` is exactly the reservation `leg` describes. */
+function isHoldFor(hold: Hold, leg: TransferLeg): boolean {
+  return sameLeg(hold, leg) && hold.attempt === leg.attempt;
+}
+
 /**
  * Phase one. Checks that the leg can be applied and reserves it.
  *
@@ -167,11 +192,22 @@ export function prepareLeg(
     }
     return "applied";
   }
-  // Already prepared (a retried or duplicated prepare).
+  // Already prepared (a retried or duplicated prepare), possibly by an
+  // earlier attempt with the same parameters. A newer attempt adopts that
+  // reservation; an older one never takes it back, so a late message from
+  // a superseded attempt cannot steal the current attempt's hold.
   const hold = findHold(sql, leg.accountId, leg.transferId);
   if (hold !== null) {
     if (!sameLeg(hold, leg)) {
       throw conflict(leg);
+    }
+    if (leg.attempt > hold.attempt) {
+      sql.exec(
+        "UPDATE holds SET attempt = ? WHERE account_id = ? AND transfer_id = ?",
+        leg.attempt,
+        leg.accountId,
+        leg.transferId,
+      );
     }
     return "prepared";
   }
@@ -185,14 +221,15 @@ export function prepareLeg(
   }
   sql.exec(
     `INSERT INTO holds
-       (account_id, transfer_id, slot, counterparty, amount, check_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+       (account_id, transfer_id, slot, counterparty, amount, check_at, attempt)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     leg.accountId,
     leg.transferId,
     slot,
     leg.counterparty,
     leg.amount,
     checkAt,
+    leg.attempt,
   );
   return "prepared";
 }
@@ -201,43 +238,50 @@ export function prepareLeg(
  * Phase two, commit: turns the hold into a ledger entry, atomically.
  * Idempotent: a leg that is already applied is left alone.
  *
- * @throws DomainError `transfer_not_prepared` when there is neither a hold
- *   nor an entry: the coordinator must never commit an unprepared leg, so
- *   this indicates a bug and is surfaced instead of ignored.
+ * @throws DomainError `transfer_not_prepared` when this exact leg (same
+ *   counterparty, amount and attempt) is neither held nor applied. The
+ *   coordinator only commits legs it saw prepared, so this indicates a bug
+ *   and is surfaced instead of ignored.
  */
-export function commitLeg(
-  sql: SqlStorage,
-  transferId: string,
-  accountId: string,
-): void {
-  const slot = ownedAccountSlot(sql, accountId);
-  const hold = findHold(sql, accountId, transferId);
+export function commitLeg(sql: SqlStorage, leg: TransferLeg): void {
+  const slot = ownedAccountSlot(sql, leg.accountId);
+  const hold = findHold(sql, leg.accountId, leg.transferId);
   if (hold === null) {
-    if (findEntry(sql, accountId, transferId) !== null) {
+    const entry = findEntry(sql, leg.accountId, leg.transferId);
+    if (entry !== null && sameLeg(entry, leg)) {
       return;
     }
-    throw new DomainError(
-      "transfer_not_prepared",
-      `transfer ${transferId} has no prepared leg on account ${accountId}`,
+  } else if (isHoldFor(hold, leg)) {
+    // The prepare-time checks plus the hold guarantee this cannot overdraw.
+    const account = requireAccount(sql, leg.accountId);
+    postEntry(
+      sql,
+      account,
+      slot,
+      leg.transferId,
+      hold.counterparty,
+      hold.amount,
     );
+    deleteHold(sql, leg.accountId, leg.transferId);
+    return;
   }
-  // The prepare-time checks plus the hold guarantee this cannot overdraw.
-  const account = requireAccount(sql, accountId);
-  postEntry(sql, account, slot, transferId, hold.counterparty, hold.amount);
-  deleteHold(sql, accountId, transferId);
+  throw new DomainError(
+    "transfer_not_prepared",
+    `transfer ${leg.transferId} has no matching prepared leg on account ${leg.accountId}`,
+  );
 }
 
 /**
- * Phase two, abort: drops the hold. Idempotent, and a no-op when the leg
- * was never prepared here.
+ * Phase two, abort: drops the hold, but only if it is this exact leg of
+ * this attempt. Idempotent, and a no-op when there is no such hold: a hold
+ * belonging to another attempt is not this abort's to remove.
  */
-export function abortLeg(
-  sql: SqlStorage,
-  transferId: string,
-  accountId: string,
-): void {
-  ownedAccountSlot(sql, accountId);
-  deleteHold(sql, accountId, transferId);
+export function abortLeg(sql: SqlStorage, leg: TransferLeg): void {
+  ownedAccountSlot(sql, leg.accountId);
+  const hold = findHold(sql, leg.accountId, leg.transferId);
+  if (hold !== null && isHoldFor(hold, leg)) {
+    deleteHold(sql, leg.accountId, leg.transferId);
+  }
 }
 
 /** Returns up to `limit` holds whose check time has passed, oldest first. */

@@ -53,7 +53,9 @@ export async function enforceRateLimit(
     return;
   }
   if (!allowed) {
-    log("warn", "rate limited", { requestId, client });
+    // The client address is personal data; the request id is enough to
+    // find the request.
+    log("warn", "rate limited", { requestId });
     throw new DomainError(
       "rate_limited",
       "too many requests from this client; slow down and retry",

@@ -230,6 +230,15 @@ describe("rebalance", () => {
     expect(await runDurableObjectAlarm(directory())).toBe(false);
   });
 
+  it("answers a retried request with the plan already in progress", async () => {
+    const first = await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const retry = await directory().rebalance(INITIAL_SHARD_COUNT + 1);
+    expect(retry).toEqual(first);
+    // Nothing was planned twice.
+    expect((await status()).moves).toHaveLength(51);
+    await finishRebalance();
+  });
+
   it("refuses a second rebalance while one is in progress", async () => {
     await planRebalance(INITIAL_SHARD_COUNT + 1);
     const second = await directory().rebalance(INITIAL_SHARD_COUNT + 2);
@@ -383,5 +392,46 @@ describe("rebalance under failure", () => {
     expect(
       parseShardMap(await env.SHARD_MAP.get(SHARD_MAP_KV_KEY, "json")),
     ).toEqual(INITIAL_MAP);
+  });
+});
+
+describe("publishing the map during a rebalance", () => {
+  it("completes every slot move while KV writes fail, then publishes once KV is back", async () => {
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const failingKv = {
+      ...env.SHARD_MAP,
+      put: () => Promise.reject(new Error("KV is unavailable")),
+      get: env.SHARD_MAP.get.bind(env.SHARD_MAP),
+    } as unknown as KVNamespace;
+
+    const remaining = await runInDurableObject(
+      directory(),
+      async (instance: Directory) => {
+        // Swap the binding inside the running object: `env` is protected on
+        // DurableObject, and this is the only way to make KV fail for it.
+        const target = instance as unknown as { env: Cloudflare.Env };
+        const realEnv = target.env;
+        target.env = { ...realEnv, SHARD_MAP: failingKv };
+        try {
+          for (;;) {
+            const before = (await instance.status()).moves.length;
+            if (before === 0) {
+              return 0;
+            }
+            await instance.stepMoves();
+          }
+        } finally {
+          target.env = realEnv;
+        }
+      },
+    );
+    expect(remaining).toBe(0);
+    const stuck = await status();
+    expect(stuck.map.version).toBe(1 + 51);
+    expect(stuck.publishedVersion).toBeLessThan(stuck.map.version);
+
+    // With KV back, the idle step publishes the final map.
+    expect(await directory().stepMoves()).toBe("published");
+    expect((await status()).publishedVersion).toBe(1 + 51);
   });
 });

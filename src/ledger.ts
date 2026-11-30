@@ -634,6 +634,8 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
 /** One entry reduced to what a cross-shard pairing check needs. */
 export interface EntryLeg {
   readonly transferId: string;
+  readonly accountId: string;
+  readonly counterparty: string;
   /** Signed amount: negative for the debit leg. */
   readonly amount: number;
 }
@@ -666,9 +668,10 @@ export function listEntryLegs(
       account_id: string;
       version: number;
       transfer_id: string;
+      counterparty: string;
       amount: number;
     }>(
-      `SELECT account_id, version, transfer_id, amount FROM entries
+      `SELECT account_id, version, transfer_id, counterparty, amount FROM entries
        WHERE (account_id, version) > (?, ?)
        ORDER BY account_id, version LIMIT ?`,
       after?.accountId ?? "",
@@ -680,6 +683,8 @@ export function listEntryLegs(
   return {
     legs: rows.map((row) => ({
       transferId: row.transfer_id,
+      accountId: row.account_id,
+      counterparty: row.counterparty,
       amount: row.amount,
     })),
     next:

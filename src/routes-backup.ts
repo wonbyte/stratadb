@@ -1,20 +1,23 @@
 /**
  * Operator routes for one shard's backups, below /admin/shards/<name>/.
  *
- *   GET  .../backup     how far logging and shipping got, and a data digest
+ *   GET  .../backup     how far logging and shipping got
+ *                       (?digest=true adds a fingerprint of all data)
  *   POST .../snapshot   write a snapshot to R2 now
  *   POST .../restore    rebuild THIS (empty) shard from another's backup:
  *                       { "from": "<shard>", "lsn"?: n, "time"?: ms }
- *   GET  .../bookmark   the platform's point-in-time recovery bookmark
- *   POST .../recover    rewind this shard with platform recovery:
- *                       { "bookmark"?: "...", "time"?: ms }
  *
  * `restore` never touches the shard it reads from, and refuses a target
- * that already holds data. `recover` rewinds a live shard in place and is
- * the last resort.
+ * that already holds data.
+ *
+ * There is deliberately no route to rewind a live shard in place with the
+ * platform's point-in-time recovery. A rewound shard would reclaim slots
+ * that have since moved to another shard (making a key writable on two
+ * shards), reuse change-log numbers already in R2, and reuse value versions
+ * the read cache trusts. See the runbook for how to use it safely.
  */
 
-import type { RestoreReport, RestoreTarget } from "./backup";
+import type { RestoreReport, RestoreTarget, SnapshotManifest } from "./backup";
 import { DomainError, unwrap, type Result } from "./errors";
 import {
   dispatch,
@@ -22,7 +25,6 @@ import {
   readJsonObject,
   type RequestContext,
 } from "./http";
-import { log } from "./log";
 import { withRetry } from "./retry";
 import type { Shard } from "./shard";
 import { validateId } from "./validation";
@@ -49,21 +51,34 @@ function optionalNumber(
   return value;
 }
 
-/** Read-only: retried like any other read. */
+/**
+ * Read-only: retried like any other read.
+ *
+ * The digest is opt-in (`?digest=true`). It hashes every row of every
+ * table in one synchronous call, and while it runs the shard serves
+ * nothing else; on a large shard it can take seconds, or exceed the CPU
+ * limit. Routine status checks must not pay that.
+ */
 async function getBackup(ctx: RequestContext, name: string): Promise<Response> {
-  const [status, digest] = await Promise.all([
-    withRetry(() => shard(ctx, name).backupStatus()),
-    withRetry(() => shard(ctx, name).digest()),
-  ]);
+  const status = await withRetry(() => shard(ctx, name).backupStatus());
+  const digest =
+    ctx.url.searchParams.get("digest") === "true"
+      ? await withRetry(() => shard(ctx, name).digest())
+      : null;
   return jsonResponse(200, { status, digest });
 }
 
-/** Idempotent: a repeated snapshot is just another, newer snapshot. */
+/** Writes a snapshot. Answers 409 while another one is running. */
 async function postSnapshot(
   ctx: RequestContext,
   name: string,
 ): Promise<Response> {
-  const manifest = await withRetry(() => shard(ctx, name).takeSnapshot());
+  // Not retried: a retry could overlap the first attempt still running.
+  // The shard refuses a second concurrent snapshot anyway.
+  const manifest = unwrap(
+    await (async (): Promise<Result<SnapshotManifest>> =>
+      await shard(ctx, name).takeSnapshot())(),
+  );
   return jsonResponse(201, manifest);
 }
 
@@ -94,57 +109,6 @@ async function postRestore(
   return jsonResponse(200, report);
 }
 
-async function getBookmark(
-  ctx: RequestContext,
-  name: string,
-): Promise<Response> {
-  const bookmark = unwrap(
-    await (async (): Promise<Result<string>> =>
-      await shard(ctx, name).platformBookmark())(),
-  );
-  return jsonResponse(200, { bookmark });
-}
-
-/**
- * Stages the rewind, then restarts the shard so it takes effect. The
- * restart surfaces as a failed call, which is expected and ignored. The
- * response carries the bookmark that undoes the rewind: keep it.
- */
-async function postRecover(
-  ctx: RequestContext,
-  name: string,
-): Promise<Response> {
-  const body = await readJsonObject(ctx.request);
-  const bookmark = body["bookmark"];
-  if (bookmark !== undefined && typeof bookmark !== "string") {
-    throw new DomainError("invalid_request", "bookmark must be a string");
-  }
-  const time = optionalNumber(body, "time");
-  if ((bookmark === undefined) === (time === undefined)) {
-    throw new DomainError(
-      "invalid_request",
-      "give exactly one of bookmark and time",
-    );
-  }
-  const undoBookmark = unwrap(
-    await (async (): Promise<Result<string>> =>
-      await shard(ctx, name).stagePlatformRecovery({
-        ...(bookmark === undefined ? {} : { bookmark }),
-        ...(time === undefined ? {} : { time }),
-      }))(),
-  );
-  log("warn", "platform recovery staged", {
-    requestId: ctx.requestId,
-    shard: name,
-  });
-  try {
-    await shard(ctx, name).restartForRecovery();
-  } catch {
-    // The restart aborts the object, which fails this call by design.
-  }
-  return jsonResponse(200, { undoBookmark });
-}
-
 /**
  * Routes /admin/shards/<name>/<action>. Returns null when nothing matches.
  */
@@ -161,10 +125,6 @@ export function handleShardAdmin(
       return dispatch(ctx, { POST: () => postSnapshot(ctx, name) });
     case "restore":
       return dispatch(ctx, { POST: () => postRestore(ctx, name) });
-    case "bookmark":
-      return dispatch(ctx, { GET: () => getBookmark(ctx, name) });
-    case "recover":
-      return dispatch(ctx, { POST: () => postRecover(ctx, name) });
     default:
       return null;
   }

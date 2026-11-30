@@ -323,6 +323,20 @@ describe("POST /transactions/read and /transactions/commit", () => {
     expect(then.items[0]?.value).toBe("old");
   });
 
+  it("accepts a read of the maximum number of maximum-length keys", async () => {
+    const t = tag();
+    const keys = Array.from(
+      { length: 64 },
+      (_, index) => `${t}:${String(index).padStart(2, "0")}:${"k".repeat(480)}`,
+    );
+    expect(
+      keys.every((key) => new TextEncoder().encode(key).length <= 512),
+    ).toBe(true);
+    const response = await callJson("POST", "/transactions/read", { keys });
+    expect(response.status).toBe(200);
+    expect((await response.json<KvSnapshot>()).items).toHaveLength(64);
+  });
+
   it("answers 422 when the keys do not share a slot", async () => {
     // Different tags: virtually certain to be different slots; checked.
     const a = "{skew-a}:k";

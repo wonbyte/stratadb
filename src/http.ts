@@ -14,6 +14,8 @@ export interface RequestContext {
   readonly url: URL;
   /** Correlates this request across Worker and shard logs. */
   readonly requestId: string;
+  /** Keeps work going after the response is sent (`ctx.waitUntil`). */
+  readonly waitUntil: (work: Promise<unknown>) => void;
 }
 
 /** A function that answers one route. */
@@ -64,8 +66,8 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   rate_limited: 429,
   read_only: 503,
   backup_incomplete: 409,
+  snapshot_in_progress: 409,
   restore_target_not_empty: 409,
-  recovery_unavailable: 501,
   overloaded: 503,
   unavailable: 503,
   internal: 500,

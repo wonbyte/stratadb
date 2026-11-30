@@ -89,6 +89,12 @@ export interface RebalancePlan {
 /** What one call to {@link Directory.stepMoves} did. */
 export type StepOutcome = "advanced" | "published" | "idle";
 
+/**
+ * Least time between two KV writes of the map during a rebalance, in
+ * milliseconds. Workers KV accepts about one write per second to one key.
+ */
+const MIN_PUBLISH_INTERVAL_MS = 1_100;
+
 /** Steps one alarm run performs before yielding to a fresh alarm. */
 const MAX_STEPS_PER_ALARM = 64;
 /** Delay before the alarm retries after a failed step, in milliseconds. */
@@ -116,6 +122,20 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
            CHECK (state IN ('pending', 'copying', 'committed', 'activated')),
          cursor TEXT NOT NULL,
          commit_version INTEGER
+       )`,
+    ],
+  },
+  {
+    version: 2,
+    name: "rebalance request",
+    statements: [
+      // Exactly one row: the most recent rebalance request and the plan it
+      // got, so that a retry of the same request gets the same answer.
+      `CREATE TABLE rebalance (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         shard_count INTEGER NOT NULL,
+         version INTEGER NOT NULL,
+         planned_moves INTEGER NOT NULL
        )`,
     ],
   },
@@ -164,6 +184,12 @@ function toMove(row: MoveRow): Move {
 /** The shard-map authority. See the module comment. */
 export class Directory extends DurableObject<Cloudflare.Env> {
   private readonly sql: SqlStorage;
+
+  /**
+   * When this instance last wrote the map to KV. In memory only, for
+   * throttling: losing it on eviction just allows one early write.
+   */
+  private lastPublishAt = 0;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -306,13 +332,35 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       );
     }
     if (this.readMoves().length > 0) {
+      // The same request again (its reply was lost and it was retried) is
+      // answered with the plan already in progress. Only a DIFFERENT target
+      // is refused, because planning against a map that is still changing
+      // would move slots twice.
+      const current = this.sql
+        .exec<{ shard_count: number; version: number; planned_moves: number }>(
+          "SELECT shard_count, version, planned_moves FROM rebalance",
+        )
+        .toArray()[0];
+      if (current?.shard_count === shardCount) {
+        return {
+          version: current.version,
+          plannedMoves: current.planned_moves,
+        };
+      }
       throw new DomainError(
         "rebalance_in_progress",
-        "a rebalance is already in progress",
+        "a rebalance to a different shard count is already in progress",
       );
     }
     const map = this.readMap();
     const moves = planRebalance(map, shardNames(shardCount));
+    this.sql.exec(
+      `INSERT OR REPLACE INTO rebalance (id, shard_count, version, planned_moves)
+       VALUES (1, ?, ?, ?)`,
+      shardCount,
+      map.version,
+      moves.length,
+    );
     for (const move of moves) {
       this.sql.exec(
         `INSERT INTO moves (slot, from_shard, to_shard, state, cursor)
@@ -425,7 +473,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    */
   private async release(move: Move): Promise<void> {
     const version = this.requireCommitVersion(move);
-    await this.publishIfBehind();
+    await this.publishOpportunistically();
     await this.callShard(move.from, (shard) =>
       shard.releaseSlot(move.slot, version),
     );
@@ -451,11 +499,32 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * only (it is eventually consistent), so this never gates correctness.
    * @returns whether a write happened.
    */
+  /**
+   * Publishes during a rebalance, as a courtesy that shortens the time
+   * Workers spend being bounced off old owners. It must never hold the
+   * rebalance up: KV allows about one write per second to a key, small
+   * slot moves finish faster than that, and KV may be unavailable. So it is
+   * throttled, and a failure is logged and ignored. The idle step publishes
+   * the final map in any case.
+   */
+  private async publishOpportunistically(): Promise<void> {
+    // Date.now() is used for throttling only, never for ordering.
+    if (Date.now() - this.lastPublishAt < MIN_PUBLISH_INTERVAL_MS) {
+      return;
+    }
+    try {
+      await this.publishIfBehind();
+    } catch (error) {
+      log("warn", "shard map publish failed; will retry", errorFields(error));
+    }
+  }
+
   private async publishIfBehind(): Promise<boolean> {
     const map = this.readMap();
     if (this.readMapRow().published_version >= map.version) {
       return false;
     }
+    this.lastPublishAt = Date.now();
     await this.env.SHARD_MAP.put(SHARD_MAP_KV_KEY, JSON.stringify(map));
     // MAX guards against an older publish finishing after a newer one.
     this.sql.exec(

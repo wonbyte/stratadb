@@ -71,7 +71,6 @@ describe("bearer authentication", () => {
       ["/admin/shards/shard-0/backup", { method: "GET" }],
       ["/admin/shards/shard-0/snapshot", { method: "POST" }],
       ["/admin/shards/shard-9/restore", { method: "POST", body: "{}" }],
-      ["/admin/shards/shard-0/recover", { method: "POST", body: "{}" }],
       ["/admin/audit", { method: "GET" }],
       ["/admin/config", { method: "GET" }],
       ["/admin/config", { method: "PUT", body: "{}" }],
@@ -96,21 +95,79 @@ describe("bearer authentication", () => {
     await read.body?.cancel();
   });
 
-  it("fails closed with 503 when no token is configured", async () => {
+  it("fails closed with 503 when a token is not configured", async () => {
     const request = new Request("https://stratadb.test/", {
       headers: { authorization: "Bearer anything" },
     });
-    for (const unset of ["", undefined]) {
-      // Simulates a deployment whose secret was never set. The cast is
-      // needed because the generated Env type says the secret always exists.
-      const env = { API_TOKEN: unset } as unknown as Cloudflare.Env;
-      try {
-        await requireBearerToken(request, env, "test-request");
-        expect.unreachable();
-      } catch (error) {
-        expect(error).toBeInstanceOf(DomainError);
-        expect((error as DomainError).code).toBe("unavailable");
+    for (const scope of ["api", "admin"] as const) {
+      for (const unset of ["", undefined]) {
+        // Simulates a deployment whose secret was never set. The cast is
+        // needed because the generated Env type says secrets always exist.
+        const env = {
+          API_TOKEN: unset,
+          ADMIN_TOKEN: unset,
+        } as unknown as Cloudflare.Env;
+        try {
+          await requireBearerToken(request, env, scope, "test-request");
+          expect.unreachable();
+        } catch (error) {
+          expect(error).toBeInstanceOf(DomainError);
+          expect((error as DomainError).code).toBe("unavailable");
+        }
       }
+    }
+  });
+});
+
+describe("separate data and admin tokens", () => {
+  const adminRoutes: [string, RequestInit][] = [
+    ["/admin/shard-map", { method: "GET" }],
+    ["/admin/audit", { method: "GET" }],
+    ["/admin/config", { method: "GET" }],
+    ["/admin/config", { method: "PUT", body: "{}" }],
+    ["/admin/rebalance", { method: "POST", body: "{}" }],
+    ["/admin/shards/shard-0/backup", { method: "GET" }],
+    ["/admin/shards/shard-0/snapshot", { method: "POST" }],
+    ["/admin/shards/shard-9/restore", { method: "POST", body: "{}" }],
+  ];
+
+  it("refuses the data token on every operator route", async () => {
+    for (const [path, init] of adminRoutes) {
+      const response = await callAnonymous(path, {
+        ...init,
+        headers: { authorization: `Bearer ${env.API_TOKEN}` },
+      });
+      expect(response.status, `${init.method} ${path}`).toBe(401);
+      await response.body?.cancel();
+    }
+  });
+
+  it("refuses the admin token on data routes", async () => {
+    for (const path of ["/", `/kv/${unique("k")}`, "/ledger/accounts/a"]) {
+      const response = await callAnonymous(path, {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      });
+      expect(response.status, path).toBe(401);
+      await response.body?.cancel();
+    }
+  });
+
+  it("accepts the admin token on operator routes", async () => {
+    const response = await callAnonymous("/admin/config", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+  });
+
+  it("no longer offers in-place platform recovery", async () => {
+    for (const action of ["recover", "bookmark"]) {
+      const response = await call(`/admin/shards/shard-0/${action}`, {
+        method: action === "recover" ? "POST" : "GET",
+        body: action === "recover" ? "{}" : null,
+      });
+      expect(response.status, action).toBe(404);
+      await response.body?.cancel();
     }
   });
 });

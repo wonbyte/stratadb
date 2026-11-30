@@ -99,10 +99,34 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "counterparty",
       "amount",
       "check_at",
+      "attempt",
     ],
     primaryKey: ["account_id", "transfer_id"],
   },
 ];
+
+/**
+ * The columns of `holds` when shard migration 5 first created its triggers,
+ * before `attempt` existed. Frozen, because a shipped migration must create
+ * exactly what it created the first time; migration 6 then rebuilds the
+ * triggers for the current columns (see {@link retriggerStatements}).
+ */
+const HOLDS_COLUMNS_AT_MIGRATION_5: readonly string[] = [
+  "account_id",
+  "transfer_id",
+  "slot",
+  "counterparty",
+  "amount",
+  "check_at",
+];
+
+/** LOGGED_TABLES exactly as shard migration 5 saw it. */
+const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.map(
+  (spec) =>
+    spec.name === "holds"
+      ? { ...spec, columns: HOLDS_COLUMNS_AT_MIGRATION_5 }
+      : spec,
+);
 
 /** A value SQLite can hand back for the column types this schema uses. */
 export type ColumnValue = string | number | null;
@@ -165,8 +189,24 @@ export const CHANGELOG_MIGRATION_STATEMENTS: Migration["statements"] = [
      snapshot_lsn INTEGER NOT NULL
    )`,
   "INSERT INTO backup_state (id, shipped_lsn, snapshot_lsn) VALUES (1, 0, 0)",
-  ...LOGGED_TABLES.flatMap(triggersFor),
+  ...LOGGED_TABLES_AT_MIGRATION_5.flatMap(triggersFor),
 ];
+
+/**
+ * Drops and recreates the change-log triggers of one table, for a migration
+ * that has just added a column to it: the triggers list columns
+ * explicitly, so without this the new column would be missing from every
+ * logged row image, and from every backup.
+ */
+export function retriggerStatements(table: string): string[] {
+  const spec = specOf(table);
+  return [
+    `DROP TRIGGER ${spec.name}_log_insert`,
+    `DROP TRIGGER ${spec.name}_log_update`,
+    `DROP TRIGGER ${spec.name}_log_delete`,
+    ...triggersFor(spec),
+  ];
+}
 
 /** Returns the LSN of the newest change ever logged; 0 for none. */
 export function currentLsn(sql: SqlStorage): number {
@@ -185,6 +225,8 @@ export function currentLsn(sql: SqlStorage): number {
 export interface BackupState {
   readonly shippedLsn: number;
   readonly snapshotLsn: number;
+  /** When the newest snapshot completed, in milliseconds; 0 for never. */
+  readonly snapshotAt: number;
 }
 
 /** Reads the backup bookkeeping row. */
@@ -193,15 +235,33 @@ export function readBackupState(sql: SqlStorage): BackupState {
     .exec<{
       shipped_lsn: number;
       snapshot_lsn: number;
-    }>("SELECT shipped_lsn, snapshot_lsn FROM backup_state")
+      snapshot_at: number;
+    }>("SELECT shipped_lsn, snapshot_lsn, snapshot_at FROM backup_state")
     .one();
-  return { shippedLsn: row.shipped_lsn, snapshotLsn: row.snapshot_lsn };
+  return {
+    shippedLsn: row.shipped_lsn,
+    snapshotLsn: row.snapshot_lsn,
+    snapshotAt: row.snapshot_at,
+  };
 }
 
-/** Records that a snapshot covering everything up to `lsn` is complete. */
-export function recordSnapshot(sql: SqlStorage, lsn: number): void {
-  sql.exec("UPDATE backup_state SET snapshot_lsn = MAX(snapshot_lsn, ?)", lsn);
+/**
+ * Records that a snapshot covering everything up to `lsn` completed at
+ * `at` (milliseconds; used only to space snapshots out in time).
+ */
+export function recordSnapshot(sql: SqlStorage, lsn: number, at: number): void {
+  sql.exec(
+    `UPDATE backup_state
+     SET snapshot_lsn = MAX(snapshot_lsn, ?), snapshot_at = MAX(snapshot_at, ?)`,
+    lsn,
+    at,
+  );
 }
+
+/** Adds the time of the newest snapshot to the backup bookkeeping. */
+export const SNAPSHOT_TIME_MIGRATION_STATEMENTS: readonly string[] = [
+  "ALTER TABLE backup_state ADD COLUMN snapshot_at INTEGER NOT NULL DEFAULT 0",
+];
 
 /**
  * Reads the oldest unshipped records, up to a row and a byte budget.
