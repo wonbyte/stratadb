@@ -5,8 +5,8 @@
 //   LOAD_URL=https://... LOAD_API_TOKEN=... node scripts/load.mjs \
 //     [--duration=30] [--concurrency=16] [--accounts=20] [--max-error-rate=0.01]
 //
-// Meant for staging. It writes data (keys and accounts named after the run)
-// and never cleans up the accounts.
+// NOT for a deployment that holds real data: it writes keys and accounts
+// named after the run, and the accounts can never be removed.
 //
 // What it does
 //   Each client loops over a mix of operations: key-value writes and reads,

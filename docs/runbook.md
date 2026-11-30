@@ -12,8 +12,9 @@ export AUTH="authorization: Bearer <API_TOKEN>"
 
 Everything in this repository is covered by the test suite, which runs
 inside the real Workers runtime (workerd) locally and in CI. The following
-can NOT be reproduced locally and still need a first run on staging before
-they are relied on:
+can NOT be reproduced locally. There is no staging environment, so they
+are first exercised on production: watch the first deploy closely, before
+real data depends on it.
 
 | Area                                     | Why it could not be verified locally                 |
 | ---------------------------------------- | ---------------------------------------------------- |
@@ -115,15 +116,17 @@ GROUP BY outcome, failure
 
 ## Deploying
 
-Merging to `main` runs the gate, deploys staging, smoke-tests it, then
-waits for approval and deploys production (`.github/workflows/deploy.yml`).
+Merging to `main` runs the gate, waits for approval, deploys production
+and runs a read-only smoke test (`.github/workflows/deploy.yml`). There is
+no staging environment: review the change and the gate result before
+approving, because approval is the last check.
 
 - **Always `wrangler deploy`.** The configuration declares Durable Object
   classes in `exports`; `wrangler versions upload` and gradual rollouts are
   rejected.
 - **A deploy that changes `exports` cannot be rolled back across.** Adding,
   renaming or removing a Durable Object class is one-way. Ship such a
-  change on its own, after staging has run it.
+  change on its own.
 - **Schema and RPC changes are expand-then-contract.** Old code must work
   against the new schema and the new code against the old, because a
   rollback (and the moment of a deploy) mixes versions. Never edit a
@@ -272,21 +275,23 @@ curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
 
 The response contains `undoBookmark`: keep it, it undoes the rewind (`-d
 '{"bookmark":"..."}'`). This path has not been exercised outside local
-development, where it does nothing. Try it on staging first.
+development, where it does nothing. Try it once before real data exists.
 
 ## Load testing
 
-Against staging only:
+The load test writes accounts that can never be removed. Run it only
+against a deployment that holds no real data: production before it goes
+live, or a local `npm run dev`.
 
 ```sh
-LOAD_URL=https://stratadb-staging.<subdomain>.workers.dev \
-LOAD_API_TOKEN=<staging token> \
+LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
+LOAD_API_TOKEN=<token> \
 node scripts/load.mjs --duration=60 --concurrency=32
 ```
 
 The script's own address will hit the rate limit (600 requests a minute)
-almost at once. Turn `rateLimitEnabled` off on staging for the run, and
-back on afterwards.
+almost at once. Turn `rateLimitEnabled` off for the run, and back on
+afterwards.
 
 ## Limits
 

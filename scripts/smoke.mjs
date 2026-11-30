@@ -4,9 +4,11 @@
 //   SMOKE_URL=https://... SMOKE_API_TOKEN=... node scripts/smoke.mjs
 //   SMOKE_URL=https://... SMOKE_API_TOKEN=... node scripts/smoke.mjs --read-only
 //
-// The full run writes data (a key and a few ledger accounts, all named after
-// this run) and is meant for staging. `--read-only` checks only liveness and
-// authentication and is safe to run against production.
+// `--read-only` checks liveness, authentication, the shard map, backup
+// status and the cluster audit without writing any test data: this is what
+// the deploy workflow runs against production. The full run also writes
+// keys (deleted again) and ledger accounts (permanent), and is meant for
+// local development or a deployment that holds no real data yet.
 //
 // Every write is idempotent, so re-running a failed job is always safe.
 // Exits with a non-zero status on the first failed check.
@@ -335,19 +337,21 @@ async function checkLedger() {
   check(bobAccount.balance === 40, "bob must hold 40 after the payment");
 }
 
+// The first group only reads. The second writes test data: keys (which it
+// deletes again) and ledger accounts (which it cannot delete).
 const steps = [
   ["health", waitForHealth],
   ["authentication", checkAuthentication],
+  ["shard map", checkShardMap],
+  ["backups", checkBackups],
+  ["audit", checkAudit],
   ...(readOnly
     ? []
     : [
-        ["shard map", checkShardMap],
         ["key-value", checkKeyValue],
         ["read path", checkReadPath],
         ["concurrency control", checkConcurrencyControl],
         ["ledger", checkLedger],
-        ["backups", checkBackups],
-        ["audit", checkAudit],
       ]),
 ];
 

@@ -155,8 +155,8 @@ async function readLatest(
     {
       store: defaultCacheStore(),
       loadLatest,
-      // The request's own origin, so staging and production (and any two
-      // deployments) can never read each other's cache entries.
+      // The request's own origin, so that two deployments can never read
+      // each other's cache entries.
       origin: ctx.url.origin,
       now: Date.now,
     },

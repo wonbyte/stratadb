@@ -1,11 +1,11 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   // The top level is used by local development (`wrangler dev`) and by the
-  // tests. Real deployments always name an environment:
-  //   wrangler deploy --env staging
+  // tests. The real deployment is the "production" environment:
   //   wrangler deploy --env production
-  // Each environment is a separate Worker, so each has its own Durable
-  // Object data. Nothing is shared between staging and production.
+  // An environment is a separate Worker with its own name, so its Durable
+  // Object data, KV namespaces and bucket are its own. There is no staging
+  // environment; one can be added back as a second entry under "env".
   "name": "stratadb",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-28",
@@ -27,7 +27,7 @@
   // METRICS (Analytics Engine): one data point per request and transfer.
   // RATE_LIMITER: requests per client address; the limit is set here and
   // changes with a deploy. Each environment has its own namespace_id, so
-  // staging traffic never counts against production.
+  // local development never counts against production.
   // No `id` or bucket name: Wrangler creates each resource on first deploy
   // (automatic provisioning) and keeps it linked to the Worker, so each
   // environment gets its own namespaces and its own bucket.
@@ -61,31 +61,6 @@
   // Bindings (`durable_objects`, `kv_namespaces`) and `secrets` are not
   // inherited by environments, so they are repeated in each one.
   "env": {
-    "staging": {
-      "name": "stratadb-staging",
-      "durable_objects": {
-        "bindings": [
-          { "name": "SHARD", "class_name": "Shard" },
-          { "name": "DIRECTORY", "class_name": "Directory" },
-          { "name": "COORDINATOR", "class_name": "Coordinator" }
-        ]
-      },
-      "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
-      "r2_buckets": [{ "binding": "BACKUPS" }],
-      "analytics_engine_datasets": [
-        { "binding": "METRICS", "dataset": "stratadb_requests_staging" }
-      ],
-      "ratelimits": [
-        {
-          "name": "RATE_LIMITER",
-          "namespace_id": "1001",
-          "simple": { "limit": 600, "period": 60 }
-        }
-      ],
-      "secrets": {
-        "required": ["API_TOKEN"]
-      }
-    },
     "production": {
       "name": "stratadb-production",
       "durable_objects": {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploys one environment and sets its API_TOKEN secret in the same step.
 #
-# Usage: scripts/deploy.sh <staging|production>
+# Usage: scripts/deploy.sh <environment>   (an entry under "env" in wrangler.jsonc)
 #
 # Required environment variables:
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   read by Wrangler
@@ -14,7 +14,7 @@
 # the single source of truth.
 set -euo pipefail
 
-environment="${1:?usage: scripts/deploy.sh <staging|production>}"
+environment="${1:?usage: scripts/deploy.sh <environment>}"
 
 if [ -z "${API_TOKEN:-}" ]; then
   echo "deploy: the API_TOKEN secret is not set for the '${environment}' GitHub environment" >&2

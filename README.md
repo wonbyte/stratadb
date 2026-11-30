@@ -9,7 +9,7 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 | ---- | ---------------------------------------------------------------- | ----- |
 | 1-2  | Worker, one SQLite shard, key-value API                          | done  |
 | 3    | Double-entry ledger, idempotency, migrations                     | done  |
-| 4    | CI/CD, authentication, staging and production                    | done  |
+| 4    | CI/CD, authentication, production environment                    | done  |
 | 5    | Sharding, shard map, rebalancing                                 | done  |
 | 6    | Cross-shard transactions (two-phase commit)                      | done  |
 | 7    | Versions, conditional writes, transactions, MVCC                 | done  |
@@ -19,8 +19,8 @@ Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
 | 11   | Tracing, metrics, rate limiting, runbook                         | done  |
 
 Operating instructions are in [docs/runbook.md](docs/runbook.md), which
-also lists what could only be verified locally and still needs a first run
-on staging.
+also lists what could only be verified locally and still needs to be
+confirmed on the first production deploy.
 
 ## Develop
 
@@ -43,16 +43,22 @@ Dependency install scripts are approved per package and version in
 
 ## Deploying
 
-There are two deployed environments, each a separate Worker with its own
-Durable Object data: `stratadb-staging` and `stratadb-production`.
+There is one deployed environment, `production`: the Worker
+`stratadb-production`, with its own Durable Object data, KV namespaces and
+R2 bucket. (The top level of `wrangler.jsonc` is only for local development
+and tests.)
 
 Every push to `main` runs `.github/workflows/deploy.yml`:
 
 1. **check**: the gate (`npm run check`).
-2. **staging**: deploy, then the full smoke test (`scripts/smoke.mjs`).
-3. **production**: waits for approval, deploys, then a read-only smoke test.
+2. **production**: waits for approval, deploys, then a read-only smoke test
+   (`scripts/smoke.mjs --read-only`).
 
 Pull requests run the gate only (`.github/workflows/ci.yml`).
+
+There is no staging environment, so nothing exercises a new version on
+Cloudflare before production gets it. The gate runs the whole test suite
+inside the real Workers runtime, and the approval step is the last check.
 
 ### One-time setup
 
@@ -63,15 +69,13 @@ In the repository's **Settings**:
 | Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template     |
 | Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                             |
 | Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)           |
-| Environment `staging`, secret      | `API_TOKEN`             | `openssl rand -hex 32`                                |
-| Environment `staging`, variable    | `WORKER_URL`            | `https://stratadb-staging.<subdomain>.workers.dev`    |
-| Environment `production`, secret   | `API_TOKEN`             | a different `openssl rand -hex 32`                    |
+| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32`                                |
 | Environment `production`, variable | `WORKER_URL`            | `https://stratadb-production.<subdomain>.workers.dev` |
 
 Add yourself as a **required reviewer** on the `production` environment to
-get the approval step. The deploy uploads each environment's `API_TOKEN` to
-its Worker, so the GitHub environment secret is the single source of truth:
-to rotate a token, change the secret and re-run the Deploy workflow.
+get the approval step. The deploy uploads the environment's `API_TOKEN` to
+the Worker, so the GitHub environment secret is the single source of truth:
+to rotate the token, change the secret and re-run the Deploy workflow.
 
 ### Rules
 
@@ -329,11 +333,13 @@ Things to know:
 | Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
 | Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
 
-Run the load test against staging:
+The load test writes accounts that can never be removed, so run it only
+against a deployment that holds no real data (for example production before
+it goes live, or `npm run dev` locally):
 
 ```sh
-LOAD_URL=https://stratadb-staging.<subdomain>.workers.dev \
-LOAD_API_TOKEN=<staging token> \
+LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
+LOAD_API_TOKEN=<token> \
 node scripts/load.mjs --duration=60 --concurrency=32
 ```
 
