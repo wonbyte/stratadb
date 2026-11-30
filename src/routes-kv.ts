@@ -1,0 +1,288 @@
+/**
+ * Key-value routes: GET, PUT and DELETE on /kv/<key>.
+ *
+ * Every value has a version, sent as an ETag. Writes can be made
+ * conditional on it with the standard HTTP headers:
+ *
+ *   If-Match: "<version>"   write only if the key is still at that version
+ *   If-None-Match: *        create only; never overwrite an existing key
+ *
+ * A failed condition answers 412 and changes nothing. That is how a client
+ * avoids a lost update: read, remember the ETag, write back with If-Match.
+ *
+ * Reads go through the cached read path (read-cache.ts). Every read and
+ * write also reports the slot snapshot it was served at, in
+ * `x-stratadb-snapshot`; a client that sends it back as
+ * `x-stratadb-min-snapshot` on a later stale-tolerant read is guaranteed to
+ * see its own write.
+ */
+
+import { loadConfig } from "./config";
+import { DomainError } from "./errors";
+import {
+  dispatch,
+  errorResponse,
+  jsonResponse,
+  readBodyText,
+  type RequestContext,
+} from "./http";
+import { AUTO_KEY_PREFIX } from "./kv";
+import { log } from "./log";
+import {
+  defaultCacheStore,
+  readThroughCache,
+  type CachedRead,
+} from "./read-cache";
+import { callOwner } from "./router";
+import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
+import type { WriteCondition } from "./shard";
+import { MAX_VALUE_BYTES, validateId, validateKey } from "./validation";
+
+/** Query parameter selecting a snapshot for GET. */
+const SNAPSHOT_PARAM = "snapshot";
+
+/** Response header: the slot snapshot a request was served at. */
+export const SNAPSHOT_HEADER = "x-stratadb-snapshot";
+
+/** Request header: the oldest snapshot a stale read may be served from. */
+export const MIN_SNAPSHOT_HEADER = "x-stratadb-min-snapshot";
+
+/** Response header: how the read used the cache. */
+export const CACHE_STATUS_HEADER = "x-stratadb-cache";
+
+/** Matches an entity tag holding a version: "17", or 17 without quotes. */
+const VERSION_ETAG_PATTERN = /^"?(\d{1,15})"?$/;
+
+/** Matches the max-stale directive of a request's Cache-Control header. */
+const MAX_STALE_PATTERN = /(?:^|,)\s*max-stale\s*=\s*(\d{1,6})\s*(?:,|$)/i;
+
+const MILLISECONDS_PER_SECOND = 1_000;
+
+function etag(version: number): string {
+  return `"${version}"`;
+}
+
+/**
+ * Reads the write condition from the request headers.
+ * @throws DomainError `invalid_request` for a malformed or unsupported one.
+ */
+export function writeConditionOf(request: Request): WriteCondition {
+  const ifMatch = request.headers.get("if-match");
+  const ifNoneMatch = request.headers.get("if-none-match");
+  if (ifMatch !== null && ifNoneMatch !== null) {
+    throw new DomainError(
+      "invalid_request",
+      "send either If-Match or If-None-Match, not both",
+    );
+  }
+  if (ifNoneMatch !== null) {
+    if (ifNoneMatch.trim() !== "*") {
+      throw new DomainError(
+        "invalid_request",
+        "If-None-Match only supports the value *",
+      );
+    }
+    return { kind: "absent" };
+  }
+  if (ifMatch !== null) {
+    const version = VERSION_ETAG_PATTERN.exec(ifMatch.trim())?.[1];
+    if (version === undefined) {
+      throw new DomainError(
+        "invalid_request",
+        'If-Match must be a version, for example "17"',
+      );
+    }
+    return { kind: "version", version: Number(version) };
+  }
+  return { kind: "any" };
+}
+
+/** Parses an optional non-negative integer from a header or parameter. */
+function optionalInteger(raw: string | null, name: string): number | null {
+  if (raw === null) {
+    return null;
+  }
+  if (!/^\d{1,15}$/.test(raw)) {
+    throw new DomainError(
+      "invalid_request",
+      `${name} must be a non-negative integer`,
+    );
+  }
+  return Number(raw);
+}
+
+/**
+ * How stale an answer the client accepts, in seconds: the max-stale
+ * directive of its Cache-Control header, capped by the operator's limit.
+ * Zero (the default) means the shard confirms every read.
+ */
+function acceptedStalenessSeconds(request: Request, limit: number): number {
+  const requested = MAX_STALE_PATTERN.exec(
+    request.headers.get("cache-control") ?? "",
+  )?.[1];
+  return requested === undefined ? 0 : Math.min(Number(requested), limit);
+}
+
+/** A read of one key as of an explicit snapshot. Never cached. */
+async function readAtSnapshot(
+  ctx: RequestContext,
+  key: string,
+  snapshot: number,
+): Promise<CachedRead> {
+  const item = await callOwner(ctx.env, [key], (shard) =>
+    shard.getValue(key, snapshot),
+  );
+  return { item, snapshot, cache: "bypass" };
+}
+
+/** A read of the latest value, through the cache when it is enabled. */
+async function readLatest(
+  ctx: RequestContext,
+  key: string,
+): Promise<CachedRead> {
+  const config = await loadConfig(ctx.env);
+  const loadLatest = (knownVersion: number | null) =>
+    callOwner(ctx.env, [key], (shard) => shard.readLatest(key, knownVersion));
+  if (!config.cacheEnabled) {
+    const latest = await loadLatest(null);
+    return { item: latest.item, snapshot: latest.snapshot, cache: "bypass" };
+  }
+  const minSnapshot = optionalInteger(
+    ctx.request.headers.get(MIN_SNAPSHOT_HEADER),
+    MIN_SNAPSHOT_HEADER,
+  );
+  return readThroughCache(
+    {
+      store: defaultCacheStore(),
+      loadLatest,
+      // The request's own origin, so that two deployments can never read
+      // each other's cache entries.
+      origin: ctx.url.origin,
+      now: Date.now,
+    },
+    key,
+    {
+      maxStaleMs:
+        acceptedStalenessSeconds(ctx.request, config.maxStaleSeconds) *
+        MILLISECONDS_PER_SECOND,
+      minSnapshot: minSnapshot ?? 0,
+      pointerTtlSeconds: config.maxStaleSeconds,
+    },
+  );
+}
+
+/**
+ * Answers 200 with the value, 304 when the client's `If-None-Match` names
+ * the current version, or 404. Responses are marked `no-cache`: a browser
+ * or proxy may keep them but must revalidate (which the 304 makes cheap).
+ */
+async function getValue(ctx: RequestContext, key: string): Promise<Response> {
+  const snapshot = optionalInteger(
+    ctx.url.searchParams.get(SNAPSHOT_PARAM),
+    SNAPSHOT_PARAM,
+  );
+  const read =
+    snapshot === null
+      ? await readLatest(ctx, key)
+      : await readAtSnapshot(ctx, key, snapshot);
+  log("info", "kv read", {
+    requestId: ctx.requestId,
+    cache: read.cache,
+    found: read.item.version !== null,
+  });
+
+  const headers: Record<string, string> = {
+    [SNAPSHOT_HEADER]: String(read.snapshot),
+    [CACHE_STATUS_HEADER]: read.cache,
+    "cache-control": "private, no-cache",
+  };
+  const { value, version } = read.item;
+  if (value === null || version === null) {
+    return errorResponse(
+      "not_found",
+      "key does not exist",
+      ctx.requestId,
+      headers,
+    );
+  }
+  headers["etag"] = etag(version);
+  if (ctx.request.headers.get("if-none-match")?.trim() === etag(version)) {
+    return new Response(null, { status: 304, headers });
+  }
+  headers["content-type"] = "text/plain; charset=utf-8";
+  return new Response(value, { status: 200, headers });
+}
+
+/**
+ * Returns the idempotency key a single-key write is sent to the shard with.
+ *
+ * A client may supply one in `Idempotency-Key`; its own retries (after a
+ * 503, say) are then safe for a day. Without one, the write gets a key that
+ * is unique to this HTTP request. That protects the retries the Worker
+ * itself makes after a transient failure, so that one HTTP request is never
+ * applied twice.
+ */
+function writeIdempotencyKey(request: Request): string {
+  const supplied = request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) {
+    return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
+  }
+  validateId(supplied, "Idempotency-Key");
+  return supplied;
+}
+
+/**
+ * Answers 201 or 200 with the new version. A retried write (same
+ * `Idempotency-Key`) answers 200 with `Idempotent-Replayed: true`.
+ */
+async function putValue(ctx: RequestContext, key: string): Promise<Response> {
+  const condition = writeConditionOf(ctx.request);
+  const idempotencyKey = writeIdempotencyKey(ctx.request);
+  const value = await readBodyText(ctx.request, MAX_VALUE_BYTES);
+  const result = await callOwner(ctx.env, [key], (shard) =>
+    shard.putValue(key, value, condition, idempotencyKey),
+  );
+  const { outcome, version, replayed } = result;
+  return jsonResponse(
+    outcome === "created" && !replayed ? 201 : 200,
+    { key, outcome, version },
+    {
+      etag: etag(version),
+      [SNAPSHOT_HEADER]: String(version),
+      ...(replayed ? { [REPLAYED_HEADER]: "true" } : {}),
+    },
+  );
+}
+
+/**
+ * Always answers 204 when the delete was allowed, whether or not the key
+ * existed. A client that retries a delete after a lost response must not
+ * get a confusing 404 for an operation that in fact succeeded.
+ */
+async function deleteValue(
+  ctx: RequestContext,
+  key: string,
+): Promise<Response> {
+  const condition = writeConditionOf(ctx.request);
+  const idempotencyKey = writeIdempotencyKey(ctx.request);
+  const result = await callOwner(ctx.env, [key], (shard) =>
+    shard.deleteValue(key, condition, idempotencyKey),
+  );
+  return new Response(null, {
+    status: 204,
+    headers: { [SNAPSHOT_HEADER]: String(result.snapshot) },
+  });
+}
+
+/** Handles every method on /kv/<key>. */
+export function handleKv(
+  ctx: RequestContext,
+  key: string,
+): Promise<Response> | Response {
+  validateKey(key);
+  return dispatch(ctx, {
+    GET: () => getValue(ctx, key),
+    PUT: () => putValue(ctx, key),
+    DELETE: () => deleteValue(ctx, key),
+  });
+}

@@ -1,0 +1,516 @@
+/**
+ * The versioned key-value store of one shard, as plain functions over
+ * SQLite.
+ *
+ * Model
+ *  - Every slot has a commit sequence: a counter that goes up by one with
+ *    each commit that touches the slot. Ordering uses this counter, never
+ *    the wall clock.
+ *  - A commit writes one or more keys of ONE slot atomically. Every key it
+ *    writes gets the commit's sequence number as its version.
+ *  - Old versions are kept for a while (multi-version concurrency control).
+ *    A reader that names a sequence number sees the slot exactly as it was
+ *    after that commit: a snapshot. Readers never block writers.
+ *
+ * What this prevents
+ *  - Lost update. Two clients read a key at version 5 and both write. With
+ *    a conditional write ("only if still version 5") the second one is
+ *    refused instead of silently overwriting the first.
+ *  - Write skew. Two transactions each read two keys and each write a
+ *    DIFFERENT one, breaking a rule that spans both. A commit lists the
+ *    versions of everything it read, including keys it does not write, and
+ *    is refused if any of them changed. Only one of the two can commit.
+ *
+ * Why one slot per commit
+ *  A slot is the unit that lives on one shard and moves as a whole. Keys in
+ *  one slot are therefore always together, so a commit over them is one
+ *  local SQLite transaction, and their history and sequence travel with
+ *  them. Clients choose which keys share a slot with a hash tag: keys with
+ *  the same "{tag}" always land in the same slot (see partition.ts).
+ *
+ * Concurrency
+ *  Every function here is synchronous and runs inside `transactionSync`,
+ *  so the validation of the read set and the writes that depend on it can
+ *  never be interleaved with another commit. There must never be an
+ *  `await` in this module.
+ */
+
+import { DomainError, type ErrorCode } from "./errors";
+import type { Migration } from "./migrations";
+import { slotOf } from "./partition";
+import { requireOwned } from "./slots";
+import { validateId, validateKey, validateValue } from "./validation";
+
+/** A key as a reader sees it. `value` and `version` are null when absent. */
+export interface KvItem {
+  readonly key: string;
+  readonly value: string | null;
+  /** The sequence number of the commit that wrote this value. */
+  readonly version: number | null;
+}
+
+/** A consistent view of some keys of one slot. */
+export interface KvSnapshot {
+  /** The slot sequence the items were read at. */
+  readonly snapshot: number;
+  readonly items: readonly KvItem[];
+}
+
+/** One key a transaction read, and the version it saw (null = absent). */
+export interface KvRead {
+  readonly key: string;
+  readonly version: number | null;
+}
+
+/** One key a transaction writes. A null value deletes the key. */
+export interface KvWrite {
+  readonly key: string;
+  readonly value: string | null;
+}
+
+/** A transaction to commit against one slot. */
+export interface KvCommit {
+  /** Everything read, including keys that are not written. */
+  readonly reads: readonly KvRead[];
+  readonly writes: readonly KvWrite[];
+  /**
+   * Makes the commit safe to retry, and applied at most once. Stored with
+   * the result in the same transaction as the writes; a retry (or a
+   * duplicated delivery) returns that result instead of writing again.
+   *
+   * Every commit has one. That includes a plain, unconditional put: applied
+   * twice with another client's write in between, it would silently undo
+   * that write.
+   */
+  readonly idempotencyKey: string;
+  /**
+   * A digest of the request, so that reuse of an idempotency key for a
+   * different commit is detected. Computed by the Worker.
+   */
+  readonly fingerprint: string;
+}
+
+/** The result of a commit. */
+export interface KvCommitOutcome {
+  /** The slot sequence of this commit; the new version of every key written. */
+  readonly snapshot: number;
+  /** True when this was a retry of an already committed transaction. */
+  readonly replayed: boolean;
+}
+
+/** Most keys one commit may read. */
+export const MAX_TXN_READS = 64;
+/** Most keys one commit may write. */
+export const MAX_TXN_WRITES = 16;
+/** Most keys one snapshot read may ask for. */
+export const MAX_READ_KEYS = 64;
+
+/**
+ * How long a superseded version (and so the snapshots that need it) is
+ * kept, in milliseconds. Long enough for a client to read a snapshot and
+ * come back with a commit; short enough that history does not pile up.
+ * Wall-clock time is used only for this expiry, never for ordering.
+ */
+export const VERSION_RETENTION_MS = 5 * 60 * 1_000;
+
+/**
+ * How long the idempotency record of a commit is kept when the CLIENT chose
+ * the key, in milliseconds: the window in which the client may retry.
+ */
+export const CLIENT_KEY_RETENTION_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * Prefix of the keys the Worker generates for single-key writes that came
+ * without an `Idempotency-Key` header. They only protect the Worker's own
+ * retries of one HTTP request, which are over within seconds.
+ */
+export const AUTO_KEY_PREFIX = "auto:";
+
+/** How long the record of a Worker-generated key is kept, in milliseconds. */
+export const AUTO_KEY_RETENTION_MS = 5 * 60 * 1_000;
+
+/**
+ * Most rows one commit cleans up afterwards. Garbage collection piggybacks
+ * on writes, a bounded bit at a time, so it needs no alarm of its own and
+ * can never make one request slow.
+ */
+const GC_BATCH_ROWS = 64;
+
+/** Schema of the versioned key-value store. */
+export const KV_MIGRATION_STATEMENTS: Migration["statements"] = [
+  // One row per version of a key. `value` NULL is a tombstone (the key was
+  // deleted by that commit). `superseded_seq` NULL marks the current
+  // version; otherwise it is the commit that replaced this one, which is
+  // exactly the first snapshot that no longer sees it.
+  `CREATE TABLE kv_versions (
+     key TEXT NOT NULL,
+     seq INTEGER NOT NULL,
+     slot INTEGER NOT NULL,
+     value TEXT,
+     written_at INTEGER NOT NULL,
+     superseded_seq INTEGER,
+     superseded_at INTEGER,
+     PRIMARY KEY (key, seq)
+   ) WITHOUT ROWID`,
+  "CREATE INDEX kv_versions_by_slot ON kv_versions (slot, key, seq)",
+  // Per-slot commit sequence, and the oldest snapshot still readable.
+  `CREATE TABLE kv_slots (
+     slot INTEGER PRIMARY KEY,
+     seq INTEGER NOT NULL,
+     snapshot_floor INTEGER NOT NULL
+   )`,
+  // Idempotency records of multi-key commits.
+  `CREATE TABLE kv_commits (
+     slot INTEGER NOT NULL,
+     idempotency_key TEXT NOT NULL,
+     fingerprint TEXT NOT NULL,
+     seq INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL,
+     PRIMARY KEY (slot, idempotency_key)
+   ) WITHOUT ROWID`,
+];
+
+/** A slot's commit sequence and snapshot floor. */
+export interface KvSlotMeta {
+  readonly seq: number;
+  /** Snapshots below this have lost versions to garbage collection. */
+  readonly snapshotFloor: number;
+}
+
+/** Reads a slot's sequence state; zeros for a slot never written to. */
+export function readSlotMeta(sql: SqlStorage, slot: number): KvSlotMeta {
+  const row = sql
+    .exec<{
+      seq: number;
+      snapshot_floor: number;
+    }>("SELECT seq, snapshot_floor FROM kv_slots WHERE slot = ?", slot)
+    .toArray()[0];
+  return row === undefined
+    ? { seq: 0, snapshotFloor: 0 }
+    : { seq: row.seq, snapshotFloor: row.snapshot_floor };
+}
+
+/** Stores a slot's sequence state. Also used when a slot is imported. */
+export function writeSlotMeta(
+  sql: SqlStorage,
+  slot: number,
+  meta: KvSlotMeta,
+): void {
+  sql.exec(
+    `INSERT INTO kv_slots (slot, seq, snapshot_floor) VALUES (?, ?, ?)
+     ON CONFLICT (slot) DO UPDATE
+       SET seq = excluded.seq, snapshot_floor = excluded.snapshot_floor`,
+    slot,
+    meta.seq,
+    meta.snapshotFloor,
+  );
+}
+
+/**
+ * Validates keys and returns the one slot they all belong to.
+ * @throws DomainError `invalid_request` for a bad key or no keys;
+ *   `keys_not_colocated` when the keys span slots.
+ */
+export function commonSlot(keys: readonly string[]): number {
+  const [first, ...rest] = keys;
+  if (first === undefined) {
+    throw new DomainError("invalid_request", "at least one key is required");
+  }
+  keys.forEach(validateKey);
+  const slot = slotOf(first);
+  if (rest.some((key) => slotOf(key) !== slot)) {
+    throw new DomainError(
+      "keys_not_colocated",
+      "all keys of one transaction or snapshot must share a slot; give them the same {hash tag}",
+    );
+  }
+  return slot;
+}
+
+/** The version of `key` visible at `snapshot`, tombstones included. */
+function versionAt(
+  sql: SqlStorage,
+  key: string,
+  snapshot: number,
+): { seq: number; value: string | null } | null {
+  return (
+    sql
+      .exec<{ seq: number; value: string | null }>(
+        `SELECT seq, value FROM kv_versions
+         WHERE key = ? AND seq <= ? ORDER BY seq DESC LIMIT 1`,
+        key,
+        snapshot,
+      )
+      .toArray()[0] ?? null
+  );
+}
+
+/** A tombstone reads as "absent": no value and no version. */
+function itemAt(sql: SqlStorage, key: string, snapshot: number): KvItem {
+  const row = versionAt(sql, key, snapshot);
+  return row === null || row.value === null
+    ? { key, value: null, version: null }
+    : { key, value: row.value, version: row.seq };
+}
+
+/**
+ * Reads keys of one slot at one snapshot.
+ *
+ * @param snapshot the slot sequence to read at, or null for "now".
+ * @throws DomainError `invalid_request` for a snapshot from the future,
+ *   `snapshot_expired` when its versions have been collected, and
+ *   `keys_not_colocated`, `stale_map` or `slot_migrating`.
+ */
+export function readKeys(
+  sql: SqlStorage,
+  keys: readonly string[],
+  snapshot: number | null,
+): KvSnapshot {
+  if (keys.length > MAX_READ_KEYS) {
+    throw new DomainError(
+      "invalid_request",
+      `at most ${MAX_READ_KEYS} keys can be read at once`,
+    );
+  }
+  const slot = commonSlot(keys);
+  requireOwned(sql, slot);
+  const meta = readSlotMeta(sql, slot);
+  const at = snapshot ?? meta.seq;
+  if (!Number.isSafeInteger(at) || at < 0 || at > meta.seq) {
+    throw new DomainError(
+      "invalid_request",
+      `snapshot must be an integer between 0 and ${meta.seq}`,
+    );
+  }
+  if (at < meta.snapshotFloor) {
+    throw new DomainError(
+      "snapshot_expired",
+      `snapshot ${at} is older than the oldest retained snapshot ${meta.snapshotFloor}`,
+    );
+  }
+  return { snapshot: at, items: keys.map((key) => itemAt(sql, key, at)) };
+}
+
+function validateCommit(commit: KvCommit): void {
+  if (commit.reads.length > MAX_TXN_READS) {
+    throw new DomainError(
+      "invalid_request",
+      `a transaction can read at most ${MAX_TXN_READS} keys`,
+    );
+  }
+  if (commit.writes.length === 0 || commit.writes.length > MAX_TXN_WRITES) {
+    throw new DomainError(
+      "invalid_request",
+      `a transaction must write between 1 and ${MAX_TXN_WRITES} keys`,
+    );
+  }
+  const written = new Set(commit.writes.map((write) => write.key));
+  if (written.size !== commit.writes.length) {
+    throw new DomainError(
+      "invalid_request",
+      "a transaction may write each key only once",
+    );
+  }
+  for (const write of commit.writes) {
+    if (write.value !== null) {
+      validateValue(write.value);
+    }
+  }
+  for (const read of commit.reads) {
+    if (
+      read.version !== null &&
+      (!Number.isSafeInteger(read.version) || read.version < 1)
+    ) {
+      throw new DomainError(
+        "invalid_request",
+        "a read version must be a positive integer, or null for an absent key",
+      );
+    }
+  }
+  validateId(commit.idempotencyKey, "Idempotency-Key");
+}
+
+/** Returns the stored result of an earlier commit with the same key. */
+function findReplay(
+  sql: SqlStorage,
+  slot: number,
+  commit: KvCommit,
+): KvCommitOutcome | null {
+  const row = sql
+    .exec<{ fingerprint: string; seq: number }>(
+      "SELECT fingerprint, seq FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+      slot,
+      commit.idempotencyKey,
+    )
+    .toArray()[0];
+  if (row === undefined) {
+    return null;
+  }
+  if (row.fingerprint !== commit.fingerprint) {
+    throw new DomainError(
+      "idempotency_conflict",
+      `idempotency key ${commit.idempotencyKey} was already used for a different transaction`,
+    );
+  }
+  return { snapshot: row.seq, replayed: true };
+}
+
+/**
+ * Checks that every key the transaction read is still at the version it
+ * saw. This is the optimistic concurrency check: nothing was locked while
+ * the client was thinking, so the price is that a commit can be refused.
+ */
+function validateReads(
+  sql: SqlStorage,
+  reads: readonly KvRead[],
+  currentSeq: number,
+  onMismatch: ErrorCode,
+): void {
+  for (const read of reads) {
+    const current = itemAt(sql, read.key, currentSeq);
+    if (current.version !== read.version) {
+      throw new DomainError(
+        onMismatch,
+        `key ${read.key} is at version ${current.version ?? "none"}, not ${read.version ?? "none"}`,
+      );
+    }
+  }
+}
+
+/** Replaces the current version of one key with a new one at `seq`. */
+function writeVersion(
+  sql: SqlStorage,
+  slot: number,
+  write: KvWrite,
+  seq: number,
+  now: number,
+): void {
+  const current = versionAt(sql, write.key, seq);
+  if (write.value === null && (current === null || current.value === null)) {
+    // Deleting a key that does not exist: nothing to record.
+    return;
+  }
+  sql.exec(
+    `UPDATE kv_versions SET superseded_seq = ?, superseded_at = ?
+     WHERE key = ? AND superseded_seq IS NULL`,
+    seq,
+    now,
+    write.key,
+  );
+  sql.exec(
+    `INSERT INTO kv_versions (key, seq, slot, value, written_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    write.key,
+    seq,
+    slot,
+    write.value,
+    now,
+  );
+}
+
+/**
+ * Deletes a bounded number of versions nobody may read any more:
+ * superseded versions past their retention, current tombstones past
+ * theirs, and expired idempotency records. Raising the snapshot floor in the
+ * same transaction guarantees a reader is told "expired" rather than being
+ * handed a view with a hole in it.
+ */
+function collectGarbage(sql: SqlStorage, slot: number, now: number): void {
+  const cutoff = now - VERSION_RETENTION_MS;
+  const expired = sql
+    .exec<{ key: string; seq: number; superseded_seq: number | null }>(
+      `SELECT key, seq, superseded_seq FROM kv_versions
+       WHERE slot = ? AND (
+         (superseded_at IS NOT NULL AND superseded_at < ?) OR
+         (superseded_seq IS NULL AND value IS NULL AND written_at < ?)
+       ) LIMIT ?`,
+      slot,
+      cutoff,
+      cutoff,
+      GC_BATCH_ROWS,
+    )
+    .toArray();
+  let floor = 0;
+  for (const row of expired) {
+    sql.exec(
+      "DELETE FROM kv_versions WHERE key = ? AND seq = ?",
+      row.key,
+      row.seq,
+    );
+    // Snapshots before the superseding commit needed this version.
+    floor = Math.max(floor, row.superseded_seq ?? 0);
+  }
+  if (floor > 0) {
+    sql.exec(
+      "UPDATE kv_slots SET snapshot_floor = MAX(snapshot_floor, ?) WHERE slot = ?",
+      floor,
+      slot,
+    );
+  }
+  sql.exec(
+    `DELETE FROM kv_commits WHERE (slot, idempotency_key) IN (
+       SELECT slot, idempotency_key FROM kv_commits
+       WHERE slot = ? AND expires_at < ? LIMIT ?
+     )`,
+    slot,
+    now,
+    GC_BATCH_ROWS,
+  );
+}
+
+/**
+ * Commits a transaction against one slot.
+ *
+ * MUST be called inside `transactionSync`: the validation, the sequence
+ * bump, every write and the idempotency record commit together or not at
+ * all.
+ *
+ * @param onMismatch the error for a failed read validation:
+ *   `transaction_conflict` for transactions, `precondition_failed` for a
+ *   conditional single-key write.
+ * @param now the current time, for retention bookkeeping only.
+ * @throws DomainError `invalid_request`, `payload_too_large`,
+ *   `keys_not_colocated`, `idempotency_conflict`, the `onMismatch` code,
+ *   and `stale_map` or `slot_migrating`.
+ */
+export function commitKeys(
+  sql: SqlStorage,
+  commit: KvCommit,
+  onMismatch: ErrorCode,
+  now: number,
+): KvCommitOutcome {
+  validateCommit(commit);
+  const slot = commonSlot([
+    ...commit.writes.map((write) => write.key),
+    ...commit.reads.map((read) => read.key),
+  ]);
+  requireOwned(sql, slot);
+
+  const replay = findReplay(sql, slot, commit);
+  if (replay !== null) {
+    return replay;
+  }
+
+  const meta = readSlotMeta(sql, slot);
+  validateReads(sql, commit.reads, meta.seq, onMismatch);
+
+  const seq = meta.seq + 1;
+  writeSlotMeta(sql, slot, { ...meta, seq });
+  for (const write of commit.writes) {
+    writeVersion(sql, slot, write, seq, now);
+  }
+  const retention = commit.idempotencyKey.startsWith(AUTO_KEY_PREFIX)
+    ? AUTO_KEY_RETENTION_MS
+    : CLIENT_KEY_RETENTION_MS;
+  sql.exec(
+    `INSERT INTO kv_commits (slot, idempotency_key, fingerprint, seq, expires_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    slot,
+    commit.idempotencyKey,
+    commit.fingerprint,
+    seq,
+    now + retention,
+  );
+  collectGarbage(sql, slot, now);
+  return { snapshot: seq, replayed: false };
+}

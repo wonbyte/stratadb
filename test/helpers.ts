@@ -1,0 +1,221 @@
+/**
+ * Shared test helpers.
+ *
+ * Storage is isolated per test FILE, not per test, so tests in one file
+ * share Durable Object state. Every test therefore uses its own shard name,
+ * key or account id (see `unique`).
+ */
+
+import { env, exports } from "cloudflare:workers";
+import { unwrap, type Result } from "../src/errors";
+import { SLOT_COUNT, slotOf } from "../src/partition";
+import type { PutOutcome, Shard } from "../src/shard";
+import {
+  FIRST_SLOT_CURSOR,
+  type SlotCursor,
+  type SlotPage,
+} from "../src/slot-data";
+import {
+  INITIAL_SHARD_COUNT,
+  initialShardMap,
+  ownerOfSlot,
+} from "../src/shard-map";
+
+const ORIGIN = "https://stratadb.test";
+
+let counter = 0;
+
+/** Returns an id that no other test in this file has used. */
+export function unique(prefix: string): string {
+  counter += 1;
+  return `${prefix}-${counter}`;
+}
+
+/** Every slot number, for giving a test shard the whole key space. */
+export const ALL_SLOTS: readonly number[] = Array.from(
+  { length: SLOT_COUNT },
+  (_, slot) => slot,
+);
+
+/**
+ * Returns a stub for a shard that only the calling test uses and that owns
+ * no slots yet, so it rejects every data request.
+ */
+export function unassignedShard(): DurableObjectStub<Shard> {
+  return env.SHARD.getByName(unique("test-shard"));
+}
+
+/**
+ * Returns a stub for a shard that only the calling test uses and that owns
+ * every slot, so shard-level tests can use any key or account id.
+ */
+export async function freshShard(): Promise<DurableObjectStub<Shard>> {
+  const shard = unassignedShard();
+  await shard.assignSlots(ALL_SLOTS, 1);
+  return shard;
+}
+
+/** The map a brand-new cluster starts with. */
+export const INITIAL_MAP = initialShardMap(INITIAL_SHARD_COUNT);
+
+/** Returns the shard that owns `id` in the initial map. */
+export function initialOwner(id: string): string {
+  return ownerOfSlot(INITIAL_MAP, slotOf(id));
+}
+
+/**
+ * Returns an unused id that the initial map places on `shardName`. Lets
+ * Worker-level tests pick accounts that share a shard.
+ */
+export function uniqueOnShard(prefix: string, shardName: string): string {
+  for (;;) {
+    const id = unique(prefix);
+    if (initialOwner(id) === shardName) {
+      return id;
+    }
+  }
+}
+
+/** Sends a request through the Worker's fetch handler, with no credentials. */
+export function callAnonymous(
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
+  return exports.default.fetch(new Request(`${ORIGIN}${path}`, init));
+}
+
+/**
+ * Sends an authenticated request through the Worker's fetch handler, using
+ * the token that vitest.config.ts binds as the API_TOKEN secret.
+ */
+export function call(path: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  headers.set("authorization", `Bearer ${env.API_TOKEN}`);
+  return callAnonymous(path, { ...init, headers });
+}
+
+/** Sends a JSON request through the Worker. */
+export function callJson(
+  method: string,
+  path: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  return call(path, {
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+/** The standard error body. */
+export interface ErrorBody {
+  error: string;
+  reason: string;
+  requestId: string;
+}
+
+/**
+ * A small deterministic random number generator (mulberry32), so the
+ * randomized concurrency tests are reproducible from their seed.
+ */
+export function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+/**
+ * Shorthands for the unconditional single-key operations of a shard, which
+ * most tests use. They return what the operation boils down to, so tests
+ * that are not about versions do not have to mention them.
+ */
+
+/**
+ * Returns a fresh idempotency key of the kind the Worker generates for a
+ * write that came without one.
+ */
+export function autoKey(): string {
+  return unique("auto:test");
+}
+
+/** Reads the current value of a key; null when it does not exist. */
+export async function get(
+  shard: DurableObjectStub<Shard>,
+  key: string,
+): Promise<Result<string | null>> {
+  const result = await shard.getValue(key, null);
+  return result.ok ? { ok: true, value: result.value.value } : result;
+}
+
+/** Writes a key unconditionally; reports whether it was created or updated. */
+export async function put(
+  shard: DurableObjectStub<Shard>,
+  key: string,
+  value: string,
+): Promise<Result<PutOutcome>> {
+  const result = await shard.putValue(key, value, { kind: "any" }, autoKey());
+  return result.ok ? { ok: true, value: result.value.outcome } : result;
+}
+
+/** Deletes a key unconditionally; reports whether it existed. */
+export async function del(
+  shard: DurableObjectStub<Shard>,
+  key: string,
+): Promise<Result<boolean>> {
+  const result = await shard.deleteValue(key, { kind: "any" }, autoKey());
+  return result.ok ? { ok: true, value: result.value.existed } : result;
+}
+
+/** Returns `count` distinct keys that all hash to `slot`. */
+export function keysInSlot(
+  slot: number,
+  count: number,
+  prefix = "key",
+): string[] {
+  const keys: string[] = [];
+  for (let index = 0; keys.length < count; index++) {
+    const key = `${prefix}-${index}`;
+    if (slotOf(key) === slot) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/** Copies every page of `slot` from `source` to `target`; returns the pages. */
+export async function copySlot(
+  source: DurableObjectStub<Shard>,
+  target: DurableObjectStub<Shard>,
+  slot: number,
+): Promise<SlotPage[]> {
+  const pages: SlotPage[] = [];
+  let cursor: SlotCursor | null = FIRST_SLOT_CURSOR;
+  while (cursor !== null) {
+    const page: SlotPage = unwrap(await source.exportSlotPage(slot, cursor));
+    unwrap(await target.importSlotPage(slot, page));
+    pages.push(page);
+    cursor = page.next;
+  }
+  return pages;
+}
+
+/** Runs the whole move protocol for one slot, as the Directory would. */
+export async function moveSlot(
+  source: DurableObjectStub<Shard>,
+  target: DurableObjectStub<Shard>,
+  slot: number,
+  version: number,
+): Promise<SlotPage[]> {
+  unwrap(await source.beginSlotExport(slot));
+  unwrap(await target.beginSlotImport(slot));
+  const pages = await copySlot(source, target, slot);
+  unwrap(await target.activateSlot(slot, version));
+  unwrap(await source.releaseSlot(slot, version));
+  return pages;
+}

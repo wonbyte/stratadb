@@ -1,0 +1,296 @@
+import { evictDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import type { ErrorCode, Result } from "../src/errors";
+import type { TransferLeg } from "../src/holds";
+import type { Shard } from "../src/shard";
+import { MAX_BALANCE_MINOR } from "../src/validation";
+import { freshShard } from "./helpers";
+
+const REQUEST_ID = "test-request";
+
+function codeOf(result: Result<unknown>): ErrorCode | "ok" {
+  return result.ok ? "ok" : result.error.code;
+}
+
+function valueOf<T>(result: Result<T>): T {
+  if (!result.ok) {
+    throw new Error(`expected success, got ${result.error.code}`);
+  }
+  return result.value;
+}
+
+/**
+ * A shard with a system account "bank" and user accounts "alice" and "bob",
+ * each funded with 100. "remote" stands for an account on another shard:
+ * it only ever appears as a counterparty.
+ */
+async function openShard(): Promise<DurableObjectStub<Shard>> {
+  const shard = await freshShard();
+  valueOf(await shard.createAccount("bank", "system"));
+  for (const user of ["alice", "bob"]) {
+    valueOf(await shard.createAccount(user, "user"));
+    valueOf(
+      await shard.transfer(
+        {
+          transferId: `fund-${user}`,
+          fromAccount: "bank",
+          toAccount: user,
+          amount: 100,
+        },
+        REQUEST_ID,
+      ),
+    );
+  }
+  return shard;
+}
+
+function debit(transferId: string, amount: number): TransferLeg {
+  return {
+    transferId,
+    accountId: "alice",
+    counterparty: "remote",
+    amount: -amount,
+  };
+}
+
+function credit(transferId: string, amount: number): TransferLeg {
+  return { transferId, accountId: "alice", counterparty: "remote", amount };
+}
+
+async function balanceOf(
+  shard: DurableObjectStub<Shard>,
+  accountId: string,
+): Promise<number> {
+  return valueOf(await shard.getAccount(accountId)).balance;
+}
+
+describe("prepare", () => {
+  it("reserves funds without changing the balance", async () => {
+    const shard = await openShard();
+    expect(
+      valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID)),
+    ).toBe("prepared");
+    expect(await balanceOf(shard, "alice")).toBe(100);
+    expect((await shard.auditLedger()).pendingHolds).toBe(1);
+  });
+
+  it("counts held debits as spent, for prepares and for local transfers", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+
+    // Only 30 remains spendable.
+    expect(
+      codeOf(await shard.prepareTransfer(debit("x2", 31), REQUEST_ID)),
+    ).toBe("insufficient_funds");
+    const local = await shard.transfer(
+      { transferId: "t1", fromAccount: "alice", toAccount: "bob", amount: 31 },
+      REQUEST_ID,
+    );
+    expect(codeOf(local)).toBe("insufficient_funds");
+
+    expect(
+      valueOf(await shard.prepareTransfer(debit("x3", 30), REQUEST_ID)),
+    ).toBe("prepared");
+  });
+
+  it("does not let a held credit be spent before it is committed", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(credit("x1", 500), REQUEST_ID));
+    // The 500 may still be aborted, so alice can spend only her own 100.
+    expect(
+      codeOf(await shard.prepareTransfer(debit("x2", 101), REQUEST_ID)),
+    ).toBe("insufficient_funds");
+  });
+
+  it("counts held credits toward the balance cap", async () => {
+    const shard = await openShard();
+    const nearCap = MAX_BALANCE_MINOR - 100 - 10;
+    valueOf(await shard.prepareTransfer(credit("x1", nearCap), REQUEST_ID));
+    // Balance 100 + held nearCap leaves room for exactly 10 more.
+    expect(
+      codeOf(await shard.prepareTransfer(credit("x2", 11), REQUEST_ID)),
+    ).toBe("balance_limit_exceeded");
+    expect(
+      codeOf(await shard.prepareTransfer(credit("x3", 10), REQUEST_ID)),
+    ).toBe("ok");
+  });
+
+  it("is idempotent, and reports a leg that is already in the ledger", async () => {
+    const shard = await openShard();
+    for (let repeat = 0; repeat < 3; repeat++) {
+      expect(
+        valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID)),
+      ).toBe("prepared");
+    }
+    expect((await shard.auditLedger()).pendingHolds).toBe(1);
+
+    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    expect(
+      valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID)),
+    ).toBe("applied");
+    expect((await shard.auditLedger()).pendingHolds).toBe(0);
+    expect(await balanceOf(shard, "alice")).toBe(30);
+  });
+
+  it("refuses the same transfer id with different parameters", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    for (const changed of [
+      debit("x1", 71),
+      { ...debit("x1", 70), counterparty: "other" },
+      credit("x1", 70),
+    ]) {
+      expect(codeOf(await shard.prepareTransfer(changed, REQUEST_ID))).toBe(
+        "idempotency_conflict",
+      );
+    }
+    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    expect(
+      codeOf(await shard.prepareTransfer(debit("x1", 71), REQUEST_ID)),
+    ).toBe("idempotency_conflict");
+  });
+
+  it("votes no for a missing account", async () => {
+    const shard = await openShard();
+    const leg = { ...debit("x1", 1), accountId: "ghost" };
+    expect(codeOf(await shard.prepareTransfer(leg, REQUEST_ID))).toBe(
+      "account_not_found",
+    );
+    expect((await shard.auditLedger()).pendingHolds).toBe(0);
+  });
+
+  it("lets a system account's debit leg go negative", async () => {
+    const shard = await openShard();
+    const leg = { ...debit("x1", 5_000), accountId: "bank" };
+    expect(valueOf(await shard.prepareTransfer(leg, REQUEST_ID))).toBe(
+      "prepared",
+    );
+  });
+
+  it("keeps the promise across an eviction", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    await evictDurableObject(shard);
+    expect(
+      codeOf(await shard.prepareTransfer(debit("x2", 31), REQUEST_ID)),
+    ).toBe("insufficient_funds");
+    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    expect(await balanceOf(shard, "alice")).toBe(30);
+  });
+});
+
+describe("commit and abort", () => {
+  it("commit writes the entry and releases the hold, once", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    for (let repeat = 0; repeat < 3; repeat++) {
+      valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    }
+    expect(await balanceOf(shard, "alice")).toBe(30);
+    const history = valueOf(await shard.listEntries("alice", 0, 10));
+    expect(history.entries.at(-1)).toEqual({
+      version: 2,
+      transferId: "x1",
+      counterparty: "remote",
+      amount: -70,
+      balanceAfter: 30,
+    });
+    const audit = await shard.auditLedger();
+    expect(audit.pendingHolds).toBe(0);
+    expect(audit.consistent).toBe(true);
+  });
+
+  it("abort releases the hold and changes nothing else", async () => {
+    const shard = await openShard();
+    const before = await shard.auditLedger();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    for (let repeat = 0; repeat < 3; repeat++) {
+      valueOf(await shard.abortTransfer("x1", "alice", REQUEST_ID));
+    }
+    expect(await shard.auditLedger()).toEqual(before);
+    // The funds are spendable again.
+    expect(
+      codeOf(await shard.prepareTransfer(debit("x2", 100), REQUEST_ID)),
+    ).toBe("ok");
+  });
+
+  it("abort of a leg that was never prepared is a no-op", async () => {
+    const shard = await openShard();
+    expect(codeOf(await shard.abortTransfer("x1", "alice", REQUEST_ID))).toBe(
+      "ok",
+    );
+  });
+
+  it("refuses to commit a leg that was never prepared", async () => {
+    const shard = await openShard();
+    expect(codeOf(await shard.commitTransfer("x1", "alice", REQUEST_ID))).toBe(
+      "transfer_not_prepared",
+    );
+    expect(await balanceOf(shard, "alice")).toBe(100);
+  });
+
+  it("an abort that arrives after the commit does not undo it", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    valueOf(await shard.commitTransfer("x1", "alice", REQUEST_ID));
+    valueOf(await shard.abortTransfer("x1", "alice", REQUEST_ID));
+    expect(await balanceOf(shard, "alice")).toBe(30);
+  });
+});
+
+describe("single-shard transfers and holds", () => {
+  it("steps aside when the same transfer id is in flight as a prepared leg", async () => {
+    const shard = await openShard();
+    valueOf(
+      await shard.prepareTransfer(
+        {
+          transferId: "x1",
+          accountId: "alice",
+          counterparty: "bob",
+          amount: -10,
+        },
+        REQUEST_ID,
+      ),
+    );
+    const local = await shard.transfer(
+      { transferId: "x1", fromAccount: "alice", toAccount: "bob", amount: 10 },
+      REQUEST_ID,
+    );
+    expect(codeOf(local)).toBe("transfer_in_progress");
+    expect(await balanceOf(shard, "alice")).toBe(100);
+    expect(await balanceOf(shard, "bob")).toBe(100);
+  });
+
+  it("recognises a transfer committed leg by leg as a replay", async () => {
+    const shard = await openShard();
+    const legs: TransferLeg[] = [
+      {
+        transferId: "x1",
+        accountId: "alice",
+        counterparty: "bob",
+        amount: -10,
+      },
+      { transferId: "x1", accountId: "bob", counterparty: "alice", amount: 10 },
+    ];
+    for (const leg of legs) {
+      valueOf(await shard.prepareTransfer(leg, REQUEST_ID));
+    }
+    for (const leg of legs) {
+      valueOf(await shard.commitTransfer("x1", leg.accountId, REQUEST_ID));
+    }
+    const replay = valueOf(
+      await shard.transfer(
+        {
+          transferId: "x1",
+          fromAccount: "alice",
+          toAccount: "bob",
+          amount: 10,
+        },
+        REQUEST_ID,
+      ),
+    );
+    expect(replay.replayed).toBe(true);
+    expect(await balanceOf(shard, "alice")).toBe(90);
+    expect(await balanceOf(shard, "bob")).toBe(110);
+  });
+});

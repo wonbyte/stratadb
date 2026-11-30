@@ -1,0 +1,8 @@
+{
+  "overrides": [
+    {
+      "files": ["*.jsonc", "tsconfig.json"],
+      "options": { "trailingComma": "none" }
+    }
+  ]
+}

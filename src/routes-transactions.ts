@@ -1,0 +1,192 @@
+/**
+ * Multi-key transactions over the key-value store.
+ *
+ *   POST /transactions/read     read several keys at one snapshot
+ *   POST /transactions/commit   write several keys atomically, if nothing
+ *                               that was read has changed
+ *
+ * The intended use is optimistic: read (remember the versions), compute,
+ * then commit listing what was read. If another commit touched any of those
+ * keys in between, the commit answers 409 and the client starts over.
+ * Listing keys that were only READ is what prevents write skew.
+ *
+ * All keys of one call must share a slot, which a client arranges with a
+ * {hash tag} in the key (see partition.ts).
+ */
+
+import { DomainError } from "./errors";
+import {
+  dispatch,
+  jsonResponse,
+  readJsonObject,
+  type RequestContext,
+} from "./http";
+import { commonSlot, type KvCommit, type KvRead, type KvWrite } from "./kv";
+import { callOwner } from "./router";
+import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
+import { MAX_VALUE_BYTES, validateId } from "./validation";
+
+/**
+ * Largest commit body accepted, in bytes: room for the maximum number of
+ * maximum-size values with JSON escaping, and still far below any platform
+ * request or RPC limit.
+ */
+export const MAX_COMMIT_BODY_BYTES = 2 * 1024 * 1024;
+
+function invalid(reason: string): DomainError {
+  return new DomainError("invalid_request", reason);
+}
+
+function arrayField(body: Record<string, unknown>, name: string): unknown[] {
+  const value = body[name] ?? [];
+  if (!Array.isArray(value)) {
+    throw invalid(`${name} must be an array`);
+  }
+  return value;
+}
+
+function objectItem(item: unknown, name: string): Record<string, unknown> {
+  if (typeof item !== "object" || item === null || Array.isArray(item)) {
+    throw invalid(`every element of ${name} must be an object`);
+  }
+  return item as Record<string, unknown>;
+}
+
+function keyOf(item: Record<string, unknown>, name: string): string {
+  const key = item["key"];
+  if (typeof key !== "string") {
+    throw invalid(`every element of ${name} needs a string key`);
+  }
+  return key;
+}
+
+function parseRead(item: unknown): KvRead {
+  const read = objectItem(item, "reads");
+  const version = read["version"];
+  if (version !== null && typeof version !== "number") {
+    throw invalid("a read version must be a number, or null for an absent key");
+  }
+  return { key: keyOf(read, "reads"), version };
+}
+
+/** A write is `{ key, value }`, or `{ key, delete: true }` to remove it. */
+function parseWrite(item: unknown): KvWrite {
+  const write = objectItem(item, "writes");
+  const key = keyOf(write, "writes");
+  if (write["delete"] === true) {
+    return { key, value: null };
+  }
+  const value = write["value"];
+  if (typeof value !== "string") {
+    throw invalid("a write needs a string value, or delete: true");
+  }
+  return { key, value };
+}
+
+/**
+ * Digests the transaction, so the shard can tell a retry (same key, same
+ * transaction) from a key reused for something else.
+ */
+async function fingerprintOf(
+  reads: readonly KvRead[],
+  writes: readonly KvWrite[],
+): Promise<string> {
+  const canonical = JSON.stringify([
+    reads.map((read) => [read.key, read.version]),
+    writes.map((write) => [write.key, write.value]),
+  ]);
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(canonical),
+  );
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function postRead(ctx: RequestContext): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  const keys = arrayField(body, "keys");
+  if (!keys.every((key): key is string => typeof key === "string")) {
+    throw invalid("keys must be an array of strings");
+  }
+  const snapshot = body["snapshot"] ?? null;
+  if (snapshot !== null && typeof snapshot !== "number") {
+    throw invalid("snapshot must be a number");
+  }
+  // Checked here as well as in the shard: it decides where to route.
+  commonSlot(keys);
+  const [routingKey] = keys as [string, ...string[]];
+  const view = await callOwner(ctx.env, [routingKey], (shard) =>
+    shard.readKeys(keys, snapshot),
+  );
+  return jsonResponse(200, view);
+}
+
+async function parseCommit(request: Request): Promise<KvCommit> {
+  const idempotencyKey = request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (idempotencyKey === null) {
+    throw invalid("the Idempotency-Key header is required");
+  }
+  validateId(idempotencyKey, "Idempotency-Key");
+  const body = await readJsonObject(request, MAX_COMMIT_BODY_BYTES);
+  const reads = arrayField(body, "reads").map(parseRead);
+  const writes = arrayField(body, "writes").map(parseWrite);
+  for (const write of writes) {
+    // Cheap early check; the shard enforces the exact byte limit.
+    if (write.value !== null && write.value.length > MAX_VALUE_BYTES) {
+      throw new DomainError(
+        "payload_too_large",
+        `value exceeds ${MAX_VALUE_BYTES} bytes`,
+      );
+    }
+  }
+  return {
+    reads,
+    writes,
+    idempotencyKey,
+    fingerprint: await fingerprintOf(reads, writes),
+  };
+}
+
+/**
+ * Answers 200 with the commit's snapshot number. A retry with the same
+ * Idempotency-Key gets the same answer and `Idempotent-Replayed: true`,
+ * even though by then the versions it read are no longer current.
+ */
+async function postCommit(ctx: RequestContext): Promise<Response> {
+  const commit = await parseCommit(ctx.request);
+  const keys = [
+    ...commit.writes.map((write) => write.key),
+    ...commit.reads.map((read) => read.key),
+  ];
+  commonSlot(keys);
+  const [routingKey] = keys as [string, ...string[]];
+  const outcome = await callOwner(ctx.env, [routingKey], (shard) =>
+    shard.commitKeys(commit, ctx.requestId),
+  );
+  return jsonResponse(
+    200,
+    { snapshot: outcome.snapshot },
+    outcome.replayed ? { [REPLAYED_HEADER]: "true" } : {},
+  );
+}
+
+/**
+ * Routes a path below /transactions. Returns null when nothing matches.
+ */
+export function handleTransactions(
+  ctx: RequestContext,
+  segments: readonly string[],
+): Promise<Response> | Response | null {
+  if (segments.length !== 1) {
+    return null;
+  }
+  if (segments[0] === "read") {
+    return dispatch(ctx, { POST: postRead });
+  }
+  if (segments[0] === "commit") {
+    return dispatch(ctx, { POST: postCommit });
+  }
+  return null;
+}

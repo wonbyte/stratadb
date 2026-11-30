@@ -1,0 +1,123 @@
+/**
+ * Input limits and validators shared by the Worker and the Shard.
+ *
+ * Both sides validate. The Worker rejects bad input early and cheaply; the
+ * Shard validates again because it is the authority for its own storage and
+ * must not depend on every caller being correct.
+ *
+ * All sizes are measured in UTF-8 bytes, not JavaScript string length:
+ * storage limits are byte limits, and one UTF-16 code unit can take up to
+ * three bytes once encoded.
+ */
+
+import { DomainError } from "./errors";
+
+/** Longest allowed key-value key, in UTF-8 bytes. */
+export const MAX_KEY_BYTES = 512;
+
+/**
+ * Largest allowed key-value value, in UTF-8 bytes. Far below the 8 MB
+ * SQLite row limit of a Durable Object on purpose: small rows keep a shard
+ * cheap to migrate and to replicate into the change log later.
+ */
+export const MAX_VALUE_BYTES = 65_536;
+
+/** Longest allowed account id or transfer id, in bytes. */
+export const MAX_ID_BYTES = 128;
+
+/**
+ * Largest amount one transfer may move, in minor units (for example cents).
+ * 10^12 minor units is ten billion major units of a two-decimal currency.
+ */
+export const MAX_TRANSFER_MINOR = 1_000_000_000_000;
+
+/**
+ * Largest absolute balance an account may hold, in minor units.
+ *
+ * SQLite stores 64-bit integers, but the Durable Object SQL API hands them to
+ * JavaScript as `number`, which is exact only up to 2^53 - 1
+ * (9,007,199,254,740,991). Capping balances below that guarantees every
+ * balance and every sum of two balances the code computes is exact.
+ */
+export const MAX_BALANCE_MINOR = 4_000_000_000_000_000;
+
+/** Characters allowed in account ids and transfer ids. */
+const ID_PATTERN = /^[A-Za-z0-9_.:@-]+$/;
+
+const encoder = new TextEncoder();
+
+/** Returns the size of `text` in UTF-8 bytes. */
+export function utf8ByteLength(text: string): number {
+  return encoder.encode(text).byteLength;
+}
+
+/**
+ * Checks a key-value key.
+ * @throws DomainError `invalid_request` when the key is empty or too long.
+ */
+export function validateKey(key: string): void {
+  if (key.length === 0) {
+    throw new DomainError("invalid_request", "key must not be empty");
+  }
+  if (utf8ByteLength(key) > MAX_KEY_BYTES) {
+    throw new DomainError(
+      "invalid_request",
+      `key exceeds ${MAX_KEY_BYTES} bytes`,
+    );
+  }
+}
+
+/**
+ * Checks a key-value value.
+ * @throws DomainError `payload_too_large` when the value is too big.
+ */
+export function validateValue(value: string): void {
+  if (utf8ByteLength(value) > MAX_VALUE_BYTES) {
+    throw new DomainError(
+      "payload_too_large",
+      `value exceeds ${MAX_VALUE_BYTES} bytes`,
+    );
+  }
+}
+
+/**
+ * Checks an account id or transfer id. `label` names the field in the error.
+ * Ids are restricted to a URL-safe ASCII alphabet so they can appear in
+ * paths, logs and (later) R2 object keys without escaping.
+ * @throws DomainError `invalid_request` when the id is malformed.
+ */
+export function validateId(id: unknown, label: string): asserts id is string {
+  if (typeof id !== "string" || id.length === 0) {
+    throw new DomainError(
+      "invalid_request",
+      `${label} must be a non-empty string`,
+    );
+  }
+  // The pattern is ASCII-only, so length equals the UTF-8 byte length.
+  if (id.length > MAX_ID_BYTES || !ID_PATTERN.test(id)) {
+    throw new DomainError(
+      "invalid_request",
+      `${label} must be at most ${MAX_ID_BYTES} characters of A-Z a-z 0-9 _ . : @ -`,
+    );
+  }
+}
+
+/**
+ * Checks a transfer amount: a positive whole number of minor units.
+ * Fractions are rejected rather than rounded, because silent rounding is how
+ * money goes missing.
+ * @throws DomainError `invalid_request` when the amount is not acceptable.
+ */
+export function validateAmount(amount: unknown): asserts amount is number {
+  if (
+    typeof amount !== "number" ||
+    !Number.isSafeInteger(amount) ||
+    amount <= 0 ||
+    amount > MAX_TRANSFER_MINOR
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `amount must be an integer number of minor units between 1 and ${MAX_TRANSFER_MINOR}`,
+    );
+  }
+}
