@@ -1,0 +1,364 @@
+import { createExecutionContext } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterEach, describe, expect, it } from "vitest";
+import { clearConfigCache, CONFIG_KV_KEY, DEFAULT_CONFIG } from "../src/config";
+import worker from "../src/index";
+import { routeNameOf, traceOf, traceparentOf } from "../src/observability";
+import { call, callJson, unique, type ErrorBody } from "./helpers";
+
+afterEach(async () => {
+  await env.CONFIG.delete(CONFIG_KV_KEY);
+  clearConfigCache();
+});
+
+type WorkerRequest = Parameters<typeof worker.fetch>[0];
+
+/** Sends an authenticated request through the Worker with a modified env. */
+function callWith(
+  overrides: Partial<Cloudflare.Env>,
+  path: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("authorization", `Bearer ${env.API_TOKEN}`);
+  // The handler only uses standard Request features.
+  const request = new Request(`https://stratadb.test${path}`, {
+    ...init,
+    headers,
+  }) as WorkerRequest;
+  return worker.fetch(
+    request,
+    { ...env, ...overrides },
+    createExecutionContext(),
+  );
+}
+
+describe("routeNameOf", () => {
+  it.each([
+    ["/", "/"],
+    ["/health", "/health"],
+    ["/kv/some/secret/key", "/kv"],
+    ["/kv/", "/kv"],
+    ["/ledger/accounts/alice", "/ledger/accounts"],
+    ["/ledger/accounts/alice/entries", "/ledger/accounts/entries"],
+    ["/ledger/transfers", "/ledger/transfers"],
+    ["/transactions/read", "/transactions/read"],
+    ["/transactions/commit", "/transactions/commit"],
+    ["/transactions/other", "other"],
+    ["/admin/shards/shard-0/backup", "/admin"],
+    ["/admin/config", "/admin"],
+    ["/ledger/unknown", "other"],
+    ["/nope", "other"],
+  ])("maps %s to %s", (path, name) => {
+    expect(routeNameOf(path)).toBe(name);
+  });
+
+  it("never lets a key or account id into the route name", () => {
+    const names = new Set(
+      Array.from({ length: 200 }, (_, index) =>
+        routeNameOf(`/kv/customer-${index}/order-${index * 7}`),
+      ),
+    );
+    expect([...names]).toEqual(["/kv"]);
+  });
+});
+
+describe("trace context", () => {
+  const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+  it("continues a valid incoming trace", () => {
+    const request = new Request("https://x.test/", {
+      headers: { traceparent: `00-${TRACE_ID}-00f067aa0ba902b7-01` },
+    });
+    const trace = traceOf(request);
+    expect(trace.traceId).toBe(TRACE_ID);
+    // A new span of its own, not the caller's.
+    expect(trace.spanId).toMatch(/^[0-9a-f]{16}$/);
+    expect(trace.spanId).not.toBe("00f067aa0ba902b7");
+    expect(traceparentOf(trace)).toBe(`00-${TRACE_ID}-${trace.spanId}-01`);
+  });
+
+  it.each([
+    ["no header", undefined],
+    ["garbage", "not-a-traceparent"],
+    ["a wrong version", `01-${TRACE_ID}-00f067aa0ba902b7-01`],
+    ["an all-zero trace id", `00-${"0".repeat(32)}-00f067aa0ba902b7-01`],
+    ["upper-case hex", `00-${TRACE_ID.toUpperCase()}-00f067aa0ba902b7-01`],
+  ])("starts a new trace for %s", (_label, header) => {
+    const request = new Request("https://x.test/", {
+      headers: header === undefined ? {} : { traceparent: header },
+    });
+    const trace = traceOf(request);
+    expect(trace.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(trace.traceId).not.toBe(TRACE_ID);
+  });
+
+  it("returns a traceparent on every response, errors included", async () => {
+    const ok = await call("/health", {
+      headers: { traceparent: `00-${TRACE_ID}-00f067aa0ba902b7-01` },
+    });
+    await ok.body?.cancel();
+    expect(ok.headers.get("traceparent")).toMatch(
+      new RegExp(`^00-${TRACE_ID}-[0-9a-f]{16}-01$`),
+    );
+    const notFound = await call("/nope");
+    await notFound.body?.cancel();
+    expect(notFound.headers.get("traceparent")).toMatch(
+      /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/,
+    );
+  });
+});
+
+describe("response hardening", () => {
+  it("sets nosniff and a cache policy on every kind of response", async () => {
+    const responses = [
+      await call("/health"),
+      await call("/"),
+      await call("/nope"),
+      await call(`/kv/${unique("k")}`),
+      await call(`/kv/${unique("k")}`, { method: "PUT", body: "v" }),
+      await callJson("PUT", `/ledger/accounts/${unique("a")}`, {}),
+    ];
+    for (const response of responses) {
+      await response.body?.cancel();
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(response.headers.get("cache-control")).not.toBeNull();
+      expect(response.headers.get("x-request-id")).not.toBeNull();
+    }
+  });
+});
+
+interface DataPoint {
+  indexes?: unknown[];
+  blobs?: unknown[];
+  doubles?: number[];
+}
+
+function recordingMetrics(): {
+  points: DataPoint[];
+  METRICS: AnalyticsEngineDataset;
+} {
+  const points: DataPoint[] = [];
+  return {
+    points,
+    METRICS: {
+      writeDataPoint: (point?: DataPoint) => {
+        points.push(point ?? {});
+      },
+    },
+  };
+}
+
+describe("request metrics", () => {
+  it("records one data point per request, by route and not by key", async () => {
+    const { points, METRICS } = recordingMetrics();
+    const key = unique("metric-key");
+    const put = await callWith({ METRICS }, `/kv/${key}`, {
+      method: "PUT",
+      body: "v",
+    });
+    await put.body?.cancel();
+    const get = await callWith({ METRICS }, `/kv/${key}`);
+    await get.body?.cancel();
+    const missing = await callWith({ METRICS }, "/nope");
+    await missing.body?.cancel();
+
+    expect(points.map((point) => point.blobs)).toEqual([
+      ["/kv", "PUT", "201", "2xx", ""],
+      ["/kv", "GET", "200", "2xx", "miss"],
+      ["other", "GET", "404", "4xx", ""],
+    ]);
+    for (const point of points) {
+      expect(point.indexes).toHaveLength(1);
+      expect(point.doubles?.[0]).toBeGreaterThanOrEqual(0);
+      expect(JSON.stringify(point)).not.toContain(key);
+    }
+  });
+
+  it("records failures too, including unauthenticated requests", async () => {
+    const { points, METRICS } = recordingMetrics();
+    const request = new Request("https://stratadb.test/") as WorkerRequest;
+    const response = await worker.fetch(
+      request,
+      { ...env, METRICS },
+      createExecutionContext(),
+    );
+    await response.body?.cancel();
+    expect(response.status).toBe(401);
+    expect(points[0]?.blobs).toEqual(["/", "GET", "401", "4xx", ""]);
+  });
+
+  it("does not fail the request when a metric cannot be written", async () => {
+    const METRICS: AnalyticsEngineDataset = {
+      writeDataPoint: () => {
+        throw new Error("analytics is down");
+      },
+    };
+    const response = await callWith({ METRICS }, "/health");
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+  });
+});
+
+function fixedLimiter(success: boolean): {
+  keys: string[];
+  RATE_LIMITER: RateLimit;
+} {
+  const keys: string[] = [];
+  return {
+    keys,
+    RATE_LIMITER: {
+      limit: ({ key }: { key: string }) => {
+        keys.push(key);
+        return Promise.resolve({ success });
+      },
+    },
+  };
+}
+
+const FROM_INTERNET = { "cf-connecting-ip": "203.0.113.9" };
+
+describe("rate limiting", () => {
+  it("answers 429 with Retry-After once a client is over its limit", async () => {
+    const { keys, RATE_LIMITER } = fixedLimiter(false);
+    const response = await callWith({ RATE_LIMITER }, "/", {
+      headers: FROM_INTERNET,
+    });
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("1");
+    const body = await response.json<ErrorBody>();
+    expect(body.error).toBe("rate_limited");
+    expect(body.requestId).toBe(response.headers.get("x-request-id"));
+    // Clients are told apart by the address Cloudflare reports.
+    expect(keys).toEqual(["203.0.113.9"]);
+  });
+
+  it("lets a client under its limit through", async () => {
+    const { RATE_LIMITER } = fixedLimiter(true);
+    const response = await callWith({ RATE_LIMITER }, "/", {
+      headers: FROM_INTERNET,
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+  });
+
+  it("limits before authenticating, so token guessing is throttled", async () => {
+    const { RATE_LIMITER } = fixedLimiter(false);
+    const request = new Request("https://stratadb.test/", {
+      headers: { ...FROM_INTERNET, authorization: "Bearer wrong" },
+    }) as WorkerRequest;
+    const response = await worker.fetch(
+      request,
+      { ...env, RATE_LIMITER },
+      createExecutionContext(),
+    );
+    expect(response.status).toBe(429);
+    await response.body?.cancel();
+  });
+
+  it("never limits /health", async () => {
+    const { keys, RATE_LIMITER } = fixedLimiter(false);
+    const response = await callWith({ RATE_LIMITER }, "/health", {
+      headers: FROM_INTERNET,
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    expect(keys).toEqual([]);
+  });
+
+  it("does not limit a request that did not come through the edge", async () => {
+    const { keys, RATE_LIMITER } = fixedLimiter(false);
+    const response = await callWith({ RATE_LIMITER }, "/");
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    expect(keys).toEqual([]);
+  });
+
+  it("fails open when the limiter itself is unavailable", async () => {
+    const RATE_LIMITER: RateLimit = {
+      limit: () => Promise.reject(new Error("limiter is down")),
+    };
+    const response = await callWith({ RATE_LIMITER }, "/", {
+      headers: FROM_INTERNET,
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+  });
+
+  it("can be switched off in the runtime configuration", async () => {
+    await (
+      await callJson("PUT", "/admin/config", {
+        ...DEFAULT_CONFIG,
+        rateLimitEnabled: false,
+      })
+    ).body?.cancel();
+    const { keys, RATE_LIMITER } = fixedLimiter(false);
+    const response = await callWith({ RATE_LIMITER }, "/", {
+      headers: FROM_INTERNET,
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    expect(keys).toEqual([]);
+  });
+
+  it("is enforced by the real binding as configured", async () => {
+    // The binding in wrangler.jsonc allows 600 requests per minute per
+    // client. Send more than that from one address.
+    const LIMIT = 600;
+    const address = { "cf-connecting-ip": "198.51.100.77" };
+    const statuses = new Map<number, number>();
+    // The local limiter counts in fixed windows aligned to the wall clock
+    // (window = floor(now / period)). A burst that crosses a window
+    // boundary starts counting again from zero partway through and can
+    // see up to twice the limit allowed. So start the burst early in a
+    // window, waiting for the next one if this one is nearly over.
+    const windowAtStart = await startEarlyInRateLimitWindow();
+    for (let batch = 0; batch < 7; batch++) {
+      const responses = await Promise.all(
+        Array.from({ length: 100 }, () => call("/", { headers: address })),
+      );
+      for (const response of responses) {
+        await response.body?.cancel();
+        statuses.set(response.status, (statuses.get(response.status) ?? 0) + 1);
+      }
+    }
+    expect(rateLimitWindow(Date.now())).toBe(windowAtStart);
+    expect(statuses.get(200)).toBeLessThanOrEqual(LIMIT);
+    expect(statuses.get(429) ?? 0).toBeGreaterThanOrEqual(100);
+    // Another client is unaffected.
+    const other = await call("/", {
+      headers: { "cf-connecting-ip": "198.51.100.78" },
+    });
+    expect(other.status).toBe(200);
+    await other.body?.cancel();
+  });
+});
+
+/** The rate limit binding's period, as configured in wrangler.jsonc. */
+const RATE_LIMIT_PERIOD_MS = 60_000;
+
+/**
+ * Time a burst must have left in the current window before it starts. The
+ * 700-request burst takes a few seconds on a slow CI runner; this leaves a
+ * wide margin while keeping the longest wait well inside the test timeout.
+ */
+const MIN_WINDOW_REMAINING_MS = 15_000;
+
+/** The local limiter's window number at a given time. */
+function rateLimitWindow(nowMs: number): number {
+  return Math.floor(nowMs / RATE_LIMIT_PERIOD_MS);
+}
+
+/**
+ * Waits, if needed, until at least MIN_WINDOW_REMAINING_MS remain in the
+ * current rate limit window, and returns that window's number.
+ */
+async function startEarlyInRateLimitWindow(): Promise<number> {
+  const remaining = RATE_LIMIT_PERIOD_MS - (Date.now() % RATE_LIMIT_PERIOD_MS);
+  if (remaining < MIN_WINDOW_REMAINING_MS) {
+    // A little past the boundary, so clock skew between this isolate and
+    // the limiter cannot leave the burst at the very end of the old window.
+    await scheduler.wait(remaining + 100);
+  }
+  return rateLimitWindow(Date.now());
+}

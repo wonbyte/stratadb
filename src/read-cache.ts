@@ -1,0 +1,289 @@
+/**
+ * The cached read path for key-value values.
+ *
+ * The Cache API has two properties that shape everything here:
+ *  - it is local to one data center, and `cache.delete` only reaches that
+ *    one, so there is no way to invalidate an entry everywhere;
+ *  - `cache.put` may store nothing at all, without saying so.
+ *
+ * So nothing is ever stored that would need invalidating, and nothing ever
+ * depends on an entry being there:
+ *
+ *  - VALUE entries are keyed by (key, version). A version of a key never
+ *    changes, so such an entry can never be wrong, only absent.
+ *  - POINTER entries say "key K was at version V as of snapshot S". They
+ *    can be out of date, so by default they are only a hint: the shard is
+ *    asked "is K still at V?" in one small round trip. If yes, the value
+ *    comes from the cache and never has to leave the Durable Object. The
+ *    answer is exactly as fresh as an uncached read.
+ *
+ * A client may opt in to skipping even that round trip by sending
+ * `Cache-Control: max-stale=<seconds>`: it then accepts a pointer up to
+ * that old. Read-your-writes still holds if it also sends the snapshot
+ * number its own last write returned: a pointer older than that snapshot
+ * is not used.
+ *
+ * Ledger balances never go through this module. They are always read from
+ * the shard that owns the account.
+ */
+
+import type { KvItem } from "./kv";
+import { errorFields, log } from "./log";
+
+/** The small part of the Cache API this module uses. Injectable for tests. */
+export interface CacheStore {
+  match(url: string): Promise<Response | undefined>;
+  put(url: string, response: Response): Promise<void>;
+}
+
+/** What the shard reports for a "latest" read. */
+export interface LatestRead {
+  readonly item: KvItem;
+  /** The slot sequence the read was served at. */
+  readonly snapshot: number;
+  /**
+   * True when the key is still at the version the caller said it knows; the
+   * value is then omitted (null) to save sending it.
+   */
+  readonly unchanged: boolean;
+}
+
+/** How a read was served. Logged and returned in `x-stratadb-cache`. */
+export type CacheStatus =
+  /** Value from cache after the shard confirmed its version. */
+  | "hit"
+  /** Value fetched from the shard. */
+  | "miss"
+  /** Served from cache without asking the shard, as the client allowed. */
+  | "stale"
+  /** The cache is switched off. */
+  | "bypass";
+
+/** The outcome of a read through the cache. */
+export interface CachedRead {
+  readonly item: KvItem;
+  readonly snapshot: number;
+  readonly cache: CacheStatus;
+}
+
+/** What a read needs from its surroundings. */
+export interface ReadDeps {
+  readonly store: CacheStore;
+  /** Asks the shard for the latest value, unless still at `knownVersion`. */
+  readonly loadLatest: (knownVersion: number | null) => Promise<LatestRead>;
+  /** Scheme and host for cache keys; separates deployments from each other. */
+  readonly origin: string;
+  /** Current time in milliseconds. Injectable: used for pointer age only. */
+  readonly now: () => number;
+  /**
+   * Keeps work alive after the response has been sent (the Worker's
+   * `waitUntil`). Cache writes go here: the reader does not need them, and
+   * a slow or failing cache must never delay or fail a read.
+   */
+  readonly background: (work: Promise<unknown>) => void;
+}
+
+/** What the client asked for. */
+export interface ReadOptions {
+  /** Staleness the client accepts, in milliseconds. Zero: always confirm. */
+  readonly maxStaleMs: number;
+  /** A stale answer must be at least this recent (read-your-writes). */
+  readonly minSnapshot: number;
+  /** How long a pointer entry may live in the cache, in seconds. */
+  readonly pointerTtlSeconds: number;
+}
+
+/**
+ * How long an immutable value entry is kept, in seconds. It can never be
+ * wrong, so this only bounds how long unused entries occupy the cache.
+ */
+export const VALUE_TTL_SECONDS = 3_600;
+
+/**
+ * A pointer older than this is rewritten after a confirmed read, so that
+ * stale-tolerant readers find a recent one. Bounds cache writes to one per
+ * key per interval instead of one per read.
+ */
+export const POINTER_REFRESH_MS = 5_000;
+
+/** Bumped if the entry formats ever change, so old entries are ignored. */
+const CACHE_FORMAT = "v1";
+
+/** The Cache API of the data center the Worker is running in. */
+export function defaultCacheStore(): CacheStore {
+  return {
+    match: (url) => caches.default.match(url),
+    put: (url, response) => caches.default.put(url, response),
+  };
+}
+
+interface Pointer {
+  /** The key's version, or null when the key did not exist. */
+  readonly version: number | null;
+  readonly snapshot: number;
+  readonly storedAt: number;
+}
+
+function pointerUrl(origin: string, key: string): string {
+  return `${origin}/__cache/${CACHE_FORMAT}/pointer/${encodeURIComponent(key)}`;
+}
+
+function valueUrl(origin: string, key: string, version: number): string {
+  return `${origin}/__cache/${CACHE_FORMAT}/value/${encodeURIComponent(key)}?version=${version}`;
+}
+
+function cacheable(body: string, ttlSeconds: number): Response {
+  return new Response(body, {
+    headers: { "cache-control": `max-age=${ttlSeconds}` },
+  });
+}
+
+/** Reads a pointer entry; anything unexpected counts as "no pointer". */
+async function readPointer(
+  deps: ReadDeps,
+  key: string,
+): Promise<Pointer | null> {
+  const response = await deps.store.match(pointerUrl(deps.origin, key));
+  if (response === undefined) {
+    return null;
+  }
+  try {
+    const { version, snapshot, storedAt } =
+      await response.json<Record<string, unknown>>();
+    if (
+      (version === null || typeof version === "number") &&
+      typeof snapshot === "number" &&
+      typeof storedAt === "number"
+    ) {
+      return { version, snapshot, storedAt };
+    }
+  } catch {
+    // Not JSON: treat as absent.
+  }
+  return null;
+}
+
+async function readValue(
+  deps: ReadDeps,
+  key: string,
+  version: number,
+): Promise<string | null> {
+  const response = await deps.store.match(valueUrl(deps.origin, key, version));
+  return response === undefined ? null : response.text();
+}
+
+/**
+ * Tries to answer from the cache alone. Only when the client allowed a
+ * stale answer, the pointer is young enough, and it is not older than the
+ * client's own last write.
+ */
+async function readStale(
+  deps: ReadDeps,
+  key: string,
+  pointer: Pointer | null,
+  options: ReadOptions,
+): Promise<CachedRead | null> {
+  if (
+    pointer === null ||
+    options.maxStaleMs <= 0 ||
+    deps.now() - pointer.storedAt > options.maxStaleMs ||
+    pointer.snapshot < options.minSnapshot
+  ) {
+    return null;
+  }
+  if (pointer.version === null) {
+    return {
+      item: { key, value: null, version: null },
+      snapshot: pointer.snapshot,
+      cache: "stale",
+    };
+  }
+  const value = await readValue(deps, key, pointer.version);
+  return value === null
+    ? null
+    : {
+        item: { key, value, version: pointer.version },
+        snapshot: pointer.snapshot,
+        cache: "stale",
+      };
+}
+
+/** Writes one entry in the background, logging instead of failing. */
+function putInBackground(
+  deps: ReadDeps,
+  url: string,
+  response: Response,
+): void {
+  deps.background(
+    deps.store.put(url, response).catch((error: unknown) => {
+      log("warn", "cache write failed", errorFields(error));
+    }),
+  );
+}
+
+/** Records what the shard just confirmed, for later readers. */
+function remember(
+  deps: ReadDeps,
+  key: string,
+  latest: LatestRead,
+  previous: Pointer | null,
+  options: ReadOptions,
+): void {
+  const { item, snapshot } = latest;
+  if (!latest.unchanged && item.version !== null && item.value !== null) {
+    putInBackground(
+      deps,
+      valueUrl(deps.origin, key, item.version),
+      cacheable(item.value, VALUE_TTL_SECONDS),
+    );
+  }
+  const now = deps.now();
+  const pointerIsFresh =
+    previous !== null &&
+    previous.version === item.version &&
+    now - previous.storedAt < POINTER_REFRESH_MS;
+  if (pointerIsFresh || options.pointerTtlSeconds <= 0) {
+    return;
+  }
+  const pointer: Pointer = { version: item.version, snapshot, storedAt: now };
+  putInBackground(
+    deps,
+    pointerUrl(deps.origin, key),
+    cacheable(JSON.stringify(pointer), options.pointerTtlSeconds),
+  );
+}
+
+/**
+ * Reads the latest value of a key, using the cache where it is safe to.
+ * See the module comment for the guarantees.
+ */
+export async function readThroughCache(
+  deps: ReadDeps,
+  key: string,
+  options: ReadOptions,
+): Promise<CachedRead> {
+  const pointer = await readPointer(deps, key);
+  const stale = await readStale(deps, key, pointer, options);
+  if (stale !== null) {
+    return stale;
+  }
+
+  // Only claim to know a version if its value is really in the cache;
+  // otherwise the shard would withhold a value this Worker cannot supply.
+  const knownVersion = pointer?.version ?? null;
+  const knownValue =
+    knownVersion === null ? null : await readValue(deps, key, knownVersion);
+  const latest = await deps.loadLatest(
+    knownValue === null ? null : knownVersion,
+  );
+  remember(deps, key, latest, pointer, options);
+
+  if (latest.unchanged) {
+    return {
+      item: { ...latest.item, value: knownValue },
+      snapshot: latest.snapshot,
+      cache: "hit",
+    };
+  }
+  return { item: latest.item, snapshot: latest.snapshot, cache: "miss" };
+}

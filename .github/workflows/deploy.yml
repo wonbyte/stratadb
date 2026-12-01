@@ -1,0 +1,71 @@
+# Deploys every push to main:
+#
+#   check  ->  production (after approval)  ->  read-only smoke test
+#
+# There is no staging environment. The gate (which runs the whole test
+# suite inside the real Workers runtime) and the approval step are what
+# stand between a merge and production.
+#
+# One-time setup (see README.md, "Deploying"):
+#   Repository secrets     CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+#   Repository variable    RUNNER (optional; the self-hosted runner label)
+#   Environment "production"  secrets API_TOKEN and ADMIN_TOKEN, variable WORKER_URL,
+#                             and required reviewers for the approval step
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  # Adds a "Run workflow" button, for re-deploying without a new commit.
+  workflow_dispatch:
+
+# One deployment at a time. A deploy that has started is never cancelled.
+# If several pushes arrive while one is running, GitHub keeps only the
+# newest waiting run and cancels the older waiting ones, so intermediate
+# commits may never be deployed on their own: production goes straight to
+# the newest commit, which contains them.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  production:
+    needs: check
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    # With required reviewers on this environment, GitHub pauses here until
+    # someone approves.
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - name: Deploy to production
+        run: scripts/deploy.sh production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+
+      # Liveness, authentication, the shard map, backup status and the
+      # cluster audit. No test data is ever written to production.
+      - name: Smoke test production (read-only)
+        run: node scripts/smoke.mjs --read-only
+        env:
+          SMOKE_URL: ${{ vars.WORKER_URL }}
+          SMOKE_API_TOKEN: ${{ secrets.API_TOKEN }}
+          SMOKE_ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}

@@ -1,0 +1,482 @@
+/**
+ * Copying a slot's data between shards: paged export from the source, paged
+ * import into the target, and the final purge on the source.
+ *
+ * A slot can hold more data than fits in one RPC message, so it is copied
+ * in pages. The Directory drives the loop and persists the cursor after
+ * every page, so a crash resumes where it stopped. Import is an upsert:
+ * receiving the same page twice leaves the same rows, which is what makes
+ * the resume (and any retry) safe.
+ *
+ * The source is frozen (state `exporting`) for the whole copy, so the pages
+ * together are a consistent snapshot even though they are read at different
+ * times.
+ */
+
+import { readSlotMeta, writeSlotMeta, type KvSlotMeta } from "./kv";
+import type { AccountKind } from "./ledger";
+
+/** One version of a key in transit (see kv.ts). A null value is a tombstone. */
+export interface KvRecord {
+  readonly key: string;
+  readonly seq: number;
+  readonly value: string | null;
+  readonly writtenAt: number;
+  readonly supersededSeq: number | null;
+  readonly supersededAt: number | null;
+}
+
+/** The idempotency record of a key-value commit in transit. */
+export interface KvCommitRecord {
+  readonly idempotencyKey: string;
+  readonly fingerprint: string;
+  readonly seq: number;
+  readonly expiresAt: number;
+}
+
+/** An account row in transit. */
+export interface AccountRecord {
+  readonly accountId: string;
+  readonly kind: AccountKind;
+  readonly balance: number;
+  readonly version: number;
+}
+
+/** A ledger entry row in transit. */
+export interface EntryRecord {
+  readonly accountId: string;
+  readonly version: number;
+  readonly transferId: string;
+  readonly counterparty: string;
+  readonly amount: number;
+  readonly balanceAfter: number;
+}
+
+/** A prepared, undecided transfer leg in transit (see holds.ts). */
+export interface HoldRecord {
+  readonly accountId: string;
+  readonly transferId: string;
+  readonly counterparty: string;
+  readonly amount: number;
+  readonly checkAt: number;
+  readonly attempt: number;
+}
+
+/**
+ * Where an export stands. Tables are exported one after another (`phase`);
+ * within a table, rows after (`key`, `version`) in primary-key order.
+ */
+export interface SlotCursor {
+  readonly phase: "meta" | "kv" | "accounts" | "entries" | "holds" | "commits";
+  readonly key: string;
+  readonly version: number;
+}
+
+/** One page of a slot's data. Only one table's array is filled per page. */
+export interface SlotPage {
+  readonly kv: readonly KvRecord[];
+  readonly accounts: readonly AccountRecord[];
+  readonly entries: readonly EntryRecord[];
+  readonly holds: readonly HoldRecord[];
+  readonly commits: readonly KvCommitRecord[];
+  /**
+   * The slot's commit sequence and snapshot floor. Sent on the first page
+   * only; null on all others.
+   */
+  readonly meta: KvSlotMeta | null;
+  /** Cursor for the next page, or null when the slot is fully exported. */
+  readonly next: SlotCursor | null;
+}
+
+/** The cursor of the first page. The empty key sorts before every real key. */
+export const FIRST_SLOT_CURSOR: SlotCursor = {
+  phase: "meta",
+  key: "",
+  version: 0,
+};
+
+/** Most rows in one page. */
+export const EXPORT_PAGE_ROWS = 200;
+
+/**
+ * Approximate byte budget of one page of key-value rows. Values can be 64
+ * KiB each, so a page is cut by size as well as by row count to stay far
+ * below RPC message limits.
+ */
+export const EXPORT_PAGE_BYTES = 512 * 1024;
+
+const EMPTY_PAGE = {
+  kv: [],
+  accounts: [],
+  entries: [],
+  holds: [],
+  commits: [],
+  meta: null,
+};
+
+/**
+ * The starting phase has no rows of its own; it only marks the first page,
+ * which is the one that carries the slot's sequence state (so that versions
+ * keep their meaning on the target, whose next commit continues the same
+ * sequence).
+ */
+function exportMeta(_sql: SqlStorage, _slot: number): SlotPage {
+  return { ...EMPTY_PAGE, next: { phase: "kv", key: "", version: 0 } };
+}
+
+/** Every version of every key: history moves along, so snapshots survive. */
+function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
+  const kv: KvRecord[] = [];
+  let bytes = 0;
+  let exhausted = true;
+  // Iterating lets the loop stop early on the byte budget without loading
+  // the rest. Stopping early is safe: there is no await in this function,
+  // so the cursor is never left open across one.
+  for (const row of sql.exec<{
+    key: string;
+    seq: number;
+    value: string | null;
+    written_at: number;
+    superseded_seq: number | null;
+    superseded_at: number | null;
+  }>(
+    `SELECT key, seq, value, written_at, superseded_seq, superseded_at
+     FROM kv_versions
+     WHERE slot = ? AND (key, seq) > (?, ?)
+     ORDER BY key, seq LIMIT ?`,
+    slot,
+    cursor.key,
+    cursor.version,
+    EXPORT_PAGE_ROWS + 1,
+  )) {
+    if (kv.length === EXPORT_PAGE_ROWS || bytes >= EXPORT_PAGE_BYTES) {
+      exhausted = false;
+      break;
+    }
+    kv.push({
+      key: row.key,
+      seq: row.seq,
+      value: row.value,
+      writtenAt: row.written_at,
+      supersededSeq: row.superseded_seq,
+      supersededAt: row.superseded_at,
+    });
+    // String length undercounts multi-byte text, which is fine for a budget.
+    bytes += row.key.length + (row.value?.length ?? 0);
+  }
+  const last = kv.at(-1);
+  const next: SlotCursor =
+    exhausted || last === undefined
+      ? { phase: "accounts", key: "", version: 0 }
+      : { phase: "kv", key: last.key, version: last.seq };
+  return { ...EMPTY_PAGE, kv, next };
+}
+
+function exportAccounts(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const rows = sql
+    .exec<{
+      account_id: string;
+      kind: string;
+      balance: number;
+      version: number;
+    }>(
+      `SELECT account_id, kind, balance, version FROM accounts
+       WHERE slot = ? AND account_id > ? ORDER BY account_id LIMIT ?`,
+      slot,
+      cursor.key,
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray();
+  const accounts = rows.map((row): AccountRecord => ({
+    accountId: row.account_id,
+    kind: row.kind === "system" ? "system" : "user",
+    balance: row.balance,
+    version: row.version,
+  }));
+  const last = accounts.at(-1);
+  const next: SlotCursor =
+    accounts.length < EXPORT_PAGE_ROWS || last === undefined
+      ? { phase: "entries", key: "", version: 0 }
+      : { phase: "accounts", key: last.accountId, version: 0 };
+  return { ...EMPTY_PAGE, accounts, next };
+}
+
+function exportEntries(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  // Row-value comparison walks the (account_id, version) primary key order.
+  const rows = sql
+    .exec<{
+      account_id: string;
+      version: number;
+      transfer_id: string;
+      counterparty: string;
+      amount: number;
+      balance_after: number;
+    }>(
+      `SELECT account_id, version, transfer_id, counterparty, amount, balance_after
+       FROM entries
+       WHERE slot = ? AND (account_id, version) > (?, ?)
+       ORDER BY account_id, version LIMIT ?`,
+      slot,
+      cursor.key,
+      cursor.version,
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray();
+  const entries = rows.map((row): EntryRecord => ({
+    accountId: row.account_id,
+    version: row.version,
+    transferId: row.transfer_id,
+    counterparty: row.counterparty,
+    amount: row.amount,
+    balanceAfter: row.balance_after,
+  }));
+  const last = entries.at(-1);
+  const next: SlotCursor =
+    entries.length < EXPORT_PAGE_ROWS || last === undefined
+      ? { phase: "holds", key: "", version: 0 }
+      : { phase: "entries", key: last.accountId, version: last.version };
+  return { ...EMPTY_PAGE, entries, next };
+}
+
+/**
+ * Holds travel with their slot: a transfer that was prepared on the source
+ * must still be committable (or abortable) on the target. An account has
+ * few holds at a time, so they are paged by account id only; all holds of
+ * one account always travel in the same page.
+ */
+function exportHolds(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const accountIds = sql
+    .exec<{ account_id: string }>(
+      `SELECT DISTINCT account_id FROM holds
+       WHERE slot = ? AND account_id > ? ORDER BY account_id LIMIT ?`,
+      slot,
+      cursor.key,
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray()
+    .map((row) => row.account_id);
+  const holds = accountIds.flatMap((accountId) =>
+    sql
+      .exec<{
+        transfer_id: string;
+        counterparty: string;
+        amount: number;
+        check_at: number;
+        attempt: number;
+      }>(
+        `SELECT transfer_id, counterparty, amount, check_at, attempt FROM holds
+         WHERE account_id = ? ORDER BY transfer_id`,
+        accountId,
+      )
+      .toArray()
+      .map((row): HoldRecord => ({
+        accountId,
+        transferId: row.transfer_id,
+        counterparty: row.counterparty,
+        amount: row.amount,
+        checkAt: row.check_at,
+        attempt: row.attempt,
+      })),
+  );
+  const last = accountIds.at(-1);
+  const next: SlotCursor =
+    accountIds.length < EXPORT_PAGE_ROWS || last === undefined
+      ? { phase: "commits", key: "", version: 0 }
+      : { phase: "holds", key: last, version: 0 };
+  return { ...EMPTY_PAGE, holds, next };
+}
+
+/** Idempotency records move too: a retried commit must still be a replay. */
+function exportCommits(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const commits = sql
+    .exec<{
+      idempotency_key: string;
+      fingerprint: string;
+      seq: number;
+      expires_at: number;
+    }>(
+      `SELECT idempotency_key, fingerprint, seq, expires_at FROM kv_commits
+       WHERE slot = ? AND idempotency_key > ?
+       ORDER BY idempotency_key LIMIT ?`,
+      slot,
+      cursor.key,
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray()
+    .map((row): KvCommitRecord => ({
+      idempotencyKey: row.idempotency_key,
+      fingerprint: row.fingerprint,
+      seq: row.seq,
+      expiresAt: row.expires_at,
+    }));
+  const last = commits.at(-1);
+  const next: SlotCursor | null =
+    commits.length < EXPORT_PAGE_ROWS || last === undefined
+      ? null
+      : { phase: "commits", key: last.idempotencyKey, version: 0 };
+  return { ...EMPTY_PAGE, commits, next };
+}
+
+/** Reads one page of one table. */
+function exportPhase(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  switch (cursor.phase) {
+    case "meta":
+      return exportMeta(sql, slot);
+    case "kv":
+      return exportKv(sql, slot, cursor);
+    case "accounts":
+      return exportAccounts(sql, slot, cursor);
+    case "entries":
+      return exportEntries(sql, slot, cursor);
+    case "holds":
+      return exportHolds(sql, slot, cursor);
+    case "commits":
+      return exportCommits(sql, slot, cursor);
+  }
+}
+
+function hasRows(page: SlotPage): boolean {
+  return (
+    page.kv.length > 0 ||
+    page.accounts.length > 0 ||
+    page.entries.length > 0 ||
+    page.holds.length > 0 ||
+    page.commits.length > 0
+  );
+}
+
+/**
+ * Reads one page of a slot's data, starting after `cursor`. The caller must
+ * have checked that the slot is in the `exporting` state.
+ *
+ * Tables with nothing (more) to send are skipped within the same call, so
+ * a page always carries rows unless it is the last one. Most slots hold
+ * only some kinds of data, and many are empty; without the skipping, every
+ * slot would cost one round trip per table. The slot's sequence state
+ * rides along on whichever page turns out to be the first.
+ */
+export function exportSlotPage(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const meta = cursor.phase === "meta" ? readSlotMeta(sql, slot) : null;
+  let page = exportPhase(sql, slot, cursor);
+  while (!hasRows(page) && page.next !== null) {
+    page = exportPhase(sql, slot, page.next);
+  }
+  return { ...page, meta };
+}
+
+/**
+ * Writes one page into this shard. Upserts, so applying a page twice is
+ * harmless. The caller must have checked that the slot is `importing` and
+ * must run this inside `transactionSync`.
+ */
+export function importSlotPage(
+  sql: SqlStorage,
+  slot: number,
+  page: SlotPage,
+): void {
+  if (page.meta !== null) {
+    writeSlotMeta(sql, slot, page.meta);
+  }
+  for (const row of page.kv) {
+    sql.exec(
+      `INSERT OR REPLACE INTO kv_versions
+         (key, seq, slot, value, written_at, superseded_seq, superseded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      row.key,
+      row.seq,
+      slot,
+      row.value,
+      row.writtenAt,
+      row.supersededSeq,
+      row.supersededAt,
+    );
+  }
+  for (const row of page.commits) {
+    sql.exec(
+      `INSERT OR REPLACE INTO kv_commits
+         (slot, idempotency_key, fingerprint, seq, expires_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      slot,
+      row.idempotencyKey,
+      row.fingerprint,
+      row.seq,
+      row.expiresAt,
+    );
+  }
+  for (const row of page.accounts) {
+    sql.exec(
+      "INSERT OR REPLACE INTO accounts (account_id, slot, kind, balance, version) VALUES (?, ?, ?, ?, ?)",
+      row.accountId,
+      slot,
+      row.kind,
+      row.balance,
+      row.version,
+    );
+  }
+  for (const row of page.entries) {
+    sql.exec(
+      `INSERT OR REPLACE INTO entries
+         (account_id, version, slot, transfer_id, counterparty, amount, balance_after)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      row.accountId,
+      row.version,
+      slot,
+      row.transferId,
+      row.counterparty,
+      row.amount,
+      row.balanceAfter,
+    );
+  }
+  for (const row of page.holds) {
+    sql.exec(
+      `INSERT OR REPLACE INTO holds
+         (account_id, transfer_id, slot, counterparty, amount, check_at, attempt)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      row.accountId,
+      row.transferId,
+      slot,
+      row.counterparty,
+      row.amount,
+      row.checkAt,
+      row.attempt,
+    );
+  }
+}
+
+/**
+ * Deletes every row of a slot. Used by the source once the target owns the
+ * slot, and by a target before it starts a fresh import. Must run inside
+ * `transactionSync` together with the ownership change it belongs to.
+ */
+export function purgeSlot(sql: SqlStorage, slot: number): void {
+  sql.exec("DELETE FROM kv_versions WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_slots WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_commits WHERE slot = ?", slot);
+  sql.exec("DELETE FROM entries WHERE slot = ?", slot);
+  sql.exec("DELETE FROM holds WHERE slot = ?", slot);
+  sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
+}

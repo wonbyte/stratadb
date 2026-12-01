@@ -1,0 +1,168 @@
+/**
+ * Tracing and metrics for the Worker.
+ *
+ * Tracing
+ *  Every request has a request id that appears in the Worker's log line
+ *  and in the log lines of every Durable Object the request reaches (it is
+ *  passed along with the calls that change data). A transfer additionally
+ *  carries its transfer id through the coordinator and both shards. So a
+ *  request can be followed across objects by filtering the logs on
+ *  `requestId`, and a transaction by `transferId`.
+ *
+ *  For callers that use W3C Trace Context, an incoming `traceparent`
+ *  header is honoured: its trace id is logged as `traceId`, and the
+ *  response carries a `traceparent` naming the Worker's own span.
+ *
+ * Metrics
+ *  One data point per request goes to Workers Analytics Engine. Data
+ *  points are aggregated by a small, fixed set of route names, never by
+ *  key or account, so cardinality stays bounded.
+ */
+
+import { log } from "./log";
+
+/** Identifiers that tie one request's log lines together. */
+export interface Trace {
+  /** 32 hex characters, shared by everything in the same distributed trace. */
+  readonly traceId: string;
+  /** 16 hex characters naming the Worker's part of the trace. */
+  readonly spanId: string;
+}
+
+/** Header defined by W3C Trace Context. */
+export const TRACEPARENT_HEADER = "traceparent";
+
+/** version "00", trace id, parent span id, flags. */
+const TRACEPARENT_PATTERN = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
+/** An all-zero trace id is invalid by the specification. */
+const INVALID_TRACE_ID = "0".repeat(32);
+
+function randomHex(bytes: number): string {
+  return [...crypto.getRandomValues(new Uint8Array(bytes))]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Continues the caller's trace when the request carries a valid
+ * `traceparent`, and starts a new one otherwise.
+ */
+export function traceOf(request: Request): Trace {
+  const incoming = TRACEPARENT_PATTERN.exec(
+    request.headers.get(TRACEPARENT_HEADER) ?? "",
+  )?.[1];
+  return {
+    traceId:
+      incoming !== undefined && incoming !== INVALID_TRACE_ID
+        ? incoming
+        : randomHex(16),
+    spanId: randomHex(8),
+  };
+}
+
+/** Formats the `traceparent` value that names the Worker's span. */
+export function traceparentOf(trace: Trace): string {
+  // "01": sampled. Every request is logged, so every trace is recorded.
+  return `00-${trace.traceId}-${trace.spanId}-01`;
+}
+
+/**
+ * Maps a request path to one of a fixed set of route names, for metrics
+ * and logs. Keys, account ids and shard names never appear in the result:
+ * a metric dimension must not grow with the data.
+ */
+export function routeNameOf(pathname: string): string {
+  if (pathname === "/" || pathname === "/health") {
+    return pathname;
+  }
+  const [, first, second, , fourth] = pathname.split("/");
+  switch (first) {
+    case "kv":
+      return "/kv";
+    case "transactions":
+      return second === "read" || second === "commit"
+        ? `/transactions/${second}`
+        : "other";
+    case "ledger":
+      if (second === "transfers") {
+        return "/ledger/transfers";
+      }
+      if (second === "accounts") {
+        return fourth === "entries"
+          ? "/ledger/accounts/entries"
+          : "/ledger/accounts";
+      }
+      return "other";
+    case "admin":
+      return "/admin";
+    default:
+      return "other";
+  }
+}
+
+/** What is recorded about one finished request. */
+export interface RequestMetric {
+  readonly route: string;
+  readonly method: string;
+  readonly status: number;
+  readonly durationMs: number;
+  /** The `x-stratadb-cache` value of a key-value read, or "". */
+  readonly cache: string;
+}
+
+/**
+ * Writes one data point to the `stratadb_requests` dataset.
+ *
+ *   index1   route
+ *   blob1    route          blob2  method      blob3  status
+ *   blob4    status class ("2xx", "4xx", ...)   blob5  cache status
+ *   double1  duration in milliseconds
+ *
+ * Never throws: losing a metric must not fail the request it describes.
+ */
+export function recordRequest(
+  env: Cloudflare.Env,
+  metric: RequestMetric,
+): void {
+  try {
+    env.METRICS.writeDataPoint({
+      indexes: [metric.route],
+      blobs: [
+        metric.route,
+        metric.method,
+        String(metric.status),
+        `${Math.floor(metric.status / 100)}xx`,
+        metric.cache,
+      ],
+      doubles: [metric.durationMs],
+    });
+  } catch (error) {
+    log("warn", "metric not recorded", { error: String(error) });
+  }
+}
+
+/**
+ * Writes one data point for a finished cross-shard transfer.
+ *
+ *   index1   "transfer"
+ *   blob1    "transfer"     blob2  outcome ("committed" or "aborted")
+ *   blob3    failure code, or ""
+ *   double1  recovery attempts the transfer needed (0 when it ran straight
+ *            through)
+ */
+export function recordTransfer(
+  env: Cloudflare.Env,
+  outcome: "committed" | "aborted",
+  failureCode: string,
+  recoveryAttempts: number,
+): void {
+  try {
+    env.METRICS.writeDataPoint({
+      indexes: ["transfer"],
+      blobs: ["transfer", outcome, failureCode],
+      doubles: [recoveryAttempts],
+    });
+  } catch (error) {
+    log("warn", "metric not recorded", { error: String(error) });
+  }
+}

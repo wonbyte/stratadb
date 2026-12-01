@@ -1,0 +1,217 @@
+/**
+ * The cluster-wide invariant checker.
+ *
+ * Each shard can check itself (see `auditLedger`), but the properties that
+ * matter most span shards:
+ *
+ *  - Money is conserved: all balances, on all shards, sum to zero.
+ *  - Every transfer is whole: exactly one debit and one credit, which
+ *    cancel out, wherever the two accounts live (the "deep" check).
+ *  - A slot has at most one owner, and when no move is in progress exactly
+ *    the owner the shard map names.
+ *
+ * The checker only reads. It looks at shards one after another, not at one
+ * instant, so on a busy cluster a transfer may be caught between its two
+ * legs; the report says how many holds were pending so that an operator
+ * can tell "in flight" from "broken". On a quiet cluster every check is
+ * exact.
+ */
+
+import { DIRECTORY_NAME, type DirectoryStatus } from "./directory";
+import type { EntryLeg, EntryLegPage, LedgerAudit } from "./ledger";
+import { SLOT_COUNT } from "./partition";
+import { withRetry } from "./retry";
+import { slotsByShard } from "./shard-map";
+import type { SlotRecord } from "./slots";
+
+/** The audit of one shard. */
+export interface ShardAudit {
+  readonly shard: string;
+  readonly ledger: LedgerAudit;
+  /** How many slots this shard has in each state. */
+  readonly slots: Readonly<Record<SlotRecord["state"], number>>;
+}
+
+/** The audit of the whole cluster. */
+export interface ClusterAudit {
+  readonly mapVersion: number;
+  readonly movesInProgress: number;
+  readonly shards: readonly ShardAudit[];
+  /** Sum of all balances on all shards. Zero when money is conserved. */
+  readonly balanceSum: number;
+  /** Prepared transfer legs awaiting a decision, cluster-wide. */
+  readonly pendingHolds: number;
+  /** Slots that two or more shards claim to own. Must always be empty. */
+  readonly doublyOwnedSlots: readonly number[];
+  /**
+   * Slots that are not being moved and whose map owner does not have them
+   * in the `owned` state. Must be empty.
+   */
+  readonly misplacedSlots: readonly number[];
+  /**
+   * Transfers without exactly one debit and one credit that cancel out.
+   * Null when the deep check was not requested. Non-empty only while a
+   * cross-shard transfer is between its two commits (see `pendingHolds`),
+   * or if something is wrong.
+   */
+  readonly unpairedTransfers: readonly string[] | null;
+  /** True when the deep check stopped at {@link MAX_AUDIT_LEGS}. */
+  readonly truncated: boolean;
+  /** True when every check that was run passed. */
+  readonly consistent: boolean;
+}
+
+/**
+ * Most entry legs the deep check reads before giving up. Bounds the memory
+ * and time of one audit request; a ledger larger than this needs an
+ * offline audit from the R2 backups instead.
+ */
+export const MAX_AUDIT_LEGS = 200_000;
+
+/** Most unpaired transfer ids listed in a report. */
+const MAX_REPORTED_TRANSFERS = 100;
+
+function countStates(
+  records: readonly SlotRecord[],
+): Record<SlotRecord["state"], number> {
+  const counts = { owned: 0, exporting: 0, importing: 0, released: 0 };
+  for (const record of records) {
+    counts[record.state] += 1;
+  }
+  return counts;
+}
+
+/** Separates the parts of a pair key; cannot occur in an id. */
+const PAIR_SEPARATOR = " ";
+
+/**
+ * Identifies one transfer for the pairing check: its id together with its
+ * two accounts. A transfer id only has to be unique per account (see
+ * ledger.ts), so the same id may legitimately name two transfers between
+ * unrelated accounts; grouping by id alone would report both as broken.
+ */
+function pairKey(leg: EntryLeg): string {
+  const [first, second] = [leg.accountId, leg.counterparty].sort();
+  return [leg.transferId, first, second].join(PAIR_SEPARATOR);
+}
+
+/**
+ * Sums every transfer's legs across the given shards.
+ * @returns the ids of transfers that are not one debit plus one credit
+ *   summing to zero, and whether the scan was cut short.
+ */
+async function findUnpairedTransfers(
+  env: Cloudflare.Env,
+  shardNames: readonly string[],
+): Promise<{ unpaired: string[]; truncated: boolean }> {
+  const totals = new Map<string, { sum: number; legs: number }>();
+  let read = 0;
+  for (const name of shardNames) {
+    let after: EntryLegPage["next"] = null;
+    do {
+      const cursor = after;
+      const page: EntryLegPage = await withRetry(() =>
+        env.SHARD.getByName(name).listEntryLegs(cursor),
+      );
+      for (const leg of page.legs) {
+        const key = pairKey(leg);
+        const total = totals.get(key) ?? { sum: 0, legs: 0 };
+        totals.set(key, {
+          sum: total.sum + leg.amount,
+          legs: total.legs + 1,
+        });
+      }
+      read += page.legs.length;
+      after = page.next;
+    } while (after !== null && read < MAX_AUDIT_LEGS);
+    if (read >= MAX_AUDIT_LEGS) {
+      // Totals are incomplete, so nothing can be concluded from them.
+      return { unpaired: [], truncated: true };
+    }
+  }
+  const unpaired = [...totals]
+    .filter(([, total]) => total.legs !== 2 || total.sum !== 0)
+    .map(([key]) => key.slice(0, key.indexOf(PAIR_SEPARATOR)));
+  return { unpaired, truncated: false };
+}
+
+/**
+ * Audits every shard named in the shard map, and optionally every
+ * transfer.
+ */
+export async function auditCluster(
+  env: Cloudflare.Env,
+  deep: boolean,
+): Promise<ClusterAudit> {
+  const directory: DirectoryStatus = await withRetry(() =>
+    env.DIRECTORY.getByName(DIRECTORY_NAME).status(),
+  );
+  const { map, moves } = directory;
+  // Shards in the map, plus both ends of every move in progress.
+  const shardNames = [
+    ...new Set([
+      ...slotsByShard(map).keys(),
+      ...moves.flatMap((move) => [move.from, move.to]),
+    ]),
+  ].sort();
+
+  const owners = new Array<string[]>(SLOT_COUNT);
+  const shards: ShardAudit[] = [];
+  for (const name of shardNames) {
+    const [ledger, records] = await Promise.all([
+      withRetry(() => env.SHARD.getByName(name).auditLedger()),
+      withRetry(() => env.SHARD.getByName(name).listSlots()),
+    ]);
+    shards.push({ shard: name, ledger, slots: countStates(records) });
+    for (const record of records) {
+      if (record.state === "owned") {
+        (owners[record.slot] ??= []).push(name);
+      }
+    }
+  }
+
+  const moving = new Set(moves.map((move) => move.slot));
+  const doublyOwnedSlots: number[] = [];
+  const misplacedSlots: number[] = [];
+  map.slots.forEach((mapOwner, slot) => {
+    const claimed = owners[slot] ?? [];
+    if (claimed.length > 1) {
+      doublyOwnedSlots.push(slot);
+    } else if (!moving.has(slot) && claimed[0] !== mapOwner) {
+      misplacedSlots.push(slot);
+    }
+  });
+
+  const balanceSum = shards.reduce(
+    (sum, shard) => sum + shard.ledger.balanceSum,
+    0,
+  );
+  const pendingHolds = shards.reduce(
+    (sum, shard) => sum + shard.ledger.pendingHolds,
+    0,
+  );
+  const pairing = deep ? await findUnpairedTransfers(env, shardNames) : null;
+
+  const consistent =
+    shards.every((shard) => shard.ledger.consistent) &&
+    balanceSum === 0 &&
+    doublyOwnedSlots.length === 0 &&
+    misplacedSlots.length === 0 &&
+    (pairing === null || (!pairing.truncated && pairing.unpaired.length === 0));
+
+  return {
+    mapVersion: map.version,
+    movesInProgress: moves.length,
+    shards,
+    balanceSum,
+    pendingHolds,
+    doublyOwnedSlots,
+    misplacedSlots,
+    unpairedTransfers:
+      pairing === null
+        ? null
+        : pairing.unpaired.slice(0, MAX_REPORTED_TRANSFERS),
+    truncated: pairing?.truncated ?? false,
+    consistent,
+  };
+}
