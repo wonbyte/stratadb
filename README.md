@@ -65,14 +65,14 @@ flowchart TB
     subgraph edge["Edge: every location"]
         direction LR
         cache[("Cache API<br/>immutable versions")]
-        worker["<b>Worker</b><br/>auth &middot; rate limit &middot; tracing<br/>router &middot; read cache"]
+        worker["<b>Worker</b><br/>auth #middot; rate limit #middot; tracing<br/>router #middot; read cache"]
         kv[("Workers KV<br/>shard map hint<br/>runtime config")]
     end
 
     subgraph dos["Durable Objects (SQLite)"]
         direction LR
         directory["<b>Directory</b><br/>authoritative shard map<br/>slot-move state machine"]
-        shards["<b>Shard 0..N</b><br/>KV (MVCC) &middot; ledger &middot; holds<br/>slot ownership &middot; change log"]
+        shards["<b>Shard 0..N</b><br/>KV (MVCC) #middot; ledger #middot; holds<br/>slot ownership #middot; change log"]
         coord["<b>Coordinator</b><br/>one per transfer id<br/>two-phase commit"]
     end
 
@@ -185,9 +185,9 @@ flowchart LR
     k1["{order:42}:header"] --> h
     k2["{order:42}:lines"] --> h
     k3["user:7"] --> h2
-    h["FNV-1a(&quot;order:42&quot;)<br/>mod 256"] --> s117["slot 117"]
-    h2["FNV-1a(&quot;user:7&quot;)<br/>mod 256"] --> s9["slot 9"]
-    s117 --> m["shard map v12<br/>0-63 &rarr; shard-0<br/>64-127 &rarr; shard-1<br/>..."]
+    h["FNV-1a(#quot;order:42#quot;)<br/>mod 256"] --> s117["slot 117"]
+    h2["FNV-1a(#quot;user:7#quot;)<br/>mod 256"] --> s9["slot 9"]
+    s117 --> m["shard map v12<br/>0-63 #rarr; shard-0<br/>64-127 #rarr; shard-1<br/>..."]
     s9 --> m
     m --> sh1[("shard-1")]
     m --> sh0[("shard-0")]
@@ -387,8 +387,8 @@ flowchart LR
         tx --> data[("tables")]
         tx -- "trigger, same transaction" --> log[("changelog<br/>LSN 1, 2, 3, ...")]
     end
-    log -- "alarm, ~1 s after a write" --> seg["R2: log segments<br/>shards/&lt;shard&gt;/log/"]
-    data -- "every 50,000 changes<br/>(at least an hour apart)" --> snapdir["R2: snapshots<br/>shards/&lt;shard&gt;/snapshots/&lt;lsn&gt;-&lt;uuid&gt;/"]
+    log -- "alarm, ~1 s after a write" --> seg["R2: log segments<br/>shards/#lt;shard#gt;/log/"]
+    data -- "every 50,000 changes<br/>(at least an hour apart)" --> snapdir["R2: snapshots<br/>shards/#lt;shard#gt;/snapshots/#lt;lsn#gt;-#lt;uuid#gt;/"]
     seg --> restore["restore into a NEW shard<br/>newest snapshot before target<br/>+ replay log, check no LSN gaps"]
     snapdir --> restore
     restore --> digest["compare digests,<br/>then decide"]
