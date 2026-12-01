@@ -1,98 +1,477 @@
-# stratadb
+<h1 align="center">stratadb</h1>
 
-A sharded, transactional, distributed key-value and ledger database on
-Cloudflare (Workers, SQLite Durable Objects, KV, Cache API, R2).
+<p align="center">
+  <b>A sharded, transactional key-value and ledger database built entirely on Cloudflare's developer platform.</b><br>
+  Workers &middot; SQLite-backed Durable Objects &middot; Workers KV &middot; Cache API &middot; R2 &middot; Analytics Engine
+</p>
 
-## Status
+<p align="center">
+  <a href="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml"><img alt="Deploy" src="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml/badge.svg"></a>
+  <img alt="TypeScript strict" src="https://img.shields.io/badge/TypeScript-strict-3178c6">
+  <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20dependencies-0-success">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-500%2B%20in%20workerd-brightgreen">
+</p>
 
-| Step | Scope                                                            | State |
-| ---- | ---------------------------------------------------------------- | ----- |
-| 1-2  | Worker, one SQLite shard, key-value API                          | done  |
-| 3    | Double-entry ledger, idempotency, migrations                     | done  |
-| 4    | CI/CD, authentication, production environment                    | done  |
-| 5    | Sharding, shard map, rebalancing                                 | done  |
-| 6    | Cross-shard transactions (two-phase commit)                      | done  |
-| 7    | Versions, conditional writes, transactions, MVCC                 | done  |
-| 8    | Cached read path, read-your-writes, runtime config               | done  |
-| 9    | Change log and snapshots in R2, restore, PITR                    | done  |
-| 10   | Fault injection, invariant and linearizability checks, load test | done  |
-| 11   | Tracing, metrics, rate limiting, runbook                         | done  |
+---
 
-Operating instructions are in [docs/runbook.md](docs/runbook.md), which
-also lists what could only be verified locally and still needs to be
-confirmed on the first production deploy.
+stratadb turns a fleet of SQLite Durable Objects into **one logical
+database** with the guarantees you would expect from a serious datastore:
 
-## Develop
+- **Strongly consistent key-value storage** with versions, compare-and-set,
+  multi-key ACID transactions and snapshot reads (MVCC).
+- **A double-entry ledger** whose money is conserved across shards, with
+  **cross-shard transfers by two-phase commit** that survive crashes at
+  every step.
+- **Online resharding**: 256 hash slots move between shards one at a time
+  while traffic keeps flowing, and a key is never writable in two places.
+- **A cached read path** that is never stale unless you ask for it, with
+  read-your-writes tokens.
+- **Continuous backup to R2** (a gap-free change log plus snapshots) and
+  restore to any LSN or point in time.
+- **Exactly-once effects**: every write and transfer carries an idempotency
+  key stored in the same transaction as the effect.
 
-Requires Node.js 22.12 or newer (CI uses the version in `.nvmrc`).
+Everything runs on the edge with **no servers, no containers and no runtime
+dependencies**: the whole database is TypeScript on Workers, and every
+test runs inside the real `workerd` runtime.
 
-```sh
-npm ci
-npm run check                    # types, formatting and the full test suite
-cp .dev.vars.example .dev.vars   # local API token, ignored by git
-npm run dev                      # local Worker on http://localhost:8787
+## Contents
+
+- [Architecture at a glance](#architecture-at-a-glance)
+- [Quickstart](#quickstart)
+- [How it works](#how-it-works)
+  - [Routing: keys, slots and the shard map](#routing-keys-slots-and-the-shard-map)
+  - [Online resharding](#online-resharding)
+  - [Versions, MVCC and transactions](#versions-mvcc-and-transactions)
+  - [The cached read path](#the-cached-read-path)
+  - [Cross-shard transfers: two-phase commit](#cross-shard-transfers-two-phase-commit)
+  - [Backup, restore and point-in-time recovery](#backup-restore-and-point-in-time-recovery)
+- [Guarantees](#guarantees)
+- [Design decisions](#design-decisions)
+- [How it is verified](#how-it-is-verified)
+- [API reference](#api-reference)
+- [Observability and limits](#observability-and-limits)
+- [Develop](#develop)
+- [Deploying](#deploying)
+- [Code layout](#code-layout)
+- [Roadmap](#roadmap)
+
+## Architecture at a glance
+
+```mermaid
+flowchart TB
+    client(["Client"])
+
+    subgraph edge["Edge: every location"]
+        direction LR
+        cache[("Cache API<br/>immutable versions")]
+        worker["<b>Worker</b><br/>auth &middot; rate limit &middot; tracing<br/>router &middot; read cache"]
+        kv[("Workers KV<br/>shard map hint<br/>runtime config")]
+    end
+
+    subgraph dos["Durable Objects (SQLite)"]
+        direction LR
+        directory["<b>Directory</b><br/>authoritative shard map<br/>slot-move state machine"]
+        shards["<b>Shard 0..N</b><br/>KV (MVCC) &middot; ledger &middot; holds<br/>slot ownership &middot; change log"]
+        coord["<b>Coordinator</b><br/>one per transfer id<br/>two-phase commit"]
+    end
+
+    subgraph store["Storage and telemetry"]
+        direction LR
+        r2[("R2<br/>change log + snapshots")]
+        ae[("Analytics Engine<br/>per-request metrics")]
+    end
+
+    client -- "HTTPS + bearer token" --> worker
+    worker <--> cache
+    worker -. "hint, may be stale" .-> kv
+    worker -- "map on a miss" --> directory
+    worker -- "RPC by slot" --> shards
+    worker -- "cross-shard transfer" --> coord
+    directory -- "move slots" --> shards
+    coord -- "prepare / commit / abort" --> shards
+    directory -. "publish" .-> kv
+    shards -- "ship log + snapshots" --> r2
+    worker -. "metrics" .-> ae
 ```
 
-Dependency install scripts are approved per package and version in
-`package.json` (`allowScripts`). After a dependency bump, run
-`npm install-scripts ls` and approve `esbuild` and `workerd` again if listed.
+| Component       | Platform primitive    | Role                                                                                        |
+| --------------- | --------------------- | ------------------------------------------------------------------------------------------- |
+| **Worker**      | Workers               | Stateless front door: authenticates, rate-limits, routes by slot, serves cached reads       |
+| **Shard**       | SQLite Durable Object | Owns a set of slots; stores versioned keys, ledger accounts, 2PC holds and its change log   |
+| **Directory**   | SQLite Durable Object | The single authority for the shard map; drives slot moves through a persisted state machine |
+| **Coordinator** | SQLite Durable Object | One instance per cross-shard transfer id; runs and recovers two-phase commit                |
+| Shard map hint  | Workers KV            | Globally replicated copy of the map, used only as a routing hint                            |
+| Runtime config  | Workers KV            | Feature flags (cache, read-only, rate limit) changeable without a deploy                    |
+| Read cache      | Cache API             | Per-location cache of immutable `(key, version)` values                                     |
+| Backups         | R2                    | Change log segments and snapshots for restore and point-in-time recovery                    |
+| Metrics         | Analytics Engine      | One data point per request and per cross-shard transfer                                     |
 
-`npm run check` is the gate: it must pass before every commit. After changing
-`wrangler.jsonc`, run `npm run types` to regenerate
-`worker-configuration.d.ts` (never edit that file by hand).
+## Quickstart
 
-## Deploying
+```bash
+npm ci
+cp .dev.vars.example .dev.vars   # local tokens, ignored by git
+npm run dev                      # http://localhost:8787
+```
 
-There is one deployed environment, `production`: the Worker
-`stratadb-production`, with its own Durable Object data, KV namespaces and
-R2 bucket. (The top level of `wrangler.jsonc` is only for local development
-and tests.)
+```bash
+export URL=http://localhost:8787 TOKEN=local-dev-token
+```
 
-Every push to `main` runs `.github/workflows/deploy.yml`:
+**Key-value with compare-and-set.** Every value has a version, returned as
+an `ETag`. Write back with `If-Match` and a concurrent update can never be
+lost:
 
-1. **check**: the gate (`npm run check`).
-2. **production**: waits for approval, deploys, then a read-only smoke test
-   (`scripts/smoke.mjs --read-only`).
+```bash
+curl -i -X PUT "$URL/kv/user:42" -H "Authorization: Bearer $TOKEN" -d 'Ada'
+# HTTP/1.1 201 Created
+# etag: "1"          (versions are per-slot commit numbers)
 
-Pull requests run the gate only (`.github/workflows/ci.yml`). Pull
-requests from forks always run on a GitHub-hosted runner, never on ember,
-whose runners also carry the production deploy's secrets.
+curl -i -X PUT "$URL/kv/user:42" -H "Authorization: Bearer $TOKEN" \
+  -H 'If-Match: "1"' -d 'Ada Lovelace'
+# HTTP/1.1 200 OK      (the same request again would now get 412)
+```
 
-There is no staging environment, so nothing exercises a new version on
-Cloudflare before production gets it. The gate runs the whole test suite
-inside the real Workers runtime, and the approval step is the last check.
+**A multi-key ACID transaction.** Keys that share a `{hash tag}` live in the
+same slot, so they can be read at one snapshot and committed atomically:
 
-### One-time setup
+```bash
+curl -s -X POST "$URL/transactions/read" -H "Authorization: Bearer $TOKEN" \
+  -d '{"keys":["{order:7}:status","{order:7}:total"]}'
 
-In the repository's **Settings**:
+curl -s -X POST "$URL/transactions/commit" -H "Authorization: Bearer $TOKEN" \
+  -H 'Idempotency-Key: order-7-paid' \
+  -d '{"reads":[{"key":"{order:7}:status","version":null}],
+       "writes":[{"key":"{order:7}:status","value":"paid"},
+                 {"key":"{order:7}:total","value":"4200"}]}'
+```
 
-| Where                              | Name                    | Value                                                 |
-| ---------------------------------- | ----------------------- | ----------------------------------------------------- |
-| Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template     |
-| Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                             |
-| Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)           |
-| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)             |
-| Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators)    |
-| Environment `production`, variable | `WORKER_URL`            | `https://stratadb-production.<subdomain>.workers.dev` |
+**Move money.** Accounts may live on different shards. The transfer is
+applied exactly once, however often it is retried:
 
-Add yourself as a **required reviewer** on the `production` environment to
-get the approval step. The deploy uploads both tokens to the Worker, so the
-GitHub environment secrets are the single source of truth: to rotate one,
-change its secret and re-run the Deploy workflow. The deploy refuses to run
-if either is missing or if they are the same.
+```bash
+curl -s -X PUT "$URL/ledger/accounts/bank"  -H "Authorization: Bearer $TOKEN" -d '{"kind":"system"}'
+curl -s -X PUT "$URL/ledger/accounts/alice" -H "Authorization: Bearer $TOKEN" -d '{"kind":"user"}'
 
-### Rules
+curl -s -X POST "$URL/ledger/transfers" -H "Authorization: Bearer $TOKEN" \
+  -H 'Idempotency-Key: deposit-0001' \
+  -d '{"fromAccount":"bank","toAccount":"alice","amount":10000}'
 
-- Always deploy with `wrangler deploy` (the workflow does). The configuration
-  declares Durable Object classes in `exports`, so `wrangler versions upload`
-  and gradual rollouts are rejected by Cloudflare.
-- A rollback cannot cross a deploy that changed the `exports` block. Treat
-  such deploys as one-way and ship them on their own.
-- Schema and RPC changes must work with the previous code version (expand
-  first, contract in a later deploy), because a rollback runs old code
-  against new data.
+curl -s "$URL/ledger/accounts/alice" -H "Authorization: Bearer $TOKEN"
+# {"accountId":"alice","kind":"user","balance":10000,"version":1}
+```
 
-## API
+**Operate the cluster** with the separate admin token:
+
+```bash
+export ADMIN=local-admin-token
+curl -s -X POST "$URL/admin/rebalance" -H "Authorization: Bearer $ADMIN" -d '{"shardCount":8}'
+curl -s "$URL/admin/audit?deep=true"   -H "Authorization: Bearer $ADMIN"
+```
+
+## How it works
+
+### Routing: keys, slots and the shard map
+
+Every key and account id hashes (FNV-1a) to one of **256 fixed slots**. A
+**shard map** assigns each slot to a shard and carries a version number.
+Keys with the same `{tag}` hash only the tag, so they always share a slot
+(the convention Redis Cluster calls hash tags). That is what lets an
+application keep related keys together for transactions.
+
+```mermaid
+flowchart LR
+    k1["{order:42}:header"] --> h
+    k2["{order:42}:lines"] --> h
+    k3["user:7"] --> h2
+    h["FNV-1a(&quot;order:42&quot;)<br/>mod 256"] --> s117["slot 117"]
+    h2["FNV-1a(&quot;user:7&quot;)<br/>mod 256"] --> s9["slot 9"]
+    s117 --> m["shard map v12<br/>0-63 &rarr; shard-0<br/>64-127 &rarr; shard-1<br/>..."]
+    s9 --> m
+    m --> sh1[("shard-1")]
+    m --> sh0[("shard-0")]
+```
+
+The map has one writer and many readers:
+
+- the **Directory** Durable Object holds the authoritative copy and is the
+  only place it changes;
+- a copy is published to **Workers KV** as a routing hint for every
+  location. KV is eventually consistent, so that copy may be old;
+- every **shard** durably records which slots it owns and refuses requests
+  for any other slot.
+
+A stale hint therefore costs a retry, never a wrong answer:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant KV as Workers KV
+    participant S1 as shard-1 (old owner)
+    participant D as Directory
+    participant S2 as shard-2 (new owner)
+
+    W->>KV: shard map (cached hint, v11)
+    W->>S1: get("user:7") for slot 9 @ v11
+    S1-->>W: stale_map (slot 9 no longer owned here)
+    W->>D: authoritative map (concurrent misses share one read)
+    D-->>W: map v12: slot 9 to shard-2
+    W->>S2: get("user:7") for slot 9 @ v12
+    S2-->>W: value, version, snapshot
+```
+
+### Online resharding
+
+`POST /admin/rebalance` plans an even spread over the new shard count, and
+the Directory moves **one slot at a time** through a persisted state
+machine. The source stops serving before the target starts, so a key is
+never writable on two shards. A slot is frozen only while its last page is
+copied (normally well under a second). Requests for it wait briefly and
+otherwise get `503` with `Retry-After`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Directory
+    participant S as Source shard
+    participant T as Target shard
+    participant KV as Workers KV
+
+    D->>D: persist move (slot 9: shard-1 to shard-2)
+    D->>S: freeze slot 9 (owned to exporting)
+    loop page by page
+        D->>S: export page after cursor
+        S-->>D: rows (kv versions, accounts, entries, holds)
+        D->>T: import page (slot 9 importing)
+    end
+    D->>D: commit map v12 (one SQLite transaction)
+    D->>T: activate slot 9 (importing to owned)
+    D->>S: release slot 9 (exporting to released), purge rows
+    D-)KV: publish map v12 (best effort, throttled)
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> owned: initial map
+    owned --> exporting: freeze (source)
+    exporting --> released: map committed, purge
+    released --> importing: chosen as a target again
+    [*] --> importing: chosen as target
+    importing --> owned: activate (target)
+```
+
+Every step is persisted before it is acted on and is idempotent. If the
+Directory crashes or is evicted mid-move, its alarm resumes the move from
+the last durable step.
+
+### Versions, MVCC and transactions
+
+Each shard keeps **every version** of a key for five minutes, numbered by a
+per-slot commit sequence. That one design gives several features:
+
+| Feature                | How it falls out of versioned storage                                              |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| `ETag` / `If-Match`    | The version is the ETag; a conditional write compares it inside the transaction    |
+| `If-None-Match: *`     | "Create only": the condition is "no live version"                                  |
+| Snapshot reads         | `?snapshot=n` reads the newest version at or below `n`                             |
+| Multi-key transactions | Optimistic: validate the read set's versions, then apply every write in one commit |
+| Read-your-writes       | Responses carry the snapshot they saw; clients send it back as a minimum           |
+| Immutable cache keys   | `(key, version)` never changes meaning, so it can be cached forever                |
+
+Transactions are **optimistic and serializable within a slot**. The client
+lists every key it read with the version it saw (`null` for "absent"). The
+shard re-checks them inside a single SQLite transaction and either applies
+all writes or answers `409`. Listing reads, not only writes, prevents
+write skew.
+
+### The cached read path
+
+Values are cached under **immutable `(key, version)` entries**, plus a small
+pointer entry for the latest version. A normal read asks the shard only for
+the current _version_ (cheap) and takes the value from the cache, so it is
+exactly as fresh as an uncached read. A client that prefers latency can opt
+into bounded staleness.
+
+```mermaid
+flowchart TD
+    r["GET /kv/key"] --> snap{"?snapshot=n<br/>or cache off?"}
+    snap -- yes --> bypass["read the shard<br/><code>x-stratadb-cache: bypass</code>"]
+    snap -- no --> stale{"Cache-Control:<br/>max-stale=s?"}
+    stale -- "yes, pointer fresh enough<br/>and at or above min-snapshot" --> st["serve from cache only<br/><code>stale</code>"]
+    stale -- no --> ver["ask the shard for<br/>the current version"]
+    ver --> hit{"(key, version)<br/>in cache?"}
+    hit -- yes --> h["value from cache<br/><code>hit</code>"]
+    hit -- no --> m["value from shard,<br/>cache it in the background<br/><code>miss</code>"]
+```
+
+Ledger balances never touch the cache. Cache writes run in `waitUntil`
+after the response, so a cache failure can never fail a request.
+
+### Cross-shard transfers: two-phase commit
+
+A transfer between two accounts on the **same shard** is one local SQLite
+transaction. Across shards, a **Coordinator** Durable Object, one per
+transfer id, runs two-phase commit with durable **holds**:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant W as Worker
+    participant X as Coordinator (per transfer id)
+    participant A as Shard of "from"
+    participant B as Shard of "to"
+
+    C->>W: POST /ledger/transfers (Idempotency-Key: t-1)
+    W->>X: transfer(t-1, from, to, amount)
+    X->>X: persist begin (attempt n, state preparing)
+    par prepare both legs
+        X->>A: prepare debit leg (hold funds)
+        X->>B: prepare credit leg (hold capacity)
+    end
+    A-->>X: yes
+    B-->>X: yes
+    X->>X: persist decision: committing (compare-and-set on attempt)
+    par finish both legs
+        X->>A: commit leg (hold to ledger entry)
+        X->>B: commit leg (hold to ledger entry)
+    end
+    X->>X: persist committed
+    X-->>W: transfer
+    W-->>C: 201 Created
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> preparing
+    preparing --> committing: both legs voted yes
+    preparing --> aborting: a leg voted no, or timed out
+    committing --> committed: both legs applied
+    aborting --> aborted: both holds dropped
+    aborted --> preparing: same id retried (new attempt)
+    committed --> [*]
+```
+
+What makes it safe:
+
+- **Holds reserve the money.** Held debits count as spent and held credits
+  count toward caps, so a prepared leg can always be committed later.
+- **The decision is recorded exactly once**, in the coordinator's SQLite,
+  before any participant hears it.
+- **Attempt numbers fence stale work.** A retried transfer id gets a new
+  attempt. A hold from an aborted attempt can never be committed by a later
+  one, and a leg commits only if counterparty, amount and attempt all
+  match.
+- **Two independent recovery paths.** The coordinator's alarm repeats the
+  outstanding step until the transfer is over. Each shard's alarm also asks
+  the coordinator about any hold that has waited too long. A decided
+  transfer is never abandoned.
+- **Resharding-safe.** Participants are addressed by account through the
+  stale-map-aware router, and holds move with their slot.
+
+### Backup, restore and point-in-time recovery
+
+Every shard keeps a **change log** written by SQLite triggers in the same
+transaction as each change. Nothing can change data without being logged,
+and a rolled-back transaction leaves no record. Records carry a gap-free
+log sequence number (LSN).
+
+```mermaid
+flowchart LR
+    subgraph shard["Shard Durable Object"]
+        w["write"] --> tx["SQLite transaction"]
+        tx --> data[("tables")]
+        tx -- "trigger, same transaction" --> log[("changelog<br/>LSN 1, 2, 3, ...")]
+    end
+    log -- "alarm, ~1 s after a write" --> seg["R2: log segments<br/>shards/&lt;shard&gt;/log/"]
+    data -- "every 50,000 changes<br/>(at least an hour apart)" --> snapdir["R2: snapshots<br/>shards/&lt;shard&gt;/snapshots/&lt;lsn&gt;-&lt;uuid&gt;/"]
+    seg --> restore["restore into a NEW shard<br/>newest snapshot before target<br/>+ replay log, check no LSN gaps"]
+    snapdir --> restore
+    restore --> digest["compare digests,<br/>then decide"]
+```
+
+Snapshots are taken while writes continue ("fuzzy"). Replaying full-row
+log records on top makes the result exact. A restore can target any LSN or
+wall-clock time and always goes into a **new, empty shard**: it never
+touches the source. You verify it by comparing data digests before acting
+on it.
+
+## Guarantees
+
+| Property             | Guarantee                                                                                          |
+| -------------------- | -------------------------------------------------------------------------------------------------- |
+| Single-key ops       | Linearizable (each slot is served by exactly one single-threaded Durable Object)                   |
+| Multi-key            | Serializable, atomic transactions within a slot (`{hash tag}`), validated read sets                |
+| Snapshot reads       | Consistent point-in-time view of a slot for 5 minutes after the snapshot                           |
+| Cached reads         | Never stale by default; bounded staleness only with `max-stale`; read-your-writes via min-snapshot |
+| Writes and transfers | Applied at most once; idempotency keys stored in the same transaction as the effect                |
+| Money                | Conserved: the sum of all balances across all shards is always zero                                |
+| Ownership            | A slot is writable on at most one shard at any moment, including during resharding                 |
+| Durability           | Acknowledged writes are durable in Durable Object storage; shipped to R2 within about a second     |
+| Authentication       | Every route except `/health` needs a token; API and admin tokens are separate and non-overlapping  |
+
+## Design decisions
+
+| Problem                                 | Decision                                                     | Why                                                                                                    |
+| --------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| How to partition                        | 256 fixed slots, not consistent hashing                      | Moves are explicit and small, ownership is checkable per slot, hash tags give co-location              |
+| Where the shard map lives               | Authority in a Durable Object, hint in KV                    | KV is fast everywhere but eventually consistent; shards enforce ownership, so a stale hint is harmless |
+| How to avoid split brain during a move  | Source freezes and stops serving before the target activates | Briefly unavailable beats briefly inconsistent; the freeze covers only the last page                   |
+| How to make retries safe                | Idempotency key in the same SQLite transaction as the effect | There is no window where the effect exists without its record, or the reverse                          |
+| How to do cross-shard atomicity         | 2PC with durable holds and attempt fencing                   | Holds make "yes" binding; attempts stop a leftover hold from an old attempt being committed            |
+| How to cache without serving stale data | Cache immutable `(key, version)`; confirm the version        | Invalidation becomes unnecessary: a cached entry is never wrong, only possibly not the newest          |
+| How to capture every change for backup  | SQLite triggers write the change log                         | Application code cannot forget to log; rolled-back work leaves no trace                                |
+| How to restore safely                   | Always into a new shard, verified by digest                  | An in-place rewind would break slot ownership, the R2 log and the cache                                |
+| How to roll out schema changes          | Numbered, forward-only migrations; expand then contract      | A rollback runs old code on new data, so every schema must work with the previous version              |
+| What to depend on                       | Nothing at runtime                                           | Smaller attack surface; the platform already provides storage, caching, queues of work and telemetry   |
+
+## How it is verified
+
+Correctness claims are only as good as the tests that try to break them.
+The whole suite runs **inside `workerd`**, the open-source Workers runtime,
+via `@cloudflare/vitest-plugin`, against real SQLite Durable Objects, KV, R2
+and the Cache API.
+
+````mermaid
+flowchart LR
+    gate["npm run check"] --> types["wrangler types --check<br/>tsc (strict)"]
+    gate --> fmt["prettier --check"]
+    gate --> tests["vitest in workerd<br/>500+ tests"]
+    tests --> unit["unit: hashing, validation,<br/>retry, migrations"]
+    tests --> crash["crash matrices: every durable<br/>step of 2PC and slot moves"]
+    tests --> chaos["fault injection: drops,<br/>duplicates, overload, evictions"]
+    tests --> lin["Wing-Gong linearizability<br/>checker on concurrent histories"]
+    tests --> inv["cluster audit: money conserved,<br/>transfers whole, one owner per slot"]
+```
+
+| What                    | Where                           | Checks                                                         |
+| ----------------------- | ------------------------------- | -------------------------------------------------------------- |
+| Invariant checker       | `GET /admin/audit?deep=true`    | money conserved, every transfer whole, each slot has one owner |
+| Fault injection         | `test/chaos.ts`                 | dropped requests and replies, duplicates, overload, evictions  |
+| Linearizability checker | `test/linearizability.ts`       | concurrent histories of one key against a register model       |
+| Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
+| Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
+
+The load test writes accounts that can never be removed, so run it only
+against a deployment that holds no real data (for example production before
+it goes live, or `npm run dev` locally):
+
+```sh
+LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
+LOAD_API_TOKEN=<API_TOKEN> \
+LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
+node scripts/load.mjs --duration=60 --concurrency=32
+````
+
+It exits non-zero if any acknowledged transfer or increment is missing or
+doubled, if the cluster audit is not consistent, or if more than 1% of
+requests failed.
+
+## API reference
 
 Every error has the shape `{ "error", "reason", "requestId" }`. Every
 response carries an `x-request-id` header.
@@ -226,71 +605,7 @@ deploy. Changes reach all locations within about a minute.
 | `readOnly`         | `false` | maintenance mode: writes answer 503 with Retry-After |
 | `rateLimitEnabled` | `true`  | whether per-client rate limiting is applied          |
 
-## Sharding
-
-Every key and account id hashes to one of 256 fixed **slots**. Shards own
-slots, and the **shard map** (slot to shard, with a version) says who owns
-what.
-
-- The **Directory** Durable Object holds the authoritative map and is the
-  only place it changes.
-- A copy is published to **Workers KV**. KV is eventually consistent, so
-  that copy is a routing hint only and may be minutes old.
-- Every **shard** durably records the slots it owns and rejects requests for
-  any other slot. The Worker then fetches the map from the Directory and
-  retries, a bounded number of times.
-
-Rebalancing moves one slot at a time: the source shard freezes the slot,
-its rows are copied in pages to the target, the Directory commits a new map
-version, the target starts serving, and the source deletes its copy. The
-source stops serving before the target starts, so a key is never writable
-on two shards. While a slot is frozen (normally well under a second),
-requests for it wait briefly and otherwise answer 503 with `Retry-After`.
-
-Each step is persisted before it is acted on and is idempotent, and the
-Directory's alarm resumes unfinished moves after any crash or eviction.
-
-## Cross-shard transfers
-
-When both accounts live on one shard, a transfer is a single local SQLite
-transaction. Otherwise a **Coordinator** Durable Object, one per transfer
-id, runs two-phase commit:
-
-1. **Prepare.** Each account's shard checks its side of the transfer and
-   reserves it as a durable _hold_. Held debits count as spent and held
-   credits count toward the balance cap, so a prepared leg can always be
-   committed later.
-2. **Decide.** The coordinator records commit (both said yes) or abort in
-   its own SQLite, exactly once, before telling anyone.
-3. **Finish.** Both shards turn the hold into a ledger entry, or drop it.
-
-Every step is persisted before it is acted on and every message is
-idempotent. Recovery has two independent paths:
-
-- the coordinator's alarm repeats the outstanding step until the transfer
-  is over (a decided transfer is never given up; an undecided one is
-  aborted after a bounded number of attempts);
-- each shard's alarm asks the coordinator about any hold that has waited
-  too long, and applies the answer.
-
-Participants are addressed by account through the stale-map-aware router,
-and holds are copied along when a slot moves, so a rebalance in the middle
-of a transfer does not strand it.
-
-## Backup and restore
-
-Every shard keeps a **change log**: SQLite triggers on each data table
-append a record for every insert, update and delete, in the same
-transaction as the change. Nothing can change data without being logged,
-and a rolled-back transaction leaves no record. Records are numbered with a
-gap-free log sequence number (LSN).
-
-The shard's alarm copies the log to **R2** about a second after each write,
-and takes a **snapshot** of all tables after every 50,000 changes. From R2
-alone a shard can be rebuilt as of any point in its history: the newest
-snapshot before the target is loaded and the log after it is replayed, with
-a check that no LSN is missing. Snapshots are taken while writes continue;
-replaying the full-row log records on top makes the result exact.
+### Backup and restore
 
 | Request                            | Purpose                                                         |
 | ---------------------------------- | --------------------------------------------------------------- |
@@ -330,32 +645,77 @@ Things to know:
 - **Responses** carry `x-content-type-options: nosniff` and are `no-store`
   unless a route allows revalidated reuse.
 
-## Verification
+## Develop
 
-| What                    | Where                           | Checks                                                         |
-| ----------------------- | ------------------------------- | -------------------------------------------------------------- |
-| Invariant checker       | `GET /admin/audit?deep=true`    | money conserved, every transfer whole, each slot has one owner |
-| Fault injection         | `test/chaos.ts`                 | dropped requests and replies, duplicates, overload, evictions  |
-| Linearizability checker | `test/linearizability.ts`       | concurrent histories of one key against a register model       |
-| Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
-| Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
-
-The load test writes accounts that can never be removed, so run it only
-against a deployment that holds no real data (for example production before
-it goes live, or `npm run dev` locally):
+Requires Node.js 22.12 or newer (CI uses the version in `.nvmrc`).
 
 ```sh
-LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
-LOAD_API_TOKEN=<API_TOKEN> \
-LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
-node scripts/load.mjs --duration=60 --concurrency=32
+npm ci
+npm run check                    # types, formatting and the full test suite
+cp .dev.vars.example .dev.vars   # local API token, ignored by git
+npm run dev                      # local Worker on http://localhost:8787
 ```
 
-It exits non-zero if any acknowledged transfer or increment is missing or
-doubled, if the cluster audit is not consistent, or if more than 1% of
-requests failed.
+Dependency install scripts are approved per package and version in
+`package.json` (`allowScripts`). After a dependency bump, run
+`npm install-scripts ls` and approve `esbuild` and `workerd` again if listed.
 
-## Layout
+`npm run check` is the gate: it must pass before every commit. After changing
+`wrangler.jsonc`, run `npm run types` to regenerate
+`worker-configuration.d.ts` (never edit that file by hand).
+
+## Deploying
+
+There is one deployed environment, `production`: the Worker
+`stratadb-production`, with its own Durable Object data, KV namespaces and
+R2 bucket. (The top level of `wrangler.jsonc` is only for local development
+and tests.)
+
+Every push to `main` runs `.github/workflows/deploy.yml`:
+
+1. **check**: the gate (`npm run check`).
+2. **production**: waits for approval, deploys, then a read-only smoke test
+   (`scripts/smoke.mjs --read-only`).
+
+Pull requests run the gate only (`.github/workflows/ci.yml`). Pull
+requests from forks always run on a GitHub-hosted runner, never on ember,
+whose runners also carry the production deploy's secrets.
+
+There is no staging environment, so nothing exercises a new version on
+Cloudflare before production gets it. The gate runs the whole test suite
+inside the real Workers runtime, and the approval step is the last check.
+
+### One-time setup
+
+In the repository's **Settings**:
+
+| Where                              | Name                    | Value                                                 |
+| ---------------------------------- | ----------------------- | ----------------------------------------------------- |
+| Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template     |
+| Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                             |
+| Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)           |
+| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)             |
+| Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators)    |
+| Environment `production`, variable | `WORKER_URL`            | `https://stratadb-production.<subdomain>.workers.dev` |
+
+Add yourself as a **required reviewer** on the `production` environment to
+get the approval step. The deploy uploads both tokens to the Worker, so the
+GitHub environment secrets are the single source of truth: to rotate one,
+change its secret and re-run the Deploy workflow. The deploy refuses to run
+if either is missing or if they are the same.
+
+### Rules
+
+- Always deploy with `wrangler deploy` (the workflow does). The configuration
+  declares Durable Object classes in `exports`, so `wrangler versions upload`
+  and gradual rollouts are rejected by Cloudflare.
+- A rollback cannot cross a deploy that changed the `exports` block. Treat
+  such deploys as one-way and ship them on their own.
+- Schema and RPC changes must work with the previous code version (expand
+  first, contract in a later deploy), because a rollback runs old code
+  against new data.
+
+## Code layout
 
 | File                         | Purpose                                             |
 | ---------------------------- | --------------------------------------------------- |
@@ -394,3 +754,24 @@ requests failed.
 | `src/log.ts`                 | Structured JSON logs                                |
 | `scripts/deploy.sh`          | Deploys one environment together with its secret    |
 | `scripts/smoke.mjs`          | Smoke test against a deployed Worker                |
+
+## Roadmap
+
+Built in eleven steps, each ending with the full gate passing:
+
+| Step | Scope                                                            | State |
+| ---- | ---------------------------------------------------------------- | ----- |
+| 1-2  | Worker, one SQLite shard, key-value API                          | done  |
+| 3    | Double-entry ledger, idempotency, migrations                     | done  |
+| 4    | CI/CD, authentication, production environment                    | done  |
+| 5    | Sharding, shard map, rebalancing                                 | done  |
+| 6    | Cross-shard transactions (two-phase commit)                      | done  |
+| 7    | Versions, conditional writes, transactions, MVCC                 | done  |
+| 8    | Cached read path, read-your-writes, runtime config               | done  |
+| 9    | Change log and snapshots in R2, restore, PITR                    | done  |
+| 10   | Fault injection, invariant and linearizability checks, load test | done  |
+| 11   | Tracing, metrics, rate limiting, runbook                         | done  |
+
+Operating instructions are in [docs/runbook.md](docs/runbook.md), which
+also lists what could only be verified locally and still needs to be
+confirmed on the first production deploy.
