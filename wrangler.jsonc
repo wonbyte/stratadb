@@ -67,6 +67,11 @@
       // there, `put` stores nothing and `match` always misses, without an
       // error, so every read would be a cache miss.
       "routes": [{ "pattern": "db.wonbyte.dev", "custom_domain": true }],
+      // The custom domain is the only address. Wrangler already turns the
+      // workers.dev address off when routes are set; saying so here keeps
+      // it from being switched back on by accident (the read cache would
+      // silently stop working for anyone using that address).
+      "workers_dev": false,
       "durable_objects": {
         "bindings": [
           { "name": "SHARD", "class_name": "Shard" },
