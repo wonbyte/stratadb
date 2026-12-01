@@ -1,0 +1,214 @@
+/**
+ * Ledger routes.
+ *
+ *   PUT  /ledger/accounts/<id>           create an account (idempotent)
+ *   GET  /ledger/accounts/<id>           read an account
+ *   GET  /ledger/accounts/<id>/entries   page through an account's history
+ *   POST /ledger/transfers               move money (Idempotency-Key header)
+ */
+
+import { DomainError, unwrap, type Result } from "./errors";
+import {
+  dispatch,
+  jsonResponse,
+  readJsonObject,
+  type RequestContext,
+} from "./http";
+import {
+  ACCOUNT_KINDS,
+  DEFAULT_ENTRY_PAGE_SIZE,
+  type AccountKind,
+  type TransferOutcome,
+  type TransferRequest,
+} from "./ledger";
+import { withRetry } from "./retry";
+import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
+import { validateAmount, validateId } from "./validation";
+
+/** Request header carrying the client-chosen transfer id. */
+export const IDEMPOTENCY_KEY_HEADER = "idempotency-key";
+
+/** Response header set to "true" when a transfer was a replayed retry. */
+export const REPLAYED_HEADER = "idempotent-replayed";
+
+function parseKind(value: unknown): AccountKind {
+  if (value === undefined) {
+    return "user";
+  }
+  const kind = ACCOUNT_KINDS.find((candidate) => candidate === value);
+  if (kind === undefined) {
+    throw new DomainError(
+      "invalid_request",
+      `kind must be one of: ${ACCOUNT_KINDS.join(", ")}`,
+    );
+  }
+  return kind;
+}
+
+async function putAccount(
+  ctx: RequestContext,
+  accountId: string,
+): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  const kind = parseKind(body["kind"]);
+  const outcome = await callOwner(ctx.env, [accountId], (shard) =>
+    shard.createAccount(accountId, kind),
+  );
+  return jsonResponse(outcome.created ? 201 : 200, outcome.account);
+}
+
+async function getAccount(
+  ctx: RequestContext,
+  accountId: string,
+): Promise<Response> {
+  const account = await callOwner(ctx.env, [accountId], (shard) =>
+    shard.getAccount(accountId),
+  );
+  return jsonResponse(200, account);
+}
+
+/** Parses an optional non-negative integer query parameter. */
+function integerParam(url: URL, name: string, defaultValue: number): number {
+  const raw = url.searchParams.get(name);
+  if (raw === null) {
+    return defaultValue;
+  }
+  if (!/^\d{1,15}$/.test(raw)) {
+    throw new DomainError(
+      "invalid_request",
+      `${name} must be a non-negative integer`,
+    );
+  }
+  return Number(raw);
+}
+
+async function getEntries(
+  ctx: RequestContext,
+  accountId: string,
+): Promise<Response> {
+  const after = integerParam(ctx.url, "after", 0);
+  const limit = integerParam(ctx.url, "limit", DEFAULT_ENTRY_PAGE_SIZE);
+  const page = await callOwner(ctx.env, [accountId], (shard) =>
+    shard.listEntries(accountId, after, limit),
+  );
+  return jsonResponse(200, page);
+}
+
+/** Builds a validated transfer request from the header and JSON body. */
+async function parseTransferRequest(
+  request: Request,
+): Promise<TransferRequest> {
+  const transferId = request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (transferId === null) {
+    throw new DomainError(
+      "invalid_request",
+      "the Idempotency-Key header is required",
+    );
+  }
+  validateId(transferId, "Idempotency-Key");
+  const body = await readJsonObject(request);
+  const { fromAccount, toAccount, amount } = body;
+  validateId(fromAccount, "fromAccount");
+  validateId(toAccount, "toAccount");
+  validateAmount(amount);
+  return { transferId, fromAccount, toAccount, amount };
+}
+
+/**
+ * The fast path: when both accounts live on one shard, the transfer is a
+ * single local transaction there. Returns null when that is not possible
+ * and the coordinator must run it:
+ *  - the accounts are on different shards; or
+ *  - the shard reports the same transfer id already in flight through the
+ *    coordinator (the accounts were on different shards when it started,
+ *    and a rebalance has since brought them together).
+ */
+async function transferOnOneShard(
+  ctx: RequestContext,
+  transfer: TransferRequest,
+): Promise<TransferOutcome | null> {
+  try {
+    const outcome = await callSharedOwner(
+      ctx.env,
+      [transfer.fromAccount, transfer.toAccount],
+      (shard) => shard.transfer(transfer, ctx.requestId),
+    );
+    return outcome === NOT_COLOCATED ? null : outcome;
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "transfer_in_progress") {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * The general path: two-phase commit, run by the Coordinator Durable Object
+ * named after the transfer id. `run` is idempotent, so it goes through the
+ * shared retry policy like every other call.
+ */
+async function transferAcrossShards(
+  ctx: RequestContext,
+  transfer: TransferRequest,
+): Promise<TransferOutcome> {
+  return unwrap(
+    await withRetry(
+      // Awaiting inside an async function with a declared return type
+      // collapses the union of promise types the RPC stub produces.
+      async (): Promise<Result<TransferOutcome>> =>
+        await ctx.env.COORDINATOR.getByName(transfer.transferId).run(
+          transfer,
+          ctx.requestId,
+        ),
+    ),
+  );
+}
+
+/**
+ * Answers 201 when the transfer was committed by this request and 200 with
+ * `Idempotent-Replayed: true` when it had already been committed by an
+ * earlier request with the same key. The body is identical in both cases.
+ */
+async function postTransfer(ctx: RequestContext): Promise<Response> {
+  const transfer = await parseTransferRequest(ctx.request);
+  const outcome =
+    (await transferOnOneShard(ctx, transfer)) ??
+    (await transferAcrossShards(ctx, transfer));
+  return outcome.replayed
+    ? jsonResponse(200, outcome.transfer, { [REPLAYED_HEADER]: "true" })
+    : jsonResponse(201, outcome.transfer);
+}
+
+/**
+ * Routes a path below /ledger. `segments` are the decoded path segments
+ * after "ledger". Returns null when no ledger route matches.
+ */
+export function handleLedger(
+  ctx: RequestContext,
+  segments: readonly string[],
+): Promise<Response> | Response | null {
+  const [collection, id, child, ...rest] = segments;
+  if (rest.length > 0) {
+    return null;
+  }
+  if (collection === "transfers" && id === undefined) {
+    return dispatch(ctx, { POST: postTransfer });
+  }
+  if (id === undefined) {
+    return null;
+  }
+  if (collection !== "accounts") {
+    return null;
+  }
+  validateId(id, "accountId");
+  if (child === undefined) {
+    return dispatch(ctx, {
+      GET: () => getAccount(ctx, id),
+      PUT: () => putAccount(ctx, id),
+    });
+  }
+  if (child === "entries") {
+    return dispatch(ctx, { GET: () => getEntries(ctx, id) });
+  }
+  return null;
+}

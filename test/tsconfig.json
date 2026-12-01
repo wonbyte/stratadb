@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // `esnext.disposable` types the `using` declarations that keep RPC
+    // stubs from leaking in tests.
+    "lib": ["es2024", "esnext.disposable"],
+    "types": ["@cloudflare/vitest-plugin/types"]
+  },
+  "include": [".", "../src", "../worker-configuration.d.ts"]
+}

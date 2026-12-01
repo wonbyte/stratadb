@@ -1,0 +1,113 @@
+/**
+ * Operator routes.
+ *
+ *   GET  /admin/shard-map    the authoritative map and moves in progress
+ *   POST /admin/rebalance    spread slots evenly over { "shardCount": n }
+ *   GET  /admin/config       the runtime configuration this Worker is using
+ *   PUT  /admin/config       replace the runtime configuration
+ *   GET  /admin/audit        cluster-wide invariant check (?deep=true)
+ *   ...  /admin/shards/<name>/...   backups of one shard (routes-backup.ts)
+ */
+
+import { auditCluster } from "./audit";
+import {
+  DIRECTORY_NAME,
+  type Directory,
+  type RebalancePlan,
+} from "./directory";
+import { unwrap, type Result } from "./errors";
+import {
+  dispatch,
+  jsonResponse,
+  readJsonObject,
+  type RequestContext,
+} from "./http";
+import { loadConfig, saveConfig, validateConfig } from "./config";
+import { withRetry } from "./retry";
+import { handleShardAdmin } from "./routes-backup";
+
+function directory(env: Cloudflare.Env): DurableObjectStub<Directory> {
+  return env.DIRECTORY.getByName(DIRECTORY_NAME);
+}
+
+/** Read-only, so it goes through the retry policy. */
+async function getShardMap(ctx: RequestContext): Promise<Response> {
+  const status = await withRetry(() => directory(ctx.env).status());
+  return jsonResponse(200, status);
+}
+
+/**
+ * Starts a rebalance and answers 202: the move itself runs in the
+ * Directory's alarm. Safe to retry: while the first request's moves are in
+ * progress a repeat is refused with 409, and once they are done a repeat
+ * plans zero moves.
+ */
+async function postRebalance(ctx: RequestContext): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  // Validated by the Directory, which owns the limits.
+  const shardCount = body["shardCount"] as number;
+  // The stub types an async method that returns a Result as a union of
+  // promises, which TypeScript cannot unify with Promise<Result>. Awaiting
+  // inside an async function with a declared return type collapses it.
+  const plan = unwrap(
+    await withRetry(
+      async (): Promise<Result<RebalancePlan>> =>
+        await directory(ctx.env).rebalance(shardCount),
+    ),
+  );
+  return jsonResponse(202, plan);
+}
+
+/**
+ * Runs the cluster-wide invariant checker. `?deep=true` also checks that
+ * every transfer has a matching debit and credit, which reads every entry.
+ * Always 200: the verdict is the `consistent` field of the body.
+ */
+async function getAudit(ctx: RequestContext): Promise<Response> {
+  const deep = ctx.url.searchParams.get("deep") === "true";
+  return jsonResponse(200, await auditCluster(ctx.env, deep));
+}
+
+async function getConfig(ctx: RequestContext): Promise<Response> {
+  return jsonResponse(200, await loadConfig(ctx.env));
+}
+
+/**
+ * Replaces the whole configuration. Other Workers pick the change up as KV
+ * propagates and their in-memory copies expire: allow about a minute.
+ * Idempotent: storing the same configuration twice changes nothing.
+ */
+async function putConfig(ctx: RequestContext): Promise<Response> {
+  const config = validateConfig(await readJsonObject(ctx.request));
+  await saveConfig(ctx.env, config);
+  return jsonResponse(200, config);
+}
+
+/**
+ * Routes a path below /admin. Returns null when no admin route matches.
+ */
+export function handleAdmin(
+  ctx: RequestContext,
+  segments: readonly string[],
+): Promise<Response> | Response | null {
+  const [first, name, action, ...rest] = segments;
+  if (first === "shards" && name !== undefined && action !== undefined) {
+    return rest.length === 0 ? handleShardAdmin(ctx, name, action) : null;
+  }
+  if (segments.length !== 1) {
+    return null;
+  }
+  if (segments[0] === "shard-map") {
+    return dispatch(ctx, { GET: getShardMap });
+  }
+  if (segments[0] === "rebalance") {
+    return dispatch(ctx, { POST: postRebalance });
+  }
+  if (segments[0] === "audit") {
+    return dispatch(ctx, { GET: getAudit });
+  }
+  if (segments[0] === "config") {
+    return dispatch(ctx, { GET: getConfig, PUT: putConfig });
+  }
+  return null;
+}

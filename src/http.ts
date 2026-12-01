@@ -1,0 +1,281 @@
+/**
+ * HTTP plumbing for the Worker: the request context, response builders, the
+ * single place where errors become HTTP responses, and bounded body readers.
+ */
+
+import { DomainError, type ErrorCode } from "./errors";
+import { errorFields, log } from "./log";
+import { OverloadedError, RetriesExhaustedError } from "./retry";
+
+/** Everything a route handler needs about the current request. */
+export interface RequestContext {
+  readonly request: Request;
+  readonly env: Cloudflare.Env;
+  readonly url: URL;
+  /** Correlates this request across Worker and shard logs. */
+  readonly requestId: string;
+  /** Keeps work going after the response is sent (`ctx.waitUntil`). */
+  readonly waitUntil: (work: Promise<unknown>) => void;
+}
+
+/** A function that answers one route. */
+export type Handler = (ctx: RequestContext) => Promise<Response> | Response;
+
+/** Header that carries the request id in both directions. */
+export const REQUEST_ID_HEADER = "x-request-id";
+
+/** Largest JSON request body accepted, in bytes. */
+export const MAX_JSON_BODY_BYTES = 4_096;
+
+/** Seconds a client is told to wait after a 503. */
+const RETRY_AFTER_SECONDS = 1;
+
+/** A client-supplied request id is only trusted if it looks harmless. */
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * The one mapping from domain error codes to HTTP statuses. Typed as a full
+ * record so that adding an error code without a status fails to compile.
+ */
+export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
+  invalid_request: 400,
+  unauthorized: 401,
+  not_found: 404,
+  method_not_allowed: 405,
+  payload_too_large: 413,
+  account_not_found: 404,
+  account_conflict: 409,
+  insufficient_funds: 422,
+  balance_limit_exceeded: 422,
+  idempotency_conflict: 409,
+  precondition_failed: 412,
+  transaction_conflict: 409,
+  keys_not_colocated: 422,
+  snapshot_expired: 410,
+  // Reaches a client only if a transfer is retried while its first attempt
+  // is still being decided and cannot be joined; retrying later resolves it.
+  transfer_in_progress: 503,
+  transfer_not_prepared: 500,
+  rebalance_in_progress: 409,
+  // The next three are routing-internal. The Worker normally resolves them
+  // by refreshing its map and retrying; they only reach a client when that
+  // is exhausted, and then mean "try again shortly".
+  stale_map: 503,
+  slot_migrating: 503,
+  slot_state_conflict: 500,
+  rate_limited: 429,
+  read_only: 503,
+  backup_incomplete: 409,
+  snapshot_in_progress: 409,
+  restore_target_not_empty: 409,
+  overloaded: 503,
+  unavailable: 503,
+  internal: 500,
+};
+
+/**
+ * Picks the request id: the caller's `x-request-id` when it is well formed
+ * (so a client can correlate its own logs), otherwise a new random UUID.
+ */
+export function requestIdFor(request: Request): string {
+  const supplied = request.headers.get(REQUEST_ID_HEADER);
+  return supplied !== null && REQUEST_ID_PATTERN.test(supplied)
+    ? supplied
+    : crypto.randomUUID();
+}
+
+/** Builds a JSON response. */
+export function jsonResponse(
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Response {
+  return Response.json(body, { status, headers });
+}
+
+/**
+ * Builds the one error shape every client sees:
+ * `{ error, reason, requestId }`. Never includes a stack trace.
+ */
+export function errorResponse(
+  code: ErrorCode,
+  reason: string,
+  requestId: string,
+  headers: Record<string, string> = {},
+): Response {
+  return jsonResponse(
+    STATUS_BY_CODE[code],
+    { error: code, reason, requestId },
+    headers,
+  );
+}
+
+/** Extra headers some statuses require. */
+function domainErrorHeaders(
+  code: ErrorCode,
+  retryAfter: Record<string, string>,
+): Record<string, string> {
+  if (code === "unauthorized") {
+    // RFC 9110 requires a 401 to say which authentication scheme to use.
+    return { "www-authenticate": "Bearer" };
+  }
+  // Every 503 and 429 tells the client when to come back.
+  const status = STATUS_BY_CODE[code];
+  return status === 503 || status === 429 ? retryAfter : {};
+}
+
+/**
+ * Converts anything a handler threw into an HTTP response.
+ *
+ *  - DomainError: the mapped status and the error's own reason.
+ *  - OverloadedError: 503 with Retry-After; the shard asked for less load.
+ *  - RetriesExhaustedError: 503 with Retry-After. The operation's outcome is
+ *    UNKNOWN, so the client must retry with the same idempotency key.
+ *  - Anything else: a bug. Logged with its stack, reported as a bare 500.
+ */
+export function toErrorResponse(error: unknown, requestId: string): Response {
+  const retryAfter = { "retry-after": String(RETRY_AFTER_SECONDS) };
+  if (error instanceof DomainError) {
+    return errorResponse(
+      error.code,
+      error.message,
+      requestId,
+      domainErrorHeaders(error.code, retryAfter),
+    );
+  }
+  if (error instanceof OverloadedError) {
+    log("warn", "shard overloaded", { requestId });
+    return errorResponse(
+      "overloaded",
+      "the service is overloaded; retry later",
+      requestId,
+      retryAfter,
+    );
+  }
+  if (error instanceof RetriesExhaustedError) {
+    log("warn", "shard unavailable", {
+      requestId,
+      attempts: error.attempts,
+      ...errorFields(error.cause),
+    });
+    return errorResponse(
+      "unavailable",
+      "the request could not be completed and its outcome is unknown; retry with the same idempotency key",
+      requestId,
+      retryAfter,
+    );
+  }
+  log("error", "unhandled error", { requestId, ...errorFields(error) });
+  return errorResponse("internal", "internal error", requestId);
+}
+
+/**
+ * Sends the request to the handler registered for its method, or answers
+ * 405 with an Allow header listing the methods the path does support.
+ */
+export function dispatch(
+  ctx: RequestContext,
+  handlers: Readonly<Record<string, Handler>>,
+): Promise<Response> | Response {
+  const handler = handlers[ctx.request.method];
+  if (handler !== undefined) {
+    return handler(ctx);
+  }
+  return errorResponse(
+    "method_not_allowed",
+    `${ctx.request.method} is not supported on this path`,
+    ctx.requestId,
+    { allow: Object.keys(handlers).join(", ") },
+  );
+}
+
+function tooLarge(maxBytes: number): DomainError {
+  return new DomainError(
+    "payload_too_large",
+    `request body exceeds ${maxBytes} bytes`,
+  );
+}
+
+/**
+ * Reads the request body as UTF-8 text, refusing to buffer more than
+ * `maxBytes`.
+ *
+ * Content-Length is checked first as a cheap early exit, but it is only a
+ * hint (it can be absent with chunked encoding), so the stream is also
+ * counted while reading and cancelled as soon as it goes over.
+ *
+ * @throws DomainError `payload_too_large` or `invalid_request` (bad UTF-8).
+ */
+export async function readBodyText(
+  request: Request,
+  maxBytes: number,
+): Promise<string> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > maxBytes) {
+    throw tooLarge(maxBytes);
+  }
+  if (request.body === null) {
+    return "";
+  }
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const reader = request.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw tooLarge(maxBytes);
+    }
+    chunks.push(value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    // `fatal` makes invalid UTF-8 an error instead of silently replacing
+    // bytes, so what is stored is exactly what was sent.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+      bytes,
+    );
+  } catch {
+    throw new DomainError("invalid_request", "request body is not valid UTF-8");
+  }
+}
+
+/**
+ * Reads the request body as a JSON object. An empty body is treated as `{}`
+ * so that endpoints whose fields are all optional do not require a body.
+ *
+ * @throws DomainError `invalid_request` when the body is not a JSON object.
+ */
+export async function readJsonObject(
+  request: Request,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
+): Promise<Record<string, unknown>> {
+  const text = await readBodyText(request, maxBytes);
+  if (text.trim() === "") {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new DomainError("invalid_request", "request body is not valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new DomainError(
+      "invalid_request",
+      "request body must be a JSON object",
+    );
+  }
+  return parsed as Record<string, unknown>;
+}

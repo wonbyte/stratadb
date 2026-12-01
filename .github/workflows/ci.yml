@@ -1,0 +1,53 @@
+# The gate: types, formatting and the full test suite (which runs inside
+# workerd, the real Workers runtime).
+#
+# Runs on every pull request, and is called by deploy.yml before a deploy.
+
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+# The job's GITHUB_TOKEN can only read the repository's code.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The repository variable RUNNER holds the label of the self-hosted
+    # runners ("ember"). When it is not set, the job falls back to a
+    # GitHub-hosted runner, so the pipeline keeps working if ember is down:
+    # delete the variable and re-run.
+    #
+    # Pull requests from forks always run on a GitHub-hosted runner. Their
+    # code is not trusted, and the ember runners also run the production
+    # deploy, which holds the Cloudflare and API tokens.
+    runs-on: >-
+      ${{
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name != github.repository)
+        && 'ubuntu-latest'
+        || vars.RUNNER || 'ubuntu-latest'
+      }}
+    # Always bounded: a hung job on a self-hosted runner costs money.
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to a full commit SHA: a tag can be moved to
+      # different code later, a SHA cannot. Dependabot keeps them current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes, so do not leave the token in git config.
+          persist-credentials: false
+
+      # The runner image ships no Node.js; this installs the version in
+      # .nvmrc and restores the npm download cache.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # Installs exactly the versions in package-lock.json.
+      - run: npm ci
+
+      - run: npm run check

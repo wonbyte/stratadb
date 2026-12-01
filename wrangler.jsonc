@@ -1,0 +1,101 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The top level is used by local development (`wrangler dev`) and by the
+  // tests. The real deployment is the "production" environment:
+  //   wrangler deploy --env production
+  // An environment is a separate Worker with its own name, so its Durable
+  // Object data, KV namespaces and bucket are its own. There is no staging
+  // environment; one can be added back as a second entry under "env".
+  "name": "stratadb",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  // Workers Logs: every console.log line (the structured JSON logs) is kept
+  // and searchable in the dashboard.
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "SHARD", "class_name": "Shard" },
+      { "name": "DIRECTORY", "class_name": "Directory" },
+      { "name": "COORDINATOR", "class_name": "Coordinator" }
+    ]
+  },
+  // SHARD_MAP: the shard map is published here as a routing hint.
+  // CONFIG: runtime settings an operator can change without a deploy.
+  // BACKUPS (R2): change log segments and snapshots of every shard.
+  // METRICS (Analytics Engine): one data point per request and transfer.
+  // RATE_LIMITER: requests per client address; the limit is set here and
+  // changes with a deploy. Each environment has its own namespace_id, so
+  // local development never counts against production.
+  // No `id` or bucket name: Wrangler creates each resource on first deploy
+  // (automatic provisioning) and keeps it linked to the Worker, so each
+  // environment gets its own namespaces and its own bucket.
+  "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
+  "r2_buckets": [{ "binding": "BACKUPS" }],
+  "analytics_engine_datasets": [
+    { "binding": "METRICS", "dataset": "stratadb_requests" }
+  ],
+  "ratelimits": [
+    {
+      "name": "RATE_LIMITER",
+      "namespace_id": "1000",
+      "simple": { "limit": 600, "period": 60 }
+    }
+  ],
+  // Declarative Durable Object class lifecycle. This replaces the legacy
+  // `migrations` array; the two cannot be combined. Because of this field,
+  // every deploy must use `wrangler deploy`: `wrangler versions upload` and
+  // gradual rollouts are rejected, and a rollback cannot cross a deploy that
+  // changed this block.
+  "exports": {
+    "Shard": { "type": "durable-object", "storage": "sqlite" },
+    "Directory": { "type": "durable-object", "storage": "sqlite" },
+    "Coordinator": { "type": "durable-object", "storage": "sqlite" }
+  },
+  // Secrets the Worker cannot run without. Values are never stored here:
+  // locally they come from .dev.vars, in deployments from Wrangler secrets.
+  "secrets": {
+    "required": ["API_TOKEN", "ADMIN_TOKEN"]
+  },
+  // Bindings (`durable_objects`, `kv_namespaces`) and `secrets` are not
+  // inherited by environments, so they are repeated in each one.
+  "env": {
+    "production": {
+      "name": "stratadb-production",
+      "durable_objects": {
+        "bindings": [
+          { "name": "SHARD", "class_name": "Shard" },
+          { "name": "DIRECTORY", "class_name": "Directory" },
+          { "name": "COORDINATOR", "class_name": "Coordinator" }
+        ]
+      },
+      // Pinned to the resources the first deploy created, so that every later
+      // deploy (from any machine or runner) binds the same data instead of
+      // relying on automatic provisioning to find them again.
+      "kv_namespaces": [
+        { "binding": "SHARD_MAP", "id": "2d28c9f808b744feb907b309fca3a758" },
+        { "binding": "CONFIG", "id": "0197f574a1c44b18a70e6ad298a044f8" }
+      ],
+      // Named explicitly. Without a name, a deploy to an account where R2 is
+      // not enabled skips creating the bucket and fails later with the
+      // unhelpful "cannot inherit bindings" (code 10057).
+      "r2_buckets": [
+        { "binding": "BACKUPS", "bucket_name": "stratadb-production-backups" }
+      ],
+      "analytics_engine_datasets": [
+        { "binding": "METRICS", "dataset": "stratadb_requests_production" }
+      ],
+      "ratelimits": [
+        {
+          "name": "RATE_LIMITER",
+          "namespace_id": "1002",
+          "simple": { "limit": 600, "period": 60 }
+        }
+      ],
+      "secrets": {
+        "required": ["API_TOKEN", "ADMIN_TOKEN"]
+      }
+    }
+  }
+}

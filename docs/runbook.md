@@ -1,0 +1,358 @@
+# stratadb runbook
+
+How to operate stratadb: what to look at, and what to do when something is
+wrong. Commands use three placeholders. Operator routes (below `/admin`)
+take the admin token; data routes take the API token, and neither token
+opens the other's routes:
+
+```sh
+export URL=https://stratadb-production.<subdomain>.workers.dev
+export AUTH="authorization: Bearer <ADMIN_TOKEN>"
+export DATA_AUTH="authorization: Bearer <API_TOKEN>"
+```
+
+## What has and has not been verified
+
+Everything in this repository is covered by the test suite, which runs
+inside the real Workers runtime (workerd) locally and in CI. The following
+can NOT be reproduced locally. There is no staging environment, so they
+are first exercised on production: watch the first deploy closely, before
+real data depends on it.
+
+| Area                                     | Why it could not be verified locally                 |
+| ---------------------------------------- | ---------------------------------------------------- |
+| The deploy workflow itself               | needs the Cloudflare account and GitHub environments |
+| Automatic creation of KV and R2          | happens on the first real `wrangler deploy`          |
+| KV propagation delay (shard map, config) | local KV is instantly consistent                     |
+| Cache API across locations and its TTLs  | one local cache; simulator ignores fake timers       |
+| Analytics Engine data and queries        | local binding accepts writes but stores nothing      |
+| Rate limiting across locations           | one local counter                                    |
+| Behaviour during a Worker deploy         | version skew between Worker and objects              |
+| Real latency and throughput              | `scripts/load.mjs` has only been run locally         |
+
+## Daily checks
+
+```sh
+curl -s "$URL/health"                              # liveness, no auth
+curl -s -H "$AUTH" "$URL/admin/audit"              # invariants
+curl -s -H "$AUTH" "$URL/admin/shard-map" | jq '.moves | length'
+curl -s -H "$AUTH" "$URL/admin/shards/shard-0/backup" | jq .status
+```
+
+Healthy means: `consistent: true`; `pendingHolds` at or near zero and not
+growing; no moves unless a rebalance is running; each shard's `shippedLsn`
+within a second or two of `currentLsn`.
+
+The audit reads every account of every shard, and each shard serves
+nothing else while it is being read. That is quick on small shards; on
+large ones, run it at a quiet time. The deploy's smoke test deliberately
+does not run it.
+
+## Logs
+
+Every log line is one JSON object (Workers Logs, or `npx wrangler tail --env
+production`). Useful fields:
+
+| Field                                    | Meaning                                              |
+| ---------------------------------------- | ---------------------------------------------------- |
+| `level`                                  | `info`, `warn`, `error`. Start with `warn` and above |
+| `message`                                | what happened: `request`, `transfer decided`, ...    |
+| `requestId`                              | one HTTP request, across Worker and Durable Objects  |
+| `transferId`                             | one transfer, across coordinator and both shards     |
+| `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line    |
+| `route`, `status`, `durationMs`, `cache` | on the `request` line                                |
+| `shard`                                  | which shard logged the line                          |
+
+To follow a request: filter on `requestId` (it is in every response as
+`x-request-id`). To follow a transfer: filter on `transferId` (the
+`Idempotency-Key` the client sent). Paths are deliberately not logged,
+because they contain keys and account ids.
+
+Messages worth alerting on:
+
+| Message                                              | Meaning                                                       |
+| ---------------------------------------------------- | ------------------------------------------------------------- |
+| `unhandled error`                                    | a bug; has the stack                                          |
+| `rebalance step failed`                              | a slot move is retrying                                       |
+| `transfer recovery attempt failed`                   | a coordinator cannot reach a shard                            |
+| `backup to R2 failed`                                | log shipping or a snapshot failed                             |
+| `backup backlog: change records are not reaching R2` | over 10,000 unshipped records; the shard's storage is filling |
+| `in-doubt resolution failed`                         | a shard could not settle its holds                            |
+| `API_TOKEN secret is not configured`                 | every data request is being refused                           |
+| `ADMIN_TOKEN secret is not configured`               | every operator request is being refused                       |
+| `rate limiter unavailable; request allowed`          | limiting is failing open                                      |
+
+## Metrics
+
+Dataset `stratadb_requests_<environment>` in Workers Analytics Engine.
+
+Request rate, errors and latency by route, last hour:
+
+```sql
+SELECT
+  blob1 AS route,
+  SUM(_sample_interval) AS requests,
+  SUM(IF(blob4 = '5xx', _sample_interval, 0)) AS errors,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+  quantileExactWeighted(0.99)(double1, _sample_interval) AS p99_ms
+FROM stratadb_requests_production
+WHERE index1 != 'transfer' AND timestamp > NOW() - INTERVAL '1' HOUR
+GROUP BY route
+ORDER BY requests DESC
+```
+
+Cache hit rate of key-value reads:
+
+```sql
+SELECT blob5 AS cache, SUM(_sample_interval) AS reads
+FROM stratadb_requests_production
+WHERE blob1 = '/kv' AND blob2 = 'GET' AND timestamp > NOW() - INTERVAL '1' HOUR
+GROUP BY cache
+```
+
+Cross-shard transfer outcomes, and how many needed recovery:
+
+```sql
+SELECT
+  blob2 AS outcome,
+  blob3 AS failure,
+  SUM(_sample_interval) AS transfers,
+  SUM(IF(double1 > 0, _sample_interval, 0)) AS needed_recovery
+FROM stratadb_requests_production
+WHERE index1 = 'transfer' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY outcome, failure
+```
+
+## Deploying
+
+Merging to `main` runs the gate, waits for approval, deploys production
+and runs a read-only smoke test (`.github/workflows/deploy.yml`). There is
+no staging environment: review the change and the gate result before
+approving, because approval is the last check.
+
+- **Always `wrangler deploy`.** The configuration declares Durable Object
+  classes in `exports`; `wrangler versions upload` and gradual rollouts are
+  rejected.
+- **A deploy that changes `exports` cannot be rolled back across.** Adding,
+  renaming or removing a Durable Object class is one-way. Ship such a
+  change on its own.
+- **Schema and RPC changes are expand-then-contract.** Old code must work
+  against the new schema and the new code against the old, because a
+  rollback (and the moment of a deploy) mixes versions. Never edit a
+  migration that has been deployed; add a new one.
+- **Rolling back code** that did not change `exports`: re-run the Deploy
+  workflow on the previous commit, or `npx wrangler rollback --env
+production`. Data written by the newer code stays; that is what
+  expand-then-contract is for.
+
+### Tokens
+
+There are two, both secrets of the GitHub `production` environment that
+every deploy uploads with the code:
+
+- `API_TOKEN` for applications: key-value, transactions and the ledger.
+- `ADMIN_TOKEN` for operators: everything below `/admin` (rebalancing,
+  runtime configuration, backups, restores, the audit).
+
+They must differ; the deploy refuses identical values. To rotate one,
+change its secret and re-run the Deploy workflow. There is no overlap
+period: holders of the old token must switch at the deploy.
+
+## Runtime switches
+
+```sh
+curl -s -H "$AUTH" "$URL/admin/config"
+curl -s -X PUT -H "$AUTH" -H 'content-type: application/json' "$URL/admin/config" \
+  -d '{"cacheEnabled":true,"maxStaleSeconds":30,"readOnly":false,"rateLimitEnabled":true}'
+```
+
+The body replaces the whole configuration. Changes take up to about a
+minute to reach every location. They are operator conveniences, never a
+guarantee: do not rely on `readOnly` to mean "no write is in flight".
+
+| To...                                   | Set                       |
+| --------------------------------------- | ------------------------- |
+| stop writes for maintenance             | `readOnly: true`          |
+| take the Cache API out of the read path | `cacheEnabled: false`     |
+| forbid stale reads                      | `maxStaleSeconds: 0`      |
+| stop rate limiting during an incident   | `rateLimitEnabled: false` |
+
+The rate limit itself (600 requests per minute per client address) is in
+`wrangler.jsonc` and changes with a deploy.
+
+## Rebalancing
+
+```sh
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  "$URL/admin/rebalance" -d '{"shardCount":6}'
+watch -n 5 "curl -s -H '$AUTH' $URL/admin/shard-map | jq '.moves | length'"
+```
+
+Slots move one at a time. While a slot moves, requests for its keys wait
+briefly and may answer 503 with `Retry-After`; everything else is
+unaffected. Repeating the same request returns the plan in progress; a
+rebalance to a different shard count is refused (409) until the first
+finishes. Publishing the map to KV during a rebalance is best-effort, so a
+KV problem slows routing down but never stops the moves.
+
+Rebalance **before** a shard gets near its limits: 10 GB of storage or
+about 1,000 requests per second per Durable Object. `GET
+/admin/shards/<name>/backup` shows row counts per table.
+
+**A move is stuck** (the same slot stays in `moves`, and the log shows
+`rebalance step failed`): the Directory keeps retrying on its own. Read the
+error in the log. The usual cause is a shard that cannot be reached; when it
+comes back the move continues. There is no abort: a slot that has begun to
+move is frozen until its move completes, which is what guarantees it is
+never writable on two shards.
+
+## Transfers
+
+**A client got 503 on a transfer.** Its outcome is unknown to the client.
+The client retries with the same `Idempotency-Key` and gets the real
+outcome. Nothing needs doing.
+
+**`pendingHolds` stays above zero.** A cross-shard transfer has prepared
+but not finished. Both recovery paths run by themselves: the coordinator's
+alarm retries (with backoff up to a minute) and each shard asks its
+coordinator about holds older than 30 seconds. Find the transfer with
+`transfer recovery attempt failed` in the logs. A transfer that had not
+decided is aborted after 8 failed attempts, releasing its holds. A transfer
+that HAD decided is never abandoned and completes as soon as the shard is
+reachable.
+
+Transfer ids are unique per account, not globally. Reusing an id for a
+transfer between other accounts is accepted on one shard; across shards the
+coordinator for that id refuses it as a conflict. Clients should simply use
+a fresh id per transfer.
+
+**The audit reports `unpairedTransfers`.** If `pendingHolds` is also
+non-zero, a transfer is between its two commits: run the audit again in a
+minute. If `pendingHolds` is zero and transfers remain unpaired, treat it
+as data corruption: set `readOnly`, keep the audit output, and restore the
+affected shards from backup into new shards to compare.
+
+## Backup and restore
+
+Each shard ships its change log to R2 about a second after a write and
+snapshots itself after 50,000 changes, but at most once an hour. Nothing
+in R2 is deleted by stratadb; add a lifecycle rule to the bucket if history
+should expire, and never expire the newest snapshot or the log after it.
+
+The log is larger than the data it describes: changing a value also logs
+the old version again (with its value) when it is marked superseded.
+Budget R2 storage for roughly twice the volume of writes.
+
+**Check backups are current**
+
+```sh
+curl -s -H "$AUTH" "$URL/admin/shards/shard-0/backup" | jq .status
+```
+
+`pendingRecords` should be small and `shippedLsn` close to `currentLsn`.
+If it lags and the log shows `backup to R2 failed`, R2 is unreachable or
+the bucket binding is wrong; writes continue and the backlog is shipped
+when R2 is back. Unshipped records stay in the shard and count against its
+10 GB, which is why a backlog over 10,000 records is logged as an error.
+
+**Take a snapshot now** (before risky maintenance):
+
+```sh
+curl -s -X POST -H "$AUTH" "$URL/admin/shards/shard-0/snapshot"
+```
+
+Only one snapshot of a shard runs at a time; a second request answers 409.
+
+**Rebuild a shard from R2** into a new, empty shard name. The source is
+not touched:
+
+```sh
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  "$URL/admin/shards/shard-0-restored/restore" -d '{"from":"shard-0"}'
+# as of an earlier change (LSN) or time (milliseconds since the epoch):
+#   -d '{"from":"shard-0","lsn":123456}'
+#   -d '{"from":"shard-0","time":1796000000000}'
+curl -s -H "$AUTH" "$URL/admin/shards/shard-0/backup?digest=true" | jq .digest
+curl -s -H "$AUTH" "$URL/admin/shards/shard-0-restored/backup?digest=true" | jq .digest
+```
+
+For a restore to the newest state the two digests must be equal. A digest
+reads every row of the shard, which serves nothing else meanwhile; that is
+why it is only computed when asked for. A restore
+that fails with `backup_incomplete` names the missing LSN: a log object is
+missing from the bucket.
+
+The rebuilt shard is a copy outside the shard map and receives no traffic.
+**Putting a restored shard into service is not automated**: it needs the
+map to point the slots at it while the old shard is fenced off. Until that
+tool exists, use a restored shard to read back lost data and re-apply it
+through the API.
+
+**Run a restore drill regularly.** A backup that has never been restored is
+a hope, not a backup: restore the busiest shard into a scratch name each
+month and compare digests.
+
+### Platform point-in-time recovery
+
+Cloudflare keeps 30 days of history for every SQLite Durable Object and can
+rewind one in place. stratadb deliberately offers no route for it, because
+rewinding one shard of a running cluster breaks things the rest of the
+system relies on:
+
+- the shard gets back ownership of slots that have since moved, so a key
+  becomes writable on two shards;
+- it reuses change-log numbers that are already in R2 with other contents,
+  so restores from R2 mix two histories;
+- it reuses version numbers that the read cache trusts, so cached reads can
+  return old values.
+
+Prefer restoring from R2 into a new shard and re-applying what was lost. A
+safe in-place rewind would need the shard fenced off (removed from the map),
+its slots reconciled with the Directory, and a new epoch for its log and
+version numbers. That tool does not exist yet.
+
+## Load testing
+
+The load test writes accounts that can never be removed. Run it only
+against a deployment that holds no real data: production before it goes
+live, or a local `npm run dev`.
+
+```sh
+LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
+LOAD_API_TOKEN=<API_TOKEN> \
+LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
+node scripts/load.mjs --duration=60 --concurrency=32
+```
+
+The script's own address will hit the rate limit (600 requests a minute)
+almost at once. Turn `rateLimitEnabled` off for the run, and back on
+afterwards.
+
+## Limits
+
+| Limit                            | Value                  | Where               |
+| -------------------------------- | ---------------------- | ------------------- |
+| Key size                         | 512 bytes              | `src/validation.ts` |
+| Value size                       | 65,536 bytes           | `src/validation.ts` |
+| Account and transfer id          | 128 characters         | `src/validation.ts` |
+| One transfer                     | 10^12 minor units      | `src/validation.ts` |
+| An account balance               | 4 x 10^15 minor units  | `src/validation.ts` |
+| Keys per transaction             | 64 read, 16 written    | `src/kv.ts`         |
+| Snapshot (old version) retention | 5 minutes              | `src/kv.ts`         |
+| Idempotency key retention        | 24 hours (client keys) | `src/kv.ts`         |
+| Shards                           | 64                     | `src/shard-map.ts`  |
+| Requests per client              | 600 per minute         | `wrangler.jsonc`    |
+| Deep audit                       | 200,000 ledger entries | `src/audit.ts`      |
+
+## Known gaps
+
+- No tool to put a restored shard into service (see above).
+- No abort for a slot move that has started.
+- One data token and one admin token per environment; no per-client
+  credentials.
+- No safe in-place point-in-time recovery (see above).
+- Backups are never pruned.
+- A snapshot runs inside one alarm invocation; a shard large enough to
+  make that exceed the platform's time limit must be split first.
+- Multi-key key-value transactions are limited to keys in one slot (one
+  hash tag). Only ledger transfers span shards.

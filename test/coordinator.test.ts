@@ -1,0 +1,1063 @@
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  MAX_PREPARE_RECOVERY_ATTEMPTS,
+  type Coordinator,
+  type TxnRecord,
+} from "../src/coordinator";
+import type { TransferLeg } from "../src/holds";
+import type { Account, TransferRequest } from "../src/ledger";
+import { slotOf } from "../src/partition";
+import type { Shard } from "../src/shard";
+import { INITIAL_SHARD_COUNT, ownerOfSlot } from "../src/shard-map";
+import {
+  auditAll,
+  directory,
+  evictEverything,
+  evictIfRunning,
+  finishRebalance,
+  planRebalance,
+  resetCluster,
+  shardStub,
+  status,
+} from "./cluster";
+import {
+  call,
+  callJson,
+  initialOwner,
+  seededRandom,
+  unique,
+  uniqueOnShard,
+  type ErrorBody,
+} from "./helpers";
+
+beforeEach(resetCluster);
+
+const REQUEST_ID = "test-request";
+const FUNDING = 100;
+
+function coordinatorStub(transferId: string): DurableObjectStub<Coordinator> {
+  return env.COORDINATOR.getByName(transferId);
+}
+
+function ownerStub(accountId: string): DurableObjectStub<Shard> {
+  return shardStub(initialOwner(accountId));
+}
+
+function postTransfer(transfer: TransferRequest): Promise<Response> {
+  const { transferId, fromAccount, toAccount, amount } = transfer;
+  return callJson(
+    "POST",
+    "/ledger/transfers",
+    { fromAccount, toAccount, amount },
+    { "idempotency-key": transferId },
+  );
+}
+
+async function readAccount(accountId: string): Promise<Account> {
+  const response = await call(`/ledger/accounts/${accountId}`);
+  expect(response.status).toBe(200);
+  return response.json<Account>();
+}
+
+async function balanceOf(accountId: string): Promise<number> {
+  return (await readAccount(accountId)).balance;
+}
+
+/** The accounts every test starts with, each on a different shard. */
+interface Fixture {
+  readonly bank: string;
+  readonly alice: string;
+  readonly bob: string;
+}
+
+/**
+ * Creates a system account and two user accounts on three different
+ * shards, and funds alice (through a cross-shard transfer of its own).
+ */
+async function openAccounts(): Promise<Fixture> {
+  const fixture: Fixture = {
+    bank: uniqueOnShard("bank", "shard-2"),
+    alice: uniqueOnShard("alice", "shard-0"),
+    bob: uniqueOnShard("bob", "shard-1"),
+  };
+  await (
+    await callJson("PUT", `/ledger/accounts/${fixture.bank}`, {
+      kind: "system",
+    })
+  ).body?.cancel();
+  for (const user of [fixture.alice, fixture.bob]) {
+    await (
+      await callJson("PUT", `/ledger/accounts/${user}`, {})
+    ).body?.cancel();
+  }
+  const funded = await postTransfer({
+    transferId: unique("fund"),
+    fromAccount: fixture.bank,
+    toAccount: fixture.alice,
+    amount: FUNDING,
+  });
+  expect(funded.status).toBe(201);
+  await funded.body?.cancel();
+  return fixture;
+}
+
+function legsOf(transfer: TransferRequest): {
+  debit: TransferLeg;
+  credit: TransferLeg;
+} {
+  const { transferId, fromAccount, toAccount, amount } = transfer;
+  return {
+    debit: {
+      transferId,
+      accountId: fromAccount,
+      counterparty: toAccount,
+      amount: -amount,
+      attempt: 1,
+    },
+    credit: {
+      transferId,
+      accountId: toAccount,
+      counterparty: fromAccount,
+      amount,
+      attempt: 1,
+    },
+  };
+}
+
+/**
+ * Leaves a coordinator exactly as a crash right after its first durable
+ * step would: the transaction is recorded and the recovery alarm is armed,
+ * but no message has been sent. (`run` does these two things atomically
+ * before anything else.)
+ */
+async function recordOnly(transfer: TransferRequest): Promise<void> {
+  const ONE_HOUR_MS = 3_600_000;
+  await runInDurableObject(
+    coordinatorStub(transfer.transferId),
+    async (instance: Coordinator, state) => {
+      instance.begin(transfer, REQUEST_ID);
+      await state.storage.setAlarm(Date.now() + ONE_HOUR_MS);
+    },
+  );
+}
+
+async function txnOf(transferId: string): Promise<TxnRecord | null> {
+  return coordinatorStub(transferId).status();
+}
+
+/** Asserts the cluster-wide invariants that must hold when nothing is in flight. */
+async function expectQuiescentAndBalanced(): Promise<void> {
+  const audits = await auditAll();
+  expect(audits.every((audit) => audit.consistent)).toBe(true);
+  expect(audits.reduce((sum, audit) => sum + audit.balanceSum, 0)).toBe(0);
+  expect(audits.reduce((sum, audit) => sum + audit.pendingHolds, 0)).toBe(0);
+}
+
+async function pendingHolds(): Promise<number> {
+  return (await auditAll()).reduce((sum, audit) => sum + audit.pendingHolds, 0);
+}
+
+describe("cross-shard transfer", () => {
+  it("commits, leaving an entry in each account and no holds", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    const response = await postTransfer(transfer);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toEqual(transfer);
+
+    expect(await readAccount(alice)).toMatchObject({ balance: 60, version: 2 });
+    expect(await readAccount(bob)).toMatchObject({ balance: 40, version: 1 });
+    expect((await txnOf(transfer.transferId))?.state).toBe("committed");
+    await expectQuiescentAndBalanced();
+  });
+
+  it("replays a retried request and rejects a reused key", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await (await postTransfer(transfer)).body?.cancel();
+
+    const retry = await postTransfer(transfer);
+    expect(retry.status).toBe(200);
+    expect(retry.headers.get("idempotent-replayed")).toBe("true");
+    expect(await retry.json()).toEqual(transfer);
+
+    const reused = await postTransfer({ ...transfer, amount: 41 });
+    expect(reused.status).toBe(409);
+    expect((await reused.json<ErrorBody>()).error).toBe("idempotency_conflict");
+
+    expect(await balanceOf(alice)).toBe(60);
+    expect(await balanceOf(bob)).toBe(40);
+  });
+
+  it("applies a transfer once when many identical requests race", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    const responses = await Promise.all(
+      Array.from({ length: 12 }, () => postTransfer(transfer)),
+    );
+    for (const response of responses) {
+      expect([200, 201]).toContain(response.status);
+      await response.body?.cancel();
+    }
+    expect(await balanceOf(alice)).toBe(60);
+    expect(await balanceOf(bob)).toBe(40);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("aborts on insufficient funds, releasing the other shard's hold", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: FUNDING + 1,
+    };
+    const response = await postTransfer(transfer);
+    expect(response.status).toBe(422);
+    expect((await response.json<ErrorBody>()).error).toBe("insufficient_funds");
+
+    expect(await balanceOf(alice)).toBe(FUNDING);
+    expect(await balanceOf(bob)).toBe(0);
+    expect(await txnOf(transfer.transferId)).toMatchObject({
+      state: "aborted",
+      failure: { code: "insufficient_funds" },
+    });
+    await expectQuiescentAndBalanced();
+  });
+
+  it("aborts when an account does not exist", async () => {
+    const { alice } = await openAccounts();
+    const ghost = uniqueOnShard("ghost", "shard-1");
+    const response = await postTransfer({
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: ghost,
+      amount: 10,
+    });
+    expect(response.status).toBe(404);
+    expect((await response.json<ErrorBody>()).error).toBe("account_not_found");
+    expect(await balanceOf(alice)).toBe(FUNDING);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("lets an aborted transfer id be used again, like a failed local transfer", async () => {
+    const { bank, alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: FUNDING + 50,
+    };
+    expect((await postTransfer(transfer)).status).toBe(422);
+
+    const topUp = await postTransfer({
+      transferId: unique("fund"),
+      fromAccount: bank,
+      toAccount: alice,
+      amount: 50,
+    });
+    await topUp.body?.cancel();
+
+    const retry = await postTransfer(transfer);
+    expect(retry.status).toBe(201);
+    await retry.body?.cancel();
+    expect(await balanceOf(alice)).toBe(0);
+    expect(await balanceOf(bob)).toBe(FUNDING + 50);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("joins a transfer already in flight when it arrives on the single-shard path", async () => {
+    // Two accounts on ONE shard, but the transfer was started through the
+    // coordinator (as if they had been on different shards at the time).
+    const home = "shard-3";
+    const from = uniqueOnShard("from", home);
+    const to = uniqueOnShard("to", home);
+    await directory().getMap();
+    await shardStub(home).createAccount(from, "system");
+    await shardStub(home).createAccount(to, "user");
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: from,
+      toAccount: to,
+      amount: 25,
+    };
+    await recordOnly(transfer);
+    expect(await coordinatorStub(transfer.transferId).advance()).toBe(
+      "committing",
+    );
+    expect(await pendingHolds()).toBe(2);
+
+    // The client retries. The shard refuses to apply the transfer locally
+    // while its legs are held, and the Worker hands it to the coordinator.
+    const response = await postTransfer(transfer);
+    expect(response.status).toBe(201);
+    await response.body?.cancel();
+    expect(await balanceOf(to)).toBe(25);
+    await expectQuiescentAndBalanced();
+  });
+});
+
+/**
+ * The acceptance test of the cross-shard step: stop the protocol after
+ * every durable step, drop every object from memory, and check that
+ * recovery reaches the one correct outcome and the ledger invariant holds.
+ *
+ * A "crash point" builds the exact durable state the protocol leaves at
+ * that step, by performing the steps before it by hand.
+ */
+type CrashPoint = (transfer: TransferRequest) => Promise<void>;
+
+async function prepareLeg(leg: TransferLeg): Promise<void> {
+  const result = await ownerStub(leg.accountId).prepareTransfer(
+    leg,
+    REQUEST_ID,
+  );
+  // A refusal is a legitimate durable state too (the abort scenarios).
+  expect(result.ok || result.error.code === "insufficient_funds").toBe(true);
+}
+
+async function decide(transfer: TransferRequest): Promise<string> {
+  return coordinatorStub(transfer.transferId).advance();
+}
+
+const COMMIT_CRASH_POINTS: [string, CrashPoint][] = [
+  ["the transaction is recorded but nothing was sent", recordOnly],
+  [
+    "only the debit leg is prepared",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await prepareLeg(legsOf(transfer).debit);
+    },
+  ],
+  [
+    "only the credit leg is prepared",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await prepareLeg(legsOf(transfer).credit);
+    },
+  ],
+  [
+    "both legs are prepared but no decision is recorded",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await prepareLeg(legsOf(transfer).debit);
+      await prepareLeg(legsOf(transfer).credit);
+    },
+  ],
+  [
+    "commit is decided but no shard was told",
+    async (transfer) => {
+      await recordOnly(transfer);
+      expect(await decide(transfer)).toBe("committing");
+    },
+  ],
+  [
+    "only the debit shard has committed",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await decide(transfer);
+      const { debit } = legsOf(transfer);
+      await ownerStub(debit.accountId).commitTransfer(debit, REQUEST_ID);
+    },
+  ],
+  [
+    "only the credit shard has committed",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await decide(transfer);
+      const { credit } = legsOf(transfer);
+      await ownerStub(credit.accountId).commitTransfer(credit, REQUEST_ID);
+    },
+  ],
+  [
+    "both shards have committed but the coordinator has not recorded it",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await decide(transfer);
+      for (const leg of Object.values(legsOf(transfer))) {
+        await ownerStub(leg.accountId).commitTransfer(leg, REQUEST_ID);
+      }
+    },
+  ],
+];
+
+const ABORT_CRASH_POINTS: [string, CrashPoint][] = [
+  ["the transaction is recorded but nothing was sent", recordOnly],
+  [
+    "the credit leg is prepared and the debit leg was not asked yet",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await prepareLeg(legsOf(transfer).credit);
+    },
+  ],
+  [
+    "the debit leg was refused, the credit leg is prepared, no decision yet",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await prepareLeg(legsOf(transfer).credit);
+      await prepareLeg(legsOf(transfer).debit);
+    },
+  ],
+  [
+    "abort is decided but no shard was told",
+    async (transfer) => {
+      await recordOnly(transfer);
+      expect(await decide(transfer)).toBe("aborting");
+    },
+  ],
+  [
+    "only the credit shard has aborted",
+    async (transfer) => {
+      await recordOnly(transfer);
+      await decide(transfer);
+      const { credit } = legsOf(transfer);
+      await ownerStub(credit.accountId).abortTransfer(credit, REQUEST_ID);
+    },
+  ],
+];
+
+/** Everything in memory is lost: coordinator, Directory and all shards. */
+async function powerCut(transferId: string): Promise<void> {
+  await evictIfRunning(coordinatorStub(transferId));
+  await evictEverything();
+}
+
+describe("crash at every protocol step: commit path", () => {
+  describe.each(COMMIT_CRASH_POINTS)("when %s", (_label, crashPoint) => {
+    async function crashed(): Promise<{
+      fixture: Fixture;
+      transfer: TransferRequest;
+    }> {
+      const fixture = await openAccounts();
+      const transfer = {
+        transferId: unique("pay"),
+        fromAccount: fixture.alice,
+        toAccount: fixture.bob,
+        amount: 40,
+      };
+      await crashPoint(transfer);
+      await powerCut(transfer.transferId);
+      return { fixture, transfer };
+    }
+
+    async function expectCommittedOnce({ alice, bob }: Fixture): Promise<void> {
+      expect(await balanceOf(alice)).toBe(FUNDING - 40);
+      expect(await balanceOf(bob)).toBe(40);
+      await expectQuiescentAndBalanced();
+    }
+
+    it("the recovery alarm commits it exactly once", async () => {
+      const { fixture, transfer } = await crashed();
+      expect(
+        await runDurableObjectAlarm(coordinatorStub(transfer.transferId)),
+      ).toBe(true);
+      expect((await txnOf(transfer.transferId))?.state).toBe("committed");
+      await expectCommittedOnce(fixture);
+    });
+
+    it("a client retry commits it exactly once", async () => {
+      const { fixture, transfer } = await crashed();
+      const retry = await postTransfer(transfer);
+      expect([200, 201]).toContain(retry.status);
+      await retry.body?.cancel();
+      await expectCommittedOnce(fixture);
+
+      // A further retry and a late alarm change nothing.
+      const again = await postTransfer(transfer);
+      expect(again.status).toBe(200);
+      await again.body?.cancel();
+      await runDurableObjectAlarm(coordinatorStub(transfer.transferId));
+      await expectCommittedOnce(fixture);
+    });
+  });
+});
+
+describe("crash at every protocol step: abort path", () => {
+  describe.each(ABORT_CRASH_POINTS)("when %s", (_label, crashPoint) => {
+    async function crashed(): Promise<{
+      fixture: Fixture;
+      transfer: TransferRequest;
+    }> {
+      const fixture = await openAccounts();
+      const transfer = {
+        transferId: unique("pay"),
+        fromAccount: fixture.alice,
+        toAccount: fixture.bob,
+        // More than alice has: the debit leg will be refused.
+        amount: FUNDING + 1,
+      };
+      await crashPoint(transfer);
+      await powerCut(transfer.transferId);
+      return { fixture, transfer };
+    }
+
+    async function expectNothingMoved({ alice, bob }: Fixture): Promise<void> {
+      expect(await balanceOf(alice)).toBe(FUNDING);
+      expect(await balanceOf(bob)).toBe(0);
+      await expectQuiescentAndBalanced();
+    }
+
+    it("the recovery alarm aborts it and releases every hold", async () => {
+      const { fixture, transfer } = await crashed();
+      expect(
+        await runDurableObjectAlarm(coordinatorStub(transfer.transferId)),
+      ).toBe(true);
+      expect(await txnOf(transfer.transferId)).toMatchObject({
+        state: "aborted",
+        failure: { code: "insufficient_funds" },
+      });
+      await expectNothingMoved(fixture);
+    });
+
+    it("a client retry reports the failure and releases every hold", async () => {
+      const { fixture, transfer } = await crashed();
+      const retry = await postTransfer(transfer);
+      expect(retry.status).toBe(422);
+      await retry.body?.cancel();
+      await expectNothingMoved(fixture);
+    });
+  });
+});
+
+/** Makes every hold on a shard due for its in-doubt check right now. */
+async function makeHoldsDue(shard: DurableObjectStub<Shard>): Promise<void> {
+  await runInDurableObject(shard, (_instance: Shard, state) => {
+    state.storage.sql.exec("UPDATE holds SET check_at = 0");
+  });
+}
+
+describe("attempts of a reused transfer id", () => {
+  /**
+   * The reviewer's money-loss scenario. Attempt 1 (alice -> a missing
+   * account) aborts, but a slow, superseded prepare leaves a hold on alice
+   * behind. The id is then reused for a different transfer (attempt 2),
+   * which decides to commit. When alice's shard asks about its leftover
+   * hold, it must be told to abort: committing it would debit alice for a
+   * transfer nobody decided, with no matching credit anywhere.
+   */
+  it("never commits a hold left behind by an earlier, aborted attempt", async () => {
+    const { bank, alice, bob } = await openAccounts();
+    const ghost = uniqueOnShard("ghost", "shard-1");
+    const transferId = unique("reused");
+
+    const first = await postTransfer({
+      transferId,
+      fromAccount: alice,
+      toAccount: ghost,
+      amount: 40,
+    });
+    expect(first.status).toBe(404);
+    await first.body?.cancel();
+    expect(await txnOf(transferId)).toMatchObject({
+      state: "aborted",
+      attempt: 1,
+    });
+
+    // The late prepare of attempt 1 lands after the abort.
+    const leftover: TransferLeg = {
+      transferId,
+      accountId: alice,
+      counterparty: ghost,
+      amount: -40,
+      attempt: 1,
+    };
+    await prepareLeg(leftover);
+    expect(await pendingHolds()).toBe(1);
+
+    // The id is reused for bank -> bob, which gets as far as committing.
+    const second = {
+      transferId,
+      fromAccount: bank,
+      toAccount: bob,
+      amount: 25,
+    };
+    await recordOnly(second);
+    expect(await txnOf(transferId)).toMatchObject({ attempt: 2 });
+    expect(await decide(second)).toBe("committing");
+
+    // Alice's shard settles its leftover hold.
+    await makeHoldsDue(ownerStub(alice));
+    await runDurableObjectAlarm(ownerStub(alice));
+    expect(await balanceOf(alice)).toBe(FUNDING);
+
+    // The second attempt still completes normally.
+    await runDurableObjectAlarm(coordinatorStub(transferId));
+    expect((await txnOf(transferId))?.state).toBe("committed");
+    expect(await balanceOf(bob)).toBe(25);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("answers abort for a leg that does not match the current attempt", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    expect(await decide(transfer)).toBe("committing");
+    const coordinator = coordinatorStub(transfer.transferId);
+    const { debit } = legsOf(transfer);
+
+    expect(await coordinator.resolve(debit)).toBe("commit");
+    for (const stranger of [
+      { ...debit, attempt: 2 },
+      { ...debit, amount: -41 },
+      { ...debit, counterparty: "someone-else" },
+      { ...debit, accountId: "someone-else" },
+    ]) {
+      expect(await coordinator.resolve(stranger)).toBe("abort");
+    }
+    // Finish, so the test leaves no holds behind.
+    await runDurableObjectAlarm(coordinator);
+  });
+
+  it("cleans up a hold that a run prepared after its attempt was aborted", async () => {
+    const { alice } = await openAccounts();
+    const ghost = uniqueOnShard("ghost", "shard-1");
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: ghost,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    // Two runs of the same phase at once, as when the recovery alarm
+    // overlaps the inline run. Whichever loses the race must not leave
+    // alice's funds held.
+    const coordinator = coordinatorStub(transfer.transferId);
+    await Promise.all([coordinator.advance(), coordinator.advance()]);
+    await runDurableObjectAlarm(coordinator);
+    expect((await txnOf(transfer.transferId))?.state).toBe("aborted");
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(alice)).toBe(FUNDING);
+  });
+});
+
+describe("in-doubt resolution by a participant", () => {
+  it("aborts a hold whose coordinator has no record of the transaction", async () => {
+    const { alice, bob } = await openAccounts();
+    const { debit } = legsOf({
+      transferId: unique("orphan"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    });
+    // A prepare that arrives after its transaction is over and forgotten.
+    await prepareLeg(debit);
+    expect(await pendingHolds()).toBe(1);
+
+    await makeHoldsDue(ownerStub(alice));
+    expect(await runDurableObjectAlarm(ownerStub(alice))).toBe(true);
+
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(alice)).toBe(FUNDING);
+  });
+
+  it("aborts a prepare that arrives after the transaction was aborted", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: FUNDING + 1,
+    };
+    expect((await postTransfer(transfer)).status).toBe(422);
+    // The delayed duplicate of the credit prepare lands now.
+    await prepareLeg(legsOf(transfer).credit);
+    expect(await pendingHolds()).toBe(1);
+
+    await makeHoldsDue(ownerStub(bob));
+    await runDurableObjectAlarm(ownerStub(bob));
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(bob)).toBe(0);
+  });
+
+  it("commits its leg when the coordinator decided commit but never said so", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    expect(await decide(transfer)).toBe("committing");
+    await powerCut(transfer.transferId);
+
+    // The coordinator stays silent; each shard finds out by asking.
+    for (const account of [alice, bob]) {
+      await makeHoldsDue(ownerStub(account));
+      expect(await runDurableObjectAlarm(ownerStub(account))).toBe(true);
+    }
+    expect(await balanceOf(alice)).toBe(FUNDING - 40);
+    expect(await balanceOf(bob)).toBe(40);
+    expect(await pendingHolds()).toBe(0);
+
+    // When the coordinator does wake up, it only has to notice it is done.
+    await runDurableObjectAlarm(coordinatorStub(transfer.transferId));
+    expect((await txnOf(transfer.transferId))?.state).toBe("committed");
+    await expectQuiescentAndBalanced();
+  });
+
+  it("keeps the hold while the coordinator is still undecided", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    await prepareLeg(legsOf(transfer).debit);
+
+    await makeHoldsDue(ownerStub(alice));
+    await runDurableObjectAlarm(ownerStub(alice));
+
+    // Still held, and still watched: the alarm is armed for another look.
+    expect(await pendingHolds()).toBe(1);
+    const nextCheck = await runInDurableObject(
+      ownerStub(alice),
+      (_instance: Shard, state) => state.storage.getAlarm(),
+    );
+    expect(nextCheck).not.toBeNull();
+    // The funds stay reserved meanwhile.
+    const other = await postTransfer({
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: FUNDING - 39,
+    });
+    expect(other.status).toBe(422);
+    await other.body?.cancel();
+  });
+
+  it("survives an alarm run with nothing due", async () => {
+    const { alice, bob } = await openAccounts();
+    await prepareLeg(
+      legsOf({
+        transferId: unique("pay"),
+        fromAccount: alice,
+        toAccount: bob,
+        amount: 1,
+      }).debit,
+    );
+    // Not due yet: the run does nothing and re-arms itself.
+    expect(await runDurableObjectAlarm(ownerStub(alice))).toBe(true);
+    expect(await pendingHolds()).toBe(1);
+  });
+});
+
+/** Returns an unused account id that hashes to `slot`. */
+function accountInSlot(slot: number): string {
+  for (;;) {
+    const id = unique("acct");
+    if (slotOf(id) === slot) {
+      return id;
+    }
+  }
+}
+
+describe("transactions and rebalancing together", () => {
+  it("delivers a commit to the new owner when a slot moves mid-transaction", async () => {
+    const { bank } = await openAccounts();
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const [move] = (await status()).moves;
+    if (move === undefined) {
+      throw new Error("expected a planned move");
+    }
+    // An account in the slot that is about to move, and a transfer to it
+    // that gets as far as the commit decision.
+    const mover = accountInSlot(move.slot);
+    await (
+      await callJson("PUT", `/ledger/accounts/${mover}`, {})
+    ).body?.cancel();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: bank,
+      toAccount: mover,
+      amount: 70,
+    };
+    await recordOnly(transfer);
+    expect(await decide(transfer)).toBe("committing");
+
+    // Now the slot moves, hold included.
+    await finishRebalance();
+    const { map } = await status();
+    expect(ownerOfSlot(map, move.slot)).toBe(move.to);
+    expect((await shardStub(move.to).auditLedger()).pendingHolds).toBe(1);
+
+    // Recovery addresses the account, not a shard, so it finds the new owner.
+    await runDurableObjectAlarm(coordinatorStub(transfer.transferId));
+    expect((await txnOf(transfer.transferId))?.state).toBe("committed");
+    expect(await balanceOf(mover)).toBe(70);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("never abandons a decided transaction while a shard is unreachable", async () => {
+    const { bank } = await openAccounts();
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const [move] = (await status()).moves;
+    if (move === undefined) {
+      throw new Error("expected a planned move");
+    }
+    const frozen = accountInSlot(move.slot);
+    await (
+      await callJson("PUT", `/ledger/accounts/${frozen}`, {})
+    ).body?.cancel();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: bank,
+      toAccount: frozen,
+      amount: 70,
+    };
+    await recordOnly(transfer);
+    expect(await decide(transfer)).toBe("committing");
+
+    // Freeze the slot and leave it frozen: commits to it cannot land.
+    expect(await directory().stepMoves()).toBe("advanced");
+    const coordinator = coordinatorStub(transfer.transferId);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await runDurableObjectAlarm(coordinator)).toBe(true);
+    }
+    // Still decided, still trying: the alarm is armed again.
+    expect(await txnOf(transfer.transferId)).toMatchObject({
+      state: "committing",
+      recoveryAttempts: 2,
+    });
+    const retryAt = await runInDurableObject(
+      coordinator,
+      (_instance: Coordinator, state) => state.storage.getAlarm(),
+    );
+    expect(retryAt).not.toBeNull();
+
+    await finishRebalance();
+    await runDurableObjectAlarm(coordinator);
+    expect((await txnOf(transfer.transferId))?.state).toBe("committed");
+    expect(await balanceOf(frozen)).toBe(70);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("gives up an undecided transaction after bounded attempts, releasing its holds", async () => {
+    const { alice } = await openAccounts();
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const [move] = (await status()).moves;
+    if (move === undefined) {
+      throw new Error("expected a planned move");
+    }
+    const frozen = accountInSlot(move.slot);
+    await (
+      await callJson("PUT", `/ledger/accounts/${frozen}`, {})
+    ).body?.cancel();
+    expect(await directory().stepMoves()).toBe("advanced");
+
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: frozen,
+      amount: 40,
+    };
+    // The client is told the outcome is unknown.
+    const response = await postTransfer(transfer);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("1");
+    await response.body?.cancel();
+    // Alice's leg is held while the transaction is undecided.
+    expect((await ownerStub(alice).auditLedger()).pendingHolds).toBe(1);
+
+    const coordinator = coordinatorStub(transfer.transferId);
+    for (let attempt = 0; attempt < MAX_PREPARE_RECOVERY_ATTEMPTS; attempt++) {
+      await runDurableObjectAlarm(coordinator);
+    }
+    // Given up: decided abort, though the frozen shard has not heard yet.
+    expect(await txnOf(transfer.transferId)).toMatchObject({
+      state: "aborting",
+      failure: { code: "unavailable" },
+    });
+
+    await finishRebalance();
+    await runDurableObjectAlarm(coordinator);
+    expect((await txnOf(transfer.transferId))?.state).toBe("aborted");
+    expect(await balanceOf(alice)).toBe(FUNDING);
+    await expectQuiescentAndBalanced();
+  }, 60_000);
+});
+
+describe("coordinator record lifetime", () => {
+  it("deletes its record after the retention time, and still replays", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await (await postTransfer(transfer)).body?.cancel();
+    const coordinator = coordinatorStub(transfer.transferId);
+
+    // An alarm before the retention time must not delete anything.
+    await runDurableObjectAlarm(coordinator);
+    expect((await txnOf(transfer.transferId))?.state).toBe("committed");
+
+    await runInDurableObject(coordinator, (_instance: Coordinator, state) => {
+      state.storage.sql.exec("UPDATE txn SET purge_at = 0");
+    });
+    expect(await runDurableObjectAlarm(coordinator)).toBe(true);
+    expect(await txnOf(transfer.transferId)).toBeNull();
+
+    // The ledger entries are the lasting record: a retry long after the
+    // purge is still recognised, and moves nothing.
+    const retry = await postTransfer(transfer);
+    expect(retry.status).toBe(200);
+    expect(retry.headers.get("idempotent-replayed")).toBe("true");
+    await retry.body?.cancel();
+    expect(await balanceOf(alice)).toBe(FUNDING - 40);
+
+    const reused = await postTransfer({ ...transfer, amount: 41 });
+    expect(reused.status).toBe(409);
+    await reused.body?.cancel();
+    await expectQuiescentAndBalanced();
+  });
+
+  it("validates the request before recording anything", async () => {
+    const result = await coordinatorStub("t-invalid").run(
+      {
+        transferId: "t-invalid",
+        fromAccount: "same",
+        toAccount: "same",
+        amount: 1,
+      },
+      REQUEST_ID,
+    );
+    expect(result.ok === false && result.error.code).toBe("invalid_request");
+    expect(await txnOf("t-invalid")).toBeNull();
+  });
+});
+
+/**
+ * The ledger invariant, across shards: random transfers between accounts on
+ * all shards, sent concurrently, with duplicates and with evictions between
+ * rounds.
+ */
+describe("invariant across shards", () => {
+  const USERS_PER_SHARD = 2;
+  const ROUNDS = 4;
+  const TRANSFERS_PER_ROUND = 30;
+
+  it("keeps total money constant and applies each transfer once", async () => {
+    const bank = uniqueOnShard("bank", "shard-0");
+    await (
+      await callJson("PUT", `/ledger/accounts/${bank}`, { kind: "system" })
+    ).body?.cancel();
+    const users: string[] = [];
+    for (let shard = 0; shard < INITIAL_SHARD_COUNT; shard++) {
+      for (let index = 0; index < USERS_PER_SHARD; index++) {
+        const user = uniqueOnShard("user", `shard-${shard}`);
+        users.push(user);
+        await (
+          await callJson("PUT", `/ledger/accounts/${user}`, {})
+        ).body?.cancel();
+        const funded = await postTransfer({
+          transferId: `fund-${user}`,
+          fromAccount: bank,
+          toAccount: user,
+          amount: FUNDING,
+        });
+        expect(funded.status).toBe(201);
+        await funded.body?.cancel();
+      }
+    }
+
+    const random = seededRandom(6);
+    // Safe: the index is always below users.length.
+    const pick = (): string =>
+      users[Math.floor(random() * users.length)] as string;
+    const expected = new Map(users.map((user) => [user, FUNDING]));
+    const statusCounts = new Map<number, number>();
+    let crossShard = 0;
+
+    for (let round = 0; round < ROUNDS; round++) {
+      const sends: TransferRequest[] = [];
+      for (let index = 0; index < TRANSFERS_PER_ROUND; index++) {
+        const fromAccount = pick();
+        let toAccount = pick();
+        while (toAccount === fromAccount) {
+          toAccount = pick();
+        }
+        const transfer = {
+          transferId: unique("inv"),
+          fromAccount,
+          toAccount,
+          amount: 1 + Math.floor(random() * 90),
+        };
+        if (initialOwner(fromAccount) !== initialOwner(toAccount)) {
+          crossShard += 1;
+        }
+        // Every third transfer is sent twice, as a client retry would.
+        sends.push(transfer, ...(index % 3 === 0 ? [transfer] : []));
+      }
+
+      const responses = await Promise.all(sends.map(postTransfer));
+      const applied = new Set<string>();
+      for (const [index, response] of responses.entries()) {
+        // Safe: responses and sends have the same length.
+        const transfer = sends[index] as TransferRequest;
+        statusCounts.set(
+          response.status,
+          (statusCounts.get(response.status) ?? 0) + 1,
+        );
+        await response.body?.cancel();
+        expect([200, 201, 422]).toContain(response.status);
+        if (response.status === 422 || applied.has(transfer.transferId)) {
+          continue;
+        }
+        applied.add(transfer.transferId);
+        expected.set(
+          transfer.fromAccount,
+          (expected.get(transfer.fromAccount) ?? 0) - transfer.amount,
+        );
+        expected.set(
+          transfer.toAccount,
+          (expected.get(transfer.toAccount) ?? 0) + transfer.amount,
+        );
+      }
+
+      await evictEverything();
+      await expectQuiescentAndBalanced();
+    }
+
+    // The run must have exercised commits, replays, refusals and 2PC.
+    for (const code of [200, 201, 422]) {
+      expect(statusCounts.get(code) ?? 0).toBeGreaterThan(0);
+    }
+    expect(crossShard).toBeGreaterThan(30);
+
+    let total = 0;
+    for (const user of users) {
+      const balance = await balanceOf(user);
+      expect(balance).toBe(expected.get(user));
+      expect(balance).toBeGreaterThanOrEqual(0);
+      total += balance;
+    }
+    expect(total).toBe(users.length * FUNDING);
+    expect(await balanceOf(bank)).toBe(-users.length * FUNDING);
+  }, 60_000);
+});
