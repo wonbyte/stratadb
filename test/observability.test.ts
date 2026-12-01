@@ -307,6 +307,12 @@ describe("rate limiting", () => {
     const LIMIT = 600;
     const address = { "cf-connecting-ip": "198.51.100.77" };
     const statuses = new Map<number, number>();
+    // The local limiter counts in fixed windows aligned to the wall clock
+    // (window = floor(now / period)). A burst that crosses a window
+    // boundary starts counting again from zero partway through and can
+    // see up to twice the limit allowed. So start the burst early in a
+    // window, waiting for the next one if this one is nearly over.
+    const windowAtStart = await startEarlyInRateLimitWindow();
     for (let batch = 0; batch < 7; batch++) {
       const responses = await Promise.all(
         Array.from({ length: 100 }, () => call("/", { headers: address })),
@@ -316,6 +322,7 @@ describe("rate limiting", () => {
         statuses.set(response.status, (statuses.get(response.status) ?? 0) + 1);
       }
     }
+    expect(rateLimitWindow(Date.now())).toBe(windowAtStart);
     expect(statuses.get(200)).toBeLessThanOrEqual(LIMIT);
     expect(statuses.get(429) ?? 0).toBeGreaterThanOrEqual(100);
     // Another client is unaffected.
@@ -326,3 +333,32 @@ describe("rate limiting", () => {
     await other.body?.cancel();
   });
 });
+
+/** The rate limit binding's period, as configured in wrangler.jsonc. */
+const RATE_LIMIT_PERIOD_MS = 60_000;
+
+/**
+ * Time a burst must have left in the current window before it starts. The
+ * 700-request burst takes a few seconds on a slow CI runner; this leaves a
+ * wide margin while keeping the longest wait well inside the test timeout.
+ */
+const MIN_WINDOW_REMAINING_MS = 15_000;
+
+/** The local limiter's window number at a given time. */
+function rateLimitWindow(nowMs: number): number {
+  return Math.floor(nowMs / RATE_LIMIT_PERIOD_MS);
+}
+
+/**
+ * Waits, if needed, until at least MIN_WINDOW_REMAINING_MS remain in the
+ * current rate limit window, and returns that window's number.
+ */
+async function startEarlyInRateLimitWindow(): Promise<number> {
+  const remaining = RATE_LIMIT_PERIOD_MS - (Date.now() % RATE_LIMIT_PERIOD_MS);
+  if (remaining < MIN_WINDOW_REMAINING_MS) {
+    // A little past the boundary, so clock skew between this isolate and
+    // the limiter cannot leave the burst at the very end of the old window.
+    await scheduler.wait(remaining + 100);
+  }
+  return rateLimitWindow(Date.now());
+}
