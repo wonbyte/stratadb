@@ -436,7 +436,7 @@ The whole suite runs **inside `workerd`**, the open-source Workers runtime,
 via `@cloudflare/vitest-plugin`, against real SQLite Durable Objects, KV, R2
 and the Cache API.
 
-````mermaid
+```mermaid
 flowchart LR
     gate["npm run check"] --> types["wrangler types --check<br/>tsc (strict)"]
     gate --> fmt["prettier --check"]
@@ -465,7 +465,7 @@ LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
 LOAD_API_TOKEN=<API_TOKEN> \
 LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
 node scripts/load.mjs --duration=60 --concurrency=32
-````
+```
 
 It exits non-zero if any acknowledged transfer or increment is missing or
 doubled, if the cluster audit is not consistent, or if more than 1% of
