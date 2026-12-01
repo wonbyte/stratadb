@@ -17,8 +17,8 @@
 
 /**
  * Consecutive healthy answers required before the checks start. A new
- * workers.dev address takes a little while to reach every Cloudflare
- * location: until it has, some requests are answered 404 by the edge
+ * address (a custom domain, or a workers.dev one) takes a little while to
+ * reach every Cloudflare location: until it has, some requests are answered 404 by the edge
  * without reaching the Worker at all. One healthy answer is not enough to
  * know it has settled; ten in a row, three seconds apart (half a minute of
  * uninterrupted health), has been in practice. A first deploy after the

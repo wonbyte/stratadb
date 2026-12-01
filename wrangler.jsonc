@@ -63,6 +63,10 @@
   "env": {
     "production": {
       "name": "stratadb-production",
+      // A custom domain, because the Cache API does nothing on workers.dev:
+      // there, `put` stores nothing and `match` always misses, without an
+      // error, so every read would be a cache miss.
+      "routes": [{ "pattern": "db.wonbyte.dev", "custom_domain": true }],
       "durable_objects": {
         "bindings": [
           { "name": "SHARD", "class_name": "Shard" },

@@ -462,7 +462,7 @@ against a deployment that holds no real data (for example production before
 it goes live, or `npm run dev` locally):
 
 ```sh
-LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
+LOAD_URL=https://db.wonbyte.dev \
 LOAD_API_TOKEN=<API_TOKEN> \
 LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
 node scripts/load.mjs --duration=60 --concurrency=32
@@ -690,14 +690,19 @@ inside the real Workers runtime, and the approval step is the last check.
 
 In the repository's **Settings**:
 
-| Where                              | Name                    | Value                                                 |
-| ---------------------------------- | ----------------------- | ----------------------------------------------------- |
-| Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template     |
-| Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                             |
-| Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)           |
-| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)             |
-| Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators)    |
-| Environment `production`, variable | `WORKER_URL`            | `https://stratadb-production.<subdomain>.workers.dev` |
+| Where                              | Name                    | Value                                              |
+| ---------------------------------- | ----------------------- | -------------------------------------------------- |
+| Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template  |
+| Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                          |
+| Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)        |
+| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)          |
+| Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators) |
+| Environment `production`, variable | `WORKER_URL`            | `https://db.wonbyte.dev`                           |
+
+Production is served on a custom domain, `db.wonbyte.dev`, because the
+Cache API is a no-op on `workers.dev` addresses: the read cache would never
+hit there. Creating the domain on deploy needs a token that may also edit
+Workers Routes and DNS on the `wonbyte.dev` zone.
 
 Add yourself as a **required reviewer** on the `production` environment to
 get the approval step. The deploy uploads both tokens to the Worker, so the

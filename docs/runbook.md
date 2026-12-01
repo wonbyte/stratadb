@@ -6,10 +6,14 @@ take the admin token; data routes take the API token, and neither token
 opens the other's routes:
 
 ```sh
-export URL=https://stratadb-production.<subdomain>.workers.dev
+export URL=https://db.wonbyte.dev
 export AUTH="authorization: Bearer <ADMIN_TOKEN>"
 export DATA_AUTH="authorization: Bearer <API_TOKEN>"
 ```
+
+Production is served on the custom domain `db.wonbyte.dev`, not on its
+`workers.dev` address, because the Cache API is a no-op on `workers.dev`:
+the read cache would never hit there.
 
 ## What has and has not been verified
 
@@ -318,7 +322,7 @@ against a deployment that holds no real data: production before it goes
 live, or a local `npm run dev`.
 
 ```sh
-LOAD_URL=https://stratadb-production.<subdomain>.workers.dev \
+LOAD_URL=https://db.wonbyte.dev \
 LOAD_API_TOKEN=<API_TOKEN> \
 LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
 node scripts/load.mjs --duration=60 --concurrency=32
