@@ -118,9 +118,11 @@ async function waitForHealth() {
 
 async function checkAuthentication() {
   const anonymous = await request("GET", "/", { anonymous: true });
+  // 401 comes from the Worker; 403 comes from the zone's WAF rule, which
+  // blocks requests without an Authorization header before they reach it.
   check(
-    anonymous.status === 401,
-    `a request without a token must get 401, got ${anonymous.status}: ${anonymous.text.slice(0, 200)}`,
+    anonymous.status === 401 || anonymous.status === 403,
+    `a request without a token must get 401 or 403, got ${anonymous.status}: ${anonymous.text.slice(0, 200)}`,
   );
   const authenticated = await request("GET", "/");
   expectStatus(authenticated, [200], "authenticated GET /");
