@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm run check)",
+      "mcp__Cloudfare__docs",
+      "mcp__Cloudfare__search"
+    ]
+  }
+}
