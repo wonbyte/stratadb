@@ -391,13 +391,17 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  /** pending -> copying: freeze the source, open the target. */
+  /** pending -> copying: open the target, then freeze the source. */
   private async startCopy(move: Move): Promise<void> {
-    // Source first: once it is frozen nothing can change the slot's data.
+    // Target first. Opening it changes nothing anyone can see, and if it
+    // refuses (it already holds the slot in some other state) the source
+    // has not been frozen, so the slot stays available while an operator
+    // looks into it. Copying starts only after the source is frozen, so the
+    // copy is still a consistent snapshot.
+    await this.callShard(move.to, (shard) => shard.beginSlotImport(move.slot));
     await this.callShard(move.from, (shard) =>
       shard.beginSlotExport(move.slot),
     );
-    await this.callShard(move.to, (shard) => shard.beginSlotImport(move.slot));
     this.sql.exec(
       "UPDATE moves SET state = 'copying' WHERE slot = ? AND state = 'pending'",
       move.slot,

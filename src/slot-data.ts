@@ -95,8 +95,11 @@ export const FIRST_SLOT_CURSOR: SlotCursor = {
   version: 0,
 };
 
-/** Most rows in one page. */
-export const EXPORT_PAGE_ROWS = 200;
+/**
+ * Most rows in one page. Every page is two RPCs and a Directory write while
+ * the slot is frozen, so pages are as large as the byte budget allows.
+ */
+export const EXPORT_PAGE_ROWS = 1_000;
 
 /**
  * Approximate byte budget of one page of key-value rows. Values can be 64
@@ -298,7 +301,12 @@ function exportHolds(
   return { ...EMPTY_PAGE, holds, next };
 }
 
-/** Idempotency records move too: a retried commit must still be a replay. */
+/**
+ * Idempotency records move too: a retried commit must still be a replay.
+ * Expired ones are left behind: they would be ignored on the target, and
+ * with clients that send a fresh key per write they can be most of a slot's
+ * rows, all copied while the slot is frozen.
+ */
 function exportCommits(
   sql: SqlStorage,
   slot: number,
@@ -312,10 +320,11 @@ function exportCommits(
       expires_at: number;
     }>(
       `SELECT idempotency_key, fingerprint, seq, expires_at FROM kv_commits
-       WHERE slot = ? AND idempotency_key > ?
+       WHERE slot = ? AND idempotency_key > ? AND expires_at > ?
        ORDER BY idempotency_key LIMIT ?`,
       slot,
       cursor.key,
+      Date.now(),
       EXPORT_PAGE_ROWS,
     )
     .toArray()

@@ -82,6 +82,10 @@ export function clearMapCache(): void {
 function remember(map: ShardMap): ShardMap {
   if (cached === null || map.version >= cached.map.version) {
     cached = { map, loadedAt: Date.now() };
+  } else {
+    // What we hold is still the newest known: keep it for another TTL
+    // instead of reading the (older) source again on every request.
+    cached.loadedAt = Date.now();
   }
   return cached.map;
 }
@@ -166,7 +170,8 @@ export interface RoutingOptions {
  *  - `stale_map`: the shard does not own the slot. Fetch the authoritative
  *    map and try again at once.
  *  - `slot_migrating`: the slot is frozen while it moves. Back off, then try
- *    again with the authoritative map.
+ *    again with the authoritative map, read again once before the last
+ *    attempt (the move may have finished in the meantime).
  *
  * @throws DomainError for domain failures; `unavailable` (a 503) when the
  *   slot was still not reachable after {@link MAX_ROUTING_ATTEMPTS}.
@@ -188,8 +193,8 @@ export async function callSharedOwner<T>(
       : source.readAuthoritative();
 
   let map = await hintedMap(source, readAuthoritative);
-  // Whether `map` came from the Directory during THIS call.
-  let fresh = false;
+  // Authoritative reads made during THIS call.
+  let freshReads = 0;
   for (let attempt = 1; attempt <= MAX_ROUTING_ATTEMPTS; attempt++) {
     const shardName = sharedOwner(map, keys);
     if (shardName === null) {
@@ -200,10 +205,14 @@ export async function callSharedOwner<T>(
       return result.value;
     }
     if (result.error.code === "slot_migrating") {
-      // The map was right about where the slot is; it is just frozen. Wait,
-      // and ask the Directory only if this map did not already come from it.
+      // The slot is frozen while it moves. Wait, then ask the Directory
+      // if this map did not come from it. If it did, ask once more, before
+      // the last attempt only: the move may have committed meanwhile and the
+      // slot be served by its new owner, but asking on every attempt would
+      // flood the single Directory while a large slot is copied.
       await sleep(backoffDelayMs(attempt, DEFAULT_RETRY_POLICY));
-      if (fresh) {
+      const lastChance = attempt === MAX_ROUTING_ATTEMPTS - 1;
+      if (freshReads >= 2 || (freshReads === 1 && !lastChance)) {
         continue;
       }
     } else if (result.error.code !== "stale_map") {
@@ -211,7 +220,7 @@ export async function callSharedOwner<T>(
     }
     if (attempt < MAX_ROUTING_ATTEMPTS) {
       map = remember(await readAuthoritative());
-      fresh = true;
+      freshReads += 1;
     }
   }
   throw new DomainError(

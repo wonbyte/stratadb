@@ -1,6 +1,8 @@
+import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Move } from "../src/directory";
+import type { Directory, Move } from "../src/directory";
+import type { Shard } from "../src/shard";
 import { DomainError } from "../src/errors";
 import { slotOf } from "../src/partition";
 import {
@@ -378,7 +380,7 @@ describe("review fixes", () => {
     expect(reads).toEqual({ hint: 1, authoritative: 1 });
   });
 
-  it("asks the Directory once, not on every attempt, while a slot is frozen", async () => {
+  it("asks the Directory at most twice, not on every attempt, while a slot is frozen", async () => {
     const move = await startRebalance();
     const key = keyInSlot(move.slot);
     await directory().stepMoves();
@@ -396,6 +398,71 @@ describe("review fixes", () => {
     } catch (error) {
       expect((error as DomainError).code).toBe("unavailable");
     }
-    expect(reads).toEqual({ hint: 1, authoritative: 1 });
+    expect(reads).toEqual({ hint: 1, authoritative: 2 });
+  });
+
+  it("follows a move that commits while it waits for the frozen slot", async () => {
+    const move = await startRebalance();
+    const key = keyInSlot(move.slot);
+    await directory().stepMoves();
+    clearMapCache();
+    const { source } = countingSource({
+      readHint: () => Promise.resolve(INITIAL_MAP),
+    });
+    let waits = 0;
+    const result = await callOwner(
+      env,
+      [key],
+      (shard) => shard.getValue(key, null),
+      {
+        source,
+        sleep: async () => {
+          waits += 1;
+          if (waits === 3) {
+            // The move finishes while the request waits.
+            while (
+              (await directory().status()).moves.some(
+                (pending) => pending.slot === move.slot,
+              )
+            ) {
+              await directory().stepMoves();
+            }
+          }
+        },
+      },
+    );
+    expect(result.value).toBeNull();
+  });
+
+  it("does not freeze the source when the target refuses the import", async () => {
+    const move = await startRebalance();
+    // The target already holds the slot in a state an import cannot start
+    // from (as a misnamed restore would leave it).
+    await runInDurableObject(shardStub(move.to), (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "INSERT OR REPLACE INTO slots (slot, state, map_version) VALUES (?, 'owned', 0)",
+        move.slot,
+      );
+    });
+    // Stepped inside the Directory so the expected failure stays local.
+    const failure = await runInDurableObject(
+      directory(),
+      async (instance: Directory) => {
+        try {
+          await instance.stepMoves();
+          return null;
+        } catch (error) {
+          return (error as DomainError).code;
+        }
+      },
+    );
+    expect(failure).toBe("slot_state_conflict");
+    const source = await shardStub(move.from).listSlots();
+    expect(source.find((record) => record.slot === move.slot)?.state).toBe(
+      "owned",
+    );
+    // The slot is still served.
+    const key = keyInSlot(move.slot);
+    expect((await httpPut(key, "still-writable")).status).toBe(201);
   });
 });

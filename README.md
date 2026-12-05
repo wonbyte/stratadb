@@ -228,9 +228,17 @@ sequenceDiagram
 the Directory moves **one slot at a time** through a persisted state
 machine. The source stops serving before the target starts, so a key is
 never writable on two shards. A slot is frozen from the moment its copy
-starts until the target activates it (well under a second for a slot of
-modest size). Requests for it wait briefly and otherwise get `503` with
-`Retry-After`.
+starts until the target activates it. That takes one round of RPCs per
+page of up to 1,000 rows (or 512 KiB of values): a fraction of a second for
+a slot of modest size, seconds for a large one. Requests for it wait
+briefly and otherwise get `503` with `Retry-After`. Expired idempotency
+records are not copied.
+
+A slot is the unit of placement: all keys under one `{hash tag}` live in
+one slot, on one shard, served by one single-threaded Durable Object, and
+there are at most 64 shards. A tag that receives most of the traffic (one
+very busy repository, say) cannot be spread further; split such data over
+several tags if it outgrows one Durable Object.
 
 ```mermaid
 sequenceDiagram
