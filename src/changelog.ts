@@ -16,6 +16,14 @@
  *  the same row that a later record then overwrites, ends in the same
  *  state. Backups rely on that (see backup.ts).
  *
+ * Transactions
+ *  Every record of one SQLite transaction except the last carries
+ *  `txnEnd: false` (see {@link markTransactionEnd}). A point-in-time
+ *  restore stops only after a record without it, so it never applies half
+ *  of a transaction (half a transfer, half a multi-key commit). Records
+ *  logged before this existed have no marker and count as transactions of
+ *  their own.
+ *
  * Ordering
  *  LSNs come from an AUTOINCREMENT column: strictly increasing, never
  *  reused, and gap-free (the counter is itself transactional, so a rollback
@@ -26,6 +34,7 @@
  * There must never be an `await` in this module.
  */
 
+import { DomainError } from "./errors";
 import type { Migration } from "./migrations";
 
 /** The columns and primary key of one logged table. */
@@ -140,6 +149,11 @@ export interface ChangeRecord {
   readonly op: "put" | "del";
   /** The full row for "put"; the primary key values for "del". */
   readonly row: readonly ColumnValue[];
+  /**
+   * Present (and false) on every record of a transaction but its last.
+   * Absent means this record ends a transaction.
+   */
+  readonly txnEnd?: false;
 }
 
 /** One row of a table, for snapshots. */
@@ -227,6 +241,13 @@ export interface BackupState {
   readonly snapshotLsn: number;
   /** When the newest snapshot completed, in milliseconds; 0 for never. */
   readonly snapshotAt: number;
+  /**
+   * The shard this one was rebuilt from, or null for a live shard. A
+   * rebuilt copy is inert: it ships nothing to R2 and settles no holds.
+   */
+  readonly restoredFrom: string | null;
+  /** The source LSN the copy corresponds to; null until it is complete. */
+  readonly restoredLsn: number | null;
 }
 
 /** Reads the backup bookkeeping row. */
@@ -236,12 +257,21 @@ export function readBackupState(sql: SqlStorage): BackupState {
       shipped_lsn: number;
       snapshot_lsn: number;
       snapshot_at: number;
-    }>("SELECT shipped_lsn, snapshot_lsn, snapshot_at FROM backup_state")
+      restored_from: string | null;
+      restored_lsn: number | null;
+      restore_done: number;
+    }>(
+      `SELECT shipped_lsn, snapshot_lsn, snapshot_at, restored_from,
+              restored_lsn, restore_done
+       FROM backup_state`,
+    )
     .one();
   return {
     shippedLsn: row.shipped_lsn,
     snapshotLsn: row.snapshot_lsn,
     snapshotAt: row.snapshot_at,
+    restoredFrom: row.restored_from,
+    restoredLsn: row.restore_done === 1 ? row.restored_lsn : null,
   };
 }
 
@@ -256,6 +286,41 @@ export function recordSnapshot(sql: SqlStorage, lsn: number, at: number): void {
     lsn,
     at,
   );
+}
+
+/**
+ * Marks transaction boundaries in the log (see the module comment).
+ * Existing records predate the marker and each count as a whole
+ * transaction, hence the default.
+ */
+export const CHANGELOG_TXN_MIGRATION_STATEMENTS: readonly string[] = [
+  "ALTER TABLE changelog ADD COLUMN txn_end INTEGER NOT NULL DEFAULT 1",
+];
+
+/**
+ * Remembers whether this shard is a copy rebuilt from a backup, from which
+ * source, as of which source LSN, and whether that rebuild finished.
+ */
+export const RESTORE_STATE_MIGRATION_STATEMENTS: readonly string[] = [
+  "ALTER TABLE backup_state ADD COLUMN restored_from TEXT",
+  "ALTER TABLE backup_state ADD COLUMN restored_lsn INTEGER",
+  "ALTER TABLE backup_state ADD COLUMN restore_done INTEGER NOT NULL DEFAULT 0",
+];
+
+/**
+ * Called at the end of every write transaction with the LSN from before
+ * it: marks every record the transaction logged, except the last, as not
+ * ending it. Must run inside that same transaction.
+ */
+export function markTransactionEnd(sql: SqlStorage, before: number): void {
+  const after = currentLsn(sql);
+  if (after - before > 1) {
+    sql.exec(
+      "UPDATE changelog SET txn_end = 0 WHERE lsn > ? AND lsn < ?",
+      before,
+      after,
+    );
+  }
 }
 
 /** Adds the time of the newest snapshot to the backup bookkeeping. */
@@ -281,8 +346,9 @@ export function readUnshipped(
     tbl: string;
     op: string;
     row: string;
+    txn_end: number;
   }>(
-    "SELECT lsn, at, tbl, op, row FROM changelog ORDER BY lsn LIMIT ?",
+    "SELECT lsn, at, tbl, op, row, txn_end FROM changelog ORDER BY lsn LIMIT ?",
     maxRows,
   )) {
     if (records.length > 0 && bytes + row.row.length > maxBytes) {
@@ -296,6 +362,7 @@ export function readUnshipped(
       op: row.op === "del" ? "del" : "put",
       // Written by the triggers as a JSON array of column values.
       row: JSON.parse(row.row) as ColumnValue[],
+      ...(row.txn_end === 0 ? { txnEnd: false as const } : {}),
     });
   }
   return records;
@@ -318,7 +385,10 @@ export function unshippedCount(sql: SqlStorage): number {
 function specOf(table: string): TableSpec {
   const spec = LOGGED_TABLES.find((candidate) => candidate.name === table);
   if (spec === undefined) {
-    throw new Error(`backup refers to unknown table ${table}`);
+    throw new DomainError(
+      "backup_incomplete",
+      `the backup refers to unknown table ${table}`,
+    );
   }
   return spec;
 }
@@ -327,19 +397,38 @@ function placeholders(count: number): string {
   return new Array<string>(count).fill("?").join(", ");
 }
 
-/** Writes one full row, replacing any row with the same primary key. */
+/**
+ * Writes one full row, replacing any row with the same primary key.
+ *
+ * A row image from before a column was added (an old snapshot or log
+ * record) has fewer values; the missing trailing columns get their
+ * schema defaults, exactly as the migration that added them gave them to
+ * the rows that existed then.
+ *
+ * @throws DomainError `backup_incomplete` for an image that cannot be
+ *   applied (more values than columns, or a missing column with no default).
+ */
 export function applyRow(sql: SqlStorage, row: TableRow): void {
   const spec = specOf(row.table);
-  if (row.row.length !== spec.columns.length) {
-    throw new Error(
-      `row image for ${row.table} has the wrong number of columns`,
+  if (row.row.length > spec.columns.length || row.row.length === 0) {
+    throw new DomainError(
+      "backup_incomplete",
+      `a row image for ${row.table} has ${row.row.length} values; the table has ${spec.columns.length} columns`,
     );
   }
-  sql.exec(
-    `INSERT OR REPLACE INTO ${spec.name} (${spec.columns.join(", ")})
-     VALUES (${placeholders(spec.columns.length)})`,
-    ...row.row,
-  );
+  const columns = spec.columns.slice(0, row.row.length);
+  try {
+    sql.exec(
+      `INSERT OR REPLACE INTO ${spec.name} (${columns.join(", ")})
+       VALUES (${placeholders(columns.length)})`,
+      ...row.row,
+    );
+  } catch (error) {
+    throw new DomainError(
+      "backup_incomplete",
+      `a row image for ${row.table} could not be applied: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 /** Applies one change record. Idempotent. */
@@ -350,8 +439,9 @@ export function applyChange(sql: SqlStorage, record: ChangeRecord): void {
   }
   const spec = specOf(record.table);
   if (record.row.length !== spec.primaryKey.length) {
-    throw new Error(
-      `delete image for ${record.table} has the wrong key length`,
+    throw new DomainError(
+      "backup_incomplete",
+      `a delete image for ${record.table} has the wrong key length`,
     );
   }
   sql.exec(

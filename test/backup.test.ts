@@ -7,6 +7,7 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { listSnapshots, restoreFromBackup, writeSnapshot } from "../src/backup";
 import {
+  applyRow,
   LOGGED_TABLES,
   readUnshipped,
   type ChangeRecord,
@@ -807,3 +808,176 @@ async function writeMixedDataInSlots(shard: ShardStub): Promise<void> {
     }
   }
 }
+
+describe("restore safety", () => {
+  it("never stops in the middle of a source transaction", async () => {
+    const shard = await freshShard();
+    valueOf(await shard.putValue("before", "v", { kind: "any" }, autoKey()));
+    const before = (await shard.backupStatus()).currentLsn;
+    valueOf(
+      await shard.commitKeys(
+        {
+          reads: [],
+          writes: [
+            { key: "{pair}:a", value: "1" },
+            { key: "{pair}:b", value: "2" },
+          ],
+          idempotencyKey: unique("pair"),
+          fingerprint: "pair",
+        },
+        REQUEST_ID,
+      ),
+    );
+    const after = (await shard.backupStatus()).currentLsn;
+    expect(after - before).toBeGreaterThan(2);
+    await shard.flushLog();
+
+    // Every LSN strictly inside the commit restores to the state before it.
+    for (let lsn = before + 1; lsn < after; lsn++) {
+      const copy = unassignedShard();
+      const report = valueOf(
+        await copy.restoreFrom(await nameOf(shard), { lsn }),
+      );
+      expect(report.restoredLsn).toBe(before);
+      expect(valueOf(await copy.getValue("{pair}:a", null)).value).toBeNull();
+      expect(valueOf(await copy.getValue("{pair}:b", null)).value).toBeNull();
+    }
+    const whole = await rebuild(shard, { lsn: after });
+    expect(valueOf(await whole.getValue("{pair}:b", null)).value).toBe("2");
+  });
+
+  it("marks transaction ends in the shipped log", async () => {
+    const shard = await freshShard();
+    const before = (await shard.backupStatus()).currentLsn;
+    valueOf(await shard.createAccount("bank", "system"));
+    valueOf(await shard.createAccount("alice", "user"));
+    valueOf(
+      await shard.transfer(
+        {
+          transferId: unique("t"),
+          fromAccount: "bank",
+          toAccount: "alice",
+          amount: 5,
+        },
+        REQUEST_ID,
+      ),
+    );
+    const records = await runInDurableObject(shard, (_instance: Shard, state) =>
+      readUnshipped(state.storage.sql, 1_000, 1_000_000),
+    );
+    const transfer = records.filter((record) => record.lsn > before + 2);
+    expect(transfer.length).toBeGreaterThan(1);
+    expect(transfer.at(-1)?.txnEnd).toBeUndefined();
+    expect(transfer.slice(0, -1).every((r) => r.txnEnd === false)).toBe(true);
+  });
+
+  it("refuses an LSN beyond the end of the log in R2", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const end = (await shard.backupStatus()).currentLsn;
+    const copy = unassignedShard();
+    const result = await copy.restoreFrom(await nameOf(shard), {
+      lsn: end + 10,
+    });
+    expect(result.ok === false && result.error.code).toBe("backup_incomplete");
+
+    // The failed restore can be run again into the same shard.
+    valueOf(await copy.restoreFrom(await nameOf(shard), { lsn: end }));
+    await expectIdentical(copy, shard);
+  });
+
+  it("does not let a failed restore be finished from another source", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const copy = unassignedShard();
+    const failed = await copy.restoreFrom(await nameOf(shard), { lsn: 10_000 });
+    expect(failed.ok).toBe(false);
+    const other = await copy.restoreFrom(unique("other"), {});
+    expect(other.ok === false && other.error.code).toBe(
+      "restore_target_not_empty",
+    );
+  });
+
+  it("reports a missing snapshot part as an incomplete backup", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const manifest = valueOf(await shard.takeSnapshot());
+    await shard.flushLog();
+    await env.BACKUPS.delete(
+      `shards/${await nameOf(shard)}/snapshots/${manifest.id}/part-0000000000000000.ndjson`,
+    );
+    const result = await unassignedShard().restoreFrom(await nameOf(shard), {});
+    expect(result.ok === false && result.error.code).toBe("backup_incomplete");
+  });
+
+  it("leaves a restored copy inert: it ships nothing and settles no holds", async () => {
+    const source = await freshShard();
+    await writeMixedData(source, "r1"); // Includes an undecided hold.
+    await source.flushLog();
+    const copy = await rebuild(source);
+    const status = await copy.backupStatus();
+    expect(status.restoredFrom).toBe(await nameOf(source));
+    expect(status.pendingRecords).toBe(0);
+
+    await runInDurableObject(copy, async (_instance: Shard, state) => {
+      await state.storage.sql.exec("UPDATE holds SET check_at = 0");
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(copy);
+    expect((await copy.auditLedger()).pendingHolds).toBe(1);
+    const shipped = await env.BACKUPS.list({
+      prefix: `shards/${await nameOf(copy)}/`,
+    });
+    expect(shipped.objects).toEqual([]);
+  });
+
+  it("digests a copy at the source LSN it was restored to", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const copy = await rebuild(shard);
+    const digest = await copy.digest();
+    expect(digest.lsn).toBe((await shard.backupStatus()).currentLsn);
+    expect(digest).toEqual(await shard.digest());
+  });
+
+  it("applies row images from before a column was added", async () => {
+    const shard = unassignedShard();
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      // A holds row as logged before migration 6 added `attempt`.
+      state.storage.transactionSync(() =>
+        applyRow(state.storage.sql, {
+          table: "holds",
+          row: ["alice", "t1", 3, "bob", -5, 0],
+        }),
+      );
+      const row = state.storage.sql
+        .exec<{ attempt: number }>("SELECT attempt FROM holds")
+        .one();
+      expect(row.attempt).toBe(1);
+      expect(() =>
+        applyRow(state.storage.sql, {
+          table: "holds",
+          row: ["alice", "t1", 3, "bob", -5, 0, 1, "extra"],
+        }),
+      ).toThrow(/holds/);
+    });
+  });
+
+  it("refuses to restore into a name the shard map uses", async () => {
+    const response = await callJson("POST", "/admin/shards/shard-9/restore", {
+      from: "shard-0",
+    });
+    expect(response.status).toBe(400);
+    await response.body?.cancel();
+  });
+
+  it("takes the first snapshot as soon as there is data", async () => {
+    const shard = await freshShard();
+    valueOf(await shard.putValue("k", "v", { kind: "any" }, autoKey()));
+    await runDurableObjectAlarm(shard);
+    expect((await shard.backupStatus()).snapshotLsn).toBeGreaterThan(0);
+  });
+});

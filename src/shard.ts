@@ -34,9 +34,13 @@ import {
 } from "./backup";
 import {
   CHANGELOG_MIGRATION_STATEMENTS,
+  CHANGELOG_TXN_MIGRATION_STATEMENTS,
   currentLsn,
   digestTables,
+  LOGGED_TABLES,
+  markTransactionEnd,
   readBackupState,
+  RESTORE_STATE_MIGRATION_STATEMENTS,
   retriggerStatements,
   SNAPSHOT_TIME_MIGRATION_STATEMENTS,
   unshippedCount,
@@ -154,6 +158,16 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "time of the newest snapshot",
     statements: SNAPSHOT_TIME_MIGRATION_STATEMENTS,
   },
+  {
+    version: 8,
+    name: "transaction boundaries in the change log",
+    statements: CHANGELOG_TXN_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 9,
+    name: "restore bookkeeping",
+    statements: RESTORE_STATE_MIGRATION_STATEMENTS,
+  },
 ];
 
 /**
@@ -182,6 +196,17 @@ export const SNAPSHOT_MIN_INTERVAL_MS = 60 * 60 * 1_000;
  * as long as R2 cannot be written, so this needs a person's attention.
  */
 export const BACKUP_BACKLOG_ALERT_RECORDS = 10_000;
+
+/** A fingerprint of a shard's data and the LSN it describes. */
+export interface ShardDigest {
+  /**
+   * The LSN the fingerprint was taken at, in the same synchronous step, so
+   * the two always match. For a rebuilt copy: the SOURCE LSN it was
+   * restored to, so that it compares directly with the source's digest.
+   */
+  readonly lsn: number;
+  readonly tables: Record<string, TableDigest>;
+}
 
 /** How far logging, shipping and snapshots have got on one shard. */
 export interface BackupStatus extends BackupState {
@@ -513,6 +538,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   override async alarm(): Promise<void> {
     this.alarmAt = null;
+    if (readBackupState(this.sql).restoredFrom !== null) {
+      return; // An inert copy (see restoreFrom).
+    }
     try {
       for (const hold of dueHolds(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
         await this.resolveHold(hold);
@@ -588,13 +616,22 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return { ok: true, value: await this.runSnapshot() };
   }
 
-  /** Whether the alarm should take a snapshot now. */
+  /**
+   * Whether the alarm should take a snapshot now. The first one is taken
+   * as soon as there is anything to back up: until then a restore depends
+   * on every log record since LSN 1, and data written before the change log
+   * existed would be missing from it altogether.
+   */
   private snapshotDue(): boolean {
     const { snapshotLsn, snapshotAt } = readBackupState(this.sql);
+    const lsn = currentLsn(this.sql);
+    if (this.snapshotRunning || lsn === 0) {
+      return false;
+    }
     return (
-      !this.snapshotRunning &&
-      currentLsn(this.sql) - snapshotLsn >= SNAPSHOT_EVERY_RECORDS &&
-      Date.now() - snapshotAt >= SNAPSHOT_MIN_INTERVAL_MS
+      snapshotLsn === 0 ||
+      (lsn - snapshotLsn >= SNAPSHOT_EVERY_RECORDS &&
+        Date.now() - snapshotAt >= SNAPSHOT_MIN_INTERVAL_MS)
     );
   }
 
@@ -615,20 +652,28 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /**
    * Rebuilds this shard from the R2 backup of `sourceShard`, as of
    * `target`. Only an untouched shard may be restored into: restoring over
-   * live data would silently mix two histories.
+   * live data would silently mix two histories. A restore that failed part
+   * way can be run again into the same shard, from the same source; it
+   * starts over.
    *
    * The rebuilt shard is a copy for inspection or recovery. It is not in
    * the shard map, so it receives no traffic until an operator decides
-   * what to do with it.
+   * what to do with it, and it is inert: its alarm ships nothing to R2 and
+   * settles no holds (a restored hold must not commit or abort anything on
+   * the live cluster). Its rows are not written to its own change log.
    */
   async restoreFrom(
     sourceShard: string,
     target: RestoreTarget,
   ): Promise<Result<RestoreReport>> {
+    const state = readBackupState(this.sql);
+    const retry =
+      state.restoredFrom === sourceShard && state.restoredLsn === null;
+    const untouched = currentLsn(this.sql) === 0 && state.restoredFrom === null;
     // The emptiness check alone is not enough: the restore awaits R2, so a
     // second restore arriving meanwhile would also find the shard empty and
     // both would write into it.
-    if (this.restoring || currentLsn(this.sql) > 0) {
+    if (this.restoring || (!retry && !untouched)) {
       return {
         ok: false,
         error: {
@@ -639,12 +684,32 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
     this.restoring = true;
     try {
+      this.ctx.storage.transactionSync(() => {
+        for (const spec of LOGGED_TABLES) {
+          this.sql.exec(`DELETE FROM ${spec.name}`);
+        }
+        this.sql.exec("DELETE FROM changelog");
+        this.sql.exec(
+          `UPDATE backup_state
+           SET restored_from = ?, restored_lsn = NULL, restore_done = 0`,
+          sourceShard,
+        );
+      });
       const report = await restoreFromBackup(
         this.env.BACKUPS,
         sourceShard,
         this.sql,
-        (apply) => this.write(apply),
+        (apply) =>
+          this.ctx.storage.transactionSync(() => {
+            apply();
+            // An inert copy keeps no log of its own.
+            this.sql.exec("DELETE FROM changelog");
+          }),
         target,
+      );
+      this.sql.exec(
+        "UPDATE backup_state SET restored_lsn = ?, restore_done = 1",
+        report.restoredLsn,
       );
       log("info", "shard restored from backup", {
         shard: this.shardName(),
@@ -666,8 +731,12 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /** Fingerprints this shard's data, to compare a rebuilt copy with it. */
-  digest(): Record<string, TableDigest> {
-    return digestTables(this.sql);
+  digest(): ShardDigest {
+    const { restoredFrom, restoredLsn } = readBackupState(this.sql);
+    return {
+      lsn: restoredFrom === null ? currentLsn(this.sql) : (restoredLsn ?? 0),
+      tables: digestTables(this.sql),
+    };
   }
 
   /** Lists one page of an account's entries. See {@link listEntries}. */
@@ -828,7 +897,12 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * of an alarm.
    */
   private write<T>(apply: () => T): T {
-    const result = this.ctx.storage.transactionSync(apply);
+    const result = this.ctx.storage.transactionSync(() => {
+      const before = currentLsn(this.sql);
+      const value = apply();
+      markTransactionEnd(this.sql, before);
+      return value;
+    });
     this.armShipping();
     return result;
   }

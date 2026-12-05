@@ -389,7 +389,7 @@ flowchart LR
         tx -- "trigger, same transaction" --> log[("changelog<br/>LSN 1, 2, 3, ...")]
     end
     log -- "alarm, ~1 s after a write" --> seg["R2: log segments<br/>shards/#lt;shard#gt;/log/"]
-    data -- "every 50,000 changes<br/>(at least an hour apart)" --> snapdir["R2: snapshots<br/>shards/#lt;shard#gt;/snapshots/#lt;lsn#gt;-#lt;uuid#gt;/"]
+    data -- "first as soon as there is data, then every<br/>50,000 changes (at least an hour apart)" --> snapdir["R2: snapshots<br/>shards/#lt;shard#gt;/snapshots/#lt;lsn#gt;-#lt;uuid#gt;/"]
     seg --> restore["restore into a NEW shard<br/>newest snapshot before target<br/>+ replay log, check no LSN gaps"]
     snapdir --> restore
     restore --> digest["compare digests,<br/>then decide"]
@@ -397,9 +397,10 @@ flowchart LR
 
 Snapshots are taken while writes continue ("fuzzy"). Replaying full-row
 log records on top makes the result exact. A restore can target any LSN or
-wall-clock time and always goes into a **new, empty shard**: it never
-touches the source. You verify it by comparing data digests before acting
-on it.
+wall-clock time, stops only at the end of a source transaction, and always
+goes into a **new, empty shard**: it never touches the source, and the copy
+is inert (it ships nothing and settles no holds). You verify it by
+comparing data digests, each taken at a stated LSN, before acting on it.
 
 ## Guarantees
 

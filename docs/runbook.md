@@ -238,8 +238,9 @@ affected shards from backup into new shards to compare.
 
 ## Backup and restore
 
-Each shard ships its change log to R2 about a second after a write and
-snapshots itself after 50,000 changes, but at most once an hour. Nothing
+Each shard ships its change log to R2 about a second after a write. It
+takes its first snapshot as soon as it holds data, and then one after
+every 50,000 changes, but at most once an hour. Nothing
 in R2 is deleted by stratadb; add a lifecycle rule to the bucket if history
 should expire, and never expire the newest snapshot or the log after it.
 
@@ -280,13 +281,30 @@ curl -s -H "$AUTH" "$URL/admin/shards/shard-0/backup?digest=true" | jq .digest
 curl -s -H "$AUTH" "$URL/admin/shards/shard-0-restored/backup?digest=true" | jq .digest
 ```
 
-For a restore to the newest state the two digests must be equal. A digest
-reads every row of the shard, which serves nothing else meanwhile; that is
-why it is only computed when asked for. A restore
-that fails with `backup_incomplete` names the missing LSN: a log object is
-missing from the bucket.
+Each digest carries the LSN it was taken at (for the copy, the source LSN
+it was restored to). Two digests at the same LSN must be equal, so a drill
+works on a busy shard too: restore to the LSN of the source's digest. A
+digest reads every row of the shard, which serves nothing else meanwhile;
+that is why it is only computed when asked for.
+
+A point-in-time restore stops only at the end of a source transaction, so
+the copy is always a state the shard was really in. `restoredLsn` in the
+report says which LSN that was; it can be a little before the one asked
+for. Each shard is restored on its own: restoring several shards to the
+same time does not give a cluster-wide consistent cut (a cross-shard
+transfer can be on one side of it on one shard and the other side on the
+other), so check with the ledger audit before relying on such a set.
+
+A restore that fails with `backup_incomplete` names what is missing: a log
+object, a snapshot part, or log beyond the LSN asked for. Fix the cause
+and send the same restore again: a failed restore can be repeated into the
+same target from the same source, and starts over. Target names of the
+form `shard-<n>` are refused, because the shard map could later hand such
+a shard slots.
 
 The rebuilt shard is a copy outside the shard map and receives no traffic.
+It is inert: it ships nothing to R2 and does not settle the transfer holds
+it restored (doing so would commit or abort them on the live cluster).
 **Putting a restored shard into service is not automated**: it needs the
 map to point the slots at it while the old shard is fenced off. Until that
 tool exists, use a restored shard to read back lost data and re-apply it

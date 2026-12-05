@@ -32,7 +32,14 @@
  * Restore
  *  Pick the newest complete snapshot that ended at or before the target,
  *  load it, then replay log segments in LSN order up to the target,
- *  checking that no LSN is missing.
+ *  checking that no LSN is missing. Replay stops only at the end of a
+ *  source transaction (see changelog.ts), so the result is a state the
+ *  source was actually in: never half a transfer or half a commit. The
+ *  report says which LSN that was; it can be before the LSN asked for.
+ *
+ *  The cost depends on how far back the target is, not on the total
+ *  history: snapshots are found by their directory names (newest first),
+ *  and the log is listed from the chosen snapshot onwards.
  *
  * What is NOT here: pruning of old segments and snapshots. Nothing in R2
  * is ever deleted by this code.
@@ -140,25 +147,13 @@ function parseNdjson<T>(text: string): T[] {
     .map((line) => JSON.parse(line) as T);
 }
 
-/** Lists every key under a prefix, following pagination to the end. */
-async function listKeys(bucket: R2Bucket, prefix: string): Promise<string[]> {
-  const keys: string[] = [];
-  let cursor: string | undefined;
-  do {
-    const page: R2Objects = await bucket.list({
-      prefix,
-      ...(cursor === undefined ? {} : { cursor }),
-    });
-    keys.push(...page.objects.map((object) => object.key));
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor !== undefined);
-  return keys;
-}
-
 async function readObject(bucket: R2Bucket, key: string): Promise<string> {
   const object = await bucket.get(key);
   if (object === null) {
-    throw new Error(`backup object ${key} disappeared`);
+    throw new DomainError(
+      "backup_incomplete",
+      `backup object ${key} is missing`,
+    );
   }
   return object.text();
 }
@@ -252,32 +247,88 @@ export async function writeSnapshot(
   return manifest;
 }
 
-/** Reads the manifests of all complete snapshots of a shard. */
+/**
+ * Lists the snapshot directories of a shard, newest start LSN first. One
+ * entry per snapshot (not per part), and no object is read.
+ */
+async function listSnapshotDirs(
+  bucket: R2Bucket,
+  shardName: string,
+): Promise<{ readonly id: string; readonly startLsn: number }[]> {
+  const prefix = snapshotPrefix(shardName);
+  const dirs: { id: string; startLsn: number }[] = [];
+  let cursor: string | undefined;
+  do {
+    const page: R2Objects = await bucket.list({
+      prefix,
+      delimiter: "/",
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    for (const dir of page.delimitedPrefixes) {
+      const id = dir.slice(prefix.length, -1);
+      const startLsn = Number(/^(\d+)/.exec(id)?.[1]);
+      if (Number.isSafeInteger(startLsn)) {
+        dirs.push({ id, startLsn });
+      }
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor !== undefined);
+  return dirs.sort((a, b) => b.startLsn - a.startLsn);
+}
+
+async function readManifest(
+  bucket: R2Bucket,
+  shardName: string,
+  id: string,
+): Promise<SnapshotManifest | null> {
+  const object = await bucket.get(
+    `${snapshotPrefix(shardName)}${id}/${MANIFEST_NAME}`,
+  );
+  if (object === null) {
+    return null; // Not complete: no manifest yet, or the run died.
+  }
+  return { id, ...(JSON.parse(await object.text()) as SnapshotManifest) };
+}
+
+/** Reads the manifests of all complete snapshots of a shard. For operators. */
 export async function listSnapshots(
   bucket: R2Bucket,
   shardName: string,
 ): Promise<SnapshotManifest[]> {
-  const keys = await listKeys(bucket, snapshotPrefix(shardName));
   const manifests: SnapshotManifest[] = [];
-  for (const key of keys.filter((key) => key.endsWith(`/${MANIFEST_NAME}`))) {
-    manifests.push(
-      JSON.parse(await readObject(bucket, key)) as SnapshotManifest,
-    );
+  for (const dir of await listSnapshotDirs(bucket, shardName)) {
+    const manifest = await readManifest(bucket, shardName, dir.id);
+    if (manifest !== null) {
+      manifests.push(manifest);
+    }
   }
   return manifests.sort((a, b) => a.endLsn - b.endLsn);
 }
 
-/** The newest complete snapshot that ended at or before the target. */
-function chooseSnapshot(
-  manifests: readonly SnapshotManifest[],
+/**
+ * The newest complete snapshot that ended at or before the target. Reads
+ * manifests newest first and stops at the first that fits, so restoring to
+ * a recent point reads one or two manifests however many snapshots exist.
+ */
+async function chooseSnapshot(
+  bucket: R2Bucket,
+  shardName: string,
   target: RestoreTarget,
-): SnapshotManifest | null {
-  const usable = manifests.filter(
-    (manifest) =>
+): Promise<SnapshotManifest | null> {
+  for (const dir of await listSnapshotDirs(bucket, shardName)) {
+    if (target.lsn !== undefined && dir.startLsn > target.lsn) {
+      continue; // Ends even later than it starts: cannot fit.
+    }
+    const manifest = await readManifest(bucket, shardName, dir.id);
+    if (
+      manifest !== null &&
       (target.lsn === undefined || manifest.endLsn <= target.lsn) &&
-      (target.time === undefined || manifest.endAt <= target.time),
-  );
-  return usable.at(-1) ?? null;
+      (target.time === undefined || manifest.endAt <= target.time)
+    ) {
+      return manifest;
+    }
+  }
+  return null;
 }
 
 interface LogSegment {
@@ -286,20 +337,42 @@ interface LogSegment {
   readonly last: number;
 }
 
-/** Lists a shard's log segments in LSN order. */
-async function listSegments(
+/**
+ * Yields a shard's log segments in LSN order, starting with any that could
+ * hold the record after `afterLsn`. Lists page by page, so a restore that
+ * reaches its target early does not list the rest of the log.
+ *
+ * A segment never holds more than LOG_SEGMENT_ROWS records, so one that
+ * contains `afterLsn + 1` cannot start more than that many LSNs earlier.
+ */
+async function* segmentsFrom(
   bucket: R2Bucket,
   shardName: string,
-): Promise<LogSegment[]> {
+  afterLsn: number,
+): AsyncGenerator<LogSegment> {
+  const prefix = logPrefix(shardName);
   const pattern = /(\d+)-(\d+)\.ndjson$/;
-  const segments: LogSegment[] = [];
-  for (const key of await listKeys(bucket, logPrefix(shardName))) {
-    const match = pattern.exec(key);
-    if (match !== null) {
-      segments.push({ key, first: Number(match[1]), last: Number(match[2]) });
+  const from = afterLsn - LOG_SEGMENT_ROWS;
+  let cursor: string | undefined;
+  do {
+    const page: R2Objects = await bucket.list({
+      prefix,
+      ...(from > 0 ? { startAfter: `${prefix}${pad(from)}` } : {}),
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    for (const object of page.objects) {
+      const match = pattern.exec(object.key);
+      if (match !== null) {
+        // Keys are zero-padded, so listing order is (first, last) order.
+        yield {
+          key: object.key,
+          first: Number(match[1]),
+          last: Number(match[2]),
+        };
+      }
     }
-  }
-  return segments.sort((a, b) => a.first - b.first || a.last - b.last);
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor !== undefined);
 }
 
 /** Whether replay must stop before this record. */
@@ -315,8 +388,9 @@ function isBeyond(record: ChangeRecord, target: RestoreTarget): boolean {
  *
  * @param transaction runs a function in one synchronous SQLite transaction;
  *   each snapshot part and each log segment is applied in one.
- * @throws DomainError `backup_incomplete` when the log has a gap or does
- *   not reach the end of the snapshot it has to complete.
+ * @throws DomainError `backup_incomplete` when the log has a gap, does not
+ *   reach the end of the snapshot it has to complete or the LSN asked for,
+ *   or an object is missing or unreadable.
  */
 export async function restoreFromBackup(
   bucket: R2Bucket,
@@ -325,10 +399,7 @@ export async function restoreFromBackup(
   transaction: (apply: () => void) => void,
   target: RestoreTarget,
 ): Promise<RestoreReport> {
-  const snapshot = chooseSnapshot(
-    await listSnapshots(bucket, sourceShard),
-    target,
-  );
+  const snapshot = await chooseSnapshot(bucket, sourceShard, target);
   let snapshotRows = 0;
   if (snapshot !== null) {
     const prefix = `${snapshotPrefix(sourceShard)}${snapshot.id ?? pad(snapshot.startLsn)}/`;
@@ -341,14 +412,19 @@ export async function restoreFromBackup(
     }
   }
 
-  let applied = snapshot?.startLsn ?? 0;
+  // `seen`: the last LSN read, in order. `applied`: the end of the last
+  // whole transaction applied. Records in between belong to a transaction
+  // whose end has not been read yet; they wait in `pending`.
+  let seen = snapshot?.startLsn ?? 0;
+  let applied = seen;
+  let pending: ChangeRecord[] = [];
   let replayedRecords = 0;
   let reachedTarget = false;
-  for (const segment of await listSegments(bucket, sourceShard)) {
+  for await (const segment of segmentsFrom(bucket, sourceShard, seen)) {
     if (reachedTarget) {
       break;
     }
-    if (segment.last <= applied) {
+    if (segment.last <= seen) {
       continue;
     }
     const records = parseNdjson<ChangeRecord>(
@@ -356,22 +432,30 @@ export async function restoreFromBackup(
     );
     transaction(() => {
       for (const record of records) {
-        if (record.lsn <= applied) {
+        if (record.lsn <= seen) {
           continue;
         }
         if (isBeyond(record, target)) {
+          // The transaction in `pending` does not end in time: drop it.
           reachedTarget = true;
           return;
         }
-        if (record.lsn !== applied + 1) {
+        if (record.lsn !== seen + 1) {
           throw new DomainError(
             "backup_incomplete",
-            `the change log of ${sourceShard} is missing LSN ${applied + 1}`,
+            `the change log of ${sourceShard} is missing LSN ${seen + 1}`,
           );
         }
-        applyChange(sql, record);
-        applied = record.lsn;
-        replayedRecords += 1;
+        seen = record.lsn;
+        pending.push(record);
+        if (record.txnEnd !== false) {
+          for (const change of pending) {
+            applyChange(sql, change);
+          }
+          replayedRecords += pending.length;
+          applied = record.lsn;
+          pending = [];
+        }
       }
     });
   }
@@ -380,6 +464,12 @@ export async function restoreFromBackup(
     throw new DomainError(
       "backup_incomplete",
       `the change log of ${sourceShard} ends at LSN ${applied}, before the snapshot's end ${snapshot.endLsn}`,
+    );
+  }
+  if (!reachedTarget && target.lsn !== undefined && seen < target.lsn) {
+    throw new DomainError(
+      "backup_incomplete",
+      `the change log of ${sourceShard} in R2 ends at LSN ${seen}, before the requested LSN ${target.lsn}`,
     );
   }
   return {

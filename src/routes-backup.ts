@@ -7,8 +7,8 @@
  *   POST .../restore    rebuild THIS (empty) shard from another's backup:
  *                       { "from": "<shard>", "lsn"?: n, "time"?: ms }
  *
- * `restore` never touches the shard it reads from, and refuses a target
- * that already holds data.
+ * `restore` never touches the shard it reads from, refuses a target that
+ * already holds data, and refuses target names the shard map uses.
  *
  * There is deliberately no route to rewind a live shard in place with the
  * platform's point-in-time recovery. A rewound shard would reclaim slots
@@ -28,6 +28,9 @@ import {
 import { withRetry } from "./retry";
 import type { Shard } from "./shard";
 import { validateId } from "./validation";
+
+/** Names the shard map gives its shards (see shardName in shard-map.ts). */
+const SHARD_NAME_PATTERN = /^shard-\d+$/;
 
 function shard(ctx: RequestContext, name: string): DurableObjectStub<Shard> {
   // A fresh stub per call: a stub may be broken after an exception.
@@ -83,14 +86,23 @@ async function postSnapshot(
 }
 
 /**
- * NOT retried automatically: a restore that failed half-way has already
- * written into the target, and the target then refuses a second attempt.
- * The operator restores into a fresh shard name instead.
+ * NOT retried automatically: a retry could overlap the first attempt still
+ * running (the target refuses that). A restore that failed can be sent
+ * again by the operator, into the same target from the same source; it
+ * starts over.
  */
 async function postRestore(
   ctx: RequestContext,
   name: string,
 ): Promise<Response> {
+  if (SHARD_NAME_PATTERN.test(name)) {
+    // A copy under a name the shard map uses could be handed slots by a
+    // later rebalance, and would then serve restored (old) data as live.
+    throw new DomainError(
+      "invalid_request",
+      `restore into a name outside the shard map's scheme, not ${name}`,
+    );
+  }
   const body = await readJsonObject(ctx.request);
   const from = body["from"];
   validateId(from, "from");
