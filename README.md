@@ -467,11 +467,13 @@ flowchart LR
 | Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
 
 The load test writes accounts that can never be removed, so run it only
-against a deployment that holds no real data (for example production before
-it goes live, or `npm run dev` locally):
+against a deployment that holds no real data: `npm run dev` locally, or a
+separate test deployment. **Never against production**, which holds live
+data. For any host other than localhost the script refuses to start unless
+`LOAD_CONFIRM` is set to that host name.
 
 ```sh
-LOAD_URL=https://db.wonbyte.dev \
+LOAD_URL=http://localhost:8787 \
 LOAD_API_TOKEN=<API_TOKEN> \
 LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
 node scripts/load.mjs --duration=60 --concurrency=32
@@ -711,8 +713,8 @@ In the repository's **Settings**:
 
 | Where                              | Name                    | Value                                              |
 | ---------------------------------- | ----------------------- | -------------------------------------------------- |
-| Actions secrets                    | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template  |
-| Actions secrets                    | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                          |
+| Environment `production`, secret   | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template  |
+| Environment `production`, secret   | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                          |
 | Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)        |
 | Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)          |
 | Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators) |
@@ -724,10 +726,23 @@ hit there. Creating the domain on deploy needs a token that may also edit
 Workers Routes and DNS on the `wonbyte.dev` zone.
 
 Add yourself as a **required reviewer** on the `production` environment to
-get the approval step. The deploy uploads both tokens to the Worker, so the
-GitHub environment secrets are the single source of truth: to rotate one,
-change its secret and re-run the Deploy workflow. The deploy refuses to run
-if either is missing or if they are the same.
+get the approval step, and limit its **deployment branches** to `main`.
+Keep the Cloudflare credentials as secrets of that environment, not of the
+repository: repository secrets are readable by any workflow on any branch,
+which could then deploy without the approval step.
+
+The deploy uploads both tokens to the Worker, so the GitHub environment
+secrets are the single source of truth. Changing one cuts off every client
+that still uses the old value, so rotate without downtime:
+
+1. `wrangler secret put API_TOKEN_NEXT --env production` with the new value;
+   both are now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
+2. Move every client (ore's `STRATADB_TOKEN`, say) to the new value.
+3. Set the new value as the `API_TOKEN` environment secret, re-run the Deploy
+   workflow, then `wrangler secret delete API_TOKEN_NEXT --env production`.
+
+The deploy refuses to run if either token is missing or if they are the
+same.
 
 ### Rules
 

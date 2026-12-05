@@ -55,12 +55,12 @@ describe("request ids", () => {
     expect(response.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
   });
 
-  it("echoes a well-formed client request id", async () => {
+  it("never adopts a client request id (it is only logged alongside)", async () => {
     const response = await call("/health", {
       headers: { "x-request-id": "client-id_123" },
     });
     await response.body?.cancel();
-    expect(response.headers.get("x-request-id")).toBe("client-id_123");
+    expect(response.headers.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/);
   });
 
   it("replaces a malformed client request id", async () => {

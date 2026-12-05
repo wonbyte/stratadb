@@ -105,6 +105,24 @@ GROUP BY route
 ORDER BY requests DESC
 ```
 
+Latency by caller and data centre (`blob6` is the caller a client names in
+`x-stratadb-caller`, `blob7` the Cloudflare data centre). Background jobs,
+such as a once-a-minute cron, run in whichever data centre Cloudflare picks
+and often hit a cold isolate there; tag them (`x-stratadb-caller: cron`) so
+they do not hide in, or distort, the user-facing latency:
+
+```sql
+SELECT
+  blob6 AS caller,
+  blob7 AS colo,
+  SUM(_sample_interval) AS requests,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms
+FROM stratadb_requests_production
+WHERE index1 != 'transfer' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY caller, colo
+ORDER BY requests DESC
+```
+
 Cache hit rate of key-value reads:
 
 ```sql
@@ -158,9 +176,12 @@ every deploy uploads with the code:
 - `ADMIN_TOKEN` for operators: everything below `/admin` (rebalancing,
   runtime configuration, backups, restores, the audit).
 
-They must differ; the deploy refuses identical values. To rotate one,
-change its secret and re-run the Deploy workflow. There is no overlap
-period: holders of the old token must switch at the deploy.
+They must differ; the deploy refuses identical values. To rotate one
+without cutting clients off, first add the new value as `API_TOKEN_NEXT`
+(or `ADMIN_TOKEN_NEXT`) with `wrangler secret put ... --env production`, so
+that both are accepted; move every client (ore's `STRATADB_TOKEN`) to it;
+then change the GitHub environment secret, re-run the Deploy workflow, and
+delete the `_NEXT` secret.
 
 ## Runtime switches
 
@@ -170,8 +191,9 @@ curl -s -X PUT -H "$AUTH" -H 'content-type: application/json' "$URL/admin/config
   -d '{"cacheEnabled":true,"maxStaleSeconds":30,"readOnly":false,"rateLimitEnabled":true}'
 ```
 
-The body replaces the whole configuration. Changes take up to about a
-minute to reach every location. They are operator conveniences, never a
+The body replaces the whole configuration. Changes take up to about 90
+seconds to reach every location (KV's edge cache of 60 seconds plus each
+isolate's copy of 30). They are operator conveniences, never a
 guarantee: do not rely on `readOnly` to mean "no write is in flight".
 
 | To...                                   | Set                       |
@@ -182,7 +204,10 @@ guarantee: do not rely on `readOnly` to mean "no write is in flight".
 | stop rate limiting during an incident   | `rateLimitEnabled: false` |
 
 The rate limit itself (600 requests per minute per client address) is in
-`wrangler.jsonc` and changes with a deploy.
+`wrangler.jsonc` and changes with a deploy. Calls over a service binding
+(ore's) carry no client address and are not limited: they are one
+application's traffic for all of its users, and ore limits its own users.
+Watch them in the request metrics instead.
 
 ## Rebalancing
 
@@ -336,11 +361,13 @@ version numbers. That tool does not exist yet.
 ## Load testing
 
 The load test writes accounts that can never be removed. Run it only
-against a deployment that holds no real data: production before it goes
-live, or a local `npm run dev`.
+against a deployment that holds no real data: a local `npm run dev`, or a
+separate test deployment. **Production is live (it holds ore's catalog):
+never load-test it.** For any host other than localhost the script refuses
+to start unless `LOAD_CONFIRM` is set to that host name.
 
 ```sh
-LOAD_URL=https://db.wonbyte.dev \
+LOAD_URL=http://localhost:8787 \
 LOAD_API_TOKEN=<API_TOKEN> \
 LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
 node scripts/load.mjs --duration=60 --concurrency=32

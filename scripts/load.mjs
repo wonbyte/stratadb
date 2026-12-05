@@ -6,7 +6,9 @@
 //     [--duration=30] [--concurrency=16] [--accounts=20] [--max-error-rate=0.01]
 //
 // NOT for a deployment that holds real data: it writes keys and accounts
-// named after the run, and the accounts can never be removed.
+// named after the run, and the accounts can never be removed. Against
+// anything but localhost it refuses to start unless LOAD_CONFIRM is set to
+// the target's host name, as a deliberate "this deployment holds no data".
 //
 // What it does
 //   Each client loops over a mix of operations: key-value writes and reads,
@@ -54,6 +56,17 @@ function requireEnv(name) {
 }
 
 const baseUrl = requireEnv("LOAD_URL").replace(/\/+$/, "");
+{
+  const { hostname } = new URL(baseUrl);
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
+  if (!local && process.env.LOAD_CONFIRM !== hostname) {
+    console.error(
+      `load: ${hostname} is not local. The load test writes data that can never be removed.\n` +
+        `If ${hostname} holds no real data, run again with LOAD_CONFIRM=${hostname}.`,
+    );
+    process.exit(2);
+  }
+}
 const apiToken = requireEnv("LOAD_API_TOKEN");
 const adminToken = requireEnv("LOAD_ADMIN_TOKEN");
 const DURATION_SECONDS = option("duration", 30);

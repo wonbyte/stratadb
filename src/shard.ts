@@ -501,7 +501,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         prepareLeg(this.sql, leg, Date.now() + IN_DOUBT_TIMEOUT_MS),
       ),
     );
-    this.logLeg("prepare", leg.transferId, leg.accountId, requestId, result);
+    this.logLeg("prepare", leg, requestId, result);
     // A storage operation: awaiting it does not let other requests in, and
     // it commits together with the hold written above.
     await this.scheduleAlarm();
@@ -514,7 +514,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   commitTransfer(leg: TransferLeg, requestId: string): Result<void> {
     const result = capture(() => this.write(() => commitLeg(this.sql, leg)));
-    this.logLeg("commit", leg.transferId, leg.accountId, requestId, result);
+    this.logLeg("commit", leg, requestId, result);
     return result;
   }
 
@@ -524,7 +524,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   abortTransfer(leg: TransferLeg, requestId: string): Result<void> {
     const result = capture(() => this.write(() => abortLeg(this.sql, leg)));
-    this.logLeg("abort", leg.transferId, leg.accountId, requestId, result);
+    this.logLeg("abort", leg, requestId, result);
     return result;
   }
 
@@ -872,7 +872,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       );
       log("info", "in-doubt hold resolved", {
         transferId: hold.transferId,
-        accountId: hold.accountId,
+        side: hold.amount < 0 ? "debit" : "credit",
         shard: this.ctx.id.name,
         decision,
         // A failure here means the slot is frozen or has moved away; the
@@ -970,17 +970,21 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return this.env.COORDINATOR.getByName(transferId);
   }
 
+  /**
+   * Logs one step of a transfer leg. The account id is left out, like
+   * every key and account id in the logs (they may be personal data); the
+   * transfer id and the side identify the leg.
+   */
   private logLeg(
     phase: string,
-    transferId: string,
-    accountId: string,
+    leg: TransferLeg,
     requestId: string,
     result: Result<unknown>,
   ): void {
     log("info", `transfer ${phase}`, {
       requestId,
-      transferId,
-      accountId,
+      transferId: leg.transferId,
+      side: leg.amount < 0 ? "debit" : "credit",
       shard: this.ctx.id.name,
       outcome: result.ok ? (result.value ?? "ok") : result.error.code,
     });

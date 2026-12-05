@@ -252,6 +252,7 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
     shard.putValue(key, value, condition, idempotencyKey),
   );
   const { outcome, version, replayed } = result;
+  log("info", "kv write", { requestId: ctx.requestId, outcome, replayed });
   return jsonResponse(
     outcome === "created" && !replayed ? 201 : 200,
     { key, outcome, version },
@@ -277,6 +278,11 @@ async function deleteValue(
   const result = await callOwner(ctx.env, [key], (shard) =>
     shard.deleteValue(key, condition, idempotencyKey),
   );
+  log("info", "kv delete", {
+    requestId: ctx.requestId,
+    existed: result.existed,
+    replayed: result.replayed,
+  });
   return new Response(null, {
     status: 204,
     headers: { [SNAPSHOT_HEADER]: String(result.snapshot) },

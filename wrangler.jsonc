@@ -8,7 +8,7 @@
   // environment; one can be added back as a second entry under "env".
   "name": "stratadb",
   "main": "src/index.ts",
-  "compatibility_date": "2026-11-28",
+  "compatibility_date": "2026-11-27",
   // Workers Logs: every console.log line (the structured JSON logs) is kept
   // and searchable in the dashboard.
   "observability": {

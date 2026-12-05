@@ -7,9 +7,17 @@
  *
  * Clients are told apart by the address Cloudflare saw the request come
  * from (`cf-connecting-ip`). That header is set by Cloudflare on every
- * request from the internet and cannot be forged or removed by a client;
- * a request without it did not come through Cloudflare's edge (a test, or
- * local development) and is not limited.
+ * request from the internet and cannot be forged or removed by a client.
+ *
+ * A request without it did not come through Cloudflare's edge, and is not
+ * limited. In production that means a call over a SERVICE BINDING from
+ * another Worker in the same account (an application using stratadb as its
+ * database); locally, a test or `wrangler dev`. Such a caller is trusted
+ * code that must still present the API token, and all of its users share
+ * one connection, so a per-address limit would throttle the whole
+ * application at once. It is the calling Worker's job to limit its own
+ * users. Every service-binding request still counts in the request
+ * metrics, where a runaway caller shows up.
  *
  * The limiter is approximate by design (counters are kept per location and
  * are eventually consistent), so this is protection against abuse and

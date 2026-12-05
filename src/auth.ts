@@ -5,6 +5,10 @@
  *
  * This is deliberately the simplest scheme that keeps the API closed.
  * Every route except /health requires one of the two.
+ *
+ * Rotation without downtime: set the new value as `API_TOKEN_NEXT` (or
+ * `ADMIN_TOKEN_NEXT`), so both are accepted; move every client to it; then
+ * make it `API_TOKEN` and delete the `_NEXT` secret.
  */
 
 import { DomainError } from "./errors";
@@ -53,10 +57,15 @@ function secretFor(
 ): {
   name: string;
   value: string | undefined;
+  next: string | undefined;
 } {
   return scope === "admin"
-    ? { name: "ADMIN_TOKEN", value: env.ADMIN_TOKEN }
-    : { name: "API_TOKEN", value: env.API_TOKEN };
+    ? {
+        name: "ADMIN_TOKEN",
+        value: env.ADMIN_TOKEN,
+        next: env.ADMIN_TOKEN_NEXT,
+      }
+    : { name: "API_TOKEN", value: env.API_TOKEN, next: env.API_TOKEN_NEXT };
 }
 
 /**
@@ -74,14 +83,22 @@ export async function requireBearerToken(
   scope: TokenScope,
   requestId: string,
 ): Promise<void> {
-  const { name, value: expected } = secretFor(env, scope);
+  const { name, value: expected, next } = secretFor(env, scope);
   if (!expected) {
     log("error", `${name} secret is not configured`, { requestId });
     throw new DomainError("unavailable", "authentication is not configured");
   }
   const header = request.headers.get("authorization") ?? "";
   const presented = BEARER_PATTERN.exec(header)?.[1];
-  if (presented === undefined || !(await secretsMatch(presented, expected))) {
+  // Both comparisons always run, so timing does not tell which matched.
+  const [current, upcoming] =
+    presented === undefined
+      ? [false, false]
+      : await Promise.all([
+          secretsMatch(presented, expected),
+          next ? secretsMatch(presented, next) : Promise.resolve(false),
+        ]);
+  if (!current && !upcoming) {
     throw new DomainError(
       "unauthorized",
       "a valid bearer token is required in the Authorization header",

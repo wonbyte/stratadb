@@ -108,6 +108,10 @@ export interface RequestMetric {
   readonly durationMs: number;
   /** The `x-stratadb-cache` value of a key-value read, or "". */
   readonly cache: string;
+  /** What the client says it is (`x-stratadb-caller`), or "". */
+  readonly caller: string;
+  /** The Cloudflare data centre that ran the request, or "". */
+  readonly colo: string;
 }
 
 /**
@@ -116,6 +120,7 @@ export interface RequestMetric {
  *   index1   route
  *   blob1    route          blob2  method      blob3  status
  *   blob4    status class ("2xx", "4xx", ...)   blob5  cache status
+ *   blob6    caller (x-stratadb-caller), or ""  blob7  data centre
  *   double1  duration in milliseconds
  *
  * Never throws: losing a metric must not fail the request it describes.
@@ -133,6 +138,8 @@ export function recordRequest(
         String(metric.status),
         `${Math.floor(metric.status / 100)}xx`,
         metric.cache,
+        metric.caller,
+        metric.colo,
       ],
       doubles: [metric.durationMs],
     });

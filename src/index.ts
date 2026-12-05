@@ -13,6 +13,8 @@ import {
   dispatch,
   jsonResponse,
   REQUEST_ID_HEADER,
+  callerOf,
+  clientRequestIdOf,
   requestIdFor,
   toErrorResponse,
   type RequestContext,
@@ -26,6 +28,7 @@ import {
   traceparentOf,
 } from "./observability";
 import { enforceRateLimit } from "./rate-limit";
+import { warmShardMap } from "./router";
 import { handleAdmin } from "./routes-admin";
 import { handleKv } from "./routes-kv";
 import { handleLedger } from "./routes-ledger";
@@ -114,6 +117,11 @@ async function route(ctx: RequestContext): Promise<Response> {
     ctx.requestId,
   );
   await refuseWritesWhenReadOnly(ctx);
+  // Fetches the shard map hint (if this isolate's copy has expired) while
+  // the rest of the request is prepared, instead of after it.
+  if (path.startsWith(KV_PREFIX) || path.startsWith(TRANSACTIONS_PREFIX)) {
+    warmShardMap(ctx.env, ctx.waitUntil);
+  }
   if (path === "/") {
     return dispatch(ctx, {
       GET: () => jsonResponse(200, { service: "stratadb" }),
@@ -181,12 +189,15 @@ export default {
       status: response.status,
       durationMs: Date.now() - startedAt,
       cache: response.headers.get("x-stratadb-cache") ?? "",
+      caller: callerOf(request),
+      colo: typeof request.cf?.colo === "string" ? request.cf.colo : "",
     };
     recordRequest(env, metric);
     // The path is not logged: it contains keys and account ids, which may
     // be sensitive. The route name and the request id identify the request.
     log("info", "request", {
       requestId: ctx.requestId,
+      clientRequestId: clientRequestIdOf(request),
       traceId: trace.traceId,
       spanId: trace.spanId,
       ...metric,

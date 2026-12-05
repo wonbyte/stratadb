@@ -74,14 +74,31 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
 };
 
 /**
- * Picks the request id: the caller's `x-request-id` when it is well formed
- * (so a client can correlate its own logs), otherwise a new random UUID.
+ * A new request id. Always generated here, never taken from the client:
+ * an id that a client chooses could collide with, or impersonate, another
+ * request in the logs. A client's own id is logged next to it (see
+ * {@link clientRequestIdOf}).
  */
-export function requestIdFor(request: Request): string {
+export function requestIdFor(_request: Request): string {
+  return crypto.randomUUID();
+}
+
+/** The client's own `x-request-id`, when well formed, for correlation. */
+export function clientRequestIdOf(request: Request): string | undefined {
   const supplied = request.headers.get(REQUEST_ID_HEADER);
   return supplied !== null && REQUEST_ID_PATTERN.test(supplied)
     ? supplied
-    : crypto.randomUUID();
+    : undefined;
+}
+
+/** Header a client may use to say what it is, for metrics. */
+export const CALLER_HEADER = "x-stratadb-caller";
+const CALLER_PATTERN = /^[a-z0-9-]{1,32}$/;
+
+/** The client's `x-stratadb-caller`, when well formed; otherwise "". */
+export function callerOf(request: Request): string {
+  const supplied = request.headers.get(CALLER_HEADER)?.toLowerCase() ?? "";
+  return CALLER_PATTERN.test(supplied) ? supplied : "";
 }
 
 /** Builds a JSON response. */

@@ -163,11 +163,13 @@ describe("request metrics", () => {
     const missing = await callWith({ METRICS }, "/nope");
     await missing.body?.cancel();
 
-    expect(points.map((point) => point.blobs)).toEqual([
-      ["/kv", "PUT", "201", "2xx", ""],
-      ["/kv", "GET", "200", "2xx", "miss"],
-      ["other", "GET", "404", "4xx", ""],
+    // blob6 is the caller (none here), blob7 the data centre.
+    expect(points.map((point) => point.blobs?.slice(0, 6))).toEqual([
+      ["/kv", "PUT", "201", "2xx", "", ""],
+      ["/kv", "GET", "200", "2xx", "miss", ""],
+      ["other", "GET", "404", "4xx", "", ""],
     ]);
+    expect(points.every((point) => point.blobs?.length === 7)).toBe(true);
     for (const point of points) {
       expect(point.indexes).toHaveLength(1);
       expect(point.doubles?.[0]).toBeGreaterThanOrEqual(0);
@@ -185,7 +187,13 @@ describe("request metrics", () => {
     );
     await response.body?.cancel();
     expect(response.status).toBe(401);
-    expect(points[0]?.blobs).toEqual(["/", "GET", "401", "4xx", ""]);
+    expect(points[0]?.blobs?.slice(0, 5)).toEqual([
+      "/",
+      "GET",
+      "401",
+      "4xx",
+      "",
+    ]);
   });
 
   it("does not fail the request when a metric cannot be written", async () => {

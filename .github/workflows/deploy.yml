@@ -7,10 +7,14 @@
 # stand between a merge and production.
 #
 # One-time setup (see README.md, "Deploying"):
-#   Repository secrets     CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
 #   Repository variable    RUNNER (optional; the self-hosted runner label)
-#   Environment "production"  secrets API_TOKEN and ADMIN_TOKEN, variable WORKER_URL,
-#                             and required reviewers for the approval step
+#   Environment "production"  secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
+#                             API_TOKEN and ADMIN_TOKEN; variable WORKER_URL;
+#                             required reviewers; deployment branches: main only
+#
+# The Cloudflare credentials must be ENVIRONMENT secrets: only a job that
+# names the environment (and so waits for approval, from main) can read
+# them. As repository secrets, any workflow on any branch could deploy.
 
 name: Deploy
 
@@ -61,8 +65,9 @@ jobs:
           API_TOKEN: ${{ secrets.API_TOKEN }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
 
-      # Liveness, authentication, the shard map, backup status and the
-      # cluster audit. No test data is ever written to production.
+      # Liveness, authentication, the shard map and backup status. No test
+      # data is ever written, and the full cluster audit is skipped: it
+      # scans every shard and would hold up live traffic.
       - name: Smoke test production (read-only)
         run: node scripts/smoke.mjs --read-only
         env:

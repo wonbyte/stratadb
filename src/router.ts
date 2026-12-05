@@ -39,10 +39,19 @@ export interface MapSource {
 
 /**
  * How long an isolate trusts its in-memory copy before re-reading the hint.
- * Short, because the cost of a stale copy is an extra round trip per
- * request that hits a moved slot.
+ * A stale copy is cheap: shards check ownership on every call, so the first
+ * request that reaches a moved slot is bounced, fetches the authoritative
+ * map once for the whole isolate, and continues. Reading the hint, on the
+ * other hand, is a KV read on the request path, slow in a quiet location.
  */
-export const MAP_CACHE_TTL_MS = 30_000;
+export const MAP_CACHE_TTL_MS = 5 * 60_000;
+
+/**
+ * How long KV's edge keeps the hint, in seconds. Stale hints are harmless
+ * for the same reason; the default (60 s) is shorter than an isolate's
+ * copy lives, so a quiet location would read KV centrally every time.
+ */
+const HINT_KV_CACHE_TTL_SECONDS = 300;
 
 /**
  * How many times one request is routed before giving up. The first attempt
@@ -54,7 +63,12 @@ export const MAX_ROUTING_ATTEMPTS = 4;
 export function mapSourceFor(env: Cloudflare.Env): MapSource {
   return {
     async readHint() {
-      return parseShardMap(await env.SHARD_MAP.get(SHARD_MAP_KV_KEY, "json"));
+      return parseShardMap(
+        await env.SHARD_MAP.get(SHARD_MAP_KV_KEY, {
+          type: "json",
+          cacheTtl: HINT_KV_CACHE_TTL_SECONDS,
+        }),
+      );
     },
     readAuthoritative() {
       // Reading the map is idempotent, so it may be retried.
@@ -107,17 +121,50 @@ async function readHintSafely(source: MapSource): Promise<ShardMap | null> {
   }
 }
 
+/** Whether this isolate's copy of the map is young enough to use. */
+function cacheIsFresh(): boolean {
+  // Date.now() is used for cache expiry only, never for ordering.
+  return cached !== null && Date.now() - cached.loadedAt < MAP_CACHE_TTL_MS;
+}
+
 /** Returns the best map available without asking the Directory if possible. */
 async function hintedMap(
   source: MapSource,
   readAuthoritative: () => Promise<ShardMap>,
 ): Promise<ShardMap> {
-  // Date.now() is used for cache expiry only, never for ordering.
-  if (cached !== null && Date.now() - cached.loadedAt < MAP_CACHE_TTL_MS) {
+  if (cached !== null && cacheIsFresh()) {
     return cached.map;
   }
-  const hint = await readHintSafely(source);
-  return remember(hint ?? (await readAuthoritative()));
+  return remember(
+    (await readHintSafely(source)) ?? (await readAuthoritative()),
+  );
+}
+
+/**
+ * Starts loading the shard map into this isolate's cache if its copy has
+ * expired, without making the request wait. The Worker calls this as soon
+ * as it knows a request will need the map, so that the KV read overlaps
+ * the rest of the request's work (the cache lookup, say) instead of
+ * following it. Kept alive with `waitUntil`; never fails (routing reports
+ * errors itself).
+ *
+ * Nothing is shared between requests: a promise left behind by a request
+ * that has ended can never settle, and anything awaiting it would hang.
+ */
+export function warmShardMap(
+  env: Cloudflare.Env,
+  waitUntil: (work: Promise<unknown>) => void,
+): void {
+  if (cacheIsFresh()) {
+    return;
+  }
+  const source = mapSourceFor(env);
+  waitUntil(
+    readHintSafely(source).then(
+      (hint) => (hint === null ? undefined : remember(hint)),
+      () => undefined,
+    ),
+  );
 }
 
 /**

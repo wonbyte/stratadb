@@ -109,4 +109,19 @@ describe("loadConfig", () => {
     // Still within the in-memory lifetime: served from memory.
     expect(await loadConfig(flaky)).toEqual(CUSTOM);
   });
+
+  it("does not retry KV on every request during an outage", async () => {
+    let reads = 0;
+    const broken = {
+      CONFIG: {
+        get: () => {
+          reads += 1;
+          return Promise.reject(new Error("KV is down"));
+        },
+      },
+    } as unknown as Cloudflare.Env;
+    await loadConfig(broken);
+    await loadConfig(broken);
+    expect(reads).toBe(1);
+  });
 });

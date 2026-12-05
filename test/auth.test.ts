@@ -171,3 +171,32 @@ describe("separate data and admin tokens", () => {
     }
   });
 });
+
+describe("token rotation", () => {
+  const request = (token: string): Request =>
+    new Request("https://stratadb/kv/k", {
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+  it("accepts API_TOKEN_NEXT as well as API_TOKEN while it is set", async () => {
+    const rotating = {
+      ...env,
+      API_TOKEN_NEXT: "the-next-token",
+    } as Cloudflare.Env;
+    await requireBearerToken(request(TOKEN), rotating, "api", "r");
+    await requireBearerToken(request("the-next-token"), rotating, "api", "r");
+    await expect(
+      requireBearerToken(request("the-next-token"), env, "api", "r"),
+    ).rejects.toThrow(DomainError);
+  });
+
+  it("never lets the next API token open admin routes", async () => {
+    const rotating = {
+      ...env,
+      API_TOKEN_NEXT: "the-next-token",
+    } as Cloudflare.Env;
+    await expect(
+      requireBearerToken(request("the-next-token"), rotating, "admin", "r"),
+    ).rejects.toThrow(DomainError);
+  });
+});

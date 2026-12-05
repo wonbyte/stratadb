@@ -99,7 +99,17 @@ export function parseConfig(value: unknown): RuntimeConfig {
   }
 }
 
-/** The isolate-wide copy. Lost when the isolate is recycled; only a cache. */
+/**
+ * How long a failed read of the configuration is remembered, in
+ * milliseconds. During a KV outage the fallback is used without trying KV
+ * again on every request (each failed try costs the request its latency).
+ */
+export const CONFIG_FAILURE_TTL_MS = 5_000;
+
+/**
+ * The isolate-wide copy. Lost when the isolate is recycled; only a cache.
+ * `loadedAt` is set back after a failed read so that it expires sooner.
+ */
 let cached: { config: RuntimeConfig; loadedAt: number } | null = null;
 
 /** Forgets the in-memory copy. For tests, and after an admin update. */
@@ -119,12 +129,19 @@ export async function loadConfig(env: Cloudflare.Env): Promise<RuntimeConfig> {
   if (cached !== null && now - cached.loadedAt < CONFIG_CACHE_TTL_MS) {
     return cached.config;
   }
+  // Not shared between concurrent requests: a promise left behind by a
+  // request that has ended can never settle.
   try {
     const config = parseConfig(await env.CONFIG.get(CONFIG_KV_KEY, "json"));
     cached = { config, loadedAt: now };
     return config;
   } catch {
-    return cached?.config ?? DEFAULT_CONFIG;
+    const config = cached?.config ?? DEFAULT_CONFIG;
+    cached = {
+      config,
+      loadedAt: now - CONFIG_CACHE_TTL_MS + CONFIG_FAILURE_TTL_MS,
+    };
+    return config;
   }
 }
 
