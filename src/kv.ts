@@ -96,6 +96,14 @@ export interface KvCommitOutcome {
   readonly snapshot: number;
   /** True when this was a retry of an already committed transaction. */
   readonly replayed: boolean;
+  /**
+   * For a commit that writes one key: whether that key had a live value
+   * just before the commit. Stored with the idempotency record, so a replay
+   * reports what the original write found even after the old version has
+   * been garbage-collected. Null for other commits, and for records stored
+   * before this was kept.
+   */
+  readonly existedBefore: boolean | null;
 }
 
 /** Most keys one commit may read. */
@@ -125,6 +133,25 @@ export const CLIENT_KEY_RETENTION_MS = 24 * 60 * 60 * 1_000;
  * retries of one HTTP request, which are over within seconds.
  */
 export const AUTO_KEY_PREFIX = "auto:";
+
+/**
+ * Checks an Idempotency-Key sent by a client for a key-value write. The
+ * `auto:` prefix is reserved for keys the Worker makes up itself, which are
+ * kept only minutes: a client key with it would lose its day of protection.
+ *
+ * @throws DomainError `invalid_request`.
+ */
+export function validateClientIdempotencyKey(
+  key: unknown,
+): asserts key is string {
+  validateId(key, "Idempotency-Key");
+  if (key.startsWith(AUTO_KEY_PREFIX)) {
+    throw new DomainError(
+      "invalid_request",
+      `Idempotency-Key must not start with "${AUTO_KEY_PREFIX}"; that prefix is reserved`,
+    );
+  }
+}
 
 /** How long the record of a Worker-generated key is kept, in milliseconds. */
 export const AUTO_KEY_RETENTION_MS = 5 * 60 * 1_000;
@@ -168,6 +195,14 @@ export const KV_MIGRATION_STATEMENTS: Migration["statements"] = [
      expires_at INTEGER NOT NULL,
      PRIMARY KEY (slot, idempotency_key)
    ) WITHOUT ROWID`,
+];
+
+/**
+ * Whether the one key a single-key commit wrote existed before it (see
+ * KvCommitOutcome.existedBefore). Null for multi-key commits and old rows.
+ */
+export const KV_COMMIT_EXISTED_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE kv_commits ADD COLUMN existed INTEGER",
 ];
 
 /** A slot's commit sequence and snapshot floor. */
@@ -346,8 +381,8 @@ function findReplay(
   commit: KvCommit,
 ): KvCommitOutcome | null {
   const row = sql
-    .exec<{ fingerprint: string; seq: number }>(
-      "SELECT fingerprint, seq FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+    .exec<{ fingerprint: string; seq: number; existed: number | null }>(
+      "SELECT fingerprint, seq, existed FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
       slot,
       commit.idempotencyKey,
     )
@@ -361,7 +396,11 @@ function findReplay(
       `idempotency key ${commit.idempotencyKey} was already used for a different transaction`,
     );
   }
-  return { snapshot: row.seq, replayed: true };
+  return {
+    snapshot: row.seq,
+    replayed: true,
+    existedBefore: row.existed === null ? null : row.existed === 1,
+  };
 }
 
 /**
@@ -508,6 +547,11 @@ export function commitKeys(
   const meta = readSlotMeta(sql, slot);
   validateReads(sql, commit.reads, meta.seq, onMismatch);
 
+  const single = commit.writes.length === 1 ? commit.writes[0] : undefined;
+  const existedBefore =
+    single === undefined
+      ? null
+      : itemAt(sql, single.key, meta.seq).version !== null;
   const seq = meta.seq + 1;
   writeSlotMeta(sql, slot, { ...meta, seq });
   for (const write of commit.writes) {
@@ -517,14 +561,16 @@ export function commitKeys(
     ? AUTO_KEY_RETENTION_MS
     : CLIENT_KEY_RETENTION_MS;
   sql.exec(
-    `INSERT INTO kv_commits (slot, idempotency_key, fingerprint, seq, expires_at)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO kv_commits
+       (slot, idempotency_key, fingerprint, seq, expires_at, existed)
+     VALUES (?, ?, ?, ?, ?, ?)`,
     slot,
     commit.idempotencyKey,
     commit.fingerprint,
     seq,
     now + retention,
+    existedBefore === null ? null : existedBefore ? 1 : 0,
   );
   collectGarbage(sql, slot, now);
-  return { snapshot: seq, replayed: false };
+  return { snapshot: seq, replayed: false, existedBefore };
 }

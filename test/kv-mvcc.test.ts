@@ -519,7 +519,7 @@ describe("transactions", () => {
     // attempt. It must get the stored result, not a conflict.
     await evictDurableObject(shard);
     const retry = valueOf(await shard.commitKeys(commit, REQUEST_ID));
-    expect(retry).toEqual({ snapshot: first.snapshot, replayed: true });
+    expect(retry).toEqual({ ...first, replayed: true });
     expect((await read(shard, "{t}:a")).version).toBe(first.snapshot);
   });
 
@@ -827,7 +827,7 @@ describe("history and a slot move", () => {
     ).toBe("old");
     // A retry of the commit is recognised there too.
     expect(valueOf(await target.commitKeys(commit, REQUEST_ID))).toEqual({
-      snapshot: committed.snapshot,
+      ...committed,
       replayed: true,
     });
     // The sequence continues; versions stay comparable across the move.
@@ -846,5 +846,40 @@ describe("history and a slot move", () => {
         ),
       ),
     ).toBe("precondition_failed");
+  });
+});
+
+describe("replayed single-key writes", () => {
+  it("report what the original write found even after old versions are collected", async () => {
+    const shard = await freshShard();
+    const key = unique("gc");
+    const any = { kind: "any" } as const;
+    valueOf(await shard.putValue(key, "a", any, autoKey()));
+    const clientKey = unique("client");
+    const first = valueOf(await shard.putValue(key, "b", any, clientKey));
+    expect(first.outcome).toBe("updated");
+    // The superseded version is garbage-collected while the idempotency
+    // record (kept a day for a client key) is still there.
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "DELETE FROM kv_versions WHERE key = ? AND seq < ?",
+        key,
+        first.version,
+      );
+    });
+    const retry = valueOf(await shard.putValue(key, "b", any, clientKey));
+    expect(retry).toEqual({ ...first, replayed: true });
+
+    const gone = unique("client");
+    const deleted = valueOf(await shard.deleteValue(key, any, gone));
+    expect(deleted.existed).toBe(true);
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "DELETE FROM kv_versions WHERE key = ? AND seq < ?",
+        key,
+        deleted.snapshot,
+      );
+    });
+    expect(valueOf(await shard.deleteValue(key, any, gone)).existed).toBe(true);
   });
 });

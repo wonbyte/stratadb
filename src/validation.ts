@@ -59,6 +59,11 @@ export function validateKey(key: string): void {
   if (key.length === 0) {
     throw new DomainError("invalid_request", "key must not be empty");
   }
+  if (key === "." || key === "..") {
+    // URL normalization turns /kv/. and /kv/.. into other paths, so such a
+    // key could be written in a transaction but never read or deleted.
+    throw new DomainError("invalid_request", `key must not be "${key}"`);
+  }
   if (utf8ByteLength(key) > MAX_KEY_BYTES) {
     throw new DomainError(
       "invalid_request",

@@ -22,17 +22,24 @@ import {
   readJsonObject,
   type RequestContext,
 } from "./http";
-import { commonSlot, type KvCommit, type KvRead, type KvWrite } from "./kv";
+import {
+  commonSlot,
+  validateClientIdempotencyKey,
+  type KvCommit,
+  type KvRead,
+  type KvWrite,
+} from "./kv";
 import { callOwner } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
-import { MAX_VALUE_BYTES, validateId } from "./validation";
+import { MAX_VALUE_BYTES } from "./validation";
 
 /**
  * Largest commit body accepted, in bytes: room for the maximum number of
- * maximum-size values with JSON escaping, and still far below any platform
- * request or RPC limit.
+ * maximum-size values (16 x 64 KiB) even when JSON escaping makes each
+ * byte six (a \uXXXX escape), and still far below any platform request or
+ * RPC limit.
  */
-export const MAX_COMMIT_BODY_BYTES = 2 * 1024 * 1024;
+export const MAX_COMMIT_BODY_BYTES = 8 * 1024 * 1024;
 
 /**
  * Largest snapshot-read body accepted, in bytes: room for the maximum
@@ -131,7 +138,7 @@ async function parseCommit(request: Request): Promise<KvCommit> {
   if (idempotencyKey === null) {
     throw invalid("the Idempotency-Key header is required");
   }
-  validateId(idempotencyKey, "Idempotency-Key");
+  validateClientIdempotencyKey(idempotencyKey);
   const body = await readJsonObject(request, MAX_COMMIT_BODY_BYTES);
   const reads = arrayField(body, "reads").map(parseRead);
   const writes = arrayField(body, "writes").map(parseWrite);

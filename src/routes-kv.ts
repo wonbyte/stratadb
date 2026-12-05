@@ -26,7 +26,7 @@ import {
   readBodyText,
   type RequestContext,
 } from "./http";
-import { AUTO_KEY_PREFIX } from "./kv";
+import { AUTO_KEY_PREFIX, validateClientIdempotencyKey } from "./kv";
 import { log } from "./log";
 import {
   defaultCacheStore,
@@ -36,7 +36,7 @@ import {
 import { callOwner } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import type { WriteCondition } from "./shard";
-import { MAX_VALUE_BYTES, validateId, validateKey } from "./validation";
+import { MAX_VALUE_BYTES, validateKey } from "./validation";
 
 /** Query parameter selecting a snapshot for GET. */
 const SNAPSHOT_PARAM = "snapshot";
@@ -135,6 +135,16 @@ async function readAtSnapshot(
   return { item, snapshot, cache: "bypass" };
 }
 
+/**
+ * The namespace of this deployment's cache entries. Fixed per deployment
+ * (not taken from the request URL, which the caller chooses), so that
+ * every caller shares one cache, and two deployments in the same zone can
+ * never read each other's entries.
+ */
+export function cacheOrigin(env: Cloudflare.Env): string {
+  return `https://stratadb-cache/${encodeURIComponent(env.DEPLOYMENT)}`;
+}
+
 /** A read of the latest value, through the cache when it is enabled. */
 async function readLatest(
   ctx: RequestContext,
@@ -155,9 +165,7 @@ async function readLatest(
     {
       store: defaultCacheStore(),
       loadLatest,
-      // The request's own origin, so that two deployments can never read
-      // each other's cache entries.
-      origin: ctx.url.origin,
+      origin: cacheOrigin(ctx.env),
       now: Date.now,
       background: ctx.waitUntil,
     },
@@ -228,7 +236,7 @@ function writeIdempotencyKey(request: Request): string {
   if (supplied === null) {
     return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
   }
-  validateId(supplied, "Idempotency-Key");
+  validateClientIdempotencyKey(supplied);
   return supplied;
 }
 

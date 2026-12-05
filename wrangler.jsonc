@@ -53,6 +53,10 @@
     "Directory": { "type": "durable-object", "storage": "sqlite" },
     "Coordinator": { "type": "durable-object", "storage": "sqlite" }
   },
+  // DEPLOYMENT names the read cache's namespace. It must differ between
+  // deployments that could share a zone's cache, and must not depend on the
+  // address a request used: public and service-binding traffic share it.
+  "vars": { "DEPLOYMENT": "stratadb" },
   // Secrets the Worker cannot run without. Values are never stored here:
   // locally they come from .dev.vars, in deployments from Wrangler secrets.
   "secrets": {
@@ -63,6 +67,7 @@
   "env": {
     "production": {
       "name": "stratadb-production",
+      "vars": { "DEPLOYMENT": "stratadb-production" },
       // A custom domain, because the Cache API does nothing on workers.dev:
       // there, `put` stores nothing and `match` always misses, without an
       // error, so every read would be a cache miss.

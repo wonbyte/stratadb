@@ -224,3 +224,43 @@ describe("/kv/<key>", () => {
     expect(await Promise.all(reads.map((read) => read.text()))).toEqual(keys);
   });
 });
+
+describe("review fixes for /kv", () => {
+  it("keeps a leading byte-order mark, also when read from the cache", async () => {
+    const key = unique("bom");
+    const body = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]); // BOM + "hi"
+    const put = await call(kvPath(key), { method: "PUT", body });
+    expect(put.status).toBe(201);
+    await put.body?.cancel();
+    for (let read = 0; read < 2; read++) {
+      const response = await call(kvPath(key));
+      expect(response.status).toBe(200);
+      expect([...new Uint8Array(await response.arrayBuffer())]).toEqual([
+        ...body,
+      ]);
+    }
+  });
+
+  it("refuses a client Idempotency-Key with the reserved auto: prefix", async () => {
+    const response = await call(kvPath(unique("auto")), {
+      method: "PUT",
+      body: "v",
+      headers: { "idempotency-key": "auto:mine" },
+    });
+    expect(response.status).toBe(400);
+    expect((await errorOf(response)).error).toBe("invalid_request");
+  });
+
+  it('refuses the keys "." and ".." in a transaction', async () => {
+    const response = await call("/transactions/commit", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": unique("dots"),
+      },
+      body: JSON.stringify({ writes: [{ key: "..", value: "x" }] }),
+    });
+    expect(response.status).toBe(400);
+    expect((await errorOf(response)).error).toBe("invalid_request");
+  });
+});

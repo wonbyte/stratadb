@@ -81,6 +81,7 @@ import {
 import {
   commitKeys,
   KV_MIGRATION_STATEMENTS,
+  KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
   liveBefore,
   readKeys,
   type KvCommit,
@@ -167,6 +168,14 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 9,
     name: "restore bookkeeping",
     statements: RESTORE_STATE_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 10,
+    name: "outcome of single-key writes in idempotency records",
+    statements: [
+      ...KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
+      ...retriggerStatements("kv_commits"),
+    ],
   },
 ];
 
@@ -350,7 +359,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       // synchronous transaction, so no other request can slip in between.
       this.write(() => {
         const existed = this.currentVersion(key) !== null;
-        const { snapshot, replayed } = this.commitOne(
+        const { snapshot, replayed, existedBefore } = this.commitOne(
           key,
           value,
           condition,
@@ -360,7 +369,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         // A replay reports what the ORIGINAL write found, not what is
         // there now (which is, at the least, the original write itself).
         const created = replayed
-          ? !liveBefore(this.sql, key, snapshot)
+          ? !(existedBefore ?? liveBefore(this.sql, key, snapshot))
           : !existed;
         return {
           outcome: created ? "created" : "updated",
@@ -384,7 +393,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return capture(() =>
       this.write(() => {
         const existedNow = this.currentVersion(key) !== null;
-        const { snapshot, replayed } = this.commitOne(
+        const { snapshot, replayed, existedBefore } = this.commitOne(
           key,
           null,
           condition,
@@ -392,7 +401,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           fingerprint,
         );
         const existed = replayed
-          ? liveBefore(this.sql, key, snapshot)
+          ? (existedBefore ?? liveBefore(this.sql, key, snapshot))
           : existedNow;
         return { existed, snapshot, replayed };
       }),

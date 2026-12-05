@@ -169,7 +169,14 @@ async function readValue(
   version: number,
 ): Promise<string | null> {
   const response = await deps.store.match(valueUrl(deps.origin, key, version));
-  return response === undefined ? null : response.text();
+  if (response === undefined) {
+    return null;
+  }
+  // Not response.text(): that drops a leading byte-order mark, which is
+  // part of the stored value.
+  return new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(
+    await response.arrayBuffer(),
+  );
 }
 
 /**
@@ -245,6 +252,10 @@ function remember(
   if (pointerIsFresh || options.pointerTtlSeconds <= 0) {
     return;
   }
+  // The cache has no compare-and-set, so a slow write can still replace a
+  // pointer from a later snapshot. That costs a refresh, not correctness:
+  // `storedAt` is when THIS version was confirmed as the latest, so a
+  // `max-stale` reader is never served data older than it allowed.
   const pointer: Pointer = { version: item.version, snapshot, storedAt: now };
   putInBackground(
     deps,

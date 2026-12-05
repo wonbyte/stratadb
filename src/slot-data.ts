@@ -32,6 +32,8 @@ export interface KvCommitRecord {
   readonly fingerprint: string;
   readonly seq: number;
   readonly expiresAt: number;
+  /** See KvCommitOutcome.existedBefore. Absent from older senders. */
+  readonly existed?: number | null;
 }
 
 /** An account row in transit. */
@@ -318,8 +320,10 @@ function exportCommits(
       fingerprint: string;
       seq: number;
       expires_at: number;
+      existed: number | null;
     }>(
-      `SELECT idempotency_key, fingerprint, seq, expires_at FROM kv_commits
+      `SELECT idempotency_key, fingerprint, seq, expires_at, existed
+       FROM kv_commits
        WHERE slot = ? AND idempotency_key > ? AND expires_at > ?
        ORDER BY idempotency_key LIMIT ?`,
       slot,
@@ -333,6 +337,7 @@ function exportCommits(
       fingerprint: row.fingerprint,
       seq: row.seq,
       expiresAt: row.expires_at,
+      existed: row.existed,
     }));
   const last = commits.at(-1);
   const next: SlotCursor | null =
@@ -427,13 +432,14 @@ export function importSlotPage(
   for (const row of page.commits) {
     sql.exec(
       `INSERT OR REPLACE INTO kv_commits
-         (slot, idempotency_key, fingerprint, seq, expires_at)
-       VALUES (?, ?, ?, ?, ?)`,
+         (slot, idempotency_key, fingerprint, seq, expires_at, existed)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       slot,
       row.idempotencyKey,
       row.fingerprint,
       row.seq,
       row.expiresAt,
+      row.existed ?? null,
     );
   }
   for (const row of page.accounts) {

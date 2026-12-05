@@ -500,14 +500,24 @@ restore the cluster.
 | `PUT /kv/<key>`    | 201 created, 200 update | body is the value, at most 65,536 B |
 | `DELETE /kv/<key>` | 204                     | idempotent: 204 even if missing     |
 
-Keys are at most 512 bytes of UTF-8 and may contain slashes.
+Keys are at most 512 bytes of UTF-8 and may contain slashes; `.` and `..`
+are not allowed (URLs cannot address them). Values are stored byte for
+byte, including a leading byte-order mark.
 
 Every write is applied **at most once**. A `PUT` or `DELETE` may carry an
 `Idempotency-Key` header; repeating the request with the same key (after a
 timeout or a 503, say) returns the stored result with
 `Idempotent-Replayed: true` instead of writing again. Without the header
 the Worker generates a key per request, which protects its own internal
-retries; a client that retries on its own should send one.
+retries; a client that retries on its own should send one. Client keys are
+kept for 24 hours and must not start with `auto:` (reserved for generated
+keys, which are kept 5 minutes).
+
+A `503` on a write means the outcome is unknown: the write may or may not
+have been applied. Retry it **with the same `Idempotency-Key`**; a fresh key
+would apply it a second time if the first attempt did succeed. A `409` is
+either a conflict or `idempotency_conflict` (the key was already used for a
+different request); tell them apart by the `error` field.
 
 Every value has a **version**, returned as an `ETag`. Writes can be made
 conditional, and a failed condition answers 412 and changes nothing:

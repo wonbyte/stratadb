@@ -78,7 +78,14 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
   },
   {
     name: "kv_commits",
-    columns: ["slot", "idempotency_key", "fingerprint", "seq", "expires_at"],
+    columns: [
+      "slot",
+      "idempotency_key",
+      "fingerprint",
+      "seq",
+      "expires_at",
+      "existed",
+    ],
     primaryKey: ["slot", "idempotency_key"],
   },
   {
@@ -129,12 +136,23 @@ const HOLDS_COLUMNS_AT_MIGRATION_5: readonly string[] = [
   "check_at",
 ];
 
+/** The columns of `kv_commits` before shard migration 10 added `existed`. */
+const KV_COMMITS_COLUMNS_AT_MIGRATION_5: readonly string[] = [
+  "slot",
+  "idempotency_key",
+  "fingerprint",
+  "seq",
+  "expires_at",
+];
+
 /** LOGGED_TABLES exactly as shard migration 5 saw it. */
 const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.map(
   (spec) =>
     spec.name === "holds"
       ? { ...spec, columns: HOLDS_COLUMNS_AT_MIGRATION_5 }
-      : spec,
+      : spec.name === "kv_commits"
+        ? { ...spec, columns: KV_COMMITS_COLUMNS_AT_MIGRATION_5 }
+        : spec,
 );
 
 /** A value SQLite can hand back for the column types this schema uses. */

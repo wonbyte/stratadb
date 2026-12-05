@@ -242,8 +242,10 @@ export async function readBodyText(
   }
   try {
     // `fatal` makes invalid UTF-8 an error instead of silently replacing
-    // bytes, so what is stored is exactly what was sent.
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+    // bytes, and `ignoreBOM` keeps a leading byte-order mark as part of the
+    // text instead of dropping it, so what is stored is exactly what was
+    // sent.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
       bytes,
     );
   } catch {
