@@ -126,6 +126,13 @@ export interface LedgerAudit {
   readonly entryCount: number;
   /** Sum of the balances on this shard. */
   readonly balanceSum: number;
+  /**
+   * Sum of the balances in the slots this shard is the authority for (owned,
+   * or exporting while a move copies them away). Each slot is counted by
+   * exactly one shard, so these add up to zero across the cluster even in
+   * the middle of a move, when the same rows exist on two shards.
+   */
+  readonly authoritativeBalanceSum: number;
   /** Sum of the entries on this shard. Equals `balanceSum` when consistent. */
   readonly entrySum: number;
   /**
@@ -585,6 +592,15 @@ function count(sql: SqlStorage, query: string): number {
 }
 
 /**
+ * Runs a SUM exactly. SQLite sums integers in 64 bits, but a JavaScript
+ * number is only exact to 2^53, so the total is read as text and compared
+ * as a BigInt.
+ */
+function exactSum(sql: SqlStorage, query: string): bigint {
+  return BigInt(sql.exec<{ n: string }>(query).one().n);
+}
+
+/**
  * Checks the ledger rows of this shard with aggregate queries. Read-only,
  * and deliberately NOT gated on slot ownership: an audit must be able to
  * look at everything a shard holds, including slots in mid-move.
@@ -592,13 +608,20 @@ function count(sql: SqlStorage, query: string): number {
 export function auditLedger(sql: SqlStorage): LedgerAudit {
   const accountCount = count(sql, "SELECT COUNT(*) AS n FROM accounts");
   const entryCount = count(sql, "SELECT COUNT(*) AS n FROM entries");
-  const balanceSum = count(
+  const balanceSum = exactSum(
     sql,
-    "SELECT COALESCE(SUM(balance), 0) AS n FROM accounts",
+    "SELECT CAST(COALESCE(SUM(balance), 0) AS TEXT) AS n FROM accounts",
   );
-  const entrySum = count(
+  const authoritativeBalanceSum = exactSum(
     sql,
-    "SELECT COALESCE(SUM(amount), 0) AS n FROM entries",
+    `SELECT CAST(COALESCE(SUM(balance), 0) AS TEXT) AS n FROM accounts
+     WHERE slot IN (
+       SELECT slot FROM slots WHERE state IN ('owned', 'exporting')
+     )`,
+  );
+  const entrySum = exactSum(
+    sql,
+    "SELECT CAST(COALESCE(SUM(amount), 0) AS TEXT) AS n FROM entries",
   );
   const mismatchedAccounts = count(
     sql,
@@ -622,8 +645,9 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
   return {
     accountCount,
     entryCount,
-    balanceSum,
-    entrySum,
+    balanceSum: Number(balanceSum),
+    authoritativeBalanceSum: Number(authoritativeBalanceSum),
+    entrySum: Number(entrySum),
     mismatchedAccounts,
     overdrawnUserAccounts,
     pendingHolds,

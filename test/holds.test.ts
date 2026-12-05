@@ -270,8 +270,11 @@ describe("attempts", () => {
     expect(valueOf(await shard.prepareTransfer(second, REQUEST_ID))).toBe(
       "prepared",
     );
-    // A late prepare from attempt 1 must not downgrade the hold...
-    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    // A late prepare from attempt 1 must not downgrade the hold, and is not
+    // told it holds a reservation...
+    expect(
+      codeOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID)),
+    ).toBe("transfer_in_progress");
     // ...so attempt 1's abort cannot remove what attempt 2 relies on.
     valueOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID));
     expect((await shard.auditLedger()).pendingHolds).toBe(1);

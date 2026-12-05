@@ -72,8 +72,9 @@ export interface TxnRecord {
   /** How many alarm runs have failed in a row. */
   readonly recoveryAttempts: number;
   /**
-   * Which attempt this is: 1 for the first, one more each time an aborted
-   * transfer id is used again. Every leg and hold carries it, and every
+   * Which attempt this is: a number that grows each time an aborted
+   * transfer id is used again and never repeats, even after a purge (see
+   * nextAttempt). Every leg and hold carries it, and every
    * state change compares it, so nothing from a superseded attempt (a slow
    * driver, a late prepare, an old hold) can act on the current one.
    */
@@ -116,6 +117,17 @@ const NO_VOTE_CODES: ReadonlySet<string> = new Set([
   "balance_limit_exceeded",
   "idempotency_conflict",
 ]);
+
+/**
+ * The number of a new attempt. Attempts must never repeat for a transfer
+ * id, even after the record has been purged and the counter lost: a hold or
+ * a late message from an old attempt would otherwise be taken for the new
+ * one. So the number is the current time in milliseconds, or one more than
+ * the previous attempt if that is larger (a clock that went backwards).
+ */
+export function nextAttempt(previous: number): number {
+  return Math.max(previous + 1, Date.now());
+}
 
 const COORDINATOR_MIGRATIONS: readonly Migration[] = [
   {
@@ -272,7 +284,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
     let final: TxnRecord;
     try {
-      final = await this.drive();
+      final = await this.drive(begun.value.attempt);
     } catch (error) {
       log("warn", "transfer left to the recovery alarm", {
         requestId,
@@ -285,6 +297,19 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
           code: "unavailable",
           reason:
             "the transfer is still being processed and its outcome is unknown; retry with the same idempotency key",
+        },
+      };
+    }
+    if (final.attempt !== begun.value.attempt) {
+      // A newer attempt only starts once this one has aborted, so this
+      // attempt applied nothing. Never report the newer attempt's outcome:
+      // it may be for different parameters.
+      return {
+        ok: false,
+        error: {
+          code: "transfer_in_progress",
+          reason:
+            "this attempt was aborted and the transfer id has been used again; retry with the same idempotency key to see the current attempt",
         },
       };
     }
@@ -383,7 +408,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       request.toAccount,
       request.amount,
       requestId,
-      (existing?.attempt ?? 0) + 1,
+      nextAttempt(existing?.attempt ?? 0),
     );
     return this.require();
   }
@@ -458,10 +483,23 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   // The protocol
   // ---------------------------------------------------------------------
 
-  /** Advances until the transaction is over; arms the retention alarm. */
-  private async drive(): Promise<TxnRecord> {
-    while (!isTerminal(await this.advance())) {
-      // One phase per iteration.
+  /**
+   * Advances until the transaction is over; arms the retention alarm.
+   *
+   * With `attempt`, stops as soon as the stored transaction is no longer
+   * that attempt (a newer request reused the aborted id) and returns the
+   * newer record, so the caller can tell its own attempt was superseded.
+   */
+  private async drive(attempt?: number): Promise<TxnRecord> {
+    for (;;) {
+      const state = await this.advance();
+      const now = this.require();
+      if (attempt !== undefined && now.attempt !== attempt) {
+        return now;
+      }
+      if (isTerminal(state)) {
+        break;
+      }
     }
     await this.ctx.storage.setAlarm(Date.now() + TXN_RETENTION_MS);
     return this.require();

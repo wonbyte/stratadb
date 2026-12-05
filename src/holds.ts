@@ -171,6 +171,7 @@ function isHoldFor(hold: Hold, leg: TransferLeg): boolean {
  *   decision has arrived by then.
  * @throws DomainError `account_not_found`, `insufficient_funds`,
  *   `balance_limit_exceeded`, `idempotency_conflict` (each is a "no" vote),
+ *   `transfer_in_progress` (an older or newer attempt holds the leg; retry),
  *   and `stale_map` or `slot_migrating` if this shard cannot serve the
  *   account.
  */
@@ -198,7 +199,25 @@ export function prepareLeg(
   // a superseded attempt cannot steal the current attempt's hold.
   const hold = findHold(sql, leg.accountId, leg.transferId);
   if (hold !== null) {
+    if (leg.attempt < hold.attempt) {
+      // A late message from a superseded attempt. Answering "prepared"
+      // would let that attempt believe it holds a reservation it does not.
+      // Not a "no" vote: the superseded run just stops, and is retryable.
+      throw new DomainError(
+        "transfer_in_progress",
+        `transfer ${leg.transferId} has a newer attempt in progress`,
+      );
+    }
     if (!sameLeg(hold, leg)) {
+      if (leg.attempt > hold.attempt) {
+        // The id was reused after an abort, and the older attempt's hold is
+        // still waiting for its abort to arrive. That clears on its own, so
+        // this is retryable, not a conflict.
+        throw new DomainError(
+          "transfer_in_progress",
+          `transfer ${leg.transferId} is still releasing an earlier attempt`,
+        );
+      }
       throw conflict(leg);
     }
     if (leg.attempt > hold.attempt) {
@@ -284,11 +303,20 @@ export function abortLeg(sql: SqlStorage, leg: TransferLeg): void {
   }
 }
 
-/** Returns up to `limit` holds whose check time has passed, oldest first. */
+/**
+ * Returns up to `limit` holds whose check time has passed, oldest first.
+ *
+ * Only holds in slots this shard owns: one in a slot that is frozen or
+ * moving cannot be settled here (its new owner will), and since its check
+ * time is never pushed back it would otherwise fill every batch and starve
+ * the holds that can be settled.
+ */
 export function dueHolds(sql: SqlStorage, now: number, limit: number): Hold[] {
   return sql
     .exec<HoldRow>(
-      `SELECT ${HOLD_COLUMNS} FROM holds WHERE check_at <= ?
+      `SELECT ${HOLD_COLUMNS} FROM holds
+       WHERE check_at <= ?
+         AND slot IN (SELECT slot FROM slots WHERE state = 'owned')
        ORDER BY check_at LIMIT ?`,
       now,
       limit,
@@ -307,9 +335,15 @@ export function deferHold(sql: SqlStorage, hold: Hold, checkAt: number): void {
   );
 }
 
-/** Returns the earliest check time of any hold, or null when there is none. */
+/**
+ * Returns the earliest check time of any hold this shard can settle (see
+ * dueHolds), or null when there is none.
+ */
 export function nextHoldCheck(sql: SqlStorage): number | null {
   return sql
-    .exec<{ at: number | null }>("SELECT MIN(check_at) AS at FROM holds")
+    .exec<{ at: number | null }>(
+      `SELECT MIN(check_at) AS at FROM holds
+       WHERE slot IN (SELECT slot FROM slots WHERE state = 'owned')`,
+    )
     .one().at;
 }

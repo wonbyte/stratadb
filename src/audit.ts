@@ -37,7 +37,10 @@ export interface ClusterAudit {
   readonly mapVersion: number;
   readonly movesInProgress: number;
   readonly shards: readonly ShardAudit[];
-  /** Sum of all balances on all shards. Zero when money is conserved. */
+  /**
+   * Sum of all balances, each slot counted once on the shard that is
+   * authoritative for it. Zero when money is conserved.
+   */
   readonly balanceSum: number;
   /** Prepared transfer legs awaiting a decision, cluster-wide. */
   readonly pendingHolds: number;
@@ -182,8 +185,10 @@ export async function auditCluster(
     }
   });
 
+  // Each slot's rows are counted once, on the shard that is authoritative
+  // for it, so a slot being copied is not counted twice.
   const balanceSum = shards.reduce(
-    (sum, shard) => sum + shard.ledger.balanceSum,
+    (sum, shard) => sum + shard.ledger.authoritativeBalanceSum,
     0,
   );
   const pendingHolds = shards.reduce(

@@ -103,25 +103,32 @@ async function openAccounts(): Promise<Fixture> {
   return fixture;
 }
 
+/**
+ * The attempt each recorded transaction is on, as `begin` numbered it.
+ * Attempt numbers are time-based, so a test cannot assume 1.
+ */
+const recordedAttempts = new Map<string, number>();
+
 function legsOf(transfer: TransferRequest): {
   debit: TransferLeg;
   credit: TransferLeg;
 } {
   const { transferId, fromAccount, toAccount, amount } = transfer;
+  const attempt = recordedAttempts.get(transferId) ?? 1;
   return {
     debit: {
       transferId,
       accountId: fromAccount,
       counterparty: toAccount,
       amount: -amount,
-      attempt: 1,
+      attempt,
     },
     credit: {
       transferId,
       accountId: toAccount,
       counterparty: fromAccount,
       amount,
-      attempt: 1,
+      attempt,
     },
   };
 }
@@ -137,7 +144,8 @@ async function recordOnly(transfer: TransferRequest): Promise<void> {
   await runInDurableObject(
     coordinatorStub(transfer.transferId),
     async (instance: Coordinator, state) => {
-      instance.begin(transfer, REQUEST_ID);
+      const { attempt } = instance.begin(transfer, REQUEST_ID);
+      recordedAttempts.set(transfer.transferId, attempt);
       await state.storage.setAlarm(Date.now() + ONE_HOUR_MS);
     },
   );
@@ -565,10 +573,9 @@ describe("attempts of a reused transfer id", () => {
     });
     expect(first.status).toBe(404);
     await first.body?.cancel();
-    expect(await txnOf(transferId)).toMatchObject({
-      state: "aborted",
-      attempt: 1,
-    });
+    const aborted = await txnOf(transferId);
+    expect(aborted).toMatchObject({ state: "aborted" });
+    const firstAttempt = aborted?.attempt ?? 0;
 
     // The late prepare of attempt 1 lands after the abort.
     const leftover: TransferLeg = {
@@ -576,7 +583,7 @@ describe("attempts of a reused transfer id", () => {
       accountId: alice,
       counterparty: ghost,
       amount: -40,
-      attempt: 1,
+      attempt: firstAttempt,
     };
     await prepareLeg(leftover);
     expect(await pendingHolds()).toBe(1);
@@ -589,7 +596,7 @@ describe("attempts of a reused transfer id", () => {
       amount: 25,
     };
     await recordOnly(second);
-    expect(await txnOf(transferId)).toMatchObject({ attempt: 2 });
+    expect((await txnOf(transferId))?.attempt).toBeGreaterThan(firstAttempt);
     expect(await decide(second)).toBe("committing");
 
     // Alice's shard settles its leftover hold.
@@ -619,7 +626,7 @@ describe("attempts of a reused transfer id", () => {
 
     expect(await coordinator.resolve(debit)).toBe("commit");
     for (const stranger of [
-      { ...debit, attempt: 2 },
+      { ...debit, attempt: debit.attempt + 1 },
       { ...debit, amount: -41 },
       { ...debit, counterparty: "someone-else" },
       { ...debit, accountId: "someone-else" },
@@ -649,6 +656,49 @@ describe("attempts of a reused transfer id", () => {
     expect((await txnOf(transfer.transferId))?.state).toBe("aborted");
     expect(await pendingHolds()).toBe(0);
     expect(await balanceOf(alice)).toBe(FUNDING);
+  });
+});
+
+describe("a run whose attempt is superseded", () => {
+  it("never reports the newer attempt's outcome as its own", async () => {
+    const { bank, alice, bob } = await openAccounts();
+    const ghost = uniqueOnShard("ghost", "shard-1");
+    const transferId = unique("reused");
+    const doomed = {
+      transferId,
+      fromAccount: alice,
+      toAccount: ghost,
+      amount: 40,
+    };
+    const other = { transferId, fromAccount: bank, toAccount: bob, amount: 25 };
+
+    const result = await runInDurableObject(
+      coordinatorStub(transferId),
+      async (instance: Coordinator) => {
+        // As soon as the first attempt has aborted, a second request reuses
+        // the id (it may run while the first run is still awaiting).
+        const advance = instance.advance.bind(instance);
+        let reused = false;
+        instance.advance = async () => {
+          const state = await advance();
+          if (state === "aborted" && !reused) {
+            reused = true;
+            instance.begin(other, REQUEST_ID);
+          }
+          return state;
+        };
+        return instance.run(doomed, REQUEST_ID);
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.error.code).toBe("transfer_in_progress");
+
+    // The second attempt is still driven to completion by the alarm.
+    await runDurableObjectAlarm(coordinatorStub(transferId));
+    expect((await txnOf(transferId))?.state).toBe("committed");
+    expect(await balanceOf(bob)).toBe(25);
+    expect(await balanceOf(alice)).toBe(FUNDING);
+    await expectQuiescentAndBalanced();
   });
 });
 
