@@ -755,6 +755,29 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
   }
 
+  /**
+   * Deletes a copy rebuilt from a backup (see {@link restoreFrom}), so that
+   * a restore drill leaves nothing behind. Afterwards this shard is empty
+   * and untouched again. Refused for a live shard and while a restore runs.
+   */
+  async discardCopy(): Promise<Result<void>> {
+    if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          reason: `shard ${this.shardName()} is not a finished or failed restored copy; only those can be discarded`,
+        },
+      };
+    }
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    // deleteAll removed the schema too: recreate it, empty.
+    runMigrations(this.ctx.storage, SHARD_MIGRATIONS);
+    log("info", "restored copy discarded", { shard: this.shardName() });
+    return { ok: true, value: undefined };
+  }
+
   /** Fingerprints this shard's data, to compare a rebuilt copy with it. */
   digest(): ShardDigest {
     const { restoredFrom, restoredLsn } = readBackupState(this.sql);

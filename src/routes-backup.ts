@@ -6,6 +6,7 @@
  *   POST .../snapshot   write a snapshot to R2 now
  *   POST .../restore    rebuild THIS (empty) shard from another's backup:
  *                       { "from": "<shard>", "lsn"?: n, "time"?: ms }
+ *   DELETE .../restore  delete THIS restored copy (after a drill)
  *
  * `restore` never touches the shard it reads from, refuses a target that
  * already holds data, and refuses target names the shard map uses.
@@ -121,6 +122,24 @@ async function postRestore(
   return jsonResponse(200, report);
 }
 
+/** Deletes a restored copy. A live shard refuses (see Shard.discardCopy). */
+async function deleteRestore(
+  ctx: RequestContext,
+  name: string,
+): Promise<Response> {
+  if (SHARD_NAME_PATTERN.test(name)) {
+    throw new DomainError(
+      "invalid_request",
+      `${name} is a name the shard map uses; only restored copies can be discarded`,
+    );
+  }
+  unwrap(
+    await (async (): Promise<Result<void>> =>
+      await shard(ctx, name).discardCopy())(),
+  );
+  return new Response(null, { status: 204 });
+}
+
 /**
  * Routes /admin/shards/<name>/<action>. Returns null when nothing matches.
  */
@@ -136,7 +155,10 @@ export function handleShardAdmin(
     case "snapshot":
       return dispatch(ctx, { POST: () => postSnapshot(ctx, name) });
     case "restore":
-      return dispatch(ctx, { POST: () => postRestore(ctx, name) });
+      return dispatch(ctx, {
+        POST: () => postRestore(ctx, name),
+        DELETE: () => deleteRestore(ctx, name),
+      });
     default:
       return null;
   }

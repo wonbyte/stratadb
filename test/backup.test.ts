@@ -768,6 +768,33 @@ describe("backup routes", () => {
     });
     expect(again.status).toBe(409);
     await again.body?.cancel();
+
+    // A drill discards its copy afterwards; the name is then empty and
+    // can be restored into again. A live shard cannot be discarded.
+    const discard = await call(`/admin/shards/${target}/restore`, {
+      method: "DELETE",
+    });
+    expect(discard.status).toBe(204);
+    const emptied = await call(`/admin/shards/${target}/backup?digest=true`);
+    const { digest } = await emptied.json<{
+      digest: { tables: Record<string, { rows: number }> };
+    }>();
+    expect(
+      Object.values(digest.tables).every((table) => table.rows === 0),
+    ).toBe(true);
+    const redo = await callJson("POST", `/admin/shards/${target}/restore`, {
+      from: source,
+    });
+    expect(redo.status).toBe(200);
+    await redo.body?.cancel();
+    for (const name of [source, "shard-0"]) {
+      const refused = await call(`/admin/shards/${name}/restore`, {
+        method: "DELETE",
+      });
+      expect(refused.status, name).toBe(400);
+      await refused.body?.cancel();
+    }
+    expect((await shard.backupStatus()).currentLsn).toBeGreaterThan(0);
   });
 
   it.each([

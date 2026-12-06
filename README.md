@@ -644,11 +644,12 @@ deploy. Changes reach all locations within about a minute.
 
 ### Backup and restore
 
-| Request                            | Purpose                                                         |
-| ---------------------------------- | --------------------------------------------------------------- |
-| `GET /admin/shards/<s>/backup`     | LSNs shipped and snapshotted; `?digest=true` adds a data digest |
-| `POST /admin/shards/<s>/snapshot`  | take a snapshot now                                             |
-| `POST /admin/shards/<new>/restore` | rebuild into a new, empty shard                                 |
+| Request                               | Purpose                                                         |
+| ------------------------------------- | --------------------------------------------------------------- |
+| `GET /admin/shards/<s>/backup`        | LSNs shipped and snapshotted; `?digest=true` adds a data digest |
+| `POST /admin/shards/<s>/snapshot`     | take a snapshot now                                             |
+| `POST /admin/shards/<new>/restore`    | rebuild into a new, empty shard                                 |
+| `DELETE /admin/shards/<copy>/restore` | delete a restored copy (live shards refuse)                     |
 
 `restore` takes `{ "from": "<shard>", "lsn"?: n, "time"?: ms }` and never
 touches the source. It refuses a target that already holds data. The
@@ -792,6 +793,7 @@ same.
 | `src/directory.ts`           | Directory Durable Object: map authority, slot moves |
 | `src/slots.ts`               | Per-shard slot ownership states                     |
 | `src/slot-data.ts`           | Paged export, import and purge of a slot            |
+| `src/slot-moves.ts`          | Move ids and change tracking for live slot copies   |
 | `src/changelog.ts`           | Trigger-based change log, replay, digests           |
 | `src/backup.ts`              | Log shipping, snapshots and restore with R2         |
 | `src/routes-backup.ts`       | Backup and restore operator routes                  |
@@ -811,6 +813,7 @@ same.
 | `src/validation.ts`          | Limits and validators shared by Worker and shard    |
 | `src/log.ts`                 | Structured JSON logs                                |
 | `scripts/deploy.sh`          | Deploys one environment together with its secret    |
+| `scripts/restore-drill.mjs`  | Restores every shard from R2 and compares digests   |
 | `scripts/smoke.mjs`          | Smoke test against a deployed Worker                |
 
 ## Roadmap

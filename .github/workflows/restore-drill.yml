@@ -1,0 +1,42 @@
+# Restore drill: rebuilds every production shard from its backup in R2 into
+# a scratch copy, checks that the copy matches the live shard exactly, and
+# deletes the copy (scripts/restore-drill.mjs). No live shard is written to.
+#
+# Runs on the 3rd of every month, and on demand ("Run workflow"). It uses
+# the production environment for the admin token, so each run waits for the
+# same approval as a deploy: approve it at a quiet time, since each shard's
+# digest briefly holds up that shard's traffic.
+
+name: Restore drill
+
+on:
+  schedule:
+    # 04:17 UTC on the 3rd of each month: a quiet hour, off the hour mark.
+    - cron: "17 4 3 * *"
+  workflow_dispatch:
+
+# Never two drills at once: their scratch copies would only compete.
+concurrency:
+  group: restore-drill
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Restore every shard into a scratch copy and compare
+        run: node scripts/restore-drill.mjs
+        env:
+          DRILL_URL: ${{ vars.WORKER_URL }}
+          DRILL_ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}

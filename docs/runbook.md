@@ -339,8 +339,28 @@ tool exists, use a restored shard to read back lost data and re-apply it
 through the API.
 
 **Run a restore drill regularly.** A backup that has never been restored is
-a hope, not a backup: restore the busiest shard into a scratch name each
-month and compare digests.
+a hope, not a backup. The "Restore drill" workflow does it for every shard
+on the 3rd of each month (approve it like a deploy, at a quiet time) and on
+demand. By hand:
+
+```sh
+DRILL_URL=$URL DRILL_ADMIN_TOKEN=... node scripts/restore-drill.mjs
+```
+
+For each shard it takes a digest of the live shard, waits until R2 has the
+log up to that LSN, restores into `drill-<shard>-<run>` as of that LSN,
+compares the two digests, and deletes the copy. It writes nothing to a live
+shard; each digest briefly holds up that shard's traffic. A `FAIL` line
+names the shard and the tables that differ.
+
+**Delete a restored copy** when you are done with it (a drill does this
+itself):
+
+```sh
+curl -s -X DELETE -H "$AUTH" "$URL/admin/shards/shard-0-restored/restore"
+```
+
+Only restored copies can be deleted this way; live shards refuse.
 
 ### Platform point-in-time recovery
 
