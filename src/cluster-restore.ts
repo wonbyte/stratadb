@@ -1,0 +1,421 @@
+/**
+ * Cluster-wide consistent restore: every shard rebuilt as of one point in
+ * time, into copies that together form a state the ledger could have been
+ * in, and that can then be put into service together.
+ *
+ * Restoring shards one by one to the same time is not enough: a
+ * cross-shard transfer is committed on its two shards at slightly
+ * different moments, so a cut through the middle can find it committed on
+ * one copy and only prepared (a hold), or not yet seen at all, on the
+ * other. The coordinator's decision cannot be asked for either: it is
+ * live history, possibly made after the restore point.
+ *
+ *   1. restore  every shard in the map into `<shard>-<suffix>`, as of
+ *               `time`. Each copy stops at the end of a source
+ *               transaction, so each is a state its shard was really in.
+ *   2. trim     a slot that was moving at the restore point is in two
+ *               copies: complete in the source's (`owned` or `exporting`)
+ *               and partial in the target's (`importing`). Each copy keeps
+ *               the slots it was authoritative for, as `owned`, and drops
+ *               the rest. Every slot must then be in exactly one copy.
+ *   3. settle   each restored hold is committed when its counterpart leg
+ *               is in the other copy's ledger (the transfer had committed
+ *               there before the cut, so it was decided "commit"), and
+ *               aborted otherwise (neither leg committed before the cut:
+ *               dropping both holds leaves the transfer wholly undone).
+ *   4. audit    balances must sum to zero, no hold may remain, and every
+ *               transfer must have both legs. A transfer committed on one
+ *               copy and absent from the other (possible only if the two
+ *               shards' clocks disagreed by more than the transfer took)
+ *               shows up here; the copies are then not promotable and a
+ *               slightly different time should be tried.
+ *
+ * Then `promoteRestoredCluster` hands every slot to the copies in one new
+ * map version (Directory.promoteCluster). Copies stay inert until then:
+ * none of the above touches a live shard.
+ */
+
+import { findUnpairedTransfers } from "./audit";
+import {
+  DIRECTORY_NAME,
+  type DirectoryStatus,
+  type PromotionReport,
+} from "./directory";
+import { DomainError, unwrap, type Result } from "./errors";
+import type { Hold, TransferLeg } from "./holds";
+import type { LedgerAudit } from "./ledger";
+import { log } from "./log";
+import { slotOf, SLOT_COUNT } from "./partition";
+import { withRetry } from "./retry";
+import type { RestoreReport } from "./backup";
+import { slotsByShard } from "./shard-map";
+import type { SlotRecord } from "./slots";
+
+/** A suffix names one cluster restore: its copies are `<shard>-<suffix>`. */
+const SUFFIX_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/** One restored copy in a cluster restore. */
+export interface RestoredCopy {
+  readonly source: string;
+  readonly copy: string;
+  /** The source LSN the copy was restored to. */
+  readonly restoredLsn: number;
+  /** How many slots it is authoritative for. */
+  readonly slots: number;
+}
+
+/** The consistency check of a set of restored copies. */
+export interface CopiesAudit {
+  /** Sum of all balances over the copies. Zero when money is conserved. */
+  readonly balanceSum: number;
+  readonly pendingHolds: number;
+  /** Transfers without exactly one debit and one credit that cancel out. */
+  readonly unpairedTransfers: readonly string[];
+  /** True when the pairing check stopped at its limit. */
+  readonly truncated: boolean;
+  readonly consistent: boolean;
+}
+
+/** What a cluster restore did. */
+export interface ClusterRestoreReport extends CopiesAudit {
+  readonly time: number;
+  readonly suffix: string;
+  readonly copies: readonly RestoredCopy[];
+  /** Restored holds committed and aborted to make the cut consistent. */
+  readonly holds: { readonly committed: number; readonly aborted: number };
+}
+
+/** Most unpaired transfers listed in a report. */
+const MAX_REPORTED_TRANSFERS = 100;
+
+function shard(env: Cloudflare.Env, name: string) {
+  return env.SHARD.getByName(name);
+}
+
+function refuse(reason: string): never {
+  throw new DomainError("promotion_refused", reason);
+}
+
+function validateSuffix(suffix: unknown): asserts suffix is string {
+  if (typeof suffix !== "string" || !SUFFIX_PATTERN.test(suffix)) {
+    throw new DomainError(
+      "invalid_request",
+      "suffix must be 1 to 32 characters of a-z 0-9 -, starting with a letter or digit",
+    );
+  }
+}
+
+/** The live shards in the map and the copy name each restores into. */
+async function plan(
+  env: Cloudflare.Env,
+  suffix: string,
+): Promise<{ source: string; copy: string }[]> {
+  const status: DirectoryStatus = await withRetry(() =>
+    env.DIRECTORY.getByName(DIRECTORY_NAME).status(),
+  );
+  if (status.moves.length > 0 || status.promotion !== null) {
+    throw new DomainError(
+      "rebalance_in_progress",
+      "slots are being moved or promoted; try again once that is done",
+    );
+  }
+  return [...slotsByShard(status.map).keys()].sort().map((source) => ({
+    source,
+    copy: `${source}-${suffix}`,
+  }));
+}
+
+/**
+ * Restores the whole cluster as of `time` into copies named
+ * `<shard>-<suffix>` and makes them consistent with one another (see the
+ * module comment). Touches no live shard. The report's `consistent` says
+ * whether the copies can be promoted.
+ *
+ * @throws DomainError `invalid_request` for a bad suffix or time,
+ *   `rebalance_in_progress` while slots move, a restore's own error (for
+ *   example `backup_incomplete`, or `restore_target_not_empty` when the
+ *   suffix was used before: discard those copies or pick another), and
+ *   `promotion_refused` when the copies do not cover every slot exactly
+ *   once (the shards in the map today are not the ones that held the data
+ *   at `time`: restore to a point after the last rebalance or promotion).
+ */
+export async function restoreCluster(
+  env: Cloudflare.Env,
+  suffix: unknown,
+  time: unknown,
+): Promise<ClusterRestoreReport> {
+  validateSuffix(suffix);
+  if (typeof time !== "number" || !Number.isSafeInteger(time) || time <= 0) {
+    throw new DomainError(
+      "invalid_request",
+      "time must be milliseconds since the epoch",
+    );
+  }
+  const pairs = await plan(env, suffix);
+
+  // 1. Restore. In parallel: each copy reads only its own source's backup.
+  const reports = await Promise.all(
+    pairs.map(async ({ source, copy }) => {
+      const result: Result<RestoreReport> = await shard(env, copy).restoreFrom(
+        source,
+        { time },
+      );
+      if (!result.ok) {
+        throw new DomainError(
+          result.error.code,
+          `${copy}: ${result.error.reason}`,
+        );
+      }
+      return result.value;
+    }),
+  );
+
+  // 2. Trim: find the copy authoritative for each slot.
+  const holder: (string | undefined)[] = Array.from(
+    { length: SLOT_COUNT },
+    () => undefined,
+  );
+  const held = new Map<string, number[]>();
+  for (const { copy } of pairs) {
+    const records: SlotRecord[] = await withRetry(() =>
+      shard(env, copy).listSlots(),
+    );
+    const slots: number[] = [];
+    for (const record of records) {
+      if (record.state !== "owned" && record.state !== "exporting") {
+        continue;
+      }
+      const other = holder[record.slot];
+      if (other !== undefined) {
+        refuse(`slot ${record.slot} is held by both ${other} and ${copy}`);
+      }
+      holder[record.slot] = copy;
+      slots.push(record.slot);
+    }
+    held.set(copy, slots);
+  }
+  const missing = holder.flatMap((copy, slot) =>
+    copy === undefined ? [slot] : [],
+  );
+  if (missing.length > 0) {
+    refuse(
+      `no copy holds slots ${missing.slice(0, 10).join(", ")}: the shards in the map now are not the ones that held the data at that time; restore to a point after the last rebalance or promotion`,
+    );
+  }
+  for (const { copy } of pairs) {
+    const slots = held.get(copy) ?? [];
+    unwrap(
+      await withRetry(
+        async (): Promise<Result<void>> =>
+          await shard(env, copy).trimRestoredCopy(slots),
+      ),
+    );
+  }
+
+  // 3. Settle: commit a hold whose counterpart leg committed before the cut.
+  const holdsByCopy = new Map<string, Hold[]>();
+  for (const { copy } of pairs) {
+    holdsByCopy.set(
+      copy,
+      unwrap(
+        await withRetry(
+          async (): Promise<Result<Hold[]>> =>
+            await shard(env, copy).restoredHolds(),
+        ),
+      ),
+    );
+  }
+  const lookups = new Map<string, Hold[]>();
+  for (const holds of holdsByCopy.values()) {
+    for (const hold of holds) {
+      const where = holder[slotOf(hold.counterparty)] ?? "";
+      lookups.set(where, [...(lookups.get(where) ?? []), hold]);
+    }
+  }
+  const committed = new Set<Hold>();
+  for (const [copy, holds] of lookups) {
+    if (copy === "") {
+      continue;
+    }
+    const legs = unwrap(
+      await withRetry(
+        async (): Promise<Result<(TransferLeg | null)[]>> =>
+          await shard(env, copy).restoredEntries(
+            holds.map((hold) => ({
+              accountId: hold.counterparty,
+              transferId: hold.transferId,
+            })),
+          ),
+      ),
+    );
+    holds.forEach((hold, index) => {
+      const leg = legs[index];
+      if (
+        leg !== null &&
+        leg !== undefined &&
+        leg.counterparty === hold.accountId &&
+        leg.amount === -hold.amount
+      ) {
+        committed.add(hold);
+      }
+    });
+  }
+  for (const [copy, holds] of holdsByCopy) {
+    if (holds.length === 0) {
+      continue;
+    }
+    const decisions = holds.map((hold) => ({
+      leg: {
+        transferId: hold.transferId,
+        accountId: hold.accountId,
+        counterparty: hold.counterparty,
+        amount: hold.amount,
+        attempt: hold.attempt,
+      },
+      commit: committed.has(hold),
+    }));
+    unwrap(
+      await withRetry(
+        async (): Promise<Result<void>> =>
+          await shard(env, copy).settleRestoredHolds(decisions),
+      ),
+    );
+  }
+  const holdCount = [...holdsByCopy.values()].reduce(
+    (sum, holds) => sum + holds.length,
+    0,
+  );
+
+  // 4. Audit.
+  const audit = await auditCopies(
+    env,
+    pairs.map(({ copy }) => copy),
+  );
+  const report: ClusterRestoreReport = {
+    time,
+    suffix,
+    copies: pairs.map(({ source, copy }, index) => ({
+      source,
+      copy,
+      restoredLsn: reports[index]?.restoredLsn ?? 0,
+      slots: held.get(copy)?.length ?? 0,
+    })),
+    holds: { committed: committed.size, aborted: holdCount - committed.size },
+    ...audit,
+  };
+  log(report.consistent ? "info" : "error", "cluster restored", {
+    suffix,
+    time,
+    copies: pairs.length,
+    holdsCommitted: report.holds.committed,
+    holdsAborted: report.holds.aborted,
+    balanceSum: report.balanceSum,
+    unpairedTransfers: report.unpairedTransfers.length,
+    consistent: report.consistent,
+  });
+  return report;
+}
+
+/** Checks restored copies as one ledger. Read-only. */
+export async function auditCopies(
+  env: Cloudflare.Env,
+  copies: readonly string[],
+): Promise<CopiesAudit> {
+  const ledgers: LedgerAudit[] = [];
+  for (const copy of copies) {
+    ledgers.push(await withRetry(() => shard(env, copy).auditLedger()));
+  }
+  const balanceSum = ledgers.reduce(
+    (sum, ledger) => sum + ledger.authoritativeBalanceSum,
+    0,
+  );
+  const pendingHolds = ledgers.reduce(
+    (sum, ledger) => sum + ledger.pendingHolds,
+    0,
+  );
+  const pairing = await findUnpairedTransfers(env, copies);
+  return {
+    balanceSum,
+    pendingHolds,
+    unpairedTransfers: pairing.unpaired.slice(0, MAX_REPORTED_TRANSFERS),
+    truncated: pairing.truncated,
+    consistent:
+      ledgers.every((ledger) => ledger.consistent) &&
+      balanceSum === 0 &&
+      pendingHolds === 0 &&
+      !pairing.truncated &&
+      pairing.unpaired.length === 0,
+  };
+}
+
+/**
+ * Puts the copies of a cluster restore into service in place of every
+ * shard in the map, in one new map version. Refused unless the copies
+ * pass the audit. Everything the live cluster took in after the restore
+ * point is gone from the live data (it stays in the old shards' backups).
+ */
+export async function promoteRestoredCluster(
+  env: Cloudflare.Env,
+  suffix: unknown,
+): Promise<PromotionReport> {
+  validateSuffix(suffix);
+  const status: DirectoryStatus = await withRetry(() =>
+    env.DIRECTORY.getByName(DIRECTORY_NAME).status(),
+  );
+  const directory = env.DIRECTORY.getByName(DIRECTORY_NAME);
+  if (status.promotion === null) {
+    const copies = (await plan(env, suffix)).map(({ copy }) => copy);
+    const audit = await auditCopies(env, copies);
+    if (!audit.consistent) {
+      refuse(
+        `the copies are not consistent (balance sum ${audit.balanceSum}, ${audit.pendingHolds} holds, ${audit.unpairedTransfers.length} unpaired transfers${audit.truncated ? ", audit truncated" : ""}); restore again to another time`,
+      );
+    }
+    return unwrap(
+      await withRetry(
+        async (): Promise<Result<PromotionReport>> =>
+          await directory.promoteCluster(copies),
+      ),
+    );
+  }
+  // Resuming: the map still names the old shards until the commit, and
+  // names the copies after it; either way the promotion in progress has
+  // the list.
+  const copies = status.promotion.copies.map((part) => part.shard);
+  if (!copies.every((copy) => copy.endsWith(`-${suffix}`))) {
+    throw new DomainError(
+      "rebalance_in_progress",
+      `a promotion of ${status.promotion.copy} is already in progress`,
+    );
+  }
+  return unwrap(
+    await withRetry(
+      async (): Promise<Result<PromotionReport>> =>
+        await directory.promoteCluster(copies),
+    ),
+  );
+}
+
+/**
+ * Deletes the copies of a cluster restore (those that exist and are still
+ * restored copies). Returns the names deleted.
+ */
+export async function discardRestoredCluster(
+  env: Cloudflare.Env,
+  suffix: unknown,
+): Promise<string[]> {
+  validateSuffix(suffix);
+  const deleted: string[] = [];
+  for (const { copy } of await plan(env, suffix)) {
+    const status = await withRetry(() => shard(env, copy).backupStatus());
+    if (status.restoredFrom === null) {
+      continue;
+    }
+    unwrap(
+      await (async (): Promise<Result<void>> =>
+        await shard(env, copy).discardCopy())(),
+    );
+    deleted.push(copy);
+  }
+  return deleted;
+}

@@ -56,6 +56,7 @@ import {
   commitLeg,
   deferHold,
   dueHolds,
+  listHolds,
   HOLD_ATTEMPT_MIGRATION_STATEMENTS,
   HOLDS_MIGRATION_STATEMENTS,
   nextHoldCheck,
@@ -68,6 +69,7 @@ import {
   applyTransfer,
   auditLedger,
   createAccount,
+  findEntry,
   getAccount,
   LEDGER_MIGRATION_STATEMENTS,
   listEntries,
@@ -104,6 +106,7 @@ import {
   PROMOTION_MIGRATION_STATEMENTS,
   purgeFencedSlot,
   slotSequences,
+  trimCopy,
   type PromotionPlan,
 } from "./promotion";
 import { withRetry } from "./retry";
@@ -965,6 +968,91 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
     await this.scheduleAlarm();
     return { ok: true, value: undefined };
+  }
+
+  // ---------------------------------------------------------------------
+  // Restored copies in a cluster restore (cluster-restore.ts). Each method
+  // works only on a finished restored copy, which stays inert: these
+  // changes are not logged (promotion snapshots the copy whole).
+  // ---------------------------------------------------------------------
+
+  /** Copy: keep only `slots`, as `owned`; drop every other slot's rows. */
+  trimRestoredCopy(slots: readonly number[]): Result<void> {
+    return this.onRestoredCopy(() => trimCopy(this.sql, slots));
+  }
+
+  /** Copy: every hold it restored. */
+  restoredHolds(): Result<Hold[]> {
+    return this.onRestoredCopy(() => listHolds(this.sql));
+  }
+
+  /**
+   * Copy: for each (account, transfer), the leg it holds as a ledger entry,
+   * or null when the transfer is not in the account's ledger.
+   */
+  restoredEntries(
+    keys: readonly { accountId: string; transferId: string }[],
+  ): Result<(TransferLeg | null)[]> {
+    return this.onRestoredCopy(() =>
+      keys.map(({ accountId, transferId }) => {
+        const entry = findEntry(this.sql, accountId, transferId);
+        return entry === null
+          ? null
+          : {
+              transferId,
+              accountId,
+              counterparty: entry.counterparty,
+              amount: entry.amount,
+              attempt: 0,
+            };
+      }),
+    );
+  }
+
+  /**
+   * Copy: commit or abort restored holds, as decided across the whole
+   * restored cluster. Requires a trimmed copy (the slots must be owned).
+   */
+  settleRestoredHolds(
+    decisions: readonly { leg: TransferLeg; commit: boolean }[],
+  ): Result<void> {
+    return this.onRestoredCopy(() => {
+      for (const { leg, commit } of decisions) {
+        if (commit) {
+          commitLeg(this.sql, leg);
+        } else {
+          abortLeg(this.sql, leg);
+        }
+      }
+    });
+  }
+
+  /**
+   * Runs `apply` in one transaction on a finished restored copy, keeping
+   * the copy's change log empty like the restore itself does.
+   */
+  private onRestoredCopy<T>(apply: () => T): Result<T> {
+    const state = readBackupState(this.sql);
+    if (
+      state.restoredFrom === null ||
+      state.restoredLsn === null ||
+      this.restoring
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          reason: `shard ${this.shardName()} is not a finished restored copy`,
+        },
+      };
+    }
+    return capture(() =>
+      this.ctx.storage.transactionSync(() => {
+        const value = apply();
+        this.sql.exec("DELETE FROM changelog");
+        return value;
+      }),
+    );
   }
 
   /** Fingerprints this shard's data, to compare a rebuilt copy with it. */

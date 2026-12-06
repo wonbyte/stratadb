@@ -4,6 +4,10 @@
  *   GET  /admin/shard-map    the authoritative map and moves in progress
  *   POST /admin/rebalance    spread slots evenly over { "shardCount": n }
  *   DELETE /admin/rebalance  abort the moves that have not committed yet
+ *   POST /admin/cluster-restore          { "suffix", "time" }: restore every
+ *                                        shard, consistently (cluster-restore.ts)
+ *   POST /admin/cluster-restore/promote  { "suffix" }: put those copies into service
+ *   DELETE /admin/cluster-restore?suffix=  delete those copies
  *   GET  /admin/config       the runtime configuration this Worker is using
  *   PUT  /admin/config       replace the runtime configuration
  *   GET  /admin/audit        cluster-wide invariant check (?deep=true)
@@ -14,6 +18,11 @@
  */
 
 import { auditCluster } from "./audit";
+import {
+  discardRestoredCluster,
+  promoteRestoredCluster,
+  restoreCluster,
+} from "./cluster-restore";
 import {
   DIRECTORY_NAME,
   type AbortReport,
@@ -74,6 +83,34 @@ async function deleteRebalance(ctx: RequestContext): Promise<Response> {
     async (): Promise<AbortReport> => await directory(ctx.env).abortMoves(),
   );
   return jsonResponse(202, report);
+}
+
+/**
+ * Restores the whole cluster into copies. NOT retried: a retry would find
+ * the copies already restored and refuse. Long: it restores every shard.
+ */
+async function postClusterRestore(ctx: RequestContext): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  return jsonResponse(
+    200,
+    await restoreCluster(ctx.env, body["suffix"], body["time"]),
+  );
+}
+
+async function postClusterPromote(ctx: RequestContext): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  return jsonResponse(
+    200,
+    await promoteRestoredCluster(ctx.env, body["suffix"]),
+  );
+}
+
+async function deleteClusterRestore(ctx: RequestContext): Promise<Response> {
+  const deleted = await discardRestoredCluster(
+    ctx.env,
+    ctx.url.searchParams.get("suffix"),
+  );
+  return jsonResponse(200, { deleted });
 }
 
 /**
@@ -142,8 +179,21 @@ export function handleAdmin(
   if (first === "clients" && name !== undefined && action === undefined) {
     return dispatch(ctx, { DELETE: () => deleteClientRoute(ctx, name) });
   }
+  if (
+    first === "cluster-restore" &&
+    name === "promote" &&
+    action === undefined
+  ) {
+    return dispatch(ctx, { POST: postClusterPromote });
+  }
   if (segments.length !== 1) {
     return null;
+  }
+  if (segments[0] === "cluster-restore") {
+    return dispatch(ctx, {
+      POST: postClusterRestore,
+      DELETE: deleteClusterRestore,
+    });
   }
   if (segments[0] === "clients") {
     return dispatch(ctx, { GET: getClients, POST: postClient });

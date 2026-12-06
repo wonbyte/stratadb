@@ -420,9 +420,10 @@ A point-in-time restore stops only at the end of a source transaction, so
 the copy is always a state the shard was really in. `restoredLsn` in the
 report says which LSN that was; it can be a little before the one asked
 for. Each shard is restored on its own: restoring several shards to the
-same time does not give a cluster-wide consistent cut (a cross-shard
-transfer can be on one side of it on one shard and the other side on the
-other), so check with the ledger audit before relying on such a set.
+same time by hand does not give a cluster-wide consistent cut (a
+cross-shard transfer can be on one side of it on one shard and the other
+side on the other). To restore the whole cluster, use the cluster restore
+below, which makes the cut consistent.
 
 A restore that fails with `backup_incomplete` names what is missing: a log
 object, a snapshot part, or log beyond the LSN asked for. Fix the cause
@@ -488,6 +489,67 @@ What to know before promoting:
 - If the request fails part way, send it again: it resumes. The Directory's
   alarm also carries it on by itself. `GET /admin/shard-map` shows a
   promotion in progress under `promotion`.
+
+### Restoring the whole cluster to one point in time
+
+For damage that spans shards (a bad deploy that corrupted data
+everywhere, a mistaken bulk change), restore every shard as of one time,
+check the result, and put it into service in one step:
+
+```sh
+# 1. Restore every shard in the map into <shard>-<suffix>, as of a time.
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"suffix":"before-incident","time":1796000000000}' \
+  "$URL/admin/cluster-restore" | jq .
+# 2. Look at the copies (keys, accounts, digests) under their names.
+# 3. Put them into service, every slot at once.
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"suffix":"before-incident"}' "$URL/admin/cluster-restore/promote"
+# Or throw them away:
+curl -s -X DELETE -H "$AUTH" "$URL/admin/cluster-restore?suffix=before-incident"
+```
+
+Step 1 touches no live shard. It restores each shard, then makes the set
+consistent (`src/cluster-restore.ts`):
+
+- A slot that was moving at that time is in two copies, complete in its
+  source's and partial in its target's; each copy keeps only the slots it
+  was authoritative for. Every slot must end up in exactly one copy.
+- A cross-shard transfer caught between its two commits is finished: a
+  hold whose other leg had committed is committed (`holds.committed`), and
+  a transfer that had committed on neither side is dropped on both
+  (`holds.aborted`).
+- Then it audits the copies as one ledger: balances sum to zero, no hold
+  is left, every transfer has both legs.
+
+The report says `consistent`. When false, `unpairedTransfers` lists
+transfers committed on one copy and absent from the other, which only
+clock skew between two hosts at the very moment of the cut can produce:
+discard the copies and restore to a time a few seconds away. Promotion
+re-runs the audit and refuses (409) unless it passes.
+
+Step 3 fences every live shard, makes every copy live, and commits one map
+that hands each slot to its copy; then the old shards delete their rows.
+Every slot answers 503 for that moment, normally well under a second. As
+with a single promotion: everything after the restore point is gone from
+the live data (still in the old shards' backups under their names until
+retention deletes it), versions are never issued twice, the copies back
+up under their own names from the start, and a request that fails part
+way is resumed by sending it again.
+
+What to know:
+
+- The shards in the map now must be the ones that held the data at that
+  time. A restore to before the last rebalance that added or removed
+  shards, or before a promotion, is refused with `promotion_refused`.
+- A suffix is used once: restoring again under the same suffix answers
+  `restore_target_not_empty` until those copies are discarded.
+- Transfer coordinators are not restored. A client that retries, after
+  the promotion, a transfer it sent after the restore point gets the
+  outcome the coordinator remembers (for example "committed") although
+  the restored ledger does not have it. Tell clients to treat everything
+  after the restore point as not done and to use new transfer ids.
+- Refused while slots are moving or another promotion runs.
 
 **Run a restore drill regularly.** A backup that has never been restored is
 a hope, not a backup. The "Restore drill" workflow does it for every shard

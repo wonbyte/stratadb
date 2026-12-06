@@ -641,17 +641,20 @@ the retry reports what happened.
 
 ### Operations
 
-| Request                        | Success | Notes                                          |
-| ------------------------------ | ------- | ---------------------------------------------- |
-| `GET /admin/shard-map`         | 200     | the authoritative map and moves in progress    |
-| `POST /admin/rebalance`        | 202     | body `{ "shardCount": n }`, 1 to 64            |
-| `DELETE /admin/rebalance`      | 202     | abort the moves that have not committed        |
-| `GET /admin/audit`             | 200     | invariant check; `?deep=true` checks transfers |
-| `GET /admin/config`            | 200     | the runtime configuration in use               |
-| `PUT /admin/config`            | 200     | replace the runtime configuration              |
-| `GET /admin/clients`           | 200     | named API clients (never their tokens)         |
-| `POST /admin/clients`          | 201     | create a client; answers its token, once       |
-| `DELETE /admin/clients/<name>` | 204     | revoke a client's token                        |
+| Request                                 | Success | Notes                                                     |
+| --------------------------------------- | ------- | --------------------------------------------------------- |
+| `GET /admin/shard-map`                  | 200     | the authoritative map and moves in progress               |
+| `POST /admin/rebalance`                 | 202     | body `{ "shardCount": n }`, 1 to 64                       |
+| `DELETE /admin/rebalance`               | 202     | abort the moves that have not committed                   |
+| `POST /admin/cluster-restore`           | 200     | `{ "suffix", "time" }`: restore every shard, consistently |
+| `POST /admin/cluster-restore/promote`   | 200     | `{ "suffix" }`: put those copies into service at once     |
+| `DELETE /admin/cluster-restore?suffix=` | 200     | delete those copies                                       |
+| `GET /admin/audit`                      | 200     | invariant check; `?deep=true` checks transfers            |
+| `GET /admin/config`                     | 200     | the runtime configuration in use                          |
+| `PUT /admin/config`                     | 200     | replace the runtime configuration                         |
+| `GET /admin/clients`                    | 200     | named API clients (never their tokens)                    |
+| `POST /admin/clients`                   | 201     | create a client; answers its token, once                  |
+| `DELETE /admin/clients/<name>`          | 204     | revoke a client's token                                   |
 
 The runtime configuration lives in Workers KV and can be changed without a
 deploy. Changes reach all locations within about a minute.
@@ -832,6 +835,7 @@ same.
 | `scripts/load.mjs`           | Load test with invariant verification               |
 | `scripts/latency-check.mjs`  | Hourly production latency and 5xx alert (Analytics) |
 | `src/promotion.ts`           | Putting a restored copy into service: shard side    |
+| `src/cluster-restore.ts`     | Cluster-wide consistent restore and its promotion   |
 | `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
 | `src/holds.ts`               | Participant side: prepare, commit, abort            |
 | `src/retry.ts`               | The one retry policy (backoff, jitter, no overload) |

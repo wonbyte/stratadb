@@ -176,3 +176,26 @@ export function adoptSlots(sql: SqlStorage, plan: PromotionPlan): void {
     }
   }
 }
+
+/**
+ * Restored copy, before a cluster promotion: keep only `slots`, which this
+ * copy is authoritative for, as `owned`. Any other slot was being received
+ * by a move at the restore point (its rows are partial, and the source's
+ * copy holds them all) or does not belong here: its rows are deleted.
+ * Idempotent.
+ */
+export function trimCopy(sql: SqlStorage, slots: readonly number[]): void {
+  requireSlotsPresent(listSlots(sql), slots);
+  const wanted = new Set(slots);
+  for (const record of listSlots(sql)) {
+    if (!wanted.has(record.slot)) {
+      purgeSlot(sql, record.slot);
+      sql.exec("DELETE FROM slots WHERE slot = ?", record.slot);
+    } else if (record.state !== "owned") {
+      sql.exec("UPDATE slots SET state = 'owned' WHERE slot = ?", record.slot);
+    }
+  }
+  // Restored tracking state belongs to moves that no longer exist.
+  sql.exec("DELETE FROM slot_moves");
+  sql.exec("DELETE FROM slot_dirty");
+}

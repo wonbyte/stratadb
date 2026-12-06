@@ -121,18 +121,42 @@ export interface DirectoryStatus {
 export type PromotionState =
   "fencing" | "activating" | "committing" | "purging";
 
-/** A restored copy being put into service in place of its source. */
+/** One side of a promotion: a shard and the slots it gives or takes. */
+export interface PromotionPart {
+  readonly shard: string;
+  readonly slots: readonly number[];
+}
+
+/**
+ * Restored copies being put into service in place of the shards they were
+ * restored from: one copy for one source (`promote`), or a whole restored
+ * cluster at once (`promoteCluster`).
+ */
 export interface Promotion {
   readonly id: string;
+  /** The copy, or for a cluster the copies joined with ", ". */
   readonly copy: string;
+  /** The source, or for a cluster the sources joined with ", ". */
   readonly source: string;
-  /** The source's slots, which the copy takes over. */
+  /** Every slot that changes hands. */
   readonly slots: readonly number[];
+  /** The copies and the slots each takes over. */
+  readonly copies: readonly PromotionPart[];
+  /** The live shards and the slots each gives up. */
+  readonly sources: readonly PromotionPart[];
   /** The map version that hands the slots to the copy. */
   readonly version: number;
   readonly state: PromotionState;
-  /** The source's commit sequences once fenced; null before. */
+  /** Per slot, the highest commit sequence of any source once fenced. */
   readonly sequences: Readonly<Record<number, number>> | null;
+}
+
+/** What promoteCluster learns about each copy before planning. */
+interface CopyFacts {
+  readonly copy: string;
+  readonly backup: { restoredFrom: string | null; restoredLsn: number | null };
+  readonly records: readonly SlotRecord[];
+  readonly pendingHolds: number;
 }
 
 /** What a finished promotion did. */
@@ -286,6 +310,16 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
        FROM moves`,
       "DROP TABLE moves",
       "ALTER TABLE moves_v5 RENAME TO moves",
+    ],
+  },
+  {
+    version: 6,
+    name: "promoting several copies at once",
+    statements: [
+      // JSON lists of PromotionPart. Null in a row written before this
+      // migration, which promoted exactly `copy` in place of `source`.
+      "ALTER TABLE promotion ADD COLUMN copies TEXT",
+      "ALTER TABLE promotion ADD COLUMN sources TEXT",
     ],
   },
 ];
@@ -787,7 +821,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   async promote(copy: string): Promise<Result<PromotionReport>> {
     await this.getMap();
     let promotion = this.readPromotion();
-    if (promotion !== null && promotion.copy !== copy) {
+    if (
+      promotion !== null &&
+      (promotion.copies.length !== 1 || promotion.copy !== copy)
+    ) {
       return {
         ok: false,
         error: {
@@ -813,6 +850,69 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       }
       promotion = planned.value;
     }
+    return { ok: true, value: await this.runPromotion(promotion) };
+  }
+
+  /**
+   * Puts a whole restored cluster into service at once (see
+   * cluster-restore.ts): `copies` together take over every slot, each the
+   * slots it holds, and every shard in the map today gives up all of its
+   * own. Same steps as {@link promote}, over all of them, with one new map
+   * version: every source is fenced before any copy serves, so no write
+   * lands on the old cluster once the restored one has started.
+   *
+   * Each copy must be a finished restored copy that holds only `owned`
+   * slots and no holds (cluster-restore.ts trims and settles them), and
+   * between them the copies must hold every slot exactly once.
+   */
+  async promoteCluster(
+    copies: readonly string[],
+  ): Promise<Result<PromotionReport>> {
+    await this.getMap();
+    const wanted = [...new Set(copies)].sort();
+    let promotion = this.readPromotion();
+    if (promotion !== null) {
+      const current = promotion.copies.map((part) => part.shard).sort();
+      if (JSON.stringify(current) !== JSON.stringify(wanted)) {
+        return {
+          ok: false,
+          error: {
+            code: "rebalance_in_progress",
+            reason: `a promotion of ${promotion.copy} is already in progress`,
+          },
+        };
+      }
+    } else {
+      const facts = await Promise.all(
+        wanted.map(async (copy) => {
+          const [backup, records, audit] = await Promise.all([
+            withRetry(() => this.shard(copy).backupStatus()),
+            withRetry(() => this.shard(copy).listSlots()),
+            withRetry(() => this.shard(copy).auditLedger()),
+          ]);
+          return {
+            copy,
+            backup,
+            records,
+            pendingHolds: audit.pendingHolds,
+          } satisfies CopyFacts;
+        }),
+      );
+      const planned = capture(() =>
+        this.ctx.storage.transactionSync(() =>
+          this.planClusterPromotion(facts),
+        ),
+      );
+      if (!planned.ok) {
+        return planned;
+      }
+      promotion = planned.value;
+    }
+    return { ok: true, value: await this.runPromotion(promotion) };
+  }
+
+  /** Runs a planned promotion to the end; on failure the alarm carries on. */
+  private async runPromotion(promotion: Promotion): Promise<PromotionReport> {
     try {
       for (
         let step: Promotion | null = promotion;
@@ -826,17 +926,111 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       throw error;
     }
     // Best effort, like every publish: Workers also learn the new map from
-    // the source's stale_map answers.
+    // the sources' stale_map answers.
     await this.publishOpportunistically();
     return {
-      ok: true,
-      value: {
-        copy,
-        source: promotion.source,
-        slots: promotion.slots.length,
-        mapVersion: promotion.version,
-      },
+      copy: promotion.copy,
+      source: promotion.source,
+      slots: promotion.slots.length,
+      mapVersion: promotion.version,
     };
+  }
+
+  /** Synchronous: checks a cluster promotion and persists the plan. */
+  private planClusterPromotion(facts: readonly CopyFacts[]): Promotion {
+    const refuse = (reason: string): never => {
+      throw new DomainError("promotion_refused", reason);
+    };
+    if (this.readMoves().length > 0) {
+      throw new DomainError(
+        "rebalance_in_progress",
+        "slots are being moved; promote once the rebalance is done",
+      );
+    }
+    if (facts.length === 0) {
+      return refuse("no copies named");
+    }
+    const map = this.readMap();
+    const holder = new Array<string | undefined>(SLOT_COUNT);
+    const copies: PromotionPart[] = [];
+    for (const { copy, backup, records, pendingHolds } of facts) {
+      if (backup.restoredFrom === null || backup.restoredLsn === null) {
+        return refuse(`${copy} is not a finished restored copy`);
+      }
+      if (map.slots.includes(copy)) {
+        return refuse(`${copy} is already in the shard map`);
+      }
+      if (pendingHolds > 0) {
+        return refuse(`${copy} still has ${pendingHolds} unsettled holds`);
+      }
+      const slots: number[] = [];
+      for (const record of records) {
+        if (record.state !== "owned") {
+          return refuse(
+            `${copy} has slot ${record.slot} in state ${record.state}; only trimmed copies can be promoted together`,
+          );
+        }
+        const other = holder[record.slot];
+        if (other !== undefined) {
+          return refuse(`slot ${record.slot} is in both ${other} and ${copy}`);
+        }
+        holder[record.slot] = copy;
+        slots.push(record.slot);
+      }
+      copies.push({ shard: copy, slots });
+    }
+    const missing = map.slots.flatMap((_, slot) =>
+      holder[slot] === undefined ? [slot] : [],
+    );
+    if (missing.length > 0) {
+      return refuse(
+        `no copy holds slots ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ", ..." : ""}`,
+      );
+    }
+    const sources = [...slotsByShard(map)].map(([shard, slots]) => ({
+      shard,
+      slots,
+    }));
+    return this.insertPromotion(copies, sources, map.version + 1);
+  }
+
+  /** Persists a new promotion plan, state `fencing`. */
+  private insertPromotion(
+    copies: readonly PromotionPart[],
+    sources: readonly PromotionPart[],
+    version: number,
+  ): Promotion {
+    const promotion: Promotion = {
+      id: crypto.randomUUID(),
+      copy: copies.map((part) => part.shard).join(", "),
+      source: sources.map((part) => part.shard).join(", "),
+      slots: copies.flatMap((part) => part.slots).sort((a, b) => a - b),
+      copies,
+      sources,
+      version,
+      state: "fencing",
+      sequences: null,
+    };
+    this.sql.exec(
+      `INSERT INTO promotion
+         (id, promotion_id, copy, source, slots, version, state, copies,
+          sources)
+       VALUES (1, ?, ?, ?, ?, ?, 'fencing', ?, ?)`,
+      promotion.id,
+      promotion.copy,
+      promotion.source,
+      JSON.stringify(promotion.slots),
+      version,
+      JSON.stringify(copies),
+      JSON.stringify(sources),
+    );
+    log("info", "promotion planned", {
+      promotionId: promotion.id,
+      copy: promotion.copy,
+      source: promotion.source,
+      slots: promotion.slots.length,
+    });
+    return promotion;
   }
 
   /** Synchronous: checks the preconditions and persists the plan. */
@@ -874,40 +1068,28 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       );
     }
     requireSlotsPresent(records, slots);
-    const promotion: Promotion = {
-      id: crypto.randomUUID(),
-      copy,
-      source,
-      slots,
-      version: map.version + 1,
-      state: "fencing",
-      sequences: null,
-    };
-    this.sql.exec(
-      `INSERT INTO promotion
-         (id, promotion_id, copy, source, slots, version, state)
-       VALUES (1, ?, ?, ?, ?, ?, 'fencing')`,
-      promotion.id,
-      copy,
-      source,
-      JSON.stringify(slots),
-      promotion.version,
+    return this.insertPromotion(
+      [{ shard: copy, slots }],
+      [{ shard: source, slots }],
+      map.version + 1,
     );
-    log("info", "promotion planned", {
-      promotionId: promotion.id,
-      copy,
-      source,
-      slots: slots.length,
-    });
-    return promotion;
   }
 
   private async advancePromotion(promotion: Promotion): Promise<void> {
     switch (promotion.state) {
       case "fencing": {
-        const sequences = await this.callShard(promotion.source, (shard) =>
-          shard.fenceForPromotion(promotion.slots, promotion.version),
-        );
+        // Every source, before any copy serves. Each fence is idempotent,
+        // so a step that stops part way is simply repeated.
+        const sequences: Record<number, number> = {};
+        for (const source of promotion.sources) {
+          const fenced = await this.callShard(source.shard, (shard) =>
+            shard.fenceForPromotion(source.slots, promotion.version),
+          );
+          for (const [slot, seq] of Object.entries(fenced)) {
+            const key = Number(slot);
+            sequences[key] = Math.max(sequences[key] ?? 0, seq);
+          }
+        }
         this.sql.exec(
           `UPDATE promotion SET state = 'activating', sequences = ?
            WHERE state = 'fencing'`,
@@ -920,14 +1102,16 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         if (sequences === null) {
           throw new Error("promotion has no commit sequences");
         }
-        await this.callShard(promotion.copy, (shard) =>
-          shard.promoteCopy({
-            promotionId: promotion.id,
-            slots: promotion.slots,
-            sequences,
-            mapVersion: promotion.version,
-          }),
-        );
+        for (const copy of promotion.copies) {
+          await this.callShard(copy.shard, (shard) =>
+            shard.promoteCopy({
+              promotionId: promotion.id,
+              slots: copy.slots,
+              sequences,
+              mapVersion: promotion.version,
+            }),
+          );
+        }
         this.sql.exec(
           "UPDATE promotion SET state = 'committing' WHERE state = 'activating'",
         );
@@ -938,8 +1122,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           const map = this.readMap();
           if (map.version === promotion.version - 1) {
             const slots = [...map.slots];
-            for (const slot of promotion.slots) {
-              slots[slot] = promotion.copy;
+            for (const copy of promotion.copies) {
+              for (const slot of copy.slots) {
+                slots[slot] = copy.shard;
+              }
             }
             this.sql.exec(
               "UPDATE shard_map SET version = ?, slots = ?",
@@ -965,10 +1151,12 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         await this.publishOpportunistically();
         return;
       case "purging":
-        for (const slot of promotion.slots) {
-          await this.callShard(promotion.source, (shard) =>
-            shard.purgeAfterPromotion(slot),
-          );
+        for (const source of promotion.sources) {
+          for (const slot of source.slots) {
+            await this.callShard(source.shard, (shard) =>
+              shard.purgeAfterPromotion(slot),
+            );
+          }
         }
         this.sql.exec(
           "DELETE FROM promotion WHERE promotion_id = ?",
@@ -993,8 +1181,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         version: number;
         state: PromotionState;
         sequences: string | null;
+        copies: string | null;
+        sources: string | null;
       }>(
-        `SELECT promotion_id, copy, source, slots, version, state, sequences
+        `SELECT promotion_id, copy, source, slots, version, state, sequences,
+                copies, sources
          FROM promotion`,
       )
       .toArray()[0];
@@ -1002,11 +1193,20 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       return null;
     }
     // Written only by this class, from the types below.
+    const slots = JSON.parse(row.slots) as number[];
     return {
       id: row.promotion_id,
       copy: row.copy,
       source: row.source,
-      slots: JSON.parse(row.slots) as number[],
+      slots,
+      copies:
+        row.copies === null
+          ? [{ shard: row.copy, slots }]
+          : (JSON.parse(row.copies) as PromotionPart[]),
+      sources:
+        row.sources === null
+          ? [{ shard: row.source, slots }]
+          : (JSON.parse(row.sources) as PromotionPart[]),
       version: row.version,
       state: row.state,
       sequences:

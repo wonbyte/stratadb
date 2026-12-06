@@ -103,7 +103,7 @@ function pairKey(leg: EntryLeg): string {
  * @returns the ids of transfers that are not one debit plus one credit
  *   summing to zero, and whether the scan was cut short.
  */
-async function findUnpairedTransfers(
+export async function findUnpairedTransfers(
   env: Cloudflare.Env,
   shardNames: readonly string[],
 ): Promise<{ unpaired: string[]; truncated: boolean }> {

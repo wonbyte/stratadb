@@ -303,6 +303,16 @@ export function abortLeg(sql: SqlStorage, leg: TransferLeg): void {
   }
 }
 
+/** Every hold on this shard, in key order. For restored copies. */
+export function listHolds(sql: SqlStorage): Hold[] {
+  return sql
+    .exec<HoldRow>(
+      `SELECT ${HOLD_COLUMNS} FROM holds ORDER BY account_id, transfer_id`,
+    )
+    .toArray()
+    .map(toHold);
+}
+
 /**
  * Returns up to `limit` holds whose check time has passed, oldest first.
  *
