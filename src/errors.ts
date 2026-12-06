@@ -39,6 +39,7 @@ export const ERROR_CODES = [
   "snapshot_in_progress",
   "restore_target_not_empty",
   "client_exists",
+  "promotion_refused",
   "overloaded",
   "unavailable",
   "internal",

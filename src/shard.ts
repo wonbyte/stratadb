@@ -96,6 +96,14 @@ import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
 import { sha256Hex } from "./digest";
 import { slotOf } from "./partition";
+import {
+  adoptSlots,
+  fenceSlots,
+  PROMOTION_MIGRATION_STATEMENTS,
+  purgeFencedSlot,
+  slotSequences,
+  type PromotionPlan,
+} from "./promotion";
 import { withRetry } from "./retry";
 import {
   beginTracking,
@@ -193,6 +201,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 11,
     name: "move ids and change tracking for slot copies",
     statements: SLOT_MOVES_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 12,
+    name: "promotions of a restored copy",
+    statements: PROMOTION_MIGRATION_STATEMENTS,
   },
 ];
 
@@ -813,6 +826,106 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     // deleteAll removed the schema too: recreate it, empty.
     runMigrations(this.ctx.storage, SHARD_MIGRATIONS);
     log("info", "restored copy discarded", { shard: this.shardName() });
+    return { ok: true, value: undefined };
+  }
+
+  // ---------------------------------------------------------------------
+  // Promotion of a restored copy. Driven by the Directory; see
+  // promotion.ts. Every method is idempotent.
+  // ---------------------------------------------------------------------
+
+  /**
+   * Old shard: stop serving `slots`, keeping their rows, and report every
+   * slot's commit sequence as it stands once nothing more can be written.
+   */
+  fenceForPromotion(
+    slots: readonly number[],
+    mapVersion: number,
+  ): Result<Record<number, number>> {
+    return capture(() =>
+      this.write(() => {
+        fenceSlots(this.sql, slots, mapVersion);
+        return slotSequences(this.sql);
+      }),
+    );
+  }
+
+  /** Old shard, once the copy serves: delete the rows of a slot it gave up. */
+  purgeAfterPromotion(slot: number): Result<void> {
+    return capture(() => this.write(() => purgeFencedSlot(this.sql, slot)));
+  }
+
+  /**
+   * Restored copy: take over `plan.slots` and become a live shard. From
+   * here on it logs its changes and backs up to R2 under its own name, so
+   * a snapshot of everything it holds is written straight away (if that
+   * fails, the alarm takes one on its next run). Its alarm also starts
+   * settling the holds it restored, by asking their coordinators.
+   */
+  async promoteCopy(plan: PromotionPlan): Promise<Result<void>> {
+    const done = this.sql
+      .exec("SELECT 1 FROM promotions WHERE promotion_id = ?", plan.promotionId)
+      .toArray().length;
+    if (done === 0) {
+      const state = readBackupState(this.sql);
+      if (state.restoredFrom === null || state.restoredLsn === null) {
+        return {
+          ok: false,
+          error: {
+            code: "promotion_refused",
+            reason: `shard ${this.shardName()} is not a finished restored copy`,
+          },
+        };
+      }
+      if (this.restoring) {
+        return {
+          ok: false,
+          error: {
+            code: "promotion_refused",
+            reason: `shard ${this.shardName()} is being restored`,
+          },
+        };
+      }
+      const adopted = capture(() =>
+        this.ctx.storage.transactionSync(() => {
+          adoptSlots(this.sql, plan);
+          // Its own history starts here; the snapshot below covers all of
+          // it, so the records of this very transaction need not ship.
+          this.sql.exec("DELETE FROM changelog");
+          this.sql.exec(
+            `UPDATE backup_state
+             SET shipped_lsn = ?, snapshot_lsn = 0, snapshot_at = 0,
+                 restored_from = NULL, restored_lsn = NULL, restore_done = 0`,
+            currentLsn(this.sql),
+          );
+          this.sql.exec(
+            "INSERT INTO promotions (promotion_id, promoted_at) VALUES (?, ?)",
+            plan.promotionId,
+            Date.now(),
+          );
+        }),
+      );
+      if (!adopted.ok) {
+        return adopted;
+      }
+      log("info", "restored copy promoted", {
+        shard: this.shardName(),
+        promotionId: plan.promotionId,
+        slots: plan.slots.length,
+      });
+    }
+    if (readBackupState(this.sql).snapshotLsn === 0 && !this.snapshotRunning) {
+      try {
+        await this.runSnapshot();
+      } catch (error) {
+        log("error", "first snapshot after promotion failed", {
+          shard: this.shardName(),
+          ...errorFields(error),
+        });
+        this.armShipping();
+      }
+    }
+    await this.scheduleAlarm();
     return { ok: true, value: undefined };
   }
 

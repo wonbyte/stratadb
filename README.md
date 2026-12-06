@@ -424,6 +424,10 @@ wall-clock time, stops only at the end of a source transaction, and always
 goes into a **new, empty shard**: it never touches the source, and the copy
 is inert (it ships nothing and settles no holds). You verify it by
 comparing data digests, each taken at a stated LSN, before acting on it.
+A verified copy can then be promoted: it takes over every slot of the
+shard it was restored from, which is fenced off first and emptied after,
+and its version numbers start above the old shard's so that no version is
+ever reused.
 
 ## Guarantees
 
@@ -653,11 +657,15 @@ deploy. Changes reach all locations within about a minute.
 | `POST /admin/shards/<s>/snapshot`     | take a snapshot now                                             |
 | `POST /admin/shards/<new>/restore`    | rebuild into a new, empty shard                                 |
 | `DELETE /admin/shards/<copy>/restore` | delete a restored copy (live shards refuse)                     |
+| `POST /admin/shards/<copy>/promote`   | put a restored copy into service in place of its source         |
 
 `restore` takes `{ "from": "<shard>", "lsn"?: n, "time"?: ms }` and never
 touches the source. It refuses a target that already holds data. The
 rebuilt shard is a copy, outside the shard map: compare its digest with the
 original (`.../backup?digest=true`) and decide what to do with it.
+`promote` hands the copy every slot of the shard it was restored from;
+whatever that shard took in after the restore point is dropped (see the
+runbook first).
 
 Things to know:
 

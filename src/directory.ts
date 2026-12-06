@@ -30,6 +30,9 @@
  * Every move has an id, sent with every shard call, so a shard can refuse
  * a call that belongs to some other move of the same slot.
  *
+ * The Directory also drives the promotion of a restored copy into service
+ * (one row in the `promotion` table; see `promote`), by the same rules.
+ *
  * The rules this follows
  *  - Persist before you act. Each state is in SQLite before the calls that
  *    belong to the next one are sent. After a crash or eviction the alarm
@@ -50,6 +53,8 @@ import { capture, DomainError, unwrap, type Result } from "./errors";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import { SLOT_COUNT } from "./partition";
+import { requireSlotsPresent } from "./promotion";
+import type { SlotRecord } from "./slots";
 import { withRetry } from "./retry";
 import type { Shard } from "./shard";
 import {
@@ -101,6 +106,36 @@ export interface DirectoryStatus {
   /** The map version last written to KV. */
   readonly publishedVersion: number;
   readonly moves: readonly Move[];
+  /** The promotion in progress, if any. */
+  readonly promotion: Promotion | null;
+}
+
+/** The stages of a promotion. See {@link Directory.promote}. */
+export type PromotionState =
+  "fencing" | "activating" | "committing" | "purging";
+
+/** A restored copy being put into service in place of its source. */
+export interface Promotion {
+  readonly id: string;
+  readonly copy: string;
+  readonly source: string;
+  /** The source's slots, which the copy takes over. */
+  readonly slots: readonly number[];
+  /** The map version that hands the slots to the copy. */
+  readonly version: number;
+  readonly state: PromotionState;
+  /** The source's commit sequences once fenced; null before. */
+  readonly sequences: Readonly<Record<number, number>> | null;
+}
+
+/** What a finished promotion did. */
+export interface PromotionReport {
+  readonly copy: string;
+  readonly source: string;
+  /** How many slots the copy took over. */
+  readonly slots: number;
+  /** The map version that handed them over. */
+  readonly mapVersion: number;
 }
 
 /** Result of asking for a rebalance. */
@@ -191,6 +226,24 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
        FROM moves`,
       "DROP TABLE moves",
       "ALTER TABLE moves_v3 RENAME TO moves",
+    ],
+  },
+  {
+    version: 4,
+    name: "promotion of a restored copy",
+    statements: [
+      // At most one row: the promotion in progress (see promote()).
+      `CREATE TABLE promotion (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         promotion_id TEXT NOT NULL,
+         copy TEXT NOT NULL,
+         source TEXT NOT NULL,
+         slots TEXT NOT NULL,
+         version INTEGER NOT NULL,
+         state TEXT NOT NULL
+           CHECK (state IN ('fencing', 'activating', 'committing', 'purging')),
+         sequences TEXT
+       )`,
     ],
   },
 ];
@@ -286,6 +339,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       map,
       publishedVersion: this.readMapRow().published_version,
       moves: this.readMoves(),
+      promotion: this.readPromotion(),
     };
   }
 
@@ -317,6 +371,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * @throws when a shard call fails. The step can simply be repeated.
    */
   async stepMoves(): Promise<StepOutcome> {
+    const promotion = this.readPromotion();
+    if (promotion !== null) {
+      await this.advancePromotion(promotion);
+      return "advanced";
+    }
     const move = this.readMoves()[0];
     if (move !== undefined) {
       await this.advance(move);
@@ -388,6 +447,12 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       throw new DomainError(
         "invalid_request",
         `shardCount must be an integer between 1 and ${MAX_SHARD_COUNT}`,
+      );
+    }
+    if (this.readPromotion() !== null) {
+      throw new DomainError(
+        "rebalance_in_progress",
+        "a promotion of a restored copy is in progress",
       );
     }
     if (this.readMoves().length > 0) {
@@ -585,6 +650,265 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       throw new Error(`move of slot ${move.slot} has no commit version`);
     }
     return move.commitVersion;
+  }
+
+  // ---------------------------------------------------------------------
+  // Promotion of a restored copy (see promotion.ts for the shard side)
+  // ---------------------------------------------------------------------
+
+  /**
+   * Puts the restored copy `copy` into service in place of the shard it
+   * was restored from, which must still be in the map: the copy takes over
+   * every slot the source owns, and the source is left owning nothing and
+   * holding no rows. Whatever the source took in after the restore point
+   * is not in the copy (it is still in the source's backup in R2).
+   *
+   *   fencing     source.fenceForPromotion: stops serving, keeps its rows,
+   *               reports its commit sequences             -> activating
+   *   activating  copy.promoteCopy                          -> committing
+   *   committing  a new map hands the slots to the copy     -> purging
+   *   purging     source.purgeAfterPromotion, slot by slot  -> (row deleted)
+   *
+   * Refused while slots are moving, and rebalancing is refused while this
+   * runs. The plan is persisted before any shard is called and every step
+   * is idempotent, so a failed step is repeated by the alarm, and calling
+   * this again for the same copy resumes it. The source's slots are
+   * unavailable from the fence until the new map is committed, normally
+   * well under a second.
+   *
+   * Runs every step before answering, so a reply means it is done.
+   * @throws when a shard call fails; the alarm carries on from there.
+   */
+  async promote(copy: string): Promise<Result<PromotionReport>> {
+    await this.getMap();
+    let promotion = this.readPromotion();
+    if (promotion !== null && promotion.copy !== copy) {
+      return {
+        ok: false,
+        error: {
+          code: "rebalance_in_progress",
+          reason: `a promotion of ${promotion.copy} is already in progress`,
+        },
+      };
+    }
+    if (promotion === null) {
+      // Ask the copy first: these awaits must come before the synchronous
+      // check-and-insert, which re-reads the map and the moves itself.
+      const [backup, records] = await Promise.all([
+        withRetry(() => this.shard(copy).backupStatus()),
+        withRetry(() => this.shard(copy).listSlots()),
+      ]);
+      const planned = capture(() =>
+        this.ctx.storage.transactionSync(() =>
+          this.planPromotion(copy, backup, records),
+        ),
+      );
+      if (!planned.ok) {
+        return planned;
+      }
+      promotion = planned.value;
+    }
+    try {
+      for (
+        let step: Promotion | null = promotion;
+        step !== null;
+        step = this.readPromotion()
+      ) {
+        await this.advancePromotion(step);
+      }
+    } catch (error) {
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_RETRY_DELAY_MS);
+      throw error;
+    }
+    // Best effort, like every publish: Workers also learn the new map from
+    // the source's stale_map answers.
+    await this.publishOpportunistically();
+    return {
+      ok: true,
+      value: {
+        copy,
+        source: promotion.source,
+        slots: promotion.slots.length,
+        mapVersion: promotion.version,
+      },
+    };
+  }
+
+  /** Synchronous: checks the preconditions and persists the plan. */
+  private planPromotion(
+    copy: string,
+    backup: { restoredFrom: string | null; restoredLsn: number | null },
+    records: readonly SlotRecord[],
+  ): Promotion {
+    const refuse = (reason: string): never => {
+      throw new DomainError("promotion_refused", reason);
+    };
+    if (this.readMoves().length > 0) {
+      throw new DomainError(
+        "rebalance_in_progress",
+        "slots are being moved; promote once the rebalance is done",
+      );
+    }
+    const map = this.readMap();
+    const source = backup.restoredFrom;
+    if (source === null) {
+      return refuse(`${copy} is not a restored copy`);
+    }
+    if (backup.restoredLsn === null) {
+      return refuse(`the restore into ${copy} has not finished`);
+    }
+    if (map.slots.includes(copy)) {
+      return refuse(`${copy} is already in the shard map`);
+    }
+    const slots = map.slots.flatMap((owner, slot) =>
+      owner === source ? [slot] : [],
+    );
+    if (slots.length === 0) {
+      return refuse(
+        `${source}, which ${copy} was restored from, owns no slots in the shard map`,
+      );
+    }
+    requireSlotsPresent(records, slots);
+    const promotion: Promotion = {
+      id: crypto.randomUUID(),
+      copy,
+      source,
+      slots,
+      version: map.version + 1,
+      state: "fencing",
+      sequences: null,
+    };
+    this.sql.exec(
+      `INSERT INTO promotion
+         (id, promotion_id, copy, source, slots, version, state)
+       VALUES (1, ?, ?, ?, ?, ?, 'fencing')`,
+      promotion.id,
+      copy,
+      source,
+      JSON.stringify(slots),
+      promotion.version,
+    );
+    log("info", "promotion planned", {
+      promotionId: promotion.id,
+      copy,
+      source,
+      slots: slots.length,
+    });
+    return promotion;
+  }
+
+  private async advancePromotion(promotion: Promotion): Promise<void> {
+    switch (promotion.state) {
+      case "fencing": {
+        const sequences = await this.callShard(promotion.source, (shard) =>
+          shard.fenceForPromotion(promotion.slots, promotion.version),
+        );
+        this.sql.exec(
+          `UPDATE promotion SET state = 'activating', sequences = ?
+           WHERE state = 'fencing'`,
+          JSON.stringify(sequences),
+        );
+        return;
+      }
+      case "activating": {
+        const sequences = promotion.sequences;
+        if (sequences === null) {
+          throw new Error("promotion has no commit sequences");
+        }
+        await this.callShard(promotion.copy, (shard) =>
+          shard.promoteCopy({
+            promotionId: promotion.id,
+            slots: promotion.slots,
+            sequences,
+            mapVersion: promotion.version,
+          }),
+        );
+        this.sql.exec(
+          "UPDATE promotion SET state = 'committing' WHERE state = 'activating'",
+        );
+        return;
+      }
+      case "committing":
+        this.ctx.storage.transactionSync(() => {
+          const map = this.readMap();
+          if (map.version === promotion.version - 1) {
+            const slots = [...map.slots];
+            for (const slot of promotion.slots) {
+              slots[slot] = promotion.copy;
+            }
+            this.sql.exec(
+              "UPDATE shard_map SET version = ?, slots = ?",
+              promotion.version,
+              JSON.stringify(slots),
+            );
+          } else if (map.version !== promotion.version) {
+            // Unreachable: nothing else changes the map while this runs.
+            throw new Error(
+              `shard map is at version ${map.version}, the promotion expected ${promotion.version - 1}`,
+            );
+          }
+          this.sql.exec(
+            "UPDATE promotion SET state = 'purging' WHERE state = 'committing'",
+          );
+        });
+        log("info", "promotion committed", {
+          promotionId: promotion.id,
+          copy: promotion.copy,
+          source: promotion.source,
+          mapVersion: promotion.version,
+        });
+        await this.publishOpportunistically();
+        return;
+      case "purging":
+        for (const slot of promotion.slots) {
+          await this.callShard(promotion.source, (shard) =>
+            shard.purgeAfterPromotion(slot),
+          );
+        }
+        this.sql.exec(
+          "DELETE FROM promotion WHERE promotion_id = ?",
+          promotion.id,
+        );
+        log("info", "promotion finished", {
+          promotionId: promotion.id,
+          copy: promotion.copy,
+          source: promotion.source,
+        });
+        return;
+    }
+  }
+
+  private readPromotion(): Promotion | null {
+    const row = this.sql
+      .exec<{
+        promotion_id: string;
+        copy: string;
+        source: string;
+        slots: string;
+        version: number;
+        state: PromotionState;
+        sequences: string | null;
+      }>(
+        `SELECT promotion_id, copy, source, slots, version, state, sequences
+         FROM promotion`,
+      )
+      .toArray()[0];
+    if (row === undefined) {
+      return null;
+    }
+    // Written only by this class, from the types below.
+    return {
+      id: row.promotion_id,
+      copy: row.copy,
+      source: row.source,
+      slots: JSON.parse(row.slots) as number[],
+      version: row.version,
+      state: row.state,
+      sequences:
+        row.sequences === null
+          ? null
+          : (JSON.parse(row.sequences) as Record<number, number>),
+    };
   }
 
   // ---------------------------------------------------------------------

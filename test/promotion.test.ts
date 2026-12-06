@@ -1,0 +1,255 @@
+import { runInDurableObject } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { Directory } from "../src/directory";
+import type { Result } from "../src/errors";
+import {
+  directory,
+  finishRebalance,
+  planRebalance,
+  resetCluster,
+  shardStub,
+  status,
+} from "./cluster";
+import { call, callJson, initialOwner, type ErrorBody } from "./helpers";
+
+function valueOf<T>(result: Result<T>): T {
+  if (!result.ok) {
+    throw new Error(`${result.error.code}: ${result.error.reason}`);
+  }
+  return result.value;
+}
+
+const SOURCE = "shard-1";
+const COPY = "shard-1-restored";
+
+/** Keys that the initial map places on SOURCE. */
+const KEYS = Array.from({ length: 200 }, (_, index) => `promo-${index}`)
+  .filter((key) => initialOwner(key) === SOURCE)
+  .slice(0, 6);
+const KEY = KEYS[0] as string;
+
+async function putKey(key: string, value: string): Promise<number> {
+  const response = await call(`/kv/${key}`, { method: "PUT", body: value });
+  expect(response.status, await response.clone().text()).toBeLessThan(300);
+  await response.body?.cancel();
+  return Number(response.headers.get("etag")?.replaceAll('"', ""));
+}
+
+async function getKey(
+  key: string,
+): Promise<{ status: number; value: string; version: number }> {
+  const response = await call(`/kv/${key}`);
+  return {
+    status: response.status,
+    value: await response.text(),
+    version: Number(response.headers.get("etag")?.replaceAll('"', "")),
+  };
+}
+
+function promote(copy: string): Promise<Response> {
+  return call(`/admin/shards/${copy}/promote`, { method: "POST" });
+}
+
+/**
+ * Writes a first round to every key, notes the restore point, writes a
+ * second round, and restores SOURCE as of the restore point into COPY.
+ * @returns the version KEY had reached on SOURCE.
+ */
+async function restoreBeforeSecondRound(): Promise<number> {
+  for (const key of KEYS) {
+    await putKey(key, `${key}-first`);
+  }
+  const source = shardStub(SOURCE);
+  const { currentLsn } = await source.flushLog();
+  let latest = 0;
+  for (const key of KEYS) {
+    latest = await putKey(key, `${key}-second`);
+    latest = await putKey(KEY, `${KEY}-again`);
+  }
+  await source.flushLog();
+  valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+  return latest;
+}
+
+beforeEach(async () => {
+  await resetCluster();
+  await directory().getMap();
+});
+
+describe("promoting a restored copy", () => {
+  it("serves the restored data in place of the source", async () => {
+    const before = await status();
+    const sourceSlots = before.map.slots.filter((s) => s === SOURCE).length;
+    const latestOnSource = await restoreBeforeSecondRound();
+
+    const response = await promote(COPY);
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toEqual({
+      copy: COPY,
+      source: SOURCE,
+      slots: sourceSlots,
+      mapVersion: before.map.version + 1,
+    });
+
+    const after = await status();
+    expect(after.promotion).toBeNull();
+    expect(after.map.version).toBe(before.map.version + 1);
+    expect(after.map.slots.filter((s) => s === COPY)).toHaveLength(sourceSlots);
+    expect(after.map.slots).not.toContain(SOURCE);
+
+    // The data is as of the restore point.
+    for (const key of KEYS) {
+      const read = await getKey(key);
+      expect(read.status).toBe(200);
+      expect(read.value).toBe(`${key}-first`);
+    }
+
+    // No version the source handed out is ever issued again.
+    const next = await putKey(KEY, "after promotion");
+    expect(next).toBeGreaterThan(latestOnSource);
+    expect((await getKey(KEY)).value).toBe("after promotion");
+
+    // The source owns nothing and holds no rows.
+    const source = shardStub(SOURCE);
+    expect(
+      (await source.listSlots()).every((slot) => slot.state === "released"),
+    ).toBe(true);
+    const { tables } = await source.digest();
+    for (const table of ["kv_versions", "kv_slots", "accounts", "entries"]) {
+      expect(tables[table]?.rows, table).toBe(0);
+    }
+
+    // The copy is a live shard now, with a backup of its own.
+    const copy = shardStub(COPY);
+    const backup = await copy.backupStatus();
+    expect(backup.restoredFrom).toBeNull();
+    expect(backup.snapshotLsn).toBeGreaterThan(0);
+    await copy.flushLog();
+    const rebuilt = shardStub("shard-1-rebuilt-again");
+    valueOf(await rebuilt.restoreFrom(COPY, {}));
+    expect(await rebuilt.digest()).toEqual(await copy.digest());
+
+    const audit = await call("/admin/audit");
+    expect(await audit.json()).toMatchObject({
+      consistent: true,
+      misplacedSlots: [],
+      doublyOwnedSlots: [],
+    });
+  }, 30_000);
+
+  it("refuses a snapshot read from the source's history", async () => {
+    const latestOnSource = await restoreBeforeSecondRound();
+    expect((await promote(COPY)).status).toBe(200);
+    const read = await call(`/kv/${KEY}?snapshot=${latestOnSource - 1}`);
+    expect(read.status).toBe(410);
+    await read.body?.cancel();
+  });
+
+  it("is refused for a shard that is not a restored copy", async () => {
+    for (const name of ["never-restored", SOURCE]) {
+      const response = await promote(name);
+      expect(response.status, name).toBe(409);
+      expect((await response.json<ErrorBody>()).error).toBe(
+        "promotion_refused",
+      );
+    }
+  });
+
+  it("is refused, touching nothing, when the copy lacks some of the slots", async () => {
+    await putKey(KEY, "value");
+    await shardStub(SOURCE).flushLog();
+    // As of LSN 0 the copy holds nothing, not even slot records.
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: 0 }));
+    const response = await promote(COPY);
+    expect(response.status).toBe(409);
+    expect((await response.json<ErrorBody>()).reason).toContain(
+      "restore to a later point",
+    );
+    expect((await status()).promotion).toBeNull();
+    expect((await getKey(KEY)).value).toBe("value");
+  });
+
+  it("is refused while slots are moving, and blocks rebalancing while it runs", async () => {
+    await restoreBeforeSecondRound();
+    valueOf(await planRebalance(5));
+    const response = await promote(COPY);
+    expect(response.status).toBe(409);
+    expect((await response.json<ErrorBody>()).error).toBe(
+      "rebalance_in_progress",
+    );
+    await finishRebalance();
+  });
+
+  it("never lets two shards serve a key, step by step", async () => {
+    await restoreBeforeSecondRound();
+    // Plan without running, then take one step at a time.
+    await runInDurableObject(
+      directory(),
+      async (instance: Directory, state) => {
+        const backup = await shardStub(COPY).backupStatus();
+        const records = await shardStub(COPY).listSlots();
+        state.storage.transactionSync(() =>
+          (
+            instance as unknown as {
+              planPromotion: (...args: unknown[]) => unknown;
+            }
+          ).planPromotion(COPY, backup, records),
+        );
+      },
+    );
+    expect((await status()).promotion?.state).toBe("fencing");
+    const blocked = await callJson("POST", "/admin/rebalance", {
+      shardCount: 5,
+    });
+    expect(blocked.status).toBe(409);
+    await blocked.body?.cancel();
+
+    await directory().stepMoves(); // fence the source
+    expect((await status()).promotion?.state).toBe("activating");
+    // The source is fenced; the copy is still out of the map, so the
+    // Worker cannot reach the slot at all until the map is committed.
+    expect((await shardStub(SOURCE).getValue(KEY, null)).ok).toBe(false);
+    expect((await getKey(KEY)).status).toBe(503);
+    // Repeating the fence (as after a lost reply) is harmless.
+    const promotion = (await status()).promotion;
+    expect(promotion).not.toBeNull();
+    valueOf(
+      await shardStub(SOURCE).fenceForPromotion(
+        promotion?.slots ?? [],
+        promotion?.version ?? 0,
+      ),
+    );
+    await directory().stepMoves(); // the copy takes over
+    expect((await status()).promotion?.state).toBe("committing");
+    expect((await shardStub(SOURCE).getValue(KEY, null)).ok).toBe(false);
+    expect(valueOf(await shardStub(COPY).getValue(KEY, null)).value).toBe(
+      `${KEY}-first`,
+    );
+    // Asking again for the same copy resumes the promotion; another copy
+    // has to wait.
+    const other = await promote("some-other-copy");
+    expect(other.status).toBe(409);
+    await other.body?.cancel();
+    const resumed = await promote(COPY);
+    expect(resumed.status).toBe(200);
+    await resumed.body?.cancel();
+    expect((await status()).promotion).toBeNull();
+    expect((await getKey(KEY)).value).toBe(`${KEY}-first`);
+  });
+
+  it("lets a later rebalance move the slots back under a regular name", async () => {
+    await restoreBeforeSecondRound();
+    expect((await promote(COPY)).status).toBe(200);
+    const written = await putKey(KEY, "moved later");
+    valueOf(await planRebalance(4));
+    await finishRebalance();
+    const { map } = await status();
+    expect(map.slots).not.toContain(COPY);
+    const read = await getKey(KEY);
+    expect(read.value).toBe("moved later");
+    expect(read.version).toBe(written);
+    expect(await putKey(KEY, "and again")).toBeGreaterThan(written);
+    const audit = await call("/admin/audit");
+    expect(await audit.json()).toMatchObject({ consistent: true });
+  }, 30_000);
+});

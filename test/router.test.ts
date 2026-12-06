@@ -308,6 +308,7 @@ describe("admin routes", () => {
       map: INITIAL_MAP,
       publishedVersion: 1,
       moves: [],
+      promotion: null,
     });
   });
 

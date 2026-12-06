@@ -377,10 +377,60 @@ a shard slots.
 The rebuilt shard is a copy outside the shard map and receives no traffic.
 It is inert: it ships nothing to R2 and does not settle the transfer holds
 it restored (doing so would commit or abort them on the live cluster).
-**Putting a restored shard into service is not automated**: it needs the
-map to point the slots at it while the old shard is fenced off. Until that
-tool exists, use a restored shard to read back lost data and re-apply it
-through the API.
+Use a restored copy to read back lost data and re-apply it through the
+API, or put it into service in place of its source (below).
+
+### Putting a restored copy into service
+
+When a shard's data has gone wrong (a bad deploy, a mistaken bulk delete)
+and you have restored a copy from before it happened, the copy can take the
+broken shard's place:
+
+```sh
+# 1. Restore into a new name, as of a point before the damage.
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"from":"shard-2","time":1796000000000}' \
+  "$URL/admin/shards/shard-2-restored/restore"
+# 2. Look at it: read keys and accounts on it, compare digests.
+# 3. Promote it.
+curl -s -X POST -H "$AUTH" "$URL/admin/shards/shard-2-restored/promote"
+# 4. Check the cluster.
+curl -s -H "$AUTH" "$URL/admin/audit?deep=true"
+```
+
+Promotion hands **every** slot the source owns to the copy, in one new map
+version, and leaves the source owning nothing and holding no rows. Its
+steps, each repeated by the Directory until it succeeds: fence the source
+(it stops serving), make the copy a live shard, commit the map, delete the
+source's rows. The source's slots answer 503 from the fence to the commit,
+normally well under a second; clients retry.
+
+What to know before promoting:
+
+- **Everything the source took in after the restore point is gone** from
+  the live data. It is still in the source's backup in R2 (under
+  `shards/<source>/`) until retention deletes it, so you can restore a
+  second copy to a later point and read it back from there.
+- **Cross-shard transfers can be left half done.** A transfer whose leg on
+  the source came after the restore point still has its other leg on
+  another shard. The deep audit lists such transfers (`unpairedTransfers`,
+  and `balanceSum` is off by their amounts). Put them right with
+  compensating transfers. Transfers that were prepared before the restore
+  point and decided after it are settled by the copy itself.
+- Promotion is refused while slots are being moved, and a rebalance is
+  refused while a promotion runs. It is also refused when a slot the
+  source owns now moved onto it after the restore point: the copy has no
+  data for it. Restore to a later point.
+- No version is issued twice: the copy's commit numbers start above the
+  source's last ones, so cached values and clients' ETags stay right.
+  Reads `?snapshot=` an older number answer 410.
+- The copy keeps its name (here `shard-2-restored`) and backs up under it
+  from the start, beginning with a snapshot taken at once. The restore
+  drill picks it up from the map. A later `POST /admin/rebalance` moves its
+  slots back onto `shard-<n>` names like any other slot move.
+- If the request fails part way, send it again: it resumes. The Directory's
+  alarm also carries it on by itself. `GET /admin/shard-map` shows a
+  promotion in progress under `promotion`.
 
 **Run a restore drill regularly.** A backup that has never been restored is
 a hope, not a backup. The "Restore drill" workflow does it for every shard
@@ -462,7 +512,9 @@ afterwards.
 
 ## Known gaps
 
-- No tool to put a restored shard into service (see above).
+- Promotion replaces a whole shard; there is no way to restore single
+  slots or keys into a live shard, other than re-applying them through the
+  API.
 - No abort for a slot move that has started.
 - No safe in-place point-in-time recovery (see above).
 - A snapshot runs inside one alarm invocation; a shard large enough to

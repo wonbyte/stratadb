@@ -75,6 +75,7 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   snapshot_in_progress: 409,
   restore_target_not_empty: 409,
   client_exists: 409,
+  promotion_refused: 409,
   overloaded: 503,
   unavailable: 503,
   internal: 500,

@@ -191,6 +191,8 @@ describe("change capture", () => {
           // Bookkeeping of slot moves, not data (see slot-moves.ts).
           "slot_moves",
           "slot_dirty",
+          // Which promotions this shard went through (see promotion.ts).
+          "promotions",
         ]);
         const tables = sql
           .exec<{

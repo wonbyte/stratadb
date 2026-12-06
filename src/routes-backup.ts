@@ -7,6 +7,9 @@
  *   POST .../restore    rebuild THIS (empty) shard from another's backup:
  *                       { "from": "<shard>", "lsn"?: n, "time"?: ms }
  *   DELETE .../restore  delete THIS restored copy (after a drill)
+ *   POST .../promote    put THIS restored copy into service in place of
+ *                       the shard it was restored from (see
+ *                       Directory.promote)
  *
  * `restore` never touches the shard it reads from, refuses a target that
  * already holds data, and refuses target names the shard map uses.
@@ -19,6 +22,7 @@
  */
 
 import type { RestoreReport, RestoreTarget, SnapshotManifest } from "./backup";
+import { DIRECTORY_NAME, type PromotionReport } from "./directory";
 import { DomainError, unwrap, type Result } from "./errors";
 import {
   dispatch,
@@ -141,6 +145,23 @@ async function deleteRestore(
 }
 
 /**
+ * Promotes a restored copy. Retried: a repeated promotion of the same copy
+ * resumes it rather than starting another.
+ */
+async function postPromote(
+  ctx: RequestContext,
+  name: string,
+): Promise<Response> {
+  const report = unwrap(
+    await withRetry(
+      async (): Promise<Result<PromotionReport>> =>
+        await ctx.env.DIRECTORY.getByName(DIRECTORY_NAME).promote(name),
+    ),
+  );
+  return jsonResponse(200, report);
+}
+
+/**
  * Routes /admin/shards/<name>/<action>. Returns null when nothing matches.
  */
 export function handleShardAdmin(
@@ -159,6 +180,8 @@ export function handleShardAdmin(
         POST: () => postRestore(ctx, name),
         DELETE: () => deleteRestore(ctx, name),
       });
+    case "promote":
+      return dispatch(ctx, { POST: () => postPromote(ctx, name) });
     default:
       return null;
   }
