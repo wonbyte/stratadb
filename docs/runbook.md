@@ -52,6 +52,22 @@ nothing else while it is being read. That is quick on small shards; on
 large ones, run it at a quiet time. The deploy's smoke test deliberately
 does not run it.
 
+## Alerts
+
+Set up in the Cloudflare dashboard (Notifications), not in this repository:
+
+| Alert                                         | Fires when                                                                                   |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `stratadb: /health failing`                   | the health check on `db.wonbyte.dev/health` fails twice in a row, and again when it recovers |
+| `Workers: new error detected (stratadb, ore)` | Workers Observability finds a new kind of error in any Worker                                |
+
+Both send email to the account's address. The health check
+(`stratadb-production-health`, under the zone's Health Checks) probes once
+a minute from Cloudflare's locations; `/health` is exempt from the WAF rule
+and the rate limit, so it reaches the Worker. The health check proves the
+Worker is up, not that the shards are: a backlog, a stuck move or a failing
+audit only shows in the logs and the daily checks above.
+
 ## Logs
 
 Every log line is one JSON object (Workers Logs, or `npx wrangler tail --env
