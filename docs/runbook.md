@@ -477,11 +477,32 @@ version numbers. That tool does not exist yet.
 
 ## Load testing
 
-The load test writes accounts that can never be removed. Run it only
-against a deployment that holds no real data: a local `npm run dev`, or a
-separate test deployment. **Production is live (it holds ore's catalog):
-never load-test it.** For any host other than localhost the script refuses
-to start unless `LOAD_CONFIRM` is set to that host name.
+**Production is live (it holds ore's catalog): never load-test it.** The
+load test writes accounts that can never be removed.
+
+The "Load test" workflow (Actions, "Run workflow") measures a real
+deployment without touching production: it deploys the current code as a
+separate Worker, `stratadb-loadtest`, with its own empty Durable Objects,
+KV namespaces and R2 bucket, runs `scripts/load.mjs` against it, and then
+deletes all of it (`scripts/teardown-loadtest.mjs`), whether the test
+passed or not. The report lands in the run's summary. Inputs: duration,
+concurrency and accounts. It waits for approval like a deploy, because it
+reads the Cloudflare credentials from the production environment.
+
+Its numbers err on the slow side: the deployment is on workers.dev, where
+the read cache stores nothing, so every read goes to a shard. Its rate
+limits are set too high to trip, since all the load comes from one runner.
+
+If a run was cancelled before its last step, the next run removes the
+leftovers first; or remove them by hand:
+
+```sh
+CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown-loadtest.mjs
+```
+
+It only deletes resources named `stratadb-loadtest*`.
+
+Locally, against `npm run dev`:
 
 ```sh
 LOAD_URL=http://localhost:8787 \
@@ -490,9 +511,10 @@ LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
 node scripts/load.mjs --duration=60 --concurrency=32
 ```
 
-The script's own address will hit the rate limit (600 requests a minute)
-almost at once. Turn `rateLimitEnabled` off for the run, and back on
-afterwards.
+For any host other than localhost the script refuses to start unless
+`LOAD_CONFIRM` is set to that host name. Locally, turn `rateLimitEnabled`
+off for the run (one address hits 600 requests a minute at once), and back
+on afterwards.
 
 ## Limits
 

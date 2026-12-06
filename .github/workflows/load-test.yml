@@ -1,0 +1,117 @@
+# Load test against a THROWAWAY deployment, never production:
+#
+#   remove leftovers -> deploy "stratadb-loadtest" -> scripts/load.mjs
+#   -> delete the Worker, its Durable Objects, KV namespaces and R2 bucket
+#
+# The deployment runs the same code as production with its own empty
+# storage, on workers.dev (the read cache does nothing there, so reads are
+# slower than in production). Its tokens are made up for the run and die
+# with it.
+#
+# On demand only ("Run workflow"). It uses the production environment for
+# the Cloudflare credentials, so each run waits for the same approval as a
+# deploy; it does not touch the production Worker or its data.
+
+name: Load test
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Seconds of load
+        default: "60"
+      concurrency:
+        description: Concurrent clients
+        default: "32"
+      accounts:
+        description: Ledger accounts the transfers spread over
+        default: "40"
+
+# One load-test deployment exists at a time.
+concurrency:
+  group: load-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - name: Remove anything an earlier run left behind
+        run: node scripts/teardown-loadtest.mjs
+
+      - name: Make up tokens for this run
+        run: |
+          node -e '
+            const { randomBytes } = require("node:crypto");
+            const { appendFileSync } = require("node:fs");
+            for (const name of ["API_TOKEN", "ADMIN_TOKEN"]) {
+              const value = randomBytes(32).toString("base64url");
+              console.log(`::add-mask::${value}`);
+              appendFileSync(process.env.GITHUB_ENV, `LOAD_${name}=${value}\n`);
+            }
+          '
+
+      - name: Deploy the load-test Worker
+        run: scripts/deploy.sh loadtest
+        env:
+          API_TOKEN: ${{ env.LOAD_API_TOKEN }}
+          ADMIN_TOKEN: ${{ env.LOAD_ADMIN_TOKEN }}
+
+      - name: Wait until it answers
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync } from "node:fs";
+            const account = process.env.CLOUDFLARE_ACCOUNT_ID;
+            const response = await fetch(
+              `https://api.cloudflare.com/client/v4/accounts/${account}/workers/subdomain`,
+              { headers: { authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` } },
+            );
+            const { result } = await response.json();
+            const url = `https://stratadb-loadtest.${result.subdomain}.workers.dev`;
+            for (let attempt = 0; attempt < 60; attempt++) {
+              const health = await fetch(`${url}/health`).catch(() => null);
+              if (health?.ok) {
+                appendFileSync(process.env.GITHUB_ENV, `LOAD_URL=${url}\n`);
+                console.log(`${url} is up`);
+                process.exit(0);
+              }
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+            }
+            console.error(`${url} did not answer within two minutes`);
+            process.exit(1);
+          '
+
+      - name: Run the load test
+        run: |
+          export LOAD_CONFIRM="$(node -e 'console.log(new URL(process.env.LOAD_URL).hostname)')"
+          node scripts/load.mjs \
+            --duration="${{ inputs.duration }}" \
+            --concurrency="${{ inputs.concurrency }}" \
+            --accounts="${{ inputs.accounts }}" | tee load-report.txt
+          {
+            echo '## Load test'
+            echo '```'
+            cat load-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete the load-test deployment and its data
+        if: always()
+        run: node scripts/teardown-loadtest.mjs

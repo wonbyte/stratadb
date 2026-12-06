@@ -488,8 +488,10 @@ flowchart LR
 The load test writes accounts that can never be removed, so run it only
 against a deployment that holds no real data: `npm run dev` locally, or a
 separate test deployment. **Never against production**, which holds live
-data. For any host other than localhost the script refuses to start unless
-`LOAD_CONFIRM` is set to that host name.
+data. The "Load test" workflow does the latter for you: it deploys a
+throwaway copy of the Worker with empty storage, runs the test, and deletes
+the copy and its data (see the runbook). For any host other than localhost
+the script refuses to start unless `LOAD_CONFIRM` is set to that host name.
 
 ```sh
 LOAD_URL=http://localhost:8787 \
@@ -816,6 +818,7 @@ same.
 | `src/rate-limit.ts`          | Per-client rate limiting                            |
 | `docs/runbook.md`            | Operating instructions                              |
 | `scripts/load.mjs`           | Load test with invariant verification               |
+| `src/promotion.ts`           | Putting a restored copy into service: shard side    |
 | `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
 | `src/holds.ts`               | Participant side: prepare, commit, abort            |
 | `src/retry.ts`               | The one retry policy (backoff, jitter, no overload) |

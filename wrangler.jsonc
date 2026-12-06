@@ -123,6 +123,47 @@
       "secrets": {
         "required": ["API_TOKEN", "ADMIN_TOKEN"]
       }
+    },
+    // A throwaway deployment for the "Load test" workflow, which creates it,
+    // drives it and deletes it again with all its data
+    // (scripts/teardown-loadtest.mjs). Nothing else may use these names.
+    // On workers.dev, where the Cache API stores nothing: every read goes to
+    // a shard, so its numbers err on the slow side.
+    "loadtest": {
+      "name": "stratadb-loadtest",
+      "vars": { "DEPLOYMENT": "stratadb-loadtest" },
+      "workers_dev": true,
+      "durable_objects": {
+        "bindings": [
+          { "name": "SHARD", "class_name": "Shard" },
+          { "name": "DIRECTORY", "class_name": "Directory" },
+          { "name": "COORDINATOR", "class_name": "Coordinator" }
+        ]
+      },
+      // Created by the deploy (automatic provisioning), deleted by teardown.
+      "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
+      "r2_buckets": [
+        { "binding": "BACKUPS", "bucket_name": "stratadb-loadtest-backups" }
+      ],
+      "analytics_engine_datasets": [
+        { "binding": "METRICS", "dataset": "stratadb_requests_loadtest" }
+      ],
+      // High enough never to trip: the load comes from one address.
+      "ratelimits": [
+        {
+          "name": "RATE_LIMITER",
+          "namespace_id": "1004",
+          "simple": { "limit": 1000000, "period": 60 }
+        },
+        {
+          "name": "CALLER_RATE_LIMITER",
+          "namespace_id": "1005",
+          "simple": { "limit": 1000000, "period": 60 }
+        }
+      ],
+      "secrets": {
+        "required": ["API_TOKEN", "ADMIN_TOKEN"]
+      }
     }
   }
 }
