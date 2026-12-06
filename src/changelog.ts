@@ -344,6 +344,12 @@ export interface BackupState {
   readonly restoredFrom: string | null;
   /** The source LSN the copy corresponds to; null until it is complete. */
   readonly restoredLsn: number | null;
+  /**
+   * Whether a finished copy has been changed since (trimmed or settled by
+   * a cluster restore): it then no longer matches its source at any LSN,
+   * so it cannot be replayed further.
+   */
+  readonly restoreChanged: boolean;
 }
 
 /** Reads the backup bookkeeping row. */
@@ -367,7 +373,8 @@ export function readBackupState(sql: SqlStorage): BackupState {
     snapshotLsn: row.snapshot_lsn,
     snapshotAt: row.snapshot_at,
     restoredFrom: row.restored_from,
-    restoredLsn: row.restore_done === 1 ? row.restored_lsn : null,
+    restoredLsn: row.restore_done >= 1 ? row.restored_lsn : null,
+    restoreChanged: row.restore_done === 2,
   };
 }
 

@@ -13,12 +13,18 @@
  *   1. restore  every shard in the map into `<shard>-<suffix>`, as of
  *               `time`. Each copy stops at the end of a source
  *               transaction, so each is a state its shard was really in.
- *   2. trim     a slot that was moving at the restore point is in two
+ *   2. close    each copy stopped by its own shard's clock, and clocks
+ *               disagree: a copy can stop just before the prepare of a
+ *               transfer (or key-value transaction part) that another
+ *               copy shows committed. Such a copy is replayed further
+ *               along its own log, to just past that prepare, until no
+ *               commit is missing its other side (closeCut).
+ *   3. trim     a slot that was moving at the restore point is in two
  *               copies: complete in the source's (`owned` or `exporting`)
  *               and partial in the target's (`importing`). Each copy keeps
  *               the slots it was authoritative for, as `owned`, and drops
  *               the rest. Every slot must then be in exactly one copy.
- *   3. settle   each restored hold is committed when its counterpart leg
+ *   4. settle   each restored hold is committed when its counterpart leg
  *               is in the other copy's ledger (the transfer had committed
  *               there before the cut, so it was decided "commit"), and
  *               aborted otherwise (neither leg committed before the cut:
@@ -26,12 +32,11 @@
  *               Prepared parts of multi-slot key-value transactions are
  *               settled the same way: committed when some part of the
  *               transaction has a commit record in any copy.
- *   4. audit    balances must sum to zero, no hold may remain, and every
+ *   5. audit    balances must sum to zero, no hold may remain, and every
  *               transfer must have both legs. A transfer committed on one
- *               copy and absent from the other (possible only if the two
- *               shards' clocks disagreed by more than the transfer took)
- *               shows up here; the copies are then not promotable and a
- *               slightly different time should be tried.
+ *               copy whose other side is in no log within
+ *               MAX_CLOCK_SKEW_MS of the cut shows up here; the copies are
+ *               then not promotable and another time should be tried.
  *
  * Then `promoteRestoredCluster` hands every slot to the copies in one new
  * map version (Directory.promoteCluster). Copies stay inert until then:
@@ -51,7 +56,7 @@ import type { LedgerAudit } from "./ledger";
 import { log } from "./log";
 import { slotOf, SLOT_COUNT } from "./partition";
 import { withRetry } from "./retry";
-import type { RestoreReport } from "./backup";
+import { findLogMarks, type LogMark, type RestoreReport } from "./backup";
 import { slotsByShard } from "./shard-map";
 import type { SlotRecord } from "./slots";
 
@@ -89,7 +94,26 @@ export interface ClusterRestoreReport extends CopiesAudit {
   readonly holds: { readonly committed: number; readonly aborted: number };
   /** Prepared multi-slot key-value transaction parts, likewise. */
   readonly kvParts: { readonly committed: number; readonly aborted: number };
+  /** Copies replayed past `time` so no transfer or transaction is cut in two. */
+  readonly advanced: readonly AdvancedCopy[];
 }
+
+/** A copy moved past `time` to close the cut. */
+export interface AdvancedCopy {
+  readonly copy: string;
+  readonly from: number;
+  readonly to: number;
+}
+
+/**
+ * How far past the restore point a copy may be advanced to close the cut,
+ * by its own shard's clock: a bound on how far the shards' clocks
+ * disagree, plus how long a transfer takes.
+ */
+export const MAX_CLOCK_SKEW_MS = 60_000;
+
+/** Rounds of advancing copies before giving up on closing the cut. */
+const MAX_CLOSURE_ROUNDS = 8;
 
 /** Most unpaired transfers listed in a report. */
 const MAX_REPORTED_TRANSFERS = 100;
@@ -176,38 +200,14 @@ export async function restoreCluster(
     }),
   );
 
-  // 2. Trim: find the copy authoritative for each slot.
-  const holder: (string | undefined)[] = Array.from(
-    { length: SLOT_COUNT },
-    () => undefined,
+  // 2. Close: advance copies whose shard's clock ran ahead (see closeCut).
+  const restoredLsns = new Map(
+    pairs.map(({ copy }, index) => [copy, reports[index]?.restoredLsn ?? 0]),
   );
-  const held = new Map<string, number[]>();
-  for (const { copy } of pairs) {
-    const records: SlotRecord[] = await withRetry(() =>
-      shard(env, copy).listSlots(),
-    );
-    const slots: number[] = [];
-    for (const record of records) {
-      if (record.state !== "owned" && record.state !== "exporting") {
-        continue;
-      }
-      const other = holder[record.slot];
-      if (other !== undefined) {
-        refuse(`slot ${record.slot} is held by both ${other} and ${copy}`);
-      }
-      holder[record.slot] = copy;
-      slots.push(record.slot);
-    }
-    held.set(copy, slots);
-  }
-  const missing = holder.flatMap((copy, slot) =>
-    copy === undefined ? [slot] : [],
-  );
-  if (missing.length > 0) {
-    refuse(
-      `no copy holds slots ${missing.slice(0, 10).join(", ")}: the shards in the map now are not the ones that held the data at that time; restore to a point after the last rebalance or promotion`,
-    );
-  }
+  const advanced = await closeCut(env, pairs, restoredLsns, time);
+
+  // 3. Trim: keep in each copy only the slots it is authoritative for.
+  const { holder, held } = await holders(env, pairs);
   for (const { copy } of pairs) {
     const slots = held.get(copy) ?? [];
     unwrap(
@@ -218,7 +218,7 @@ export async function restoreCluster(
     );
   }
 
-  // 3. Settle: commit a hold whose counterpart leg committed before the cut.
+  // 4. Settle: commit a hold whose counterpart leg committed before the cut.
   const holdsByCopy = new Map<string, Hold[]>();
   for (const { copy } of pairs) {
     holdsByCopy.set(
@@ -296,7 +296,7 @@ export async function restoreCluster(
     pairs.map(({ copy }) => copy),
   );
 
-  // 4. Audit.
+  // 5. Audit.
   const audit = await auditCopies(
     env,
     pairs.map(({ copy }) => copy),
@@ -307,9 +307,10 @@ export async function restoreCluster(
     copies: pairs.map(({ source, copy }, index) => ({
       source,
       copy,
-      restoredLsn: reports[index]?.restoredLsn ?? 0,
+      restoredLsn: restoredLsns.get(copy) ?? reports[index]?.restoredLsn ?? 0,
       slots: held.get(copy)?.length ?? 0,
     })),
+    advanced,
     holds: { committed: committed.size, aborted: holdCount - committed.size },
     kvParts,
     ...audit,
@@ -318,6 +319,7 @@ export async function restoreCluster(
     suffix,
     time,
     copies: pairs.length,
+    copiesAdvanced: advanced.length,
     holdsCommitted: report.holds.committed,
     holdsAborted: report.holds.aborted,
     balanceSum: report.balanceSum,
@@ -325,6 +327,287 @@ export async function restoreCluster(
     consistent: report.consistent,
   });
   return report;
+}
+
+/**
+ * Finds the copy authoritative for each slot: the one whose source owned
+ * it (or was exporting it) at the cut.
+ *
+ * @throws DomainError `promotion_refused` when a slot is in two copies or
+ *   in none.
+ */
+async function holders(
+  env: Cloudflare.Env,
+  pairs: readonly { copy: string }[],
+): Promise<{
+  holder: (string | undefined)[];
+  held: Map<string, number[]>;
+}> {
+  const holder: (string | undefined)[] = Array.from(
+    { length: SLOT_COUNT },
+    () => undefined,
+  );
+  const held = new Map<string, number[]>();
+  for (const { copy } of pairs) {
+    const records: SlotRecord[] = await withRetry(() =>
+      shard(env, copy).listSlots(),
+    );
+    const slots: number[] = [];
+    for (const record of records) {
+      if (record.state !== "owned" && record.state !== "exporting") {
+        continue;
+      }
+      const other = holder[record.slot];
+      if (other !== undefined) {
+        refuse(`slot ${record.slot} is held by both ${other} and ${copy}`);
+      }
+      holder[record.slot] = copy;
+      slots.push(record.slot);
+    }
+    held.set(copy, slots);
+  }
+  const missing = holder.flatMap((copy, slot) =>
+    copy === undefined ? [slot] : [],
+  );
+  if (missing.length > 0) {
+    refuse(
+      `no copy holds slots ${missing.slice(0, 10).join(", ")}: the shards in the map now are not the ones that held the data at that time; restore to a point after the last rebalance or promotion`,
+    );
+  }
+  return { holder, held };
+}
+
+/**
+ * Makes the cut causally closed: whenever a copy has committed one side of
+ * a transfer or one part of a multi-slot transaction, every other copy
+ * must have its side too, at least prepared (settling then finishes it).
+ *
+ * Each copy stops at the last source transaction stamped at or before
+ * `time` by its own shard's clock. When one shard's clock runs ahead of
+ * another's, the first copy stops early in real terms: it can miss the
+ * prepare of a transfer the second copy already shows committed. Such a
+ * copy is advanced, along its own source's log, to the end of the
+ * transaction that wrote the missing row. That can bring in new commits
+ * whose other sides are missing elsewhere, so this repeats until nothing
+ * moves (each round only moves copies forward, and only within
+ * MAX_CLOCK_SKEW_MS of `time`, so it ends).
+ *
+ * Rows stamped more than MAX_CLOCK_SKEW_MS after `time` are not looked
+ * for: a gap that needs them stays, and the audit reports it.
+ *
+ * @param restoredLsns each copy's LSN; updated as copies advance.
+ * @returns the copies advanced, with the LSNs they moved between.
+ */
+async function closeCut(
+  env: Cloudflare.Env,
+  pairs: readonly { source: string; copy: string }[],
+  restoredLsns: Map<string, number>,
+  time: number,
+): Promise<AdvancedCopy[]> {
+  const advanced = new Map<string, AdvancedCopy>();
+  for (let round = 0; round < MAX_CLOSURE_ROUNDS; round++) {
+    const { holder } = await holders(env, pairs);
+    const marksByCopy = new Map<string, LogMark[]>();
+    for (const { source, copy } of pairs) {
+      marksByCopy.set(
+        copy,
+        await findLogMarks(
+          env.BACKUPS,
+          source,
+          restoredLsns.get(copy) ?? 0,
+          time + MAX_CLOCK_SKEW_MS,
+        ),
+      );
+    }
+    const marks = [...marksByCopy.values()].flat();
+    if (marks.length === 0) {
+      break;
+    }
+
+    // Transfers: is the other side committed in the copy that holds it?
+    const ledgerMarks = marks.filter(
+      (mark) => mark.table !== "kv_parts" && mark.counterparty !== undefined,
+    );
+    const legsByCopy = new Map<
+      string,
+      { accountId: string; transferId: string }[]
+    >();
+    for (const mark of ledgerMarks) {
+      const where = holder[slotOf(mark.counterparty ?? "")];
+      if (where === undefined) {
+        continue;
+      }
+      legsByCopy.set(where, [
+        ...(legsByCopy.get(where) ?? []),
+        { accountId: mark.counterparty ?? "", transferId: mark.id },
+      ]);
+    }
+    const committedLegs = new Set<string>();
+    for (const [copy, keys] of legsByCopy) {
+      const legs = unwrap(
+        await withRetry(
+          async (): Promise<Result<(TransferLeg | null)[]>> =>
+            await shard(env, copy).restoredEntries(keys),
+        ),
+      );
+      keys.forEach((key, index) => {
+        if (legs[index] !== null && legs[index] !== undefined) {
+          committedLegs.add(JSON.stringify([key.transferId, key.accountId]));
+        }
+      });
+    }
+
+    // Multi-slot transactions: has any copy a commit record?
+    const txnIds = [
+      ...new Set(
+        marks.filter((mark) => mark.table === "kv_parts").map((m) => m.id),
+      ),
+    ];
+    const committedTxns = new Set<string>();
+    if (txnIds.length > 0) {
+      for (const { copy } of pairs) {
+        const found = unwrap(
+          await withRetry(
+            async (): Promise<Result<string[]>> =>
+              await shard(env, copy).restoredKvCommits(txnIds),
+          ),
+        );
+        found.forEach((txnId) => committedTxns.add(txnId));
+      }
+    }
+
+    let moved = false;
+    for (const { copy } of pairs) {
+      const from = restoredLsns.get(copy) ?? 0;
+      // The earliest row of each missing side is enough (a hold, which
+      // settling then commits, before the entry that commits it).
+      const earliest = new Map<string, number>();
+      for (const mark of marksByCopy.get(copy) ?? []) {
+        const needed =
+          mark.table === "kv_parts"
+            ? committedTxns.has(mark.id)
+            : committedLegs.has(JSON.stringify([mark.id, mark.counterparty]));
+        if (!needed) {
+          continue;
+        }
+        const side = JSON.stringify([
+          mark.table === "kv_parts",
+          mark.id,
+          mark.of,
+        ]);
+        earliest.set(
+          side,
+          Math.min(earliest.get(side) ?? Infinity, mark.endLsn),
+        );
+      }
+      if (earliest.size > 0) {
+        // A later round can find the entry that commits a side whose hold
+        // an earlier round brought in: that side is there already.
+        for (const side of await sidesPresent(env, copy, earliest.keys())) {
+          earliest.delete(side);
+        }
+      }
+      const target = Math.max(from, ...earliest.values());
+      if (target === from) {
+        continue;
+      }
+      const result: Result<RestoreReport> = await shard(
+        env,
+        copy,
+      ).advanceRestore(target);
+      if (!result.ok) {
+        throw new DomainError(
+          result.error.code,
+          `${copy}: ${result.error.reason}`,
+        );
+      }
+      restoredLsns.set(copy, result.value.restoredLsn);
+      advanced.set(copy, {
+        copy,
+        from: advanced.get(copy)?.from ?? from,
+        to: result.value.restoredLsn,
+      });
+      moved = true;
+    }
+    if (!moved) {
+      break;
+    }
+  }
+  return [...advanced.values()];
+}
+
+/**
+ * Which of these sides (`[isKvPart, id, account or slot]`, as JSON) a
+ * copy already holds: a ledger entry or hold for the transfer and
+ * account, or a prepared part or commit record for the transaction.
+ */
+async function sidesPresent(
+  env: Cloudflare.Env,
+  copy: string,
+  sides: Iterable<string>,
+): Promise<string[]> {
+  const parsed = [...sides].map(
+    (side) => [side, JSON.parse(side) as [boolean, string, string]] as const,
+  );
+  const ledger = parsed.filter(([, [kv]]) => !kv);
+  const kv = parsed.filter(([, [isKv]]) => isKv);
+  const present: string[] = [];
+  if (ledger.length > 0) {
+    const stub = shard(env, copy);
+    const holds = unwrap(
+      await withRetry(
+        async (): Promise<Result<Hold[]>> => await stub.restoredHolds(),
+      ),
+    );
+    const held = new Set(
+      holds.map((hold) => JSON.stringify([hold.transferId, hold.accountId])),
+    );
+    const entries = unwrap(
+      await withRetry(
+        async (): Promise<Result<(TransferLeg | null)[]>> =>
+          await stub.restoredEntries(
+            ledger.map(([, [, transferId, accountId]]) => ({
+              accountId,
+              transferId,
+            })),
+          ),
+      ),
+    );
+    ledger.forEach(([side, [, transferId, accountId]], index) => {
+      if (
+        entries[index] !== null ||
+        held.has(JSON.stringify([transferId, accountId]))
+      ) {
+        present.push(side);
+      }
+    });
+  }
+  if (kv.length > 0) {
+    const stub = shard(env, copy);
+    const parts = unwrap(
+      await withRetry(
+        async (): Promise<Result<PreparedPart[]>> =>
+          await stub.restoredKvParts(),
+      ),
+    );
+    const prepared = new Set(
+      parts.map((part) => JSON.stringify([part.txnId, String(part.slot)])),
+    );
+    const committed = new Set(
+      unwrap(
+        await withRetry(
+          async (): Promise<Result<string[]>> =>
+            await stub.restoredKvCommits(kv.map(([, [, txnId]]) => txnId)),
+        ),
+      ),
+    );
+    for (const [side, [, txnId, slot]] of kv) {
+      if (committed.has(txnId) || prepared.has(JSON.stringify([txnId, slot]))) {
+        present.push(side);
+      }
+    }
+  }
+  return present;
 }
 
 /**

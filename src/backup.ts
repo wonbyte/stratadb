@@ -616,6 +616,104 @@ function isBeyond(record: ChangeRecord, target: RestoreTarget): boolean {
   );
 }
 
+/** A row a source wrote after some LSN, found by `findLogMarks`. */
+export interface LogMark {
+  readonly table: "entries" | "holds" | "kv_parts";
+  /** The transfer id (ledger rows) or transaction id (parts and commits). */
+  readonly id: string;
+  /** The account (ledger rows) or slot (parts and commits) it is for. */
+  readonly of: string;
+  /** For ledger rows: the account on the transfer's other side. */
+  readonly counterparty?: string;
+  /** The LSN that ends the source transaction that wrote it. */
+  readonly endLsn: number;
+}
+
+type Mark = Omit<LogMark, "endLsn">;
+
+/** Most log records `findLogMarks` reads. */
+const MAX_MARK_RECORDS = 100_000;
+
+/**
+ * Lists the ledger rows and multi-slot transaction parts the log of
+ * `sourceShard` wrote after `afterLsn`, up to the first record stamped
+ * after `untilAt` (or the end of the log, a gap, or a read limit). Each
+ * key appears once, with the earliest transaction that wrote it.
+ */
+export async function findLogMarks(
+  bucket: R2Bucket,
+  sourceShard: string,
+  afterLsn: number,
+  untilAt: number,
+): Promise<LogMark[]> {
+  const marks = new Map<string, LogMark>();
+  let pending: Mark[] = [];
+  let seen = afterLsn;
+  let read = 0;
+  for await (const segment of segmentsFrom(bucket, sourceShard, afterLsn)) {
+    if (segment.last <= seen) {
+      continue;
+    }
+    const records = parseNdjson<ChangeRecord>(
+      await readObject(bucket, segment.key),
+    );
+    for (const record of records) {
+      if (record.lsn <= seen) {
+        continue;
+      }
+      if (record.lsn !== seen + 1 || record.at > untilAt) {
+        return [...marks.values()];
+      }
+      seen = record.lsn;
+      read += 1;
+      if (record.op === "put") {
+        const mark = markOf(record);
+        if (mark !== null) {
+          pending.push(mark);
+        }
+      }
+      if (record.txnEnd !== false) {
+        for (const mark of pending) {
+          const id = JSON.stringify([mark.table, mark.id, mark.of]);
+          if (!marks.has(id)) {
+            marks.set(id, { ...mark, endLsn: record.lsn });
+          }
+        }
+        pending = [];
+        if (read >= MAX_MARK_RECORDS) {
+          return [...marks.values()];
+        }
+      }
+    }
+  }
+  return [...marks.values()];
+}
+
+/** The mark of one logged row, by its column positions (see LOGGED_TABLES). */
+function markOf(record: ChangeRecord): Mark | null {
+  const [a, b, , d, e] = record.row;
+  switch (record.table) {
+    case "entries": // account_id, version, slot, transfer_id, counterparty, ...
+      return {
+        table: "entries",
+        id: String(d),
+        of: String(a),
+        counterparty: String(e),
+      };
+    case "holds": // account_id, transfer_id, slot, counterparty, ...
+      return {
+        table: "holds",
+        id: String(b),
+        of: String(a),
+        counterparty: String(d),
+      };
+    case "kv_parts": // txn_id, slot, ...
+      return { table: "kv_parts", id: String(a), of: String(b) };
+    default:
+      return null;
+  }
+}
+
 /**
  * Rebuilds a shard's data, from R2 alone, into the (empty) database `sql`.
  *
@@ -631,8 +729,14 @@ export async function restoreFromBackup(
   sql: SqlStorage,
   transaction: (apply: () => void) => void,
   target: RestoreTarget,
+  resumeAfter?: number,
 ): Promise<RestoreReport> {
-  const snapshot = await chooseSnapshot(bucket, sourceShard, target);
+  // Resuming: `sql` already holds the source as of `resumeAfter` (the end
+  // of a transaction), so replay picks up right after it.
+  const snapshot =
+    resumeAfter === undefined
+      ? await chooseSnapshot(bucket, sourceShard, target)
+      : null;
   let snapshotRows = 0;
   if (snapshot !== null) {
     const prefix = `${snapshotPrefix(sourceShard)}${snapshot.id ?? pad(snapshot.startLsn)}/`;
@@ -648,7 +752,7 @@ export async function restoreFromBackup(
   // `seen`: the last LSN read, in order. `applied`: the end of the last
   // whole transaction applied. Records in between belong to a transaction
   // whose end has not been read yet; they wait in `pending`.
-  let seen = snapshot?.startLsn ?? 0;
+  let seen = snapshot?.startLsn ?? resumeAfter ?? 0;
   let applied = seen;
   let pending: ChangeRecord[] = [];
   let replayedRecords = 0;

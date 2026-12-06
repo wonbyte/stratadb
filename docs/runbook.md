@@ -522,6 +522,14 @@ consistent (`src/cluster-restore.ts`):
 - A slot that was moving at that time is in two copies, complete in its
   source's and partial in its target's; each copy keeps only the slots it
   was authoritative for. Every slot must end up in exactly one copy.
+- Each copy stops at the last transaction its own shard stamped at or
+  before that time, and shard clocks can disagree a little. So a copy can
+  stop just before the prepare of a transfer, or of a multi-slot key-value
+  transaction, that another copy already shows committed. Such a copy is
+  replayed a little further along its own log, to just past that prepare,
+  and this repeats until no transfer or transaction is cut in two
+  (`advanced` lists the copies moved, with the LSNs they moved between).
+  A copy is moved at most 60 seconds past the time, by its own clock.
 - A cross-shard transfer caught between its two commits is finished: a
   hold whose other leg had committed is committed (`holds.committed`), and
   a transfer that had committed on neither side is dropped on both
@@ -530,9 +538,10 @@ consistent (`src/cluster-restore.ts`):
   is left, every transfer has both legs.
 
 The report says `consistent`. When false, `unpairedTransfers` lists
-transfers committed on one copy and absent from the other, which only
-clock skew between two hosts at the very moment of the cut can produce:
-discard the copies and restore to a time a few seconds away. Promotion
+transfers committed on one copy and absent from every other, even after
+advancing copies: a leg whose other side is not in any log within a
+minute of the time (clocks off by more than that, or a ledger damaged
+by hand). Discard the copies and restore to another time. Promotion
 re-runs the audit and refuses (409) unless it passes.
 
 Step 3 fences every live shard, makes every copy live, and commits one map

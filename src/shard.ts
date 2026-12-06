@@ -1139,6 +1139,79 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return { ok: true, value: undefined };
   }
 
+  /**
+   * Replays more of the source's log into a finished restored copy, up to
+   * the end of the transaction at `lsn`, as if it had been restored there
+   * in the first place. Only a copy nothing has changed since its restore
+   * can be advanced (a cluster restore does so before trimming).
+   */
+  async advanceRestore(lsn: number): Promise<Result<RestoreReport>> {
+    const state = readBackupState(this.sql);
+    if (
+      state.restoredFrom === null ||
+      state.restoredLsn === null ||
+      state.restoreChanged ||
+      this.restoring
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          reason: `shard ${this.shardName()} is not an unchanged, finished restored copy`,
+        },
+      };
+    }
+    if (!Number.isSafeInteger(lsn) || lsn < state.restoredLsn) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          reason: `a copy restored to LSN ${state.restoredLsn} cannot go back to ${lsn}`,
+        },
+      };
+    }
+    const source = state.restoredFrom;
+    this.restoring = true;
+    try {
+      // Marked unfinished meanwhile: a replay that fails part way leaves
+      // the copy at no LSN of its source, so it must be restored again.
+      this.sql.exec("UPDATE backup_state SET restore_done = 0");
+      const report = await restoreFromBackup(
+        this.env.BACKUPS,
+        source,
+        this.sql,
+        (apply) =>
+          this.ctx.storage.transactionSync(() => {
+            apply();
+            this.sql.exec("DELETE FROM changelog");
+          }),
+        { lsn },
+        state.restoredLsn,
+      );
+      this.sql.exec(
+        "UPDATE backup_state SET restored_lsn = ?, restore_done = 1",
+        report.restoredLsn,
+      );
+      log("info", "restored copy advanced", {
+        shard: this.shardName(),
+        sourceShard: source,
+        from: state.restoredLsn,
+        to: report.restoredLsn,
+      });
+      return { ok: true, value: report };
+    } catch (error) {
+      if (error instanceof DomainError) {
+        return {
+          ok: false,
+          error: { code: error.code, reason: error.message },
+        };
+      }
+      throw error;
+    } finally {
+      this.restoring = false;
+    }
+  }
+
   // ---------------------------------------------------------------------
   // Restored copies in a cluster restore (cluster-restore.ts). Each method
   // works only on a finished restored copy, which stays inert: these
@@ -1147,7 +1220,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /** Copy: keep only `slots`, as `owned`; drop every other slot's rows. */
   trimRestoredCopy(slots: readonly number[]): Result<void> {
-    return this.onRestoredCopy(() => trimCopy(this.sql, slots));
+    return this.onRestoredCopy(() => trimCopy(this.sql, slots), true);
   }
 
   /** Copy: every hold it restored. */
@@ -1193,7 +1266,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           abortLeg(this.sql, leg);
         }
       }
-    });
+    }, true);
   }
 
   /** Copy: every multi-slot transaction part it restored as prepared. */
@@ -1228,14 +1301,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           abortKvPart(this.sql, part);
         }
       }
-    });
+    }, true);
   }
 
   /**
    * Runs `apply` in one transaction on a finished restored copy, keeping
    * the copy's change log empty like the restore itself does.
    */
-  private onRestoredCopy<T>(apply: () => T): Result<T> {
+  private onRestoredCopy<T>(apply: () => T, changes = false): Result<T> {
     const state = readBackupState(this.sql);
     if (
       state.restoredFrom === null ||
@@ -1254,6 +1327,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       this.ctx.storage.transactionSync(() => {
         const value = apply();
         this.sql.exec("DELETE FROM changelog");
+        if (changes) {
+          this.sql.exec("UPDATE backup_state SET restore_done = 2");
+        }
         return value;
       }),
     );

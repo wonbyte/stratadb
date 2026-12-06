@@ -3,6 +3,7 @@ import type { ClusterRestoreReport } from "../src/cluster-restore";
 import type { Result } from "../src/errors";
 import type { TransferLeg } from "../src/holds";
 import type { Account } from "../src/ledger";
+import { slotOf as slotOfKey } from "../src/partition";
 import { INITIAL_SHARD_COUNT, shardNames } from "../src/shard-map";
 import {
   allShardNames,
@@ -248,6 +249,95 @@ describe("cluster-wide consistent restore", () => {
     expect((await shardStub("shard-0-r2").backupStatus()).restoredFrom).toBe(
       null,
     );
+  });
+
+  it("advances a copy whose shard's clock ran ahead, so no transfer is cut in two", async () => {
+    const bank = uniqueOnShard("bank", "shard-0");
+    const erin = uniqueOnShard("erin", "shard-1");
+    await openAccount(bank, "system");
+    await openAccount(erin);
+    // The credit commits on erin's shard before the restore point, but the
+    // bank's shard stamps its prepare of the debit after it: as if the
+    // bank's clock ran ahead of erin's.
+    const skewed = legs("ahead", bank, erin, 70);
+    valueOf(await shardStub("shard-1").prepareTransfer(skewed.credit, "t"));
+    valueOf(await shardStub("shard-1").commitTransfer(skewed.credit, "t"));
+    const time = await restorePoint();
+    valueOf(await shardStub("shard-0").prepareTransfer(skewed.debit, "t"));
+    valueOf(await shardStub("shard-0").commitTransfer(skewed.debit, "t"));
+    // Something unrelated after that, which must stay lost.
+    await transfer(bank, erin, 5, "later");
+    await flushAll();
+
+    const restored = await clusterRestore("r4", time);
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    expect(restored.body).toMatchObject({
+      balanceSum: 0,
+      pendingHolds: 0,
+      unpairedTransfers: [],
+      consistent: true,
+      // Advanced just past the prepare: settling commits the hold.
+      holds: { committed: 1, aborted: 0 },
+    });
+    expect(restored.body.advanced.map((copy) => copy.copy)).toEqual([
+      "shard-0-r4",
+    ]);
+    const [move] = restored.body.advanced;
+    expect(move?.to).toBeGreaterThan(move?.from ?? Infinity);
+
+    const promoted = await promote("r4");
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    expect(await balance(erin)).toBe(70);
+    expect(await balance(bank)).toBe(-70);
+  });
+
+  it("advances a copy that missed the prepare of a committed key-value transaction", async () => {
+    const left = uniqueOnShard("left", "shard-0");
+    const right = uniqueOnShard("right", "shard-1");
+    const txnId = "kv-ahead";
+    const part = (key: string, peers: number[]) => ({
+      txnId,
+      attempt: 1,
+      slot: slotOfKey(key),
+      reads: [],
+      writes: [{ key, value: `${key}-v` }],
+      fingerprint: "f",
+      peers,
+    });
+    const peers = [slotOfKey(left), slotOfKey(right)];
+    const rightPart = part(right, peers);
+    valueOf(await shardStub("shard-1").prepareKvPart(rightPart, "t"));
+    valueOf(
+      await shardStub("shard-1").commitKvPart(
+        { txnId, attempt: 1, slot: rightPart.slot },
+        "t",
+      ),
+    );
+    const time = await restorePoint();
+    const leftPart = part(left, peers);
+    valueOf(await shardStub("shard-0").prepareKvPart(leftPart, "t"));
+    valueOf(
+      await shardStub("shard-0").commitKvPart(
+        { txnId, attempt: 1, slot: leftPart.slot },
+        "t",
+      ),
+    );
+    await flushAll();
+
+    const restored = await clusterRestore("r5", time);
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    expect(restored.body.advanced.map((copy) => copy.copy)).toEqual([
+      "shard-0-r5",
+    ]);
+    expect(restored.body.kvParts).toEqual({ committed: 1, aborted: 0 });
+    expect(restored.body.consistent).toBe(true);
+
+    const promoted = await promote("r5");
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    expect(await readKey(left)).toBe(`${left}-v`);
+    expect(await readKey(right)).toBe(`${right}-v`);
   });
 
   it("brings back a slot that was moving at the restore point from its source", async () => {
