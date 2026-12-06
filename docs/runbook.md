@@ -203,11 +203,13 @@ guarantee: do not rely on `readOnly` to mean "no write is in flight".
 | forbid stale reads                      | `maxStaleSeconds: 0`      |
 | stop rate limiting during an incident   | `rateLimitEnabled: false` |
 
-The rate limit itself (600 requests per minute per client address) is in
-`wrangler.jsonc` and changes with a deploy. Calls over a service binding
-(ore's) carry no client address and are not limited: they are one
-application's traffic for all of its users, and ore limits its own users.
-Watch them in the request metrics instead.
+The rate limits themselves are in `wrangler.jsonc` and change with a
+deploy: 600 requests per minute per client address, and 6,000 per minute
+per caller name for calls over a service binding (ore's `web`, `queue` and
+`cron`). The second one is sized at about three times ore's busiest minute
+so far (a bulk sync). If ore is refused with `rate_limited`, the log line
+`rate limited` names the caller: a caller stuck in a loop is a bug in ore;
+a legitimate burst that big means the limit should go up.
 
 ## Rebalancing
 

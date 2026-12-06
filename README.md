@@ -679,6 +679,9 @@ Things to know:
   by key) and per cross-shard transfer. Queries are in the runbook.
 - **Rate limiting.** 600 requests per minute per client address, before
   authentication; 429 with `Retry-After` beyond that. `/health` is exempt.
+  Calls over a service binding have no client address; they get 6,000 a
+  minute per caller name (`x-stratadb-caller`, or "untagged"), enough for
+  any normal load and low enough to cut off a caller stuck in a loop.
 - **Responses** carry `x-content-type-options: nosniff` and are `no-store`
   unless a route allows revalidated reuse.
 

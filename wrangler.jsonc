@@ -41,6 +41,13 @@
       "name": "RATE_LIMITER",
       "namespace_id": "1000",
       "simple": { "limit": 600, "period": 60 }
+    },
+    // CALLER_RATE_LIMITER: service-binding calls, per caller name. Set
+    // high locally so the test suite never trips it.
+    {
+      "name": "CALLER_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": { "limit": 1000000, "period": 60 }
     }
   ],
   // Declarative Durable Object class lifecycle. This replaces the legacy
@@ -105,6 +112,12 @@
           "name": "RATE_LIMITER",
           "namespace_id": "1002",
           "simple": { "limit": 600, "period": 60 }
+        },
+        // About three times the busiest minute seen so far (a bulk sync).
+        {
+          "name": "CALLER_RATE_LIMITER",
+          "namespace_id": "1003",
+          "simple": { "limit": 6000, "period": 60 }
         }
       ],
       "secrets": {

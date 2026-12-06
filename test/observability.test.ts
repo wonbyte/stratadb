@@ -274,12 +274,39 @@ describe("rate limiting", () => {
     expect(keys).toEqual([]);
   });
 
-  it("does not limit a request that did not come through the edge", async () => {
-    const { keys, RATE_LIMITER } = fixedLimiter(false);
-    const response = await callWith({ RATE_LIMITER }, "/");
+  it("gives service-binding calls their own budget, per caller", async () => {
+    const perAddress = fixedLimiter(false);
+    const perCaller = fixedLimiter(true);
+    const response = await callWith(
+      {
+        RATE_LIMITER: perAddress.RATE_LIMITER,
+        CALLER_RATE_LIMITER: perCaller.RATE_LIMITER,
+      },
+      "/",
+      { headers: { "x-stratadb-caller": "cron" } },
+    );
     expect(response.status).toBe(200);
     await response.body?.cancel();
-    expect(keys).toEqual([]);
+    expect(perAddress.keys).toEqual([]);
+    const untagged = await callWith(
+      { CALLER_RATE_LIMITER: perCaller.RATE_LIMITER },
+      "/",
+    );
+    await untagged.body?.cancel();
+    expect(perCaller.keys).toEqual(["caller:cron", "caller:untagged"]);
+  });
+
+  it("cuts off a service-binding caller that runs away", async () => {
+    const { RATE_LIMITER } = fixedLimiter(false);
+    const response = await callWith(
+      { CALLER_RATE_LIMITER: RATE_LIMITER },
+      "/",
+      {
+        headers: { "x-stratadb-caller": "queue" },
+      },
+    );
+    expect(response.status).toBe(429);
+    expect((await response.json<ErrorBody>()).error).toBe("rate_limited");
   });
 
   it("fails open when the limiter itself is unavailable", async () => {

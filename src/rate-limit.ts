@@ -9,15 +9,16 @@
  * from (`cf-connecting-ip`). That header is set by Cloudflare on every
  * request from the internet and cannot be forged or removed by a client.
  *
- * A request without it did not come through Cloudflare's edge, and is not
- * limited. In production that means a call over a SERVICE BINDING from
- * another Worker in the same account (an application using stratadb as its
- * database); locally, a test or `wrangler dev`. Such a caller is trusted
- * code that must still present the API token, and all of its users share
- * one connection, so a per-address limit would throttle the whole
- * application at once. It is the calling Worker's job to limit its own
- * users. Every service-binding request still counts in the request
- * metrics, where a runaway caller shows up.
+ * A request without it did not come through Cloudflare's edge. In
+ * production that means a call over a SERVICE BINDING from another Worker
+ * in the same account (an application using stratadb as its database);
+ * locally, a test or `wrangler dev`. All of such an application's users
+ * share one connection, so a per-address limit would throttle the whole
+ * application at once, and limiting its own users is the application's
+ * job. These calls get a separate, much larger budget per caller instead
+ * (the name sent in `x-stratadb-caller`, or "untagged"): high enough never
+ * to slow normal use, low enough that a bug looping on requests is cut off
+ * before it can swamp the shards.
  *
  * The limiter is approximate by design (counters are kept per location and
  * are eventually consistent), so this is protection against abuse and
@@ -26,6 +27,7 @@
 
 import type { RuntimeConfig } from "./config";
 import { DomainError } from "./errors";
+import { callerOf } from "./http";
 import { errorFields, log } from "./log";
 
 /** Header carrying the client address, set by Cloudflare's edge. */
@@ -46,13 +48,18 @@ export async function enforceRateLimit(
   config: RuntimeConfig,
   requestId: string,
 ): Promise<void> {
-  const client = request.headers.get(CLIENT_ADDRESS_HEADER);
-  if (!config.rateLimitEnabled || client === null) {
+  if (!config.rateLimitEnabled) {
     return;
   }
+  const client = request.headers.get(CLIENT_ADDRESS_HEADER);
+  const caller = callerOf(request) || "untagged";
   let allowed: boolean;
   try {
-    allowed = (await env.RATE_LIMITER.limit({ key: client })).success;
+    allowed = (
+      client === null
+        ? await env.CALLER_RATE_LIMITER.limit({ key: `caller:${caller}` })
+        : await env.RATE_LIMITER.limit({ key: client })
+    ).success;
   } catch (error) {
     log("warn", "rate limiter unavailable; request allowed", {
       requestId,
@@ -62,8 +69,12 @@ export async function enforceRateLimit(
   }
   if (!allowed) {
     // The client address is personal data; the request id is enough to
-    // find the request.
-    log("warn", "rate limited", { requestId });
+    // find the request. A caller name is not, and says which part of an
+    // application ran away.
+    log("warn", "rate limited", {
+      requestId,
+      ...(client === null ? { caller } : {}),
+    });
     throw new DomainError(
       "rate_limited",
       "too many requests from this client; slow down and retry",
