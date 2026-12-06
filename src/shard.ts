@@ -23,7 +23,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import type { Coordinator, Decision } from "./coordinator";
+import { coordinatorFor, type Decision } from "./coordinator";
 import {
   pruneBackups,
   restoreFromBackup,
@@ -1149,9 +1149,19 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   private async resolveHold(hold: Hold): Promise<void> {
     try {
-      const decision = await withRetry(() =>
-        this.coordinator(hold.transferId).resolve(holdLeg(hold)),
+      const leg = holdLeg(hold);
+      let answer = await withRetry(() =>
+        coordinatorFor(this.env, hold.transferId).resolve(leg),
       );
+      if (answer === "unknown") {
+        // A transfer begun before coordinators were pooled is known to the
+        // object named after its id (see coordinator.ts).
+        answer = await withRetry(() =>
+          this.env.COORDINATOR.getByName(hold.transferId).resolve(leg),
+        );
+      }
+      // Known to neither: over and forgotten, never a missed commit.
+      const decision: Decision = answer === "unknown" ? "abort" : answer;
       const applied = capture(() =>
         this.write(() => this.applyDecision(hold, decision)),
       );
@@ -1253,11 +1263,6 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   private shardName(): string {
     return this.ctx.id.name ?? this.ctx.id.toString();
-  }
-
-  /** A fresh stub per call: a stub may be broken after an exception. */
-  private coordinator(transferId: string): DurableObjectStub<Coordinator> {
-    return this.env.COORDINATOR.getByName(transferId);
   }
 
   /**

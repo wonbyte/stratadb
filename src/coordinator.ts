@@ -1,7 +1,15 @@
 /**
- * Coordinator: one Durable Object per cross-shard transfer, named by the
- * transfer id. It runs two-phase commit over the two accounts' shards and
- * is the single place where the transfer's outcome is decided.
+ * Coordinator: runs two-phase commit for cross-shard transfers over the two
+ * accounts' shards, and is the single place where a transfer's outcome is
+ * decided. Each transfer id belongs to exactly one coordinator object, one
+ * of a fixed pool (see coordinatorName), which keeps one record per
+ * transfer.
+ *
+ * Why a pool. Reaching a Durable Object that has never existed costs a
+ * global lookup, about as long as the whole protocol. One object per
+ * transfer paid that on every transfer; pool objects are long-lived, so it
+ * is paid once per object. Objects of the earlier scheme (named by the
+ * transfer id itself) still answer for the transfers they began.
  *
  *   preparing   ask both shards to reserve their leg (holds.ts)
  *       |  both said yes            -> committing
@@ -110,6 +118,35 @@ export const MAX_PREPARE_RECOVERY_ATTEMPTS = 8;
  */
 export const TXN_RETENTION_MS = 24 * 60 * 60 * 1_000;
 
+/** How many coordinator objects share the transfers. */
+export const COORDINATOR_POOL_SIZE = 64;
+
+/** Transactions one alarm run recovers or purges, at most. */
+const ALARM_BATCH = 32;
+
+/**
+ * The name of the coordinator object that owns `transferId`. "#" cannot
+ * occur in a transfer id (see validateId), so these names never collide
+ * with those of the earlier one-object-per-transfer scheme.
+ */
+export function coordinatorName(transferId: string): string {
+  // FNV-1a: stable across deploys and runtimes, which is all this needs.
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < transferId.length; index++) {
+    hash ^= transferId.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `pool#${(hash >>> 0) % COORDINATOR_POOL_SIZE}`;
+}
+
+/** The coordinator object that owns `transferId`. */
+export function coordinatorFor(
+  env: Cloudflare.Env,
+  transferId: string,
+): DurableObjectStub<Coordinator> {
+  return env.COORDINATOR.getByName(coordinatorName(transferId));
+}
+
 /**
  * Prepare failures that are a definite "no" from a participant. Anything
  * else is an infrastructure problem with an unknown outcome and is retried.
@@ -161,6 +198,45 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     name: "attempt number",
     statements: [
       "ALTER TABLE txn ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+    ],
+  },
+  {
+    version: 3,
+    name: "many transactions per object",
+    statements: [
+      // One row per transfer id. `due_at` is when the alarm must next look
+      // at the row: to recover it while it is unfinished, to purge it once
+      // finished. The object's one alarm is set to the earliest.
+      `CREATE TABLE txns (
+         transfer_id TEXT PRIMARY KEY,
+         from_account TEXT NOT NULL,
+         to_account TEXT NOT NULL,
+         amount INTEGER NOT NULL,
+         state TEXT NOT NULL CHECK (state IN
+           ('preparing', 'committing', 'committed', 'aborting', 'aborted')),
+         failure_code TEXT,
+         failure_reason TEXT,
+         replayed INTEGER NOT NULL DEFAULT 0,
+         request_id TEXT NOT NULL,
+         recovery_attempts INTEGER NOT NULL DEFAULT 0,
+         purge_at INTEGER,
+         attempt INTEGER NOT NULL,
+         due_at INTEGER
+       )`,
+      "CREATE INDEX txns_by_due ON txns (due_at) WHERE due_at IS NOT NULL",
+      // An object of the earlier scheme keeps its one transaction, due at
+      // once if unfinished, so its alarm picks it up as before.
+      `INSERT INTO txns
+         (transfer_id, from_account, to_account, amount, state, failure_code,
+          failure_reason, replayed, request_id, recovery_attempts, purge_at,
+          attempt, due_at)
+       SELECT transfer_id, from_account, to_account, amount, state,
+              failure_code, failure_reason, replayed, request_id,
+              recovery_attempts, purge_at, attempt,
+              CASE WHEN state IN ('committed', 'aborted')
+                   THEN COALESCE(purge_at, 0) ELSE 0 END
+       FROM txn`,
+      "DROP TABLE txn",
     ],
   },
 ];
@@ -254,6 +330,13 @@ type Vote =
 export class Coordinator extends DurableObject<Cloudflare.Env> {
   private readonly sql: SqlStorage;
 
+  /**
+   * When the alarm is set for, as far as this instance knows; null when
+   * unknown. Only to save storage writes: losing it on eviction just means
+   * the alarm is set again.
+   */
+  private alarmAt: number | null = null;
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -284,16 +367,17 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     if (begun.value.state === "committed") {
       return { ok: true, value: { transfer: request, replayed: true } };
     }
-    // The recovery path exists before any message is sent. Only storage
-    // operations separate this from the record written above, so the two
-    // commit together.
-    await this.ctx.storage.setAlarm(Date.now() + RECOVERY_DELAY_MS);
+    // The recovery path exists before any message is sent: the record is
+    // due for recovery (begin), and the alarm is set no later than that.
+    // Only storage operations separate this from the record written above,
+    // so the two commit together.
+    await this.armAlarm();
     const phases = { prepareMs: 0, finishMs: 0 };
     const beginMs = Date.now() - startedAt;
 
     let final: TxnRecord;
     try {
-      final = await this.drive(begun.value.attempt, phases);
+      final = await this.drive(request.transferId, begun.value.attempt, phases);
     } catch (error) {
       log("warn", "transfer left to the recovery alarm", {
         requestId,
@@ -348,15 +432,19 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * that does not match the stored transfer, is told to abort: committing it
    * would apply a transfer nobody decided.
    *
-   * "No record" answers abort too: a record is always written before the
-   * first prepare is sent, so a missing record means the transaction is
-   * over and forgotten. That cannot be a commit the asker missed, because a
-   * commit removes both holds before the record is ever deleted.
+   * "No record" is answered `unknown`, which the asker treats as abort
+   * once no other coordinator can know the transfer either (see
+   * Shard.resolveHold): a record is always written before the first
+   * prepare is sent, so a missing record means the transaction is over and
+   * forgotten. That cannot be a commit the asker missed, because a commit
+   * removes both holds before the record is ever deleted.
    */
-  resolve(leg: TransferLeg): Decision {
-    const record = this.read();
+  resolve(leg: TransferLeg): Decision | "unknown" {
+    const record = this.read(leg.transferId);
+    if (record === null) {
+      return "unknown";
+    }
     if (
-      record === null ||
       !legsOf(record).some((known) => sameLeg(known, leg)) ||
       record.state === "aborting" ||
       record.state === "aborted"
@@ -367,8 +455,8 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   }
 
   /** Returns the stored transaction, or null. For operators and tests. */
-  status(): TxnRecord | null {
-    return this.read();
+  status(transferId: string): TxnRecord | null {
+    return this.read(transferId);
   }
 
   /**
@@ -395,7 +483,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       );
     }
 
-    const existing = this.read();
+    const existing = this.read(request.transferId);
     // An aborted attempt applied nothing, so the id may be used again, even
     // for different parameters, as a NEW attempt. Any other state binds the
     // id to its request.
@@ -409,18 +497,19 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       return existing;
     }
     this.sql.exec(
-      `INSERT OR REPLACE INTO txn
-         (id, transfer_id, from_account, to_account, amount, state, request_id,
-          attempt)
-       VALUES (1, ?, ?, ?, ?, 'preparing', ?, ?)`,
+      `INSERT OR REPLACE INTO txns
+         (transfer_id, from_account, to_account, amount, state, request_id,
+          attempt, due_at)
+       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?)`,
       request.transferId,
       request.fromAccount,
       request.toAccount,
       request.amount,
       requestId,
       nextAttempt(existing?.attempt ?? 0),
+      Date.now() + RECOVERY_DELAY_MS,
     );
-    return this.require();
+    return this.require(request.transferId);
   }
 
   /**
@@ -430,11 +519,14 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    *
    * @throws when a shard cannot be reached. The phase can be repeated.
    */
-  async advance(phases?: {
-    prepareMs: number;
-    finishMs: number;
-  }): Promise<TxnState> {
-    const record = this.require();
+  async advance(
+    transferId: string,
+    phases?: {
+      prepareMs: number;
+      finishMs: number;
+    },
+  ): Promise<TxnState> {
+    const record = this.require(transferId);
     const startedAt = Date.now();
     switch (record.state) {
       case "preparing":
@@ -453,39 +545,65 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       case "aborted":
         break;
     }
-    return this.require().state;
+    return this.require(transferId).state;
   }
 
   /**
-   * Recovery. Fires when a transaction has not finished inline (the caller
-   * went away, this object was evicted, a shard was unreachable) and
-   * repeats the outstanding phase. Also deletes the record of a finished
-   * transaction once its retention time has passed.
+   * Recovery and cleanup. Looks at every transaction that is due: one that
+   * has not finished inline (the caller went away, this object was
+   * evicted, a shard was unreachable) has its outstanding phase repeated;
+   * a finished one is deleted once its retention time has passed.
    *
-   * Never throws: failures are logged and the alarm is set again with
-   * exponential backoff.
+   * Never throws: failures are logged, the transaction is given a later
+   * due time with exponential backoff, and the alarm is set again.
    */
   override async alarm(): Promise<void> {
+    this.alarmAt = null;
     this.ensureSchema();
-    const row = this.readRow();
+    const now = Date.now();
+    const due = this.sql
+      .exec<{ transfer_id: string }>(
+        `SELECT transfer_id FROM txns WHERE due_at <= ?
+         ORDER BY due_at LIMIT ?`,
+        now,
+        ALARM_BATCH,
+      )
+      .toArray();
+    await Promise.all(due.map((row) => this.recover(row.transfer_id, now)));
+    await this.armAlarm();
+  }
+
+  /** The alarm's work on one due transaction. Never throws. */
+  private async recover(transferId: string, now: number): Promise<void> {
+    const row = this.readRow(transferId);
     if (row === null) {
       return;
     }
     if (isTerminal(row.state)) {
-      await this.purgeIfDue(row);
+      const purgeAt = row.purge_at ?? now + TXN_RETENTION_MS;
+      if (purgeAt <= now) {
+        this.sql.exec(
+          "DELETE FROM txns WHERE transfer_id = ? AND state = ?",
+          transferId,
+          row.state,
+        );
+      } else {
+        this.setDue(transferId, purgeAt);
+      }
       return;
     }
     try {
-      await this.drive();
+      await this.drive(transferId);
     } catch (error) {
-      const attempts = this.noteFailedRecovery();
+      const attempts = this.noteFailedRecovery(transferId);
       log("warn", "transfer recovery attempt failed", {
-        transferId: row.transfer_id,
+        transferId,
         requestId: row.request_id,
         attempts,
         ...errorFields(error),
       });
-      await this.ctx.storage.setAlarm(
+      this.setDue(
+        transferId,
         Date.now() +
           backoffDelayMs(attempts, {
             ...DEFAULT_RETRY_POLICY,
@@ -508,12 +626,13 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * newer record, so the caller can tell its own attempt was superseded.
    */
   private async drive(
+    transferId: string,
     attempt?: number,
     phases?: { prepareMs: number; finishMs: number },
   ): Promise<TxnRecord> {
     for (;;) {
-      const state = await this.advance(phases);
-      const now = this.require();
+      const state = await this.advance(transferId, phases);
+      const now = this.require(transferId);
       if (attempt !== undefined && now.attempt !== attempt) {
         return now;
       }
@@ -521,8 +640,15 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         break;
       }
     }
-    await this.ctx.storage.setAlarm(Date.now() + TXN_RETENTION_MS);
-    return this.require();
+    // Finished: due again only for deletion. The alarm, set for the
+    // recovery check, moves itself on to that when it fires.
+    this.sql.exec(
+      `UPDATE txns SET due_at = COALESCE(purge_at, ?)
+       WHERE transfer_id = ? AND state IN ('committed', 'aborted')`,
+      Date.now() + TXN_RETENTION_MS,
+      transferId,
+    );
+    return this.require(transferId);
   }
 
   /**
@@ -560,7 +686,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       );
     }
 
-    const now = this.require();
+    const now = this.require(record.transfer.transferId);
     const stillThisAttempt = now.attempt === record.attempt;
     const goingAhead =
       stillThisAttempt &&
@@ -608,14 +734,15 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     record: TxnRecord,
   ): void {
     const { rowsWritten } = this.sql.exec(
-      `UPDATE txn SET state = ?, failure_code = ?, failure_reason = ?,
-                      replayed = ?, purge_at = ?
-       WHERE state = 'preparing' AND attempt = ?`,
+      `UPDATE txns SET state = ?, failure_code = ?, failure_reason = ?,
+                       replayed = ?, purge_at = ?
+       WHERE transfer_id = ? AND state = 'preparing' AND attempt = ?`,
       state,
       failure?.code ?? null,
       failure?.reason ?? null,
       replayed ? 1 : 0,
       isTerminal(state) ? Date.now() + TXN_RETENTION_MS : null,
+      record.transfer.transferId,
       record.attempt,
     );
     if (rowsWritten > 0) {
@@ -648,9 +775,11 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       ),
     );
     this.sql.exec(
-      "UPDATE txn SET state = ?, purge_at = ? WHERE state = ? AND attempt = ?",
+      `UPDATE txns SET state = ?, purge_at = ?
+       WHERE transfer_id = ? AND state = ? AND attempt = ?`,
       terminal,
       Date.now() + TXN_RETENTION_MS,
+      transferId,
       record.state,
       record.attempt,
     );
@@ -677,9 +806,13 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * compare-and-set as any other decision), which releases the funds held
    * on the shard that could be reached.
    */
-  private noteFailedRecovery(): number {
-    this.sql.exec("UPDATE txn SET recovery_attempts = recovery_attempts + 1");
-    const record = this.require();
+  private noteFailedRecovery(transferId: string): number {
+    this.sql.exec(
+      `UPDATE txns SET recovery_attempts = recovery_attempts + 1
+       WHERE transfer_id = ?`,
+      transferId,
+    );
+    const record = this.require(transferId);
     if (
       record.state === "preparing" &&
       record.recoveryAttempts >= MAX_PREPARE_RECOVERY_ATTEMPTS
@@ -697,38 +830,44 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     return record.recoveryAttempts;
   }
 
-  /**
-   * Deletes everything once the retention time has passed. If the alarm
-   * fired early (it was armed for recovery and the transaction finished
-   * just before), it is simply set for the right time.
-   */
-  private async purgeIfDue(row: TxnRow): Promise<void> {
-    const purgeAt = row.purge_at ?? Date.now() + TXN_RETENTION_MS;
-    if (Date.now() < purgeAt) {
-      await this.ctx.storage.setAlarm(purgeAt);
-      return;
-    }
-    await this.ctx.storage.deleteAlarm();
-    // Removes the tables too, so a finished transaction costs no storage.
-    // Every entry point calls ensureSchema(), which recreates them if this
-    // transfer id is ever used again.
-    await this.ctx.storage.deleteAll();
-  }
-
   // ---------------------------------------------------------------------
   // Storage
   // ---------------------------------------------------------------------
 
   /**
-   * Creates the schema if it is missing. Called by every entry point rather
-   * than once in the constructor, because purging deletes the tables while
-   * the object may stay in memory. It is one cheap query when up to date.
+   * Creates the schema if it is missing, and brings an object of the
+   * earlier scheme up to date. One cheap query when up to date.
    */
   private ensureSchema(): void {
     runMigrations(this.ctx.storage, COORDINATOR_MIGRATIONS);
   }
 
-  private readRow(): TxnRow | null {
+  /** Sets when the alarm must next look at one transaction. */
+  private setDue(transferId: string, dueAt: number): void {
+    this.sql.exec(
+      "UPDATE txns SET due_at = ? WHERE transfer_id = ?",
+      dueAt,
+      transferId,
+    );
+  }
+
+  /**
+   * Points the alarm at the earliest due transaction, unless it is known
+   * to be set no later than that already. A storage operation, committed
+   * with the writes before it.
+   */
+  private async armAlarm(): Promise<void> {
+    const next = this.sql
+      .exec<{ next: number | null }>("SELECT MIN(due_at) AS next FROM txns")
+      .one().next;
+    if (next === null || (this.alarmAt !== null && this.alarmAt <= next)) {
+      return;
+    }
+    this.alarmAt = next;
+    await this.ctx.storage.setAlarm(next);
+  }
+
+  private readRow(transferId: string): TxnRow | null {
     this.ensureSchema();
     return (
       this.sql
@@ -736,21 +875,22 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
           `SELECT transfer_id, from_account, to_account, amount, state,
                   failure_code, failure_reason, replayed, request_id,
                   recovery_attempts, purge_at, attempt
-           FROM txn`,
+           FROM txns WHERE transfer_id = ?`,
+          transferId,
         )
         .toArray()[0] ?? null
     );
   }
 
-  private read(): TxnRecord | null {
-    const row = this.readRow();
+  private read(transferId: string): TxnRecord | null {
+    const row = this.readRow(transferId);
     return row === null ? null : toRecord(row);
   }
 
-  private require(): TxnRecord {
-    const record = this.read();
+  private require(transferId: string): TxnRecord {
+    const record = this.read(transferId);
     if (record === null) {
-      throw new Error("no transaction is recorded in this coordinator");
+      throw new Error(`no transaction ${transferId} is recorded here`);
     }
     return record;
   }

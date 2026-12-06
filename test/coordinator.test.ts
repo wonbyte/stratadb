@@ -2,6 +2,9 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  COORDINATOR_POOL_SIZE,
+  coordinatorFor,
+  coordinatorName,
   MAX_PREPARE_RECOVERY_ATTEMPTS,
   type Coordinator,
   type TxnRecord,
@@ -39,7 +42,23 @@ const REQUEST_ID = "test-request";
 const FUNDING = 100;
 
 function coordinatorStub(transferId: string): DurableObjectStub<Coordinator> {
-  return env.COORDINATOR.getByName(transferId);
+  return coordinatorFor(env, transferId);
+}
+
+/**
+ * Runs the alarm of the coordinator that owns `transferId`, with that
+ * transaction due now. One alarm serves every transaction of a pooled
+ * coordinator and only takes those whose time has come.
+ */
+async function fireCoordinatorAlarm(transferId: string): Promise<boolean> {
+  const stub = coordinatorStub(transferId);
+  await runInDurableObject(stub, (_instance: Coordinator, state) => {
+    state.storage.sql.exec(
+      "UPDATE txns SET due_at = 0 WHERE transfer_id = ?",
+      transferId,
+    );
+  });
+  return runDurableObjectAlarm(stub);
 }
 
 function ownerStub(accountId: string): DurableObjectStub<Shard> {
@@ -153,7 +172,7 @@ async function recordOnly(transfer: TransferRequest): Promise<void> {
 }
 
 async function txnOf(transferId: string): Promise<TxnRecord | null> {
-  return coordinatorStub(transferId).status();
+  return coordinatorStub(transferId).status(transferId);
 }
 
 /** Asserts the cluster-wide invariants that must hold when nothing is in flight. */
@@ -308,9 +327,9 @@ describe("cross-shard transfer", () => {
       amount: 25,
     };
     await recordOnly(transfer);
-    expect(await coordinatorStub(transfer.transferId).advance()).toBe(
-      "committing",
-    );
+    expect(
+      await coordinatorStub(transfer.transferId).advance(transfer.transferId),
+    ).toBe("committing");
     expect(await pendingHolds()).toBe(2);
 
     // The client retries. The shard refuses to apply the transfer locally
@@ -343,7 +362,7 @@ async function prepareLeg(leg: TransferLeg): Promise<void> {
 }
 
 async function decide(transfer: TransferRequest): Promise<string> {
-  return coordinatorStub(transfer.transferId).advance();
+  return coordinatorStub(transfer.transferId).advance(transfer.transferId);
 }
 
 const COMMIT_CRASH_POINTS: [string, CrashPoint][] = [
@@ -474,9 +493,7 @@ describe("crash at every protocol step: commit path", () => {
 
     it("the recovery alarm commits it exactly once", async () => {
       const { fixture, transfer } = await crashed();
-      expect(
-        await runDurableObjectAlarm(coordinatorStub(transfer.transferId)),
-      ).toBe(true);
+      expect(await fireCoordinatorAlarm(transfer.transferId)).toBe(true);
       expect((await txnOf(transfer.transferId))?.state).toBe("committed");
       await expectCommittedOnce(fixture);
     });
@@ -492,7 +509,7 @@ describe("crash at every protocol step: commit path", () => {
       const again = await postTransfer(transfer);
       expect(again.status).toBe(200);
       await again.body?.cancel();
-      await runDurableObjectAlarm(coordinatorStub(transfer.transferId));
+      await fireCoordinatorAlarm(transfer.transferId);
       await expectCommittedOnce(fixture);
     });
   });
@@ -525,9 +542,7 @@ describe("crash at every protocol step: abort path", () => {
 
     it("the recovery alarm aborts it and releases every hold", async () => {
       const { fixture, transfer } = await crashed();
-      expect(
-        await runDurableObjectAlarm(coordinatorStub(transfer.transferId)),
-      ).toBe(true);
+      expect(await fireCoordinatorAlarm(transfer.transferId)).toBe(true);
       expect(await txnOf(transfer.transferId)).toMatchObject({
         state: "aborted",
         failure: { code: "insufficient_funds" },
@@ -606,7 +621,7 @@ describe("attempts of a reused transfer id", () => {
     expect(await balanceOf(alice)).toBe(FUNDING);
 
     // The second attempt still completes normally.
-    await runDurableObjectAlarm(coordinatorStub(transferId));
+    await fireCoordinatorAlarm(transferId);
     expect((await txnOf(transferId))?.state).toBe("committed");
     expect(await balanceOf(bob)).toBe(25);
     await expectQuiescentAndBalanced();
@@ -635,7 +650,7 @@ describe("attempts of a reused transfer id", () => {
       expect(await coordinator.resolve(stranger)).toBe("abort");
     }
     // Finish, so the test leaves no holds behind.
-    await runDurableObjectAlarm(coordinator);
+    await fireCoordinatorAlarm(transfer.transferId);
   });
 
   it("cleans up a hold that a run prepared after its attempt was aborted", async () => {
@@ -652,8 +667,11 @@ describe("attempts of a reused transfer id", () => {
     // overlaps the inline run. Whichever loses the race must not leave
     // alice's funds held.
     const coordinator = coordinatorStub(transfer.transferId);
-    await Promise.all([coordinator.advance(), coordinator.advance()]);
-    await runDurableObjectAlarm(coordinator);
+    await Promise.all([
+      coordinator.advance(transfer.transferId),
+      coordinator.advance(transfer.transferId),
+    ]);
+    await fireCoordinatorAlarm(transfer.transferId);
     expect((await txnOf(transfer.transferId))?.state).toBe("aborted");
     expect(await pendingHolds()).toBe(0);
     expect(await balanceOf(alice)).toBe(FUNDING);
@@ -680,8 +698,8 @@ describe("a run whose attempt is superseded", () => {
         // the id (it may run while the first run is still awaiting).
         const advance = instance.advance.bind(instance);
         let reused = false;
-        instance.advance = async () => {
-          const state = await advance();
+        instance.advance = async (...args) => {
+          const state = await advance(...args);
           if (state === "aborted" && !reused) {
             reused = true;
             instance.begin(other, REQUEST_ID);
@@ -695,7 +713,7 @@ describe("a run whose attempt is superseded", () => {
     expect(!result.ok && result.error.code).toBe("transfer_in_progress");
 
     // The second attempt is still driven to completion by the alarm.
-    await runDurableObjectAlarm(coordinatorStub(transferId));
+    await fireCoordinatorAlarm(transferId);
     expect((await txnOf(transferId))?.state).toBe("committed");
     expect(await balanceOf(bob)).toBe(25);
     expect(await balanceOf(alice)).toBe(FUNDING);
@@ -764,7 +782,7 @@ describe("in-doubt resolution by a participant", () => {
     expect(await pendingHolds()).toBe(0);
 
     // When the coordinator does wake up, it only has to notice it is done.
-    await runDurableObjectAlarm(coordinatorStub(transfer.transferId));
+    await fireCoordinatorAlarm(transfer.transferId);
     expect((await txnOf(transfer.transferId))?.state).toBe("committed");
     await expectQuiescentAndBalanced();
   });
@@ -857,7 +875,7 @@ describe("transactions and rebalancing together", () => {
     expect((await shardStub(move.to).auditLedger()).pendingHolds).toBe(1);
 
     // Recovery addresses the account, not a shard, so it finds the new owner.
-    await runDurableObjectAlarm(coordinatorStub(transfer.transferId));
+    await fireCoordinatorAlarm(transfer.transferId);
     expect((await txnOf(transfer.transferId))?.state).toBe("committed");
     expect(await balanceOf(mover)).toBe(70);
     await expectQuiescentAndBalanced();
@@ -887,7 +905,7 @@ describe("transactions and rebalancing together", () => {
     await freezeFirstMove();
     const coordinator = coordinatorStub(transfer.transferId);
     for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await runDurableObjectAlarm(coordinator)).toBe(true);
+      expect(await fireCoordinatorAlarm(transfer.transferId)).toBe(true);
     }
     // Still decided, still trying: the alarm is armed again.
     expect(await txnOf(transfer.transferId)).toMatchObject({
@@ -901,7 +919,7 @@ describe("transactions and rebalancing together", () => {
     expect(retryAt).not.toBeNull();
 
     await finishRebalance();
-    await runDurableObjectAlarm(coordinator);
+    await fireCoordinatorAlarm(transfer.transferId);
     expect((await txnOf(transfer.transferId))?.state).toBe("committed");
     expect(await balanceOf(frozen)).toBe(70);
     await expectQuiescentAndBalanced();
@@ -934,9 +952,8 @@ describe("transactions and rebalancing together", () => {
     // Alice's leg is held while the transaction is undecided.
     expect((await ownerStub(alice).auditLedger()).pendingHolds).toBe(1);
 
-    const coordinator = coordinatorStub(transfer.transferId);
     for (let attempt = 0; attempt < MAX_PREPARE_RECOVERY_ATTEMPTS; attempt++) {
-      await runDurableObjectAlarm(coordinator);
+      await fireCoordinatorAlarm(transfer.transferId);
     }
     // Given up: decided abort, though the frozen shard has not heard yet.
     expect(await txnOf(transfer.transferId)).toMatchObject({
@@ -945,11 +962,144 @@ describe("transactions and rebalancing together", () => {
     });
 
     await finishRebalance();
-    await runDurableObjectAlarm(coordinator);
+    await fireCoordinatorAlarm(transfer.transferId);
     expect((await txnOf(transfer.transferId))?.state).toBe("aborted");
     expect(await balanceOf(alice)).toBe(FUNDING);
     await expectQuiescentAndBalanced();
   }, 60_000);
+});
+
+describe("pooled coordinators", () => {
+  it("spreads transfer ids over a fixed pool, always the same way", () => {
+    const names = new Set(
+      Array.from({ length: 2_000 }, (_, index) =>
+        coordinatorName(`transfer-${index}`),
+      ),
+    );
+    expect(names.size).toBe(COORDINATOR_POOL_SIZE);
+    expect(coordinatorName("pay-1")).toBe(coordinatorName("pay-1"));
+    // Never a name a transfer id could take (the earlier scheme's names).
+    for (const name of names) {
+      expect(name).toMatch(/^pool#\d+$/);
+    }
+  });
+
+  it("keeps many transactions in one object, each with its own record", async () => {
+    const { alice, bob } = await openAccounts();
+    // Transfer ids that share one coordinator object.
+    const pool = coordinatorName("shared-0");
+    const ids = Array.from({ length: 400 }, (_, index) => `shared-${index}`)
+      .filter((id) => coordinatorName(id) === pool)
+      .slice(0, 3);
+    const responses = await Promise.all(
+      ids.map((transferId, index) =>
+        postTransfer({
+          transferId,
+          fromAccount: alice,
+          toAccount: bob,
+          amount: 10 + index,
+        }),
+      ),
+    );
+    for (const response of responses) {
+      expect(response.status).toBe(201);
+      await response.body?.cancel();
+    }
+    for (const [index, transferId] of ids.entries()) {
+      expect(await txnOf(transferId)).toMatchObject({
+        state: "committed",
+        transfer: { amount: 10 + index },
+      });
+    }
+    expect(await balanceOf(bob)).toBe(10 + 11 + 12);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("still settles a transfer begun by a coordinator of the earlier scheme", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("legacy"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 30,
+    };
+    const attempt = 1_700_000_000_000;
+    recordedAttempts.set(transfer.transferId, attempt);
+    const { debit, credit } = legsOf(transfer);
+    // An object named after the transfer id, with the earlier one-row
+    // schema, that had decided to commit when the deploy happened.
+    const legacy = env.COORDINATOR.getByName(transfer.transferId);
+    await runInDurableObject(legacy, async (_instance: Coordinator, state) => {
+      const sql = state.storage.sql;
+      sql.exec(
+        `CREATE TABLE schema_version (
+           version INTEGER PRIMARY KEY, name TEXT NOT NULL,
+           applied_at INTEGER NOT NULL)`,
+      );
+      sql.exec(
+        `INSERT INTO schema_version VALUES
+           (1, 'transaction record', 0), (2, 'attempt number', 0)`,
+      );
+      sql.exec(
+        `CREATE TABLE txn (
+           id INTEGER PRIMARY KEY CHECK (id = 1), transfer_id TEXT NOT NULL,
+           from_account TEXT NOT NULL, to_account TEXT NOT NULL,
+           amount INTEGER NOT NULL, state TEXT NOT NULL,
+           failure_code TEXT, failure_reason TEXT,
+           replayed INTEGER NOT NULL DEFAULT 0, request_id TEXT NOT NULL,
+           recovery_attempts INTEGER NOT NULL DEFAULT 0, purge_at INTEGER,
+           attempt INTEGER NOT NULL DEFAULT 1)`,
+      );
+      sql.exec(
+        `INSERT INTO txn (id, transfer_id, from_account, to_account, amount,
+                          state, request_id, attempt)
+         VALUES (1, ?, ?, ?, ?, 'committing', 'old', ?)`,
+        transfer.transferId,
+        transfer.fromAccount,
+        transfer.toAccount,
+        transfer.amount,
+        attempt,
+      );
+      // Its recovery alarm, as the earlier scheme always left armed.
+      await state.storage.setAlarm(Date.now() + 5_000);
+    });
+    await prepareLeg(debit);
+    await prepareLeg(credit);
+
+    // The shards' in-doubt checks find no record in the pool, ask the
+    // object named after the transfer, and commit.
+    for (const leg of [debit, credit]) {
+      await makeHoldsDue(ownerStub(leg.accountId));
+      await runDurableObjectAlarm(ownerStub(leg.accountId));
+    }
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(bob)).toBe(30);
+    // The old object moved its record into the new table and finishes too.
+    expect(await legacy.status(transfer.transferId)).toMatchObject({
+      state: "committing",
+      attempt,
+    });
+    expect(await runDurableObjectAlarm(legacy)).toBe(true);
+    expect((await legacy.status(transfer.transferId))?.state).toBe("committed");
+    await expectQuiescentAndBalanced();
+  });
+
+  it("aborts a hold no coordinator knows", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("orphan"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 30,
+    };
+    recordedAttempts.set(transfer.transferId, 5);
+    const { debit } = legsOf(transfer);
+    await prepareLeg(debit);
+    await makeHoldsDue(ownerStub(alice));
+    await runDurableObjectAlarm(ownerStub(alice));
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(alice)).toBe(FUNDING);
+  });
 });
 
 describe("coordinator record lifetime", () => {
@@ -965,13 +1115,16 @@ describe("coordinator record lifetime", () => {
     const coordinator = coordinatorStub(transfer.transferId);
 
     // An alarm before the retention time must not delete anything.
-    await runDurableObjectAlarm(coordinator);
+    await fireCoordinatorAlarm(transfer.transferId);
     expect((await txnOf(transfer.transferId))?.state).toBe("committed");
 
     await runInDurableObject(coordinator, (_instance: Coordinator, state) => {
-      state.storage.sql.exec("UPDATE txn SET purge_at = 0");
+      state.storage.sql.exec(
+        "UPDATE txns SET purge_at = 0, due_at = 0 WHERE transfer_id = ?",
+        transfer.transferId,
+      );
     });
-    expect(await runDurableObjectAlarm(coordinator)).toBe(true);
+    expect(await fireCoordinatorAlarm(transfer.transferId)).toBe(true);
     expect(await txnOf(transfer.transferId)).toBeNull();
 
     // The ledger entries are the lasting record: a retry long after the

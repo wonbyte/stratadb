@@ -73,7 +73,7 @@ flowchart TB
         direction LR
         directory["<b>Directory</b><br/>authoritative shard map<br/>slot-move state machine"]
         shards["<b>Shard 0..N</b><br/>KV (MVCC) #middot; ledger #middot; holds<br/>slot ownership #middot; change log"]
-        coord["<b>Coordinator</b><br/>one per transfer id<br/>two-phase commit"]
+        coord["<b>Coordinator</b><br/>pool of 64, by transfer id<br/>two-phase commit"]
     end
 
     subgraph store["Storage and telemetry"]
@@ -337,15 +337,20 @@ after the response, so a cache failure can never fail a request.
 ### Cross-shard transfers: two-phase commit
 
 A transfer between two accounts on the **same shard** is one local SQLite
-transaction. Across shards, a **Coordinator** Durable Object, one per
-transfer id, runs two-phase commit with durable **holds**:
+transaction. Across shards, a **Coordinator** Durable Object runs
+two-phase commit with durable **holds**. Each transfer id belongs to one of
+a fixed pool of 64 coordinators, which keep one record per transfer: a
+long-lived object is reached quickly, where a brand-new object per transfer
+cost a global lookup about as long as the whole protocol. Every transfer
+response carries a `Server-Timing` header with the path it took (`local`
+or `2pc`) and, for `2pc`, the coordinator's phases.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant C as Client
     participant W as Worker
-    participant X as Coordinator (per transfer id)
+    participant X as Coordinator (by transfer id)
     participant A as Shard of "from"
     participant B as Shard of "to"
 

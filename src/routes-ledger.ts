@@ -7,6 +7,7 @@
  *   POST /ledger/transfers               move money (Idempotency-Key header)
  */
 
+import { coordinatorFor } from "./coordinator";
 import { DomainError, unwrap, type Result } from "./errors";
 import {
   dispatch,
@@ -157,7 +158,7 @@ async function transferAcrossShards(
       // Awaiting inside an async function with a declared return type
       // collapses the union of promise types the RPC stub produces.
       async (): Promise<Result<TransferOutcome>> =>
-        await ctx.env.COORDINATOR.getByName(transfer.transferId).run(
+        await coordinatorFor(ctx.env, transfer.transferId).run(
           transfer,
           ctx.requestId,
         ),
