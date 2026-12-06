@@ -92,6 +92,21 @@ export interface TransferOutcome {
   readonly transfer: Transfer;
   /** True when this call found an earlier commit of the same transfer. */
   readonly replayed: boolean;
+  /**
+   * Where a coordinated transfer spent its time, in milliseconds, for the
+   * Server-Timing header. Absent on the single-shard path.
+   */
+  readonly timing?: TransferTiming;
+}
+
+/** The phases of a coordinated transfer, in milliseconds. */
+export interface TransferTiming {
+  /** Recording the transaction and arming its recovery alarm. */
+  readonly beginMs: number;
+  /** Phase one: both prepares and the decision. */
+  readonly prepareMs: number;
+  /** Phase two: both commits (or aborts) and the final record. */
+  readonly finishMs: number;
 }
 
 /** One line of an account's history. */

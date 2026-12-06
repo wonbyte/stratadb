@@ -3,7 +3,12 @@
 //
 // Usage:
 //   LOAD_URL=https://... LOAD_API_TOKEN=... LOAD_ADMIN_TOKEN=... node scripts/load.mjs \
-//     [--duration=30] [--concurrency=16] [--accounts=20] [--max-error-rate=0.01]
+//     [--duration=30] [--concurrency=16] [--accounts=20] [--max-error-rate=0.01] \
+//     [--budget=kv-read:p99:100,transfer-2pc:p99:600] [--json=report.json]
+//
+// --budget  latency budgets in milliseconds, as <operation>:<p50|p95|p99>:<ms>
+//           (comma-separated); the run fails when one is exceeded
+// --json    also writes the results as JSON, for comparing runs
 //
 // NOT for a deployment that holds real data: it writes keys and accounts
 // named after the run, and the accounts can never be removed. Against
@@ -21,7 +26,12 @@
 //     the transfers the server acknowledged: none lost, none applied twice;
 //   - the shared counter equals the number of acknowledged increments;
 //   - the cluster's own deep audit reports it consistent;
-//   - the share of failed requests is below the allowed error rate.
+//   - the share of failed requests is below the allowed error rate;
+//   - every latency budget given is met.
+//
+// Transfers are reported by the path the server says they took, from its
+// Server-Timing header: transfer-local (both accounts on one shard) and
+// transfer-2pc (two-phase commit), with the coordinator's phases below.
 //
 // Exit status: 0 when every check passes, 1 otherwise.
 
@@ -73,6 +83,29 @@ const DURATION_SECONDS = option("duration", 30);
 const CONCURRENCY = option("concurrency", 16);
 const ACCOUNT_COUNT = option("accounts", 20);
 const MAX_ERROR_RATE = option("max-error-rate", 0.01);
+const BUDGETS = parseBudgets(args["budget"] ?? "");
+const JSON_REPORT = args["json"];
+
+/** Parses --budget into [{ kind, quantile, ms }]. */
+function parseBudgets(text) {
+  return text
+    .split(",")
+    .filter((part) => part !== "")
+    .map((part) => {
+      const [kind, quantile, ms] = part.split(":");
+      if (
+        !kind ||
+        !["p50", "p95", "p99"].includes(quantile) ||
+        !(Number(ms) > 0)
+      ) {
+        console.error(
+          `load: --budget entry "${part}" is not <operation>:<p50|p95|p99>:<ms>`,
+        );
+        process.exit(2);
+      }
+      return { kind, quantile, ms: Number(ms) };
+    });
+}
 
 /** Minor units each account starts with. */
 const FUNDING = 10_000;
@@ -91,6 +124,27 @@ const nextId = (kind) => `load-${runId}-${kind}-${(sequence += 1)}`;
 
 /** Latencies in milliseconds and status counts, per operation kind. */
 const metrics = new Map();
+/** Server-side phase durations in milliseconds, from Server-Timing. */
+const phases = new Map();
+
+/**
+ * Parses a Server-Timing header into { name: { dur, desc } }. Only the
+ * shapes this server sends need to be understood.
+ */
+function parseServerTiming(header) {
+  const entries = {};
+  for (const part of (header ?? "").split(",")) {
+    const [name, ...params] = part.trim().split(";");
+    if (!name) continue;
+    const entry = {};
+    for (const param of params) {
+      const [key, value = ""] = param.trim().split("=");
+      entry[key] = key === "dur" ? Number(value) : value.replaceAll('"', "");
+    }
+    entries[name] = entry;
+  }
+  return entries;
+}
 
 function record(kind, startedAt, status) {
   const entry = metrics.get(kind) ?? { latencies: [], statuses: new Map() };
@@ -113,7 +167,17 @@ async function send(kind, method, path, { body, headers = {} } = {}) {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     const text = await response.text();
-    record(kind, startedAt, response.status);
+    const timing = parseServerTiming(response.headers.get("server-timing"));
+    const route = timing.transfer?.desc;
+    record(route ? `${kind}-${route}` : kind, startedAt, response.status);
+    for (const phase of ["begin", "prepare", "finish"]) {
+      const dur = timing[phase]?.dur;
+      if (Number.isFinite(dur)) {
+        const list = phases.get(phase) ?? [];
+        list.push(dur);
+        phases.set(phase, list);
+      }
+    }
     return { status: response.status, headers: response.headers, text };
   } catch {
     record(kind, startedAt, 0);
@@ -305,9 +369,40 @@ function report(elapsedSeconds) {
           .join(" "),
     ];
     console.log(cells.join(" "));
+    summary[kind] = {
+      count,
+      rps: count / elapsedSeconds,
+      p50: percentile(sorted, 0.5),
+      p95: percentile(sorted, 0.95),
+      p99: percentile(sorted, 0.99),
+      statuses: Object.fromEntries(statuses),
+    };
+  }
+  if (phases.size > 0) {
+    console.log("2pc phase (server) p50ms   p95ms   p99ms");
+    for (const [phase, values] of phases) {
+      const sorted = [...values].sort((a, b) => a - b);
+      console.log(
+        [
+          `  ${phase}`.padEnd(18),
+          percentile(sorted, 0.5).toFixed(0).padStart(6),
+          percentile(sorted, 0.95).toFixed(0).padStart(7),
+          percentile(sorted, 0.99).toFixed(0).padStart(7),
+        ].join(" "),
+      );
+      summary[`2pc-${phase}`] = {
+        count: sorted.length,
+        p50: percentile(sorted, 0.5),
+        p95: percentile(sorted, 0.95),
+        p99: percentile(sorted, 0.99),
+      };
+    }
   }
   return total === 0 ? 0 : failed / total;
 }
+
+/** Results by operation kind, for budgets and --json. */
+const summary = {};
 
 async function verify() {
   const problems = [];
@@ -381,6 +476,39 @@ console.log(
 );
 if (errorRate > MAX_ERROR_RATE) {
   problems.push(`error rate ${errorRate} is above ${MAX_ERROR_RATE}`);
+}
+for (const budget of BUDGETS) {
+  const measured = summary[budget.kind]?.[budget.quantile];
+  if (measured === undefined) {
+    problems.push(
+      `budget ${budget.kind}:${budget.quantile}: no such measurements`,
+    );
+  } else if (measured > budget.ms) {
+    problems.push(
+      `${budget.kind} ${budget.quantile} is ${measured.toFixed(0)}ms, over its budget of ${budget.ms}ms`,
+    );
+  } else {
+    console.log(
+      `load: ${budget.kind} ${budget.quantile} ${measured.toFixed(0)}ms within ${budget.ms}ms`,
+    );
+  }
+}
+if (JSON_REPORT) {
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(
+    JSON_REPORT,
+    JSON.stringify(
+      {
+        at: new Date().toISOString(),
+        elapsedSeconds,
+        errorRate,
+        operations: summary,
+        problems,
+      },
+      null,
+      2,
+    ),
+  );
 }
 for (const problem of problems) {
   console.error(`load: FAILED: ${problem}`);

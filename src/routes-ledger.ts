@@ -20,6 +20,7 @@ import {
   type AccountKind,
   type TransferOutcome,
   type TransferRequest,
+  type TransferTiming,
 } from "./ledger";
 import { withRetry } from "./retry";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
@@ -171,12 +172,47 @@ async function transferAcrossShards(
  */
 async function postTransfer(ctx: RequestContext): Promise<Response> {
   const transfer = await parseTransferRequest(ctx.request);
-  const outcome =
-    (await transferOnOneShard(ctx, transfer)) ??
-    (await transferAcrossShards(ctx, transfer));
+  const startedAt = Date.now();
+  const local = await transferOnOneShard(ctx, transfer);
+  const outcome = local ?? (await transferAcrossShards(ctx, transfer));
+  const headers: Record<string, string> = {
+    [SERVER_TIMING_HEADER]: serverTiming(
+      local === null ? "2pc" : "local",
+      Date.now() - startedAt,
+      outcome.timing,
+    ),
+  };
   return outcome.replayed
-    ? jsonResponse(200, outcome.transfer, { [REPLAYED_HEADER]: "true" })
-    : jsonResponse(201, outcome.transfer);
+    ? jsonResponse(200, outcome.transfer, {
+        ...headers,
+        [REPLAYED_HEADER]: "true",
+      })
+    : jsonResponse(201, outcome.transfer, headers);
+}
+
+/** Response header: where a transfer spent its time. */
+const SERVER_TIMING_HEADER = "server-timing";
+
+/**
+ * A Server-Timing value: the path the transfer took ("local" on one shard,
+ * "2pc" through a coordinator) and its total time, plus the coordinator's
+ * phases. `transfer` minus their sum is time spent reaching the
+ * coordinator, including creating it.
+ */
+function serverTiming(
+  path: "local" | "2pc",
+  totalMs: number,
+  timing: TransferTiming | undefined,
+): string {
+  const parts = [`transfer;desc="${path}";dur=${totalMs}`];
+  if (timing !== undefined) {
+    parts.push(
+      `begin;dur=${timing.beginMs}`,
+      `prepare;dur=${timing.prepareMs}`,
+      `finish;dur=${timing.finishMs}`,
+    );
+  }
+  return parts.join(", ");
 }
 
 /**

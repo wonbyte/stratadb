@@ -41,7 +41,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { capture, DomainError, type Failure, type Result } from "./errors";
 import type { PrepareOutcome, TransferLeg } from "./holds";
-import type { TransferOutcome, TransferRequest } from "./ledger";
+import type {
+  TransferOutcome,
+  TransferRequest,
+  TransferTiming,
+} from "./ledger";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import { recordTransfer } from "./observability";
@@ -268,6 +272,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     request: TransferRequest,
     requestId: string,
   ): Promise<Result<TransferOutcome>> {
+    // Date.now() inside a Durable Object only moves on across I/O, which is
+    // exactly the granularity wanted here: each phase is I/O.
+    const startedAt = Date.now();
     const begun = capture(() =>
       this.ctx.storage.transactionSync(() => this.begin(request, requestId)),
     );
@@ -281,10 +288,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     // operations separate this from the record written above, so the two
     // commit together.
     await this.ctx.storage.setAlarm(Date.now() + RECOVERY_DELAY_MS);
+    const phases = { prepareMs: 0, finishMs: 0 };
+    const beginMs = Date.now() - startedAt;
 
     let final: TxnRecord;
     try {
-      final = await this.drive(begun.value.attempt);
+      final = await this.drive(begun.value.attempt, phases);
     } catch (error) {
       log("warn", "transfer left to the recovery alarm", {
         requestId,
@@ -314,9 +323,10 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       };
     }
     if (final.state === "committed") {
+      const timing: TransferTiming = { beginMs, ...phases };
       return {
         ok: true,
-        value: { transfer: request, replayed: final.replayed },
+        value: { transfer: request, replayed: final.replayed, timing },
       };
     }
     return {
@@ -420,17 +430,24 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    *
    * @throws when a shard cannot be reached. The phase can be repeated.
    */
-  async advance(): Promise<TxnState> {
+  async advance(phases?: {
+    prepareMs: number;
+    finishMs: number;
+  }): Promise<TxnState> {
     const record = this.require();
+    const startedAt = Date.now();
     switch (record.state) {
       case "preparing":
         await this.prepare(record);
+        if (phases !== undefined) phases.prepareMs += Date.now() - startedAt;
         break;
       case "committing":
         await this.finish(record, "committed");
+        if (phases !== undefined) phases.finishMs += Date.now() - startedAt;
         break;
       case "aborting":
         await this.finish(record, "aborted");
+        if (phases !== undefined) phases.finishMs += Date.now() - startedAt;
         break;
       case "committed":
       case "aborted":
@@ -490,9 +507,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * that attempt (a newer request reused the aborted id) and returns the
    * newer record, so the caller can tell its own attempt was superseded.
    */
-  private async drive(attempt?: number): Promise<TxnRecord> {
+  private async drive(
+    attempt?: number,
+    phases?: { prepareMs: number; finishMs: number },
+  ): Promise<TxnRecord> {
     for (;;) {
-      const state = await this.advance();
+      const state = await this.advance(phases);
       const now = this.require();
       if (attempt !== undefined && now.attempt !== attempt) {
         return now;
