@@ -112,6 +112,8 @@ export interface RequestMetric {
   readonly caller: string;
   /** The Cloudflare data centre that ran the request, or "". */
   readonly colo: string;
+  /** Who the request authenticated as (see RequestContext.client). */
+  readonly client: string;
 }
 
 /**
@@ -121,6 +123,8 @@ export interface RequestMetric {
  *   blob1    route          blob2  method      blob3  status
  *   blob4    status class ("2xx", "4xx", ...)   blob5  cache status
  *   blob6    caller (x-stratadb-caller), or ""  blob7  data centre
+ *   blob8    client the token belongs to ("default", a client name,
+ *            "admin"), or "" when unauthenticated
  *   double1  duration in milliseconds
  *
  * Never throws: losing a metric must not fail the request it describes.
@@ -140,6 +144,7 @@ export function recordRequest(
         metric.cache,
         metric.caller,
         metric.colo,
+        metric.client,
       ],
       doubles: [metric.durationMs],
     });

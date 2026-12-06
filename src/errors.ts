@@ -38,6 +38,7 @@ export const ERROR_CODES = [
   "backup_incomplete",
   "snapshot_in_progress",
   "restore_target_not_empty",
+  "client_exists",
   "overloaded",
   "unavailable",
   "internal",

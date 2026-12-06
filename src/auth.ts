@@ -9,8 +9,13 @@
  * Rotation without downtime: set the new value as `API_TOKEN_NEXT` (or
  * `ADMIN_TOKEN_NEXT`), so both are accepted; move every client to it; then
  * make it `API_TOKEN` and delete the `_NEXT` secret.
+ *
+ * Data routes also accept per-client tokens that an operator creates and
+ * revokes at run time (see clients.ts). The shared `API_TOKEN` counts as
+ * the client "default".
  */
 
+import { clientOfToken, DEFAULT_CLIENT } from "./clients";
 import { DomainError } from "./errors";
 import { log } from "./log";
 
@@ -74,6 +79,8 @@ function secretFor(
  * Fails closed: if that secret is missing from the environment, every
  * request needing it is refused (503) instead of being let through.
  *
+ * @returns the client the token belongs to: "admin" for the admin token,
+ *   "default" for `API_TOKEN`, or a client's name.
  * @throws DomainError `unauthorized` for a missing or wrong token.
  * @throws DomainError `unavailable` when the Worker has no such secret.
  */
@@ -82,7 +89,7 @@ export async function requireBearerToken(
   env: Cloudflare.Env,
   scope: TokenScope,
   requestId: string,
-): Promise<void> {
+): Promise<string> {
   const { name, value: expected, next } = secretFor(env, scope);
   if (!expected) {
     log("error", `${name} secret is not configured`, { requestId });
@@ -90,18 +97,25 @@ export async function requireBearerToken(
   }
   const header = request.headers.get("authorization") ?? "";
   const presented = BEARER_PATTERN.exec(header)?.[1];
-  // Both comparisons always run, so timing does not tell which matched.
-  const [current, upcoming] =
+  // All comparisons always run, so timing does not tell which matched.
+  const [current, upcoming, client] =
     presented === undefined
-      ? [false, false]
+      ? [false, false, null]
       : await Promise.all([
           secretsMatch(presented, expected),
           next ? secretsMatch(presented, next) : Promise.resolve(false),
+          scope === "api"
+            ? clientOfToken(env, presented)
+            : Promise.resolve(null),
         ]);
-  if (!current && !upcoming) {
-    throw new DomainError(
-      "unauthorized",
-      "a valid bearer token is required in the Authorization header",
-    );
+  if (current || upcoming) {
+    return scope === "admin" ? "admin" : DEFAULT_CLIENT;
   }
+  if (client !== null) {
+    return client;
+  }
+  throw new DomainError(
+    "unauthorized",
+    "a valid bearer token is required in the Authorization header",
+  );
 }

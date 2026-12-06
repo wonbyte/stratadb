@@ -427,17 +427,17 @@ comparing data digests, each taken at a stated LSN, before acting on it.
 
 ## Guarantees
 
-| Property             | Guarantee                                                                                          |
-| -------------------- | -------------------------------------------------------------------------------------------------- |
-| Single-key ops       | Linearizable (each slot is served by exactly one single-threaded Durable Object)                   |
-| Multi-key            | Serializable, atomic transactions within a slot (`{hash tag}`), validated read sets                |
-| Snapshot reads       | Consistent point-in-time view of a slot for 5 minutes after the snapshot                           |
-| Cached reads         | Never stale by default; bounded staleness only with `max-stale`; read-your-writes via min-snapshot |
-| Writes and transfers | Applied at most once; idempotency keys stored in the same transaction as the effect                |
-| Money                | Conserved: the sum of all balances across all shards is always zero                                |
-| Ownership            | A slot is writable on at most one shard at any moment, including during resharding                 |
-| Durability           | Acknowledged writes are durable in Durable Object storage; shipped to R2 within about a second     |
-| Authentication       | Every route except `/health` needs a token; API and admin tokens are separate and non-overlapping  |
+| Property             | Guarantee                                                                                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Single-key ops       | Linearizable (each slot is served by exactly one single-threaded Durable Object)                                                                             |
+| Multi-key            | Serializable, atomic transactions within a slot (`{hash tag}`), validated read sets                                                                          |
+| Snapshot reads       | Consistent point-in-time view of a slot for 5 minutes after the snapshot                                                                                     |
+| Cached reads         | Never stale by default; bounded staleness only with `max-stale`; read-your-writes via min-snapshot                                                           |
+| Writes and transfers | Applied at most once; idempotency keys stored in the same transaction as the effect                                                                          |
+| Money                | Conserved: the sum of all balances across all shards is always zero                                                                                          |
+| Ownership            | A slot is writable on at most one shard at any moment, including during resharding                                                                           |
+| Durability           | Acknowledged writes are durable in Durable Object storage; shipped to R2 within about a second                                                               |
+| Authentication       | Every route except `/health` needs a token; API and admin tokens are separate and non-overlapping; applications can each have a revocable token of their own |
 
 ## Design decisions
 
@@ -624,13 +624,16 @@ the retry reports what happened.
 
 ### Operations
 
-| Request                 | Success | Notes                                          |
-| ----------------------- | ------- | ---------------------------------------------- |
-| `GET /admin/shard-map`  | 200     | the authoritative map and moves in progress    |
-| `POST /admin/rebalance` | 202     | body `{ "shardCount": n }`, 1 to 64            |
-| `GET /admin/audit`      | 200     | invariant check; `?deep=true` checks transfers |
-| `GET /admin/config`     | 200     | the runtime configuration in use               |
-| `PUT /admin/config`     | 200     | replace the runtime configuration              |
+| Request                        | Success | Notes                                          |
+| ------------------------------ | ------- | ---------------------------------------------- |
+| `GET /admin/shard-map`         | 200     | the authoritative map and moves in progress    |
+| `POST /admin/rebalance`        | 202     | body `{ "shardCount": n }`, 1 to 64            |
+| `GET /admin/audit`             | 200     | invariant check; `?deep=true` checks transfers |
+| `GET /admin/config`            | 200     | the runtime configuration in use               |
+| `PUT /admin/config`            | 200     | replace the runtime configuration              |
+| `GET /admin/clients`           | 200     | named API clients (never their tokens)         |
+| `POST /admin/clients`          | 201     | create a client; answers its token, once       |
+| `DELETE /admin/clients/<name>` | 204     | revoke a client's token                        |
 
 The runtime configuration lives in Workers KV and can be changed without a
 deploy. Changes reach all locations within about a minute.
@@ -801,6 +804,7 @@ same.
 | `src/routes-backup.ts`       | Backup and restore operator routes                  |
 | `src/audit.ts`               | Cluster-wide invariant checker                      |
 | `src/observability.ts`       | Trace context and Analytics Engine metrics          |
+| `src/clients.ts`             | Per-client data tokens: create, check, revoke       |
 | `src/rate-limit.ts`          | Per-client rate limiting                            |
 | `docs/runbook.md`            | Operating instructions                              |
 | `scripts/load.mjs`           | Load test with invariant verification               |

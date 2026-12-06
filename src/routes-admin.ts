@@ -6,6 +6,9 @@
  *   GET  /admin/config       the runtime configuration this Worker is using
  *   PUT  /admin/config       replace the runtime configuration
  *   GET  /admin/audit        cluster-wide invariant check (?deep=true)
+ *   GET  /admin/clients      named API clients (never their tokens)
+ *   POST /admin/clients      create one: { "name": "..." } -> its token, once
+ *   DELETE /admin/clients/<name>  revoke one
  *   ...  /admin/shards/<name>/...   backups of one shard (routes-backup.ts)
  */
 
@@ -15,14 +18,16 @@ import {
   type Directory,
   type RebalancePlan,
 } from "./directory";
-import { unwrap, type Result } from "./errors";
+import { DomainError, unwrap, type Result } from "./errors";
 import {
   dispatch,
   jsonResponse,
   readJsonObject,
   type RequestContext,
 } from "./http";
+import { createClient, deleteClient, listClients } from "./clients";
 import { loadConfig, saveConfig, validateConfig } from "./config";
+import { log } from "./log";
 import { withRetry } from "./retry";
 import { handleShardAdmin } from "./routes-backup";
 
@@ -83,6 +88,33 @@ async function putConfig(ctx: RequestContext): Promise<Response> {
   return jsonResponse(200, config);
 }
 
+async function getClients(ctx: RequestContext): Promise<Response> {
+  const clients = await listClients(ctx.env);
+  return jsonResponse(200, { clients });
+}
+
+/** The token is in this response only; it is not stored and not logged. */
+async function postClient(ctx: RequestContext): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  const created = await createClient(ctx.env, body["name"]);
+  log("info", "api client created", {
+    requestId: ctx.requestId,
+    client: created.name,
+  });
+  return jsonResponse(201, created);
+}
+
+async function deleteClientRoute(
+  ctx: RequestContext,
+  name: string,
+): Promise<Response> {
+  if (!(await deleteClient(ctx.env, name))) {
+    throw new DomainError("not_found", `no client ${name}`);
+  }
+  log("info", "api client revoked", { requestId: ctx.requestId, client: name });
+  return new Response(null, { status: 204 });
+}
+
 /**
  * Routes a path below /admin. Returns null when no admin route matches.
  */
@@ -94,8 +126,14 @@ export function handleAdmin(
   if (first === "shards" && name !== undefined && action !== undefined) {
     return rest.length === 0 ? handleShardAdmin(ctx, name, action) : null;
   }
+  if (first === "clients" && name !== undefined && action === undefined) {
+    return dispatch(ctx, { DELETE: () => deleteClientRoute(ctx, name) });
+  }
   if (segments.length !== 1) {
     return null;
+  }
+  if (segments[0] === "clients") {
+    return dispatch(ctx, { GET: getClients, POST: postClient });
   }
   if (segments[0] === "shard-map") {
     return dispatch(ctx, { GET: getShardMap });

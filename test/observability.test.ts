@@ -169,7 +169,7 @@ describe("request metrics", () => {
       ["/kv", "GET", "200", "2xx", "miss", ""],
       ["other", "GET", "404", "4xx", "", ""],
     ]);
-    expect(points.every((point) => point.blobs?.length === 7)).toBe(true);
+    expect(points.every((point) => point.blobs?.length === 8)).toBe(true);
     for (const point of points) {
       expect(point.indexes).toHaveLength(1);
       expect(point.doubles?.[0]).toBeGreaterThanOrEqual(0);

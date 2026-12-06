@@ -16,6 +16,12 @@ export interface RequestContext {
   readonly requestId: string;
   /** Keeps work going after the response is sent (`ctx.waitUntil`). */
   readonly waitUntil: (work: Promise<unknown>) => void;
+  /**
+   * Who the request authenticated as, once it has: "admin", "default"
+   * (the shared API token) or a client's name (clients.ts). "" before
+   * authentication and for /health.
+   */
+  client: string;
 }
 
 /** A function that answers one route. */
@@ -68,6 +74,7 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   backup_incomplete: 409,
   snapshot_in_progress: 409,
   restore_target_not_empty: 409,
+  client_exists: 409,
   overloaded: 503,
   unavailable: 503,
   internal: 500,

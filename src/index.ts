@@ -110,7 +110,7 @@ async function route(ctx: RequestContext): Promise<Response> {
     await loadConfig(ctx.env),
     ctx.requestId,
   );
-  await requireBearerToken(
+  ctx.client = await requireBearerToken(
     ctx.request,
     ctx.env,
     path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
@@ -168,6 +168,7 @@ export default {
       url: new URL(request.url),
       requestId: requestIdFor(request),
       waitUntil: (work) => executionContext.waitUntil(work),
+      client: "",
     };
     const trace = traceOf(request);
     const response = await respond(ctx);
@@ -190,6 +191,7 @@ export default {
       durationMs: Date.now() - startedAt,
       cache: response.headers.get("x-stratadb-cache") ?? "",
       caller: callerOf(request),
+      client: ctx.client,
       colo: typeof request.cf?.colo === "string" ? request.cf.colo : "",
     };
     recordRequest(env, metric);

@@ -2,7 +2,13 @@ import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { requireBearerToken } from "../src/auth";
 import { DomainError } from "../src/errors";
-import { call, callAnonymous, unique, type ErrorBody } from "./helpers";
+import {
+  call,
+  callAnonymous,
+  callJson,
+  unique,
+  type ErrorBody,
+} from "./helpers";
 
 /**
  * The token the Worker under test expects. Read from the environment rather
@@ -198,5 +204,93 @@ describe("token rotation", () => {
     await expect(
       requireBearerToken(request("the-next-token"), rotating, "admin", "r"),
     ).rejects.toThrow(DomainError);
+  });
+});
+
+describe("per-client tokens", () => {
+  async function createClient(
+    name: string,
+  ): Promise<{ name: string; token: string }> {
+    const response = await callJson("POST", "/admin/clients", { name });
+    expect(response.status).toBe(201);
+    return response.json();
+  }
+
+  it("issues a token that opens the data routes, not the operator ones", async () => {
+    const name = unique("app").toLowerCase().slice(0, 32);
+    const { token } = await createClient(name);
+    expect(token.startsWith(`sdb_${name}_`)).toBe(true);
+    const data = await withAuthorization("/", `Bearer ${token}`);
+    expect(data.status).toBe(200);
+    await data.body?.cancel();
+    const admin = await withAuthorization("/admin/clients", `Bearer ${token}`);
+    expect(admin.status).toBe(401);
+    await admin.body?.cancel();
+  });
+
+  it("lists clients without their tokens", async () => {
+    const name = unique("listed").toLowerCase().slice(0, 32);
+    const { token } = await createClient(name);
+    const response = await call("/admin/clients");
+    const text = await response.text();
+    expect(text).not.toContain(token);
+    const { clients } = JSON.parse(text) as {
+      clients: { name: string; createdAt: number }[];
+    };
+    expect(clients.find((client) => client.name === name)?.createdAt).toEqual(
+      expect.any(Number),
+    );
+  });
+
+  it("refuses a second client of the same name, and bad names", async () => {
+    const name = unique("dup").toLowerCase().slice(0, 32);
+    await createClient(name);
+    const again = await callJson("POST", "/admin/clients", { name });
+    expect(again.status).toBe(409);
+    expect((await again.json<ErrorBody>()).error).toBe("client_exists");
+    for (const bad of ["default", "Upper", "", "x".repeat(33), 7]) {
+      const response = await callJson("POST", "/admin/clients", {
+        name: bad,
+      });
+      expect(response.status, String(bad)).toBe(400);
+      await response.body?.cancel();
+    }
+  });
+
+  it("stops accepting a revoked token", async () => {
+    const name = unique("gone").toLowerCase().slice(0, 32);
+    const { token } = await createClient(name);
+    const revoke = await call(`/admin/clients/${name}`, { method: "DELETE" });
+    expect(revoke.status).toBe(204);
+    // Revoking clears this Worker's cached copy at once; other Workers
+    // follow within about two minutes.
+    const after = await withAuthorization("/", `Bearer ${token}`);
+    expect(after.status).toBe(401);
+    await after.body?.cancel();
+    const twice = await call(`/admin/clients/${name}`, { method: "DELETE" });
+    expect(twice.status).toBe(404);
+    await twice.body?.cancel();
+  });
+
+  it("rejects a forged token for a real client", async () => {
+    const name = unique("real").toLowerCase().slice(0, 32);
+    const { token } = await createClient(name);
+    const forged = `${token.slice(0, -4)}AAAA`;
+    const response = await withAuthorization("/", `Bearer ${forged}`);
+    expect(response.status).toBe(401);
+    await response.body?.cancel();
+  });
+
+  it("names the client in the request's identity", async () => {
+    const name = unique("who").toLowerCase().slice(0, 32);
+    const { token } = await createClient(name);
+    const request = new Request("https://stratadb.test/", {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(await requireBearerToken(request, env, "api", "r")).toBe(name);
+    const shared = new Request("https://stratadb.test/", {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(await requireBearerToken(shared, env, "api", "r")).toBe("default");
   });
 });

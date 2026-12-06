@@ -199,6 +199,25 @@ that both are accepted; move every client (ore's `STRATADB_TOKEN`) to it;
 then change the GitHub environment secret, re-run the Deploy workflow, and
 delete the `_NEXT` secret.
 
+**Per-client tokens.** Each application can instead get a data token of its
+own, created and revoked without a deploy:
+
+```sh
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  "$URL/admin/clients" -d '{"name":"ore"}'      # answers the token, once
+curl -s -H "$AUTH" "$URL/admin/clients"           # names and creation times
+curl -s -X DELETE -H "$AUTH" "$URL/admin/clients/ore"
+```
+
+The token (`sdb_<name>_...`) is shown only in the response that creates
+it; stratadb keeps only its SHA-256 hash. A client token opens exactly what
+`API_TOKEN` opens, never `/admin`. Logs and metrics name the client the
+token belongs to (`client` in the `request` line, `blob8` in the dataset;
+`default` is `API_TOKEN`). A revoked token can keep working for up to about
+two minutes while Workers' cached copies expire. To rotate a client's
+token, create a second client (say `ore-2`), move the application to it,
+then delete the first.
+
 ## Runtime switches
 
 ```sh
@@ -445,8 +464,6 @@ afterwards.
 
 - No tool to put a restored shard into service (see above).
 - No abort for a slot move that has started.
-- One data token and one admin token per environment; no per-client
-  credentials.
 - No safe in-place point-in-time recovery (see above).
 - A snapshot runs inside one alarm invocation; a shard large enough to
   make that exceed the platform's time limit must be split first.
