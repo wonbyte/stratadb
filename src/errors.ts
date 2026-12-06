@@ -25,6 +25,8 @@ export const ERROR_CODES = [
   "idempotency_conflict",
   "precondition_failed",
   "transaction_conflict",
+  "key_locked",
+  "transaction_not_prepared",
   "keys_not_colocated",
   "snapshot_expired",
   "transfer_in_progress",

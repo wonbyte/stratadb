@@ -126,7 +126,8 @@ production`). Useful fields:
 
 To follow a request: filter on `requestId` (it is in every response as
 `x-request-id`). To follow a transfer: filter on `transferId` (the
-`Idempotency-Key` the client sent). Paths are deliberately not logged,
+`Idempotency-Key` the client sent); a multi-slot key-value commit, on
+`txnId` (likewise). Paths are deliberately not logged,
 because they contain keys and account ids.
 
 Messages worth alerting on:
@@ -136,6 +137,7 @@ Messages worth alerting on:
 | `unhandled error`                                    | a bug; has the stack                                          |
 | `rebalance step failed`                              | a slot move is retrying                                       |
 | `transfer recovery attempt failed`                   | a coordinator cannot reach a shard                            |
+| `transaction recovery attempt failed`                | the same, for a multi-slot key-value commit (`txnId`)         |
 | `backup to R2 failed`                                | log shipping or a snapshot failed                             |
 | `backup backlog: change records are not reaching R2` | over 10,000 unshipped records; the shard's storage is filling |
 | `in-doubt resolution failed`                         | a shard could not settle its holds                            |
@@ -310,7 +312,12 @@ about 1,000 requests per second per Durable Object. `GET
 `rebalance step failed`): the Directory keeps retrying on its own. Read the
 error in the log. The usual cause is a shard that cannot be reached; when it
 comes back the move continues. A move in state `live` has not frozen its
-slot yet: the slot still serves while it waits.
+slot yet: the slot still serves while it waits. `slot ... has a
+multi-slot transaction being decided` is not a fault: a slot does not
+freeze while a multi-slot key-value commit holds locks in it, and the next
+try a couple of seconds later goes through. If it repeats for minutes, a
+transaction is stuck: its coordinator logs `transaction recovery attempt
+failed` with the reason. Promotions wait for the same thing.
 
 **Aborting a rebalance** (the target shard is unreachable for good, or
 the rebalance was a mistake):
@@ -675,5 +682,6 @@ on afterwards.
   slots or keys into a live shard, other than re-applying them through the
   API.
 - No safe in-place point-in-time recovery (see above).
-- Multi-key key-value transactions are limited to keys in one slot (one
-  hash tag). Only ledger transfers span shards.
+- A reader of keys in two slots can see one part of a multi-slot commit
+  before the other, for the moment between the parts' commits. A snapshot
+  read (`POST /transactions/read`) stays within one slot.

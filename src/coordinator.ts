@@ -55,6 +55,13 @@ import type {
   TransferTiming,
 } from "./ledger";
 import { errorFields, log } from "./log";
+import {
+  KV_TXNS_MIGRATION,
+  KvTxnEngine,
+  type KvTxnOutcome,
+  type KvTxnRequest,
+} from "./kv-coordinator";
+import type { KvPartRef } from "./kv-txn";
 import { runMigrations, type Migration } from "./migrations";
 import { recordTransfer } from "./observability";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "./retry";
@@ -239,6 +246,11 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
       "DROP TABLE txn",
     ],
   },
+  {
+    version: 4,
+    name: "multi-slot key-value transactions",
+    statements: KV_TXNS_MIGRATION,
+  },
 ];
 
 type TxnRow = {
@@ -337,9 +349,59 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    */
   private alarmAt: number | null = null;
 
+  /** Multi-slot key-value transactions (kv-coordinator.ts). */
+  private readonly kv: KvTxnEngine;
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.kv = new KvTxnEngine(
+      ctx.storage,
+      env,
+      {
+        recoveryDelayMs: RECOVERY_DELAY_MS,
+        maxRecoveryDelayMs: MAX_RECOVERY_DELAY_MS,
+        maxPrepareRecoveryAttempts: MAX_PREPARE_RECOVERY_ATTEMPTS,
+        retentionMs: TXN_RETENTION_MS,
+        nextAttempt,
+      },
+      () => this.armAlarm(),
+    );
+  }
+
+  /** Runs a multi-slot key-value transaction. See kv-coordinator.ts. */
+  async runKv(
+    request: KvTxnRequest,
+    requestId: string,
+  ): Promise<Result<KvTxnOutcome>> {
+    this.ensureSchema();
+    return this.kv.run(request, requestId);
+  }
+
+  /** Answers a shard about a prepared transaction part. Read-only. */
+  resolveKv(ref: KvPartRef): Decision | "unknown" {
+    this.ensureSchema();
+    return this.kv.resolve(ref);
+  }
+
+  /** The stored state of a key-value transaction. For tests. */
+  kvStatus(txnId: string): { state: string; attempt: number } | null {
+    this.ensureSchema();
+    return this.kv.status(txnId);
+  }
+
+  /** One phase of a key-value transaction. For tests. */
+  async advanceKv(txnId: string): Promise<string> {
+    this.ensureSchema();
+    return this.kv.advance(txnId);
+  }
+
+  /** Records a key-value transaction without running it. For tests. */
+  beginKv(request: KvTxnRequest, requestId: string): string {
+    this.ensureSchema();
+    return this.ctx.storage.transactionSync(
+      () => this.kv.begin(request, requestId).state,
+    );
   }
 
   /**
@@ -569,7 +631,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         ALARM_BATCH,
       )
       .toArray();
-    await Promise.all(due.map((row) => this.recover(row.transfer_id, now)));
+    await Promise.all([
+      ...due.map((row) => this.recover(row.transfer_id, now)),
+      ...this.kv
+        .due(now, ALARM_BATCH)
+        .map((txnId) => this.kv.recover(txnId, now)),
+    ]);
     await this.armAlarm();
   }
 
@@ -857,9 +924,17 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * with the writes before it.
    */
   private async armAlarm(): Promise<void> {
-    const next = this.sql
+    this.ensureSchema();
+    const transfers = this.sql
       .exec<{ next: number | null }>("SELECT MIN(due_at) AS next FROM txns")
       .one().next;
+    const kv = this.kv.nextDue();
+    const next =
+      transfers === null
+        ? kv
+        : kv === null
+          ? transfers
+          : Math.min(transfers, kv);
     if (next === null || (this.alarmAt !== null && this.alarmAt <= next)) {
       return;
     }

@@ -335,7 +335,7 @@ export function readKeys(
   return { snapshot: at, items: keys.map((key) => itemAt(sql, key, at)) };
 }
 
-function validateCommit(commit: KvCommit): void {
+export function validateCommit(commit: KvCommit): void {
   if (commit.reads.length > MAX_TXN_READS) {
     throw new DomainError(
       "invalid_request",
@@ -408,7 +408,7 @@ function findReplay(
  * saw. This is the optimistic concurrency check: nothing was locked while
  * the client was thinking, so the price is that a commit can be refused.
  */
-function validateReads(
+export function validateReads(
   sql: SqlStorage,
   reads: readonly KvRead[],
   currentSeq: number,
@@ -426,7 +426,7 @@ function validateReads(
 }
 
 /** Replaces the current version of one key with a new one at `seq`. */
-function writeVersion(
+export function writeVersion(
   sql: SqlStorage,
   slot: number,
   write: KvWrite,
@@ -463,7 +463,11 @@ function writeVersion(
  * same transaction guarantees a reader is told "expired" rather than being
  * handed a view with a hole in it.
  */
-function collectGarbage(sql: SqlStorage, slot: number, now: number): void {
+export function collectGarbage(
+  sql: SqlStorage,
+  slot: number,
+  now: number,
+): void {
   // Oldest first within each key. A deleted key's tombstone and the value
   // before it can expire together; if a batch ended between them, deleting
   // the tombstone first would bring the deleted value back. In this order
@@ -512,6 +516,45 @@ function collectGarbage(sql: SqlStorage, slot: number, now: number): void {
 }
 
 /**
+ * Refuses to touch keys a prepared multi-slot transaction holds (see
+ * kv-txn.ts): a key it will write may be neither read for a commit nor
+ * written, and a key it read may not be written, until it is decided.
+ * Locks of `ownTxn` (the transaction asking) do not count.
+ * @throws DomainError `key_locked`.
+ */
+export function assertUnlocked(
+  sql: SqlStorage,
+  reads: readonly string[],
+  writes: readonly string[],
+  ownTxn: string | null,
+): void {
+  const check = (key: string, writing: boolean): void => {
+    const lock = sql
+      .exec<{ txn_id: string; mode: string }>(
+        `SELECT txn_id, mode FROM kv_locks
+         WHERE key = ? AND txn_id IS NOT ? AND (mode = 'write' OR ?)
+         LIMIT 1`,
+        key,
+        ownTxn,
+        writing ? 1 : 0,
+      )
+      .toArray()[0];
+    if (lock !== undefined) {
+      throw new DomainError(
+        "key_locked",
+        `key ${key} is held by a transaction being committed; retry shortly`,
+      );
+    }
+  };
+  for (const key of writes) {
+    check(key, true);
+  }
+  for (const key of reads) {
+    check(key, false);
+  }
+}
+
+/**
  * Commits a transaction against one slot.
  *
  * MUST be called inside `transactionSync`: the validation, the sequence
@@ -543,6 +586,12 @@ export function commitKeys(
   if (replay !== null) {
     return replay;
   }
+  assertUnlocked(
+    sql,
+    commit.reads.map((read) => read.key),
+    commit.writes.map((write) => write.key),
+    null,
+  );
 
   const meta = readSlotMeta(sql, slot);
   validateReads(sql, commit.reads, meta.seq, onMismatch);

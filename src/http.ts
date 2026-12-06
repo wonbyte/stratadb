@@ -56,6 +56,10 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   idempotency_conflict: 409,
   precondition_failed: 412,
   transaction_conflict: 409,
+  // A multi-slot transaction has the key prepared; it is decided within
+  // moments. The router waits and retries before this reaches a client.
+  key_locked: 503,
+  transaction_not_prepared: 500,
   keys_not_colocated: 422,
   snapshot_expired: 410,
   // Reaches a client only if a transfer is retried while its first attempt

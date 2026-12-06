@@ -10,12 +10,15 @@
  * keys in between, the commit answers 409 and the client starts over.
  * Listing keys that were only READ is what prevents write skew.
  *
- * All keys of one call must share a slot, which a client arranges with a
- * {hash tag} in the key (see partition.ts).
+ * A read must stay in one slot, which a client arranges with a {hash tag}
+ * in the key (see partition.ts). A commit may span slots: then it runs as
+ * a two-phase commit over one part per slot (kv-coordinator.ts), slower
+ * than a commit within one slot but just as atomic and serializable.
  */
 
+import { coordinatorFor } from "./coordinator";
 import { sha256Hex } from "./digest";
-import { DomainError } from "./errors";
+import { DomainError, unwrap, type Result } from "./errors";
 import {
   dispatch,
   jsonResponse,
@@ -25,11 +28,16 @@ import {
 import {
   commonSlot,
   validateClientIdempotencyKey,
+  validateCommit,
   type KvCommit,
   type KvRead,
   type KvWrite,
 } from "./kv";
+import type { KvTxnOutcome, KvTxnPart } from "./kv-coordinator";
+import { slotOf } from "./partition";
 import { callOwner } from "./router";
+import { withRetry } from "./retry";
+import { validateKey } from "./validation";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import { MAX_VALUE_BYTES } from "./validation";
 
@@ -170,6 +178,10 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
     ...commit.writes.map((write) => write.key),
     ...commit.reads.map((read) => read.key),
   ];
+  keys.forEach(validateKey);
+  if (new Set(keys.map(slotOf)).size > 1) {
+    return postMultiSlotCommit(ctx, commit);
+  }
   commonSlot(keys);
   const [routingKey] = keys as [string, ...string[]];
   const outcome = await callOwner(ctx.env, [routingKey], (shard) =>
@@ -178,6 +190,62 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
   return jsonResponse(
     200,
     { snapshot: outcome.snapshot },
+    outcome.replayed ? { [REPLAYED_HEADER]: "true" } : {},
+  );
+}
+
+/**
+ * A commit whose keys span slots: split by slot and run by the coordinator
+ * the transaction id hashes to. Answers 200 with each slot's commit
+ * sequence and each written key's new version.
+ */
+async function postMultiSlotCommit(
+  ctx: RequestContext,
+  commit: KvCommit,
+): Promise<Response> {
+  // Same limits as within one slot, checked before anything is sent.
+  validateCommit(commit);
+  const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
+  const partOf = (key: string) => {
+    const slot = slotOf(key);
+    let part = parts.get(slot);
+    if (part === undefined) {
+      part = { reads: [], writes: [] };
+      parts.set(slot, part);
+    }
+    return part;
+  };
+  for (const read of commit.reads) {
+    partOf(read.key).reads.push(read);
+  }
+  for (const write of commit.writes) {
+    partOf(write.key).writes.push(write);
+  }
+  const split: KvTxnPart[] = [...parts]
+    .sort(([a], [b]) => a - b)
+    .map(([slot, part]) => ({ slot, ...part }));
+  const outcome = unwrap(
+    await withRetry(
+      async (): Promise<Result<KvTxnOutcome>> =>
+        await coordinatorFor(ctx.env, commit.idempotencyKey).runKv(
+          {
+            txnId: commit.idempotencyKey,
+            fingerprint: commit.fingerprint,
+            parts: split,
+          },
+          ctx.requestId,
+        ),
+    ),
+  );
+  const versions = Object.fromEntries(
+    commit.writes.map((write) => [
+      write.key,
+      outcome.sequences[slotOf(write.key)] ?? null,
+    ]),
+  );
+  return jsonResponse(
+    200,
+    { snapshots: outcome.sequences, versions },
     outcome.replayed ? { [REPLAYED_HEADER]: "true" } : {},
   );
 }

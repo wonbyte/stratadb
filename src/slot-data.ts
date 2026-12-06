@@ -558,4 +558,6 @@ export function purgeSlot(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM entries WHERE slot = ?", slot);
   sql.exec("DELETE FROM holds WHERE slot = ?", slot);
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_locks WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_parts WHERE slot = ?", slot);
 }

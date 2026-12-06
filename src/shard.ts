@@ -45,6 +45,7 @@ import {
   readBackupState,
   RESTORE_STATE_MIGRATION_STATEMENTS,
   retriggerStatements,
+  triggerStatements,
   SNAPSHOT_TIME_MIGRATION_STATEMENTS,
   unshippedCount,
   type BackupState,
@@ -95,6 +96,21 @@ import {
   type KvRead,
   type KvSnapshot,
 } from "./kv";
+import {
+  abortKvPart,
+  commitKvPart,
+  deferPart,
+  dueParts,
+  KV_TXN_MIGRATION_STATEMENTS,
+  listParts,
+  nextPartCheck,
+  prepareKvPart,
+  requireNoParts,
+  type KvPart,
+  type KvPartRef,
+  type KvPrepareOutcome,
+  type PreparedPart,
+} from "./kv-txn";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
@@ -218,6 +234,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 13,
     name: "progress of an unfinished snapshot",
     statements: SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 14,
+    name: "multi-slot key-value transactions",
+    statements: [
+      ...KV_TXN_MIGRATION_STATEMENTS,
+      ...triggerStatements("kv_parts"),
+      ...triggerStatements("kv_locks"),
+    ],
   },
 ];
 
@@ -585,6 +610,40 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * Multi-slot key-value transaction, phase one: validate this slot's part
+   * and lock its keys (kv-txn.ts). Arms the in-doubt check, like a hold.
+   */
+  async prepareKvPart(
+    part: KvPart,
+    requestId: string,
+  ): Promise<Result<KvPrepareOutcome>> {
+    const result = capture(() =>
+      this.write(() =>
+        prepareKvPart(this.sql, part, Date.now() + IN_DOUBT_TIMEOUT_MS),
+      ),
+    );
+    this.logPart("prepare", part, requestId, result);
+    await this.scheduleAlarm();
+    return result;
+  }
+
+  /** Phase two: apply the part. Returns its commit sequence. Idempotent. */
+  commitKvPart(ref: KvPartRef, requestId: string): Result<number> {
+    const result = capture(() =>
+      this.write(() => commitKvPart(this.sql, ref, Date.now())),
+    );
+    this.logPart("commit", ref, requestId, result);
+    return result;
+  }
+
+  /** Phase two: drop the part's locks. Idempotent. */
+  abortKvPart(ref: KvPartRef, requestId: string): Result<void> {
+    const result = capture(() => this.write(() => abortKvPart(this.sql, ref)));
+    this.logPart("abort", ref, requestId, result);
+    return result;
+  }
+
+  /**
    * The shard's one alarm does all of its background work, in order:
    *
    *  1. In-doubt resolution. A hold that has waited longer than expected
@@ -609,6 +668,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     try {
       for (const hold of dueHolds(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
         await this.resolveHold(hold);
+      }
+      for (const part of dueParts(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
+        await this.resolvePart(part);
       }
     } catch (error) {
       log("error", "in-doubt resolution failed", errorFields(error));
@@ -885,6 +947,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): Result<Record<number, number>> {
     return capture(() =>
       this.write(() => {
+        for (const slot of slots) {
+          requireNoParts(this.sql, slot);
+        }
         fenceSlots(this.sql, slots, mapVersion);
         return slotSequences(this.sql);
       }),
@@ -1027,6 +1092,41 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     });
   }
 
+  /** Copy: every multi-slot transaction part it restored as prepared. */
+  restoredKvParts(): Result<PreparedPart[]> {
+    return this.onRestoredCopy(() => listParts(this.sql));
+  }
+
+  /** Copy: which of these transaction ids it has a commit record for. */
+  restoredKvCommits(txnIds: readonly string[]): Result<string[]> {
+    return this.onRestoredCopy(() =>
+      txnIds.filter(
+        (txnId) =>
+          this.sql
+            .exec(
+              "SELECT 1 FROM kv_commits WHERE idempotency_key = ? LIMIT 1",
+              txnId,
+            )
+            .toArray().length > 0,
+      ),
+    );
+  }
+
+  /** Copy: commit or abort restored parts, as decided cluster-wide. */
+  settleRestoredKvParts(
+    decisions: readonly { part: KvPartRef; commit: boolean }[],
+  ): Result<void> {
+    return this.onRestoredCopy(() => {
+      for (const { part, commit } of decisions) {
+        if (commit) {
+          commitKvPart(this.sql, part, Date.now());
+        } else {
+          abortKvPart(this.sql, part);
+        }
+      }
+    });
+  }
+
   /**
    * Runs `apply` in one transaction on a finished restored copy, keeping
    * the copy's change log empty like the restore itself does.
@@ -1111,6 +1211,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return capture(() =>
       this.write(() => {
         claimForExport(this.sql, slot, moveId);
+        if (!this.slotIs(slot, "exporting")) {
+          requireNoParts(this.sql, slot);
+        }
         beginExport(this.sql, slot);
       }),
     );
@@ -1313,6 +1416,42 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
   }
 
+  /** Asks the coordinator of one prepared part for its decision. */
+  private async resolvePart(part: PreparedPart): Promise<void> {
+    try {
+      const answer = await withRetry(() =>
+        coordinatorFor(this.env, part.txnId).resolveKv(part),
+      );
+      // Unknown to the coordinator: over and forgotten, never a missed
+      // commit (a commit is only forgotten once every part has applied it).
+      const decision: Decision = answer === "unknown" ? "abort" : answer;
+      const applied = capture(() =>
+        this.write(() => {
+          if (decision === "commit") {
+            commitKvPart(this.sql, part, Date.now());
+          } else if (decision === "abort") {
+            abortKvPart(this.sql, part);
+          } else {
+            requireOwned(this.sql, part.slot);
+            deferPart(this.sql, part, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
+          }
+        }),
+      );
+      log("info", "in-doubt transaction part resolved", {
+        txnId: part.txnId,
+        slot: part.slot,
+        shard: this.ctx.id.name,
+        decision,
+        outcome: applied.ok ? "ok" : applied.error.code,
+      });
+    } catch (error) {
+      log("warn", "in-doubt inquiry failed", {
+        txnId: part.txnId,
+        ...errorFields(error),
+      });
+    }
+  }
+
   private applyDecision(hold: Hold, decision: Decision): void {
     if (decision === "commit") {
       commitLeg(this.sql, holdLeg(hold));
@@ -1369,10 +1508,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   private async scheduleAlarm(): Promise<void> {
     const now = Date.now();
     const holdCheck = nextHoldCheck(this.sql);
+    const partCheck = nextPartCheck(this.sql);
     const candidates = [
       ...(holdCheck === null
         ? []
         : [Math.max(holdCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
+      ...(partCheck === null
+        ? []
+        : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
       // An unfinished snapshot carries on in the next run.
       ...(snapshotInProgress(this.sql) &&
@@ -1394,6 +1537,23 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   private shardName(): string {
     return this.ctx.id.name ?? this.ctx.id.toString();
+  }
+
+  /** Logs one step of a transaction part. Keys are left out. */
+  private logPart(
+    phase: string,
+    part: KvPartRef,
+    requestId: string,
+    result: Result<unknown>,
+  ): void {
+    log("info", `transaction part ${phase}`, {
+      requestId,
+      txnId: part.txnId,
+      slot: part.slot,
+      attempt: part.attempt,
+      shard: this.ctx.id.name,
+      outcome: result.ok ? "ok" : result.error.code,
+    });
   }
 
   /**

@@ -1,0 +1,284 @@
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { coordinatorFor, type Coordinator } from "../src/coordinator";
+import type { ClusterRestoreReport } from "../src/cluster-restore";
+import type { KvTxnRequest } from "../src/kv-coordinator";
+import { slotOf } from "../src/partition";
+import type { Shard } from "../src/shard";
+import { directory, resetCluster, shardStub } from "./cluster";
+import {
+  call,
+  callJson,
+  initialOwner,
+  unique,
+  type ErrorBody,
+} from "./helpers";
+
+beforeEach(async () => {
+  await resetCluster();
+  await directory().getMap();
+});
+
+/** `count` keys with distinct tags, on `count` distinct initial shards. */
+function keysOnDistinctShards(count: number, prefix: string): string[] {
+  const keys: string[] = [];
+  const shards = new Set<string>();
+  for (let index = 0; keys.length < count; index++) {
+    const key = `{${prefix}-${index}}:k`;
+    const owner = initialOwner(key);
+    if (!shards.has(owner)) {
+      shards.add(owner);
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+function commit(body: unknown, id = unique("mtx")): Promise<Response> {
+  return callJson("POST", "/transactions/commit", body, {
+    "idempotency-key": id,
+  });
+}
+
+async function read(key: string): Promise<{ value: string; version: number }> {
+  const response = await call(`/kv/${key}`);
+  expect(response.status, key).toBe(200);
+  return {
+    value: await response.text(),
+    version: Number(response.headers.get("etag")?.replaceAll('"', "")),
+  };
+}
+
+async function put(key: string, value: string): Promise<number> {
+  const response = await call(`/kv/${key}`, { method: "PUT", body: value });
+  expect(response.status, await response.clone().text()).toBeLessThan(300);
+  await response.body?.cancel();
+  return Number(response.headers.get("etag")?.replaceAll('"', ""));
+}
+
+/** A request the coordinator can be driven with step by step. */
+function request(txnId: string, keys: readonly string[]): KvTxnRequest {
+  return {
+    txnId,
+    fingerprint: `fp-${txnId}`,
+    parts: keys
+      .map((key) => ({
+        slot: slotOf(key),
+        reads: [],
+        writes: [{ key, value: `${txnId}:${key}` }],
+      }))
+      .sort((a, b) => a.slot - b.slot),
+  };
+}
+
+function coordinator(txnId: string): DurableObjectStub<Coordinator> {
+  return coordinatorFor(env, txnId);
+}
+
+describe("multi-slot key-value transactions", () => {
+  it("commits keys on different shards atomically, and replays", async () => {
+    const [a, b, c] = keysOnDistinctShards(3, "atom") as [
+      string,
+      string,
+      string,
+    ];
+    const versionB = await put(b, "b0");
+    const id = unique("atom");
+    const body = {
+      reads: [{ key: b, version: versionB }],
+      writes: [
+        { key: a, value: "a1" },
+        { key: b, value: "b1" },
+        { key: c, delete: true },
+      ],
+    };
+    const first = await commit(body, id);
+    expect(first.status, await first.clone().text()).toBe(200);
+    const result = await first.json<{
+      snapshots: Record<string, number>;
+      versions: Record<string, number>;
+    }>();
+    expect(Object.keys(result.snapshots)).toHaveLength(3);
+    expect((await read(a)).value).toBe("a1");
+    const afterB = await read(b);
+    expect(afterB.value).toBe("b1");
+    expect(afterB.version).toBe(result.versions[b]);
+    const gone = await call(`/kv/${c}`);
+    expect(gone.status).toBe(404);
+    await gone.body?.cancel();
+
+    const again = await commit(body, id);
+    expect(again.status).toBe(200);
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    expect(await again.json()).toEqual(result);
+
+    // The same key for a different transaction is refused.
+    const reused = await commit(
+      {
+        writes: [
+          { key: a, value: "x" },
+          { key: c, value: "y" },
+        ],
+      },
+      id,
+    );
+    expect(reused.status).toBe(409);
+    expect((await reused.json<ErrorBody>()).error).toBe("idempotency_conflict");
+  });
+
+  it("writes nothing when one part's read is outdated", async () => {
+    const [a, b] = keysOnDistinctShards(2, "stale") as [string, string];
+    const old = await put(a, "a0");
+    await put(a, "a-newer");
+    await put(b, "b0");
+    const response = await commit({
+      reads: [{ key: a, version: old }],
+      writes: [
+        { key: a, value: "a1" },
+        { key: b, value: "b1" },
+      ],
+    });
+    expect(response.status).toBe(409);
+    expect((await response.json<ErrorBody>()).error).toBe(
+      "transaction_conflict",
+    );
+    expect((await read(a)).value).toBe("a-newer");
+    expect((await read(b)).value).toBe("b0");
+    // Nothing stays locked: both keys take writes at once.
+    await put(a, "free");
+    await put(b, "free");
+  });
+
+  it("locks the keys of a prepared transaction until it is decided", async () => {
+    const [a, b] = keysOnDistinctShards(2, "lock") as [string, string];
+    const txnId = unique("lock");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    // One phase: both parts prepared, decision "commit", not yet delivered.
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+
+    // A single-slot write to a locked key is refused (the Worker waits and
+    // retries this; called directly, the refusal shows).
+    const blocked = await shardStub(initialOwner(a)).commitKeys(
+      {
+        reads: [],
+        writes: [{ key: a, value: "intruder" }],
+        idempotencyKey: unique("w"),
+        fingerprint: "f",
+      },
+      "r",
+    );
+    expect(blocked.ok ? "ok" : blocked.error.code).toBe("key_locked");
+
+    // An overlapping multi-slot transaction is refused outright.
+    const [other] = keysOnDistinctShards(1, "lock-other");
+    const overlapping = await commit({
+      writes: [
+        { key: b, value: "overlap" },
+        { key: other, value: "x" },
+      ],
+    });
+    expect(overlapping.status).toBe(409);
+    expect((await overlapping.json<ErrorBody>()).error).toBe(
+      "transaction_conflict",
+    );
+
+    // The slot cannot freeze for a move meanwhile.
+    const freeze = await shardStub(initialOwner(a)).beginSlotExport(
+      slotOf(a),
+      "move-x",
+    );
+    expect(freeze.ok ? "ok" : freeze.error.code).toBe("slot_state_conflict");
+
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+    await put(a, "after");
+    expect((await read(a)).value).toBe("after");
+  });
+
+  it("is finished by the coordinator's alarm when the caller goes away", async () => {
+    const [a, b] = keysOnDistinctShards(2, "alarm") as [string, string];
+    const txnId = unique("alarm");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    await runInDurableObject(stub, async (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET due_at = 0 WHERE txn_id = ?",
+        txnId,
+      );
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    expect((await stub.kvStatus(txnId))?.state).toBe("committed");
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+  });
+
+  it("lets a shard settle a part it was never told about", async () => {
+    const [a, b] = keysOnDistinctShards(2, "doubt") as [string, string];
+    const txnId = unique("doubt");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    // The coordinator stops here. a's shard asks about its part.
+    const owner = shardStub(initialOwner(a));
+    await runInDurableObject(owner, (_instance: Shard, state) => {
+      state.storage.sql.exec("UPDATE kv_parts SET check_at = 0");
+    });
+    await runDurableObjectAlarm(owner);
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    // b's part is still locked until the coordinator delivers the commit.
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+  });
+
+  it("is settled by a cluster restore that cuts through it", async () => {
+    const [a, b] = keysOnDistinctShards(2, "cut") as [string, string];
+    await put(a, "a0");
+    await put(b, "b0");
+    const txnId = unique("cut");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    // Committed on a's shard only, when the restore point falls.
+    const parts = request(txnId, [a, b]).parts;
+    const partA = parts.find((part) => part.slot === slotOf(a));
+    const attempt = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    const committedA = await shardStub(initialOwner(a)).commitKvPart(
+      { txnId, attempt, slot: partA?.slot ?? -1 },
+      "r",
+    );
+    expect(committedA.ok).toBe(true);
+    for (const name of ["shard-0", "shard-1", "shard-2", "shard-3"]) {
+      await shardStub(name).flushLog();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const time = Date.now();
+
+    const response = await callJson("POST", "/admin/cluster-restore", {
+      suffix: "kv",
+      time,
+    });
+    const report = await response.json<ClusterRestoreReport>();
+    expect(response.status, JSON.stringify(report)).toBe(200);
+    expect(report.kvParts).toEqual({ committed: 1, aborted: 0 });
+    expect(report.consistent).toBe(true);
+    // The live cluster still has b's part prepared: promotion would strand
+    // it, so it waits (503, resumable) until the transaction is decided.
+    const early = await callJson("POST", "/admin/cluster-restore/promote", {
+      suffix: "kv",
+    });
+    expect(early.status, await early.clone().text()).toBe(503);
+    await early.body?.cancel();
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+    const promoted = await callJson("POST", "/admin/cluster-restore/promote", {
+      suffix: "kv",
+    });
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+  });
+});

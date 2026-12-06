@@ -309,11 +309,24 @@ per-slot commit sequence. That one design gives several features:
 | Read-your-writes       | Responses carry the snapshot they saw; clients send it back as a minimum           |
 | Immutable cache keys   | `(key, version)` never changes meaning, so it can be cached forever                |
 
-Transactions are **optimistic and serializable within a slot**. The client
-lists every key it read with the version it saw (`null` for "absent"). The
-shard re-checks them inside a single SQLite transaction and either applies
-all writes or answers `409`. Listing reads, not only writes, prevents
-write skew.
+Transactions are **optimistic and serializable**. The client lists every
+key it read with the version it saw (`null` for "absent"). Within one slot
+the shard re-checks them inside a single SQLite transaction and either
+applies all writes or answers `409`. Listing reads, not only writes,
+prevents write skew.
+
+A commit whose keys span slots runs as a **two-phase commit**, on the same
+pooled coordinators as cross-shard transfers. Each slot's shard validates
+its part and locks the keys it read or writes. Once every part is
+prepared, the coordinator decides, and each part applies its writes at its
+slot's next sequence. While a part is prepared, a single-key write to one
+of its keys waits a moment (the Worker retries it), an overlapping
+multi-slot commit is refused with `409`, and the slot does not freeze for
+a move. Validating under locks held until the decision keeps it
+serializable with every other commit. One thing it does not give: a reader
+that reads keys of two slots one after the other can see one part
+committed and the other not yet, for the moment between the parts'
+commits.
 
 ### The cached read path
 
@@ -604,10 +617,17 @@ writes nothing. List everything the transaction read, not only what it
 writes: that is what prevents write skew. Commits require an
 `Idempotency-Key` header and are replayed like transfers.
 
-All keys of one read or commit must share a **slot**. Put a hash tag in the
-key to guarantee that: keys with the same `{tag}`, such as
-`{order:42}:header` and `{order:42}:lines`, always live together (422
-otherwise). At most 64 keys read and 16 written per call.
+All keys of one **read** must share a **slot**. Put a hash tag in the key
+to guarantee that: keys with the same `{tag}`, such as `{order:42}:header`
+and `{order:42}:lines`, always live together (422 otherwise). At most 64
+keys read and 16 written per call.
+
+A **commit** may span slots. It answers `{ "snapshots": { "<slot>": n },
+"versions": { "<key>": n } }`, each written key's new version, instead of
+one `snapshot`. It costs a two-phase commit (about as much as a cross-shard
+transfer), so keep keys that change together under one tag when you can.
+It answers `503` with `Retry-After` when its outcome is unknown; retry
+with the same `Idempotency-Key`.
 
 ### Ledger
 

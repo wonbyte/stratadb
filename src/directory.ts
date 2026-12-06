@@ -850,7 +850,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       }
       promotion = planned.value;
     }
-    return { ok: true, value: await this.runPromotion(promotion) };
+    return this.runPromotion(promotion);
   }
 
   /**
@@ -908,11 +908,17 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       }
       promotion = planned.value;
     }
-    return { ok: true, value: await this.runPromotion(promotion) };
+    return this.runPromotion(promotion);
   }
 
-  /** Runs a planned promotion to the end; on failure the alarm carries on. */
-  private async runPromotion(promotion: Promotion): Promise<PromotionReport> {
+  /**
+   * Runs a planned promotion to the end. When a step fails (a shard cannot
+   * be reached, or a slot is waiting for a transaction to be decided), the
+   * alarm carries on and the caller is told to send the request again.
+   */
+  private async runPromotion(
+    promotion: Promotion,
+  ): Promise<Result<PromotionReport>> {
     try {
       for (
         let step: Promotion | null = promotion;
@@ -923,16 +929,29 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       }
     } catch (error) {
       await this.ctx.storage.setAlarm(Date.now() + ALARM_RETRY_DELAY_MS);
-      throw error;
+      log("warn", "promotion step failed; the alarm carries on", {
+        promotionId: promotion.id,
+        ...errorFields(error),
+      });
+      return {
+        ok: false,
+        error: {
+          code: "unavailable",
+          reason: `the promotion is under way but a step failed (${error instanceof Error ? error.message : String(error)}); the Directory keeps trying, and sending the request again resumes it`,
+        },
+      };
     }
     // Best effort, like every publish: Workers also learn the new map from
     // the sources' stale_map answers.
     await this.publishOpportunistically();
     return {
-      copy: promotion.copy,
-      source: promotion.source,
-      slots: promotion.slots.length,
-      mapVersion: promotion.version,
+      ok: true,
+      value: {
+        copy: promotion.copy,
+        source: promotion.source,
+        slots: promotion.slots.length,
+        mapVersion: promotion.version,
+      },
     };
   }
 

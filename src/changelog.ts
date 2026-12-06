@@ -119,7 +119,23 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
     ],
     primaryKey: ["account_id", "transfer_id"],
   },
+  {
+    name: "kv_parts",
+    columns: ["txn_id", "slot", "attempt", "fingerprint", "check_at"],
+    primaryKey: ["txn_id", "slot"],
+  },
+  {
+    name: "kv_locks",
+    columns: ["key", "txn_id", "slot", "mode", "value"],
+    primaryKey: ["key", "txn_id"],
+  },
 ];
+
+/** Logged tables created after shard migration 5, by later migrations. */
+const TABLES_AFTER_MIGRATION_5: ReadonlySet<string> = new Set([
+  "kv_parts",
+  "kv_locks",
+]);
 
 /**
  * The columns of `holds` when shard migration 5 first created its triggers,
@@ -146,13 +162,14 @@ const KV_COMMITS_COLUMNS_AT_MIGRATION_5: readonly string[] = [
 ];
 
 /** LOGGED_TABLES exactly as shard migration 5 saw it. */
-const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.map(
-  (spec) =>
-    spec.name === "holds"
-      ? { ...spec, columns: HOLDS_COLUMNS_AT_MIGRATION_5 }
-      : spec.name === "kv_commits"
-        ? { ...spec, columns: KV_COMMITS_COLUMNS_AT_MIGRATION_5 }
-        : spec,
+const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.filter(
+  (spec) => !TABLES_AFTER_MIGRATION_5.has(spec.name),
+).map((spec) =>
+  spec.name === "holds"
+    ? { ...spec, columns: HOLDS_COLUMNS_AT_MIGRATION_5 }
+    : spec.name === "kv_commits"
+      ? { ...spec, columns: KV_COMMITS_COLUMNS_AT_MIGRATION_5 }
+      : spec,
 );
 
 /** A value SQLite can hand back for the column types this schema uses. */
@@ -230,6 +247,11 @@ export const CHANGELOG_MIGRATION_STATEMENTS: Migration["statements"] = [
  * explicitly, so without this the new column would be missing from every
  * logged row image, and from every backup.
  */
+/** The triggers of a logged table, for the migration that creates it. */
+export function triggerStatements(table: string): string[] {
+  return triggersFor(specOf(table));
+}
+
 export function retriggerStatements(table: string): string[] {
   const spec = specOf(table);
   return [

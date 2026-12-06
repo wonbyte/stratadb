@@ -1,0 +1,407 @@
+/**
+ * The participant side of multi-slot key-value transactions: what one shard
+ * does for the part of a transaction that falls in one of its slots.
+ *
+ * A transaction whose keys span slots cannot be one SQLite transaction. A
+ * Coordinator (coordinator.ts) splits it by slot, asks each slot's shard to
+ * PREPARE its part, decides, and tells each to COMMIT or ABORT, exactly as
+ * it does for the two legs of a transfer (holds.ts).
+ *
+ *   prepare  check the part's reads are still at the versions the client
+ *            saw, then LOCK every key it read or writes, storing the writes
+ *            with the locks. Answering "prepared" is a promise: until the
+ *            decision, no one else may write a key this part read, nor read
+ *            for a commit or write a key it writes (kv.ts assertUnlocked),
+ *            so the reads stay valid and the writes can always be applied.
+ *   commit   apply the writes at the slot's next commit sequence, record
+ *            the transaction id as an idempotency record, drop the locks.
+ *   abort    drop the locks.
+ *
+ * Validating under locks that are held until the decision makes the whole
+ * transaction serializable with every other commit. Two transactions that
+ * overlap conflict at prepare and one of them is refused
+ * (`transaction_conflict`); a single-key write to a locked key waits.
+ *
+ * Every message is idempotent, and every row carries the transaction's
+ * attempt, as with holds. Parts and locks are data (logged and backed up),
+ * so a restored shard knows what it had prepared. A slot does not freeze
+ * for a move, and is not fenced for a promotion, while it has a prepared
+ * part: parts never travel between shards.
+ *
+ * Every function is synchronous and runs inside `transactionSync`.
+ */
+
+import { DomainError } from "./errors";
+import {
+  assertUnlocked,
+  CLIENT_KEY_RETENTION_MS,
+  collectGarbage,
+  readSlotMeta,
+  validateReads,
+  writeSlotMeta,
+  writeVersion,
+  type KvRead,
+  type KvWrite,
+} from "./kv";
+import type { Migration } from "./migrations";
+import { slotOf } from "./partition";
+import { requireOwned } from "./slots";
+
+/** The part of a multi-slot transaction that falls in one slot. */
+export interface KvPart {
+  /** The transaction's id: the client's Idempotency-Key. */
+  readonly txnId: string;
+  /** Which attempt of the transaction (see coordinator.ts). */
+  readonly attempt: number;
+  readonly slot: number;
+  readonly reads: readonly KvRead[];
+  readonly writes: readonly KvWrite[];
+  /** A digest of the whole transaction, to detect a reused id. */
+  readonly fingerprint: string;
+}
+
+/** Identifies one prepared part. */
+export interface KvPartRef {
+  readonly txnId: string;
+  readonly attempt: number;
+  readonly slot: number;
+}
+
+/** A prepared part as stored: what an in-doubt check needs. */
+export interface PreparedPart extends KvPartRef {
+  readonly checkAt: number;
+}
+
+/** How a prepare ended. "applied": committed already (a retry). */
+export type KvPrepareOutcome = "prepared" | "applied";
+
+/** Schema of prepared parts and their locks. Both are logged tables. */
+export const KV_TXN_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE TABLE kv_parts (
+     txn_id TEXT NOT NULL,
+     slot INTEGER NOT NULL,
+     attempt INTEGER NOT NULL,
+     fingerprint TEXT NOT NULL,
+     check_at INTEGER NOT NULL,
+     PRIMARY KEY (txn_id, slot)
+   ) WITHOUT ROWID`,
+  "CREATE INDEX kv_parts_by_check ON kv_parts (check_at)",
+  "CREATE INDEX kv_parts_by_slot ON kv_parts (slot)",
+  // mode 'write' also covers a key that was read: its version was checked
+  // at prepare. `value` is the value to write (NULL deletes); always NULL
+  // for 'read'.
+  `CREATE TABLE kv_locks (
+     key TEXT NOT NULL,
+     txn_id TEXT NOT NULL,
+     slot INTEGER NOT NULL,
+     mode TEXT NOT NULL CHECK (mode IN ('read', 'write')),
+     value TEXT,
+     PRIMARY KEY (key, txn_id)
+   ) WITHOUT ROWID`,
+  "CREATE INDEX kv_locks_by_txn ON kv_locks (txn_id, slot)",
+  "CREATE INDEX kv_locks_by_slot ON kv_locks (slot)",
+];
+
+type PartRow = {
+  txn_id: string;
+  slot: number;
+  attempt: number;
+  check_at: number;
+};
+
+function toPart(row: PartRow): PreparedPart {
+  return {
+    txnId: row.txn_id,
+    slot: row.slot,
+    attempt: row.attempt,
+    checkAt: row.check_at,
+  };
+}
+
+function findPart(
+  sql: SqlStorage,
+  txnId: string,
+  slot: number,
+): (PreparedPart & { fingerprint: string }) | null {
+  const row = sql
+    .exec<PartRow & { fingerprint: string }>(
+      `SELECT txn_id, slot, attempt, check_at, fingerprint FROM kv_parts
+       WHERE txn_id = ? AND slot = ?`,
+      txnId,
+      slot,
+    )
+    .toArray()[0];
+  return row === undefined
+    ? null
+    : { ...toPart(row), fingerprint: row.fingerprint };
+}
+
+/** The idempotency record of a committed part, if any. */
+function findCommitted(
+  sql: SqlStorage,
+  txnId: string,
+  slot: number,
+): { seq: number; fingerprint: string } | null {
+  return (
+    sql
+      .exec<{ seq: number; fingerprint: string }>(
+        `SELECT seq, fingerprint FROM kv_commits
+         WHERE slot = ? AND idempotency_key = ?`,
+        slot,
+        txnId,
+      )
+      .toArray()[0] ?? null
+  );
+}
+
+function dropPart(sql: SqlStorage, txnId: string, slot: number): void {
+  sql.exec("DELETE FROM kv_locks WHERE txn_id = ? AND slot = ?", txnId, slot);
+  sql.exec("DELETE FROM kv_parts WHERE txn_id = ? AND slot = ?", txnId, slot);
+}
+
+/**
+ * Phase one: validate and lock. Idempotent.
+ * @throws DomainError `invalid_request` (keys outside the part's slot),
+ *   `stale_map` / `slot_migrating` (not this shard's slot),
+ *   `idempotency_conflict`, `transaction_conflict` (a read is outdated, or
+ *   a key is locked by another transaction).
+ */
+export function prepareKvPart(
+  sql: SqlStorage,
+  part: KvPart,
+  checkAt: number,
+): KvPrepareOutcome {
+  const keys = [
+    ...part.reads.map((read) => read.key),
+    ...part.writes.map((write) => write.key),
+  ];
+  if (keys.some((key) => slotOf(key) !== part.slot)) {
+    throw new DomainError(
+      "invalid_request",
+      `a key of this part is not in slot ${part.slot}`,
+    );
+  }
+  requireOwned(sql, part.slot);
+  const committed = findCommitted(sql, part.txnId, part.slot);
+  if (committed !== null) {
+    if (committed.fingerprint !== part.fingerprint) {
+      throw new DomainError(
+        "idempotency_conflict",
+        `idempotency key ${part.txnId} was already used for a different transaction`,
+      );
+    }
+    return "applied";
+  }
+  const existing = findPart(sql, part.txnId, part.slot);
+  if (existing !== null) {
+    if (existing.attempt === part.attempt) {
+      return "prepared";
+    }
+    if (existing.attempt > part.attempt) {
+      throw new DomainError(
+        "transaction_conflict",
+        `attempt ${part.attempt} of transaction ${part.txnId} is superseded`,
+      );
+    }
+    // Left by an earlier attempt, which was aborted: not this one's.
+    dropPart(sql, part.txnId, part.slot);
+  }
+  try {
+    assertUnlocked(
+      sql,
+      part.reads.map((read) => read.key),
+      part.writes.map((write) => write.key),
+      part.txnId,
+    );
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "key_locked") {
+      // Two transactions overlap: refuse this one rather than wait, so
+      // that two coordinators can never wait on each other.
+      throw new DomainError("transaction_conflict", error.message);
+    }
+    throw error;
+  }
+  validateReads(
+    sql,
+    part.reads,
+    readSlotMeta(sql, part.slot).seq,
+    "transaction_conflict",
+  );
+  sql.exec(
+    `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    part.txnId,
+    part.slot,
+    part.attempt,
+    part.fingerprint,
+    checkAt,
+  );
+  const written = new Set(part.writes.map((write) => write.key));
+  for (const write of part.writes) {
+    sql.exec(
+      `INSERT INTO kv_locks (key, txn_id, slot, mode, value)
+       VALUES (?, ?, ?, 'write', ?)`,
+      write.key,
+      part.txnId,
+      part.slot,
+      write.value,
+    );
+  }
+  for (const read of part.reads) {
+    if (!written.has(read.key)) {
+      sql.exec(
+        `INSERT OR IGNORE INTO kv_locks (key, txn_id, slot, mode, value)
+         VALUES (?, ?, ?, 'read', NULL)`,
+        read.key,
+        part.txnId,
+        part.slot,
+      );
+    }
+  }
+  return "prepared";
+}
+
+/**
+ * Phase two, commit: apply the part's writes as one commit of the slot.
+ * Idempotent: a part already committed answers with its commit sequence.
+ * @returns the slot sequence of the commit (the version of each key).
+ * @throws DomainError `transaction_not_prepared` when this exact part is
+ *   neither prepared nor committed (the coordinator only commits parts it
+ *   saw prepared, so this is a bug, surfaced instead of ignored).
+ */
+export function commitKvPart(
+  sql: SqlStorage,
+  ref: KvPartRef,
+  now: number,
+): number {
+  const committed = findCommitted(sql, ref.txnId, ref.slot);
+  if (committed !== null) {
+    return committed.seq;
+  }
+  const part = findPart(sql, ref.txnId, ref.slot);
+  if (part === null || part.attempt !== ref.attempt) {
+    throw new DomainError(
+      "transaction_not_prepared",
+      `transaction ${ref.txnId} has no prepared part in slot ${ref.slot}`,
+    );
+  }
+  requireOwned(sql, ref.slot);
+  const writes = sql
+    .exec<{ key: string; value: string | null }>(
+      `SELECT key, value FROM kv_locks
+       WHERE txn_id = ? AND slot = ? AND mode = 'write'`,
+      ref.txnId,
+      ref.slot,
+    )
+    .toArray();
+  const meta = readSlotMeta(sql, ref.slot);
+  // A part that only read writes nothing and takes no new sequence: its
+  // record names the sequence its reads were valid at.
+  const seq = writes.length === 0 ? meta.seq : meta.seq + 1;
+  if (seq !== meta.seq) {
+    writeSlotMeta(sql, ref.slot, { ...meta, seq });
+  }
+  for (const write of writes) {
+    writeVersion(sql, ref.slot, write, seq, now);
+  }
+  sql.exec(
+    `INSERT INTO kv_commits
+       (slot, idempotency_key, fingerprint, seq, expires_at, existed)
+     VALUES (?, ?, ?, ?, ?, NULL)`,
+    ref.slot,
+    ref.txnId,
+    part.fingerprint,
+    seq,
+    now + CLIENT_KEY_RETENTION_MS,
+  );
+  dropPart(sql, ref.txnId, ref.slot);
+  collectGarbage(sql, ref.slot, now);
+  return seq;
+}
+
+/**
+ * Phase two, abort: drop the part's locks, if it is this attempt's.
+ * Idempotent; a no-op when there is no such part.
+ */
+export function abortKvPart(sql: SqlStorage, ref: KvPartRef): void {
+  const part = findPart(sql, ref.txnId, ref.slot);
+  if (part !== null && part.attempt === ref.attempt) {
+    dropPart(sql, ref.txnId, ref.slot);
+  }
+}
+
+/** Every prepared part, oldest check first. For restored copies. */
+export function listParts(sql: SqlStorage): PreparedPart[] {
+  return sql
+    .exec<PartRow>(
+      "SELECT txn_id, slot, attempt, check_at FROM kv_parts ORDER BY check_at",
+    )
+    .toArray()
+    .map(toPart);
+}
+
+/** Up to `limit` parts in owned slots whose check time has passed. */
+export function dueParts(
+  sql: SqlStorage,
+  now: number,
+  limit: number,
+): PreparedPart[] {
+  return sql
+    .exec<PartRow>(
+      `SELECT txn_id, slot, attempt, check_at FROM kv_parts
+       WHERE check_at <= ?
+         AND slot IN (SELECT slot FROM slots WHERE state = 'owned')
+       ORDER BY check_at LIMIT ?`,
+      now,
+      limit,
+    )
+    .toArray()
+    .map(toPart);
+}
+
+/** Pushes back a part's next in-doubt check. */
+export function deferPart(
+  sql: SqlStorage,
+  ref: KvPartRef,
+  checkAt: number,
+): void {
+  sql.exec(
+    "UPDATE kv_parts SET check_at = ? WHERE txn_id = ? AND slot = ? AND attempt = ?",
+    checkAt,
+    ref.txnId,
+    ref.slot,
+    ref.attempt,
+  );
+}
+
+/** The earliest check time of any part in an owned slot, or null. */
+export function nextPartCheck(sql: SqlStorage): number | null {
+  return (
+    sql
+      .exec<{ at: number | null }>(
+        `SELECT MIN(check_at) AS at FROM kv_parts
+         WHERE slot IN (SELECT slot FROM slots WHERE state = 'owned')`,
+      )
+      .toArray()[0]?.at ?? null
+  );
+}
+
+/**
+ * Refuses to freeze or fence a slot that has prepared parts: they would be
+ * stranded on a shard that no longer owns the slot.
+ * @throws DomainError `slot_state_conflict`.
+ */
+export function requireNoParts(sql: SqlStorage, slot: number): void {
+  const row = sql
+    .exec<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM kv_parts WHERE slot = ?",
+      slot,
+    )
+    .toArray()[0];
+  if ((row?.n ?? 0) > 0) {
+    throw new DomainError(
+      "slot_state_conflict",
+      `slot ${slot} has a multi-slot transaction being decided; retrying shortly`,
+    );
+  }
+}

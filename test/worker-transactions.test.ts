@@ -337,7 +337,7 @@ describe("POST /transactions/read and /transactions/commit", () => {
     expect((await response.json<KvSnapshot>()).items).toHaveLength(64);
   });
 
-  it("answers 422 when the keys do not share a slot", async () => {
+  it("commits across slots, but reads only within one", async () => {
     // Different tags: virtually certain to be different slots; checked.
     const a = "{skew-a}:k";
     const b = "{skew-b}:k";
@@ -349,8 +349,8 @@ describe("POST /transactions/read and /transactions/commit", () => {
         { key: b, value: "2" },
       ],
     });
-    expect(write.status).toBe(422);
-    expect(await errorCode(write)).toBe("keys_not_colocated");
+    expect(write.status).toBe(200);
+    await write.body?.cancel();
 
     const read = await callJson("POST", "/transactions/read", { keys: [a, b] });
     expect(read.status).toBe(422);

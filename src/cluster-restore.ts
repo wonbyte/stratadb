@@ -23,6 +23,9 @@
  *               there before the cut, so it was decided "commit"), and
  *               aborted otherwise (neither leg committed before the cut:
  *               dropping both holds leaves the transfer wholly undone).
+ *               Prepared parts of multi-slot key-value transactions are
+ *               settled the same way: committed when some part of the
+ *               transaction has a commit record in any copy.
  *   4. audit    balances must sum to zero, no hold may remain, and every
  *               transfer must have both legs. A transfer committed on one
  *               copy and absent from the other (possible only if the two
@@ -43,6 +46,7 @@ import {
 } from "./directory";
 import { DomainError, unwrap, type Result } from "./errors";
 import type { Hold, TransferLeg } from "./holds";
+import type { KvPartRef, PreparedPart } from "./kv-txn";
 import type { LedgerAudit } from "./ledger";
 import { log } from "./log";
 import { slotOf, SLOT_COUNT } from "./partition";
@@ -83,6 +87,8 @@ export interface ClusterRestoreReport extends CopiesAudit {
   readonly copies: readonly RestoredCopy[];
   /** Restored holds committed and aborted to make the cut consistent. */
   readonly holds: { readonly committed: number; readonly aborted: number };
+  /** Prepared multi-slot key-value transaction parts, likewise. */
+  readonly kvParts: { readonly committed: number; readonly aborted: number };
 }
 
 /** Most unpaired transfers listed in a report. */
@@ -285,6 +291,10 @@ export async function restoreCluster(
     (sum, holds) => sum + holds.length,
     0,
   );
+  const kvParts = await settleKvParts(
+    env,
+    pairs.map(({ copy }) => copy),
+  );
 
   // 4. Audit.
   const audit = await auditCopies(
@@ -301,6 +311,7 @@ export async function restoreCluster(
       slots: held.get(copy)?.length ?? 0,
     })),
     holds: { committed: committed.size, aborted: holdCount - committed.size },
+    kvParts,
     ...audit,
   };
   log(report.consistent ? "info" : "error", "cluster restored", {
@@ -314,6 +325,74 @@ export async function restoreCluster(
     consistent: report.consistent,
   });
   return report;
+}
+
+/**
+ * Settles the prepared parts of multi-slot key-value transactions the
+ * copies restored: a part is committed when any copy has a commit record
+ * for its transaction (some part had committed before the cut, so the
+ * transaction was decided "commit"), and aborted otherwise.
+ */
+async function settleKvParts(
+  env: Cloudflare.Env,
+  copies: readonly string[],
+): Promise<{ committed: number; aborted: number }> {
+  const partsByCopy = new Map<string, PreparedPart[]>();
+  for (const copy of copies) {
+    partsByCopy.set(
+      copy,
+      unwrap(
+        await withRetry(
+          async (): Promise<Result<PreparedPart[]>> =>
+            await shard(env, copy).restoredKvParts(),
+        ),
+      ),
+    );
+  }
+  const txnIds = [
+    ...new Set([...partsByCopy.values()].flat().map((part) => part.txnId)),
+  ];
+  if (txnIds.length === 0) {
+    return { committed: 0, aborted: 0 };
+  }
+  const decided = new Set<string>();
+  for (const copy of copies) {
+    const found = unwrap(
+      await withRetry(
+        async (): Promise<Result<string[]>> =>
+          await shard(env, copy).restoredKvCommits(txnIds),
+      ),
+    );
+    found.forEach((txnId) => decided.add(txnId));
+  }
+  let committed = 0;
+  let aborted = 0;
+  for (const [copy, parts] of partsByCopy) {
+    if (parts.length === 0) {
+      continue;
+    }
+    const decisions = parts.map((part) => {
+      const commit = decided.has(part.txnId);
+      if (commit) {
+        committed += 1;
+      } else {
+        aborted += 1;
+      }
+      const ref: KvPartRef = {
+        txnId: part.txnId,
+        attempt: part.attempt,
+        slot: part.slot,
+      };
+      return { part: ref, commit };
+    });
+    unwrap(
+      await withRetry(
+        async (): Promise<Result<void>> =>
+          await shard(env, copy).settleRestoredKvParts(decisions),
+      ),
+    );
+  }
+  return { committed, aborted };
 }
 
 /** Checks restored copies as one ledger. Read-only. */

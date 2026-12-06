@@ -251,6 +251,15 @@ export async function callSharedOwner<T>(
     if (result.ok) {
       return result.value;
     }
+    if (result.error.code === "key_locked") {
+      // A multi-slot transaction holds the key for a moment. The refused
+      // call changed nothing, so it is simply sent again after a pause.
+      if (attempt === MAX_ROUTING_ATTEMPTS) {
+        throw new DomainError(result.error.code, result.error.reason);
+      }
+      await sleep(backoffDelayMs(attempt, DEFAULT_RETRY_POLICY));
+      continue;
+    }
     if (result.error.code === "slot_migrating") {
       // The slot is frozen while it moves. Wait, then ask the Directory
       // if this map did not come from it. If it did, ask once more, before
