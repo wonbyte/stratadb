@@ -539,7 +539,5 @@ on afterwards.
   API.
 - No abort for a slot move that has started.
 - No safe in-place point-in-time recovery (see above).
-- A snapshot runs inside one alarm invocation; a shard large enough to
-  make that exceed the platform's time limit must be split first.
 - Multi-key key-value transactions are limited to keys in one slot (one
   hash tag). Only ledger transfers span shards.

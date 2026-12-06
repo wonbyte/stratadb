@@ -65,6 +65,7 @@ import {
   type ChangeRecord,
   type ColumnValue,
   type TableRow,
+  type TableSpec,
 } from "./changelog";
 import { DomainError } from "./errors";
 
@@ -208,40 +209,148 @@ export async function shipLog(
 }
 
 /**
- * Writes a complete snapshot of the shard to R2. See the module comment
- * for why it is fuzzy and how the log makes it exact.
+ * Where an unfinished snapshot stands, so that the next run carries on
+ * from there: one row, present only while a snapshot is under way. Not a
+ * logged table: it describes the backup, it is not data.
+ */
+export const SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS: readonly string[] = [
+  `CREATE TABLE snapshot_progress (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     snapshot_id TEXT NOT NULL,
+     start_lsn INTEGER NOT NULL,
+     table_index INTEGER NOT NULL,
+     after TEXT,
+     parts INTEGER NOT NULL,
+     rows INTEGER NOT NULL
+   )`,
+];
+
+interface SnapshotProgress {
+  readonly id: string;
+  readonly startLsn: number;
+  /** Index into LOGGED_TABLES of the table being copied. */
+  readonly table: number;
+  /** The primary key of the last row copied from that table, or null. */
+  readonly after: readonly ColumnValue[] | null;
+  readonly parts: number;
+  readonly rows: number;
+}
+
+function readProgress(sql: SqlStorage): SnapshotProgress | null {
+  const row = sql
+    .exec<{
+      snapshot_id: string;
+      start_lsn: number;
+      table_index: number;
+      after: string | null;
+      parts: number;
+      rows: number;
+    }>(
+      `SELECT snapshot_id, start_lsn, table_index, after, parts, rows
+       FROM snapshot_progress`,
+    )
+    .toArray()[0];
+  return row === undefined
+    ? null
+    : {
+        id: row.snapshot_id,
+        startLsn: row.start_lsn,
+        table: row.table_index,
+        // Written only below, from a primary key's values.
+        after:
+          row.after === null ? null : (JSON.parse(row.after) as ColumnValue[]),
+        parts: row.parts,
+        rows: row.rows,
+      };
+}
+
+function writeProgress(sql: SqlStorage, progress: SnapshotProgress): void {
+  sql.exec(
+    `INSERT OR REPLACE INTO snapshot_progress
+       (id, snapshot_id, start_lsn, table_index, after, parts, rows)
+     VALUES (1, ?, ?, ?, ?, ?, ?)`,
+    progress.id,
+    progress.startLsn,
+    progress.table,
+    progress.after === null ? null : JSON.stringify(progress.after),
+    progress.parts,
+    progress.rows,
+  );
+}
+
+/** True while a snapshot has been started and not finished. */
+export function snapshotInProgress(sql: SqlStorage): boolean {
+  return readProgress(sql) !== null;
+}
+
+/**
+ * Writes a snapshot of the shard to R2, or the next part of one: at most
+ * `maxParts` objects per call. See the module comment for why it is fuzzy
+ * and how the log makes it exact.
+ *
+ * Progress is saved after every part, so a snapshot too large for one
+ * call (one alarm run) carries on in the next, even after an eviction: a
+ * part whose upload was cut off is written again, under the same name.
+ * The fuzziness makes that safe: a restore replays the log from the
+ * snapshot's start, however long the snapshot took.
+ *
+ * @returns the manifest once the snapshot is complete, null when parts
+ *   remain for a later call.
  */
 export async function writeSnapshot(
   bucket: R2Bucket,
   shardName: string,
   sql: SqlStorage,
-): Promise<SnapshotManifest> {
-  const startLsn = currentLsn(sql);
-  const id = `${pad(startLsn)}-${crypto.randomUUID()}`;
-  const prefix = `${snapshotPrefix(shardName)}${id}/`;
-  let parts = 0;
-  let rows = 0;
-  for (const spec of LOGGED_TABLES) {
-    let after: readonly ColumnValue[] | null = null;
-    do {
-      const page = dumpTablePage(
-        sql,
-        spec,
-        after,
-        SNAPSHOT_PART_ROWS,
-        BACKUP_OBJECT_BYTES,
-      );
-      if (page.rows.length > 0) {
-        const lines: TableRow[] = page.rows.map((row) => ({
-          table: spec.name,
-          row,
-        }));
-        await bucket.put(`${prefix}part-${pad(parts)}.ndjson`, ndjson(lines));
-        parts += 1;
-        rows += page.rows.length;
-      }
-      after = page.next;
-    } while (after !== null);
+  maxParts = Number.POSITIVE_INFINITY,
+): Promise<SnapshotManifest | null> {
+  let progress = readProgress(sql);
+  if (progress === null) {
+    const startLsn = currentLsn(sql);
+    progress = {
+      id: `${pad(startLsn)}-${crypto.randomUUID()}`,
+      startLsn,
+      table: 0,
+      after: null,
+      parts: 0,
+      rows: 0,
+    };
+    writeProgress(sql, progress);
+  }
+  const prefix = `${snapshotPrefix(shardName)}${progress.id}/`;
+  let written = 0;
+  for (;;) {
+    const current: SnapshotProgress = progress;
+    if (current.table >= LOGGED_TABLES.length) {
+      break;
+    }
+    if (written >= maxParts) {
+      return null;
+    }
+    const spec = LOGGED_TABLES[progress.table] as TableSpec;
+    const page = dumpTablePage(
+      sql,
+      spec,
+      progress.after,
+      SNAPSHOT_PART_ROWS,
+      BACKUP_OBJECT_BYTES,
+    );
+    let parts: number = progress.parts;
+    let rows: number = progress.rows;
+    if (page.rows.length > 0) {
+      const lines: TableRow[] = page.rows.map((row) => ({
+        table: spec.name,
+        row,
+      }));
+      await bucket.put(`${prefix}part-${pad(parts)}.ndjson`, ndjson(lines));
+      parts += 1;
+      rows += page.rows.length;
+      written += 1;
+    }
+    progress =
+      page.next === null
+        ? { ...progress, table: progress.table + 1, after: null, parts, rows }
+        : { ...progress, after: page.next, parts, rows };
+    writeProgress(sql, progress);
   }
 
   // The snapshot is only usable together with the log up to its end, so
@@ -252,15 +361,16 @@ export async function writeSnapshot(
   }
   const endAt = Date.now();
   const manifest: SnapshotManifest = {
-    id,
-    startLsn,
+    id: progress.id,
+    startLsn: progress.startLsn,
     endLsn,
     endAt,
-    parts,
-    rows,
+    parts: progress.parts,
+    rows: progress.rows,
   };
   await bucket.put(`${prefix}${MANIFEST_NAME}`, JSON.stringify(manifest));
   recordSnapshot(sql, endLsn, endAt);
+  sql.exec("DELETE FROM snapshot_progress");
   return manifest;
 }
 

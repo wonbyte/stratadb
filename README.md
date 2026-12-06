@@ -418,7 +418,9 @@ flowchart LR
     restore --> digest["compare digests,<br/>then decide"]
 ```
 
-Snapshots are taken while writes continue ("fuzzy"). Replaying full-row
+Snapshots are taken while writes continue ("fuzzy"), a bounded number of
+parts per alarm run with the progress saved after each, so a large shard's
+snapshot simply takes several runs and survives evictions. Replaying full-row
 log records on top makes the result exact. A restore can target any LSN or
 wall-clock time, stops only at the end of a source transaction, and always
 goes into a **new, empty shard**: it never touches the source, and the copy

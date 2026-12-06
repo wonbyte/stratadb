@@ -193,6 +193,8 @@ describe("change capture", () => {
           "slot_dirty",
           // Which promotions this shard went through (see promotion.ts).
           "promotions",
+          // Where an unfinished snapshot stands (see backup.ts).
+          "snapshot_progress",
         ]);
         const tables = sql
           .exec<{
@@ -647,6 +649,47 @@ describe("snapshots", () => {
     await runDurableObjectAlarm(shard);
     const snapshots = await listSnapshots(env.BACKUPS, await nameOf(shard));
     expect(snapshots).toHaveLength(1);
+    await expectIdentical(await rebuild(shard), shard);
+  });
+
+  it("carries an unfinished snapshot over into later alarm runs, even after an eviction", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const name = await nameOf(shard);
+    // Two parts now, the rest later: as when a large shard's snapshot
+    // does not fit one alarm run.
+    const partial = await runInDurableObject(shard, (_instance: Shard, state) =>
+      writeSnapshot(env.BACKUPS, name, state.storage.sql, 2),
+    );
+    expect(partial).toBeNull();
+    expect(await listSnapshots(env.BACKUPS, name)).toEqual([]);
+    // Writes go on meanwhile, and the object is evicted.
+    await writeMixedData(shard, "r2");
+    await evictDurableObject(shard);
+
+    for (let run = 0; run < 5; run++) {
+      if ((await listSnapshots(env.BACKUPS, name)).length > 0) break;
+      await runDurableObjectAlarm(shard);
+    }
+    const [manifest] = await listSnapshots(env.BACKUPS, name);
+    expect(manifest?.parts).toBeGreaterThan(2);
+    await shard.flushLog();
+    const copy = unassignedShard();
+    const report = valueOf(await copy.restoreFrom(name, {}));
+    expect(report.snapshotStartLsn).toBe(manifest?.startLsn);
+    await expectIdentical(copy, shard);
+  });
+
+  it("finishes an unfinished snapshot when one is asked for", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const name = await nameOf(shard);
+    await runInDurableObject(shard, (_instance: Shard, state) =>
+      writeSnapshot(env.BACKUPS, name, state.storage.sql, 1),
+    );
+    const manifest = valueOf(await shard.takeSnapshot());
+    // The same snapshot, finished, not a second one.
+    expect(await listSnapshots(env.BACKUPS, name)).toEqual([manifest]);
     await expectIdentical(await rebuild(shard), shard);
   });
 

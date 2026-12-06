@@ -28,6 +28,8 @@ import {
   pruneBackups,
   restoreFromBackup,
   shipLog,
+  snapshotInProgress,
+  SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS,
   writeSnapshot,
   type RestoreReport,
   type RestoreTarget,
@@ -207,6 +209,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "promotions of a restored copy",
     statements: PROMOTION_MIGRATION_STATEMENTS,
   },
+  {
+    version: 13,
+    name: "progress of an unfinished snapshot",
+    statements: SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS,
+  },
 ];
 
 /**
@@ -217,6 +224,13 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
 export const LOG_SHIP_DELAY_MS = 1_000;
 /** Log segments one alarm run uploads before yielding to a fresh run. */
 const SHIP_SEGMENTS_PER_ALARM = 8;
+/**
+ * Snapshot parts one alarm run uploads before yielding to a fresh run (a
+ * part is at most SNAPSHOT_PART_ROWS rows or BACKUP_OBJECT_BYTES). Keeps
+ * each run well inside the platform's limits however large the shard; a
+ * larger snapshot simply takes several runs.
+ */
+export const SNAPSHOT_PARTS_PER_ALARM = 32;
 /**
  * A snapshot is taken once this many changes have been logged since the
  * last one, which bounds how much log a restore has to replay...
@@ -602,8 +616,10 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         SHIP_SEGMENTS_PER_ALARM,
       );
       if (this.snapshotDue()) {
-        await this.runSnapshot();
-        await this.pruneHistory();
+        const finished = await this.runSnapshot(SNAPSHOT_PARTS_PER_ALARM);
+        if (finished !== null) {
+          await this.pruneHistory();
+        }
       }
     } catch (error) {
       log("error", "backup to R2 failed", {
@@ -660,7 +676,12 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         },
       };
     }
-    return { ok: true, value: await this.runSnapshot() };
+    // Finishes the snapshot under way, if there is one: it is as good.
+    const manifest = await this.runSnapshot();
+    if (manifest === null) {
+      throw new Error("an unbounded snapshot run stopped early");
+    }
+    return { ok: true, value: manifest };
   }
 
   /**
@@ -672,7 +693,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   private snapshotDue(): boolean {
     const { snapshotLsn, snapshotAt } = readBackupState(this.sql);
     const lsn = currentLsn(this.sql);
-    if (this.snapshotRunning || lsn === 0) {
+    if (this.snapshotRunning) {
+      return false;
+    }
+    if (snapshotInProgress(this.sql)) {
+      return true; // Carry on with it.
+    }
+    if (lsn === 0) {
       return false;
     }
     const age = Date.now() - snapshotAt;
@@ -712,14 +739,23 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
-   * Runs one snapshot, never two at once in this instance. Each snapshot
-   * also gets its own directory in R2 (see backup.ts), so even a second one
-   * running elsewhere (after an eviction) cannot mix its parts with this.
+   * Runs (or continues) the snapshot, at most `maxParts` parts of it, never
+   * two runs at once in this instance. Each snapshot also gets its own
+   * directory in R2 (see backup.ts), so even a second one running elsewhere
+   * (after an eviction) cannot mix its parts with this.
+   * @returns the manifest once complete, null while parts remain.
    */
-  private async runSnapshot(): Promise<SnapshotManifest> {
+  private async runSnapshot(
+    maxParts = Number.POSITIVE_INFINITY,
+  ): Promise<SnapshotManifest | null> {
     this.snapshotRunning = true;
     try {
-      return await writeSnapshot(this.env.BACKUPS, this.shardName(), this.sql);
+      return await writeSnapshot(
+        this.env.BACKUPS,
+        this.shardName(),
+        this.sql,
+        maxParts,
+      );
     } finally {
       this.snapshotRunning = false;
     }
@@ -1197,6 +1233,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ? []
         : [Math.max(holdCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
+      // An unfinished snapshot carries on in the next run.
+      ...(snapshotInProgress(this.sql) &&
+      readBackupState(this.sql).restoredFrom === null
+        ? [now + LOG_SHIP_DELAY_MS]
+        : []),
     ];
     if (candidates.length === 0) {
       return;
