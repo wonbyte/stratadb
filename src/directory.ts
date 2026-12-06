@@ -11,12 +11,24 @@
  * Moving a slot from shard A to shard B is a small state machine, one row
  * per moving slot in the `moves` table:
  *
- *   pending    A.beginSlotExport, B.beginSlotImport          -> copying
- *   copying    A.exportSlotPage -> B.importSlotPage, repeat  -> committed
- *              (the transition that follows the last page also writes the
- *               new map version, in the same transaction: the decision)
+ *   pending    B.beginSlotImport, A.beginSlotTracking        -> live
+ *   live       A.exportSlotPage -> B.importSlotPage, repeat  -> freezing
+ *              (A still serves the slot and records what changes)
+ *   freezing   A.beginSlotExport (A stops serving)           -> frozen
+ *   frozen     A.exportSlotDelta -> B.importSlotPage, repeat -> committed
+ *              (only the rows that changed during the live copy; the
+ *               transition that follows the last page also writes the new
+ *               map version, in the same transaction: the decision)
  *   committed  B.activateSlot                                -> activated
  *   activated  publish the map to KV, A.releaseSlot          -> (row deleted)
+ *
+ * So the slot is unavailable only while the rows that changed during the
+ * live copy are sent, not while all of it is. A move planned before the
+ * live copy existed may still be in state `copying`, which copies the
+ * whole slot frozen and then commits, as all moves once did.
+ *
+ * Every move has an id, sent with every shard call, so a shard can refuse
+ * a call that belongs to some other move of the same slot.
  *
  * The rules this follows
  *  - Persist before you act. Each state is in SQLite before the calls that
@@ -50,21 +62,34 @@ import {
   slotsByShard,
   type ShardMap,
 } from "./shard-map";
-import { FIRST_SLOT_CURSOR, type SlotCursor } from "./slot-data";
+import {
+  FIRST_DELTA_CURSOR,
+  FIRST_SLOT_CURSOR,
+  type SlotCursor,
+} from "./slot-data";
 
 /** The name of the one Directory instance. */
 export const DIRECTORY_NAME = "directory";
 
 /** The stages of one slot move. See the module comment. */
-export type MoveState = "pending" | "copying" | "committed" | "activated";
+export type MoveState =
+  | "pending"
+  | "live"
+  | "freezing"
+  | "frozen"
+  | "copying"
+  | "committed"
+  | "activated";
 
 /** One slot move in progress. */
 export interface Move {
   readonly slot: number;
+  /** Sent with every shard call of this move. */
+  readonly id: string;
   readonly from: string;
   readonly to: string;
   readonly state: MoveState;
-  /** Where the copy stands. Meaningful while `copying`. */
+  /** Where the copy stands, while `live`, `frozen` or `copying`. */
   readonly cursor: SlotCursor;
   /** The map version that assigns the slot to `to`. Set once committed. */
   readonly commitVersion: number | null;
@@ -139,6 +164,35 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
        )`,
     ],
   },
+  {
+    version: 3,
+    name: "move ids and the live copy",
+    statements: [
+      // SQLite cannot change a CHECK constraint in place: rebuild the
+      // table. Moves already under way keep their state and get an id
+      // derived from their slot; shards with no record of a move id accept
+      // it. A pending move has not touched a shard yet, so it takes the
+      // live-copy path; a later one finishes the old, fully frozen way.
+      `CREATE TABLE moves_v3 (
+         slot INTEGER PRIMARY KEY,
+         move_id TEXT NOT NULL,
+         from_shard TEXT NOT NULL,
+         to_shard TEXT NOT NULL,
+         state TEXT NOT NULL
+           CHECK (state IN ('pending', 'live', 'freezing', 'frozen',
+                            'copying', 'committed', 'activated')),
+         cursor TEXT NOT NULL,
+         commit_version INTEGER
+       )`,
+      `INSERT INTO moves_v3
+         (slot, move_id, from_shard, to_shard, state, cursor, commit_version)
+       SELECT slot, 'legacy-' || slot, from_shard, to_shard, state, cursor,
+              commit_version
+       FROM moves`,
+      "DROP TABLE moves",
+      "ALTER TABLE moves_v3 RENAME TO moves",
+    ],
+  },
 ];
 
 type MapRow = {
@@ -150,6 +204,7 @@ type MapRow = {
 
 type MoveRow = {
   slot: number;
+  move_id: string;
   from_shard: string;
   to_shard: string;
   state: string;
@@ -159,6 +214,9 @@ type MoveRow = {
 
 const MOVE_STATES: readonly MoveState[] = [
   "pending",
+  "live",
+  "freezing",
+  "frozen",
   "copying",
   "committed",
   "activated",
@@ -167,11 +225,12 @@ const MOVE_STATES: readonly MoveState[] = [
 function toMove(row: MoveRow): Move {
   const state = MOVE_STATES.find((candidate) => candidate === row.state);
   if (state === undefined) {
-    // Unreachable: the CHECK constraint only admits the four states.
+    // Unreachable: the CHECK constraint only admits these states.
     throw new Error(`move of slot ${row.slot} has unknown state ${row.state}`);
   }
   return {
     slot: row.slot,
+    id: row.move_id,
     from: row.from_shard,
     to: row.to_shard,
     state,
@@ -363,9 +422,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     );
     for (const move of moves) {
       this.sql.exec(
-        `INSERT INTO moves (slot, from_shard, to_shard, state, cursor)
-         VALUES (?, ?, ?, 'pending', ?)`,
+        `INSERT INTO moves (slot, move_id, from_shard, to_shard, state, cursor)
+         VALUES (?, ?, ?, ?, 'pending', ?)`,
         move.slot,
+        crypto.randomUUID(),
         move.from,
         move.to,
         JSON.stringify(FIRST_SLOT_CURSOR),
@@ -382,8 +442,14 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     switch (move.state) {
       case "pending":
         return this.startCopy(move);
+      case "live":
+        return this.copyPage(move, "live");
+      case "freezing":
+        return this.freeze(move);
+      case "frozen":
+        return this.copyPage(move, "frozen");
       case "copying":
-        return this.copyPage(move);
+        return this.copyPage(move, "copying");
       case "committed":
         return this.activate(move);
       case "activated":
@@ -391,35 +457,55 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  /** pending -> copying: open the target, then freeze the source. */
+  /** pending -> live: open the target, then start tracking on the source. */
   private async startCopy(move: Move): Promise<void> {
     // Target first. Opening it changes nothing anyone can see, and if it
-    // refuses (it already holds the slot in some other state) the source
-    // has not been frozen, so the slot stays available while an operator
-    // looks into it. Copying starts only after the source is frozen, so the
-    // copy is still a consistent snapshot.
-    await this.callShard(move.to, (shard) => shard.beginSlotImport(move.slot));
+    // refuses (it already holds the slot in some other state) nothing has
+    // happened on the source. Tracking must be on before the first page is
+    // read, so that every change the live copy could miss is recorded.
+    await this.callShard(move.to, (shard) =>
+      shard.beginSlotImport(move.slot, move.id),
+    );
     await this.callShard(move.from, (shard) =>
-      shard.beginSlotExport(move.slot),
+      shard.beginSlotTracking(move.slot, move.id),
     );
     this.sql.exec(
-      "UPDATE moves SET state = 'copying' WHERE slot = ? AND state = 'pending'",
+      "UPDATE moves SET state = 'live' WHERE slot = ? AND state = 'pending'",
+      move.slot,
+    );
+  }
+
+  /** freezing -> frozen: the source stops serving the slot. */
+  private async freeze(move: Move): Promise<void> {
+    await this.callShard(move.from, (shard) =>
+      shard.beginSlotExport(move.slot, move.id),
+    );
+    this.sql.exec(
+      `UPDATE moves SET state = 'frozen', cursor = ?
+       WHERE slot = ? AND state = 'freezing'`,
+      JSON.stringify(FIRST_DELTA_CURSOR),
       move.slot,
     );
   }
 
   /**
-   * copying: copy one page. After the last page, commit: the new map
+   * Copies one page. After the last page of the live copy, moves on to
+   * freezing. After the last page of a frozen copy, commits: the new map
    * version and the move's `committed` state are written in one
    * transaction. That write is the point of no return, and it happens
    * before the target is told to serve.
    */
-  private async copyPage(move: Move): Promise<void> {
+  private async copyPage(
+    move: Move,
+    pass: "live" | "frozen" | "copying",
+  ): Promise<void> {
     const page = await this.callShard(move.from, (shard) =>
-      shard.exportSlotPage(move.slot, move.cursor),
+      pass === "frozen"
+        ? shard.exportSlotDelta(move.slot, move.cursor, move.id)
+        : shard.exportSlotPage(move.slot, move.cursor, move.id),
     );
     await this.callShard(move.to, (shard) =>
-      shard.importSlotPage(move.slot, page),
+      shard.importSlotPage(move.slot, page, move.id),
     );
 
     this.ctx.storage.transactionSync(() => {
@@ -427,7 +513,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       // page was read at, so an overlapping run cannot skip or repeat work.
       const current = this.readMove(move.slot);
       if (
-        current?.state !== "copying" ||
+        current?.state !== pass ||
         JSON.stringify(current.cursor) !== JSON.stringify(move.cursor)
       ) {
         return;
@@ -436,6 +522,13 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         this.sql.exec(
           "UPDATE moves SET cursor = ? WHERE slot = ?",
           JSON.stringify(page.next),
+          move.slot,
+        );
+        return;
+      }
+      if (pass === "live") {
+        this.sql.exec(
+          "UPDATE moves SET state = 'freezing' WHERE slot = ?",
           move.slot,
         );
         return;
@@ -462,7 +555,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   private async activate(move: Move): Promise<void> {
     const version = this.requireCommitVersion(move);
     await this.callShard(move.to, (shard) =>
-      shard.activateSlot(move.slot, version),
+      shard.activateSlot(move.slot, version, move.id),
     );
     this.sql.exec(
       "UPDATE moves SET state = 'activated' WHERE slot = ? AND state = 'committed'",
@@ -479,7 +572,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     const version = this.requireCommitVersion(move);
     await this.publishOpportunistically();
     await this.callShard(move.from, (shard) =>
-      shard.releaseSlot(move.slot, version),
+      shard.releaseSlot(move.slot, version, move.id),
     );
     this.sql.exec(
       "DELETE FROM moves WHERE slot = ? AND state = 'activated'",
@@ -563,7 +656,8 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   private readMoves(): Move[] {
     return this.sql
       .exec<MoveRow>(
-        `SELECT slot, from_shard, to_shard, state, cursor, commit_version
+        `SELECT slot, move_id, from_shard, to_shard, state, cursor,
+                commit_version
          FROM moves ORDER BY slot`,
       )
       .toArray()

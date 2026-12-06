@@ -21,6 +21,7 @@ import {
 import {
   directory,
   finishRebalance,
+  freezeFirstMove,
   planRebalance,
   resetCluster,
   shardStub,
@@ -217,8 +218,8 @@ describe("rebalance in progress", () => {
     const otherKey = keyInSlot((move.slot + 1) % 256);
     expect((await httpPut(frozenKey, "v1")).status).toBe(201);
 
-    // First step: the source freezes the slot and the target opens it.
-    expect(await directory().stepMoves()).toBe("advanced");
+    // The live copy runs, then the source freezes the slot.
+    await freezeFirstMove();
 
     const write = await call(`/kv/${frozenKey}`, { method: "PUT", body: "v2" });
     expect(write.status).toBe(503);
@@ -249,7 +250,7 @@ describe("rebalance in progress", () => {
     const move = await startRebalance();
     const key = keyInSlot(move.slot);
     expect((await httpPut(key, "v1")).status).toBe(201);
-    expect(await directory().stepMoves()).toBe("advanced");
+    await freezeFirstMove();
 
     // The "sleep" between attempts is where the move finishes.
     let sleeps = 0;
@@ -266,7 +267,7 @@ describe("rebalance in progress", () => {
   it("backs off between attempts on a frozen slot", async () => {
     const move = await startRebalance();
     const key = keyInSlot(move.slot);
-    await directory().stepMoves();
+    await freezeFirstMove();
     let sleeps = 0;
     try {
       await callOwner(env, [key], (shard) => get(shard, key), {
@@ -288,7 +289,7 @@ describe("rebalance in progress", () => {
     await (
       await callJson("PUT", `/ledger/accounts/${account}`, {})
     ).body?.cancel();
-    await directory().stepMoves();
+    await freezeFirstMove();
     const response = await call(`/ledger/accounts/${account}`);
     expect(response.status).toBe(503);
     await response.body?.cancel();
@@ -383,7 +384,7 @@ describe("review fixes", () => {
   it("asks the Directory at most twice, not on every attempt, while a slot is frozen", async () => {
     const move = await startRebalance();
     const key = keyInSlot(move.slot);
-    await directory().stepMoves();
+    await freezeFirstMove();
     clearMapCache();
     // A stale hint sends the first attempt to the right (frozen) shard.
     const { source, reads } = countingSource({
@@ -404,7 +405,7 @@ describe("review fixes", () => {
   it("follows a move that commits while it waits for the frozen slot", async () => {
     const move = await startRebalance();
     const key = keyInSlot(move.slot);
-    await directory().stepMoves();
+    await freezeFirstMove();
     clearMapCache();
     const { source } = countingSource({
       readHint: () => Promise.resolve(INITIAL_MAP),

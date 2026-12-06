@@ -119,6 +119,20 @@ export async function finishRebalance(): Promise<void> {
   }
 }
 
+/**
+ * Steps the Directory until the first planned move has frozen its slot on
+ * the source: the live copy is done and the slot stops serving.
+ */
+export async function freezeFirstMove(): Promise<void> {
+  for (;;) {
+    const [first] = (await directory().status()).moves;
+    if (first === undefined || first.state === "frozen") {
+      return;
+    }
+    await directory().stepMoves();
+  }
+}
+
 /** Evicts an object if it is running; an idle object is already evicted. */
 export async function evictIfRunning(stub: DurableObjectStub): Promise<void> {
   try {

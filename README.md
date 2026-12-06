@@ -227,12 +227,20 @@ sequenceDiagram
 `POST /admin/rebalance` plans an even spread over the new shard count, and
 the Directory moves **one slot at a time** through a persisted state
 machine. The source stops serving before the target starts, so a key is
-never writable on two shards. A slot is frozen from the moment its copy
-starts until the target activates it. That takes one round of RPCs per
-page of up to 1,000 rows (or 512 KiB of values): a fraction of a second for
-a slot of modest size, seconds for a large one. Requests for it wait
-briefly and otherwise get `503` with `Retry-After`. Expired idempotency
-records are not copied.
+never writable on two shards.
+
+A slot is copied in two passes. The live pass copies every row while the
+source **still serves the slot**, with change tracking on: triggers record
+the key of every row of the slot that changes. Then the source freezes the
+slot and the frozen pass sends only the rows that changed meanwhile (or a
+delete for those that are gone). So the slot is unavailable only for one
+round of RPCs per 1,000 changed rows, usually a single round, however large
+the slot is. Requests for a frozen slot wait briefly and otherwise get
+`503` with `Retry-After`. Expired idempotency records are not copied.
+
+Every move has an id that goes with every call the Directory makes for it.
+A shard refuses a call that names a different move of the same slot, so a
+late or duplicated call from one move can never act on another.
 
 A slot is the unit of placement: all keys under one `{hash tag}` live in
 one slot, on one shard, served by one single-threaded Durable Object, and
@@ -248,12 +256,19 @@ sequenceDiagram
     participant T as Target shard
     participant KV as Workers KV
 
-    D->>D: persist move (slot 9: shard-1 to shard-2)
-    D->>S: freeze slot 9 (owned to exporting)
-    loop page by page
+    D->>D: persist move (slot 9: shard-1 to shard-2, move id)
+    D->>T: open slot 9 (importing)
+    D->>S: track changes to slot 9 (still owned, still serving)
+    loop live pass, page by page
         D->>S: export page after cursor
         S-->>D: rows (kv versions, accounts, entries, holds)
-        D->>T: import page (slot 9 importing)
+        D->>T: import page
+    end
+    D->>S: freeze slot 9 (owned to exporting)
+    loop frozen pass, page by page
+        D->>S: export rows changed since tracking began
+        S-->>D: current rows, or deletes
+        D->>T: import page
     end
     D->>D: commit map v12 (one SQLite transaction)
     D->>T: activate slot 9 (importing to owned)
@@ -430,7 +445,7 @@ comparing data digests, each taken at a stated LSN, before acting on it.
 | --------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
 | How to partition                        | 256 fixed slots, not consistent hashing                      | Moves are explicit and small, ownership is checkable per slot, hash tags give co-location              |
 | Where the shard map lives               | Authority in a Durable Object, hint in KV                    | KV is fast everywhere but eventually consistent; shards enforce ownership, so a stale hint is harmless |
-| How to avoid split brain during a move  | Source freezes and stops serving before the target activates | Briefly unavailable beats briefly inconsistent; the freeze lasts only as long as the slot copy         |
+| How to avoid split brain during a move  | Source freezes and stops serving before the target activates | Briefly unavailable beats briefly inconsistent; the freeze lasts only while the changed rows are sent  |
 | How to make retries safe                | Idempotency key in the same SQLite transaction as the effect | There is no window where the effect exists without its record, or the reverse                          |
 | How to do cross-shard atomicity         | 2PC with durable holds and attempt fencing                   | Holds make "yes" binding; attempts stop a leftover hold from an old attempt being committed            |
 | How to cache without serving stale data | Cache immutable `(key, version)`; confirm the version        | Invalidation becomes unnecessary: a cached entry is never wrong, only possibly not the newest          |

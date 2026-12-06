@@ -8,13 +8,23 @@
  * receiving the same page twice leaves the same rows, which is what makes
  * the resume (and any retry) safe.
  *
- * The source is frozen (state `exporting`) for the whole copy, so the pages
- * together are a consistent snapshot even though they are read at different
- * times.
+ * A move copies in two passes (see slot-moves.ts):
+ *  - the live pass reads every row while the source still serves the slot,
+ *    with change tracking on, so its pages are NOT a consistent snapshot;
+ *  - the frozen pass (phase `delta`) runs after the slot is frozen and
+ *    sends the current image of every row that changed since tracking
+ *    began, or a delete for one that is gone, plus the slot's sequence
+ *    state.
+ * Every row the live pass may have read in a stale version is in the change
+ * set, so after both passes the target holds exactly the frozen source.
+ *
+ * Moves planned before the two passes existed copy everything frozen, in
+ * one pass; those pages are a consistent snapshot on their own.
  */
 
 import { readSlotMeta, writeSlotMeta, type KvSlotMeta } from "./kv";
 import type { AccountKind } from "./ledger";
+import { applyDelta, readDelta, type RowChange } from "./slot-moves";
 
 /** One version of a key in transit (see kv.ts). A null value is a tombstone. */
 export interface KvRecord {
@@ -69,9 +79,13 @@ export interface HoldRecord {
  * within a table, rows after (`key`, `version`) in primary-key order.
  */
 export interface SlotCursor {
-  readonly phase: "meta" | "kv" | "accounts" | "entries" | "holds" | "commits";
+  readonly phase:
+    "meta" | "kv" | "accounts" | "entries" | "holds" | "commits" | "delta";
+  /** For `delta`: the table of the last changed row sent. */
   readonly key: string;
   readonly version: number;
+  /** For `delta`: the primary key (JSON) of the last changed row sent. */
+  readonly pk?: string;
 }
 
 /** One page of a slot's data. Only one table's array is filled per page. */
@@ -81,6 +95,8 @@ export interface SlotPage {
   readonly entries: readonly EntryRecord[];
   readonly holds: readonly HoldRecord[];
   readonly commits: readonly KvCommitRecord[];
+  /** Changed-row images, on pages of the frozen pass only. */
+  readonly changes?: readonly RowChange[];
   /**
    * The slot's commit sequence and snapshot floor. Sent on the first page
    * only; null on all others.
@@ -93,6 +109,13 @@ export interface SlotPage {
 /** The cursor of the first page. The empty key sorts before every real key. */
 export const FIRST_SLOT_CURSOR: SlotCursor = {
   phase: "meta",
+  key: "",
+  version: 0,
+};
+
+/** The cursor of the first page of the frozen pass. */
+export const FIRST_DELTA_CURSOR: SlotCursor = {
+  phase: "delta",
   key: "",
   version: 0,
 };
@@ -366,6 +389,9 @@ function exportPhase(
       return exportHolds(sql, slot, cursor);
     case "commits":
       return exportCommits(sql, slot, cursor);
+    case "delta":
+      // Reached only through exportDeltaPage, which checks the slot state.
+      throw new Error("the frozen pass is read with exportDeltaPage");
   }
 }
 
@@ -403,6 +429,41 @@ export function exportSlotPage(
 }
 
 /**
+ * Reads one page of the frozen pass: the current image of rows that
+ * changed since tracking began. The first page also carries the slot's
+ * sequence state, read while frozen, so it is final. The caller must have
+ * checked that the slot is `exporting` with tracking on.
+ */
+export function exportDeltaPage(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const first = cursor.pk === undefined;
+  const delta = readDelta(
+    sql,
+    slot,
+    first ? null : { tbl: cursor.key, pk: cursor.pk ?? "" },
+    EXPORT_PAGE_ROWS,
+    EXPORT_PAGE_BYTES,
+  );
+  return {
+    ...EMPTY_PAGE,
+    meta: first ? readSlotMeta(sql, slot) : null,
+    changes: delta.changes,
+    next:
+      delta.next === null
+        ? null
+        : {
+            phase: "delta",
+            key: delta.next.tbl,
+            version: 0,
+            pk: delta.next.pk,
+          },
+  };
+}
+
+/**
  * Writes one page into this shard. Upserts, so applying a page twice is
  * harmless. The caller must have checked that the slot is `importing` and
  * must run this inside `transactionSync`.
@@ -414,6 +475,9 @@ export function importSlotPage(
 ): void {
   if (page.meta !== null) {
     writeSlotMeta(sql, slot, page.meta);
+  }
+  if (page.changes !== undefined) {
+    applyDelta(sql, slot, page.changes);
   }
   for (const row of page.kv) {
     sql.exec(

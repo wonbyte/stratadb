@@ -10,7 +10,10 @@
  *
  *   (no row)   never owned here                      -> rejects: stale_map
  *   owned      serves reads and writes
- *   exporting  frozen while its data is copied away  -> rejects: slot_migrating
+ *   exporting  frozen while its last changes are     -> rejects: slot_migrating
+ *              copied away (most of the slot is
+ *              copied while still owned; see
+ *              slot-moves.ts)
  *   importing  receiving a copy, not yet serving     -> rejects: slot_migrating
  *   released   moved away, data deleted              -> rejects: stale_map
  *

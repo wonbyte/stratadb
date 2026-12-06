@@ -435,3 +435,72 @@ describe("publishing the map during a rebalance", () => {
     expect((await status()).publishedVersion).toBe(1 + 51);
   });
 });
+
+describe("moves with a live copy", () => {
+  /** A key that lives in `slot`. */
+  function keyInSlot(slot: number): string {
+    for (let index = 0; ; index++) {
+      if (slotOf(`live-${index}`) === slot) {
+        return `live-${index}`;
+      }
+    }
+  }
+
+  it("keeps a moving slot writable until the live copy is done", async () => {
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const [move] = (await status()).moves;
+    if (move === undefined) {
+      throw new Error("expected a planned move");
+    }
+    const key = keyInSlot(move.slot);
+    // pending -> live: tracking is on, the slot still serves.
+    await directory().stepMoves();
+    expect((await status()).moves[0]?.state).toBe("live");
+    const during = await call(`/kv/${key}`, { method: "PUT", body: "during" });
+    expect(during.status).toBe(201);
+    await during.body?.cancel();
+    await finishRebalance();
+    const after = await call(`/kv/${key}`);
+    expect(await after.text()).toBe("during");
+    expect(ownerOfSlot((await status()).map, move.slot)).toBe(move.to);
+  });
+
+  it("finishes a move planned before the live copy existed", async () => {
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const [move] = (await status()).moves;
+    if (move === undefined) {
+      throw new Error("expected a planned move");
+    }
+    const key = keyInSlot(move.slot);
+    const write = await call(`/kv/${key}`, { method: "PUT", body: "old" });
+    await write.body?.cancel();
+    // As an old Directory left it: both sides opened and frozen, the move
+    // in `copying`, and no move record on either shard.
+    const legacyId = `legacy-${move.slot}`;
+    for (const [name, role] of [
+      [move.to, "import"],
+      [move.from, "export"],
+    ] as const) {
+      const shard = shardStub(name);
+      const result =
+        role === "import"
+          ? await shard.beginSlotImport(move.slot, legacyId)
+          : await shard.beginSlotExport(move.slot, legacyId);
+      expect(result.ok).toBe(true);
+      await runInDurableObject(shard, (_instance: Shard, state) => {
+        state.storage.sql.exec("DELETE FROM slot_moves");
+      });
+    }
+    await runInDurableObject(directory(), (_instance: Directory, state) => {
+      state.storage.sql.exec(
+        "UPDATE moves SET state = 'copying', move_id = ? WHERE slot = ?",
+        legacyId,
+        move.slot,
+      );
+    });
+    await finishRebalance();
+    const after = await call(`/kv/${key}`);
+    expect(await after.text()).toBe("old");
+    expect(ownerOfSlot((await status()).map, move.slot)).toBe(move.to);
+  });
+});

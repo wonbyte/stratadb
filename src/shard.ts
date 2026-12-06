@@ -97,6 +97,17 @@ import { sha256Hex } from "./digest";
 import { slotOf } from "./partition";
 import { withRetry } from "./retry";
 import {
+  beginTracking,
+  claimForExport,
+  claimForImport,
+  endTracking,
+  findSlotMove,
+  isTrackedFor,
+  requireMove,
+  SLOT_MOVES_MIGRATION_STATEMENTS,
+} from "./slot-moves";
+import {
+  exportDeltaPage,
   exportSlotPage,
   importSlotPage,
   purgeSlot,
@@ -176,6 +187,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
       ...KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
       ...retriggerStatements("kv_commits"),
     ],
+  },
+  {
+    version: 11,
+    name: "move ids and change tracking for slot copies",
+    statements: SLOT_MOVES_MIGRATION_STATEMENTS,
   },
 ];
 
@@ -780,16 +796,60 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     this.write(() => assignSlots(this.sql, slots, mapVersion));
   }
 
-  /** Source: stop serving `slot` so that it can be copied. */
-  beginSlotExport(slot: number): Result<void> {
-    return capture(() => this.write(() => beginExport(this.sql, slot)));
+  /**
+   * Source: start recording changes to `slot` so that it can be copied
+   * while it still serves (see slot-moves.ts). Idempotent for one move.
+   */
+  beginSlotTracking(slot: number, moveId: string): Result<void> {
+    return capture(() =>
+      this.write(() => beginTracking(this.sql, slot, moveId)),
+    );
   }
 
-  /** Source: read one page of the frozen slot. */
-  exportSlotPage(slot: number, cursor: SlotCursor): Result<SlotPage> {
+  /** Source: stop serving `slot` so that the rest can be copied. */
+  beginSlotExport(slot: number, moveId: string): Result<void> {
+    return capture(() =>
+      this.write(() => {
+        claimForExport(this.sql, slot, moveId);
+        beginExport(this.sql, slot);
+      }),
+    );
+  }
+
+  /**
+   * Source: read one page of the slot, either frozen or, during the live
+   * pass, while it serves with tracking on for this move.
+   */
+  exportSlotPage(
+    slot: number,
+    cursor: SlotCursor,
+    moveId: string,
+  ): Result<SlotPage> {
     return capture(() => {
-      requireState(this.sql, slot, "exporting", "export a page of");
+      requireMove(this.sql, slot, moveId);
+      if (!isTrackedFor(this.sql, slot, moveId)) {
+        requireState(this.sql, slot, "exporting", "export a page of");
+      }
       return exportSlotPage(this.sql, slot, cursor);
+    });
+  }
+
+  /** Source: read one page of the frozen pass (rows changed while copying). */
+  exportSlotDelta(
+    slot: number,
+    cursor: SlotCursor,
+    moveId: string,
+  ): Result<SlotPage> {
+    return capture(() => {
+      requireState(this.sql, slot, "exporting", "export the changes of");
+      const record = findSlotMove(this.sql, slot);
+      if (record?.moveId !== moveId || !record.tracking) {
+        throw new DomainError(
+          "slot_state_conflict",
+          `slot ${slot} has no changes recorded for move ${moveId}`,
+        );
+      }
+      return exportDeltaPage(this.sql, slot, cursor);
     });
   }
 
@@ -798,23 +858,28 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * unfinished import of the same slot are cleared when the import starts
    * (not when it is retried), so a retry never discards copied pages.
    */
-  beginSlotImport(slot: number): Result<void> {
+  beginSlotImport(slot: number, moveId: string): Result<void> {
     return capture(() =>
       this.write(() => {
         const wasImporting = this.slotIs(slot, "importing");
+        if (wasImporting) {
+          requireMove(this.sql, slot, moveId);
+        }
         beginImport(this.sql, slot);
         if (!wasImporting) {
           purgeSlot(this.sql, slot);
+          claimForImport(this.sql, slot, moveId);
         }
       }),
     );
   }
 
   /** Target: store one page. Applying the same page twice is harmless. */
-  importSlotPage(slot: number, page: SlotPage): Result<void> {
+  importSlotPage(slot: number, page: SlotPage, moveId: string): Result<void> {
     return capture(() =>
       this.write(() => {
         requireState(this.sql, slot, "importing", "import a page into");
+        requireMove(this.sql, slot, moveId);
         importSlotPage(this.sql, slot, page);
       }),
     );
@@ -824,9 +889,16 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * Target: the copy is complete and the new map is committed; serve. Holds
    * that arrived with the slot need this shard's alarm to watch them.
    */
-  async activateSlot(slot: number, mapVersion: number): Promise<Result<void>> {
+  async activateSlot(
+    slot: number,
+    mapVersion: number,
+    moveId: string,
+  ): Promise<Result<void>> {
     const result = capture(() =>
-      this.write(() => activateSlot(this.sql, slot, mapVersion)),
+      this.write(() => {
+        requireMove(this.sql, slot, moveId);
+        activateSlot(this.sql, slot, mapVersion);
+      }),
     );
     await this.scheduleAlarm();
     return result;
@@ -837,10 +909,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * rows in one transaction, so the shard never holds data for a slot it
    * has given up without knowing it.
    */
-  releaseSlot(slot: number, mapVersion: number): Result<void> {
+  releaseSlot(slot: number, mapVersion: number, moveId: string): Result<void> {
     return capture(() =>
       this.write(() => {
+        requireMove(this.sql, slot, moveId);
         if (releaseSlot(this.sql, slot, mapVersion)) {
+          // Tracking off first, so the purge is not recorded as changes.
+          endTracking(this.sql, slot);
           purgeSlot(this.sql, slot);
         }
       }),

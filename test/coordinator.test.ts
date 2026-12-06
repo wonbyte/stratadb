@@ -17,6 +17,7 @@ import {
   evictEverything,
   evictIfRunning,
   finishRebalance,
+  freezeFirstMove,
   planRebalance,
   resetCluster,
   shardStub,
@@ -883,7 +884,7 @@ describe("transactions and rebalancing together", () => {
     expect(await decide(transfer)).toBe("committing");
 
     // Freeze the slot and leave it frozen: commits to it cannot land.
-    expect(await directory().stepMoves()).toBe("advanced");
+    await freezeFirstMove();
     const coordinator = coordinatorStub(transfer.transferId);
     for (let attempt = 0; attempt < 2; attempt++) {
       expect(await runDurableObjectAlarm(coordinator)).toBe(true);
@@ -917,7 +918,7 @@ describe("transactions and rebalancing together", () => {
     await (
       await callJson("PUT", `/ledger/accounts/${frozen}`, {})
     ).body?.cancel();
-    expect(await directory().stepMoves()).toBe("advanced");
+    await freezeFirstMove();
 
     const transfer = {
       transferId: unique("pay"),

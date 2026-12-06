@@ -178,6 +178,9 @@ describe("change capture", () => {
           "changelog",
           "backup_state",
           "schema_version",
+          // Bookkeeping of slot moves, not data (see slot-moves.ts).
+          "slot_moves",
+          "slot_dirty",
         ]);
         const tables = sql
           .exec<{
@@ -200,7 +203,7 @@ describe("change capture", () => {
             .exec<{
               n: number;
             }>(
-              "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?",
+              "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? AND name LIKE '%\\_log\\_%' ESCAPE '\\'",
               name,
             )
             .one().n,

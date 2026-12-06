@@ -231,9 +231,10 @@ about 1,000 requests per second per Durable Object. `GET
 **A move is stuck** (the same slot stays in `moves`, and the log shows
 `rebalance step failed`): the Directory keeps retrying on its own. Read the
 error in the log. The usual cause is a shard that cannot be reached; when it
-comes back the move continues. There is no abort: a slot that has begun to
-move is frozen until its move completes, which is what guarantees it is
-never writable on two shards.
+comes back the move continues. There is no abort: a slot that has been
+frozen stays frozen until its move completes, which is what guarantees it
+is never writable on two shards. A move in state `live` has not frozen its
+slot yet: the slot still serves while it waits.
 
 ## Transfers
 

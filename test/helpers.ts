@@ -11,6 +11,7 @@ import { unwrap, type Result } from "../src/errors";
 import { SLOT_COUNT, slotOf } from "../src/partition";
 import type { PutOutcome, Shard } from "../src/shard";
 import {
+  FIRST_DELTA_CURSOR,
   FIRST_SLOT_CURSOR,
   type SlotCursor,
   type SlotPage,
@@ -196,29 +197,50 @@ export async function copySlot(
   source: DurableObjectStub<Shard>,
   target: DurableObjectStub<Shard>,
   slot: number,
+  moveId = TEST_MOVE,
+  first: SlotCursor = FIRST_SLOT_CURSOR,
 ): Promise<SlotPage[]> {
+  const delta = first.phase === "delta";
   const pages: SlotPage[] = [];
-  let cursor: SlotCursor | null = FIRST_SLOT_CURSOR;
+  let cursor: SlotCursor | null = first;
   while (cursor !== null) {
-    const page: SlotPage = unwrap(await source.exportSlotPage(slot, cursor));
-    unwrap(await target.importSlotPage(slot, page));
+    const page: SlotPage = unwrap(
+      await (delta
+        ? source.exportSlotDelta(slot, cursor, moveId)
+        : source.exportSlotPage(slot, cursor, moveId)),
+    );
+    unwrap(await target.importSlotPage(slot, page, moveId));
     pages.push(page);
     cursor = page.next;
   }
   return pages;
 }
 
-/** Runs the whole move protocol for one slot, as the Directory would. */
+/** The move id tests use when they drive slot calls by hand. */
+export const TEST_MOVE = "test-move";
+
+/**
+ * Runs the whole move protocol for one slot, as the Directory would: the
+ * live copy, the freeze, the copy of what changed, activation and release.
+ * `whileLive` runs between the live copy and the freeze.
+ */
 export async function moveSlot(
   source: DurableObjectStub<Shard>,
   target: DurableObjectStub<Shard>,
   slot: number,
   version: number,
+  whileLive?: () => Promise<void>,
 ): Promise<SlotPage[]> {
-  unwrap(await source.beginSlotExport(slot));
-  unwrap(await target.beginSlotImport(slot));
-  const pages = await copySlot(source, target, slot);
-  unwrap(await target.activateSlot(slot, version));
-  unwrap(await source.releaseSlot(slot, version));
+  const moveId = `move-${slot}-${version}`;
+  unwrap(await target.beginSlotImport(slot, moveId));
+  unwrap(await source.beginSlotTracking(slot, moveId));
+  const pages = await copySlot(source, target, slot, moveId);
+  await whileLive?.();
+  unwrap(await source.beginSlotExport(slot, moveId));
+  pages.push(
+    ...(await copySlot(source, target, slot, moveId, FIRST_DELTA_CURSOR)),
+  );
+  unwrap(await target.activateSlot(slot, version, moveId));
+  unwrap(await source.releaseSlot(slot, version, moveId));
   return pages;
 }

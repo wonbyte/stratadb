@@ -13,6 +13,7 @@ import {
   keysInSlot,
   moveSlot,
   put,
+  TEST_MOVE,
   unassignedShard,
 } from "./helpers";
 
@@ -142,12 +143,14 @@ describe("slot move protocol", () => {
 
     const pages = await moveSlot(source, target, SLOT, 2);
 
-    // 2 full pages and a partial one of key versions, then the same again
-    // for the idempotency records of those writes.
+    // The live copy: 2 full pages and a partial one of key versions, then
+    // the same again for the idempotency records of those writes. Then the
+    // frozen copy: nothing changed meanwhile, so one page with no rows.
     expect(pages.map((page) => page.kv.length)).toEqual([
       EXPORT_PAGE_ROWS,
       EXPORT_PAGE_ROWS,
       30,
+      0,
       0,
       0,
       0,
@@ -159,7 +162,9 @@ describe("slot move protocol", () => {
       EXPORT_PAGE_ROWS,
       EXPORT_PAGE_ROWS,
       30,
+      0,
     ]);
+    expect(pages.at(-1)?.changes).toEqual([]);
     // The first page carries the slot's sequence state: one commit per key.
     expect(pages[0]?.meta).toEqual({ seq: keys.length, snapshotFloor: 0 });
     for (const key of keys) {
@@ -308,8 +313,8 @@ describe("slot move protocol", () => {
     const target = unassignedShard();
     valueOf(await put(source, "probe", "before"));
 
-    valueOf(await source.beginSlotExport(SLOT));
-    valueOf(await target.beginSlotImport(SLOT));
+    valueOf(await source.beginSlotExport(SLOT, TEST_MOVE));
+    valueOf(await target.beginSlotImport(SLOT, TEST_MOVE));
     await copySlot(source, target, SLOT);
 
     for (const shard of [source, target]) {
@@ -321,12 +326,12 @@ describe("slot move protocol", () => {
     const [other] = keysInSlot((SLOT + 1) % 256, 1) as [string];
     expect(codeOf(await put(source, other, "v"))).toBe("ok");
 
-    valueOf(await target.activateSlot(SLOT, 2));
+    valueOf(await target.activateSlot(SLOT, 2, TEST_MOVE));
     // Target serves; source is still frozen until it is released.
     expect(valueOf(await get(target, "probe"))).toBe("before");
     expect(codeOf(await get(source, "probe"))).toBe("slot_migrating");
 
-    valueOf(await source.releaseSlot(SLOT, 2));
+    valueOf(await source.releaseSlot(SLOT, 2, TEST_MOVE));
     expect(codeOf(await get(source, "probe"))).toBe("stale_map");
   });
 
@@ -345,11 +350,11 @@ describe("slot move protocol", () => {
     };
 
     const steps: (() => Promise<unknown>)[] = [
-      () => source.beginSlotExport(SLOT),
-      () => target.beginSlotImport(SLOT),
+      () => source.beginSlotExport(SLOT, TEST_MOVE),
+      () => target.beginSlotImport(SLOT, TEST_MOVE),
       () => copySlot(source, target, SLOT),
-      () => target.activateSlot(SLOT, 2),
-      () => source.releaseSlot(SLOT, 2),
+      () => target.activateSlot(SLOT, 2, TEST_MOVE),
+      () => source.releaseSlot(SLOT, 2, TEST_MOVE),
     ];
     const accepted = [await acceptedWrites("w0")];
     for (const [index, step] of steps.entries()) {
@@ -366,7 +371,7 @@ describe("slot move protocol", () => {
 
   it("keeps the frozen state across eviction", async () => {
     const source = await freshShard();
-    valueOf(await source.beginSlotExport(SLOT));
+    valueOf(await source.beginSlotExport(SLOT, TEST_MOVE));
     await evictDurableObject(source);
     expect(codeOf(await put(source, "probe", "v"))).toBe("slot_migrating");
   });
@@ -379,18 +384,18 @@ describe("slot move protocol", () => {
       valueOf(await put(source, key, key));
     }
     for (let repeat = 0; repeat < 2; repeat++) {
-      valueOf(await source.beginSlotExport(SLOT));
+      valueOf(await source.beginSlotExport(SLOT, TEST_MOVE));
     }
     for (let repeat = 0; repeat < 2; repeat++) {
-      valueOf(await target.beginSlotImport(SLOT));
+      valueOf(await target.beginSlotImport(SLOT, TEST_MOVE));
       // The whole copy runs twice, and the second beginSlotImport runs
       // after the first copy: it must not throw the copied rows away.
       await copySlot(source, target, SLOT);
     }
     expect(await rowsHeld(target, SLOT)).toBe(keys.length);
     for (let repeat = 0; repeat < 2; repeat++) {
-      valueOf(await target.activateSlot(SLOT, 2));
-      valueOf(await source.releaseSlot(SLOT, 2));
+      valueOf(await target.activateSlot(SLOT, 2, TEST_MOVE));
+      valueOf(await source.releaseSlot(SLOT, 2, TEST_MOVE));
     }
     for (const key of keys) {
       expect(valueOf(await get(target, key))).toBe(key);
@@ -417,28 +422,234 @@ describe("slot move protocol", () => {
     const stranger = unassignedShard();
     const conflicts = [
       // Not frozen: its data may still change, so it must not be read out.
-      await owner.exportSlotPage(SLOT, FIRST_SLOT_CURSOR),
-      await owner.importSlotPage(SLOT, {
-        kv: [],
-        accounts: [],
-        entries: [],
-        holds: [],
-        commits: [],
-        meta: null,
-        next: null,
-      }),
+      await owner.exportSlotPage(SLOT, FIRST_SLOT_CURSOR, TEST_MOVE),
+      await owner.importSlotPage(
+        SLOT,
+        {
+          kv: [],
+          accounts: [],
+          entries: [],
+          holds: [],
+          commits: [],
+          meta: null,
+          next: null,
+        },
+        TEST_MOVE,
+      ),
       // An owner must not start importing over live data.
-      await owner.beginSlotImport(SLOT),
+      await owner.beginSlotImport(SLOT, TEST_MOVE),
       // Releasing without having frozen first would drop live data.
-      await owner.releaseSlot(SLOT, 2),
-      await stranger.beginSlotExport(SLOT),
-      await stranger.activateSlot(SLOT, 2),
-      await stranger.releaseSlot(SLOT, 2),
+      await owner.releaseSlot(SLOT, 2, TEST_MOVE),
+      await stranger.beginSlotExport(SLOT, TEST_MOVE),
+      await stranger.activateSlot(SLOT, 2, TEST_MOVE),
+      await stranger.releaseSlot(SLOT, 2, TEST_MOVE),
     ];
     expect(conflicts.map(codeOf)).toEqual(
       new Array(conflicts.length).fill("slot_state_conflict"),
     );
     // Nothing was disturbed.
     expect(codeOf(await put(owner, "probe", "v"))).toBe("ok");
+  });
+});
+
+/** Every row a shard holds for a slot, per table, in primary-key order. */
+function slotRows(
+  shard: ShardStub,
+  slot: number,
+): Promise<Record<string, unknown[][]>> {
+  return runInDurableObject(shard, (_instance: Shard, state) => {
+    const tables: Record<string, string> = {
+      kv_versions: "key, seq",
+      kv_slots: "slot",
+      kv_commits: "idempotency_key",
+      accounts: "account_id",
+      entries: "account_id, version",
+      holds: "account_id, transfer_id",
+    };
+    return Object.fromEntries(
+      Object.entries(tables).map(([table, order]) => [
+        table,
+        [
+          ...state.storage.sql
+            .exec(
+              `SELECT * FROM ${table} WHERE slot = ? ORDER BY ${order}`,
+              slot,
+            )
+            .raw(),
+        ],
+      ]),
+    );
+  });
+}
+
+describe("copying while serving", () => {
+  it("keeps serving the slot during the live copy", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    valueOf(await put(source, "probe", "before"));
+    valueOf(await target.beginSlotImport(SLOT, TEST_MOVE));
+    valueOf(await source.beginSlotTracking(SLOT, TEST_MOVE));
+    await copySlot(source, target, SLOT);
+    expect(codeOf(await put(source, "probe", "during"))).toBe("ok");
+    expect(valueOf(await get(source, "probe"))).toBe("during");
+    // The target does not serve until it is activated.
+    expect(codeOf(await get(target, "probe"))).toBe("slot_migrating");
+  });
+
+  it("ends with the target holding exactly the frozen source", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    const keys = keysInSlot(SLOT, EXPORT_PAGE_ROWS + 20, "k");
+    for (const key of keys) {
+      valueOf(await put(source, key, `v0 ${key}`));
+    }
+    const [alice, bob] = keysInSlot(SLOT, 2, "acct") as [string, string];
+    valueOf(await source.createAccount("bank", "system"));
+    valueOf(await source.createAccount(alice, "user"));
+    valueOf(
+      await source.transfer(
+        {
+          transferId: "fund",
+          fromAccount: "bank",
+          toAccount: alice,
+          amount: 500,
+        },
+        "r0",
+      ),
+    );
+
+    let frozen: Record<string, unknown[][]> = {};
+    await moveSlot(source, target, SLOT, 2, async () => {
+      // Changes of every kind after the live copy read the rows: updates,
+      // new rows, tombstones, a new account with history, and rows that
+      // disappear outright.
+      for (const key of keys.slice(0, 50)) {
+        valueOf(await put(source, key, `v1 ${key}`));
+      }
+      valueOf(await put(source, "probe", "new"));
+      valueOf(await del(source, keys[60] as string));
+      valueOf(await source.createAccount(bob, "user"));
+      valueOf(
+        await source.transfer(
+          { transferId: "p1", fromAccount: alice, toAccount: bob, amount: 70 },
+          "r1",
+        ),
+      );
+      await runInDurableObject(source, (_instance: Shard, state) => {
+        state.storage.sql.exec(
+          "DELETE FROM kv_versions WHERE key = ? AND slot = ?",
+          keys[70],
+          SLOT,
+        );
+      });
+      frozen = await slotRows(source, SLOT);
+    });
+
+    expect(await slotRows(target, SLOT)).toEqual(frozen);
+    expect(valueOf(await get(target, keys[0] as string))).toBe(`v1 ${keys[0]}`);
+    expect(valueOf(await get(target, "probe"))).toBe("new");
+    expect(valueOf(await target.getAccount(bob)).balance).toBe(70);
+    // The release forgot the change set along with the data.
+    await runInDurableObject(source, (_instance: Shard, state) => {
+      expect(
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM slot_dirty")
+          .one().n,
+      ).toBe(0);
+    });
+  });
+
+  it("sends only what changed while the slot is frozen", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    for (const key of keysInSlot(SLOT, 300, "k")) {
+      valueOf(await put(source, key, "v"));
+    }
+    const pages = await moveSlot(source, target, SLOT, 2, async () => {
+      valueOf(await put(source, "probe", "late"));
+    });
+    const frozenPages = pages.filter((page) => page.changes !== undefined);
+    expect(frozenPages).toHaveLength(1);
+    // The new version and its idempotency record.
+    expect(
+      frozenPages[0]?.changes?.map((change) => change.table).sort(),
+    ).toEqual(["kv_commits", "kv_versions"]);
+    expect(valueOf(await get(target, "probe"))).toBe("late");
+  });
+});
+
+describe("move ids", () => {
+  const OTHER = "other-move";
+
+  it("refuses calls that belong to another move of the slot", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    valueOf(await target.beginSlotImport(SLOT, TEST_MOVE));
+    valueOf(await source.beginSlotTracking(SLOT, TEST_MOVE));
+    const refused = [
+      await source.beginSlotTracking(SLOT, OTHER),
+      await source.exportSlotPage(SLOT, FIRST_SLOT_CURSOR, OTHER),
+      await target.beginSlotImport(SLOT, OTHER),
+      await target.importSlotPage(
+        SLOT,
+        {
+          kv: [],
+          accounts: [],
+          entries: [],
+          holds: [],
+          commits: [],
+          meta: null,
+          next: null,
+        },
+        OTHER,
+      ),
+      await source.beginSlotExport(SLOT, OTHER),
+    ];
+    expect(refused.map(codeOf)).toEqual(
+      new Array(refused.length).fill("slot_state_conflict"),
+    );
+    // The right move carries on unaffected.
+    await copySlot(source, target, SLOT);
+    valueOf(await source.beginSlotExport(SLOT, TEST_MOVE));
+    expect(
+      codeOf(await source.exportSlotDelta(SLOT, FIRST_SLOT_CURSOR, OTHER)),
+    ).toBe("slot_state_conflict");
+    expect(codeOf(await target.activateSlot(SLOT, 2, OTHER))).toBe(
+      "slot_state_conflict",
+    );
+    valueOf(await target.activateSlot(SLOT, 2, TEST_MOVE));
+    expect(codeOf(await source.releaseSlot(SLOT, 2, OTHER))).toBe(
+      "slot_state_conflict",
+    );
+    valueOf(await source.releaseSlot(SLOT, 2, TEST_MOVE));
+  });
+
+  it("refuses a late call from an earlier move once the slot has moved on", async () => {
+    const first = await freshShard();
+    const second = unassignedShard();
+    valueOf(await put(first, "probe", "one"));
+    await moveSlot(first, second, SLOT, 2);
+    await moveSlot(second, first, SLOT, 3);
+    // A retry of the first move's release, delivered very late.
+    expect(
+      codeOf(await second.releaseSlot(SLOT, 2, "move-" + SLOT + "-2")),
+    ).toBe("slot_state_conflict");
+    expect(valueOf(await get(first, "probe"))).toBe("one");
+  });
+
+  it("keeps the changes recorded so far when tracking is started again", async () => {
+    const source = await freshShard();
+    valueOf(await source.beginSlotTracking(SLOT, TEST_MOVE));
+    valueOf(await put(source, "probe", "v"));
+    valueOf(await source.beginSlotTracking(SLOT, TEST_MOVE));
+    valueOf(await source.beginSlotExport(SLOT, TEST_MOVE));
+    const page = valueOf(
+      await source.exportSlotDelta(
+        SLOT,
+        { phase: "delta", key: "", version: 0 },
+        TEST_MOVE,
+      ),
+    );
+    expect(page.changes?.length).toBe(2);
   });
 });
