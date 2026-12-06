@@ -268,10 +268,26 @@ about 1,000 requests per second per Durable Object. `GET
 **A move is stuck** (the same slot stays in `moves`, and the log shows
 `rebalance step failed`): the Directory keeps retrying on its own. Read the
 error in the log. The usual cause is a shard that cannot be reached; when it
-comes back the move continues. There is no abort: a slot that has been
-frozen stays frozen until its move completes, which is what guarantees it
-is never writable on two shards. A move in state `live` has not frozen its
+comes back the move continues. A move in state `live` has not frozen its
 slot yet: the slot still serves while it waits.
+
+**Aborting a rebalance** (the target shard is unreachable for good, or
+the rebalance was a mistake):
+
+```sh
+curl -s -X DELETE -H "$AUTH" "$URL/admin/rebalance"
+watch -n 5 "curl -s -H '$AUTH' $URL/admin/shard-map | jq '.moves'"
+```
+
+It answers 202 with `{ newlyAborted, aborting, finishing }`. Every move
+that has not committed turns `aborting`: the alarm tells its target to
+drop the rows copied so far, then lets its source serve the slot again.
+Target first, so the slot can never be owned by two shards. Moves already
+`committed` or `activated` are past the point of no return and finish
+normally (`finishing`). The map never changes for an aborted slot, so
+Workers keep routing it to its source throughout. Once `moves` is empty,
+any rebalance may be asked for again. Aborting is idempotent; an aborting
+move whose target cannot be reached retries like any other step.
 
 ## Transfers
 
@@ -537,7 +553,6 @@ on afterwards.
 - Promotion replaces a whole shard; there is no way to restore single
   slots or keys into a live shard, other than re-applying them through the
   API.
-- No abort for a slot move that has started.
 - No safe in-place point-in-time recovery (see above).
 - Multi-key key-value transactions are limited to keys in one slot (one
   hash tag). Only ledger transfers span shards.

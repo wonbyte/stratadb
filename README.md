@@ -242,6 +242,10 @@ Every move has an id that goes with every call the Directory makes for it.
 A shard refuses a call that names a different move of the same slot, so a
 late or duplicated call from one move can never act on another.
 
+`DELETE /admin/rebalance` aborts a rebalance: moves that have not committed
+are undone (the target drops its copy first, then the source serves again)
+and committed ones finish.
+
 A slot is the unit of placement: all keys under one `{hash tag}` live in
 one slot, on one shard, served by one single-threaded Durable Object, and
 there are at most 64 shards. A tag that receives most of the traffic (one
@@ -641,6 +645,7 @@ the retry reports what happened.
 | ------------------------------ | ------- | ---------------------------------------------- |
 | `GET /admin/shard-map`         | 200     | the authoritative map and moves in progress    |
 | `POST /admin/rebalance`        | 202     | body `{ "shardCount": n }`, 1 to 64            |
+| `DELETE /admin/rebalance`      | 202     | abort the moves that have not committed        |
 | `GET /admin/audit`             | 200     | invariant check; `?deep=true` checks transfers |
 | `GET /admin/config`            | 200     | the runtime configuration in use               |
 | `PUT /admin/config`            | 200     | replace the runtime configuration              |

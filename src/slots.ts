@@ -239,6 +239,43 @@ export function releaseSlot(
   return true;
 }
 
+/**
+ * Target side, abort: give up an import that has not been activated. The
+ * caller deletes the slot's data in the same transaction. Idempotent: a
+ * slot never held here or already released needs nothing.
+ *
+ * @returns true when this call ended the import (data must be purged).
+ * @throws DomainError `slot_state_conflict` when the slot is owned or
+ *   exporting here: its move is past the point of no return, or it is not
+ *   this shard's import to abort.
+ */
+export function abortImport(sql: SqlStorage, slot: number): boolean {
+  const record = findSlot(sql, slot);
+  if (record === null || record.state === "released") {
+    return false;
+  }
+  if (record.state !== "importing") {
+    throw conflict(slot, "abort the import of", record);
+  }
+  writeSlot(sql, slot, "released", record.mapVersion);
+  return true;
+}
+
+/**
+ * Source side, abort: serve the slot again. Idempotent once owned.
+ * @throws DomainError `slot_state_conflict` from any other state.
+ */
+export function abortExport(sql: SqlStorage, slot: number): void {
+  const record = findSlot(sql, slot);
+  if (record?.state === "owned") {
+    return;
+  }
+  if (record?.state !== "exporting") {
+    throw conflict(slot, "abort the export of", record);
+  }
+  writeSlot(sql, slot, "owned", record.mapVersion);
+}
+
 /** Lists every slot record of this shard, ordered by slot. */
 export function listSlots(sql: SqlStorage): SlotRecord[] {
   return sql

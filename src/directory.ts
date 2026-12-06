@@ -22,6 +22,12 @@
  *   committed  B.activateSlot                                -> activated
  *   activated  publish the map to KV, A.releaseSlot          -> (row deleted)
  *
+ * An operator abort (see `abortMoves`) turns every move before `committed`
+ * into:
+ *
+ *   aborting   B.abortSlotImport (drops the copy), then
+ *              A.abortSlotExport (serves again)              -> (row deleted)
+ *
  * So the slot is unavailable only while the rows that changed during the
  * live copy are sent, not while all of it is. A move planned before the
  * live copy existed may still be in state `copying`, which copies the
@@ -84,7 +90,8 @@ export type MoveState =
   | "frozen"
   | "copying"
   | "committed"
-  | "activated";
+  | "activated"
+  | "aborting";
 
 /** One slot move in progress. */
 export interface Move {
@@ -144,6 +151,16 @@ export interface RebalancePlan {
   readonly version: number;
   /** How many slots will move. Zero when already balanced. */
   readonly plannedMoves: number;
+}
+
+/** Result of {@link Directory.abortMoves}. */
+export interface AbortReport {
+  /** Moves this call marked for abort. */
+  readonly newlyAborted: number;
+  /** Moves being undone, including ones marked by an earlier call. */
+  readonly aborting: number;
+  /** Committed moves, which finish instead. */
+  readonly finishing: number;
 }
 
 /** What one call to {@link Directory.stepMoves} did. */
@@ -246,6 +263,31 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
        )`,
     ],
   },
+  {
+    version: 5,
+    name: "aborting a move",
+    statements: [
+      // Rebuild to admit the 'aborting' state (see abortMoves()).
+      `CREATE TABLE moves_v5 (
+         slot INTEGER PRIMARY KEY,
+         move_id TEXT NOT NULL,
+         from_shard TEXT NOT NULL,
+         to_shard TEXT NOT NULL,
+         state TEXT NOT NULL
+           CHECK (state IN ('pending', 'live', 'freezing', 'frozen',
+                            'copying', 'committed', 'activated', 'aborting')),
+         cursor TEXT NOT NULL,
+         commit_version INTEGER
+       )`,
+      `INSERT INTO moves_v5
+         (slot, move_id, from_shard, to_shard, state, cursor, commit_version)
+       SELECT slot, move_id, from_shard, to_shard, state, cursor,
+              commit_version
+       FROM moves`,
+      "DROP TABLE moves",
+      "ALTER TABLE moves_v5 RENAME TO moves",
+    ],
+  },
 ];
 
 type MapRow = {
@@ -273,6 +315,7 @@ const MOVE_STATES: readonly MoveState[] = [
   "copying",
   "committed",
   "activated",
+  "aborting",
 ];
 
 function toMove(row: MoveRow): Move {
@@ -361,6 +404,45 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       await this.ctx.storage.setAlarm(Date.now());
     }
     return result;
+  }
+
+  /**
+   * Aborts the rebalance in progress. Every move that has not committed is
+   * marked `aborting` and undone by the alarm: its target drops the rows
+   * copied so far and its source, if frozen, serves again. Moves that have
+   * committed are past the point of no return and finish normally. The
+   * remembered plan is forgotten, so any rebalance may be asked for once
+   * the remaining moves are gone. Idempotent.
+   */
+  async abortMoves(): Promise<AbortReport> {
+    const report = this.ctx.storage.transactionSync(() => {
+      const uncommitted =
+        "state IN ('pending', 'live', 'freezing', 'frozen', 'copying')";
+      const aborting =
+        this.sql
+          .exec<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM moves WHERE ${uncommitted}`,
+          )
+          .toArray()[0]?.n ?? 0;
+      this.sql.exec(`UPDATE moves SET state = 'aborting' WHERE ${uncommitted}`);
+      this.sql.exec("DELETE FROM rebalance");
+      const counts = this.sql
+        .exec<{ state: string; n: number }>(
+          "SELECT state, COUNT(*) AS n FROM moves GROUP BY state",
+        )
+        .toArray();
+      const count = (match: (state: string) => boolean): number =>
+        counts.filter((row) => match(row.state)).reduce((a, r) => a + r.n, 0);
+      return {
+        newlyAborted: aborting,
+        aborting: count((state) => state === "aborting"),
+        finishing: count((state) => state !== "aborting"),
+      };
+    });
+    if (report.aborting + report.finishing > 0) {
+      await this.ctx.storage.setAlarm(Date.now());
+    }
+    return report;
   }
 
   /**
@@ -519,6 +601,8 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         return this.activate(move);
       case "activated":
         return this.release(move);
+      case "aborting":
+        return this.abortMove(move);
     }
   }
 
@@ -643,6 +727,27 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       "DELETE FROM moves WHERE slot = ? AND state = 'activated'",
       move.slot,
     );
+  }
+
+  /**
+   * aborting -> done: the target drops what it copied, then the source
+   * serves again. Target first: once the source serves again the target
+   * must already be unable to activate, or two shards could own the slot.
+   * The map never changed, so Workers kept routing the slot to the source
+   * throughout.
+   */
+  private async abortMove(move: Move): Promise<void> {
+    await this.callShard(move.to, (shard) =>
+      shard.abortSlotImport(move.slot, move.id),
+    );
+    await this.callShard(move.from, (shard) =>
+      shard.abortSlotExport(move.slot, move.id),
+    );
+    this.sql.exec(
+      "DELETE FROM moves WHERE slot = ? AND state = 'aborting'",
+      move.slot,
+    );
+    log("info", "slot move aborted", { ...move });
   }
 
   private requireCommitVersion(move: Move): number {

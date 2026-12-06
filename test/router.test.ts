@@ -355,7 +355,7 @@ describe("admin routes", () => {
   it("answers 405 and 404 like every other route", async () => {
     const wrongMethod = await call("/admin/rebalance");
     expect(wrongMethod.status).toBe(405);
-    expect(wrongMethod.headers.get("allow")).toBe("POST");
+    expect(wrongMethod.headers.get("allow")).toBe("POST, DELETE");
     await wrongMethod.body?.cancel();
     const unknown = await call("/admin/nothing");
     expect(unknown.status).toBe(404);

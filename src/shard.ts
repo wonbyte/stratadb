@@ -128,6 +128,8 @@ import {
 import {
   activateSlot,
   assignSlots,
+  abortExport,
+  abortImport,
   beginExport,
   beginImport,
   findSlot,
@@ -1127,6 +1129,47 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           // Tracking off first, so the purge is not recorded as changes.
           endTracking(this.sql, slot);
           purgeSlot(this.sql, slot);
+        }
+      }),
+    );
+  }
+
+  /**
+   * Target: an operator aborted the move before it committed. Drops the
+   * rows copied so far and forgets the slot. A call for a move this shard
+   * has no record of (it never reached here, or a later move replaced it)
+   * changes nothing. Idempotent.
+   */
+  abortSlotImport(slot: number, moveId: string): Result<void> {
+    return capture(() =>
+      this.write(() => {
+        const record = findSlotMove(this.sql, slot);
+        if (record !== null && record.moveId !== moveId) {
+          return;
+        }
+        if (abortImport(this.sql, slot)) {
+          purgeSlot(this.sql, slot);
+        }
+      }),
+    );
+  }
+
+  /**
+   * Source: an operator aborted the move before it committed. Serves the
+   * slot again (if it was frozen) and stops recording changes. The
+   * Directory aborts the target first, so the target can never come to
+   * own the slot once this has run. Idempotent.
+   */
+  abortSlotExport(slot: number, moveId: string): Result<void> {
+    return capture(() =>
+      this.write(() => {
+        const record = findSlotMove(this.sql, slot);
+        if (record !== null && record.moveId !== moveId) {
+          return;
+        }
+        abortExport(this.sql, slot);
+        if (record?.role === "source") {
+          endTracking(this.sql, slot);
         }
       }),
     );

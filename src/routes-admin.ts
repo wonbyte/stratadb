@@ -3,6 +3,7 @@
  *
  *   GET  /admin/shard-map    the authoritative map and moves in progress
  *   POST /admin/rebalance    spread slots evenly over { "shardCount": n }
+ *   DELETE /admin/rebalance  abort the moves that have not committed yet
  *   GET  /admin/config       the runtime configuration this Worker is using
  *   PUT  /admin/config       replace the runtime configuration
  *   GET  /admin/audit        cluster-wide invariant check (?deep=true)
@@ -15,6 +16,7 @@
 import { auditCluster } from "./audit";
 import {
   DIRECTORY_NAME,
+  type AbortReport,
   type Directory,
   type RebalancePlan,
 } from "./directory";
@@ -61,6 +63,17 @@ async function postRebalance(ctx: RequestContext): Promise<Response> {
     ),
   );
   return jsonResponse(202, plan);
+}
+
+/**
+ * Aborts the rebalance in progress and answers 202: the alarm undoes the
+ * moves. Poll GET /admin/shard-map until `moves` is empty.
+ */
+async function deleteRebalance(ctx: RequestContext): Promise<Response> {
+  const report = await withRetry(
+    async (): Promise<AbortReport> => await directory(ctx.env).abortMoves(),
+  );
+  return jsonResponse(202, report);
 }
 
 /**
@@ -139,7 +152,7 @@ export function handleAdmin(
     return dispatch(ctx, { GET: getShardMap });
   }
   if (segments[0] === "rebalance") {
-    return dispatch(ctx, { POST: postRebalance });
+    return dispatch(ctx, { POST: postRebalance, DELETE: deleteRebalance });
   }
   if (segments[0] === "audit") {
     return dispatch(ctx, { GET: getAudit });
