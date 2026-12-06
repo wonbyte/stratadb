@@ -195,6 +195,8 @@ describe("change capture", () => {
           "promotions",
           // Where an unfinished snapshot stands (see backup.ts).
           "snapshot_progress",
+          // R2 objects of large values waiting to be deleted (kv.ts).
+          "blob_trash",
         ]);
         const tables = sql
           .exec<{

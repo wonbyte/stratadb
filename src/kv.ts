@@ -44,9 +44,17 @@ import { validateId, validateKey, validateValue } from "./validation";
 /** A key as a reader sees it. `value` and `version` are null when absent. */
 export interface KvItem {
   readonly key: string;
+  /**
+   * The value. For a large value (see `blob`) this is the empty string and
+   * the bytes are in R2.
+   */
   readonly value: string | null;
   /** The sequence number of the commit that wrote this value. */
   readonly version: number | null;
+  /** When the value expires, in milliseconds since the epoch; null never. */
+  readonly expiresAt?: number | null;
+  /** A large value's reference in R2 (see large-values.ts); null otherwise. */
+  readonly blob?: string | null;
 }
 
 /** A consistent view of some keys of one slot. */
@@ -66,6 +74,10 @@ export interface KvRead {
 export interface KvWrite {
   readonly key: string;
   readonly value: string | null;
+  /** When the written value expires, in milliseconds; absent or null never. */
+  readonly expiresAt?: number | null;
+  /** A large value's reference in R2; `value` is then "". */
+  readonly blob?: string | null;
 }
 
 /** A transaction to commit against one slot. */
@@ -112,6 +124,13 @@ export const MAX_TXN_READS = 64;
 export const MAX_TXN_WRITES = 16;
 /** Most keys one snapshot read may ask for. */
 export const MAX_READ_KEYS = 64;
+/** Most keys one prefix scan returns per page. */
+export const MAX_SCAN_LIMIT = 1_000;
+/**
+ * Most bytes of values one scan page carries; the page ends early beyond
+ * it (always with at least one item), and `next` continues it.
+ */
+export const SCAN_PAGE_BYTES = 1024 * 1024;
 
 /**
  * How long a superseded version (and so the snapshots that need it) is
@@ -205,6 +224,33 @@ export const KV_COMMIT_EXISTED_MIGRATION_STATEMENTS: Migration["statements"] = [
   "ALTER TABLE kv_commits ADD COLUMN existed INTEGER",
 ];
 
+/**
+ * Shard migration 15: expiring keys, large values in R2, the slots a
+ * multi-slot commit spans (for consistent restores), and the R2 objects of
+ * large values waiting to be deleted.
+ */
+export const KV_V15_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE kv_versions ADD COLUMN expires_at INTEGER",
+  "ALTER TABLE kv_versions ADD COLUMN blob TEXT",
+  `CREATE INDEX kv_versions_by_expiry ON kv_versions (expires_at)
+     WHERE expires_at IS NOT NULL AND superseded_seq IS NULL`,
+  "ALTER TABLE kv_commits ADD COLUMN peers TEXT",
+  "ALTER TABLE kv_locks ADD COLUMN expires_at INTEGER",
+  // Not shard data: never logged, never moved with a slot.
+  `CREATE TABLE blob_trash (
+     blob TEXT PRIMARY KEY,
+     delete_after INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  "CREATE INDEX blob_trash_by_time ON blob_trash (delete_after)",
+];
+
+/**
+ * How long the R2 object of a large value outlives the last version that
+ * referred to it, in milliseconds: longer than backups reach back, so a
+ * restore to any point they cover finds every large value it needs.
+ */
+export const BLOB_GRACE_MS = 32 * 24 * 60 * 60 * 1_000;
+
 /** A slot's commit sequence and snapshot floor. */
 export interface KvSlotMeta {
   readonly seq: number;
@@ -262,16 +308,24 @@ export function commonSlot(keys: readonly string[]): number {
   return slot;
 }
 
+/** One stored version of a key. */
+type VersionRow = {
+  seq: number;
+  value: string | null;
+  expires_at: number | null;
+  blob: string | null;
+};
+
 /** The version of `key` visible at `snapshot`, tombstones included. */
 function versionAt(
   sql: SqlStorage,
   key: string,
   snapshot: number,
-): { seq: number; value: string | null } | null {
+): VersionRow | null {
   return (
     sql
-      .exec<{ seq: number; value: string | null }>(
-        `SELECT seq, value FROM kv_versions
+      .exec<VersionRow>(
+        `SELECT seq, value, expires_at, blob FROM kv_versions
          WHERE key = ? AND seq <= ? ORDER BY seq DESC LIMIT 1`,
         key,
         snapshot,
@@ -280,21 +334,91 @@ function versionAt(
   );
 }
 
+/** Whether a stored version is a live value at time `now`. */
+function isLive(row: VersionRow | null, now: number): row is VersionRow {
+  return (
+    row !== null &&
+    row.value !== null &&
+    (row.expires_at === null || row.expires_at > now)
+  );
+}
+
+/** The reader's view of one stored version. */
+function itemOf(key: string, row: VersionRow | null, now: number): KvItem {
+  if (!isLive(row, now)) {
+    return { key, value: null, version: null };
+  }
+  // The optional fields only when set, so an ordinary value reads as it
+  // always did.
+  return {
+    key,
+    value: row.value,
+    version: row.seq,
+    ...(row.expires_at === null ? {} : { expiresAt: row.expires_at }),
+    ...(row.blob === null ? {} : { blob: row.blob }),
+  };
+}
+
 /**
  * Whether `key` had a live (non-deleted) value just before commit `seq`.
  * Lets a replayed write report what the original write saw.
  */
-export function liveBefore(sql: SqlStorage, key: string, seq: number): boolean {
-  const row = versionAt(sql, key, seq - 1);
-  return row !== null && row.value !== null;
+export function liveBefore(
+  sql: SqlStorage,
+  key: string,
+  seq: number,
+  now: number,
+): boolean {
+  return isLive(versionAt(sql, key, seq - 1), now);
 }
 
-/** A tombstone reads as "absent": no value and no version. */
-function itemAt(sql: SqlStorage, key: string, snapshot: number): KvItem {
-  const row = versionAt(sql, key, snapshot);
-  return row === null || row.value === null
-    ? { key, value: null, version: null }
-    : { key, value: row.value, version: row.seq };
+/**
+ * A tombstone, or a value past its expiry, reads as "absent": no value and
+ * no version. Expiry follows the wall clock, as a time-to-live must.
+ */
+function itemAt(
+  sql: SqlStorage,
+  key: string,
+  snapshot: number,
+  now: number,
+): KvItem {
+  return itemOf(key, versionAt(sql, key, snapshot), now);
+}
+
+/**
+ * Refuses to read keys a multi-slot transaction is committing (kv-txn.ts):
+ * a reader waits (the Worker retries `key_locked`) until every part of it
+ * is applied, so a reader that has seen one part of a transaction, on any
+ * slot, can never then read a key of another part from before it.
+ * @throws DomainError `key_locked`.
+ */
+function assertNotBeingWritten(sql: SqlStorage, keys: readonly string[]) {
+  for (const key of keys) {
+    const locked = sql
+      .exec(
+        "SELECT 1 FROM kv_locks WHERE key = ? AND mode = 'write' LIMIT 1",
+        key,
+      )
+      .toArray();
+    if (locked.length > 0) {
+      throw new DomainError(
+        "key_locked",
+        `key ${key} is being written by a transaction; retry shortly`,
+      );
+    }
+  }
+}
+
+/** Options of a read. */
+export interface ReadOptions {
+  /** The current time, for expiry. */
+  readonly now: number;
+  /**
+   * Whether to wait for (refuse with `key_locked`) keys a multi-slot
+   * transaction is committing. True for every client read; false for the
+   * shard's own look at a key inside a write.
+   */
+  readonly waitForCommits: boolean;
 }
 
 /**
@@ -309,6 +433,7 @@ export function readKeys(
   sql: SqlStorage,
   keys: readonly string[],
   snapshot: number | null,
+  options: ReadOptions,
 ): KvSnapshot {
   if (keys.length > MAX_READ_KEYS) {
     throw new DomainError(
@@ -318,8 +443,26 @@ export function readKeys(
   }
   const slot = commonSlot(keys);
   requireOwned(sql, slot);
+  // A read at a named snapshot is of the past: a transaction still being
+  // committed lands at a later sequence, so it need not wait.
+  if (options.waitForCommits && snapshot === null) {
+    assertNotBeingWritten(sql, keys);
+  }
   const meta = readSlotMeta(sql, slot);
-  const at = snapshot ?? meta.seq;
+  const at = snapshotFor(meta, snapshot);
+  return {
+    snapshot: at,
+    items: keys.map((key) => itemAt(sql, key, at, options.now)),
+  };
+}
+
+/**
+ * The snapshot a read is served at: `requested`, or the slot's latest.
+ * @throws DomainError `invalid_request` for one from the future,
+ *   `snapshot_expired` for one whose versions are collected.
+ */
+function snapshotFor(meta: KvSlotMeta, requested: number | null): number {
+  const at = requested ?? meta.seq;
   if (!Number.isSafeInteger(at) || at < 0 || at > meta.seq) {
     throw new DomainError(
       "invalid_request",
@@ -332,7 +475,147 @@ export function readKeys(
       `snapshot ${at} is older than the oldest retained snapshot ${meta.snapshotFloor}`,
     );
   }
-  return { snapshot: at, items: keys.map((key) => itemAt(sql, key, at)) };
+  return at;
+}
+
+/** One page of a prefix scan. */
+export interface KvScanPage extends KvSnapshot {
+  /** The key to continue after (with the same snapshot); null at the end. */
+  readonly next: string | null;
+}
+
+/**
+ * The smallest string greater than every string that starts with
+ * `prefix`, or null when there is none (a prefix of only U+10FFFF).
+ */
+export function prefixUpperBound(prefix: string): string | null {
+  const points = Array.from(prefix);
+  while (points.length > 0) {
+    const last = (points.pop() as string).codePointAt(0) as number;
+    if (last < 0x10ffff) {
+      // Skip the surrogate range: SQLite compares UTF-8 bytes, in which
+      // code point order holds for every scalar value.
+      const next = last + 1 === 0xd800 ? 0xe000 : last + 1;
+      return points.join("") + String.fromCodePoint(next);
+    }
+  }
+  return null;
+}
+
+/**
+ * The slot every key starting with `prefix` lives in: the prefix must
+ * contain a whole hash tag, `{...}`, so that all such keys share it.
+ * @throws DomainError `invalid_request` otherwise.
+ */
+export function prefixSlot(prefix: string): number {
+  const open = prefix.indexOf("{");
+  const close = open === -1 ? -1 : prefix.indexOf("}", open + 1);
+  if (close <= open + 1) {
+    throw new DomainError(
+      "invalid_request",
+      "a prefix must include a whole {hash tag}, for example {user:42}:, so that its keys live together",
+    );
+  }
+  return slotOf(prefix);
+}
+
+/**
+ * Lists the live keys of one slot that start with `prefix`, in key order,
+ * after `after`, at one snapshot. Consecutive pages read with the snapshot
+ * of the first see one consistent state (for five minutes).
+ *
+ * @param withValues false to list keys and versions only.
+ * @throws DomainError as {@link readKeys}, and `key_locked` while a
+ *   multi-slot transaction is writing a key in the range.
+ */
+export function scanKeys(
+  sql: SqlStorage,
+  scan: {
+    readonly prefix: string;
+    readonly after: string | null;
+    readonly limit: number;
+    readonly snapshot: number | null;
+    readonly withValues: boolean;
+  },
+  options: ReadOptions,
+): KvScanPage {
+  const slot = prefixSlot(scan.prefix);
+  if (
+    !Number.isSafeInteger(scan.limit) ||
+    scan.limit < 1 ||
+    scan.limit > MAX_SCAN_LIMIT
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `limit must be between 1 and ${MAX_SCAN_LIMIT}`,
+    );
+  }
+  requireOwned(sql, slot);
+  const upper = prefixUpperBound(scan.prefix);
+  const from =
+    scan.after !== null && scan.after >= scan.prefix ? scan.after : null;
+  if (options.waitForCommits && scan.snapshot === null) {
+    const locked = sql
+      .exec(
+        `SELECT 1 FROM kv_locks
+         WHERE slot = ? AND mode = 'write' AND key >= ? AND (? IS NULL OR key < ?)
+         LIMIT 1`,
+        slot,
+        scan.prefix,
+        upper,
+        upper,
+      )
+      .toArray();
+    if (locked.length > 0) {
+      throw new DomainError(
+        "key_locked",
+        "a transaction is writing keys under this prefix; retry shortly",
+      );
+    }
+  }
+  const at = snapshotFor(readSlotMeta(sql, slot), scan.snapshot);
+  const items: KvItem[] = [];
+  let bytes = 0;
+  let more = false;
+  // One row per key: the newest version at or below the snapshot. The
+  // primary key (key, seq) makes this a range scan of the prefix. No await
+  // happens while the cursor is open, so stopping early is safe.
+  for (const row of sql.exec<VersionRow & { key: string }>(
+    `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+     WHERE key >= ? AND (? IS NULL OR key < ?) AND (? IS NULL OR key > ?)
+       AND slot = ? AND seq <= ?
+       AND seq = (SELECT MAX(seq) FROM kv_versions
+                  WHERE key = v.key AND seq <= ?)
+     ORDER BY key`,
+    scan.prefix,
+    upper,
+    upper,
+    from,
+    from,
+    slot,
+    at,
+    at,
+  )) {
+    const item = itemOf(row.key, row, options.now);
+    if (item.version === null) {
+      continue;
+    }
+    if (
+      items.length === scan.limit ||
+      (items.length > 0 && bytes >= SCAN_PAGE_BYTES)
+    ) {
+      more = true;
+      break;
+    }
+    const value = scan.withValues ? item.value : null;
+    items.push({ ...item, value });
+    bytes += row.key.length + (value?.length ?? 0);
+  }
+  return {
+    snapshot: at,
+    items,
+    next: more ? (items.at(-1)?.key ?? null) : null,
+  };
 }
 
 export function validateCommit(commit: KvCommit): void {
@@ -413,9 +696,10 @@ export function validateReads(
   reads: readonly KvRead[],
   currentSeq: number,
   onMismatch: ErrorCode,
+  now: number,
 ): void {
   for (const read of reads) {
-    const current = itemAt(sql, read.key, currentSeq);
+    const current = itemAt(sql, read.key, currentSeq, now);
     if (current.version !== read.version) {
       throw new DomainError(
         onMismatch,
@@ -434,8 +718,9 @@ export function writeVersion(
   now: number,
 ): void {
   const current = versionAt(sql, write.key, seq);
-  if (write.value === null && (current === null || current.value === null)) {
-    // Deleting a key that does not exist: nothing to record.
+  if (write.value === null && !isLive(current, now)) {
+    // Deleting a key that does not exist (or has expired): nothing to
+    // record. An expired version stays current and reads as absent.
     return;
   }
   sql.exec(
@@ -446,13 +731,16 @@ export function writeVersion(
     write.key,
   );
   sql.exec(
-    `INSERT INTO kv_versions (key, seq, slot, value, written_at)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO kv_versions
+       (key, seq, slot, value, written_at, expires_at, blob)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     write.key,
     seq,
     slot,
     write.value,
     now,
+    write.value === null ? null : (write.expiresAt ?? null),
+    write.value === null ? null : (write.blob ?? null),
   );
 }
 
@@ -473,15 +761,25 @@ export function collectGarbage(
   // the tombstone first would bring the deleted value back. In this order
   // a batch can only end with the tombstone still in place.
   const cutoff = now - VERSION_RETENTION_MS;
+  // A current version past its time-to-live goes like a tombstone: it
+  // reads as absent for every snapshot already, and the versions before it
+  // were superseded earlier still, so they are collected first.
   const expired = sql
-    .exec<{ key: string; seq: number; superseded_seq: number | null }>(
-      `SELECT key, seq, superseded_seq FROM kv_versions
+    .exec<{
+      key: string;
+      seq: number;
+      superseded_seq: number | null;
+      blob: string | null;
+    }>(
+      `SELECT key, seq, superseded_seq, blob FROM kv_versions
        WHERE slot = ? AND (
          (superseded_at IS NOT NULL AND superseded_at < ?) OR
-         (superseded_seq IS NULL AND value IS NULL AND written_at < ?)
+         (superseded_seq IS NULL AND value IS NULL AND written_at < ?) OR
+         (superseded_seq IS NULL AND expires_at IS NOT NULL AND expires_at < ?)
        )
        ORDER BY key, seq LIMIT ?`,
       slot,
+      cutoff,
       cutoff,
       cutoff,
       GC_BATCH_ROWS,
@@ -494,6 +792,9 @@ export function collectGarbage(
       row.key,
       row.seq,
     );
+    if (row.blob !== null) {
+      trashBlob(sql, row.blob, now);
+    }
     // Snapshots before the superseding commit needed this version.
     floor = Math.max(floor, row.superseded_seq ?? 0);
   }
@@ -513,6 +814,63 @@ export function collectGarbage(
     now,
     GC_BATCH_ROWS,
   );
+}
+
+/**
+ * Schedules the R2 object of a large value for deletion, once no restore
+ * can need it (see BLOB_GRACE_MS). Large-value references are unique to
+ * one write, so nothing else refers to the object.
+ */
+export function trashBlob(sql: SqlStorage, blob: string, now: number): void {
+  sql.exec(
+    `INSERT INTO blob_trash (blob, delete_after) VALUES (?, ?)
+     ON CONFLICT (blob) DO NOTHING`,
+    blob,
+    now + BLOB_GRACE_MS,
+  );
+}
+
+/**
+ * The owned slots with values past their time-to-live (and retention) that
+ * no write has collected yet, for the shard's alarm to sweep.
+ */
+export function slotsWithExpiredKeys(
+  sql: SqlStorage,
+  now: number,
+  limit: number,
+): number[] {
+  return sql
+    .exec<{ slot: number }>(
+      `SELECT DISTINCT v.slot FROM kv_versions AS v
+       JOIN slots AS s ON s.slot = v.slot AND s.state = 'owned'
+       WHERE v.expires_at IS NOT NULL AND v.superseded_seq IS NULL
+         AND v.expires_at < ?
+       LIMIT ?`,
+      now - VERSION_RETENTION_MS,
+      limit,
+    )
+    .toArray()
+    .map((row) => row.slot);
+}
+
+/** When the next sweep of expired keys is due; null for none. */
+export function nextExpirySweep(sql: SqlStorage): number | null {
+  const row = sql
+    .exec<{ at: number | null }>(
+      `SELECT MIN(expires_at) AS at FROM kv_versions
+       WHERE expires_at IS NOT NULL AND superseded_seq IS NULL`,
+    )
+    .one();
+  return row.at === null ? null : row.at + VERSION_RETENTION_MS + 1;
+}
+
+/** When the next large value's R2 object may be deleted; null for none. */
+export function nextBlobDelete(sql: SqlStorage): number | null {
+  return sql
+    .exec<{ at: number | null }>(
+      "SELECT MIN(delete_after) AS at FROM blob_trash",
+    )
+    .one().at;
 }
 
 /**
@@ -594,13 +952,13 @@ export function commitKeys(
   );
 
   const meta = readSlotMeta(sql, slot);
-  validateReads(sql, commit.reads, meta.seq, onMismatch);
+  validateReads(sql, commit.reads, meta.seq, onMismatch, now);
 
   const single = commit.writes.length === 1 ? commit.writes[0] : undefined;
   const existedBefore =
     single === undefined
       ? null
-      : itemAt(sql, single.key, meta.seq).version !== null;
+      : itemAt(sql, single.key, meta.seq, now).version !== null;
   const seq = meta.seq + 1;
   writeSlotMeta(sql, slot, { ...meta, seq });
   for (const write of commit.writes) {

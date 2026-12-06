@@ -239,12 +239,24 @@ export async function readBodyText(
   request: Request,
   maxBytes: number,
 ): Promise<string> {
+  return decodeUtf8(await readBodyBytes(request, maxBytes));
+}
+
+/**
+ * Reads a request body as bytes, refusing more than `maxBytes` without
+ * buffering the excess.
+ * @throws DomainError `payload_too_large`.
+ */
+export async function readBodyBytes(
+  request: Request,
+  maxBytes: number,
+): Promise<Uint8Array> {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > maxBytes) {
     throw tooLarge(maxBytes);
   }
   if (request.body === null) {
-    return "";
+    return new Uint8Array(0);
   }
 
   const chunks: Uint8Array[] = [];
@@ -269,6 +281,14 @@ export async function readBodyText(
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return bytes;
+}
+
+/**
+ * Decodes UTF-8 exactly.
+ * @throws DomainError `invalid_request` for bytes that are not UTF-8.
+ */
+export function decodeUtf8(bytes: Uint8Array): string {
   try {
     // `fatal` makes invalid UTF-8 an error instead of silently replacing
     // bytes, and `ignoreBOM` keeps a leading byte-order mark as part of the

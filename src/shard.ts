@@ -44,6 +44,10 @@ import {
   markTransactionEnd,
   readBackupState,
   RESTORE_STATE_MIGRATION_STATEMENTS,
+  HOLDS_COLUMNS_AT_MIGRATION_6,
+  KV_COMMITS_COLUMNS_AT_MIGRATION_10,
+  KV_LOCKS_COLUMNS_AT_MIGRATION_14,
+  KV_PARTS_COLUMNS_AT_MIGRATION_14,
   retriggerStatements,
   triggerStatements,
   SNAPSHOT_TIME_MIGRATION_STATEMENTS,
@@ -85,16 +89,24 @@ import {
   type TransferRequest,
 } from "./ledger";
 import {
+  collectGarbage,
   commitKeys,
   KV_MIGRATION_STATEMENTS,
   KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
+  KV_V15_MIGRATION_STATEMENTS,
   liveBefore,
+  nextBlobDelete,
+  nextExpirySweep,
   readKeys,
+  scanKeys,
+  slotsWithExpiredKeys,
+  type KvScanPage,
   type KvCommit,
   type KvCommitOutcome,
   type KvItem,
   type KvRead,
   type KvSnapshot,
+  type KvWrite,
 } from "./kv";
 import {
   abortKvPart,
@@ -111,6 +123,7 @@ import {
   type KvPrepareOutcome,
   type PreparedPart,
 } from "./kv-txn";
+import { blobObjectKey } from "./large-values";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
@@ -194,7 +207,7 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "attempt number on holds",
     statements: [
       ...HOLD_ATTEMPT_MIGRATION_STATEMENTS,
-      ...retriggerStatements("holds"),
+      ...retriggerStatements("holds", HOLDS_COLUMNS_AT_MIGRATION_6),
     ],
   },
   {
@@ -217,7 +230,7 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "outcome of single-key writes in idempotency records",
     statements: [
       ...KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
-      ...retriggerStatements("kv_commits"),
+      ...retriggerStatements("kv_commits", KV_COMMITS_COLUMNS_AT_MIGRATION_10),
     ],
   },
   {
@@ -240,8 +253,39 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "multi-slot key-value transactions",
     statements: [
       ...KV_TXN_MIGRATION_STATEMENTS,
-      ...triggerStatements("kv_parts"),
-      ...triggerStatements("kv_locks"),
+      ...triggerStatements("kv_parts", KV_PARTS_COLUMNS_AT_MIGRATION_14),
+      ...triggerStatements("kv_locks", KV_LOCKS_COLUMNS_AT_MIGRATION_14),
+    ],
+  },
+  {
+    version: 15,
+    name: "expiring keys, large values, prefix scans, transaction peers",
+    statements: [
+      ...KV_V15_MIGRATION_STATEMENTS,
+      "ALTER TABLE kv_parts ADD COLUMN peers TEXT",
+      ...retriggerStatements("kv_versions", [
+        "key",
+        "seq",
+        "slot",
+        "value",
+        "written_at",
+        "superseded_seq",
+        "superseded_at",
+        "expires_at",
+        "blob",
+      ]),
+      ...retriggerStatements("kv_commits", [
+        ...KV_COMMITS_COLUMNS_AT_MIGRATION_10,
+        "peers",
+      ]),
+      ...retriggerStatements("kv_locks", [
+        ...KV_LOCKS_COLUMNS_AT_MIGRATION_14,
+        "expires_at",
+      ]),
+      ...retriggerStatements("kv_parts", [
+        ...KV_PARTS_COLUMNS_AT_MIGRATION_14,
+        "peers",
+      ]),
     ],
   },
 ];
@@ -315,6 +359,11 @@ export interface BackupStatus extends BackupState {
 export const IN_DOUBT_TIMEOUT_MS = 30_000;
 /** Pause between inquiries about a hold that is still undecided. */
 const IN_DOUBT_RETRY_DELAY_MS = 10_000;
+/** Slots one alarm run sweeps for expired keys. */
+const EXPIRY_SLOTS_PER_ALARM = 16;
+/** R2 objects of large values one alarm run deletes (one batch call). */
+const BLOB_DELETES_PER_ALARM = 500;
+
 /** Holds looked into per alarm run, to bound the work of one run. */
 const IN_DOUBT_BATCH_SIZE = 50;
 
@@ -328,6 +377,14 @@ export interface PutResult {
   readonly version: number;
   /** True when this was a retry of a write that had already been applied. */
   readonly replayed: boolean;
+}
+
+/** Optional parts of a single-key put. */
+export interface PutExtras {
+  /** Time-to-live in milliseconds; the value expires that long after the write. */
+  readonly ttlMs?: number | null;
+  /** A large value already uploaded to R2 (see large-values.ts). */
+  readonly blob?: { readonly ref: string; readonly digest: string };
 }
 
 /** The result of a single-key delete. */
@@ -388,7 +445,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   getValue(key: string, snapshot: number | null): Result<KvItem> {
     return capture(() => {
-      const [item] = readKeys(this.sql, [key], snapshot).items;
+      const [item] = readKeys(this.sql, [key], snapshot, this.reading()).items;
       // readKeys returns exactly one item per requested key.
       return item as KvItem;
     });
@@ -404,7 +461,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   readLatest(key: string, knownVersion: number | null): Result<LatestRead> {
     return capture(() => {
-      const view = readKeys(this.sql, [key], null);
+      const view = readKeys(this.sql, [key], null, this.reading());
       // readKeys returns exactly one item per requested key.
       const item = view.items[0] as KvItem;
       const unchanged = item.version !== null && item.version === knownVersion;
@@ -431,18 +488,27 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     value: string,
     condition: WriteCondition,
     idempotencyKey: string,
+    extras: PutExtras = {},
   ): Promise<Result<PutResult>> {
     // Computed before the transaction: hashing is asynchronous, and nothing
     // has been read yet, so letting other requests in here is harmless.
-    const fingerprint = await writeFingerprint(key, value, condition);
+    const fingerprint = await writeFingerprint(
+      key,
+      extras.blob === undefined ? value : extras.blob.digest,
+      condition,
+      extras.ttlMs ?? null,
+    );
+    const expiresAt =
+      extras.ttlMs === undefined || extras.ttlMs === null
+        ? null
+        : Date.now() + extras.ttlMs;
     return capture(() =>
       // The read of the current version and the write are in one
       // synchronous transaction, so no other request can slip in between.
       this.write(() => {
         const existed = this.currentVersion(key) !== null;
         const { snapshot, replayed, existedBefore } = this.commitOne(
-          key,
-          value,
+          { key, value, expiresAt, blob: extras.blob?.ref ?? null },
           condition,
           idempotencyKey,
           fingerprint,
@@ -450,7 +516,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         // A replay reports what the ORIGINAL write found, not what is
         // there now (which is, at the least, the original write itself).
         const created = replayed
-          ? !(existedBefore ?? liveBefore(this.sql, key, snapshot))
+          ? !(existedBefore ?? liveBefore(this.sql, key, snapshot, Date.now()))
           : !existed;
         return {
           outcome: created ? "created" : "updated",
@@ -470,19 +536,18 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     condition: WriteCondition,
     idempotencyKey: string,
   ): Promise<Result<DeleteResult>> {
-    const fingerprint = await writeFingerprint(key, null, condition);
+    const fingerprint = await writeFingerprint(key, null, condition, null);
     return capture(() =>
       this.write(() => {
         const existedNow = this.currentVersion(key) !== null;
         const { snapshot, replayed, existedBefore } = this.commitOne(
-          key,
-          null,
+          { key, value: null },
           condition,
           idempotencyKey,
           fingerprint,
         );
         const existed = replayed
-          ? (existedBefore ?? liveBefore(this.sql, key, snapshot))
+          ? (existedBefore ?? liveBefore(this.sql, key, snapshot, Date.now()))
           : existedNow;
         return { existed, snapshot, replayed };
       }),
@@ -494,7 +559,31 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     keys: readonly string[],
     snapshot: number | null,
   ): Result<KvSnapshot> {
-    return capture(() => readKeys(this.sql, keys, snapshot));
+    return capture(() => readKeys(this.sql, keys, snapshot, this.reading()));
+  }
+
+  /**
+   * Reads the latest values of keys of several slots of this shard, one
+   * snapshot per slot: the batch read. Large values come without their
+   * bytes (`blob` set, `value` ""), for the Worker to fetch from R2.
+   */
+  readSlots(
+    groups: readonly (readonly string[])[],
+  ): Result<readonly KvSnapshot[]> {
+    return capture(() =>
+      groups.map((keys) => readKeys(this.sql, keys, null, this.reading())),
+    );
+  }
+
+  /** One page of a prefix scan. See {@link scanKeys}. */
+  scanKeys(scan: {
+    readonly prefix: string;
+    readonly after: string | null;
+    readonly limit: number;
+    readonly snapshot: number | null;
+    readonly withValues: boolean;
+  }): Result<KvScanPage> {
+    return capture(() => scanKeys(this.sql, scan, this.reading()));
   }
 
   /**
@@ -619,7 +708,12 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): Promise<Result<KvPrepareOutcome>> {
     const result = capture(() =>
       this.write(() =>
-        prepareKvPart(this.sql, part, Date.now() + IN_DOUBT_TIMEOUT_MS),
+        prepareKvPart(
+          this.sql,
+          part,
+          Date.now() + IN_DOUBT_TIMEOUT_MS,
+          Date.now(),
+        ),
       ),
     );
     this.logPart("prepare", part, requestId, result);
@@ -674,6 +768,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       }
     } catch (error) {
       log("error", "in-doubt resolution failed", errorFields(error));
+    }
+    try {
+      await this.sweepExpired();
+    } catch (error) {
+      log("error", "expired-key sweep failed", errorFields(error));
     }
     try {
       await shipLog(
@@ -951,6 +1050,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           requireNoParts(this.sql, slot);
         }
         fenceSlots(this.sql, slots, mapVersion);
+        // The copy taking over may still refer to large values this shard
+        // collected after the restore point; their deletion is called off.
+        // (A few objects no one needs may stay behind: storage, never a
+        // missing value.)
+        this.sql.exec("DELETE FROM blob_trash");
         return slotSequences(this.sql);
       }),
     );
@@ -1500,6 +1604,40 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * Collects values past their time-to-live in slots no write has visited,
+   * and deletes the R2 objects of large values no restore can need any
+   * more. A bounded amount per alarm run.
+   */
+  private async sweepExpired(): Promise<void> {
+    const now = Date.now();
+    for (const slot of slotsWithExpiredKeys(
+      this.sql,
+      now,
+      EXPIRY_SLOTS_PER_ALARM,
+    )) {
+      this.write(() => {
+        if (this.slotIs(slot, "owned")) {
+          collectGarbage(this.sql, slot, now);
+        }
+      });
+    }
+    const due = this.sql
+      .exec<{ blob: string }>(
+        "SELECT blob FROM blob_trash WHERE delete_after <= ? ORDER BY delete_after LIMIT ?",
+        now,
+        BLOB_DELETES_PER_ALARM,
+      )
+      .toArray()
+      .map((row) => row.blob);
+    if (due.length > 0) {
+      await this.env.BACKUPS.delete(due.map(blobObjectKey));
+      for (const blob of due) {
+        this.sql.exec("DELETE FROM blob_trash WHERE blob = ?", blob);
+      }
+    }
+  }
+
+  /**
    * Points the alarm at whichever work is due first: the earliest hold
    * check, or shipping when records are waiting. Leaves it unset when
    * there is nothing to do. The minimum delay keeps a hold that cannot be
@@ -1517,6 +1655,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ? []
         : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
+      ...[nextExpirySweep(this.sql), nextBlobDelete(this.sql)]
+        .filter((at): at is number => at !== null)
+        .map((at) => Math.max(at, now + LOG_SHIP_DELAY_MS)),
       // An unfinished snapshot carries on in the next run.
       ...(snapshotInProgress(this.sql) &&
       readBackupState(this.sql).restoredFrom === null
@@ -1579,17 +1720,27 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /** The current version of a key, or null when it does not exist. */
   private currentVersion(key: string): number | null {
     // readKeys returns exactly one item per requested key.
-    return (readKeys(this.sql, [key], null).items[0] as KvItem).version;
+    return (
+      readKeys(this.sql, [key], null, {
+        now: Date.now(),
+        waitForCommits: false,
+      }).items[0] as KvItem
+    ).version;
+  }
+
+  /** How client reads see the data: as of now, waiting for commits. */
+  private reading(): { now: number; waitForCommits: true } {
+    return { now: Date.now(), waitForCommits: true };
   }
 
   /** A single-key commit whose only "read" is the write condition. */
   private commitOne(
-    key: string,
-    value: string | null,
+    write: KvWrite,
     condition: WriteCondition,
     idempotencyKey: string,
     fingerprint: string,
   ): KvCommitOutcome {
+    const { key } = write;
     const reads: KvRead[] =
       condition.kind === "any"
         ? []
@@ -1603,7 +1754,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       this.sql,
       {
         reads,
-        writes: [{ key, value }],
+        writes: [write],
         idempotencyKey,
         fingerprint,
       },
@@ -1639,6 +1790,13 @@ function writeFingerprint(
   key: string,
   value: string | null,
   condition: WriteCondition,
+  ttlMs: number | null,
 ): Promise<string> {
-  return sha256Hex(JSON.stringify([key, value, condition]));
+  // Without a time-to-live the fingerprint is what it always was, so that
+  // records stored before expiring keys existed still match their retries.
+  return sha256Hex(
+    JSON.stringify(
+      ttlMs === null ? [key, value, condition] : [key, value, condition, ttlMs],
+    ),
+  );
 }

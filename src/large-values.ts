@@ -1,0 +1,103 @@
+/**
+ * Large values: values above the 64 KiB a shard row holds, up to
+ * MAX_LARGE_VALUE_BYTES, kept in R2.
+ *
+ * The bytes go to R2 first, under a name unique to this one write; the
+ * shard then commits a normal version whose value is "" and whose `blob`
+ * column holds the reference. Everything else (versions, conditions,
+ * idempotency, snapshots, slot moves, backups) works exactly as for small
+ * values, because to the shard it is a small value. Readers fetch the bytes
+ * from R2 by the reference.
+ *
+ * Lifetime of an object
+ *  - A write that fails (a failed condition, say) or turns out to be a
+ *    replay deletes the object it uploaded at once.
+ *  - When garbage collection drops the last version that refers to an
+ *    object, the shard schedules its deletion for BLOB_GRACE_MS later,
+ *    beyond the reach of backups, so a point-in-time restore still finds
+ *    it.
+ *  - A Worker that dies between upload and commit leaves an object no
+ *    version refers to. That costs storage, never correctness.
+ *
+ * A reference reads `<size>:<id>`: the byte size, for listings, and the id
+ * of the object (`blobs/<id>` in the backup bucket).
+ */
+
+import { DomainError } from "./errors";
+import { sha256Hex } from "./digest";
+
+/** The largest value accepted, in bytes. */
+export const MAX_LARGE_VALUE_BYTES = 25 * 1024 * 1024;
+
+/** The R2 object of a reference. */
+export function blobObjectKey(blob: string): string {
+  const id = blob.slice(blob.indexOf(":") + 1);
+  return `blobs/${id}`;
+}
+
+/** The byte size a reference records. */
+export function blobSize(blob: string): number {
+  return Number(blob.slice(0, blob.indexOf(":")));
+}
+
+/** A value uploaded to R2, ready to be committed. */
+export interface UploadedBlob {
+  /** The reference to store with the version. */
+  readonly blob: string;
+  /**
+   * A digest of the bytes, standing in for the value in the request
+   * fingerprint: a retry uploads again, under a new id, but the same bytes
+   * must count as the same request.
+   */
+  readonly digest: string;
+}
+
+/**
+ * Uploads a large value to R2.
+ * @throws DomainError `payload_too_large` above MAX_LARGE_VALUE_BYTES.
+ */
+export async function uploadBlob(
+  bucket: R2Bucket,
+  bytes: ArrayBuffer,
+): Promise<UploadedBlob> {
+  if (bytes.byteLength > MAX_LARGE_VALUE_BYTES) {
+    throw new DomainError(
+      "payload_too_large",
+      `a value can be at most ${MAX_LARGE_VALUE_BYTES} bytes`,
+    );
+  }
+  const blob = `${bytes.byteLength}:${crypto.randomUUID()}`;
+  const digest = await sha256Hex(new Uint8Array(bytes));
+  await bucket.put(blobObjectKey(blob), bytes, {
+    httpMetadata: { contentType: "text/plain; charset=utf-8" },
+  });
+  return { blob, digest: `blob:${digest}` };
+}
+
+/** Deletes an uploaded object a write did not keep. Never throws. */
+export async function discardBlob(
+  bucket: R2Bucket,
+  blob: string,
+): Promise<void> {
+  try {
+    await bucket.delete(blobObjectKey(blob));
+  } catch {
+    // An orphan costs storage only; the next attempt is no better.
+  }
+}
+
+/**
+ * Reads a large value's bytes.
+ * @throws DomainError `internal` when the object is missing, which would
+ *   mean a reference outlived its object: a bug, not a client error.
+ */
+export async function readBlob(
+  bucket: R2Bucket,
+  blob: string,
+): Promise<R2ObjectBody> {
+  const object = await bucket.get(blobObjectKey(blob));
+  if (object === null) {
+    throw new DomainError("internal", "a large value's bytes are missing");
+  }
+  return object;
+}

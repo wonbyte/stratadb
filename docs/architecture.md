@@ -206,10 +206,11 @@ slot's next sequence. While a part is prepared, a single-key write to one
 of its keys waits a moment (the Worker retries it), an overlapping
 multi-slot commit is refused with `409`, and the slot does not freeze for
 a move. Validating under locks held until the decision keeps it
-serializable with every other commit. One thing it does not give: a reader
-that reads keys of two slots one after the other can see one part
-committed and the other not yet, for the moment between the parts'
-commits.
+serializable with every other commit. Reads of the keys a part writes
+also wait until the part is applied: a part is applied only once the
+decision is made, and the others are then either applied or still
+locked, so a reader that has seen any part of a transaction can never
+afterwards read a key of another part from before it.
 
 ### The cached read path
 

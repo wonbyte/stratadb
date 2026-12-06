@@ -59,6 +59,13 @@ const HINT_KV_CACHE_TTL_SECONDS = 300;
  */
 export const MAX_ROUTING_ATTEMPTS = 4;
 
+/**
+ * How many times one call waits for a key a multi-slot transaction is
+ * committing (`key_locked`), with growing pauses: up to a few seconds in
+ * all, comfortably more than a healthy two-phase commit takes.
+ */
+export const MAX_LOCK_WAITS = 7;
+
 /** The production map source: KV for the hint, the Directory for the truth. */
 export function mapSourceFor(env: Cloudflare.Env): MapSource {
   return {
@@ -242,6 +249,8 @@ export async function callSharedOwner<T>(
   let map = await hintedMap(source, readAuthoritative);
   // Authoritative reads made during THIS call.
   let freshReads = 0;
+  // Pauses for a key a transaction holds, during THIS call.
+  let lockWaits = 0;
   for (let attempt = 1; attempt <= MAX_ROUTING_ATTEMPTS; attempt++) {
     const shardName = sharedOwner(map, keys);
     if (shardName === null) {
@@ -254,10 +263,13 @@ export async function callSharedOwner<T>(
     if (result.error.code === "key_locked") {
       // A multi-slot transaction holds the key for a moment. The refused
       // call changed nothing, so it is simply sent again after a pause.
-      if (attempt === MAX_ROUTING_ATTEMPTS) {
+      // Waits have their own budget: they are not routing failures.
+      lockWaits += 1;
+      if (lockWaits > MAX_LOCK_WAITS) {
         throw new DomainError(result.error.code, result.error.reason);
       }
-      await sleep(backoffDelayMs(attempt, DEFAULT_RETRY_POLICY));
+      await sleep(backoffDelayMs(lockWaits, DEFAULT_RETRY_POLICY));
+      attempt -= 1;
       continue;
     }
     if (result.error.code === "slot_migrating") {
@@ -283,6 +295,31 @@ export async function callSharedOwner<T>(
     "unavailable",
     "the data is being moved between shards; retry shortly",
   );
+}
+
+/**
+ * Groups keys by the shard that owns them according to the best map at
+ * hand, for spreading a batch over as few calls as possible. Only a plan:
+ * each group is then sent with {@link callSharedOwner}, which checks
+ * ownership again, so a stale map costs a retry, never a wrong answer.
+ */
+export async function groupByOwner(
+  env: Cloudflare.Env,
+  keys: readonly string[],
+): Promise<string[][]> {
+  const source = mapSourceFor(env);
+  const map = await hintedMap(source, () => sharedAuthoritativeRead(source));
+  const groups = new Map<string, string[]>();
+  for (const key of keys) {
+    const owner = ownerOfSlot(map, slotOf(key));
+    const group = groups.get(owner);
+    if (group === undefined) {
+      groups.set(owner, [key]);
+    } else {
+      group.push(key);
+    }
+  }
+  return [...groups.values()];
 }
 
 /**

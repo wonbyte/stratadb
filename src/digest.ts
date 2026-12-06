@@ -10,10 +10,10 @@
  * different request. A weak hash would let two different requests collide
  * and be treated as the same one.
  */
-export async function sha256Hex(text: string): Promise<string> {
+export async function sha256Hex(text: string | Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(text),
+    typeof text === "string" ? new TextEncoder().encode(text) : text,
   );
   return [...new Uint8Array(digest)]
     .map((byte) => byte.toString(16).padStart(2, "0"))

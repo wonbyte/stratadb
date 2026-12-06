@@ -468,6 +468,7 @@ export class KvTxnEngine {
             reads: part.reads,
             writes: part.writes,
             fingerprint: record.fingerprint,
+            peers: record.parts.map((each) => each.slot),
           },
           record.requestId,
         ),

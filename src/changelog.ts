@@ -68,6 +68,8 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "written_at",
       "superseded_seq",
       "superseded_at",
+      "expires_at",
+      "blob",
     ],
     primaryKey: ["key", "seq"],
   },
@@ -85,6 +87,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "seq",
       "expires_at",
       "existed",
+      "peers",
     ],
     primaryKey: ["slot", "idempotency_key"],
   },
@@ -121,12 +124,12 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
   },
   {
     name: "kv_parts",
-    columns: ["txn_id", "slot", "attempt", "fingerprint", "check_at"],
+    columns: ["txn_id", "slot", "attempt", "fingerprint", "check_at", "peers"],
     primaryKey: ["txn_id", "slot"],
   },
   {
     name: "kv_locks",
-    columns: ["key", "txn_id", "slot", "mode", "value"],
+    columns: ["key", "txn_id", "slot", "mode", "value", "expires_at"],
     primaryKey: ["key", "txn_id"],
   },
 ];
@@ -161,6 +164,47 @@ const KV_COMMITS_COLUMNS_AT_MIGRATION_5: readonly string[] = [
   "expires_at",
 ];
 
+/** The columns of `kv_versions` before shard migration 15. */
+const KV_VERSIONS_COLUMNS_AT_MIGRATION_5: readonly string[] = [
+  "key",
+  "seq",
+  "slot",
+  "value",
+  "written_at",
+  "superseded_seq",
+  "superseded_at",
+];
+
+/** The columns of `kv_commits` from shard migration 10 to 15. */
+export const KV_COMMITS_COLUMNS_AT_MIGRATION_10: readonly string[] = [
+  ...KV_COMMITS_COLUMNS_AT_MIGRATION_5,
+  "existed",
+];
+
+/** The columns of `kv_parts` from shard migration 14 to 15. */
+export const KV_PARTS_COLUMNS_AT_MIGRATION_14: readonly string[] = [
+  "txn_id",
+  "slot",
+  "attempt",
+  "fingerprint",
+  "check_at",
+];
+
+/** The columns of `kv_locks` from shard migration 14 to 15. */
+export const KV_LOCKS_COLUMNS_AT_MIGRATION_14: readonly string[] = [
+  "key",
+  "txn_id",
+  "slot",
+  "mode",
+  "value",
+];
+
+/** The columns of `holds` from shard migration 6 on. */
+export const HOLDS_COLUMNS_AT_MIGRATION_6: readonly string[] = [
+  ...HOLDS_COLUMNS_AT_MIGRATION_5,
+  "attempt",
+];
+
 /** LOGGED_TABLES exactly as shard migration 5 saw it. */
 const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.filter(
   (spec) => !TABLES_AFTER_MIGRATION_5.has(spec.name),
@@ -169,7 +213,9 @@ const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.filter(
     ? { ...spec, columns: HOLDS_COLUMNS_AT_MIGRATION_5 }
     : spec.name === "kv_commits"
       ? { ...spec, columns: KV_COMMITS_COLUMNS_AT_MIGRATION_5 }
-      : spec,
+      : spec.name === "kv_versions"
+        ? { ...spec, columns: KV_VERSIONS_COLUMNS_AT_MIGRATION_5 }
+        : spec,
 );
 
 /** A value SQLite can hand back for the column types this schema uses. */
@@ -247,13 +293,23 @@ export const CHANGELOG_MIGRATION_STATEMENTS: Migration["statements"] = [
  * explicitly, so without this the new column would be missing from every
  * logged row image, and from every backup.
  */
-/** The triggers of a logged table, for the migration that creates it. */
-export function triggerStatements(table: string): string[] {
-  return triggersFor(specOf(table));
+/**
+ * The triggers of a logged table, for the migration that creates it. A
+ * shipped migration passes the columns the table had THEN, frozen, so a
+ * later column added to LOGGED_TABLES cannot change what it creates.
+ */
+export function triggerStatements(
+  table: string,
+  columns: readonly string[] = specOf(table).columns,
+): string[] {
+  return triggersFor({ ...specOf(table), columns });
 }
 
-export function retriggerStatements(table: string): string[] {
-  const spec = specOf(table);
+export function retriggerStatements(
+  table: string,
+  columns: readonly string[] = specOf(table).columns,
+): string[] {
+  const spec = { ...specOf(table), columns };
   return [
     `DROP TRIGGER ${spec.name}_log_insert`,
     `DROP TRIGGER ${spec.name}_log_update`,

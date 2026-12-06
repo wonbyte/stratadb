@@ -58,6 +58,12 @@ export interface KvPart {
   readonly writes: readonly KvWrite[];
   /** A digest of the whole transaction, to detect a reused id. */
   readonly fingerprint: string;
+  /**
+   * Every slot of the transaction, this one included. Recorded with the
+   * commit, so that a cluster restore can tell a part that is missing from
+   * a copy (see cluster-restore.ts). Absent from older coordinators.
+   */
+  readonly peers?: readonly number[];
 }
 
 /** Identifies one prepared part. */
@@ -122,10 +128,10 @@ function findPart(
   sql: SqlStorage,
   txnId: string,
   slot: number,
-): (PreparedPart & { fingerprint: string }) | null {
+): (PreparedPart & { fingerprint: string; peers: string | null }) | null {
   const row = sql
-    .exec<PartRow & { fingerprint: string }>(
-      `SELECT txn_id, slot, attempt, check_at, fingerprint FROM kv_parts
+    .exec<PartRow & { fingerprint: string; peers: string | null }>(
+      `SELECT txn_id, slot, attempt, check_at, fingerprint, peers FROM kv_parts
        WHERE txn_id = ? AND slot = ?`,
       txnId,
       slot,
@@ -133,7 +139,7 @@ function findPart(
     .toArray()[0];
   return row === undefined
     ? null
-    : { ...toPart(row), fingerprint: row.fingerprint };
+    : { ...toPart(row), fingerprint: row.fingerprint, peers: row.peers };
 }
 
 /** The idempotency record of a committed part, if any. */
@@ -170,6 +176,7 @@ export function prepareKvPart(
   sql: SqlStorage,
   part: KvPart,
   checkAt: number,
+  now: number,
 ): KvPrepareOutcome {
   const keys = [
     ...part.reads.map((read) => read.key),
@@ -226,25 +233,28 @@ export function prepareKvPart(
     part.reads,
     readSlotMeta(sql, part.slot).seq,
     "transaction_conflict",
+    now,
   );
   sql.exec(
-    `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at, peers)
+     VALUES (?, ?, ?, ?, ?, ?)`,
     part.txnId,
     part.slot,
     part.attempt,
     part.fingerprint,
     checkAt,
+    part.peers === undefined ? null : JSON.stringify(part.peers),
   );
   const written = new Set(part.writes.map((write) => write.key));
   for (const write of part.writes) {
     sql.exec(
-      `INSERT INTO kv_locks (key, txn_id, slot, mode, value)
-       VALUES (?, ?, ?, 'write', ?)`,
+      `INSERT INTO kv_locks (key, txn_id, slot, mode, value, expires_at)
+       VALUES (?, ?, ?, 'write', ?, ?)`,
       write.key,
       part.txnId,
       part.slot,
       write.value,
+      write.expiresAt ?? null,
     );
   }
   for (const read of part.reads) {
@@ -287,13 +297,18 @@ export function commitKvPart(
   }
   requireOwned(sql, ref.slot);
   const writes = sql
-    .exec<{ key: string; value: string | null }>(
-      `SELECT key, value FROM kv_locks
+    .exec<{ key: string; value: string | null; expires_at: number | null }>(
+      `SELECT key, value, expires_at FROM kv_locks
        WHERE txn_id = ? AND slot = ? AND mode = 'write'`,
       ref.txnId,
       ref.slot,
     )
-    .toArray();
+    .toArray()
+    .map((row) => ({
+      key: row.key,
+      value: row.value,
+      expiresAt: row.expires_at,
+    }));
   const meta = readSlotMeta(sql, ref.slot);
   // A part that only read writes nothing and takes no new sequence: its
   // record names the sequence its reads were valid at.
@@ -306,13 +321,14 @@ export function commitKvPart(
   }
   sql.exec(
     `INSERT INTO kv_commits
-       (slot, idempotency_key, fingerprint, seq, expires_at, existed)
-     VALUES (?, ?, ?, ?, ?, NULL)`,
+       (slot, idempotency_key, fingerprint, seq, expires_at, existed, peers)
+     VALUES (?, ?, ?, ?, ?, NULL, ?)`,
     ref.slot,
     ref.txnId,
     part.fingerprint,
     seq,
     now + CLIENT_KEY_RETENTION_MS,
+    part.peers,
   );
   dropPart(sql, ref.txnId, ref.slot);
   collectGarbage(sql, ref.slot, now);

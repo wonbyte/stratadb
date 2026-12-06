@@ -1,0 +1,436 @@
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { coordinatorFor } from "../src/coordinator";
+import type { KvTxnRequest } from "../src/kv-coordinator";
+import { prefixUpperBound, VERSION_RETENTION_MS } from "../src/kv";
+import { MAX_LARGE_VALUE_BYTES } from "../src/large-values";
+import { slotOf } from "../src/partition";
+import type { Shard } from "../src/shard";
+import { MAX_VALUE_BYTES } from "../src/validation";
+import {
+  directory,
+  finishRebalance,
+  planRebalance,
+  resetCluster,
+  shardStub,
+} from "./cluster";
+import {
+  call,
+  callJson,
+  initialOwner,
+  unique,
+  type ErrorBody,
+} from "./helpers";
+
+beforeEach(async () => {
+  await resetCluster();
+  await directory().getMap();
+});
+
+async function put(
+  key: string,
+  value: string,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  const response = await call(`/kv/${key}`, {
+    method: "PUT",
+    body: value,
+    headers,
+  });
+  expect(response.status, await response.clone().text()).toBeLessThan(300);
+  return response;
+}
+
+async function read(key: string): Promise<Response> {
+  return call(`/kv/${key}`);
+}
+
+/** Moves every current version of `key` into the past by `ms`. */
+async function age(key: string, ms: number): Promise<void> {
+  await runInDurableObject(
+    shardStub(initialOwner(key)),
+    (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        `UPDATE kv_versions SET expires_at = expires_at - ?,
+           written_at = written_at - ?,
+           superseded_at = superseded_at - ?
+         WHERE key = ?`,
+        ms,
+        ms,
+        ms,
+        key,
+      );
+    },
+  );
+}
+
+/** Every object holding a large value. */
+async function blobObjects(): Promise<string[]> {
+  const listed = await env.BACKUPS.list({ prefix: "blobs/" });
+  return listed.objects.map((object) => object.key);
+}
+
+describe("expiring keys", () => {
+  it("reads a key until its time-to-live passes, then as absent", async () => {
+    const key = unique("ttl");
+    const before = Date.now();
+    await put(key, "soon gone", { "x-stratadb-ttl": "60" });
+    const live = await read(key);
+    expect(live.status).toBe(200);
+    const expiresAt = Number(live.headers.get("x-stratadb-expires-at"));
+    expect(expiresAt).toBeGreaterThanOrEqual(before + 60_000);
+    expect(expiresAt).toBeLessThan(Date.now() + 61_000);
+    expect(await live.text()).toBe("soon gone");
+
+    await age(key, 61_000);
+    const gone = await read(key);
+    expect(gone.status).toBe(404);
+    await gone.body?.cancel();
+
+    // Expired counts as absent for a create-only write, too.
+    const created = await call(`/kv/${key}`, {
+      method: "PUT",
+      body: "again",
+      headers: { "if-none-match": "*" },
+    });
+    expect(created.status).toBe(201);
+    await created.body?.cancel();
+    const again = await read(key);
+    expect(again.headers.get("x-stratadb-expires-at")).toBeNull();
+    expect(await again.text()).toBe("again");
+  });
+
+  it("collects expired keys in the alarm when nothing writes to them", async () => {
+    const key = unique("sweep");
+    await put(key, "v", { "x-stratadb-ttl": "1" });
+    await age(key, VERSION_RETENTION_MS + 10_000);
+    const owner = shardStub(initialOwner(key));
+    await runInDurableObject(owner, async (_instance: Shard, state) => {
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(owner);
+    const rows = await runInDurableObject(
+      owner,
+      (_instance: Shard, state) =>
+        state.storage.sql
+          .exec("SELECT 1 FROM kv_versions WHERE key = ?", key)
+          .toArray().length,
+    );
+    expect(rows).toBe(0);
+  });
+
+  it("refuses a malformed time-to-live", async () => {
+    for (const ttl of ["0", "-1", "1.5", "soon", String(10 * 366 * 86_400)]) {
+      const response = await call(`/kv/${unique("bad-ttl")}`, {
+        method: "PUT",
+        body: "v",
+        headers: { "x-stratadb-ttl": ttl },
+      });
+      expect(response.status, ttl).toBe(400);
+      await response.body?.cancel();
+    }
+  });
+
+  it("takes a time-to-live per write in transactions, and replays them", async () => {
+    const local = "{ttl-txn}:a";
+    const [far] = [`{ttl-far-${unique("x")}}:b`];
+    const id = unique("ttl-commit");
+    const body = {
+      writes: [
+        { key: local, value: "a", ttl: 30 },
+        { key: far, value: "b" },
+      ],
+    };
+    const first = await callJson("POST", "/transactions/commit", body, {
+      "idempotency-key": id,
+    });
+    expect(first.status, await first.clone().text()).toBe(200);
+    await first.body?.cancel();
+    expect((await read(local)).headers.get("x-stratadb-expires-at")).not.toBe(
+      null,
+    );
+    const farRead = await read(far);
+    expect(farRead.headers.get("x-stratadb-expires-at")).toBeNull();
+    await farRead.body?.cancel();
+    // A retry later computes a later expiry time, but is the same request.
+    const retry = await callJson("POST", "/transactions/commit", body, {
+      "idempotency-key": id,
+    });
+    expect(retry.status).toBe(200);
+    expect(retry.headers.get("idempotent-replayed")).toBe("true");
+    await retry.body?.cancel();
+  });
+});
+
+describe("large values", () => {
+  const big = (fill: string) =>
+    fill.repeat(Math.ceil((MAX_VALUE_BYTES * 3) / fill.length));
+
+  it("stores and serves a value above the row limit, byte for byte", async () => {
+    const key = unique("large");
+    const value = `﻿${big("é€x")}`;
+    const created = await put(key, value);
+    expect(created.status).toBe(201);
+    const version = created.headers.get("etag");
+    await created.body?.cancel();
+    expect(await blobObjects()).toHaveLength(1);
+
+    const got = await read(key);
+    expect(got.status).toBe(200);
+    expect(got.headers.get("etag")).toBe(version);
+    expect(got.headers.get("x-stratadb-cache")).toBe("miss");
+    // text() would drop the byte-order mark; the stored bytes keep it.
+    expect(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        await got.arrayBuffer(),
+      ),
+    ).toBe(value);
+
+    const notModified = await call(`/kv/${key}`, {
+      headers: { "if-none-match": version ?? "" },
+    });
+    expect(notModified.status).toBe(304);
+  });
+
+  it("keeps one object per write: replays and failed conditions upload nothing lasting", async () => {
+    const key = unique("large-once");
+    const headers = { "idempotency-key": unique("idem") };
+    await (await put(key, big("a"), headers)).body?.cancel();
+    const replay = await put(key, big("a"), headers);
+    expect(replay.headers.get("idempotent-replayed")).toBe("true");
+    await replay.body?.cancel();
+    const refused = await call(`/kv/${key}`, {
+      method: "PUT",
+      body: big("b"),
+      headers: { "if-match": '"999"' },
+    });
+    expect(refused.status).toBe(412);
+    await refused.body?.cancel();
+    // The discards run after the responses.
+    for (
+      let tries = 0;
+      tries < 50 && (await blobObjects()).length > 1;
+      tries++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(await blobObjects()).toHaveLength(1);
+    expect(await (await read(key)).text()).toBe(big("a"));
+  });
+
+  it("deletes an overwritten value's object only after the backups' reach", async () => {
+    const key = unique("large-gc");
+    await (await put(key, big("old"))).body?.cancel();
+    await (await put(key, "small now")).body?.cancel();
+    await age(key, VERSION_RETENTION_MS + 10_000);
+    // The next write to the slot collects the old version.
+    await (await put(key, "and again")).body?.cancel();
+    const owner = shardStub(initialOwner(key));
+    const trash = await runInDurableObject(owner, (_i: Shard, state) =>
+      state.storage.sql
+        .exec<{ delete_after: number }>("SELECT delete_after FROM blob_trash")
+        .toArray(),
+    );
+    expect(trash).toHaveLength(1);
+    expect(trash[0]?.delete_after).toBeGreaterThan(
+      Date.now() + 30 * 86_400_000,
+    );
+    expect(await blobObjects()).toHaveLength(1);
+
+    await runInDurableObject(owner, async (_i: Shard, state) => {
+      state.storage.sql.exec("UPDATE blob_trash SET delete_after = 0");
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(owner);
+    expect(await blobObjects()).toHaveLength(0);
+    expect(await (await read(key)).text()).toBe("and again");
+  });
+
+  it("refuses a value above the large-value limit", async () => {
+    const response = await call(`/kv/${unique("huge")}`, {
+      method: "PUT",
+      body: "x".repeat(MAX_LARGE_VALUE_BYTES + 1),
+    });
+    expect(response.status).toBe(413);
+    await response.body?.cancel();
+    expect(await blobObjects()).toHaveLength(0);
+  });
+
+  it("moves with its slot", async () => {
+    const key = unique("large-move");
+    const value = big("m");
+    await (await put(key, value)).body?.cancel();
+    await planRebalance(5);
+    await finishRebalance();
+    expect(await (await read(key)).text()).toBe(value);
+  });
+});
+
+describe("prefix scans", () => {
+  async function list(query: string): Promise<{
+    snapshot: number;
+    items: { key: string; value?: string; version: number; large?: true }[];
+    next: string | null;
+  }> {
+    const response = await call(`/kv?${query}`);
+    expect(response.status, await response.clone().text()).toBe(200);
+    return response.json();
+  }
+
+  it("lists the live keys under a tag in order, page by page, at one snapshot", async () => {
+    const tag = `{${unique("repo")}}`;
+    const keys = Array.from(
+      { length: 7 },
+      (_, index) => `${tag}:collab:${String(index).padStart(2, "0")}`,
+    );
+    for (const key of keys) {
+      await (await put(key, `v-${key}`)).body?.cancel();
+    }
+    await (await put(`${tag}:other`, "not listed")).body?.cancel();
+    const deleted = await call(`/kv/${keys[3]}`, { method: "DELETE" });
+    expect(deleted.status).toBe(204);
+    const prefix = encodeURIComponent(`${tag}:collab:`);
+
+    const first = await list(`prefix=${prefix}&limit=4`);
+    expect(first.items.map((item) => item.key)).toEqual([
+      keys[0],
+      keys[1],
+      keys[2],
+      keys[4],
+    ]);
+    expect(first.items[0]?.value).toBe(`v-${keys[0]}`);
+    expect(first.next).toBe(keys[4]);
+
+    // A write after the first page is not seen by the rest of the scan.
+    await (await put(`${tag}:collab:99`, "late")).body?.cancel();
+    const second = await list(
+      `prefix=${prefix}&limit=4&after=${encodeURIComponent(first.next ?? "")}&snapshot=${first.snapshot}`,
+    );
+    expect(second.items.map((item) => item.key)).toEqual([keys[5], keys[6]]);
+    expect(second.next).toBeNull();
+
+    const keysOnly = await list(`prefix=${prefix}&values=false`);
+    expect(keysOnly.items).toHaveLength(7);
+    expect(keysOnly.items[0]).not.toHaveProperty("value");
+  });
+
+  it("needs a whole hash tag in the prefix", async () => {
+    for (const prefix of ["user:", "{user", "{}x", ""]) {
+      const response = await call(`/kv?prefix=${encodeURIComponent(prefix)}`);
+      expect(response.status, prefix).toBe(400);
+      await response.body?.cancel();
+    }
+    const missing = await call("/kv");
+    expect(missing.status).toBe(400);
+    await missing.body?.cancel();
+  });
+
+  it("computes the end of a prefix range for any text", () => {
+    expect(prefixUpperBound("{a}:b")).toBe("{a}:c");
+    expect(prefixUpperBound("a퟿")).toBe("a");
+    expect(prefixUpperBound(`a${String.fromCodePoint(0x10ffff)}`)).toBe("b");
+    expect(prefixUpperBound(String.fromCodePoint(0x10ffff))).toBeNull();
+  });
+});
+
+describe("batch reads", () => {
+  it("reads keys from every shard in one request, in request order", async () => {
+    const keys = Array.from({ length: 30 }, (_, index) => `batch-${index}`);
+    for (const key of keys.slice(0, 20)) {
+      await (await put(key, `v-${key}`)).body?.cancel();
+    }
+    const large = unique("batch-large");
+    await (await put(large, "L".repeat(MAX_VALUE_BYTES + 10))).body?.cancel();
+    const asked = [...keys, large, keys[0] as string];
+    expect(new Set(asked.map(initialOwner)).size).toBeGreaterThan(1);
+
+    const response = await callJson("POST", "/batch/get", { keys: asked });
+    expect(response.status).toBe(200);
+    const body = await response.json<{
+      items: { key: string; value: string | null; version: number | null }[];
+      snapshots: Record<string, number>;
+    }>();
+    expect(body.items.map((item) => item.key)).toEqual(asked);
+    expect(body.items[0]).toMatchObject({ value: "v-batch-0" });
+    expect(body.items[25]).toEqual({
+      key: "batch-25",
+      value: null,
+      version: null,
+    });
+    expect(body.items[30]).toMatchObject({
+      large: true,
+      size: MAX_VALUE_BYTES + 10,
+    });
+    expect(Object.keys(body.snapshots)).toContain(String(slotOf("batch-0")));
+  });
+
+  it("validates the request", async () => {
+    for (const keys of [[], "x", [1], Array.from({ length: 101 }, String)]) {
+      const response = await callJson("POST", "/batch/get", { keys });
+      expect(response.status, JSON.stringify(keys)).toBe(400);
+      await response.body?.cancel();
+    }
+  });
+});
+
+describe("reads during a multi-slot transaction", () => {
+  it("wait for every part, so no reader sees one part without the others", async () => {
+    const a = `{vis-a-${unique("x")}}:k`;
+    let b = `{vis-b-${unique("y")}}:k`;
+    for (let index = 0; initialOwner(b) === initialOwner(a); index++) {
+      b = `{vis-b-${index}}:k`;
+    }
+    await (await put(a, "a0")).body?.cancel();
+    await (await put(b, "b0")).body?.cancel();
+    const txnId = unique("vis");
+    const request: KvTxnRequest = {
+      txnId,
+      fingerprint: `fp-${txnId}`,
+      parts: [a, b]
+        .map((key) => ({
+          slot: slotOf(key),
+          reads: [],
+          writes: [{ key, value: `${key}-new` }],
+        }))
+        .sort((x, y) => x.slot - y.slot),
+    };
+    const coordinator = coordinatorFor(env, txnId);
+    await coordinator.beginKv(request, "r");
+    expect(await coordinator.advanceKv(txnId)).toBe("committing");
+
+    // Decided, not yet applied anywhere: both keys wait.
+    for (const key of [a, b]) {
+      const result = await shardStub(initialOwner(key)).getValue(key, null);
+      expect(result.ok ? "ok" : result.error.code, key).toBe("key_locked");
+    }
+    // Applied on a's shard only: b still waits rather than show b0.
+    const partA = request.parts.find((part) => part.slot === slotOf(a));
+    const attempt = (await coordinator.kvStatus(txnId))?.attempt ?? 0;
+    const applied = await shardStub(initialOwner(a)).commitKvPart(
+      { txnId, attempt, slot: partA?.slot ?? -1 },
+      "r",
+    );
+    expect(applied.ok).toBe(true);
+    expect(await (await read(a)).text()).toBe(`${a}-new`);
+    const waiting = await shardStub(initialOwner(b)).getValue(b, null);
+    expect(waiting.ok ? "ok" : waiting.error.code).toBe("key_locked");
+    const scan = await shardStub(initialOwner(b)).scanKeys({
+      prefix: b.slice(0, b.indexOf("}") + 1),
+      after: null,
+      limit: 10,
+      snapshot: null,
+      withValues: true,
+    });
+    expect(scan.ok ? "ok" : scan.error.code).toBe("key_locked");
+
+    expect(await coordinator.advanceKv(txnId)).toBe("committed");
+    expect(await (await read(b)).text()).toBe(`${b}-new`);
+    const error = await (
+      await callJson("POST", "/batch/get", { keys: [a, b] })
+    ).json<ErrorBody | { items: { value: string }[] }>();
+    expect(
+      "items" in error ? error.items.map((item) => item.value) : error,
+    ).toEqual([`${a}-new`, `${b}-new`]);
+  });
+});

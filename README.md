@@ -45,23 +45,23 @@ no runtime dependencies.
 
 ## What you get
 
-| Feature                   | What it means                                                                                                                         |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| 🔑 **Key-value storage**  | Store values up to 64 KB under keys you choose. Every value has a version, so a write can refuse to overwrite a change it didn't see. |
-| 🔒 **ACID transactions**  | Read several keys at one consistent moment, then write them all or none.                                                              |
-| 💸 **A ledger for money** | Accounts and transfers with integer amounts. Money is never created or lost, even across shards and crashes.                          |
-| 🔁 **Safe retries**       | Send an `Idempotency-Key` with a write and it applies exactly once, however often you retry.                                          |
-| ⚡ **Fast reads**         | Reads are served from Cloudflare's edge cache whenever it holds the current version, and are never stale unless you ask.              |
-| 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                               |
-| 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                         |
-| 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and an hourly latency alert.                                      |
+| Feature                   | What it means                                                                                                                                                              |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 🔑 **Key-value storage**  | Store text values up to 25 MB under keys you choose, optionally with an expiry time. Every value has a version, so a write can refuse to overwrite a change it didn't see. |
+| 🔒 **ACID transactions**  | Read several keys at one consistent moment, then write them all or none.                                                                                                   |
+| 💸 **A ledger for money** | Accounts and transfers with integer amounts. Money is never created or lost, even across shards and crashes.                                                               |
+| 🔁 **Safe retries**       | Send an `Idempotency-Key` with a write and it applies exactly once, however often you retry.                                                                               |
+| ⚡ **Fast reads**         | Reads are served from Cloudflare's edge cache whenever it holds the current version, and are never stale unless you ask.                                                   |
+| 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                                                                    |
+| 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                                                              |
+| 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and an hourly latency alert.                                                                           |
 
 **Good fit:** application state, user settings, carts and orders, feature
 data, balances and credits: anything that needs correctness more than
 complex queries, from code already running on Cloudflare.
 
-**Not a fit:** SQL queries, secondary indexes, search, or values larger
-than 64 KB. stratadb looks things up by key; it doesn't scan.
+**Not a fit:** SQL queries, secondary indexes or full-text search.
+stratadb finds data by key, or by key prefix within a hash tag.
 
 ## Quickstart
 
@@ -186,6 +186,37 @@ The `x-stratadb-cache` header tells you how a read was served (`hit`,
 `miss`, `stale` or `bypass`). To always see your own writes on such
 reads, send back the `x-stratadb-snapshot` you got from the write as
 `x-stratadb-min-snapshot`.
+
+### 7. List keys and read many at once
+
+Keys that share a hash tag can be listed by prefix, in order, a page at a
+time:
+
+```bash
+curl "$URL/kv?prefix=%7Brepo:42%7D:collab:&limit=50" -H "Authorization: Bearer $TOKEN"
+# {"slot":161,"snapshot":12,"items":[{"key":"{repo:42}:collab:ada","value":"admin","version":9}, ...],"next":null}
+```
+
+So instead of one big value holding a list, store one key per item and
+list them. To fetch up to 100 keys from anywhere in one request:
+
+```bash
+curl -X POST "$URL/batch/get" -H "Authorization: Bearer $TOKEN" \
+  -d '{"keys": ["user:42", "user:43", "{order:7}:status"]}'
+```
+
+### 8. Let keys expire
+
+Give a write a time-to-live in seconds and the key disappears on its own,
+which suits sessions, one-time codes and caches:
+
+```bash
+curl -X PUT "$URL/kv/session:abc" -H "Authorization: Bearer $TOKEN" \
+  -H 'X-Stratadb-Ttl: 3600' -d '{"user": 42}'
+```
+
+Values above 64 KB, up to 25 MB, work through the same routes: stratadb
+keeps them in R2 for you.
 
 ### Status codes at a glance
 

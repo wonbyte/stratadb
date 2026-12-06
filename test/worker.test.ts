@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MAX_KEY_BYTES, MAX_VALUE_BYTES } from "../src/validation";
+import { MAX_LARGE_VALUE_BYTES } from "../src/large-values";
 import { call, unique, type ErrorBody } from "./helpers";
 
 /** Reads an error response, checking the standard shape on the way. */
@@ -28,7 +29,7 @@ describe("service routes", () => {
   });
 
   it("answers 404 in the standard error shape for unknown paths", async () => {
-    for (const path of ["/nope", "/kv", "/ledger", "/ledger/unknown/x"]) {
+    for (const path of ["/nope", "/batch/x", "/ledger", "/ledger/unknown/x"]) {
       const response = await call(path);
       expect(response.status).toBe(404);
       expect((await errorOf(response)).error).toBe("not_found");
@@ -168,7 +169,7 @@ describe("/kv/<key>", () => {
     const key = unique("too-big");
     const response = await call(kvPath(key), {
       method: "PUT",
-      body: "v".repeat(MAX_VALUE_BYTES + 1),
+      body: "v".repeat(MAX_LARGE_VALUE_BYTES + 1),
     });
     expect(response.status).toBe(413);
     expect((await errorOf(response)).error).toBe("payload_too_large");
@@ -178,12 +179,12 @@ describe("/kv/<key>", () => {
   });
 
   it("enforces the size limit on a streamed body with no Content-Length", async () => {
-    const chunk = new TextEncoder().encode("v".repeat(16_384));
+    const chunk = new TextEncoder().encode("v".repeat(1024 * 1024));
     let sent = 0;
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
-        // Five chunks of 16 KiB: one more than the limit allows.
-        if (sent === 5) {
+        // 26 chunks of 1 MiB: one more than the limit allows.
+        if (sent === 26) {
           controller.close();
           return;
         }

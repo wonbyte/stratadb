@@ -78,7 +78,9 @@ export function routeNameOf(pathname: string): string {
   const [, first, second, , fourth] = pathname.split("/");
   switch (first) {
     case "kv":
-      return "/kv";
+      return second === undefined ? "/kv/list" : "/kv";
+    case "batch":
+      return second === "get" ? "/batch/get" : "other";
     case "transactions":
       return second === "read" || second === "commit"
         ? `/transactions/${second}`

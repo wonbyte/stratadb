@@ -30,7 +30,8 @@ import {
 import { enforceRateLimit } from "./rate-limit";
 import { warmShardMap } from "./router";
 import { handleAdmin } from "./routes-admin";
-import { handleKv } from "./routes-kv";
+import { handleKv, handleKvCollection } from "./routes-kv";
+import { handleBatch } from "./routes-batch";
 import { handleLedger } from "./routes-ledger";
 import { handleTransactions } from "./routes-transactions";
 
@@ -43,6 +44,7 @@ const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
 const ADMIN_PREFIX = "/admin/";
 const TRANSACTIONS_PREFIX = "/transactions/";
+const BATCH_PREFIX = "/batch/";
 
 /**
  * Percent-decodes one piece of a URL path.
@@ -66,8 +68,11 @@ function notFound(): never {
 /** Methods that never change data. */
 const READ_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
 
-/** The one POST route that only reads. */
-const READ_ONLY_POST_PATH = "/transactions/read";
+/** The POST routes that only read. */
+const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
+  "/transactions/read",
+  "/batch/get",
+]);
 
 /**
  * Enforces the operator's maintenance switch (config.ts): while it is on,
@@ -78,7 +83,7 @@ async function refuseWritesWhenReadOnly(ctx: RequestContext): Promise<void> {
   const path = ctx.url.pathname;
   if (
     READ_METHODS.has(ctx.request.method) ||
-    path === READ_ONLY_POST_PATH ||
+    READ_ONLY_POST_PATHS.has(path) ||
     path.startsWith(ADMIN_PREFIX)
   ) {
     return;
@@ -119,13 +124,25 @@ async function route(ctx: RequestContext): Promise<Response> {
   await refuseWritesWhenReadOnly(ctx);
   // Fetches the shard map hint (if this isolate's copy has expired) while
   // the rest of the request is prepared, instead of after it.
-  if (path.startsWith(KV_PREFIX) || path.startsWith(TRANSACTIONS_PREFIX)) {
+  if (
+    path.startsWith(KV_PREFIX) ||
+    path === "/kv" ||
+    path.startsWith(TRANSACTIONS_PREFIX) ||
+    path.startsWith(BATCH_PREFIX)
+  ) {
     warmShardMap(ctx.env, ctx.waitUntil);
   }
   if (path === "/") {
     return dispatch(ctx, {
       GET: () => jsonResponse(200, { service: "stratadb" }),
     });
+  }
+  if (path === "/kv") {
+    return handleKvCollection(ctx);
+  }
+  if (path.startsWith(BATCH_PREFIX)) {
+    const segments = path.slice(BATCH_PREFIX.length).split("/");
+    return handleBatch(ctx, segments.map(decodePath)) ?? notFound();
   }
   if (path.startsWith(KV_PREFIX)) {
     // Everything after the prefix is the key, so keys may contain slashes.

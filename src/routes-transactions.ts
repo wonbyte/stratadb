@@ -39,6 +39,7 @@ import { callOwner } from "./router";
 import { withRetry } from "./retry";
 import { validateKey } from "./validation";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
+import { itemJson, ttlMsOf } from "./routes-kv";
 import { MAX_VALUE_BYTES } from "./validation";
 
 /**
@@ -92,32 +93,51 @@ function parseRead(item: unknown): KvRead {
   return { key: keyOf(read, "reads"), version };
 }
 
-/** A write is `{ key, value }`, or `{ key, delete: true }` to remove it. */
-function parseWrite(item: unknown): KvWrite {
+/** A parsed write, with its time-to-live as the client sent it. */
+interface ParsedWrite {
+  readonly write: KvWrite;
+  readonly ttlMs: number | null;
+}
+
+/**
+ * A write is `{ key, value }`, optionally with `ttl` (seconds), or
+ * `{ key, delete: true }` to remove it.
+ */
+function parseWrite(item: unknown, now: number): ParsedWrite {
   const write = objectItem(item, "writes");
   const key = keyOf(write, "writes");
   if (write["delete"] === true) {
-    return { key, value: null };
+    return { write: { key, value: null }, ttlMs: null };
   }
   const value = write["value"];
   if (typeof value !== "string") {
     throw invalid("a write needs a string value, or delete: true");
   }
-  return { key, value };
+  const ttlMs = ttlMsOf(write["ttl"]);
+  return {
+    write: { key, value, expiresAt: ttlMs === null ? null : now + ttlMs },
+    ttlMs,
+  };
 }
 
 /**
  * Digests the transaction, so the shard can tell a retry (same key, same
- * transaction) from a key reused for something else.
+ * transaction) from a key reused for something else. A write's time-to-
+ * live counts as the client sent it, not the expiry time it gives, so a
+ * retry later matches; writes without one digest as they always did.
  */
 function fingerprintOf(
   reads: readonly KvRead[],
-  writes: readonly KvWrite[],
+  writes: readonly ParsedWrite[],
 ): Promise<string> {
   return sha256Hex(
     JSON.stringify([
       reads.map((read) => [read.key, read.version]),
-      writes.map((write) => [write.key, write.value]),
+      writes.map(({ write, ttlMs }) =>
+        ttlMs === null
+          ? [write.key, write.value]
+          : [write.key, write.value, ttlMs],
+      ),
     ]),
   );
 }
@@ -138,7 +158,14 @@ async function postRead(ctx: RequestContext): Promise<Response> {
   const view = await callOwner(ctx.env, [routingKey], (shard) =>
     shard.readKeys(keys, snapshot),
   );
-  return jsonResponse(200, view);
+  return jsonResponse(200, {
+    snapshot: view.snapshot,
+    items: view.items.map((item) =>
+      item.version === null
+        ? { key: item.key, value: null, version: null }
+        : itemJson(item),
+    ),
+  });
 }
 
 async function parseCommit(request: Request): Promise<KvCommit> {
@@ -149,7 +176,11 @@ async function parseCommit(request: Request): Promise<KvCommit> {
   validateClientIdempotencyKey(idempotencyKey);
   const body = await readJsonObject(request, MAX_COMMIT_BODY_BYTES);
   const reads = arrayField(body, "reads").map(parseRead);
-  const writes = arrayField(body, "writes").map(parseWrite);
+  const now = Date.now();
+  const parsed = arrayField(body, "writes").map((item) =>
+    parseWrite(item, now),
+  );
+  const writes = parsed.map(({ write }) => write);
   for (const write of writes) {
     // Cheap early check; the shard enforces the exact byte limit.
     if (write.value !== null && write.value.length > MAX_VALUE_BYTES) {
@@ -163,7 +194,7 @@ async function parseCommit(request: Request): Promise<KvCommit> {
     reads,
     writes,
     idempotencyKey,
-    fingerprint: await fingerprintOf(reads, writes),
+    fingerprint: await fingerprintOf(reads, parsed),
   };
 }
 

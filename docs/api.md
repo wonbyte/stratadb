@@ -15,15 +15,58 @@ restore the cluster.
 
 ### Key-value
 
-| Request            | Success                 | Notes                               |
-| ------------------ | ----------------------- | ----------------------------------- |
-| `GET /kv/<key>`    | 200, the value as text  | 404 when missing; `?snapshot=n`     |
-| `PUT /kv/<key>`    | 201 created, 200 update | body is the value, at most 65,536 B |
-| `DELETE /kv/<key>` | 204                     | idempotent: 204 even if missing     |
+| Request              | Success                 | Notes                                     |
+| -------------------- | ----------------------- | ----------------------------------------- |
+| `GET /kv/<key>`      | 200, the value as text  | 404 when missing; `?snapshot=n`           |
+| `PUT /kv/<key>`      | 201 created, 200 update | body is the value, at most 25 MiB         |
+| `DELETE /kv/<key>`   | 204                     | idempotent: 204 even if missing           |
+| `GET /kv?prefix=<p>` | 200, a page of keys     | `after`, `limit`, `snapshot`, `values`    |
+| `POST /batch/get`    | 200                     | `{ "keys": [...] }`, up to 100, any slots |
 
 Keys are at most 512 bytes of UTF-8 and may contain slashes; `.` and `..`
 are not allowed (URLs cannot address them). Values are stored byte for
 byte, including a leading byte-order mark.
+
+**Large values.** A value above 65,536 bytes (up to 25 MiB) is stored in
+R2 and read back through the same routes, with the same versions,
+conditions and idempotency. Such reads always come from R2, never the
+edge cache, and listings and batch reads show them as
+`{ "large": true, "size": n }` without the bytes.
+
+**Expiring keys.** Send `X-Stratadb-Ttl: <seconds>` with a `PUT` (1 second
+to 10 years), or `"ttl": <seconds>` on a transaction write. Once the time
+passes the key reads as absent everywhere, and `If-None-Match: *` can
+create it again; the space is reclaimed within minutes. A read of a key
+that expires carries `X-Stratadb-Expires-At` (milliseconds since the
+epoch), and listings include `expiresAt`. A later write without a TTL
+makes the key permanent again. A stale-tolerant cached read
+(`max-stale`) is answered as of when it was cached, so it can show an
+expired key for up to that many seconds.
+
+**Listing keys.** `GET /kv?prefix=<p>` lists the live keys that start with
+`p`, in key order. The prefix must contain a whole hash tag (`{user:42}:`,
+not `user:`), so that every matching key lives in one slot and the listing
+is one cheap, consistent range read. It answers
+`{ "slot", "snapshot", "items": [{ key, value, version }], "next" }`, at
+most `limit` items (default 100, at most 1,000; a page also ends after
+about 1 MiB of values). When `next` is not null, ask again with
+`after=<next>&snapshot=<snapshot>` for the following page: every page
+then shows the same moment (for five minutes). `values=false` lists keys
+and versions only.
+
+**Batch reads.** `POST /batch/get` with `{ "keys": [...] }` reads up to 100
+keys in one request, from any slots, asking each shard once, in parallel.
+It answers `{ "items": [...], "snapshots": { "<slot>": n } }`, items in
+request order (a missing key has `value` and `version` null). Keys of one
+slot are read at one snapshot; the batch as a whole is not one snapshot
+across slots.
+
+**Reads wait for transactions in flight.** While a multi-slot transaction
+is applying its writes, reads of the keys it writes (and listings that
+cover them) wait a moment, up to a few seconds, and answer `503` with
+`Retry-After` beyond that. So once a reader has seen any part of a
+transaction, it sees all of it. Reads at an explicit `snapshot` never
+wait.
 
 Every write is applied **at most once**. A `PUT` or `DELETE` may carry an
 `Idempotency-Key` header; repeating the request with the same key (after a

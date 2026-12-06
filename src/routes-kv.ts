@@ -20,20 +20,34 @@
 import { loadConfig } from "./config";
 import { DomainError } from "./errors";
 import {
+  decodeUtf8,
   dispatch,
   errorResponse,
   jsonResponse,
-  readBodyText,
+  readBodyBytes,
   type RequestContext,
 } from "./http";
-import { AUTO_KEY_PREFIX, validateClientIdempotencyKey } from "./kv";
+import {
+  AUTO_KEY_PREFIX,
+  MAX_SCAN_LIMIT,
+  prefixSlot,
+  validateClientIdempotencyKey,
+  type KvItem,
+} from "./kv";
+import {
+  blobSize,
+  discardBlob,
+  MAX_LARGE_VALUE_BYTES,
+  readBlob,
+  uploadBlob,
+} from "./large-values";
 import { log } from "./log";
 import {
   defaultCacheStore,
   readThroughCache,
   type CachedRead,
 } from "./read-cache";
-import { callOwner } from "./router";
+import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import type { WriteCondition } from "./shard";
 import { MAX_VALUE_BYTES, validateKey } from "./validation";
@@ -49,6 +63,18 @@ export const MIN_SNAPSHOT_HEADER = "x-stratadb-min-snapshot";
 
 /** Response header: how the read used the cache. */
 export const CACHE_STATUS_HEADER = "x-stratadb-cache";
+
+/** Request header of a write: the value's time-to-live, in seconds. */
+export const TTL_HEADER = "x-stratadb-ttl";
+
+/** Response header: when the value expires, in milliseconds since the epoch. */
+export const EXPIRES_AT_HEADER = "x-stratadb-expires-at";
+
+/** The longest time-to-live accepted, in seconds: ten years. */
+export const MAX_TTL_SECONDS = 10 * 365 * 24 * 60 * 60;
+
+/** Items one listing page returns when the client does not say. */
+const DEFAULT_LIST_LIMIT = 100;
 
 /** Matches an entity tag holding a version: "17", or 17 without quotes. */
 const VERSION_ETAG_PATTERN = /^"?(\d{1,15})"?$/;
@@ -95,6 +121,30 @@ export function writeConditionOf(request: Request): WriteCondition {
     return { kind: "version", version: Number(version) };
   }
   return { kind: "any" };
+}
+
+/**
+ * A time-to-live in seconds, from a header or a transaction write.
+ * @throws DomainError `invalid_request` unless 1 to MAX_TTL_SECONDS.
+ */
+export function ttlMsOf(raw: unknown): number | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const seconds =
+    typeof raw === "string" && /^\d{1,10}$/.test(raw) ? Number(raw) : raw;
+  if (
+    typeof seconds !== "number" ||
+    !Number.isSafeInteger(seconds) ||
+    seconds < 1 ||
+    seconds > MAX_TTL_SECONDS
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `a time-to-live must be a whole number of seconds from 1 to ${MAX_TTL_SECONDS}`,
+    );
+  }
+  return seconds * MILLISECONDS_PER_SECOND;
 }
 
 /** Parses an optional non-negative integer from a header or parameter. */
@@ -215,10 +265,20 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
     );
   }
   headers["etag"] = etag(version);
+  const expiresAt = read.item.expiresAt ?? null;
+  if (expiresAt !== null) {
+    headers[EXPIRES_AT_HEADER] = String(expiresAt);
+  }
   if (ctx.request.headers.get("if-none-match")?.trim() === etag(version)) {
     return new Response(null, { status: 304, headers });
   }
   headers["content-type"] = "text/plain; charset=utf-8";
+  const blob = read.item.blob ?? null;
+  if (blob !== null) {
+    const object = await readBlob(ctx.env.BACKUPS, blob);
+    headers["content-length"] = String(object.size);
+    return new Response(object.body, { status: 200, headers });
+  }
   return new Response(value, { status: 200, headers });
 }
 
@@ -247,10 +307,40 @@ function writeIdempotencyKey(request: Request): string {
 async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
   const idempotencyKey = writeIdempotencyKey(ctx.request);
-  const value = await readBodyText(ctx.request, MAX_VALUE_BYTES);
-  const result = await callOwner(ctx.env, [key], (shard) =>
-    shard.putValue(key, value, condition, idempotencyKey),
-  );
+  const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
+  const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
+  const text = decodeUtf8(bytes);
+  // A value too large for a shard row goes to R2 first (large-values.ts).
+  const uploaded =
+    bytes.byteLength > MAX_VALUE_BYTES
+      ? await uploadBlob(ctx.env.BACKUPS, bytes.buffer as ArrayBuffer)
+      : null;
+  let result;
+  try {
+    result = await callOwner(ctx.env, [key], (shard) =>
+      shard.putValue(
+        key,
+        uploaded === null ? text : "",
+        condition,
+        idempotencyKey,
+        {
+          ttlMs,
+          ...(uploaded === null
+            ? {}
+            : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
+        },
+      ),
+    );
+  } catch (error) {
+    if (uploaded !== null && !outcomeUnknown(error)) {
+      ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
+    }
+    throw error;
+  }
+  if (uploaded !== null && result.replayed) {
+    // The first attempt's upload is the one kept.
+    ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
+  }
   const { outcome, version, replayed } = result;
   log("info", "kv write", { requestId: ctx.requestId, outcome, replayed });
   return jsonResponse(
@@ -262,6 +352,81 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
       ...(replayed ? { [REPLAYED_HEADER]: "true" } : {}),
     },
   );
+}
+
+/**
+ * Whether a failed write may still have been applied: then the object it
+ * uploaded may be referenced, and must stay.
+ */
+function outcomeUnknown(error: unknown): boolean {
+  return !(error instanceof DomainError) || error.code === "unavailable";
+}
+
+/** A listed item as the API returns it. */
+export function itemJson(item: KvItem): Record<string, unknown> {
+  const blob = item.blob ?? null;
+  return {
+    key: item.key,
+    version: item.version,
+    ...(blob === null
+      ? { value: item.value }
+      : { large: true, size: blobSize(blob) }),
+    ...((item.expiresAt ?? null) === null ? {} : { expiresAt: item.expiresAt }),
+  };
+}
+
+/**
+ * GET /kv?prefix=...: lists the keys that start with `prefix`, which must
+ * include a whole {hash tag}, in key order. Paged: `next` is the key to
+ * pass as `after`, with the same `snapshot`, for the next page.
+ */
+async function listKeys(ctx: RequestContext): Promise<Response> {
+  const params = ctx.url.searchParams;
+  const prefix = params.get("prefix");
+  if (prefix === null) {
+    throw new DomainError("invalid_request", "a prefix parameter is required");
+  }
+  const slot = prefixSlot(prefix);
+  const limit =
+    optionalInteger(params.get("limit"), "limit") ?? DEFAULT_LIST_LIMIT;
+  if (limit < 1 || limit > MAX_SCAN_LIMIT) {
+    throw new DomainError(
+      "invalid_request",
+      `limit must be between 1 and ${MAX_SCAN_LIMIT}`,
+    );
+  }
+  const values = params.get("values") !== "false";
+  const page = await callSharedOwner(ctx.env, [prefix], (shard) =>
+    shard.scanKeys({
+      prefix,
+      after: params.get("after"),
+      limit,
+      snapshot: optionalInteger(params.get(SNAPSHOT_PARAM), SNAPSHOT_PARAM),
+      withValues: values,
+    }),
+  );
+  if (page === NOT_COLOCATED) {
+    throw new Error("a prefix lives in one slot");
+  }
+  return jsonResponse(
+    200,
+    {
+      slot,
+      snapshot: page.snapshot,
+      items: page.items.map((item) =>
+        values ? itemJson(item) : { ...itemJson(item), value: undefined },
+      ),
+      next: page.next,
+    },
+    { [SNAPSHOT_HEADER]: String(page.snapshot) },
+  );
+}
+
+/** Handles /kv itself: the listing. */
+export function handleKvCollection(
+  ctx: RequestContext,
+): Promise<Response> | Response {
+  return dispatch(ctx, { GET: () => listKeys(ctx) });
 }
 
 /**

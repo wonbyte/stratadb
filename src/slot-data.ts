@@ -34,6 +34,9 @@ export interface KvRecord {
   readonly writtenAt: number;
   readonly supersededSeq: number | null;
   readonly supersededAt: number | null;
+  /** Absent from older senders: no expiry, no large value. */
+  readonly expiresAt?: number | null;
+  readonly blob?: string | null;
 }
 
 /** The idempotency record of a key-value commit in transit. */
@@ -44,6 +47,8 @@ export interface KvCommitRecord {
   readonly expiresAt: number;
   /** See KvCommitOutcome.existedBefore. Absent from older senders. */
   readonly existed?: number | null;
+  /** A multi-slot commit's slots, as JSON (see kv-txn.ts). */
+  readonly peers?: string | null;
 }
 
 /** An account row in transit. */
@@ -167,8 +172,11 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
     written_at: number;
     superseded_seq: number | null;
     superseded_at: number | null;
+    expires_at: number | null;
+    blob: string | null;
   }>(
-    `SELECT key, seq, value, written_at, superseded_seq, superseded_at
+    `SELECT key, seq, value, written_at, superseded_seq, superseded_at,
+            expires_at, blob
      FROM kv_versions
      WHERE slot = ? AND (key, seq) > (?, ?)
      ORDER BY key, seq LIMIT ?`,
@@ -188,6 +196,8 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
       writtenAt: row.written_at,
       supersededSeq: row.superseded_seq,
       supersededAt: row.superseded_at,
+      expiresAt: row.expires_at,
+      blob: row.blob,
     });
     // String length undercounts multi-byte text, which is fine for a budget.
     bytes += row.key.length + (row.value?.length ?? 0);
@@ -344,8 +354,9 @@ function exportCommits(
       seq: number;
       expires_at: number;
       existed: number | null;
+      peers: string | null;
     }>(
-      `SELECT idempotency_key, fingerprint, seq, expires_at, existed
+      `SELECT idempotency_key, fingerprint, seq, expires_at, existed, peers
        FROM kv_commits
        WHERE slot = ? AND idempotency_key > ? AND expires_at > ?
        ORDER BY idempotency_key LIMIT ?`,
@@ -361,6 +372,7 @@ function exportCommits(
       seq: row.seq,
       expiresAt: row.expires_at,
       existed: row.existed,
+      peers: row.peers,
     }));
   const last = commits.at(-1);
   const next: SlotCursor | null =
@@ -482,8 +494,9 @@ export function importSlotPage(
   for (const row of page.kv) {
     sql.exec(
       `INSERT OR REPLACE INTO kv_versions
-         (key, seq, slot, value, written_at, superseded_seq, superseded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (key, seq, slot, value, written_at, superseded_seq, superseded_at,
+          expires_at, blob)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.key,
       row.seq,
       slot,
@@ -491,19 +504,22 @@ export function importSlotPage(
       row.writtenAt,
       row.supersededSeq,
       row.supersededAt,
+      row.expiresAt ?? null,
+      row.blob ?? null,
     );
   }
   for (const row of page.commits) {
     sql.exec(
       `INSERT OR REPLACE INTO kv_commits
-         (slot, idempotency_key, fingerprint, seq, expires_at, existed)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (slot, idempotency_key, fingerprint, seq, expires_at, existed, peers)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       slot,
       row.idempotencyKey,
       row.fingerprint,
       row.seq,
       row.expiresAt,
       row.existed ?? null,
+      row.peers ?? null,
     );
   }
   for (const row of page.accounts) {

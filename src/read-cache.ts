@@ -122,6 +122,8 @@ interface Pointer {
   readonly version: number | null;
   readonly snapshot: number;
   readonly storedAt: number;
+  /** When that version expires; null (or absent, in older entries) never. */
+  readonly expiresAt?: number | null;
 }
 
 function pointerUrl(origin: string, key: string): string {
@@ -148,14 +150,17 @@ async function readPointer(
     return null;
   }
   try {
-    const { version, snapshot, storedAt } =
+    const { version, snapshot, storedAt, expiresAt } =
       await response.json<Record<string, unknown>>();
     if (
       (version === null || typeof version === "number") &&
       typeof snapshot === "number" &&
-      typeof storedAt === "number"
+      typeof storedAt === "number" &&
+      (expiresAt === undefined ||
+        expiresAt === null ||
+        typeof expiresAt === "number")
     ) {
-      return { version, snapshot, storedAt };
+      return { version, snapshot, storedAt, expiresAt: expiresAt ?? null };
     }
   } catch {
     // Not JSON: treat as absent.
@@ -198,7 +203,11 @@ async function readStale(
   ) {
     return null;
   }
-  if (pointer.version === null) {
+  const expiresAt = pointer.expiresAt ?? null;
+  if (
+    pointer.version === null ||
+    (expiresAt !== null && expiresAt <= deps.now())
+  ) {
     return {
       item: { key, value: null, version: null },
       snapshot: pointer.snapshot,
@@ -209,7 +218,7 @@ async function readStale(
   return value === null
     ? null
     : {
-        item: { key, value, version: pointer.version },
+        item: { key, value, version: pointer.version, expiresAt },
         snapshot: pointer.snapshot,
         cache: "stale",
       };
@@ -237,7 +246,14 @@ function remember(
   options: ReadOptions,
 ): void {
   const { item, snapshot } = latest;
-  if (!latest.unchanged && item.version !== null && item.value !== null) {
+  // A large value's bytes live in R2 and are not copied into the cache;
+  // without a value entry, its readers always ask the shard.
+  if (
+    !latest.unchanged &&
+    item.version !== null &&
+    item.value !== null &&
+    (item.blob ?? null) === null
+  ) {
     putInBackground(
       deps,
       valueUrl(deps.origin, key, item.version),
@@ -256,7 +272,12 @@ function remember(
   // pointer from a later snapshot. That costs a refresh, not correctness:
   // `storedAt` is when THIS version was confirmed as the latest, so a
   // `max-stale` reader is never served data older than it allowed.
-  const pointer: Pointer = { version: item.version, snapshot, storedAt: now };
+  const pointer: Pointer = {
+    version: item.version,
+    snapshot,
+    storedAt: now,
+    expiresAt: item.expiresAt ?? null,
+  };
   putInBackground(
     deps,
     pointerUrl(deps.origin, key),

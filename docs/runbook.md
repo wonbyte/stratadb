@@ -662,19 +662,23 @@ on afterwards.
 
 ## Limits
 
-| Limit                            | Value                  | Where               |
-| -------------------------------- | ---------------------- | ------------------- |
-| Key size                         | 512 bytes              | `src/validation.ts` |
-| Value size                       | 65,536 bytes           | `src/validation.ts` |
-| Account and transfer id          | 128 characters         | `src/validation.ts` |
-| One transfer                     | 10^12 minor units      | `src/validation.ts` |
-| An account balance               | 4 x 10^15 minor units  | `src/validation.ts` |
-| Keys per transaction             | 64 read, 16 written    | `src/kv.ts`         |
-| Snapshot (old version) retention | 5 minutes              | `src/kv.ts`         |
-| Idempotency key retention        | 24 hours (client keys) | `src/kv.ts`         |
-| Shards                           | 64                     | `src/shard-map.ts`  |
-| Requests per client              | 600 per minute         | `wrangler.jsonc`    |
-| Deep audit                       | 200,000 ledger entries | `src/audit.ts`      |
+| Limit                            | Value                  | Where                 |
+| -------------------------------- | ---------------------- | --------------------- |
+| Key size                         | 512 bytes              | `src/validation.ts`   |
+| Value size, in the shard         | 65,536 bytes           | `src/validation.ts`   |
+| Value size, in R2                | 25 MiB                 | `src/large-values.ts` |
+| Time-to-live                     | 1 second to 10 years   | `src/routes-kv.ts`    |
+| Keys per batch read              | 100                    | `src/routes-batch.ts` |
+| Keys per listing page            | 1,000                  | `src/kv.ts`           |
+| Account and transfer id          | 128 characters         | `src/validation.ts`   |
+| One transfer                     | 10^12 minor units      | `src/validation.ts`   |
+| An account balance               | 4 x 10^15 minor units  | `src/validation.ts`   |
+| Keys per transaction             | 64 read, 16 written    | `src/kv.ts`           |
+| Snapshot (old version) retention | 5 minutes              | `src/kv.ts`           |
+| Idempotency key retention        | 24 hours (client keys) | `src/kv.ts`           |
+| Shards                           | 64                     | `src/shard-map.ts`    |
+| Requests per client              | 600 per minute         | `wrangler.jsonc`      |
+| Deep audit                       | 200,000 ledger entries | `src/audit.ts`        |
 
 ## Known gaps
 
@@ -682,6 +686,8 @@ on afterwards.
   slots or keys into a live shard, other than re-applying them through the
   API.
 - No safe in-place point-in-time recovery (see above).
-- A reader of keys in two slots can see one part of a multi-slot commit
-  before the other, for the moment between the parts' commits. A snapshot
-  read (`POST /transactions/read`) stays within one slot.
+- A batch read or listing is one snapshot per slot, not one snapshot of
+  the whole cluster (it never shows part of a multi-slot transaction
+  without the rest, though).
+- Promoting a restored copy calls off the old shard's pending deletions
+  of large-value objects, so a few objects nobody refers to can stay in R2.
