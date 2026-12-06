@@ -12,7 +12,7 @@
     "types": "wrangler types",
     "format": "prettier --write .",
     "test": "vitest run",
-    "check": "wrangler types --check && tsc && tsc -p test && prettier --check . && vitest run"
+    "check": "wrangler types --check && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && vitest run"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.1",

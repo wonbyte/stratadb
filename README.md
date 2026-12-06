@@ -236,7 +236,24 @@ The [API reference](docs/api.md) has every route, header and limit.
 
 ## Using it from your app
 
-stratadb is plain HTTP, so any language works. From JavaScript:
+stratadb is plain HTTP, so any language works. From TypeScript or
+JavaScript, use the [client](client/README.md): one dependency-free file
+with typed calls and retries that never apply a write twice.
+
+```ts
+import { Strata } from "stratadb-client";
+
+const db = new Strata({ url: STRATADB_URL, token: STRATADB_TOKEN });
+const { version } = await db.kv.putJson(`cart:${userId}`, cart);
+await db.ledger.transfer({
+  from: "bank",
+  to: userId,
+  amount: 500,
+  id: orderId,
+});
+```
+
+Or with plain `fetch`:
 
 ```js
 const res = await fetch(`${STRATADB_URL}/kv/cart:${userId}`, {
@@ -329,6 +346,7 @@ design trade-offs and how it is tested, is in
 | [How stratadb works](docs/architecture.md)    | Architecture, protocols, guarantees, design decisions, tests |
 | [Developing and deploying](docs/deploying.md) | Local development, CI, production setup, token rotation      |
 | [Runbook](docs/runbook.md)                    | Operating, monitoring, backups, restores and incidents       |
+| [TypeScript client](client/README.md)         | Calling stratadb from an app, with typed calls and retries   |
 
 ## Contributing
 

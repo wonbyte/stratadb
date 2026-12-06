@@ -1,0 +1,243 @@
+/**
+ * The TypeScript client (client/src), against the real Worker.
+ */
+import { env, exports } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { Strata, StrataError } from "../client/src/index";
+import { resetCluster } from "./cluster";
+import { unique, uniqueOnShard } from "./helpers";
+
+function worker(request: Request): Promise<Response> {
+  return exports.default.fetch(request);
+}
+
+function client(
+  options: Partial<ConstructorParameters<typeof Strata>[0]> = {},
+): Strata {
+  return new Strata({
+    url: "https://stratadb.test",
+    token: env.API_TOKEN,
+    fetch: worker,
+    retryBaseMs: 1,
+    ...options,
+  });
+}
+
+beforeEach(async () => {
+  await resetCluster();
+});
+
+describe("client: key-value", () => {
+  it("writes, reads, updates conditionally and deletes", async () => {
+    const db = client();
+    const key = unique("client/a b");
+    expect(await db.kv.get(key)).toBeNull();
+
+    const created = await db.kv.put(key, "one", { ifAbsent: true });
+    expect(created).toMatchObject({ key, created: true, replayed: false });
+    const read = await db.kv.get(key);
+    expect(read).toMatchObject({ value: "one", version: created.version });
+    expect(read?.snapshot).toBeGreaterThan(0);
+
+    const updated = await db.kv.put(key, "two", {
+      ifVersion: created.version,
+    });
+    expect(updated.created).toBe(false);
+    const stale = await db.kv
+      .put(key, "three", { ifVersion: created.version })
+      .catch((error: unknown) => error);
+    expect(stale).toBeInstanceOf(StrataError);
+    expect(stale).toMatchObject({ status: 412, code: "precondition_failed" });
+
+    await db.kv.delete(key, { ifVersion: updated.version });
+    expect(await db.kv.get(key)).toBeNull();
+    // Deleting again still succeeds.
+    await db.kv.delete(key);
+  });
+
+  it("round-trips bytes and JSON, and expiring keys", async () => {
+    const db = client();
+    const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]);
+    const key = unique("client-bytes");
+    await db.kv.put(key, bytes);
+    expect((await db.kv.getBytes(key))?.value).toEqual(bytes);
+
+    const doc = unique("client-json");
+    await db.kv.putJson(doc, { items: [1, 2] }, { ttlSeconds: 60 });
+    const read = await db.kv.getJson<{ items: number[] }>(doc);
+    expect(read?.value.items).toEqual([1, 2]);
+    expect(read?.expiresAt).toBeGreaterThan(Date.now());
+  });
+
+  it("replays a write sent again with the same idempotency key", async () => {
+    const db = client();
+    const key = unique("client-idem");
+    const first = await db.kv.put(key, "v", { idempotencyKey: "same" });
+    const again = await db.kv.put(key, "v", { idempotencyKey: "same" });
+    expect(again).toMatchObject({ version: first.version, replayed: true });
+  });
+
+  it("lists every key under a tag, page by page, and reads many", async () => {
+    const db = client();
+    const tag = `{${unique("client-list")}}`;
+    const keys = Array.from({ length: 7 }, (_, i) => `${tag}:${i}`);
+    for (const key of keys) {
+      await db.kv.put(key, `value ${key}`);
+    }
+    const page = await db.kv.list(`${tag}:`, { limit: 3 });
+    expect(page.items.map((item) => item.key)).toEqual(keys.slice(0, 3));
+    expect(page.next).toBe(keys[2]);
+
+    const all: string[] = [];
+    for await (const item of db.kv.listAll(`${tag}:`, { limit: 2 })) {
+      all.push(item.key);
+    }
+    expect(all).toEqual(keys);
+
+    const batch = await db.kv.getMany([keys[0] as string, "client-missing"]);
+    expect(batch.items).toEqual([
+      expect.objectContaining({ key: keys[0], value: `value ${keys[0]}` }),
+      { key: "client-missing", value: null, version: null },
+    ]);
+  });
+});
+
+describe("client: transactions", () => {
+  it("commits across slots and retries an update after a conflict", async () => {
+    const db = client();
+    const a = `{${unique("ta")}}:n`;
+    const b = `{${unique("tb")}}:n`;
+    const committed = await db.transactions.commit({
+      writes: [
+        { key: a, value: "1" },
+        { key: b, value: "1" },
+      ],
+    });
+    expect(Object.keys(committed.versions).sort()).toEqual([a, b].sort());
+
+    // A counter under one tag, with a competing write the first time round.
+    const counter = `{${unique("tc")}}:count`;
+    await db.kv.put(counter, "0");
+    let runs = 0;
+    const result = await db.transactions.update([counter], async (items) => {
+      runs += 1;
+      const current = Number(items.get(counter)?.value ?? 0);
+      if (runs === 1) {
+        await db.kv.put(counter, "10");
+      }
+      return [{ key: counter, value: String(current + 1) }];
+    });
+    expect(runs).toBe(2);
+    expect(result.snapshot).toBeGreaterThan(0);
+    expect((await db.kv.get(counter))?.value).toBe("11");
+  });
+});
+
+describe("client: ledger", () => {
+  it("opens accounts, moves money once and pages history", async () => {
+    const db = client();
+    const bank = uniqueOnShard("client-bank", "shard-0");
+    const alice = uniqueOnShard("client-alice", "shard-1");
+    await db.ledger.openAccount(bank, "system");
+    await db.ledger.openAccount(alice);
+    expect(await db.ledger.account(unique("nobody"))).toBeNull();
+
+    const id = unique("order");
+    const first = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 500,
+      id,
+    });
+    const again = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 500,
+      id,
+    });
+    expect(first).toMatchObject({ transferId: id, replayed: false });
+    expect(again.replayed).toBe(true);
+    expect((await db.ledger.account(alice))?.balance).toBe(500);
+
+    const history = await db.ledger.entries(alice);
+    expect(history.entries).toEqual([
+      expect.objectContaining({ transferId: id, amount: 500 }),
+    ]);
+
+    const broke = await db.ledger
+      .transfer({ from: alice, to: bank, amount: 10_000 })
+      .catch((error: unknown) => error);
+    expect(broke).toMatchObject({ status: 422, code: "insufficient_funds" });
+  });
+});
+
+describe("client: retries", () => {
+  it("retries a 503 with the same idempotency key", async () => {
+    const seen: (string | null)[] = [];
+    let failures = 1;
+    const db = client({
+      fetch: async (request) => {
+        seen.push(request.headers.get("idempotency-key"));
+        if (failures > 0) {
+          failures -= 1;
+          // The write goes through, but the answer is lost.
+          await worker(request.clone()).then((r) => r.body?.cancel());
+          return Response.json(
+            { error: "unavailable", reason: "try again", requestId: "r" },
+            { status: 503, headers: { "retry-after": "0" } },
+          );
+        }
+        return worker(request);
+      },
+    });
+    const key = unique("client-retry");
+    const result = await db.kv.put(key, "once");
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toBe(seen[1]);
+    expect(result.replayed).toBe(true);
+  });
+
+  it("retries network errors, then gives up with the last error", async () => {
+    let calls = 0;
+    const db = client({
+      retries: 2,
+      fetch: () => {
+        calls += 1;
+        return Promise.reject(new TypeError("network down"));
+      },
+    });
+    await expect(db.kv.get("anything")).rejects.toThrow("network down");
+    expect(calls).toBe(3);
+  });
+
+  it("does not retry a definite error, and reports it typed", async () => {
+    let calls = 0;
+    const db = client({
+      token: "wrong",
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    const error = await db.kv.get("k").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 401, code: "unauthorized" });
+    expect((error as StrataError).requestId).toBeTruthy();
+    expect(calls).toBe(1);
+  });
+
+  it("checks health and sends the caller name", async () => {
+    const callers: (string | null)[] = [];
+    const db = client({
+      caller: "client-test",
+      fetch: (request) => {
+        callers.push(request.headers.get("x-stratadb-caller"));
+        return worker(request);
+      },
+    });
+    expect(await db.health()).toBe(true);
+    await db.kv.get(unique("k"));
+    expect(callers).toEqual(["client-test", "client-test"]);
+    expect(() => new Strata({ token: "t" })).toThrow(TypeError);
+  });
+});

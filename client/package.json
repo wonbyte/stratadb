@@ -1,0 +1,22 @@
+{
+  "name": "stratadb-client",
+  "version": "0.1.0",
+  "description": "A typed client for stratadb: key-value, transactions and ledger, with safe retries",
+  "type": "module",
+  "license": "UNLICENSED",
+  "private": true,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "sideEffects": false
+}
