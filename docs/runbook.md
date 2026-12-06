@@ -61,12 +61,53 @@ Set up in the Cloudflare dashboard (Notifications), not in this repository:
 | `stratadb: /health failing`                   | the health check on `db.wonbyte.dev/health` fails twice in a row, and again when it recovers |
 | `Workers: new error detected (stratadb, ore)` | Workers Observability finds a new kind of error in any Worker                                |
 
+And one in this repository, the "Latency alert" workflow (below).
+
 Both send email to the account's address. The health check
 (`stratadb-production-health`, under the zone's Health Checks) probes once
 a minute from Cloudflare's locations; `/health` is exempt from the WAF rule
 and the rate limit, so it reaches the Worker. The health check proves the
 Worker is up, not that the shards are: a backlog, a stuck move or a failing
 audit only shows in the logs and the daily checks above.
+
+### Latency alert
+
+The "Latency alert" workflow runs every hour at :41. It reads the last
+hour of request metrics from Analytics Engine (`scripts/latency-check.mjs`)
+and fails, which GitHub emails about, when:
+
+- a route that served at least 50 requests in the hour is over its budget:
+  `/kv` p99 1,500 ms, `/transactions/commit` p99 1,500 ms,
+  `/ledger/transfers` p99 2,000 ms; or
+- more than 1% of all requests answered 5xx.
+
+The budgets sit well above normal. In early December 2026, hourly `/kv`
+p99 ran 200 to 500 ms until 2026-12-04 19:00 UTC, then 700 to 1,200 ms
+with no deploy in between. The rise was in cache misses, and since callers
+are recorded the slowest misses come from ore's `cron` caller. Override
+the budgets with the repository variable `LATENCY_BUDGETS` (same format as
+the script's `--budget`).
+
+Setup, once:
+
+1. Create a Cloudflare API token with only **Account > Account Analytics
+   > Read**, for this one account.
+2. In GitHub, Settings > Environments, create `monitoring` (no required
+   reviewers: an hourly check that waits for approval is useless) and add
+   the secret `ANALYTICS_API_TOKEN`. Add `CLOUDFLARE_ACCOUNT_ID` as a
+   variable there, unless it is still a repository-level secret.
+
+Until the secret exists, each run passes with a warning. To look by hand:
+
+```sh
+CLOUDFLARE_ACCOUNT_ID=... ANALYTICS_API_TOKEN=... \
+  node scripts/latency-check.mjs --window=180
+```
+
+Each failed run's summary lists every route's request count, 5xx count and
+p50/p95/p99. A breach in one hour with nothing in the logs is usually a
+burst of cold reads: watch the next hour. Two in a row, or 5xx, warrant a
+look at the logs.
 
 ## Logs
 
@@ -501,9 +542,27 @@ deployment without touching production: it deploys the current code as a
 separate Worker, `stratadb-loadtest`, with its own empty Durable Objects,
 KV namespaces and R2 bucket, runs `scripts/load.mjs` against it, and then
 deletes all of it (`scripts/teardown-loadtest.mjs`), whether the test
-passed or not. The report lands in the run's summary. Inputs: duration,
-concurrency and accounts. It waits for approval like a deploy, because it
-reads the Cloudflare credentials from the production environment.
+passed or not. The report, and the same as JSON, land in the run's
+summary. Inputs: duration, concurrency, accounts and latency budgets. It
+waits for approval like a deploy, because it reads the Cloudflare
+credentials from the production environment.
+
+It also runs every Monday at 05:23 UTC as a **performance regression
+gate**: the run fails when a latency budget is broken. The default budgets
+are about twice what was measured with 32 clients after the coordinators
+were pooled:
+
+| Operation        | Measured p50 / p99 | Budget                 |
+| ---------------- | ------------------ | ---------------------- |
+| `kv-read`        | 50 / 118 ms        | p99 250 ms             |
+| `kv-write`       | 48 / 133 ms        | p99 300 ms             |
+| `transfer-local` | 46 / 122 ms        | p99 250 ms             |
+| `transfer-2pc`   | 158 / 312 ms       | p50 320 ms, p99 650 ms |
+
+Pooling cut `transfer-2pc` from p50 307 ms / p99 456 ms, with
+`transfer-2pc` throughput up from 60 to 77 per second. When a change
+legitimately moves a number, change the default in
+`.github/workflows/load-test.yml` in the same commit, and say why.
 
 Its numbers err on the slow side: the deployment is on workers.dev, where
 the read cache stores nothing, so every read goes to a shard. Its rate

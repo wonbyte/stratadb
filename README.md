@@ -830,6 +830,7 @@ same.
 | `src/rate-limit.ts`          | Per-client rate limiting                            |
 | `docs/runbook.md`            | Operating instructions                              |
 | `scripts/load.mjs`           | Load test with invariant verification               |
+| `scripts/latency-check.mjs`  | Hourly production latency and 5xx alert (Analytics) |
 | `src/promotion.ts`           | Putting a restored copy into service: shard side    |
 | `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
 | `src/holds.ts`               | Participant side: prepare, commit, abort            |

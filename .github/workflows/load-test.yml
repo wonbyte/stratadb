@@ -8,13 +8,22 @@
 # slower than in production). Its tokens are made up for the run and die
 # with it.
 #
-# On demand only ("Run workflow"). It uses the production environment for
-# the Cloudflare credentials, so each run waits for the same approval as a
-# deploy; it does not touch the production Worker or its data.
+# Weekly (Monday 05:23 UTC) and on demand ("Run workflow"). It uses the
+# production environment for the Cloudflare credentials, so each run waits
+# for the same approval as a deploy; it does not touch the production
+# Worker or its data.
+#
+# Regression gate: the run fails when a latency budget is broken. The
+# defaults below are about twice what the deployment measured after the
+# coordinators were pooled (kv-read p99 118 ms, kv-write p99 133 ms,
+# transfer-local p99 122 ms, transfer-2pc p50 158 ms and p99 312 ms, with
+# 32 clients). The JSON report is kept with the run's summary.
 
 name: Load test
 
 on:
+  schedule:
+    - cron: "23 5 * * 1"
   workflow_dispatch:
     inputs:
       duration:
@@ -26,6 +35,9 @@ on:
       accounts:
         description: Ledger accounts the transfers spread over
         default: "40"
+      budget:
+        description: Latency budgets, <operation>:<p50|p95|p99>:<ms>,...
+        default: "kv-read:p99:250,kv-write:p99:300,transfer-local:p99:250,transfer-2pc:p50:320,transfer-2pc:p99:650"
 
 # One load-test deployment exists at a time.
 concurrency:
@@ -103,16 +115,32 @@ jobs:
           # Without pipefail, tee would hide a failed test.
           set -o pipefail
           export LOAD_CONFIRM="$(node -e 'console.log(new URL(process.env.LOAD_URL).hostname)')"
+          status=0
           node scripts/load.mjs \
-            --duration="${{ inputs.duration }}" \
-            --concurrency="${{ inputs.concurrency }}" \
-            --accounts="${{ inputs.accounts }}" | tee load-report.txt
+            --duration="$DURATION" \
+            --concurrency="$CONCURRENCY" \
+            --accounts="$ACCOUNTS" \
+            --budget="$BUDGET" \
+            --json=load-report.json | tee load-report.txt || status=$?
           {
             echo '## Load test'
             echo '```'
             cat load-report.txt
             echo '```'
+            echo '<details><summary>JSON report</summary>'
+            echo
+            echo '```json'
+            cat load-report.json 2>/dev/null || echo '{}'
+            echo '```'
+            echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+        env:
+          # Scheduled runs have no inputs: the same defaults apply.
+          DURATION: ${{ inputs.duration || '60' }}
+          CONCURRENCY: ${{ inputs.concurrency || '32' }}
+          ACCOUNTS: ${{ inputs.accounts || '40' }}
+          BUDGET: ${{ inputs.budget || 'kv-read:p99:250,kv-write:p99:300,transfer-local:p99:250,transfer-2pc:p50:320,transfer-2pc:p99:650' }}
 
       - name: Delete the load-test deployment and its data
         if: always()
