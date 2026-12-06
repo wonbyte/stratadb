@@ -49,11 +49,12 @@ In the repository's **Settings**:
 | Where                              | Name                    | Value                                              |
 | ---------------------------------- | ----------------------- | -------------------------------------------------- |
 | Environment `production`, secret   | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template  |
-| Environment `production`, secret   | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                          |
+| Actions variables                  | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id (not a secret)           |
 | Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)        |
 | Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)          |
 | Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators) |
 | Environment `production`, variable | `WORKER_URL`            | `https://db.wonbyte.dev`                           |
+| Environment `monitoring`, secret   | `ANALYTICS_API_TOKEN`   | token with only "Account Analytics: Read"          |
 
 Production is served on a custom domain, `db.wonbyte.dev`, because the
 Cache API is a no-op on `workers.dev` addresses: the read cache would never

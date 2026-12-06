@@ -7,9 +7,11 @@
 # stand between a merge and production.
 #
 # One-time setup (see docs/deploying.md):
-#   Repository variable    RUNNER (optional; the self-hosted runner label)
-#   Environment "production"  secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
-#                             API_TOKEN and ADMIN_TOKEN; variable WORKER_URL;
+#   Repository variables   RUNNER (optional; the self-hosted runner label),
+#                          CLOUDFLARE_ACCOUNT_ID (a secret of the same name
+#                          still works)
+#   Environment "production"  secrets CLOUDFLARE_API_TOKEN, API_TOKEN and
+#                             ADMIN_TOKEN; variable WORKER_URL;
 #                             required reviewers; deployment branches: main only
 #
 # The Cloudflare credentials must be ENVIRONMENT secrets: only a job that
@@ -61,7 +63,7 @@ jobs:
         run: scripts/deploy.sh production
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
           API_TOKEN: ${{ secrets.API_TOKEN }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
 
