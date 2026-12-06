@@ -1,0 +1,91 @@
+# Developing and deploying
+
+How to work on stratadb locally, and how it reaches production.
+
+## Develop
+
+Requires Node.js 22.12 or newer (CI uses the version in `.nvmrc`).
+
+```sh
+npm ci
+npm run check                    # types, formatting and the full test suite
+cp .dev.vars.example .dev.vars   # local API token, ignored by git
+npm run dev                      # local Worker on http://localhost:8787
+```
+
+Dependency install scripts are approved per package and version in
+`package.json` (`allowScripts`). After a dependency bump, run
+`npm install-scripts ls` and approve `esbuild` and `workerd` again if listed.
+
+`npm run check` is the gate: it must pass before every commit. After changing
+`wrangler.jsonc`, run `npm run types` to regenerate
+`worker-configuration.d.ts` (never edit that file by hand).
+
+## Deploying
+
+There is one deployed environment, `production`: the Worker
+`stratadb-production`, with its own Durable Object data, KV namespaces and
+R2 bucket. (The top level of `wrangler.jsonc` is only for local development
+and tests.)
+
+Every push to `main` runs `.github/workflows/deploy.yml`:
+
+1. **check**: the gate (`npm run check`).
+2. **production**: waits for approval, deploys, then a read-only smoke test
+   (`scripts/smoke.mjs --read-only`).
+
+Pull requests run the gate only (`.github/workflows/ci.yml`). Pull
+requests from forks always run on a GitHub-hosted runner, never on ember,
+whose runners also carry the production deploy's secrets.
+
+There is no staging environment, so nothing exercises a new version on
+Cloudflare before production gets it. The gate runs the whole test suite
+inside the real Workers runtime, and the approval step is the last check.
+
+### One-time setup
+
+In the repository's **Settings**:
+
+| Where                              | Name                    | Value                                              |
+| ---------------------------------- | ----------------------- | -------------------------------------------------- |
+| Environment `production`, secret   | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template  |
+| Environment `production`, secret   | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                          |
+| Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)        |
+| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)          |
+| Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators) |
+| Environment `production`, variable | `WORKER_URL`            | `https://db.wonbyte.dev`                           |
+
+Production is served on a custom domain, `db.wonbyte.dev`, because the
+Cache API is a no-op on `workers.dev` addresses: the read cache would never
+hit there. Creating the domain on deploy needs a token that may also edit
+Workers Routes and DNS on the `wonbyte.dev` zone.
+
+Add yourself as a **required reviewer** on the `production` environment to
+get the approval step, and limit its **deployment branches** to `main`.
+Keep the Cloudflare credentials as secrets of that environment, not of the
+repository: repository secrets are readable by any workflow on any branch,
+which could then deploy without the approval step.
+
+The deploy uploads both tokens to the Worker, so the GitHub environment
+secrets are the single source of truth. Changing one cuts off every client
+that still uses the old value, so rotate without downtime:
+
+1. `wrangler secret put API_TOKEN_NEXT --env production` with the new value;
+   both are now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
+2. Move every client (ore's `STRATADB_TOKEN`, say) to the new value.
+3. Set the new value as the `API_TOKEN` environment secret, re-run the Deploy
+   workflow, then `wrangler secret delete API_TOKEN_NEXT --env production`.
+
+The deploy refuses to run if either token is missing or if they are the
+same.
+
+### Rules
+
+- Always deploy with `wrangler deploy` (the workflow does). The configuration
+  declares Durable Object classes in `exports`, so `wrangler versions upload`
+  and gradual rollouts are rejected by Cloudflare.
+- A rollback cannot cross a deploy that changed the `exports` block. Treat
+  such deploys as one-way and ship them on their own.
+- Schema and RPC changes must work with the previous code version (expand
+  first, contract in a later deploy), because a rollback runs old code
+  against new data.

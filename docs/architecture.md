@@ -1,0 +1,479 @@
+# How stratadb works
+
+The design in depth: how keys find their shard, how data moves while traffic flows, how transactions and transfers stay correct, and how all of it is tested. For using stratadb, start with the [README](../README.md); for every route, see the [API reference](api.md).
+
+## Architecture at a glance
+
+```mermaid
+flowchart TB
+    client(["Client"])
+
+    subgraph edge["Edge: every location"]
+        direction LR
+        cache[("Cache API<br/>immutable versions")]
+        worker["<b>Worker</b><br/>auth #middot; rate limit #middot; tracing<br/>router #middot; read cache"]
+        kv[("Workers KV<br/>shard map hint<br/>runtime config")]
+    end
+
+    subgraph dos["Durable Objects (SQLite)"]
+        direction LR
+        directory["<b>Directory</b><br/>authoritative shard map<br/>slot-move state machine"]
+        shards["<b>Shard 0..N</b><br/>KV (MVCC) #middot; ledger #middot; holds<br/>slot ownership #middot; change log"]
+        coord["<b>Coordinator</b><br/>pool of 64, by transfer id<br/>two-phase commit"]
+    end
+
+    subgraph store["Storage and telemetry"]
+        direction LR
+        r2[("R2<br/>change log + snapshots")]
+        ae[("Analytics Engine<br/>per-request metrics")]
+    end
+
+    client -- "HTTPS + bearer token" --> worker
+    worker <--> cache
+    worker -. "hint, may be stale" .-> kv
+    worker -- "map on a miss" --> directory
+    worker -- "RPC by slot" --> shards
+    worker -- "cross-shard transfer" --> coord
+    directory -- "move slots" --> shards
+    coord -- "prepare / commit / abort" --> shards
+    directory -. "publish" .-> kv
+    shards -- "ship log + snapshots" --> r2
+    worker -. "metrics" .-> ae
+```
+
+| Component       | Platform primitive    | Role                                                                                        |
+| --------------- | --------------------- | ------------------------------------------------------------------------------------------- |
+| **Worker**      | Workers               | Stateless front door: authenticates, rate-limits, routes by slot, serves cached reads       |
+| **Shard**       | SQLite Durable Object | Owns a set of slots; stores versioned keys, ledger accounts, 2PC holds and its change log   |
+| **Directory**   | SQLite Durable Object | The single authority for the shard map; drives slot moves through a persisted state machine |
+| **Coordinator** | SQLite Durable Object | One instance per cross-shard transfer id; runs and recovers two-phase commit                |
+| Shard map hint  | Workers KV            | Globally replicated copy of the map, used only as a routing hint                            |
+| Runtime config  | Workers KV            | Feature flags (cache, read-only, rate limit) changeable without a deploy                    |
+| Read cache      | Cache API             | Per-location cache of immutable `(key, version)` values                                     |
+| Backups         | R2                    | Change log segments and snapshots for restore and point-in-time recovery                    |
+| Metrics         | Analytics Engine      | One data point per request and per cross-shard transfer                                     |
+
+## How it works
+
+### Routing: keys, slots and the shard map
+
+Every key and account id hashes (FNV-1a) to one of **256 fixed slots**. A
+**shard map** assigns each slot to a shard and carries a version number.
+Keys with the same `{tag}` hash only the tag, so they always share a slot
+(the convention Redis Cluster calls hash tags). That is what lets an
+application keep related keys together for transactions.
+
+```mermaid
+flowchart LR
+    k1["{order:42}:header"] --> h
+    k2["{order:42}:lines"] --> h
+    k3["user:7"] --> h2
+    h["FNV-1a(#quot;order:42#quot;)<br/>mod 256"] --> s117["slot 117"]
+    h2["FNV-1a(#quot;user:7#quot;)<br/>mod 256"] --> s9["slot 9"]
+    s117 --> m["shard map v12<br/>0-63 #rarr; shard-0<br/>64-127 #rarr; shard-1<br/>..."]
+    s9 --> m
+    m --> sh1[("shard-1")]
+    m --> sh0[("shard-0")]
+```
+
+The map has one writer and many readers:
+
+- the **Directory** Durable Object holds the authoritative copy and is the
+  only place it changes;
+- a copy is published to **Workers KV** as a routing hint for every
+  location. KV is eventually consistent, so that copy may be old;
+- every **shard** durably records which slots it owns and refuses requests
+  for any other slot.
+
+A stale hint therefore costs a retry, never a wrong answer:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant KV as Workers KV
+    participant S1 as shard-1 (old owner)
+    participant D as Directory
+    participant S2 as shard-2 (new owner)
+
+    W->>KV: shard map (cached hint, v11)
+    W->>S1: get("user:7") for slot 9 @ v11
+    S1-->>W: stale_map (slot 9 no longer owned here)
+    W->>D: authoritative map (concurrent misses share one read)
+    D-->>W: map v12: slot 9 to shard-2
+    W->>S2: get("user:7") for slot 9 @ v12
+    S2-->>W: value, version, snapshot
+```
+
+### Online resharding
+
+`POST /admin/rebalance` plans an even spread over the new shard count, and
+the Directory moves **one slot at a time** through a persisted state
+machine. The source stops serving before the target starts, so a key is
+never writable on two shards.
+
+A slot is copied in two passes. The live pass copies every row while the
+source **still serves the slot**, with change tracking on: triggers record
+the key of every row of the slot that changes. Then the source freezes the
+slot and the frozen pass sends only the rows that changed meanwhile (or a
+delete for those that are gone). So the slot is unavailable only for one
+round of RPCs per 1,000 changed rows, usually a single round, however large
+the slot is. Requests for a frozen slot wait briefly and otherwise get
+`503` with `Retry-After`. Expired idempotency records are not copied.
+
+Every move has an id that goes with every call the Directory makes for it.
+A shard refuses a call that names a different move of the same slot, so a
+late or duplicated call from one move can never act on another.
+
+`DELETE /admin/rebalance` aborts a rebalance: moves that have not committed
+are undone (the target drops its copy first, then the source serves again)
+and committed ones finish.
+
+A slot is the unit of placement: all keys under one `{hash tag}` live in
+one slot, on one shard, served by one single-threaded Durable Object, and
+there are at most 64 shards. A tag that receives most of the traffic (one
+very busy repository, say) cannot be spread further; split such data over
+several tags if it outgrows one Durable Object.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as Directory
+    participant S as Source shard
+    participant T as Target shard
+    participant KV as Workers KV
+
+    D->>D: persist move (slot 9: shard-1 to shard-2, move id)
+    D->>T: open slot 9 (importing)
+    D->>S: track changes to slot 9 (still owned, still serving)
+    loop live pass, page by page
+        D->>S: export page after cursor
+        S-->>D: rows (kv versions, accounts, entries, holds)
+        D->>T: import page
+    end
+    D->>S: freeze slot 9 (owned to exporting)
+    loop frozen pass, page by page
+        D->>S: export rows changed since tracking began
+        S-->>D: current rows, or deletes
+        D->>T: import page
+    end
+    D->>D: commit map v12 (one SQLite transaction)
+    D->>T: activate slot 9 (importing to owned)
+    D->>S: release slot 9 (exporting to released), purge rows
+    D-)KV: publish map v12 (best effort, throttled)
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> owned: initial map
+    owned --> exporting: freeze (source)
+    exporting --> released: map committed, purge
+    released --> importing: chosen as a target again
+    [*] --> importing: chosen as target
+    importing --> owned: activate (target)
+```
+
+Every step is persisted before it is acted on and is idempotent. If the
+Directory crashes or is evicted mid-move, its alarm resumes the move from
+the last durable step.
+
+### Versions, MVCC and transactions
+
+Each shard keeps **every version** of a key for five minutes, numbered by a
+per-slot commit sequence. That one design gives several features:
+
+| Feature                | How it falls out of versioned storage                                              |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| `ETag` / `If-Match`    | The version is the ETag; a conditional write compares it inside the transaction    |
+| `If-None-Match: *`     | "Create only": the condition is "no live version"                                  |
+| Snapshot reads         | `?snapshot=n` reads the newest version at or below `n`                             |
+| Multi-key transactions | Optimistic: validate the read set's versions, then apply every write in one commit |
+| Read-your-writes       | Responses carry the snapshot they saw; clients send it back as a minimum           |
+| Immutable cache keys   | `(key, version)` never changes meaning, so it can be cached forever                |
+
+Transactions are **optimistic and serializable**. The client lists every
+key it read with the version it saw (`null` for "absent"). Within one slot
+the shard re-checks them inside a single SQLite transaction and either
+applies all writes or answers `409`. Listing reads, not only writes,
+prevents write skew.
+
+A commit whose keys span slots runs as a **two-phase commit**, on the same
+pooled coordinators as cross-shard transfers. Each slot's shard validates
+its part and locks the keys it read or writes. Once every part is
+prepared, the coordinator decides, and each part applies its writes at its
+slot's next sequence. While a part is prepared, a single-key write to one
+of its keys waits a moment (the Worker retries it), an overlapping
+multi-slot commit is refused with `409`, and the slot does not freeze for
+a move. Validating under locks held until the decision keeps it
+serializable with every other commit. One thing it does not give: a reader
+that reads keys of two slots one after the other can see one part
+committed and the other not yet, for the moment between the parts'
+commits.
+
+### The cached read path
+
+Values are cached under **immutable `(key, version)` entries**, plus a small
+pointer entry for the latest version. A normal read asks the shard only for
+the current _version_ (cheap) and takes the value from the cache, so it is
+exactly as fresh as an uncached read. A client that prefers latency can opt
+into bounded staleness.
+
+```mermaid
+flowchart TD
+    r["GET /kv/key"] --> snap{"?snapshot=n<br/>or cache off?"}
+    snap -- yes --> bypass["read the shard<br/><code>x-stratadb-cache: bypass</code>"]
+    snap -- no --> stale{"Cache-Control:<br/>max-stale=s?"}
+    stale -- "yes, pointer fresh enough<br/>and at or above min-snapshot" --> st["serve from cache only<br/><code>stale</code>"]
+    stale -- no --> ver["ask the shard for<br/>the current version"]
+    ver --> hit{"(key, version)<br/>in cache?"}
+    hit -- yes --> h["value from cache<br/><code>hit</code>"]
+    hit -- no --> m["value from shard,<br/>cache it in the background<br/><code>miss</code>"]
+```
+
+Ledger balances never touch the cache. Cache writes run in `waitUntil`
+after the response, so a cache failure can never fail a request.
+
+### Cross-shard transfers: two-phase commit
+
+A transfer between two accounts on the **same shard** is one local SQLite
+transaction. Across shards, a **Coordinator** Durable Object runs
+two-phase commit with durable **holds**. Each transfer id belongs to one of
+a fixed pool of 64 coordinators, which keep one record per transfer: a
+long-lived object is reached quickly, where a brand-new object per transfer
+cost a global lookup about as long as the whole protocol. Every transfer
+response carries a `Server-Timing` header with the path it took (`local`
+or `2pc`) and, for `2pc`, the coordinator's phases.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant W as Worker
+    participant X as Coordinator (by transfer id)
+    participant A as Shard of "from"
+    participant B as Shard of "to"
+
+    C->>W: POST /ledger/transfers (Idempotency-Key: t-1)
+    W->>X: transfer(t-1, from, to, amount)
+    X->>X: persist begin (attempt n, state preparing)
+    par prepare both legs
+        X->>A: prepare debit leg (hold funds)
+        X->>B: prepare credit leg (hold capacity)
+    end
+    A-->>X: yes
+    B-->>X: yes
+    X->>X: persist decision: committing (compare-and-set on attempt)
+    par finish both legs
+        X->>A: commit leg (hold to ledger entry)
+        X->>B: commit leg (hold to ledger entry)
+    end
+    X->>X: persist committed
+    X-->>W: transfer
+    W-->>C: 201 Created
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> preparing
+    preparing --> committing: both legs voted yes
+    preparing --> aborting: a leg voted no, or timed out
+    committing --> committed: both legs applied
+    aborting --> aborted: both holds dropped
+    aborted --> preparing: same id retried (new attempt)
+    committed --> [*]
+```
+
+What makes it safe:
+
+- **Holds reserve the money.** Held debits count as spent and held credits
+  count toward caps, so a prepared leg can always be committed later.
+- **The decision is recorded exactly once**, in the coordinator's SQLite,
+  before any participant hears it.
+- **Attempt numbers fence stale work.** A retried transfer id gets a new
+  attempt. A hold from an aborted attempt can never be committed by a later
+  one, and a leg commits only if counterparty, amount and attempt all
+  match.
+- **Two independent recovery paths.** The coordinator's alarm repeats the
+  outstanding step until the transfer is over. Each shard's alarm also asks
+  the coordinator about any hold that has waited too long. A decided
+  transfer is never abandoned.
+- **Resharding-safe.** Participants are addressed by account through the
+  stale-map-aware router, and holds move with their slot.
+
+### Backup, restore and point-in-time recovery
+
+Every shard keeps a **change log** written by SQLite triggers in the same
+transaction as each change. Nothing can change data without being logged,
+and a rolled-back transaction leaves no record. Records carry a gap-free
+log sequence number (LSN).
+
+```mermaid
+flowchart LR
+    subgraph shard["Shard Durable Object"]
+        w["write"] --> tx["SQLite transaction"]
+        tx --> data[("tables")]
+        tx -- "trigger, same transaction" --> log[("changelog<br/>LSN 1, 2, 3, ...")]
+    end
+    log -- "alarm, ~1 s after a write" --> seg["R2: log segments<br/>shards/#lt;shard#gt;/log/"]
+    data -- "first as soon as there is data, then every<br/>50,000 changes (at least an hour apart)" --> snapdir["R2: snapshots<br/>shards/#lt;shard#gt;/snapshots/#lt;lsn#gt;-#lt;uuid#gt;/"]
+    seg --> restore["restore into a NEW shard<br/>newest snapshot before target<br/>+ replay log, check no LSN gaps"]
+    snapdir --> restore
+    restore --> digest["compare digests,<br/>then decide"]
+```
+
+Snapshots are taken while writes continue ("fuzzy"), a bounded number of
+parts per alarm run with the progress saved after each, so a large shard's
+snapshot simply takes several runs and survives evictions. Replaying full-row
+log records on top makes the result exact. A restore can target any LSN or
+wall-clock time, stops only at the end of a source transaction, and always
+goes into a **new, empty shard**: it never touches the source, and the copy
+is inert (it ships nothing and settles no holds). You verify it by
+comparing data digests, each taken at a stated LSN, before acting on it.
+A verified copy can then be promoted: it takes over every slot of the
+shard it was restored from, which is fenced off first and emptied after,
+and its version numbers start above the old shard's so that no version is
+ever reused.
+
+## Guarantees
+
+| Property             | Guarantee                                                                                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Single-key ops       | Linearizable (each slot is served by exactly one single-threaded Durable Object)                                                                             |
+| Multi-key            | Serializable, atomic transactions within a slot (`{hash tag}`), validated read sets                                                                          |
+| Snapshot reads       | Consistent point-in-time view of a slot for 5 minutes after the snapshot                                                                                     |
+| Cached reads         | Never stale by default; bounded staleness only with `max-stale`; read-your-writes via min-snapshot                                                           |
+| Writes and transfers | Applied at most once; idempotency keys stored in the same transaction as the effect                                                                          |
+| Money                | Conserved: the sum of all balances across all shards is always zero                                                                                          |
+| Ownership            | A slot is writable on at most one shard at any moment, including during resharding                                                                           |
+| Durability           | Acknowledged writes are durable in Durable Object storage; shipped to R2 within about a second                                                               |
+| Authentication       | Every route except `/health` needs a token; API and admin tokens are separate and non-overlapping; applications can each have a revocable token of their own |
+
+## Design decisions
+
+| Problem                                 | Decision                                                     | Why                                                                                                    |
+| --------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| How to partition                        | 256 fixed slots, not consistent hashing                      | Moves are explicit and small, ownership is checkable per slot, hash tags give co-location              |
+| Where the shard map lives               | Authority in a Durable Object, hint in KV                    | KV is fast everywhere but eventually consistent; shards enforce ownership, so a stale hint is harmless |
+| How to avoid split brain during a move  | Source freezes and stops serving before the target activates | Briefly unavailable beats briefly inconsistent; the freeze lasts only while the changed rows are sent  |
+| How to make retries safe                | Idempotency key in the same SQLite transaction as the effect | There is no window where the effect exists without its record, or the reverse                          |
+| How to do cross-shard atomicity         | 2PC with durable holds and attempt fencing                   | Holds make "yes" binding; attempts stop a leftover hold from an old attempt being committed            |
+| How to cache without serving stale data | Cache immutable `(key, version)`; confirm the version        | Invalidation becomes unnecessary: a cached entry is never wrong, only possibly not the newest          |
+| How to capture every change for backup  | SQLite triggers write the change log                         | Application code cannot forget to log; rolled-back work leaves no trace                                |
+| How to restore safely                   | Always into a new shard, verified by digest                  | An in-place rewind would break slot ownership, the R2 log and the cache                                |
+| How to roll out schema changes          | Numbered, forward-only migrations; expand then contract      | A rollback runs old code on new data, so every schema must work with the previous version              |
+| What to depend on                       | Nothing at runtime                                           | Smaller attack surface; the platform already provides storage, caching, queues of work and telemetry   |
+
+## How it is verified
+
+Correctness claims are only as good as the tests that try to break them.
+The whole suite runs **inside `workerd`**, the open-source Workers runtime,
+via `@cloudflare/vitest-plugin`, against real SQLite Durable Objects, KV, R2
+and the Cache API.
+
+```mermaid
+flowchart LR
+    gate["npm run check"] --> types["wrangler types --check<br/>tsc (strict)"]
+    gate --> fmt["prettier --check"]
+    gate --> tests["vitest in workerd<br/>600+ tests"]
+    tests --> unit["unit: hashing, validation,<br/>retry, migrations"]
+    tests --> crash["crash matrices: every durable<br/>step of 2PC and slot moves"]
+    tests --> chaos["fault injection: drops,<br/>duplicates, overload, evictions"]
+    tests --> lin["Wing-Gong linearizability<br/>checker on concurrent histories"]
+    tests --> inv["cluster audit: money conserved,<br/>transfers whole, one owner per slot"]
+```
+
+| What                    | Where                           | Checks                                                         |
+| ----------------------- | ------------------------------- | -------------------------------------------------------------- |
+| Invariant checker       | `GET /admin/audit?deep=true`    | money conserved, every transfer whole, each slot has one owner |
+| Fault injection         | `test/chaos.ts`                 | dropped requests and replies, duplicates, overload, evictions  |
+| Linearizability checker | `test/linearizability.ts`       | concurrent histories of one key against a register model       |
+| Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
+| Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
+
+The load test writes accounts that can never be removed, so run it only
+against a deployment that holds no real data: `npm run dev` locally, or a
+separate test deployment. **Never against production**, which holds live
+data. The "Load test" workflow does the latter for you: it deploys a
+throwaway copy of the Worker with empty storage, runs the test, and deletes
+the copy and its data (see the runbook). For any host other than localhost
+the script refuses to start unless `LOAD_CONFIRM` is set to that host name.
+
+```sh
+LOAD_URL=http://localhost:8787 \
+LOAD_API_TOKEN=<API_TOKEN> \
+LOAD_ADMIN_TOKEN=<ADMIN_TOKEN> \
+node scripts/load.mjs --duration=60 --concurrency=32
+```
+
+It exits non-zero if any acknowledged transfer or increment is missing or
+doubled, if the cluster audit is not consistent, or if more than 1% of
+requests failed.
+
+## Code layout
+
+| File                         | Purpose                                             |
+| ---------------------------- | --------------------------------------------------- |
+| `src/index.ts`               | Worker entry: routing, request ids, access log      |
+| `src/auth.ts`                | Bearer-token authentication                         |
+| `src/http.ts`                | Responses, error-to-HTTP mapping, bounded bodies    |
+| `src/routes-kv.ts`           | Key-value routes                                    |
+| `src/routes-ledger.ts`       | Ledger routes                                       |
+| `src/routes-transactions.ts` | Multi-key read and commit routes                    |
+| `src/routes-admin.ts`        | Operator routes                                     |
+| `src/read-cache.ts`          | Cached read path over the Cache API                 |
+| `src/config.ts`              | Runtime configuration in Workers KV                 |
+| `src/router.ts`              | Shard map cache, routing and stale-map retry        |
+| `src/partition.ts`           | Key to slot hashing                                 |
+| `src/shard-map.ts`           | Shard map type, validation and rebalance planning   |
+| `src/directory.ts`           | Directory Durable Object: map authority, slot moves |
+| `src/slots.ts`               | Per-shard slot ownership states                     |
+| `src/slot-data.ts`           | Paged export, import and purge of a slot            |
+| `src/slot-moves.ts`          | Move ids and change tracking for live slot copies   |
+| `src/changelog.ts`           | Trigger-based change log, replay, digests           |
+| `src/backup.ts`              | Log shipping, snapshots and restore with R2         |
+| `src/routes-backup.ts`       | Backup and restore operator routes                  |
+| `src/audit.ts`               | Cluster-wide invariant checker                      |
+| `src/observability.ts`       | Trace context and Analytics Engine metrics          |
+| `src/clients.ts`             | Per-client data tokens: create, check, revoke       |
+| `src/rate-limit.ts`          | Per-client rate limiting                            |
+| `docs/runbook.md`            | Operating instructions                              |
+| `scripts/load.mjs`           | Load test with invariant verification               |
+| `scripts/latency-check.mjs`  | Hourly production latency and 5xx alert (Analytics) |
+| `src/promotion.ts`           | Putting a restored copy into service: shard side    |
+| `src/cluster-restore.ts`     | Cluster-wide consistent restore and its promotion   |
+| `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
+| `src/holds.ts`               | Participant side: prepare, commit, abort            |
+| `src/retry.ts`               | The one retry policy (backoff, jitter, no overload) |
+| `src/shard.ts`               | Shard Durable Object: RPC surface over SQLite       |
+| `src/kv.ts`                  | Versioned key-value store: commits, snapshots, GC   |
+| `src/ledger.ts`              | Double-entry ledger logic and audit                 |
+| `src/migrations.ts`          | Numbered, forward-only schema migrations            |
+| `src/errors.ts`              | Error codes, `Result`, `DomainError`                |
+| `src/validation.ts`          | Limits and validators shared by Worker and shard    |
+| `src/log.ts`                 | Structured JSON logs                                |
+| `scripts/deploy.sh`          | Deploys one environment together with its secret    |
+| `scripts/restore-drill.mjs`  | Restores every shard from R2 and compares digests   |
+| `scripts/smoke.mjs`          | Smoke test against a deployed Worker                |
+
+## Roadmap
+
+Built in eleven steps, each ending with the full gate passing:
+
+| Step | Scope                                                            | State |
+| ---- | ---------------------------------------------------------------- | ----- |
+| 1-2  | Worker, one SQLite shard, key-value API                          | done  |
+| 3    | Double-entry ledger, idempotency, migrations                     | done  |
+| 4    | CI/CD, authentication, production environment                    | done  |
+| 5    | Sharding, shard map, rebalancing                                 | done  |
+| 6    | Cross-shard transactions (two-phase commit)                      | done  |
+| 7    | Versions, conditional writes, transactions, MVCC                 | done  |
+| 8    | Cached read path, read-your-writes, runtime config               | done  |
+| 9    | Change log and snapshots in R2, restore, PITR                    | done  |
+| 10   | Fault injection, invariant and linearizability checks, load test | done  |
+| 11   | Tracing, metrics, rate limiting, runbook                         | done  |
+
+Operating instructions are in [the runbook](runbook.md), which
+also lists what could only be verified locally and still needs to be
+confirmed on the first production deploy.

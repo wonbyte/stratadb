@@ -1,0 +1,211 @@
+# API reference
+
+Every route stratadb serves, with its status codes, headers and limits. The [README](../README.md) has a gentler tour with examples.
+
+## Conventions
+
+Every error has the shape `{ "error", "reason", "requestId" }`. Every
+response carries an `x-request-id` header.
+
+Every route except `GET /health` requires a bearer token in the
+`Authorization` header: `ADMIN_TOKEN` for operator routes below `/admin`,
+`API_TOKEN` for everything else. Neither token opens the other's routes, so
+an application never holds a credential that can rebalance, reconfigure or
+restore the cluster.
+
+### Key-value
+
+| Request            | Success                 | Notes                               |
+| ------------------ | ----------------------- | ----------------------------------- |
+| `GET /kv/<key>`    | 200, the value as text  | 404 when missing; `?snapshot=n`     |
+| `PUT /kv/<key>`    | 201 created, 200 update | body is the value, at most 65,536 B |
+| `DELETE /kv/<key>` | 204                     | idempotent: 204 even if missing     |
+
+Keys are at most 512 bytes of UTF-8 and may contain slashes; `.` and `..`
+are not allowed (URLs cannot address them). Values are stored byte for
+byte, including a leading byte-order mark.
+
+Every write is applied **at most once**. A `PUT` or `DELETE` may carry an
+`Idempotency-Key` header; repeating the request with the same key (after a
+timeout or a 503, say) returns the stored result with
+`Idempotent-Replayed: true` instead of writing again. Without the header
+the Worker generates a key per request, which protects its own internal
+retries; a client that retries on its own should send one. Client keys are
+kept for 24 hours and must not start with `auto:` (reserved for generated
+keys, which are kept 5 minutes).
+
+A `503` on a write means the outcome is unknown: the write may or may not
+have been applied. Retry it **with the same `Idempotency-Key`**; a fresh key
+would apply it a second time if the first attempt did succeed. A `409` is
+either a conflict or `idempotency_conflict` (the key was already used for a
+different request); tell them apart by the `error` field.
+
+Every value has a **version**, returned as an `ETag`. Writes can be made
+conditional, and a failed condition answers 412 and changes nothing:
+
+- `If-Match: "<version>"` writes only if the key is still at that version.
+  Read, remember the ETag, write back with `If-Match`: no lost updates.
+- `If-None-Match: *` creates the key but never overwrites it.
+
+Reads can be answered with help from the Cache API without ever being
+stale. Each response says how it was served in `x-stratadb-cache`:
+
+| Value    | Meaning                                                        |
+| -------- | -------------------------------------------------------------- |
+| `miss`   | the value came from the shard                                  |
+| `hit`    | the shard confirmed the version; the value came from the cache |
+| `stale`  | served from the cache alone, because the client allowed it     |
+| `bypass` | the cache was not used (snapshot read, or switched off)        |
+
+By default every read is confirmed with the shard, so it is exactly as
+fresh as an uncached read; a `GET` with `If-None-Match` answers 304 when
+nothing changed. A client that prefers speed may send
+`Cache-Control: max-stale=<seconds>` and is then answered from the cache
+without asking the shard, at most that many seconds out of date (capped by
+the operator).
+
+**Read-your-writes.** Every read and write returns the slot snapshot it was
+served at in `x-stratadb-snapshot`. Send that number back as
+`x-stratadb-min-snapshot` on a stale-tolerant read and the answer is
+guaranteed to include your write.
+
+Ledger balances never use any cache: they are always read from the shard
+that owns the account, and every non-key-value response is `no-store`.
+
+### Transactions
+
+| Request                     | Success | Body                                             |
+| --------------------------- | ------- | ------------------------------------------------ |
+| `POST /transactions/read`   | 200     | `{ "keys": [...], "snapshot"?: n }`              |
+| `POST /transactions/commit` | 200     | `{ "reads": [{key, version}], "writes": [...] }` |
+
+A read returns `{ snapshot, items: [{ key, value, version }] }`: a
+consistent view of the keys at one point in the slot's history. Old
+versions are kept for five minutes, so a `snapshot` number can be read again
+during that time (410 afterwards).
+
+A commit applies all `writes` (`{ key, value }` or `{ key, delete: true }`)
+atomically, but only if every key in `reads` is still at the listed version
+(`null` for a key that must still be absent); otherwise it answers 409 and
+writes nothing. List everything the transaction read, not only what it
+writes: that is what prevents write skew. Commits require an
+`Idempotency-Key` header and are replayed like transfers.
+
+All keys of one **read** must share a **slot**. Put a hash tag in the key
+to guarantee that: keys with the same `{tag}`, such as `{order:42}:header`
+and `{order:42}:lines`, always live together (422 otherwise). At most 64
+keys read and 16 written per call.
+
+A **commit** may span slots. It answers `{ "snapshots": { "<slot>": n },
+"versions": { "<key>": n } }`, each written key's new version, instead of
+one `snapshot`. It costs a two-phase commit (about as much as a cross-shard
+transfer), so keep keys that change together under one tag when you can.
+It answers `503` with `Retry-After` when its outcome is unknown; retry
+with the same `Idempotency-Key`.
+
+### Ledger
+
+Amounts are integers in minor units (for example cents). "user" accounts
+cannot go negative; "system" accounts can, and money enters the ledger as a
+transfer from a system account. The sum of all balances, across all shards,
+is therefore always zero.
+
+| Request                             | Success                  |
+| ----------------------------------- | ------------------------ |
+| `PUT /ledger/accounts/<id>`         | 201 created, 200 existed |
+| `GET /ledger/accounts/<id>`         | 200                      |
+| `GET /ledger/accounts/<id>/entries` | 200, `?after=&limit=`    |
+| `POST /ledger/transfers`            | 201, or 200 on a replay  |
+
+`POST /ledger/transfers` requires an `Idempotency-Key` header, which becomes
+the transfer id, and a JSON body `{ "fromAccount", "toAccount", "amount" }`.
+Repeating a request with the same key returns the stored transfer with
+`Idempotent-Replayed: true` and moves no money. Reusing a key with different
+parameters is a 409. A transfer id is unique per account: the record of a
+transfer lives in the two accounts' histories, so it moves with them when
+data is rebalanced.
+
+Failed transfers are not remembered: a transfer that was refused (for
+example for insufficient funds) changed nothing, so the same key may be
+sent again later.
+
+A 503 on a transfer means its outcome is unknown to the caller. Retry with
+the same key: the transfer is completed in the background either way, and
+the retry reports what happened.
+
+### Operations
+
+| Request                                 | Success | Notes                                                     |
+| --------------------------------------- | ------- | --------------------------------------------------------- |
+| `GET /admin/shard-map`                  | 200     | the authoritative map and moves in progress               |
+| `POST /admin/rebalance`                 | 202     | body `{ "shardCount": n }`, 1 to 64                       |
+| `DELETE /admin/rebalance`               | 202     | abort the moves that have not committed                   |
+| `POST /admin/cluster-restore`           | 200     | `{ "suffix", "time" }`: restore every shard, consistently |
+| `POST /admin/cluster-restore/promote`   | 200     | `{ "suffix" }`: put those copies into service at once     |
+| `DELETE /admin/cluster-restore?suffix=` | 200     | delete those copies                                       |
+| `GET /admin/audit`                      | 200     | invariant check; `?deep=true` checks transfers            |
+| `GET /admin/config`                     | 200     | the runtime configuration in use                          |
+| `PUT /admin/config`                     | 200     | replace the runtime configuration                         |
+| `GET /admin/clients`                    | 200     | named API clients (never their tokens)                    |
+| `POST /admin/clients`                   | 201     | create a client; answers its token, once                  |
+| `DELETE /admin/clients/<name>`          | 204     | revoke a client's token                                   |
+
+The runtime configuration lives in Workers KV and can be changed without a
+deploy. Changes reach all locations within about a minute.
+
+| Field              | Default | Meaning                                              |
+| ------------------ | ------- | ---------------------------------------------------- |
+| `cacheEnabled`     | `true`  | whether key-value reads may use the Cache API        |
+| `maxStaleSeconds`  | `30`    | cap on `max-stale` a client may ask for; 0 disables  |
+| `readOnly`         | `false` | maintenance mode: writes answer 503 with Retry-After |
+| `rateLimitEnabled` | `true`  | whether per-client rate limiting is applied          |
+
+### Backup and restore
+
+| Request                               | Purpose                                                         |
+| ------------------------------------- | --------------------------------------------------------------- |
+| `GET /admin/shards/<s>/backup`        | LSNs shipped and snapshotted; `?digest=true` adds a data digest |
+| `POST /admin/shards/<s>/snapshot`     | take a snapshot now                                             |
+| `POST /admin/shards/<new>/restore`    | rebuild into a new, empty shard                                 |
+| `DELETE /admin/shards/<copy>/restore` | delete a restored copy (live shards refuse)                     |
+| `POST /admin/shards/<copy>/promote`   | put a restored copy into service in place of its source         |
+
+`restore` takes `{ "from": "<shard>", "lsn"?: n, "time"?: ms }` and never
+touches the source. It refuses a target that already holds data. The
+rebuilt shard is a copy, outside the shard map: compare its digest with the
+original (`.../backup?digest=true`) and decide what to do with it.
+`promote` hands the copy every slot of the shard it was restored from;
+whatever that shard took in after the restore point is dropped (see the
+runbook first).
+
+Things to know:
+
+- Up to about one second of acknowledged writes exists only in the Durable
+  Object, not yet in R2. The platform's own replication covers that window.
+- Backups keep at least 30 days of history: any point in that window can
+  be restored. Older snapshots and log are deleted after each new snapshot.
+  Do not add an R2 lifecycle rule as well: it cannot tell which objects a
+  restore still needs.
+- There is no route to rewind a live shard with the platform's own
+  point-in-time recovery: done in place, it would break slot ownership, the
+  change log in R2 and the read cache. The runbook explains why and what
+  to do instead.
+
+## Observability and limits
+
+- **Logs.** One JSON object per line. The Worker's `request` line has the
+  route name, status, duration, cache status, `requestId` and `traceId`;
+  the same `requestId` is on the log lines of every Durable Object the
+  request changed data in, and a transfer's id is on the coordinator's and
+  both shards' lines. Paths are not logged (they contain keys).
+- **Tracing.** An incoming W3C `traceparent` is continued; every response
+  carries `traceparent` and `x-request-id`.
+- **Metrics.** One Analytics Engine data point per request (by route, never
+  by key) and per cross-shard transfer. Queries are in the runbook.
+- **Rate limiting.** 600 requests per minute per client address, before
+  authentication; 429 with `Retry-After` beyond that. `/health` is exempt.
+  Calls over a service binding have no client address; they get 6,000 a
+  minute per caller name (`x-stratadb-caller`, or "untagged"), enough for
+  any normal load and low enough to cut off a caller stuck in a loop.
+- **Responses** carry `x-content-type-options: nosniff` and are `no-store`
+  unless a route allows revalidated reuse.

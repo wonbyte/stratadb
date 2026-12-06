@@ -6,7 +6,7 @@
 # suite inside the real Workers runtime) and the approval step are what
 # stand between a merge and production.
 #
-# One-time setup (see README.md, "Deploying"):
+# One-time setup (see docs/deploying.md):
 #   Repository variable    RUNNER (optional; the self-hosted runner label)
 #   Environment "production"  secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
 #                             API_TOKEN and ADMIN_TOKEN; variable WORKER_URL;
