@@ -660,8 +660,10 @@ Things to know:
 
 - Up to about one second of acknowledged writes exists only in the Durable
   Object, not yet in R2. The platform's own replication covers that window.
-- Nothing in R2 is ever deleted by stratadb. Apply a lifecycle rule to the
-  bucket if history should expire, and keep at least one snapshot.
+- Backups keep at least 30 days of history: any point in that window can
+  be restored. Older snapshots and log are deleted after each new snapshot.
+  Do not add an R2 lifecycle rule as well: it cannot tell which objects a
+  restore still needs.
 - There is no route to rewind a live shard with the platform's own
   point-in-time recovery: done in place, it would break slot ownership, the
   change log in R2 and the read cache. The runbook explains why and what

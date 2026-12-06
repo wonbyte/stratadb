@@ -283,10 +283,19 @@ affected shards from backup into new shards to compare.
 ## Backup and restore
 
 Each shard ships its change log to R2 about a second after a write. It
-takes its first snapshot as soon as it holds data, and then one after
-every 50,000 changes, but at most once an hour. Nothing
-in R2 is deleted by stratadb; add a lifecycle rule to the bucket if history
-should expire, and never expire the newest snapshot or the log after it.
+takes its first snapshot as soon as it holds data, then one after every
+50,000 changes (at most once an hour), and in any case one a week if it has
+changed at all.
+
+**Retention.** Every point of the last 30 days can be restored. After each
+snapshot the shard deletes what only older restores would need: the
+snapshots before the newest one that is more than 30 days old, and the log
+before that snapshot's start (`old backup history deleted` in the log says
+how much). Because pruning follows snapshots, up to about 37 days are kept.
+A restore to an older point fails with `backup_incomplete`. Do not add an
+R2 lifecycle rule: it cannot tell which objects a restore still needs.
+Superseded values, including ore's sealed CI secrets, leave R2 with the
+history that holds them.
 
 The log is larger than the data it describes: changing a value also logs
 the old version again (with its value) when it is marked superseded.
@@ -439,7 +448,6 @@ afterwards.
 - One data token and one admin token per environment; no per-client
   credentials.
 - No safe in-place point-in-time recovery (see above).
-- Backups are never pruned.
 - A snapshot runs inside one alarm invocation; a shard large enough to
   make that exceed the platform's time limit must be split first.
 - Multi-key key-value transactions are limited to keys in one slot (one

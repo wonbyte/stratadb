@@ -25,6 +25,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Coordinator, Decision } from "./coordinator";
 import {
+  pruneBackups,
   restoreFromBackup,
   shipLog,
   writeSnapshot,
@@ -215,6 +216,13 @@ export const SNAPSHOT_EVERY_RECORDS = 50_000;
  * comparison.
  */
 export const SNAPSHOT_MIN_INTERVAL_MS = 60 * 60 * 1_000;
+/**
+ * A shard that has changed at all gets a new snapshot at least this often,
+ * in milliseconds, however few the changes. Old backup history can only be
+ * deleted up to a snapshot (see pruneBackups), so without this a quiet
+ * shard would keep its whole log forever.
+ */
+export const SNAPSHOT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 /**
  * Unshipped change records above which the alarm logs an error on every
  * run. Records accumulate in the shard (counting against its storage) for
@@ -582,6 +590,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       );
       if (this.snapshotDue()) {
         await this.runSnapshot();
+        await this.pruneHistory();
       }
     } catch (error) {
       log("error", "backup to R2 failed", {
@@ -653,11 +662,40 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     if (this.snapshotRunning || lsn === 0) {
       return false;
     }
+    const age = Date.now() - snapshotAt;
     return (
       snapshotLsn === 0 ||
       (lsn - snapshotLsn >= SNAPSHOT_EVERY_RECORDS &&
-        Date.now() - snapshotAt >= SNAPSHOT_MIN_INTERVAL_MS)
+        age >= SNAPSHOT_MIN_INTERVAL_MS) ||
+      (lsn > snapshotLsn && age >= SNAPSHOT_MAX_AGE_MS)
     );
+  }
+
+  /**
+   * Deletes backup history older than the retention window, after a new
+   * snapshot (the only event that can make more of it unnecessary). A
+   * failure is logged and left for the next snapshot: it costs storage,
+   * never a restore.
+   */
+  private async pruneHistory(): Promise<void> {
+    try {
+      const report = await pruneBackups(
+        this.env.BACKUPS,
+        this.shardName(),
+        Date.now(),
+      );
+      if (report.deletedSnapshots > 0 || report.deletedLogSegments > 0) {
+        log("info", "old backup history deleted", {
+          shard: this.shardName(),
+          ...report,
+        });
+      }
+    } catch (error) {
+      log("warn", "pruning old backups failed", {
+        shard: this.shardName(),
+        ...errorFields(error),
+      });
+    }
   }
 
   /**

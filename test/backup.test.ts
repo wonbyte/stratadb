@@ -5,7 +5,13 @@ import {
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { listSnapshots, restoreFromBackup, writeSnapshot } from "../src/backup";
+import {
+  BACKUP_RETENTION_MS,
+  listSnapshots,
+  pruneBackups,
+  restoreFromBackup,
+  writeSnapshot,
+} from "../src/backup";
 import {
   applyRow,
   LOGGED_TABLES,
@@ -14,7 +20,11 @@ import {
   type ColumnValue,
 } from "../src/changelog";
 import type { Result } from "../src/errors";
-import { SNAPSHOT_EVERY_RECORDS, type Shard } from "../src/shard";
+import {
+  SNAPSHOT_EVERY_RECORDS,
+  SNAPSHOT_MAX_AGE_MS,
+  type Shard,
+} from "../src/shard";
 import {
   directory,
   emptyBackups,
@@ -1009,5 +1019,123 @@ describe("restore safety", () => {
     valueOf(await shard.putValue("k", "v", { kind: "any" }, autoKey()));
     await runDurableObjectAlarm(shard);
     expect((await shard.backupStatus()).snapshotLsn).toBeGreaterThan(0);
+  });
+});
+
+describe("retention", () => {
+  /** Every key under one shard's backup prefix. */
+  async function keysOf(name: string): Promise<string[]> {
+    const keys: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await env.BACKUPS.list({
+        prefix: `shards/${name}/`,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      keys.push(...page.objects.map((object) => object.key));
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor !== undefined);
+    return keys;
+  }
+
+  /** Two snapshots with writes before, between and after them. */
+  async function history(shard: ShardStub) {
+    await writeMixedData(shard, "r1");
+    const first = valueOf(await shard.takeSnapshot());
+    await writeMixedData(shard, "r2");
+    await shard.flushLog();
+    const second = valueOf(await shard.takeSnapshot());
+    await writeMixedData(shard, "r3");
+    await shard.flushLog();
+    return { first, second };
+  }
+
+  it("deletes nothing while no snapshot is older than the window", async () => {
+    const shard = await freshShard();
+    const name = await nameOf(shard);
+    const { first } = await history(shard);
+    const before = await keysOf(name);
+    const report = await pruneBackups(
+      env.BACKUPS,
+      name,
+      first.endAt + BACKUP_RETENTION_MS - 1,
+    );
+    expect(report).toMatchObject({
+      baseStartLsn: null,
+      deletedSnapshots: 0,
+      deletedLogSegments: 0,
+    });
+    expect(await keysOf(name)).toEqual(before);
+  });
+
+  it("keeps every restore point inside the window and deletes the rest", async () => {
+    const shard = await freshShard();
+    const name = await nameOf(shard);
+    const { first, second } = await history(shard);
+    const report = await pruneBackups(
+      env.BACKUPS,
+      name,
+      second.endAt + BACKUP_RETENTION_MS,
+    );
+    expect(report).toMatchObject({
+      baseStartLsn: second.startLsn,
+      deletedSnapshots: 1,
+      more: false,
+    });
+    expect(report.deletedLogSegments).toBeGreaterThan(0);
+
+    const keys = await keysOf(name);
+    expect(keys.some((key) => key.includes(`/snapshots/${first.id}/`))).toBe(
+      false,
+    );
+    expect(keys.some((key) => key.includes(`/snapshots/${second.id}/`))).toBe(
+      true,
+    );
+    // Every remaining log segment reaches past the base's start.
+    for (const key of keys.filter((key) => key.includes("/log/"))) {
+      const last = Number(/-(\d+)\.ndjson$/.exec(key)?.[1]);
+      expect(last, key).toBeGreaterThan(second.startLsn);
+    }
+
+    // The newest state and the base itself still restore exactly...
+    await expectIdentical(await rebuild(shard), shard);
+    const atBase = unassignedShard();
+    valueOf(await atBase.restoreFrom(name, { lsn: second.endLsn }));
+    // ...and a point before the base is reported as no longer kept.
+    const tooOld = await unassignedShard().restoreFrom(name, {
+      lsn: first.endLsn,
+    });
+    expect(tooOld.ok === false && tooOld.error.code).toBe("backup_incomplete");
+  });
+
+  it("is idempotent", async () => {
+    const shard = await freshShard();
+    const name = await nameOf(shard);
+    const { second } = await history(shard);
+    const now = second.endAt + BACKUP_RETENTION_MS;
+    await pruneBackups(env.BACKUPS, name, now);
+    const after = await keysOf(name);
+    expect(await pruneBackups(env.BACKUPS, name, now)).toMatchObject({
+      deletedSnapshots: 0,
+      deletedLogSegments: 0,
+    });
+    expect(await keysOf(name)).toEqual(after);
+  });
+
+  it("snapshots a shard that changed at all once its snapshot is a week old", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    valueOf(await shard.takeSnapshot());
+    await writeMixedData(shard, "r2");
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "UPDATE backup_state SET snapshot_at = ?",
+        Date.now() - SNAPSHOT_MAX_AGE_MS,
+      );
+    });
+    await runDurableObjectAlarm(shard);
+    expect(await listSnapshots(env.BACKUPS, await nameOf(shard))).toHaveLength(
+      2,
+    );
   });
 });

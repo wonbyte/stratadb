@@ -41,8 +41,15 @@
  *  history: snapshots are found by their directory names (newest first),
  *  and the log is listed from the chosen snapshot onwards.
  *
- * What is NOT here: pruning of old segments and snapshots. Nothing in R2
- * is ever deleted by this code.
+ * Retention
+ *  History is kept for at least BACKUP_RETENTION_MS. {@link pruneBackups}
+ *  finds the newest complete snapshot that is already older than that (the
+ *  base: every restore point inside the window is at or after it) and
+ *  deletes what only restores before the base would need: older snapshots,
+ *  unfinished snapshot runs older than the base, and log segments that end
+ *  at or before the base's start LSN. Nothing is deleted while no snapshot
+ *  is that old. A restore to a point before the base fails with
+ *  `backup_incomplete`, naming the missing log.
  */
 
 import {
@@ -67,6 +74,16 @@ export const LOG_SEGMENT_ROWS = 1_000;
 export const BACKUP_OBJECT_BYTES = 4 * 1024 * 1024;
 /** Most rows in one snapshot part. */
 export const SNAPSHOT_PART_ROWS = 2_000;
+
+/**
+ * How long every point of a shard's history stays restorable, in
+ * milliseconds. Older history is deleted by {@link pruneBackups}.
+ */
+export const BACKUP_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
+/** Most objects one pruning run deletes; the next run continues. */
+const PRUNE_MAX_DELETES = 5_000;
+/** Most keys in one R2 delete call. */
+const R2_DELETE_BATCH = 1_000;
 
 /** Width of a zero-padded LSN in an object key. */
 const LSN_KEY_DIGITS = 16;
@@ -331,6 +348,112 @@ async function chooseSnapshot(
   return null;
 }
 
+/** What a pruning run did. */
+export interface PruneReport {
+  /** Start LSN of the oldest snapshot kept, or null when nothing was old enough. */
+  readonly baseStartLsn: number | null;
+  readonly deletedSnapshots: number;
+  readonly deletedLogSegments: number;
+  /** True when the run stopped at its delete budget; the next one goes on. */
+  readonly more: boolean;
+}
+
+/**
+ * Deletes the backup history of a shard that is older than the retention
+ * window and not needed for any restore inside it (see the module
+ * comment). Safe to run at any time and concurrently with shipping and
+ * snapshots: it only deletes objects that no restore in the window reads,
+ * and new objects are always newer than the base.
+ */
+export async function pruneBackups(
+  bucket: R2Bucket,
+  shardName: string,
+  now: number,
+): Promise<PruneReport> {
+  const cutoff = now - BACKUP_RETENTION_MS;
+  const dirs = await listSnapshotDirs(bucket, shardName);
+  let base: SnapshotManifest | null = null;
+  for (const dir of dirs) {
+    const manifest = await readManifest(bucket, shardName, dir.id);
+    if (manifest !== null && manifest.endAt <= cutoff) {
+      base = manifest;
+      break;
+    }
+  }
+  if (base === null) {
+    return {
+      baseStartLsn: null,
+      deletedSnapshots: 0,
+      deletedLogSegments: 0,
+      more: false,
+    };
+  }
+  const baseStart = base.startLsn;
+  const doomed: string[] = [];
+  let deletedSnapshots = 0;
+  let deletedLogSegments = 0;
+
+  for (const dir of dirs) {
+    if (dir.startLsn >= baseStart || doomed.length >= PRUNE_MAX_DELETES) {
+      continue;
+    }
+    const prefix = `${snapshotPrefix(shardName)}${dir.id}/`;
+    let cursor: string | undefined;
+    do {
+      const page: R2Objects = await bucket.list({
+        prefix,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      // The manifest last, so an interrupted run never leaves a snapshot
+      // that looks complete but has lost parts.
+      doomed.push(
+        ...page.objects
+          .map((object) => object.key)
+          .filter((key) => !key.endsWith(MANIFEST_NAME)),
+      );
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor !== undefined);
+    doomed.push(`${prefix}${MANIFEST_NAME}`);
+    deletedSnapshots += 1;
+  }
+
+  // Segments are listed in LSN order, so the first one that reaches past
+  // the base's start ends the scan.
+  const prefix = logPrefix(shardName);
+  const pattern = /(\d+)-(\d+)\.ndjson$/;
+  let cursor: string | undefined;
+  let done = false;
+  do {
+    const page: R2Objects = await bucket.list({
+      prefix,
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    for (const object of page.objects) {
+      const last = Number(pattern.exec(object.key)?.[2]);
+      if (!Number.isSafeInteger(last) || last > baseStart) {
+        done = true;
+        break;
+      }
+      if (doomed.length >= PRUNE_MAX_DELETES) {
+        break;
+      }
+      doomed.push(object.key);
+      deletedLogSegments += 1;
+    }
+    cursor = page.truncated && !done ? page.cursor : undefined;
+  } while (cursor !== undefined && doomed.length < PRUNE_MAX_DELETES);
+
+  for (let index = 0; index < doomed.length; index += R2_DELETE_BATCH) {
+    await bucket.delete(doomed.slice(index, index + R2_DELETE_BATCH));
+  }
+  return {
+    baseStartLsn: baseStart,
+    deletedSnapshots,
+    deletedLogSegments,
+    more: doomed.length >= PRUNE_MAX_DELETES,
+  };
+}
+
 interface LogSegment {
   readonly key: string;
   readonly first: number;
@@ -435,16 +558,23 @@ export async function restoreFromBackup(
         if (record.lsn <= seen) {
           continue;
         }
+        // A gap is checked before the target: otherwise a restore to a
+        // point whose log is gone (deleted by retention, or lost) would
+        // stop "at the target" with nothing applied, and report success.
+        // Only an LSN target already reached can make a gap irrelevant.
+        if (
+          record.lsn !== seen + 1 &&
+          !(target.lsn !== undefined && target.lsn <= seen)
+        ) {
+          throw new DomainError(
+            "backup_incomplete",
+            `the change log of ${sourceShard} is missing LSN ${seen + 1}; history older than the retention window is deleted`,
+          );
+        }
         if (isBeyond(record, target)) {
           // The transaction in `pending` does not end in time: drop it.
           reachedTarget = true;
           return;
-        }
-        if (record.lsn !== seen + 1) {
-          throw new DomainError(
-            "backup_incomplete",
-            `the change log of ${sourceShard} is missing LSN ${seen + 1}`,
-          );
         }
         seen = record.lsn;
         pending.push(record);
