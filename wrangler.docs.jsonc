@@ -6,7 +6,9 @@
   // so the docs always describe what is live.
   "name": "stratadb-docs",
   "compatibility_date": "2026-11-27",
-  "workers_dev": true,
+  // One address for the docs, as for stratadb itself (wrangler.jsonc).
+  "routes": [{ "pattern": "docs.wonbyte.dev", "custom_domain": true }],
+  "workers_dev": false,
   "assets": {
     "directory": "./site",
     "not_found_handling": "404-page"
