@@ -14,7 +14,7 @@
   <a href="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml"><img alt="Deploy" src="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml/badge.svg"></a>
   <img alt="TypeScript strict" src="https://img.shields.io/badge/TypeScript-strict-3178c6">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20dependencies-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-600%2B%20in%20workerd-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-640%2B%20in%20workerd-brightgreen">
 </p>
 
 <p align="center">
@@ -45,23 +45,25 @@ no runtime dependencies.
 
 ## What you get
 
-| Feature                   | What it means                                                                                                                                                              |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 🔑 **Key-value storage**  | Store text values up to 25 MB under keys you choose, optionally with an expiry time. Every value has a version, so a write can refuse to overwrite a change it didn't see. |
-| 🔒 **ACID transactions**  | Read several keys at one consistent moment, then write them all or none.                                                                                                   |
-| 💸 **A ledger for money** | Accounts and transfers with integer amounts. Money is never created or lost, even across shards and crashes.                                                               |
-| 🔁 **Safe retries**       | Send an `Idempotency-Key` with a write and it applies exactly once, however often you retry.                                                                               |
-| ⚡ **Fast reads**         | Reads are served from Cloudflare's edge cache whenever it holds the current version, and are never stale unless you ask.                                                   |
-| 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                                                                    |
-| 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                                                              |
-| 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and an hourly latency alert.                                                                           |
+| Feature                   | What it means                                                                                                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 🔑 **Key-value storage**  | Store text or binary values up to 25 MiB under keys you choose, optionally with an expiry time. Every value has a version, so a write can refuse to overwrite a change it didn't see. |
+| 🔒 **ACID transactions**  | Read several keys at one consistent moment, then write them all or none.                                                                                                              |
+| 💸 **A ledger for money** | Accounts and transfers with integer amounts. Money is never created or lost, even across shards and crashes.                                                                          |
+| 🔁 **Safe retries**       | Send an `Idempotency-Key` with a write and it applies exactly once, however often you retry.                                                                                          |
+| ⚡ **Fast reads**         | Reads are served from Cloudflare's edge cache whenever it holds the current version, and are never stale unless you ask.                                                              |
+| 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                                                                               |
+| 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                                                                         |
+| 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and an hourly latency alert.                                                                                      |
 
 **Good fit:** application state, user settings, carts and orders, feature
 data, balances and credits: anything that needs correctness more than
 complex queries, from code already running on Cloudflare.
 
 **Not a fit:** SQL queries, secondary indexes or full-text search.
-stratadb finds data by key, or by key prefix within a hash tag.
+stratadb finds data by key, or by key prefix within a hash tag. It is
+called from servers and Workers, not from browsers: tokens must stay
+secret.
 
 ## Quickstart
 
@@ -225,21 +227,26 @@ keeps them in R2 for you.
 | `200` `201` `204` | It worked                                                        |                                                     |
 | `400`             | The request is malformed                                         | Fix it; `reason` says what's wrong                  |
 | `401`             | Missing or wrong token                                           | Check the `Authorization` header                    |
+| `403`             | The token's scope doesn't cover that key or ledger action        | Use a token with the right scope                    |
 | `404`             | No such key or account                                           |                                                     |
 | `409`             | A conflict, or an idempotency key reused for a different request | Re-read and retry, or use a new key                 |
+| `410`             | That snapshot is more than five minutes old                      | Read again without `snapshot`                       |
 | `412`             | Your `If-Match` / `If-None-Match` failed                         | Re-read, then decide                                |
+| `413`             | Over a size limit                                                |                                                     |
 | `422`             | Valid but refused (insufficient funds, say)                      |                                                     |
 | `429`             | Too many requests                                                | Wait for `Retry-After`                              |
 | `503`             | Briefly unavailable; outcome unknown                             | Retry after `Retry-After`, **same idempotency key** |
 
-The [API reference](docs/api.md) has every route, header and limit.
+The [API reference](docs/api.md) has every route, header and limit, and
+[every error code](docs/api.md#errors) with whether it is safe to retry.
 
 ## Using it from your app
 
 stratadb is plain HTTP, so any language works. From TypeScript or
 JavaScript, use the [client](client/README.md) (`@wonbyte/stratadb-client`
-on GitHub Packages): typed calls, no dependencies, and retries that never
-apply a write twice.
+on GitHub Packages; Node.js 20+, Workers, Deno or Bun): typed calls, no
+dependencies, timeouts, cancellation, and retries that never apply a
+write twice.
 
 ```ts
 import { Strata } from "@wonbyte/stratadb-client";
@@ -275,11 +282,16 @@ of the public URL: it skips the internet entirely. Add an
 can tell your app apart from others.
 
 Each app should have **its own token**, so you can revoke one without
-touching the rest. An operator creates it (the token is shown once):
+touching the rest, limited to the keys and ledger access it needs. An
+operator creates it (the token is shown once):
 
 ```bash
-curl -X POST "$URL/admin/clients" -H "Authorization: Bearer $ADMIN" -d '{"name":"shop"}'
+curl -X POST "$URL/admin/clients" -H "Authorization: Bearer $ADMIN" \
+  -d '{"name":"shop","scope":{"keys":["{shop:"],"ledger":"none"}}'
 ```
+
+Scopes limit what a token may touch; they don't give apps separate
+namespaces. Prefix your keys and idempotency keys per app.
 
 ## Running it in production
 
@@ -297,7 +309,9 @@ From there you can abort a rebalance, flip read-only maintenance mode
 without a deploy, take snapshots, and restore a shard or the whole
 cluster to a point in time. The [runbook](docs/runbook.md) walks through
 each of these, plus alerts and incident playbooks. To deploy your own
-copy, follow [docs/deploying.md](docs/deploying.md).
+copy on your own Cloudflare account, follow
+[Deploy your own](docs/deploying.md#deploy-your-own): about ten minutes,
+five commands.
 
 ## How it works, in one minute
 
@@ -334,10 +348,15 @@ design trade-offs and how it is tested, is in
   later read sees it (unless that read opted into `max-stale`).
 - **Transactions are serializable and atomic**, within a tag and across
   tags.
-- **Writes and transfers apply at most once** for a given idempotency key.
+- **Writes apply at most once** for a given idempotency key (kept 24
+  hours), and a **transfer at most once** per transfer id and account.
 - **Money is conserved**: the sum of every balance is always zero.
 - **A slot is writable on at most one shard**, even while data moves.
 - **Acknowledged writes are durable**, and in R2 within about a second.
+- **Any moment of the last 30 days can be restored**, per shard or for
+  the whole cluster at once. A restore brings back data, not in-flight
+  work: see the [runbook](docs/runbook.md#backup-and-restore) for what a
+  restore cannot do.
 
 ## Documentation
 
@@ -348,14 +367,17 @@ design trade-offs and how it is tested, is in
 | [Developing and deploying](docs/deploying.md) | Local development, CI, production setup, token rotation      |
 | [Runbook](docs/runbook.md)                    | Operating, monitoring, backups, restores and incidents       |
 | [TypeScript client](client/README.md)         | Calling stratadb from an app, with typed calls and retries   |
+| [Changelog](CHANGELOG.md)                     | What changed in each release of the server and the client    |
+| [Security](SECURITY.md)                       | Reporting a vulnerability, and the security model            |
 
 ## Contributing
 
 ```bash
-npm run check   # types, formatting and all 600+ tests, inside the real Workers runtime
+npm run check   # types, formatting and all 640+ tests, inside the real Workers runtime
 ```
 
 `npm run check` must pass before every commit. The tests run in `workerd`
 against real Durable Objects, KV, R2 and the Cache API, and include crash
 matrices, fault injection and a linearizability checker. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for how to propose a change, and
 [docs/deploying.md](docs/deploying.md) for the details.

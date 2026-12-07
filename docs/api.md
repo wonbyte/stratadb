@@ -9,9 +9,53 @@ response carries an `x-request-id` header.
 
 Every route except `GET /health` requires a bearer token in the
 `Authorization` header: `ADMIN_TOKEN` for operator routes below `/admin`,
-`API_TOKEN` for everything else. Neither token opens the other's routes, so
-an application never holds a credential that can rebalance, reconfigure or
-restore the cluster.
+`API_TOKEN` or a per-client token (below) for everything else. Neither
+kind opens the other's routes, so an application never holds a credential
+that can rebalance, reconfigure or restore the cluster. A missing or wrong
+token answers 401; a valid token used outside its scope answers 403
+`forbidden`.
+
+stratadb is meant to be called from servers and Workers, never from a
+browser: a token in a web page is a token anyone can read. It sends no
+CORS headers.
+
+Every `GET` route also answers `HEAD`, with the same status and headers
+and no body. `GET /health` answers `{ "status": "ok", "version": "<id>" }`,
+the id of the Worker version that served it (`null` locally).
+
+Errors are listed, with whether to retry, under [Errors](#errors).
+
+### Per-client tokens and scopes
+
+An operator can give each application its own token, created and revoked
+at run time with `POST /admin/clients` and `DELETE /admin/clients/<name>`
+(see [Operations](#operations)). The token looks like `sdb_<name>_<secret>`
+and is shown once; stratadb stores only its hash. A revoked token stops
+working within about two minutes.
+
+A client can be limited with a **scope**:
+
+```json
+{
+  "name": "shop",
+  "scope": { "keys": ["{shop:", "shop/"], "ledger": "read" }
+}
+```
+
+- `keys`: the key prefixes the client may read, write, list and use in
+  transactions and batch reads (1 to 20 prefixes), or `null` for every
+  key. A request that touches any key outside them is refused whole. A
+  listing's `prefix` must start with one of them.
+- `ledger`: `"none"`, `"read"` (accounts and their entries), `"write"`
+  (also create user accounts and transfer) or `"system"` (also create
+  system accounts, which can go negative and so mint money).
+
+Without a scope a client may use every key and has ledger `"write"`.
+`API_TOKEN` has every key and ledger `"system"`. Scopes isolate what a
+token may touch; they are not separate namespaces. Two clients that use
+the same key see the same value, and **idempotency keys are not
+separated by client**: give each application's idempotency keys and key
+names a prefix of their own (`shop:` say) so they never collide.
 
 ### Key-value
 
@@ -22,6 +66,10 @@ restore the cluster.
 | `DELETE /kv/<key>`   | 204                     | idempotent: 204 even if missing           |
 | `GET /kv?prefix=<p>` | 200, a page of keys     | `after`, `limit`, `snapshot`, `values`    |
 | `POST /batch/get`    | 200                     | `{ "keys": [...] }`, up to 100, any slots |
+
+A `PUT` answers `{ "key", "outcome": "created" | "updated", "version" }`
+with the version also in `ETag` and the slot snapshot in
+`x-stratadb-snapshot`.
 
 Keys are at most 512 bytes of UTF-8 and may contain slashes, but no
 segment between slashes may be `.` or `..` (URL normalization would fold
@@ -96,6 +144,9 @@ conditional, and a failed condition answers 412 and changes nothing:
   Read, remember the ETag, write back with `If-Match`: no lost updates.
 - `If-None-Match: *` creates the key but never overwrites it.
 
+`If-Match: *` and lists of versions are refused (400): send exactly one
+version. Sending both headers is refused too.
+
 Reads can be answered with help from the Cache API without ever being
 stale. Each response says how it was served in `x-stratadb-cache`:
 
@@ -140,14 +191,20 @@ writes nothing. List everything the transaction read, not only what it
 writes: that is what prevents write skew. Commits require an
 `Idempotency-Key` header and are replayed like transfers.
 
+Transaction values are text only, at most 65,536 bytes each (store larger
+or binary values with `PUT /kv/<key>`), with expiry as `"ttl": <seconds>`
+on a write. A commit's body may be up to 8 MiB, a read's up to 64 KiB.
+
+A commit that touches one slot answers `{ "snapshot", "snapshots":
+{ "<slot>": n }, "versions": { "<key>": n } }`; a multi-slot commit the
+same without `snapshot`.
+
 All keys of one **read** must share a **slot**. Put a hash tag in the key
 to guarantee that: keys with the same `{tag}`, such as `{order:42}:header`
 and `{order:42}:lines`, always live together (422 otherwise). At most 64
 keys read and 16 written per call.
 
-A **commit** may span slots. It answers `{ "snapshots": { "<slot>": n },
-"versions": { "<key>": n } }`, each written key's new version, instead of
-one `snapshot`. It costs a two-phase commit (about as much as a cross-shard
+A **commit** may span slots. It costs a two-phase commit (about as much as a cross-shard
 transfer), so keep keys that change together under one tag when you can.
 It answers `503` with `Retry-After` when its outcome is unknown; retry
 with the same `Idempotency-Key`.
@@ -199,6 +256,15 @@ the retry reports what happened.
 | `GET /admin/clients`                    | 200     | named API clients (never their tokens)                      |
 | `POST /admin/clients`                   | 201     | create a client; answers its token, once                    |
 | `DELETE /admin/clients/<name>`          | 204     | revoke a client's token                                     |
+
+`POST /admin/clients` takes `{ "name", "scope"? }` (a name of 1 to 32
+lowercase letters, digits and `-`; the scope as in
+[Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
+`{ "name", "token", "createdAt", "scope" }`. `GET /admin/clients` lists
+names, creation times and scopes. Put [Cloudflare
+Access](https://developers.cloudflare.com/cloudflare-one/applications/)
+in front of `/admin` if you can: then a leaked admin token alone is not
+enough.
 
 The runtime configuration lives in Workers KV and can be changed without a
 deploy. Changes reach all locations within about a minute.
@@ -259,3 +325,52 @@ Things to know:
   any normal load and low enough to cut off a caller stuck in a loop.
 - **Responses** carry `x-content-type-options: nosniff` and are `no-store`
   unless a route allows revalidated reuse.
+
+## Errors
+
+Every error answers `{ "error": "<code>", "reason": "<text>", "requestId" }`.
+Branch on `error`, never on `reason` (its wording can change). The
+TypeScript client exposes these as `StrataError.code`.
+
+**Outcome known** means nothing was changed, so the request can be fixed
+or retried freely. **Outcome unknown** means a write may or may not have
+been applied: retry it with the **same** `Idempotency-Key`, never a new
+one. Reads never change anything, so for a read every error is "known".
+
+| Code                       | Status | Retry?                      | Meaning                                                     |
+| -------------------------- | ------ | --------------------------- | ----------------------------------------------------------- |
+| `invalid_request`          | 400    | no, fix the request         | malformed input; `reason` says what                         |
+| `unauthorized`             | 401    | no                          | missing or wrong token                                      |
+| `forbidden`                | 403    | no                          | the token's scope does not allow this key or ledger action  |
+| `not_found`                | 404    | no                          | no such key, route, shard or client                         |
+| `account_not_found`        | 404    | no                          | no such ledger account                                      |
+| `method_not_allowed`       | 405    | no                          | see the `Allow` header                                      |
+| `account_conflict`         | 409    | no                          | the account exists with a different kind                    |
+| `idempotency_conflict`     | 409    | no, use a new key           | the key was used before for a different request             |
+| `transaction_conflict`     | 409    | yes, after re-reading       | a key changed since it was read; nothing was written        |
+| `rebalance_in_progress`    | 409    | later                       | operator: one rebalance at a time                           |
+| `backup_incomplete`        | 409    | no                          | operator: the backup cannot reach that point                |
+| `snapshot_in_progress`     | 409    | later                       | operator: a snapshot is already running                     |
+| `restore_target_not_empty` | 409    | no                          | operator: restore only into a new shard                     |
+| `client_exists`            | 409    | no                          | operator: that client name is taken                         |
+| `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason` |
+| `snapshot_expired`         | 410    | no, read without `snapshot` | that snapshot is older than five minutes                    |
+| `precondition_failed`      | 412    | after re-reading            | `If-Match` / `If-None-Match` failed; nothing was written    |
+| `payload_too_large`        | 413    | no                          | over a size limit                                           |
+| `insufficient_funds`       | 422    | no                          | a user account would go negative; nothing moved             |
+| `balance_limit_exceeded`   | 422    | no                          | a balance would pass 4 x 10^15                              |
+| `keys_not_colocated`       | 422    | no                          | a transaction read spans slots; use one hash tag            |
+| `rate_limited`             | 429    | after `Retry-After`         | too many requests; nothing was done                         |
+| `read_only`                | 503    | after `Retry-After`         | maintenance mode; nothing was written                       |
+| `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done     |
+| `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                       |
+| `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                        |
+| `overloaded`               | 503    | after `Retry-After`         | the shard is too busy; retry a write with the same key      |
+| `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)      |
+| `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied          |
+| `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more          |
+
+The Worker already retries internal hiccups (a moved slot, a restarted
+shard) before answering, so a 503 reaching you means they persisted. The
+codes `transaction_not_prepared`, `transfer_not_prepared` and
+`slot_state_conflict` are internal and answer 500 if ever seen.

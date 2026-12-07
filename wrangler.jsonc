@@ -33,6 +33,8 @@
   // environment gets its own namespaces and its own bucket.
   "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
   "r2_buckets": [{ "binding": "BACKUPS" }],
+  // The running version's id and upload time, reported by /health.
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "analytics_engine_datasets": [
     { "binding": "METRICS", "dataset": "stratadb_requests" }
   ],
@@ -104,6 +106,7 @@
       "r2_buckets": [
         { "binding": "BACKUPS", "bucket_name": "stratadb-production-backups" }
       ],
+      "version_metadata": { "binding": "CF_VERSION_METADATA" },
       "analytics_engine_datasets": [
         { "binding": "METRICS", "dataset": "stratadb_requests_production" }
       ],
@@ -145,6 +148,7 @@
       "r2_buckets": [
         { "binding": "BACKUPS", "bucket_name": "stratadb-loadtest-backups" }
       ],
+      "version_metadata": { "binding": "CF_VERSION_METADATA" },
       "analytics_engine_datasets": [
         { "binding": "METRICS", "dataset": "stratadb_requests_loadtest" }
       ],

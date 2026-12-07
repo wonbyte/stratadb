@@ -27,6 +27,9 @@ permissions:
 
 jobs:
   check:
+    # Scheduled runs only where the deployment is set up, so that a fork
+    # of this repository does not run them (and fail) every week.
+    if: github.event_name != 'schedule' || vars.CLOUDFLARE_ACCOUNT_ID != ''
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     environment: monitoring

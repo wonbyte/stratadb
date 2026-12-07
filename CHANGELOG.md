@@ -1,0 +1,68 @@
+# Changelog
+
+Notable changes to the stratadb server and to the TypeScript client
+(`@wonbyte/stratadb-client`). The server is deployed from `main`; the
+client is versioned with [Semantic Versioning](https://semver.org) and
+published when `client/package.json` changes.
+
+## Server
+
+### Unreleased
+
+- `HEAD` on every `GET` route; `Allow` headers list it.
+- `GET /health` reports the running Worker version.
+- Docs: an error catalog with retry guidance, token scopes, a guide to
+  deploying your own copy, data erasure and retention, `SECURITY.md` and
+  `CONTRIBUTING.md`.
+
+### 2026-12-07
+
+- **Client scopes.** `POST /admin/clients` takes a `scope`: key prefixes
+  and a ledger access level (`none`, `read`, `write`, `system`). Requests
+  outside it answer `403 forbidden`. Clients without a scope can no
+  longer create system accounts (which mint money); only `API_TOKEN` and
+  clients with ledger `system` can.
+- Non-GET admin requests are logged as `admin request` (audit trail).
+- Binary values: a body that is not valid UTF-8 is stored as bytes (in
+  R2) and served as `application/octet-stream`, instead of being refused.
+- Keys with a `.` or `..` segment are refused (URL normalization would
+  fold them into another key's path).
+- `POST /batch/get` reads up to 100 keys in one slot, as documented.
+- Revoking a client always answers 204 and always deletes.
+- A single-slot commit also answers `snapshots` and `versions`.
+- Snapshots of an empty shard are refused (`not_found`).
+- 500 responses log their code and reason.
+
+### Earlier
+
+Key-value storage with versions and conditions, multi-slot ACID
+transactions, the ledger, expiring keys, large values in R2, prefix
+listings and batch reads, an edge read cache that is never stale unless
+asked, online resharding, backups to R2 with point-in-time restore of a
+shard, a few keys or the whole cluster, per-client tokens, rate limits,
+structured logs, tracing and metrics. See the git history for details.
+
+## Client
+
+### 0.3.0
+
+- Every failure is a `StrataError`; network failures and timeouts have
+  status 0 and code `network` or `timeout`. `error.outcomeUnknown` says
+  when a write may have been applied.
+- `signal` on every call, to cancel.
+- `put` takes `Uint8Array` and `ArrayBuffer` as well as strings.
+- `getMany` takes any number of keys (sent 100 at a time).
+- `LIMITS` and the `StrataErrorCode` type are exported.
+- Requires Node.js 20 or newer (or Workers, Deno, Bun).
+
+### 0.2.0
+
+- `timeoutMs`: a time limit per attempt (10 seconds by default).
+- `maxRetryAfterMs`: never waits longer than this for a `Retry-After`
+  (30 seconds by default).
+- "Too many subrequests" is not retried.
+
+### 0.1.0
+
+- First release: typed key-value, transaction, batch, listing and ledger
+  calls with idempotent retries.

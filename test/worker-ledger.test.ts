@@ -161,7 +161,7 @@ describe("accounts over HTTP", () => {
       method: "DELETE",
     });
     expect(account.status).toBe(405);
-    expect(account.headers.get("allow")).toBe("GET, PUT");
+    expect(account.headers.get("allow")).toBe("GET, PUT, HEAD");
     await account.body?.cancel();
 
     const transfers = await call("/ledger/transfers");

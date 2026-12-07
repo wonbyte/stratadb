@@ -242,6 +242,12 @@ that both are accepted; move every client (ore's `STRATADB_TOKEN`) to it;
 then change the GitHub environment secret, re-run the Deploy workflow, and
 delete the `_NEXT` secret.
 
+**Protect `/admin`.** If the deployment has a custom domain, put a
+Cloudflare Access application on `<host>/admin*` (service token for
+scripts and CI): a leaked `ADMIN_TOKEN` alone then opens nothing. Every
+non-GET admin request is logged as `admin request` with its method and
+path, as an audit trail.
+
 **Per-client tokens.** Each application can instead get a data token of its
 own, created and revoked without a deploy:
 
@@ -253,8 +259,11 @@ curl -s -X DELETE -H "$AUTH" "$URL/admin/clients/ore"
 ```
 
 The token (`sdb_<name>_...`) is shown only in the response that creates
-it; stratadb keeps only its SHA-256 hash. A client token opens exactly what
-`API_TOKEN` opens, never `/admin`. Logs and metrics name the client the
+it; stratadb keeps only its SHA-256 hash. A client token never opens
+`/admin`. Give it the narrowest scope that works, for example
+`{"name":"shop","scope":{"keys":["{shop:"],"ledger":"none"}}` (the API
+reference explains scopes); without one it may use every key and the
+ledger, except creating system accounts. Logs and metrics name the client the
 token belongs to (`client` in the `request` line, `blob8` in the dataset;
 `default` is `API_TOKEN`). A revoked token can keep working for up to about
 two minutes while Workers' cached copies expire. To rotate a client's
@@ -379,6 +388,21 @@ A restore to an older point fails with `backup_incomplete`. Do not add an
 R2 lifecycle rule: it cannot tell which objects a restore still needs.
 Superseded values, including ore's sealed CI secrets, leave R2 with the
 history that holds them.
+
+**Do not touch the bucket by hand.** Besides backups it holds live
+data: every value over 64 KiB, and every binary value, is an object under
+`blobs/`, and the shard holds only a pointer to it. Deleting objects
+there, or adding a lifecycle rule, loses current data, not just history.
+
+**Erasing data.** Deleting a key removes it from the shard at once, but
+earlier versions stay in the backup history (log segments and snapshots)
+until it ages out, after about 30 to 37 days; a large value's object is
+deleted about 32 days after it was replaced or deleted, so that restores
+in the window still find it. A request to erase someone's data is
+therefore complete after about 37 days. To erase sooner, delete the keys,
+take a new snapshot of every shard, and accept that points before it can
+no longer be restored for those keys: there is no route that rewrites
+history.
 
 The log is larger than the data it describes: changing a value also logs
 the old version again (with its value) when it is marked superseded.
@@ -551,6 +575,11 @@ curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
 # Or throw them away:
 curl -s -X DELETE -H "$AUTH" "$URL/admin/cluster-restore?suffix=before-incident"
 ```
+
+Step 1 runs inside the request and can take a while for a large cluster
+(each shard is rebuilt from R2); use a client timeout of several minutes.
+If the request is cut off, run it again with the same suffix after
+deleting the copies.
 
 Step 1 touches no live shard. It restores each shard, then makes the set
 consistent (`src/cluster-restore.ts`):

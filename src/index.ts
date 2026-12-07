@@ -107,7 +107,14 @@ async function refuseWritesWhenReadOnly(ctx: RequestContext): Promise<void> {
 async function route(ctx: RequestContext): Promise<Response> {
   const path = ctx.url.pathname;
   if (path === "/health") {
-    return dispatch(ctx, { GET: () => jsonResponse(200, { status: "ok" }) });
+    return dispatch(ctx, {
+      GET: () =>
+        jsonResponse(200, {
+          status: "ok",
+          // The running version, to tell which deploy answered.
+          version: ctx.env.CF_VERSION_METADATA?.id ?? null,
+        }),
+    });
   }
   // Before authentication, so that guessing tokens is throttled as well.
   await enforceRateLimit(

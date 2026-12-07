@@ -25,7 +25,23 @@ describe("service routes", () => {
   it("GET /health reports ok", async () => {
     const response = await call("/health");
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: "ok" });
+    expect(await response.json()).toMatchObject({ status: "ok" });
+  });
+
+  it("HEAD answers what GET would, without a body", async () => {
+    const key = kvPath(unique("head"));
+    const put = await call(key, { method: "PUT", body: "hello" });
+    const etag = put.headers.get("etag");
+    await put.body?.cancel();
+    const head = await call(key, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("etag")).toBe(etag);
+    expect(await head.text()).toBe("");
+    const missing = await call(kvPath(unique("head-missing")), {
+      method: "HEAD",
+    });
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toBe("");
   });
 
   it("answers 404 in the standard error shape for unknown paths", async () => {
@@ -39,12 +55,12 @@ describe("service routes", () => {
   it("answers 405 with an Allow header for unsupported methods", async () => {
     const health = await call("/health", { method: "POST" });
     expect(health.status).toBe(405);
-    expect(health.headers.get("allow")).toBe("GET");
+    expect(health.headers.get("allow")).toBe("GET, HEAD");
     expect((await errorOf(health)).error).toBe("method_not_allowed");
 
     const kv = await call(kvPath(unique("k")), { method: "PATCH" });
     expect(kv.status).toBe(405);
-    expect(kv.headers.get("allow")).toBe("GET, PUT, DELETE");
+    expect(kv.headers.get("allow")).toBe("GET, PUT, DELETE, HEAD");
     await kv.body?.cancel();
   });
 });

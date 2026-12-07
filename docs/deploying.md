@@ -21,7 +21,59 @@ Dependency install scripts are approved per package and version in
 `wrangler.jsonc`, run `npm run types` to regenerate
 `worker-configuration.d.ts` (never edit that file by hand).
 
+## Deploy your own
+
+stratadb runs on any Cloudflare account with R2 enabled (Workers Paid is
+recommended for production: higher request, CPU and storage limits). Nothing in it is tied to the account
+it was built on except the `production` entry of `wrangler.jsonc`.
+
+### Try it on workers.dev
+
+The top level of `wrangler.jsonc` deploys as-is: Wrangler creates the KV
+namespaces and the R2 bucket on the first deploy.
+
+```sh
+npx wrangler login
+printf 'API_TOKEN=%s\nADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/stratadb.secrets
+npx wrangler deploy --secrets-file ~/stratadb.secrets
+curl https://stratadb.<your-subdomain>.workers.dev/health
+```
+
+Keep `~/stratadb.secrets` somewhere safe (a password manager) and out of
+the repository. On `workers.dev` everything works except the read cache:
+the Cache API stores nothing there, so every read goes to a shard.
+
+### A real deployment
+
+Copy the `production` environment in `wrangler.jsonc` and change:
+
+| Field                          | To                                                             |
+| ------------------------------ | -------------------------------------------------------------- |
+| `name`                         | your Worker's name                                             |
+| `vars.DEPLOYMENT`              | the same name (it namespaces the read cache)                   |
+| `routes[0].pattern`            | a hostname on a zone in your account, such as `db.example.com` |
+| `kv_namespaces[*].id`          | remove the ids for the first deploy, then pin what it created  |
+| `r2_buckets[0].bucket_name`    | a bucket name of your own                                      |
+| `analytics_engine_datasets[0]` | a dataset name of your own                                     |
+| `ratelimits[*].namespace_id`   | numbers no other deployment on the account uses                |
+
+A custom domain is what makes the read cache work. Then deploy it the
+same way, with `--env <name>`, and pin the KV ids that the first deploy
+printed so that every later deploy binds the same data. For deploys from
+GitHub Actions, with an approval step, follow the one-time setup below.
+
+After the first deploy:
+
+1. Create a token per application with a scope
+   ([API reference](api.md#per-client-tokens-and-scopes)) and keep
+   `API_TOKEN` for yourself.
+2. Put Cloudflare Access in front of `/admin` if you can.
+3. Read the [runbook](runbook.md), at least "Daily checks", "Tokens" and
+   "Backup and restore".
+
 ## Deploying
+
+The rest of this page describes the repository's own deployment.
 
 There is one deployed environment, `production`: the Worker
 `stratadb-production`, with its own Durable Object data, KV namespaces and

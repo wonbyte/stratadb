@@ -223,11 +223,26 @@ export function dispatch(
   if (handler !== undefined) {
     return handler(ctx);
   }
+  const get = handlers["GET"];
+  if (ctx.request.method === "HEAD" && get !== undefined) {
+    // What GET would answer, without the body (uptime checks, ETags).
+    return Promise.resolve(get(ctx)).then(async (response) => {
+      await response.body?.cancel();
+      return new Response(null, {
+        status: response.status,
+        headers: response.headers,
+      });
+    });
+  }
+  const allowed = Object.keys(handlers);
+  if (get !== undefined) {
+    allowed.push("HEAD");
+  }
   return errorResponse(
     "method_not_allowed",
     `${ctx.request.method} is not supported on this path`,
     ctx.requestId,
-    { allow: Object.keys(handlers).join(", ") },
+    { allow: allowed.join(", ") },
   );
 }
 
