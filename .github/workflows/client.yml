@@ -1,12 +1,12 @@
-# Publishes the TypeScript client (client/) to GitHub Packages as
+# Publishes the TypeScript client (client/) to npm as
 # @wonbyte/stratadb-client, when a push to main changes it and its
 # version is not published yet. Bump "version" in client/package.json to
 # release; a push that leaves it alone publishes nothing.
 #
-# Apps install it with an .npmrc holding
-#   @wonbyte:registry=https://npm.pkg.github.com
-#   //npm.pkg.github.com/:_authToken=<a token with read:packages>
-# (see client/README.md).
+# Each version carries provenance: npm shows the commit and workflow run
+# that built it. npm authenticates this workflow by trusted publishing
+# (OIDC, the id-token permission below), or, until that is set up for the
+# package, with the NPM_TOKEN secret.
 
 name: Client
 
@@ -23,24 +23,23 @@ jobs:
   publish:
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
-    # Publishing needs write access to this repository's packages, and
-    # nothing more.
+    # id-token lets npm verify this workflow (trusted publishing) and sign
+    # the provenance statement; nothing else is needed.
     permissions:
       contents: read
-      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # The runner image ships no Node.js. registry-url writes an .npmrc
-      # that authenticates to GitHub Packages with NODE_AUTH_TOKEN.
+      # that authenticates to npm with NODE_AUTH_TOKEN.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
           cache: npm
-          registry-url: https://npm.pkg.github.com
-          scope: "@wonbyte"
+          registry-url: https://registry.npmjs.org
 
       - run: npm ci
 
@@ -52,7 +51,7 @@ jobs:
       - name: Publish unless this version is out already
         working-directory: client
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           name=$(node -p 'require("./package.json").name')
           version=$(node -p 'require("./package.json").version')

@@ -19,16 +19,6 @@ the ledger, with retries that never apply a write twice.
 
 ## Install
 
-It is published to GitHub Packages. Point the `@wonbyte` scope there in
-your app's `.npmrc`, with a token that can read packages (a classic
-personal access token with `read:packages`, or `GITHUB_TOKEN` in a
-GitHub Actions workflow of a repository that has been given access):
-
-```ini
-@wonbyte:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${NPM_TOKEN}
-```
-
 ```bash
 npm install @wonbyte/stratadb-client
 ```
@@ -36,7 +26,7 @@ npm install @wonbyte/stratadb-client
 Or copy `src/index.ts` into your app: it has no dependencies.
 
 To release a new version, bump `version` in `package.json` and push to
-main; the Client workflow publishes it.
+main; the Client workflow publishes it to npm, with provenance.
 
 ## Use
 

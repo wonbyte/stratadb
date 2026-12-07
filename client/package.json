@@ -1,6 +1,6 @@
 {
   "name": "@wonbyte/stratadb-client",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "A typed client for stratadb: key-value, transactions and ledger, with safe retries",
   "type": "module",
   "license": "Apache-2.0",
@@ -24,7 +24,9 @@
     "directory": "client"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "registry": "https://registry.npmjs.org",
+    "access": "public",
+    "provenance": true
   },
   "engines": {
     "node": ">=20"

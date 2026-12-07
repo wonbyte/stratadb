@@ -252,7 +252,7 @@ The [API reference](docs/api.md) has every route, header and limit, and
 
 stratadb is plain HTTP, so any language works. From TypeScript or
 JavaScript, use the [client](client/README.md) (`@wonbyte/stratadb-client`
-on GitHub Packages; Node.js 20+, Workers, Deno or Bun): typed calls, no
+on npm; Node.js 20+, Workers, Deno or Bun): typed calls, no
 dependencies, timeouts, cancellation, and retries that never apply a
 write twice.
 

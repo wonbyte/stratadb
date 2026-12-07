@@ -51,6 +51,13 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
+### 0.3.2
+
+- Published on npm: `npm install @wonbyte/stratadb-client`, no `.npmrc`
+  or token needed, with provenance linking each version to the commit
+  and workflow that built it. Versions up to 0.3.1 stay on GitHub
+  Packages. No code changes.
+
 ### 0.3.1
 
 - Licensed under Apache-2.0. No code changes.
