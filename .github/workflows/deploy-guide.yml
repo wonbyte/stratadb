@@ -47,7 +47,7 @@ jobs:
       - run: npm ci
 
       - name: Remove anything an earlier run left behind
-        run: node scripts/teardown.mjs stratadb-guide
+        run: node scripts/teardown.mjs stratadb-guide --before-deploy
 
       # The guide's commands. `wrangler login` is replaced by the API token
       # in the environment.

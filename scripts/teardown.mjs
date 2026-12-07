@@ -3,7 +3,11 @@
 // run when some or all of it is already gone.
 //
 // Usage:
-//   CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown.mjs [prefix]
+//   CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown.mjs [prefix] [--before-deploy]
+//
+// --before-deploy: a deploy follows at once. R2 refuses to create a bucket
+// under a name deleted less than a minute ago, so after deleting a bucket
+// this waits that minute out.
 //
 // The prefix names the deployment, and must be one of THROWAWAY: the
 // load test's ("loadtest" environment in wrangler.jsonc) or the deploy
@@ -11,7 +15,12 @@
 // production's are named stratadb-production* and cannot match.
 
 const THROWAWAY = ["stratadb-loadtest", "stratadb-guide"];
-const PREFIX = process.argv[2] ?? "stratadb-loadtest";
+const args = process.argv.slice(2);
+const BEFORE_DEPLOY = args.includes("--before-deploy");
+const PREFIX = args.find((arg) => !arg.startsWith("--")) ?? "stratadb-loadtest";
+/** How long R2 blocks re-creating a deleted bucket's name, with margin. */
+const BUCKET_NAME_REUSE_MS = 65_000;
+let deletedBucket = false;
 if (!THROWAWAY.includes(PREFIX)) {
   console.error(
     `teardown: ${PREFIX} is not a throwaway deployment (${THROWAWAY.join(", ")})`,
@@ -145,6 +154,7 @@ async function deleteBucket(BUCKET) {
     try {
       await api("DELETE", `/r2/buckets/${BUCKET}`);
       console.log(`bucket ${BUCKET}: deleted, with ${objects} objects`);
+      deletedBucket = true;
       return;
     } catch (error) {
       if (attempt >= BUCKET_ATTEMPTS || !/not empty/i.test(error.message)) {
@@ -165,6 +175,10 @@ for (const step of [deleteWorker, deleteKvNamespaces, deleteBuckets]) {
     failed = true;
     console.error(`teardown: ${error.message}`);
   }
+}
+if (!failed && deletedBucket && BEFORE_DEPLOY) {
+  console.log("waiting a minute: R2 blocks re-using a deleted bucket's name");
+  await new Promise((resolve) => setTimeout(resolve, BUCKET_NAME_REUSE_MS));
 }
 if (failed) {
   console.error("teardown: some resources are left; run it again");
