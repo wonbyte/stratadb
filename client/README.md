@@ -148,3 +148,7 @@ find out. Any other error means it was not applied. `code` is typed as
 | `timeoutMs`       | 10000   | how long one attempt may take; 0 for no limit    |
 | `maxRetryAfterMs` | 30000   | a longer `Retry-After` is thrown, not waited out |
 | `fetch`           |         | a `fetch` to use instead of the global one       |
+
+## License
+
+[Apache License 2.0](LICENSE).

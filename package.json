@@ -2,6 +2,7 @@
   "name": "stratadb",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "A sharded, transactional, distributed key-value and ledger database on Cloudflare",
   "type": "module",
   "engines": {

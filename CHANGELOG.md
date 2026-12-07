@@ -9,6 +9,7 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- Licensed under Apache-2.0 (server and client).
 - `HEAD` on every `GET` route; `Allow` headers list it.
 - `GET /health` reports the running Worker version.
 - Docs: an error catalog with retry guidance, token scopes, a guide to
@@ -43,6 +44,10 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### 0.3.1
+
+- Licensed under Apache-2.0. No code changes.
 
 ### 0.3.0
 
