@@ -39,6 +39,10 @@ npx wrangler deploy --secrets-file ~/stratadb.secrets
 curl https://stratadb.<your-subdomain>.workers.dev/health
 ```
 
+A new workers.dev address can take a minute or two to answer reliably:
+until then some requests get a Cloudflare page such as `error code: 1042`
+instead of stratadb's JSON. Wait and try again.
+
 Keep `~/stratadb.secrets` somewhere safe (a password manager) and out of
 the repository. On `workers.dev` everything works except the read cache:
 the Cache API stores nothing there, so every read goes to a shard.

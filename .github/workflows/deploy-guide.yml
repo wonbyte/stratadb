@@ -72,16 +72,25 @@ jobs:
             );
             const { result } = await response.json();
             const url = `https://stratadb-guide.${result.subdomain}.workers.dev`;
-            for (let attempt = 0; attempt < 60; attempt++) {
-              const health = await fetch(`${url}/health`).catch(() => null);
-              if (health?.ok) {
+            // A new workers.dev address can answer once and then fail
+            // (Cloudflare error 1042) for a minute or two while it
+            // propagates. Up means 20 good answers in a row, on /health and
+            // on an authenticated route.
+            const headers = { authorization: `Bearer ${process.env.GUIDE_API_TOKEN}` };
+            let streak = 0;
+            for (let attempt = 0; attempt < 150; attempt++) {
+              const path = attempt % 2 === 0 ? "/health" : "/";
+              const answer = await fetch(`${url}${path}`, { headers }).catch(() => null);
+              streak = answer?.ok ? streak + 1 : 0;
+              await answer?.body?.cancel();
+              if (streak >= 20) {
                 appendFileSync(process.env.GITHUB_ENV, `GUIDE_URL=${url}\n`);
-                console.log(`${url} is up:`, await health.text());
+                console.log(`${url} is up after ${attempt + 1} requests`);
                 process.exit(0);
               }
               await new Promise((resolve) => setTimeout(resolve, 2000));
             }
-            console.error(`${url} did not answer within two minutes`);
+            console.error(`${url} did not answer steadily within five minutes`);
             process.exit(1);
           '
 
