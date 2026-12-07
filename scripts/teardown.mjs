@@ -34,19 +34,33 @@ function requireEnv(name) {
 }
 
 /** Calls the API; returns the parsed body, or null for a 404. */
+// Times a request is sent while Cloudflare answers 429 (R2 does, for
+// "concurrent request rate for the same object", while a bucket is
+// emptied), and the pause before each new attempt, doubled each time.
+const RATE_LIMIT_ATTEMPTS = 6;
+const RATE_LIMIT_PAUSE_MS = 2_000;
+
 async function api(method, path, { query, body } = {}) {
   const url = new URL(`${base}${path}`);
   for (const [name, value] of Object.entries(query ?? {})) {
     if (value !== undefined) url.searchParams.set(name, String(value));
   }
-  const response = await fetch(url, {
-    method,
-    headers: {
-      authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let response;
+  for (let attempt = 1; ; attempt++) {
+    response = await fetch(url, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (response.status !== 429 || attempt >= RATE_LIMIT_ATTEMPTS) break;
+    await response.body?.cancel();
+    await new Promise((resolve) =>
+      setTimeout(resolve, RATE_LIMIT_PAUSE_MS * 2 ** (attempt - 1)),
+    );
+  }
   if (response.status === 404) return null;
   const json = await response.json().catch(() => null);
   if (!response.ok || json?.success === false) {
