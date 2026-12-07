@@ -376,6 +376,11 @@ export function liveBefore(
  * A tombstone, or a value past its expiry, reads as "absent": no value and
  * no version. Expiry follows the wall clock, as a time-to-live must.
  */
+/** A key's latest item in its slot, with no ownership or lock checks. */
+export function latestItem(sql: SqlStorage, key: string, now: number): KvItem {
+  return itemAt(sql, key, readSlotMeta(sql, slotOf(key)).seq, now);
+}
+
 function itemAt(
   sql: SqlStorage,
   key: string,

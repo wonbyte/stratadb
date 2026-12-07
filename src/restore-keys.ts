@@ -1,0 +1,314 @@
+/**
+ * Restoring single keys into the live cluster, from a restored copy.
+ *
+ * Promotion swaps a whole shard; most mistakes are smaller (a script that
+ * deleted the wrong keys, a bad deploy that overwrote a few values). For
+ * those: restore the shard into a copy as of before the mistake (POST
+ * /admin/shards/<copy>/restore), look at it, then copy the keys back:
+ *
+ *   POST /admin/restore-keys
+ *     { "from": "<copy>", "keys": ["k1", "k2"] }          named keys, or
+ *     { "from": "<copy>", "prefix": "{tag}:", "after"? }  a page of a tag
+ *     "dryRun": true  reports what would be done, changes nothing
+ *
+ * Each key is written through the normal write path, as a new version:
+ * every guarantee of an ordinary write holds (it is logged, backed up,
+ * visible to the cache's version checks), and nothing written to the
+ * live cluster since is rewritten in place. A key the copy has is written
+ * with the copy's value and remaining time-to-live (a large value's bytes
+ * are copied to a new object); a key the copy does not have (absent or
+ * expired) is deleted. With a prefix, the live keys of the same range the
+ * copy lacks are deleted too, so the page ends up as the copy has it.
+ * A key whose slot the copy does not hold is skipped.
+ *
+ * A page answers `next` when the copy has more keys under the prefix:
+ * send it as `after` to go on.
+ */
+
+import { DomainError } from "./errors";
+import { readJsonObject, type RequestContext } from "./http";
+import type { KvItem, KvScanPage } from "./kv";
+import { blobSize, discardBlob, readBlob, uploadBlob } from "./large-values";
+import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
+import { withRetry } from "./retry";
+import type { Result } from "./errors";
+import { unwrap } from "./errors";
+import { validateId, validateKey } from "./validation";
+
+/** Most keys one request restores. */
+export const MAX_RESTORE_KEYS = 100;
+
+/** What happened, or would happen, to one key. */
+export interface KeyRestore {
+  readonly key: string;
+  readonly action: "write" | "delete" | "skip";
+  /** Why a key was skipped. */
+  readonly reason?: string;
+}
+
+export interface RestoreKeysReport {
+  readonly from: string;
+  readonly dryRun: boolean;
+  readonly written: number;
+  readonly deleted: number;
+  readonly skipped: number;
+  readonly results: readonly KeyRestore[];
+  /** With a prefix: pass as `after` for the next page; null when done. */
+  readonly next: string | null;
+}
+
+interface Request {
+  readonly from: string;
+  readonly keys: readonly string[] | null;
+  readonly prefix: string | null;
+  readonly after: string | null;
+  readonly limit: number;
+  readonly dryRun: boolean;
+}
+
+function parse(body: Record<string, unknown>): Request {
+  const { from, keys, prefix, after, limit, dryRun } = body;
+  if (typeof from !== "string") {
+    throw new DomainError("invalid_request", "from must name a restored copy");
+  }
+  validateId(from, "from");
+  if ((keys === undefined) === (prefix === undefined)) {
+    throw new DomainError("invalid_request", "give either keys or a prefix");
+  }
+  if (keys !== undefined) {
+    if (
+      !Array.isArray(keys) ||
+      keys.length === 0 ||
+      keys.length > MAX_RESTORE_KEYS ||
+      !keys.every((key) => typeof key === "string")
+    ) {
+      throw new DomainError(
+        "invalid_request",
+        `keys must be 1 to ${MAX_RESTORE_KEYS} strings`,
+      );
+    }
+    keys.forEach((key: string) => validateKey(key));
+  }
+  if (prefix !== undefined && typeof prefix !== "string") {
+    throw new DomainError("invalid_request", "prefix must be a string");
+  }
+  if (after !== undefined && typeof after !== "string") {
+    throw new DomainError("invalid_request", "after must be a string");
+  }
+  const pageSize = limit ?? MAX_RESTORE_KEYS;
+  if (
+    typeof pageSize !== "number" ||
+    !Number.isSafeInteger(pageSize) ||
+    pageSize < 1 ||
+    pageSize > MAX_RESTORE_KEYS
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `limit must be between 1 and ${MAX_RESTORE_KEYS}`,
+    );
+  }
+  if (dryRun !== undefined && typeof dryRun !== "boolean") {
+    throw new DomainError("invalid_request", "dryRun must be true or false");
+  }
+  return {
+    from,
+    keys: keys === undefined ? null : [...new Set(keys as string[])],
+    prefix: prefix === undefined ? null : prefix,
+    after: after === undefined ? null : after,
+    limit: pageSize,
+    dryRun: dryRun === true,
+  };
+}
+
+/** POST /admin/restore-keys. */
+export async function restoreKeys(
+  ctx: RequestContext,
+): Promise<RestoreKeysReport> {
+  const request = parse(await readJsonObject(ctx.request));
+  const copy = ctx.env.SHARD.getByName(request.from);
+  const now = Date.now();
+
+  // What the copy has: the keys asked for, or a page of the prefix.
+  let wanted: { key: string; item: KvItem | null; held: boolean }[];
+  let next: string | null = null;
+  let extraDeletes: string[] = [];
+  if (request.keys !== null) {
+    const keys = request.keys;
+    const items = unwrap(
+      await withRetry(
+        async (): Promise<Result<(KvItem | null)[]>> =>
+          await copy.restoredItems(keys),
+      ),
+    );
+    wanted = keys.map((key, index) => {
+      const item = items[index] ?? null;
+      return { key, item, held: item !== null };
+    });
+  } else {
+    const prefix = request.prefix as string;
+    const page = unwrap(
+      await withRetry(
+        async (): Promise<Result<KvScanPage>> =>
+          await copy.restoredScan({
+            prefix,
+            after: request.after,
+            limit: request.limit,
+          }),
+      ),
+    );
+    wanted = page.items.map((item) => ({ key: item.key, item, held: true }));
+    next = page.next;
+    // The live keys in the same range that the copy does not have.
+    const inCopy = new Set(wanted.map(({ key }) => key));
+    extraDeletes = (await liveKeys(ctx, prefix, request.after, next)).filter(
+      (key) => !inCopy.has(key),
+    );
+  }
+
+  const results: KeyRestore[] = [];
+  for (const { key, item, held } of wanted) {
+    if (!held) {
+      results.push({
+        key,
+        action: "skip",
+        reason: "the copy does not hold this key's slot",
+      });
+      continue;
+    }
+    const live = item !== null && item.version !== null && isLive(item, now);
+    if (!live) {
+      results.push({ key, action: "delete" });
+      if (!request.dryRun) {
+        await deleteKey(ctx, key);
+      }
+      continue;
+    }
+    if (request.dryRun) {
+      results.push({ key, action: "write" });
+      continue;
+    }
+    try {
+      await writeKey(ctx, key, item as KvItem, now);
+      results.push({ key, action: "write" });
+    } catch (error) {
+      if (error instanceof DomainError && error.code === "internal") {
+        // A large value whose bytes are gone (older than the grace period).
+        results.push({ key, action: "skip", reason: error.message });
+        continue;
+      }
+      throw error;
+    }
+  }
+  for (const key of extraDeletes) {
+    results.push({ key, action: "delete" });
+    if (!request.dryRun) {
+      await deleteKey(ctx, key);
+    }
+  }
+  return {
+    from: request.from,
+    dryRun: request.dryRun,
+    written: results.filter((r) => r.action === "write").length,
+    deleted: results.filter((r) => r.action === "delete").length,
+    skipped: results.filter((r) => r.action === "skip").length,
+    results,
+    next,
+  };
+}
+
+function isLive(item: KvItem, now: number): boolean {
+  return (item.expiresAt ?? null) === null || (item.expiresAt as number) > now;
+}
+
+/** Live keys under `prefix`, after `after`, up to and including `upTo`. */
+async function liveKeys(
+  ctx: RequestContext,
+  prefix: string,
+  after: string | null,
+  upTo: string | null,
+): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor = after;
+  for (;;) {
+    const from = cursor;
+    const page = await callSharedOwner(ctx.env, [prefix], (shard) =>
+      shard.scanKeys({
+        prefix,
+        after: from,
+        limit: 1000,
+        snapshot: null,
+        withValues: false,
+      }),
+    );
+    if (page === NOT_COLOCATED) {
+      throw new Error("a prefix lives in one slot");
+    }
+    for (const item of page.items) {
+      if (upTo !== null && item.key > upTo) {
+        return keys;
+      }
+      keys.push(item.key);
+    }
+    if (page.next === null) {
+      return keys;
+    }
+    cursor = page.next;
+  }
+}
+
+async function writeKey(
+  ctx: RequestContext,
+  key: string,
+  item: KvItem,
+  now: number,
+): Promise<void> {
+  const blob = item.blob ?? null;
+  const uploaded =
+    blob === null
+      ? null
+      : await uploadBlob(
+          ctx.env.BACKUPS,
+          await (await readBlob(ctx.env.BACKUPS, blob)).arrayBuffer(),
+        );
+  if (
+    uploaded !== null &&
+    blob !== null &&
+    blobSize(blob) !== blobSize(uploaded.blob)
+  ) {
+    throw new DomainError("internal", "a large value's bytes are damaged");
+  }
+  const expiresAt = item.expiresAt ?? null;
+  const idempotencyKey = `restore:${crypto.randomUUID()}`;
+  try {
+    await write();
+  } catch (error) {
+    // A refused write did not keep the new object; an unknown outcome
+    // may have, so it stays (as in routes-kv.ts).
+    if (
+      uploaded !== null &&
+      error instanceof DomainError &&
+      error.code !== "unavailable"
+    ) {
+      ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
+    }
+    throw error;
+  }
+
+  function write() {
+    return callOwner(ctx.env, [key], (shard) =>
+      shard.putValue(key, item.value ?? "", { kind: "any" }, idempotencyKey, {
+        ...(expiresAt === null ? {} : { ttlMs: Math.max(1, expiresAt - now) }),
+        ...(uploaded === null
+          ? {}
+          : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
+      }),
+    );
+  }
+}
+
+async function deleteKey(ctx: RequestContext, key: string): Promise<void> {
+  const idempotencyKey = `restore:${crypto.randomUUID()}`;
+  await callOwner(ctx.env, [key], (shard) =>
+    shard.deleteValue(key, { kind: "any" }, idempotencyKey),
+  );
+}

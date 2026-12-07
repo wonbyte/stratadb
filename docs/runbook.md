@@ -497,6 +497,42 @@ What to know before promoting:
   alarm also carries it on by itself. `GET /admin/shard-map` shows a
   promotion in progress under `promotion`.
 
+### Putting back a few keys
+
+Most mistakes are smaller than a shard: a script deleted the wrong keys,
+a bad deploy overwrote some values. Restore the shard that holds them
+into a copy as of just before the mistake, check it, then copy the keys
+back into the live cluster. Nothing else in the live cluster changes.
+
+```bash
+# 1. A copy of the shard as of just before the mistake.
+curl -s -X POST -H "$AUTH" "$URL/admin/shards/shard-3-fix/restore" \
+  -d '{"from": "shard-3", "time": 1767225600000}'
+
+# 2. See what would change, then do it. Named keys (up to 100)...
+curl -s -X POST -H "$AUTH" "$URL/admin/restore-keys" \
+  -d '{"from": "shard-3-fix", "keys": ["cart:42", "cart:43"], "dryRun": true}'
+curl -s -X POST -H "$AUTH" "$URL/admin/restore-keys" \
+  -d '{"from": "shard-3-fix", "keys": ["cart:42", "cart:43"]}'
+
+# ...or everything under a tag, a page at a time (send `next` as `after`).
+curl -s -X POST -H "$AUTH" "$URL/admin/restore-keys" \
+  -d '{"from": "shard-3-fix", "prefix": "{user:42}:"}'
+
+# 3. Throw the copy away.
+curl -s -X DELETE -H "$AUTH" "$URL/admin/shards/shard-3-fix/restore"
+```
+
+Each key is written as a new version through the normal write path, so
+it is logged, backed up and seen by the cache like any write. A key the
+copy has gets the copy's value and remaining time-to-live (a large value
+is copied to a new object); a key the copy lacks is deleted. With a
+prefix, live keys in the same range that the copy lacks are deleted
+too, so the tag ends up exactly as the copy has it. A key whose slot the
+copy does not hold is skipped and listed as such: restore the shard that
+owned it at that time. A large value older than the grace period (32
+days) has no bytes left and is skipped too.
+
 ### Restoring the whole cluster to one point in time
 
 For damage that spans shards (a bad deploy that corrupted data
@@ -691,9 +727,6 @@ on afterwards.
 
 ## Known gaps
 
-- Promotion replaces a whole shard; there is no way to restore single
-  slots or keys into a live shard, other than re-applying them through the
-  API.
 - No safe in-place point-in-time recovery (see above).
 - A batch read or listing is one snapshot per slot, not one snapshot of
   the whole cluster (it never shows part of a multi-slot transaction

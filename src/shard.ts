@@ -94,6 +94,7 @@ import {
   KV_MIGRATION_STATEMENTS,
   KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
   KV_V15_MIGRATION_STATEMENTS,
+  latestItem,
   liveBefore,
   nextBlobDelete,
   nextExpirySweep,
@@ -1344,6 +1345,43 @@ export class Shard extends DurableObject<Cloudflare.Env> {
               txnId,
             )
             .toArray().length > 0,
+      ),
+    );
+  }
+
+  /**
+   * Copy: each key's latest item, or null when its slot is not in this
+   * copy (the copy has no say about it), for restoring keys into the live
+   * cluster (restore-keys.ts).
+   */
+  restoredItems(keys: readonly string[]): Result<(KvItem | null)[]> {
+    return this.onRestoredCopy(() => {
+      const held = new Set(
+        listSlots(this.sql)
+          .filter(
+            (record) =>
+              record.state === "owned" || record.state === "exporting",
+          )
+          .map((record) => record.slot),
+      );
+      const now = Date.now();
+      return keys.map((key) =>
+        held.has(slotOf(key)) ? latestItem(this.sql, key, now) : null,
+      );
+    });
+  }
+
+  /** Copy: a page of the live keys under a prefix (see kv.scanKeys). */
+  restoredScan(scan: {
+    prefix: string;
+    after: string | null;
+    limit: number;
+  }): Result<KvScanPage> {
+    return this.onRestoredCopy(() =>
+      scanKeys(
+        this.sql,
+        { ...scan, snapshot: null, withValues: true },
+        { now: Date.now(), waitForCommits: false },
       ),
     );
   }

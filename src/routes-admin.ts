@@ -6,6 +6,9 @@
  *   DELETE /admin/rebalance  abort the moves that have not committed yet
  *   POST /admin/cluster-restore          { "suffix", "time" }: restore every
  *                                        shard, consistently (cluster-restore.ts)
+ *   POST /admin/restore-keys             { "from", "keys" | "prefix", ... }:
+ *                                        copy keys from a restored copy into
+ *                                        the live cluster (restore-keys.ts)
  *   POST /admin/cluster-restore/promote  { "suffix" }: put those copies into service
  *   DELETE /admin/cluster-restore?suffix=  delete those copies
  *   GET  /admin/config       the runtime configuration this Worker is using
@@ -17,6 +20,7 @@
  *   ...  /admin/shards/<name>/...   backups of one shard (routes-backup.ts)
  */
 
+import { restoreKeys } from "./restore-keys";
 import { auditCluster } from "./audit";
 import {
   discardRestoredCluster,
@@ -197,6 +201,11 @@ export function handleAdmin(
   }
   if (segments[0] === "clients") {
     return dispatch(ctx, { GET: getClients, POST: postClient });
+  }
+  if (segments[0] === "restore-keys") {
+    return dispatch(ctx, {
+      POST: async () => jsonResponse(200, await restoreKeys(ctx)),
+    });
   }
   if (segments[0] === "shard-map") {
     return dispatch(ctx, { GET: getShardMap });
