@@ -10,6 +10,10 @@ published when `client/package.json` changes.
 ### Unreleased
 
 - Licensed under Apache-2.0 (server and client).
+- The audit no longer reports false faults while slots move: copies a
+  move leaves on a shard that is not authoritative for the slot are not
+  counted (they made transfers look unpaired), and an audit that finds a
+  problem mid-move looks again before reporting it.
 - `HEAD` on every `GET` route; `Allow` headers list it.
 - `GET /health` reports the running Worker version.
 - Docs: an error catalog with retry guidance, token scopes, a guide to

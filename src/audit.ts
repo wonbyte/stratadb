@@ -138,11 +138,39 @@ export async function findUnpairedTransfers(
   return { unpaired, truncated: false };
 }
 
+/** Times an audit is taken while slots move and it finds a problem. */
+const AUDIT_ATTEMPTS_WHILE_MOVING = 5;
+/** Pause between those attempts. */
+const AUDIT_RETRY_PAUSE_MS = 300;
+
 /**
  * Audits every shard named in the shard map, and optionally every
  * transfer.
+ *
+ * The shards are read one after another, not at one instant. While slots
+ * move, a slot can change hands between two reads and be counted on both
+ * shards or on neither, which looks like a fault but is not. So an audit
+ * that finds a problem while moves are in progress is taken again, a
+ * moment later; a real fault is found every time, a race is not.
  */
 export async function auditCluster(
+  env: Cloudflare.Env,
+  deep: boolean,
+): Promise<ClusterAudit> {
+  for (let attempt = 1; ; attempt++) {
+    const audit = await auditOnce(env, deep);
+    if (
+      audit.consistent ||
+      audit.movesInProgress === 0 ||
+      attempt >= AUDIT_ATTEMPTS_WHILE_MOVING
+    ) {
+      return audit;
+    }
+    await new Promise((resolve) => setTimeout(resolve, AUDIT_RETRY_PAUSE_MS));
+  }
+}
+
+async function auditOnce(
   env: Cloudflare.Env,
   deep: boolean,
 ): Promise<ClusterAudit> {

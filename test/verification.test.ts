@@ -91,6 +91,87 @@ describe("invariant checker", () => {
     expect(after.shards).toHaveLength(INITIAL_SHARD_COUNT + 1);
   });
 
+  it("ignores the copies a slot move leaves on shards that are not authoritative", async () => {
+    const bank = uniqueOnShard("bank", "shard-0");
+    const user = uniqueOnShard("user", "shard-1");
+    for (const [id, kind] of [
+      [bank, "system"],
+      [user, "user"],
+    ] as const) {
+      await (
+        await callJson("PUT", `/ledger/accounts/${id}`, { kind })
+      ).body?.cancel();
+    }
+    const transfer = await call("/ledger/transfers", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": unique("t"),
+      },
+      body: JSON.stringify({ fromAccount: bank, toAccount: user, amount: 700 }),
+    });
+    expect(transfer.status).toBe(201);
+    await transfer.body?.cancel();
+
+    type Rows = { accounts: unknown[][]; entries: unknown[][]; slot: number };
+    const rowsOf = (shard: string, id: string) =>
+      runInDurableObject(shardStub(shard), (_i: Shard, state): Rows => {
+        const sql = state.storage.sql;
+        return {
+          accounts: [
+            ...sql
+              .exec("SELECT * FROM accounts WHERE account_id = ?", id)
+              .raw(),
+          ],
+          entries: [
+            ...sql.exec("SELECT * FROM entries WHERE account_id = ?", id).raw(),
+          ],
+          slot: sql
+            .exec<{ slot: number }>(
+              "SELECT slot FROM accounts WHERE account_id = ?",
+              id,
+            )
+            .one().slot,
+        };
+      });
+    const place = (
+      shard: string,
+      rows: Rows,
+      state: "importing" | "released",
+      withEntries: boolean,
+    ) =>
+      runInDurableObject(shardStub(shard), (_i: Shard, durable) => {
+        const sql = durable.storage.sql;
+        sql.exec(
+          "INSERT OR REPLACE INTO slots (slot, state, map_version) VALUES (?, ?, 1)",
+          rows.slot,
+          state,
+        );
+        for (const row of rows.accounts) {
+          sql.exec("INSERT INTO accounts VALUES (?, ?, ?, ?, ?)", ...row);
+        }
+        if (withEntries) {
+          for (const row of rows.entries) {
+            sql.exec(
+              "INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)",
+              ...row,
+            );
+          }
+        }
+      });
+    // A move's target that has copied the account but not yet its entries,
+    // and a source's leftovers that cleanup has not deleted yet.
+    await place("shard-2", await rowsOf("shard-1", user), "importing", false);
+    await place("shard-3", await rowsOf("shard-0", bank), "released", true);
+
+    const report = await audit();
+    expect(report).toMatchObject({
+      balanceSum: 0,
+      unpairedTransfers: [],
+      consistent: true,
+    });
+  });
+
   it("detects money created out of nothing", async () => {
     const account = uniqueOnShard("acct", "shard-0");
     await (

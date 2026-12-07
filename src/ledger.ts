@@ -616,41 +616,57 @@ function exactSum(sql: SqlStorage, query: string): bigint {
 }
 
 /**
- * Checks the ledger rows of this shard with aggregate queries. Read-only,
- * and deliberately NOT gated on slot ownership: an audit must be able to
- * look at everything a shard holds, including slots in mid-move.
+ * The slots whose ledger rows this shard answers for. A slot being copied
+ * in (importing) may hold a partial copy, and one moved away (released)
+ * may hold rows cleanup has not deleted yet; neither is served, so neither
+ * is audited. Every slot is authoritative on exactly one shard.
+ */
+const AUTHORITATIVE_SLOTS = `(
+  SELECT slot FROM slots WHERE state IN ('owned', 'exporting')
+)`;
+
+/**
+ * Checks the ledger rows of this shard's authoritative slots with
+ * aggregate queries. Read-only, and not gated on slot ownership, so it can
+ * run while slots move.
  */
 export function auditLedger(sql: SqlStorage): LedgerAudit {
-  const accountCount = count(sql, "SELECT COUNT(*) AS n FROM accounts");
-  const entryCount = count(sql, "SELECT COUNT(*) AS n FROM entries");
+  const accountCount = count(
+    sql,
+    `SELECT COUNT(*) AS n FROM accounts WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
+  );
+  const entryCount = count(
+    sql,
+    `SELECT COUNT(*) AS n FROM entries WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
+  );
   const balanceSum = exactSum(
     sql,
-    "SELECT CAST(COALESCE(SUM(balance), 0) AS TEXT) AS n FROM accounts",
-  );
-  const authoritativeBalanceSum = exactSum(
-    sql,
     `SELECT CAST(COALESCE(SUM(balance), 0) AS TEXT) AS n FROM accounts
-     WHERE slot IN (
-       SELECT slot FROM slots WHERE state IN ('owned', 'exporting')
-     )`,
+     WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
   );
+  // The same sum; kept as its own field for the cluster-wide check.
+  const authoritativeBalanceSum = balanceSum;
   const entrySum = exactSum(
     sql,
-    "SELECT CAST(COALESCE(SUM(amount), 0) AS TEXT) AS n FROM entries",
+    `SELECT CAST(COALESCE(SUM(amount), 0) AS TEXT) AS n FROM entries
+     WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
   );
   const mismatchedAccounts = count(
     sql,
     `SELECT COUNT(*) AS n FROM accounts a
-     WHERE a.balance != (
-       SELECT COALESCE(SUM(e.amount), 0) FROM entries e
-       WHERE e.account_id = a.account_id
-     ) OR a.version != (
-       SELECT COUNT(*) FROM entries e WHERE e.account_id = a.account_id
+     WHERE a.slot IN ${AUTHORITATIVE_SLOTS} AND (
+       a.balance != (
+         SELECT COALESCE(SUM(e.amount), 0) FROM entries e
+         WHERE e.account_id = a.account_id
+       ) OR a.version != (
+         SELECT COUNT(*) FROM entries e WHERE e.account_id = a.account_id
+       )
      )`,
   );
   const overdrawnUserAccounts = count(
     sql,
-    "SELECT COUNT(*) AS n FROM accounts WHERE kind = 'user' AND balance < 0",
+    `SELECT COUNT(*) AS n FROM accounts
+     WHERE kind = 'user' AND balance < 0 AND slot IN ${AUTHORITATIVE_SLOTS}`,
   );
   const pendingHolds = count(sql, "SELECT COUNT(*) AS n FROM holds");
   const consistent =
@@ -693,10 +709,11 @@ export interface EntryLegPage {
 export const MAX_LEG_PAGE_SIZE = 1_000;
 
 /**
- * Lists the entries of ALL accounts on this shard, a page at a time, for
- * the cluster-wide check that every transfer has exactly one debit and one
- * credit that cancel out. Read-only and, like the audit, not gated on slot
- * ownership.
+ * Lists the entries of the accounts in this shard's authoritative slots,
+ * a page at a time, for the cluster-wide check that every transfer has
+ * exactly one debit and one credit that cancel out. Like the audit, it
+ * skips copies a slot move leaves behind, which would count a transfer's
+ * legs twice.
  */
 export function listEntryLegs(
   sql: SqlStorage,
@@ -711,7 +728,7 @@ export function listEntryLegs(
       amount: number;
     }>(
       `SELECT account_id, version, transfer_id, counterparty, amount FROM entries
-       WHERE (account_id, version) > (?, ?)
+       WHERE (account_id, version) > (?, ?) AND slot IN ${AUTHORITATIVE_SLOTS}
        ORDER BY account_id, version LIMIT ?`,
       after?.accountId ?? "",
       after?.version ?? 0,
