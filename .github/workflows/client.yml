@@ -5,8 +5,9 @@
 #
 # Each version carries provenance: npm shows the commit and workflow run
 # that built it. npm authenticates this workflow by trusted publishing
-# (OIDC, the id-token permission below), or, until that is set up for the
-# package, with the NPM_TOKEN secret.
+# (OIDC, the id-token permission below), set up in the package's settings
+# on npmjs.com for this repository and client.yml: no npm token is stored
+# anywhere.
 
 name: Client
 
@@ -33,13 +34,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # The runner image ships no Node.js. registry-url writes an .npmrc
-      # that authenticates to npm with NODE_AUTH_TOKEN.
+      # The runner image ships no Node.js. npm 11.5 or later (Node.js 24+)
+      # authenticates by trusted publishing on its own.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
           cache: npm
-          registry-url: https://registry.npmjs.org
 
       - run: npm ci
 
@@ -50,8 +50,6 @@ jobs:
 
       - name: Publish unless this version is out already
         working-directory: client
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           name=$(node -p 'require("./package.json").name')
           version=$(node -p 'require("./package.json").version')

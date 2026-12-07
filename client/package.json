@@ -1,6 +1,6 @@
 {
   "name": "@wonbyte/stratadb-client",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "A typed client for stratadb: key-value, transactions and ledger, with safe retries",
   "type": "module",
   "license": "Apache-2.0",
@@ -20,7 +20,7 @@
   "sideEffects": false,
   "repository": {
     "type": "git",
-    "url": "https://github.com/wonbyte/stratadb.git",
+    "url": "git+https://github.com/wonbyte/stratadb.git",
     "directory": "client"
   },
   "publishConfig": {

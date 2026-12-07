@@ -51,6 +51,12 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
+### 0.3.3
+
+- Published by trusted publishing (OIDC): no npm token exists for the
+  package. The `repository` field is in the form npm expects. No code
+  changes.
+
 ### 0.3.2
 
 - Published on npm: `npm install @wonbyte/stratadb-client`, no `.npmrc`
