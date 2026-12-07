@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The documentation site: static pages built by scripts/build-docs.mjs
+  // into site/, served by an assets-only Worker. Deployed by the
+  // production job in .github/workflows/deploy.yml, after stratadb itself,
+  // so the docs always describe what is live.
+  "name": "stratadb-docs",
+  "compatibility_date": "2026-11-27",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./site",
+    "not_found_handling": "404-page"
+  }
+}

@@ -22,7 +22,9 @@ npm run check   # types, formatting and the full suite, inside workerd
 npm run dev     # a local stratadb on http://localhost:8787
 ```
 
-`npm run check` must pass before every commit; CI runs the same command.
+`npm run check` must pass before every commit; CI runs the same command. It
+also builds the documentation site into `site/` (`npm run docs`) and fails
+on a broken link; open `site/index.html` to read it as published.
 After changing `wrangler.jsonc`, run `npm run types`.
 
 ## Pull requests

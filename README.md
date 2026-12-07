@@ -19,6 +19,7 @@
 </p>
 
 <p align="center">
+  <a href="https://stratadb-docs.git-bc1.workers.dev">Docs</a> &middot;
   <a href="#quickstart">Quickstart</a> &middot;
   <a href="#a-tour-of-the-api">Tour</a> &middot;
   <a href="docs/api.md">API reference</a> &middot;

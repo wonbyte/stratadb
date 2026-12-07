@@ -10,6 +10,8 @@ published when `client/package.json` changes.
 ### Unreleased
 
 - Licensed under Apache-2.0 (server and client).
+- A documentation site, built from README.md and docs/ and published with
+  every deploy: https://stratadb-docs.git-bc1.workers.dev
 - The audit no longer reports false faults while slots move: copies a
   move leaves on a shard that is not authoritative for the slot are not
   counted (they made transfers look unpaired), and an audit that finds a

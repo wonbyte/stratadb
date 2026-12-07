@@ -76,3 +76,13 @@ jobs:
           SMOKE_URL: ${{ vars.WORKER_URL }}
           SMOKE_API_TOKEN: ${{ secrets.API_TOKEN }}
           SMOKE_ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+
+      # The documentation site, from the commit just deployed. Its own
+      # Worker (wrangler.docs.jsonc) on workers.dev; static files only.
+      - name: Publish the docs site
+        run: |
+          node scripts/build-docs.mjs
+          npx wrangler deploy -c wrangler.docs.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
