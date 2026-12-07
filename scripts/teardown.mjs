@@ -1,17 +1,24 @@
-// Deletes the throwaway load-test deployment and everything it stored:
-// the Worker (with its Durable Objects), its KV namespaces and its R2
-// bucket. Safe to run when some or all of it is already gone.
+// Deletes a throwaway deployment and everything it stored: the Worker
+// (with its Durable Objects), its KV namespaces and its R2 buckets. Safe to
+// run when some or all of it is already gone.
 //
 // Usage:
-//   CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown-loadtest.mjs
+//   CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown.mjs [prefix]
 //
-// It only ever touches resources named stratadb-loadtest*, the names the
-// "loadtest" environment in wrangler.jsonc uses; production's are named
-// stratadb-production* and cannot match.
+// The prefix names the deployment, and must be one of THROWAWAY: the
+// load test's ("loadtest" environment in wrangler.jsonc) or the deploy
+// guide check's. It only ever touches resources whose names start with it;
+// production's are named stratadb-production* and cannot match.
 
-const PREFIX = "stratadb-loadtest";
+const THROWAWAY = ["stratadb-loadtest", "stratadb-guide"];
+const PREFIX = process.argv[2] ?? "stratadb-loadtest";
+if (!THROWAWAY.includes(PREFIX)) {
+  console.error(
+    `teardown: ${PREFIX} is not a throwaway deployment (${THROWAWAY.join(", ")})`,
+  );
+  process.exit(2);
+}
 const WORKER = PREFIX;
-const BUCKET = `${PREFIX}-backups`;
 
 const token = requireEnv("CLOUDFLARE_API_TOKEN");
 const account = requireEnv("CLOUDFLARE_ACCOUNT_ID");
@@ -52,7 +59,7 @@ async function api(method, path, { query, body } = {}) {
 
 function guard(name) {
   if (!name.startsWith(PREFIX)) {
-    throw new Error(`refusing to delete ${name}: not a load-test resource`);
+    throw new Error(`refusing to delete ${name}: not named ${PREFIX}*`);
   }
 }
 
@@ -91,7 +98,19 @@ async function deleteKvNamespaces() {
 const BUCKET_ATTEMPTS = 6;
 const BUCKET_PAUSE_MS = 5_000;
 
-async function deleteBucket() {
+/** Every bucket named PREFIX*: deploys may name them automatically. */
+async function deleteBuckets() {
+  const listed = await api("GET", "/r2/buckets", {
+    query: { name_contains: PREFIX, per_page: 1000 },
+  });
+  const names = (listed?.result?.buckets ?? [])
+    .map((bucket) => bucket.name)
+    .filter((name) => name.startsWith(PREFIX));
+  for (const name of names) await deleteBucket(name);
+  if (names.length === 0) console.log("buckets: none");
+}
+
+async function deleteBucket(BUCKET) {
   guard(BUCKET);
   let objects = 0;
   for (let attempt = 1; ; attempt++) {
@@ -125,7 +144,7 @@ async function deleteBucket() {
 
 // The Worker first, so nothing writes to the storage while it is deleted.
 let failed = false;
-for (const step of [deleteWorker, deleteKvNamespaces, deleteBucket]) {
+for (const step of [deleteWorker, deleteKvNamespaces, deleteBuckets]) {
   try {
     await step();
   } catch (error) {

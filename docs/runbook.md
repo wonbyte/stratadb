@@ -684,7 +684,7 @@ The "Load test" workflow (Actions, "Run workflow") measures a real
 deployment without touching production: it deploys the current code as a
 separate Worker, `stratadb-loadtest`, with its own empty Durable Objects,
 KV namespaces and R2 bucket, runs `scripts/load.mjs` against it, and then
-deletes all of it (`scripts/teardown-loadtest.mjs`), whether the test
+deletes all of it (`scripts/teardown.mjs`), whether the test
 passed or not. The report, and the same as JSON, land in the run's
 summary. Inputs: duration, concurrency, accounts and latency budgets. It
 waits for approval like a deploy, because it reads the Cloudflare
@@ -715,7 +715,7 @@ If a run was cancelled before its last step, the next run removes the
 leftovers first; or remove them by hand:
 
 ```sh
-CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown-loadtest.mjs
+CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown.mjs
 ```
 
 It only deletes resources named `stratadb-loadtest*`.
@@ -733,6 +733,19 @@ For any host other than localhost the script refuses to start unless
 `LOAD_CONFIRM` is set to that host name. Locally, turn `rateLimitEnabled`
 off for the run (one address hits 600 requests a minute at once), and back
 on afterwards.
+
+## Deploy guide check
+
+The "Deploy guide check" workflow (Actions tab; also monthly) follows
+"Deploy your own" in `docs/deploying.md` on a fresh runner: it deploys the
+top level of `wrangler.jsonc` as `stratadb-guide` on workers.dev, runs
+every README tour and operator command against it
+(`scripts/readme-tour.mjs`, which checks each answer), then deletes the
+Worker, its KV namespaces and its bucket (`scripts/teardown.mjs
+stratadb-guide`). A failure means a newcomer would hit the same problem:
+fix the guide or the README, not the check. Like the load test, it
+borrows the `production` environment's Cloudflare credentials, so it waits
+for approval, but it never touches production.
 
 ## Limits
 
