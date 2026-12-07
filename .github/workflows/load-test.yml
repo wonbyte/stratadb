@@ -37,7 +37,7 @@ on:
         default: "40"
       budget:
         description: Latency budgets, <operation>:<p50|p95|p99>:<ms>,...
-        default: "kv-read:p99:250,kv-write:p99:300,transfer-local:p99:250,transfer-2pc:p50:320,transfer-2pc:p99:650"
+        default: "kv-read:p99:250,kv-write:p99:300,kv-list:p99:400,kv-batch:p99:500,kv-commit-2pc:p99:700,transfer-local:p99:250,transfer-2pc:p50:320,transfer-2pc:p99:650"
 
 # One load-test deployment exists at a time.
 concurrency:

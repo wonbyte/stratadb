@@ -85,25 +85,42 @@ async function deleteKvNamespaces() {
   if (doomed.length === 0) console.log("kv namespaces: none");
 }
 
+// Times the bucket is emptied and deleted again when objects keep landing
+// in it: a Durable Object of the Worker just deleted can still be writing
+// its last log batch for a few seconds.
+const BUCKET_ATTEMPTS = 6;
+const BUCKET_PAUSE_MS = 5_000;
+
 async function deleteBucket() {
   guard(BUCKET);
   let objects = 0;
-  for (;;) {
-    // Always the first page: what was listed is deleted before listing again.
-    const listed = await api("GET", `/r2/buckets/${BUCKET}/objects`, {
-      query: { per_page: 1000 },
-    });
-    if (listed === null) {
-      console.log(`bucket ${BUCKET}: none`);
-      return;
+  for (let attempt = 1; ; attempt++) {
+    for (;;) {
+      // Always the first page: what was listed is deleted before listing again.
+      const listed = await api("GET", `/r2/buckets/${BUCKET}/objects`, {
+        query: { per_page: 1000 },
+      });
+      if (listed === null) {
+        console.log(`bucket ${BUCKET}: none`);
+        return;
+      }
+      const keys = (listed.result ?? []).map((object) => object.key);
+      if (keys.length === 0) break;
+      await api("DELETE", `/r2/buckets/${BUCKET}/objects`, { body: keys });
+      objects += keys.length;
     }
-    const keys = (listed.result ?? []).map((object) => object.key);
-    if (keys.length === 0) break;
-    await api("DELETE", `/r2/buckets/${BUCKET}/objects`, { body: keys });
-    objects += keys.length;
+    try {
+      await api("DELETE", `/r2/buckets/${BUCKET}`);
+      console.log(`bucket ${BUCKET}: deleted, with ${objects} objects`);
+      return;
+    } catch (error) {
+      if (attempt >= BUCKET_ATTEMPTS || !/not empty/i.test(error.message)) {
+        throw error;
+      }
+      console.log(`bucket ${BUCKET}: written to since it was emptied; again`);
+      await new Promise((resolve) => setTimeout(resolve, BUCKET_PAUSE_MS));
+    }
   }
-  await api("DELETE", `/r2/buckets/${BUCKET}`);
-  console.log(`bucket ${BUCKET}: deleted, with ${objects} objects`);
 }
 
 // The Worker first, so nothing writes to the storage while it is deleted.
