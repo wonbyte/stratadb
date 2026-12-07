@@ -140,7 +140,7 @@ jobs:
           DURATION: ${{ inputs.duration || '60' }}
           CONCURRENCY: ${{ inputs.concurrency || '32' }}
           ACCOUNTS: ${{ inputs.accounts || '40' }}
-          BUDGET: ${{ inputs.budget || 'kv-read:p99:250,kv-write:p99:300,transfer-local:p99:250,transfer-2pc:p50:320,transfer-2pc:p99:650' }}
+          BUDGET: ${{ inputs.budget || 'kv-read:p99:250,kv-write:p99:300,kv-list:p99:400,kv-batch:p99:500,kv-commit-2pc:p99:700,transfer-local:p99:250,transfer-2pc:p50:320,transfer-2pc:p99:650' }}
 
       - name: Delete the load-test deployment and its data
         if: always()

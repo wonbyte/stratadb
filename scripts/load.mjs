@@ -17,11 +17,15 @@
 //
 // What it does
 //   Each client loops over a mix of operations: key-value writes and reads,
-//   conditional counter increments, and transfers between random accounts
-//   (which land on the same shard or on different shards as chance has it).
+//   listings of a tag's keys, batch reads across slots, commits across two
+//   tags, conditional counter increments, and transfers between random
+//   accounts (which land on the same shard or on different shards as
+//   chance has it).
 //   Requests that get a 5xx are retried with the same idempotency key.
 //
 // What it checks afterwards
+//   - every listing came back in key order under its prefix, and every
+//     batch read in request order;
 //   - every account's balance equals the starting balance plus and minus
 //     the transfers the server acknowledged: none lost, none applied twice;
 //   - the shared counter equals the number of acknowledged increments;
@@ -314,16 +318,93 @@ async function doIncrement() {
   }
 }
 
+/** Keys sit under a few hash tags, so they can be listed per tag. */
+const TAGS = 8;
+const tagOf = (group) => `{load-${runId}-g${group}}`;
+const randomKey = () => {
+  const index = Math.floor(Math.random() * KEY_SPACE);
+  return `${tagOf(index % TAGS)}:${index}`;
+};
+/** Answers that broke a promise of the API (order, prefix, request order). */
+const anomalies = [];
+
+/** One page of a tag's keys: must be in key order, all under the prefix. */
+async function doList() {
+  const prefix = `${tagOf(Math.floor(Math.random() * TAGS))}:`;
+  const response = await sendWithRetries(
+    "kv-list",
+    "GET",
+    `/kv?prefix=${encodeURIComponent(prefix)}&limit=50`,
+  );
+  if (response.status !== 200) return;
+  const keys = JSON.parse(response.text).items.map((item) => item.key);
+  const sorted = [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (
+    keys.some((key) => !key.startsWith(prefix)) ||
+    keys.join("\n") !== sorted.join("\n")
+  ) {
+    anomalies.push(`listing of ${prefix} out of order or off prefix`);
+  }
+}
+
+/** Twenty keys from all over: answered in request order. */
+async function doBatch() {
+  const keys = Array.from({ length: 20 }, randomKey);
+  const response = await sendWithRetries(
+    "kv-batch",
+    "POST",
+    "/batch/get",
+    json({ keys }),
+  );
+  if (response.status !== 200) return;
+  const answered = JSON.parse(response.text).items.map((item) => item.key);
+  if (answered.join("\n") !== keys.join("\n")) {
+    anomalies.push("batch read answered out of request order");
+  }
+}
+
+/** Two keys under different tags in one commit: a two-phase commit. */
+async function doMultiSlotCommit() {
+  const [a, b] = [randomKey(), randomKey()];
+  if (a.split("}")[0] === b.split("}")[0]) return;
+  const value = `both-${nextId("m")}`;
+  await sendWithRetries(
+    "kv-commit-2pc",
+    "POST",
+    "/transactions/commit",
+    json(
+      {
+        writes: [
+          { key: a, value },
+          { key: b, value },
+        ],
+      },
+      { "idempotency-key": nextId("commit") },
+    ),
+  );
+}
+
 async function client(deadline) {
   while (performance.now() < deadline) {
     const roll = Math.random();
-    const key = `load-${runId}-key-${Math.floor(Math.random() * KEY_SPACE)}`;
-    if (roll < 0.35) {
-      await sendWithRetries("kv-write", "PUT", `/kv/${key}`, {
-        body: `value-${nextId("v")}`,
-      });
-    } else if (roll < 0.65) {
-      await sendWithRetries("kv-read", "GET", `/kv/${key}`);
+    const key = randomKey();
+    if (roll < 0.28) {
+      await sendWithRetries(
+        "kv-write",
+        "PUT",
+        `/kv/${encodeURIComponent(key)}`,
+        {
+          body: `value-${nextId("v")}`,
+        },
+      );
+    } else if (roll < 0.53) {
+      await sendWithRetries("kv-read", "GET", `/kv/${encodeURIComponent(key)}`);
+    } else if (roll < 0.58) {
+      await doList();
+    } else if (roll < 0.63) {
+      await doBatch();
+    } else if (roll < 0.67) {
+      await doMultiSlotCommit();
     } else if (roll < 0.9) {
       await doTransfer();
     } else {
@@ -405,7 +486,7 @@ function report(elapsedSeconds) {
 const summary = {};
 
 async function verify() {
-  const problems = [];
+  const problems = [...new Set(anomalies)];
 
   // A transfer with an unknown outcome is asked about again with the same
   // key; the answer says whether it was applied.

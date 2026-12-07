@@ -376,6 +376,135 @@ async function checkLedger() {
   check(bobAccount.balance === 40, "bob must hold 40 after the payment");
 }
 
+// Read-only: the listing and batch routes answer, on keys nobody writes.
+async function checkReadRoutes() {
+  const tag = `{smoke-empty-${runId}}`;
+  const listing = expectStatus(
+    await request("GET", `/kv?prefix=${encodeURIComponent(`${tag}:`)}`),
+    [200],
+    "listing",
+  );
+  check(
+    listing.items.length === 0 && listing.next === null,
+    "a listing of an unused tag must be empty",
+  );
+  const batch = expectStatus(
+    await sendJson("POST", "/batch/get", { keys: [`${tag}:a`, `${tag}:b`] }),
+    [200],
+    "batch get",
+  );
+  check(
+    batch.items.length === 2 &&
+      batch.items.every((item) => item.value === null),
+    "a batch read of missing keys must answer each as missing",
+  );
+}
+
+// Listings, batch reads, expiring keys, large values and a commit across
+// two tags (two slots, so a two-phase commit).
+async function checkKeyValueFeatures() {
+  const unique = `${runId}-${Date.now()}`;
+  const tag = `{smoke-list-${unique}}`;
+  const keys = [`${tag}:1`, `${tag}:2`, `${tag}:3`];
+  for (const key of keys) {
+    expectStatus(
+      await request("PUT", `/kv/${encodeURIComponent(key)}`, { body: key }),
+      [201],
+      "put for listing",
+    );
+  }
+  const first = expectStatus(
+    await request("GET", `/kv?prefix=${encodeURIComponent(`${tag}:`)}&limit=2`),
+    [200],
+    "listing page",
+  );
+  check(
+    first.items.map((item) => item.key).join() === keys.slice(0, 2).join() &&
+      first.next === keys[1],
+    "a listing must page in key order",
+  );
+  const second = expectStatus(
+    await request(
+      "GET",
+      `/kv?prefix=${encodeURIComponent(`${tag}:`)}&after=${encodeURIComponent(first.next)}&snapshot=${first.snapshot}`,
+    ),
+    [200],
+    "listing second page",
+  );
+  check(
+    second.items.length === 1 && second.next === null,
+    "the last page must end the listing",
+  );
+  const batch = expectStatus(
+    await sendJson("POST", "/batch/get", { keys: [keys[2], keys[0]] }),
+    [200],
+    "batch get",
+  );
+  check(
+    batch.items.map((item) => item.value).join() === [keys[2], keys[0]].join(),
+    "a batch read must answer in request order",
+  );
+
+  const expiring = `/kv/${encodeURIComponent(`smoke-ttl/${unique}`)}`;
+  expectStatus(
+    await request("PUT", expiring, {
+      body: "soon gone",
+      headers: { "x-stratadb-ttl": "1" },
+    }),
+    [201],
+    "put with a TTL",
+  );
+  const live = await request("GET", expiring);
+  check(
+    live.status === 200 && live.headers.get("x-stratadb-expires-at") !== null,
+    "a key with a TTL must say when it expires",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  expectStatus(await request("GET", expiring), [404], "read after expiry");
+
+  const large = `/kv/${encodeURIComponent(`smoke-large/${unique}`)}`;
+  const body = "x".repeat(200_000);
+  expectStatus(
+    await request("PUT", large, { body }),
+    [201],
+    "put a large value",
+  );
+  const read = await request("GET", large);
+  check(
+    read.status === 200 && read.text === body,
+    "a large value must read back whole",
+  );
+  expectStatus(await request("DELETE", large), [204], "delete a large value");
+
+  const [left, right] = [`{smoke-l-${unique}}:k`, `{smoke-r-${unique}}:k`];
+  const committed = expectStatus(
+    await sendJson(
+      "POST",
+      "/transactions/commit",
+      {
+        writes: [
+          { key: left, value: "both" },
+          { key: right, value: "both" },
+        ],
+      },
+      { "idempotency-key": `smoke-${unique}-multi` },
+    ),
+    [200],
+    "commit across slots",
+  );
+  check(
+    Object.keys(committed.versions).length === 2,
+    "a commit across slots must report both versions",
+  );
+  for (const key of [...keys, left, right]) {
+    expectStatus(
+      await request("DELETE", `/kv/${encodeURIComponent(key)}`),
+      [204],
+      "cleanup delete",
+    );
+  }
+}
+
 // The first group is cheap and only reads. The second writes test data:
 // keys (which it deletes again) and ledger accounts (which it cannot
 // delete), and runs the full audit.
@@ -384,6 +513,7 @@ const steps = [
   ["authentication", checkAuthentication],
   ["shard map", checkShardMap],
   ["backups", checkBackups],
+  ["listing and batch routes", checkReadRoutes],
   ...(readOnly
     ? []
     : [
@@ -394,6 +524,7 @@ const steps = [
         ["key-value", checkKeyValue],
         ["read path", checkReadPath],
         ["concurrency control", checkConcurrencyControl],
+        ["key-value features", checkKeyValueFeatures],
         ["ledger", checkLedger],
       ]),
 ];

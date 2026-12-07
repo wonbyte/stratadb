@@ -19,7 +19,7 @@
 // the query fails.
 
 const DEFAULT_BUDGETS =
-  "/kv:p99:1500,/transactions/commit:p99:1500,/ledger/transfers:p99:2000";
+  "/kv:p99:1500,/kv/list:p99:1500,/batch/get:p99:2000,/transactions/commit:p99:1500,/ledger/transfers:p99:2000";
 
 const args = Object.fromEntries(
   process.argv
