@@ -134,6 +134,157 @@ find out. Any other error means it was not applied. `code` is typed as
 `StrataErrorCode`; the full list is in
 [docs/api.md](../docs/api.md#errors). `LIMITS` exports the API's limits.
 
+## Recipes
+
+Whole, working snippets for the things apps do most.
+
+### A Worker on the same account
+
+A service binding reaches stratadb without leaving Cloudflare's network:
+no public URL, no DNS, no TLS handshake. Bind the stratadb Worker in your
+Worker's `wrangler.jsonc`:
+
+```jsonc
+{
+  "services": [{ "binding": "STRATADB", "service": "stratadb-production" }],
+}
+```
+
+Store the app's client token with `npx wrangler secret put STRATADB_TOKEN`,
+then:
+
+```ts
+import { Strata } from "@wonbyte/stratadb-client";
+
+interface Env {
+  STRATADB: Fetcher;
+  STRATADB_TOKEN: string;
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const db = new Strata({
+      binding: env.STRATADB,
+      token: env.STRATADB_TOKEN,
+      caller: "shop", // your app's name in stratadb's logs and limits
+    });
+    const user = new URL(request.url).searchParams.get("user") ?? "anon";
+    const cart = await db.kv.getJson<string[]>(`{user:${user}}:cart`);
+    return Response.json(cart?.value ?? []);
+  },
+};
+```
+
+### Update a value without losing anyone's change
+
+Read, change, write back only if nobody wrote in between; on a clash, read
+again and redo the change. For one key this is all it takes (for several,
+use `db.transactions.update`, which does the same across keys):
+
+```ts
+import { type Strata, StrataError } from "@wonbyte/stratadb-client";
+
+async function addToCart(db: Strata, key: string, item: string) {
+  for (let attempt = 1; ; attempt++) {
+    const read = await db.kv.getJson<string[]>(key);
+    const cart = [...(read?.value ?? []), item];
+    try {
+      return await db.kv.put(
+        key,
+        JSON.stringify(cart),
+        read === null ? { ifAbsent: true } : { ifVersion: read.version },
+      );
+    } catch (error) {
+      const clash =
+        error instanceof StrataError && error.code === "precondition_failed";
+      if (!clash || attempt === 5) throw error;
+    }
+  }
+}
+```
+
+### Page through keys yourself
+
+`listAll` pages for you. To hand pages to a browser instead (an admin
+table, an infinite scroll), keep the first page's `snapshot` and the last
+page's `next`, and pass both back for the next page, so every page shows
+the same moment:
+
+```ts
+import type { Strata } from "@wonbyte/stratadb-client";
+
+async function ordersPage(db: Strata, cursor: string | null) {
+  const { after, snapshot } = cursor
+    ? (JSON.parse(atob(cursor)) as { after: string; snapshot: number })
+    : { after: undefined, snapshot: undefined };
+  const page = await db.kv.list("{shop:1}:order:", {
+    limit: 50,
+    ...(after === undefined ? {} : { after, snapshot }),
+  });
+  return {
+    orders: page.items.map((item) => ({ id: item.key, value: item.value })),
+    next:
+      page.next === null
+        ? null
+        : btoa(JSON.stringify({ after: page.next, snapshot: page.snapshot })),
+  };
+}
+```
+
+### A write whose answer was lost
+
+When a write times out or stratadb is briefly unavailable, the client
+retries for you. If that runs out, the error's `outcomeUnknown` is true:
+the write may have happened. Sending it again with the same
+`idempotencyKey` (within 24 hours) is always safe: stratadb applies it
+once and answers a repeat with the first write's result (`replayed: true`):
+
+```ts
+import { type Strata, StrataError } from "@wonbyte/stratadb-client";
+
+async function saveOrder(db: Strata, orderId: string, order: object) {
+  const idempotencyKey = `save-order-${orderId}`;
+  const body = JSON.stringify(order);
+  try {
+    return await db.kv.put(`{order:${orderId}}:body`, body, { idempotencyKey });
+  } catch (error) {
+    if (!(error instanceof StrataError) || !error.outcomeUnknown) throw error;
+    // Later (a queue retry, the next request): same key, applied once.
+    return await db.kv.put(`{order:${orderId}}:body`, body, { idempotencyKey });
+  }
+}
+```
+
+### Tell your own callers to come back later
+
+An outage, a rate limit or maintenance reaches you as a `StrataError` with
+status 503 or 429 and, usually, `retryAfter`. Pass that on instead of
+answering 500, so browsers, queues and monitors see what happened:
+
+```ts
+import { type Strata, StrataError } from "@wonbyte/stratadb-client";
+
+async function handle(db: Strata, key: string): Promise<Response> {
+  try {
+    const read = await db.kv.get(key);
+    return read === null
+      ? new Response("Not found", { status: 404 })
+      : new Response(read.value);
+  } catch (error) {
+    if (
+      error instanceof StrataError &&
+      (error.status === 503 || error.status === 429 || error.status === 0)
+    ) {
+      return new Response("Try again shortly", {
+        status: 503,
+        headers: { "retry-after": String(error.retryAfter ?? 5) },
+      });
+    }
+    throw error;
+  }
+}
+```
+
 ## Options
 
 | Option            | Default | Meaning                                          |
