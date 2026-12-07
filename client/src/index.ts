@@ -31,6 +31,18 @@ export interface StrataOptions {
   readonly retryBaseMs?: number;
   /** Longest wait between retries, in milliseconds. Default 5,000. */
   readonly retryMaxMs?: number;
+  /**
+   * How long one attempt may take, in milliseconds, before it is given up
+   * and retried like a lost connection (under the same idempotency key).
+   * Default 10,000; 0 for no limit.
+   */
+  readonly timeoutMs?: number;
+  /**
+   * The longest `Retry-After` waited for, in milliseconds. A longer one
+   * (an operator's read-only window, say) is not waited out: the error is
+   * thrown at once, for the caller to pass on. Default 30,000.
+   */
+  readonly maxRetryAfterMs?: number;
 }
 
 /** An error stratadb answered with (or the last one, after retries). */
@@ -272,7 +284,7 @@ export class Strata {
       try {
         response = await this.#fetch(this.#build(request));
       } catch (error) {
-        if (attempt >= retries) {
+        if (attempt >= retries || !transient(error)) {
           throw error;
         }
         await sleep(this.#backoff(attempt, null));
@@ -282,7 +294,12 @@ export class Strata {
         return response;
       }
       const failure = await errorOf(response);
-      if (!RETRYABLE.has(response.status) || attempt >= retries) {
+      if (
+        !RETRYABLE.has(response.status) ||
+        attempt >= retries ||
+        (failure.retryAfter ?? 0) * 1_000 >
+          (this.#options.maxRetryAfterMs ?? 30_000)
+      ) {
         throw failure;
       }
       await sleep(this.#backoff(attempt, failure.retryAfter));
@@ -312,7 +329,13 @@ export class Strata {
       headers.set("content-type", "application/json");
       body = JSON.stringify(request.json);
     }
-    return new Request(url, { method: request.method, headers, body });
+    const timeoutMs = this.#options.timeoutMs ?? 10_000;
+    return new Request(url, {
+      method: request.method,
+      headers,
+      body,
+      ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+    });
   }
 
   #fetch(request: Request): Promise<Response> {
@@ -330,7 +353,7 @@ export class Strata {
     const base = this.#options.retryBaseMs ?? 100;
     const max = this.#options.retryMaxMs ?? 5_000;
     const jittered = Math.random() * Math.min(max, base * 2 ** attempt);
-    return Math.max(jittered, Math.min(max, (retryAfter ?? 0) * 1_000));
+    return Math.max(jittered, (retryAfter ?? 0) * 1_000);
   }
 }
 
@@ -702,6 +725,16 @@ async function errorOf(response: Response): Promise<StrataError> {
 
 async function json<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
+}
+
+/**
+ * Whether a thrown fetch may succeed when sent again. A Worker out of
+ * subrequests fails the same way every time; anything else (a dropped
+ * connection, a timed-out attempt) may not.
+ */
+function transient(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return !/too many subrequests/i.test(message);
 }
 
 function sleep(ms: number): Promise<void> {

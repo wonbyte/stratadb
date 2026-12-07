@@ -6,8 +6,8 @@ the ledger, with retries that never apply a write twice.
 - **One file, no dependencies.** Plain `fetch`, so it runs in Workers,
   browsers, Node 18+, Deno and Bun.
 - **Safe retries.** Every write carries an idempotency key (yours, or a
-  fresh one per call). After a `503`, a `429` or a dropped connection the
-  client waits (full-jitter backoff, at least the server's `Retry-After`)
+  fresh one per call). After a `503`, a `429`, a dropped connection or an
+  attempt that took too long, the client waits (full-jitter backoff, at least the server's `Retry-After`)
   and sends the same request again with the same key, so the write is
   applied at most once and the retry reports what happened.
 - **Typed errors.** Anything else throws a `StrataError` carrying the
@@ -125,13 +125,15 @@ with the same `idempotencyKey` to find out.
 
 ## Options
 
-| Option        | Default | Meaning                                       |
-| ------------- | ------- | --------------------------------------------- |
-| `token`       |         | the app's API token (required)                |
-| `url`         |         | the deployment's URL; or pass `binding`       |
-| `binding`     |         | a service binding to the stratadb Worker      |
-| `caller`      |         | your app's name in stratadb's logs and limits |
-| `retries`     | 3       | retries after a 503, a 429 or a network error |
-| `retryBaseMs` | 100     | base of the exponential backoff               |
-| `retryMaxMs`  | 5000    | longest wait between retries                  |
-| `fetch`       |         | a `fetch` to use instead of the global one    |
+| Option            | Default | Meaning                                          |
+| ----------------- | ------- | ------------------------------------------------ |
+| `token`           |         | the app's API token (required)                   |
+| `url`             |         | the deployment's URL; or pass `binding`          |
+| `binding`         |         | a service binding to the stratadb Worker         |
+| `caller`          |         | your app's name in stratadb's logs and limits    |
+| `retries`         | 3       | retries after a 503, a 429 or a network error    |
+| `retryBaseMs`     | 100     | base of the exponential backoff                  |
+| `retryMaxMs`      | 5000    | longest wait between retries                     |
+| `timeoutMs`       | 10000   | how long one attempt may take; 0 for no limit    |
+| `maxRetryAfterMs` | 30000   | a longer `Retry-After` is thrown, not waited out |
+| `fetch`           |         | a `fetch` to use instead of the global one       |

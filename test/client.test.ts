@@ -210,6 +210,57 @@ describe("client: retries", () => {
     expect(calls).toBe(3);
   });
 
+  it("gives up a stalled attempt and sends it again", async () => {
+    let calls = 0;
+    const db = client({
+      timeoutMs: 50,
+      fetch: (request) => {
+        calls += 1;
+        if (calls === 1) {
+          // Never answers: only the attempt's time limit ends it.
+          return new Promise((_, reject) =>
+            request.signal.addEventListener("abort", () =>
+              reject(request.signal.reason),
+            ),
+          );
+        }
+        return worker(request);
+      },
+    });
+    const key = unique("client-stall");
+    await db.kv.put(key, "v");
+    expect(calls).toBe(2);
+    expect((await db.kv.get(key))?.value).toBe("v");
+  });
+
+  it("does not wait out a long Retry-After, or retry a spent Worker", async () => {
+    let calls = 0;
+    const busy = client({
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(
+          Response.json(
+            { error: "unavailable", reason: "read-only", requestId: "r" },
+            { status: 503, headers: { "retry-after": "120" } },
+          ),
+        );
+      },
+    });
+    const error = await busy.kv.get("k").catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 503, retryAfter: 120 });
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const spent = client({
+      fetch: () => {
+        calls += 1;
+        return Promise.reject(new Error("Too many subrequests."));
+      },
+    });
+    await expect(spent.kv.get("k")).rejects.toThrow("Too many subrequests");
+    expect(calls).toBe(1);
+  });
+
   it("does not retry a definite error, and reports it typed", async () => {
     let calls = 0;
     const db = client({
