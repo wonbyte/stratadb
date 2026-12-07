@@ -165,6 +165,15 @@ function domainErrorHeaders(
 export function toErrorResponse(error: unknown, requestId: string): Response {
   const retryAfter = { "retry-after": String(RETRY_AFTER_SECONDS) };
   if (error instanceof DomainError) {
+    // A client's mistake is its own to see; a 500 is ours, and logged (a
+    // 503 is an expected "try again", counted in the metrics instead).
+    if (STATUS_BY_CODE[error.code] === 500) {
+      log("error", "request failed", {
+        requestId,
+        code: error.code,
+        reason: error.message,
+      });
+    }
     return errorResponse(
       error.code,
       error.message,
@@ -288,6 +297,17 @@ export async function readBodyBytes(
  * Decodes UTF-8 exactly.
  * @throws DomainError `invalid_request` for bytes that are not UTF-8.
  */
+/** The bytes as text, or null when they are not valid UTF-8. */
+export function tryDecodeUtf8(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    return null;
+  }
+}
+
 export function decodeUtf8(bytes: Uint8Array): string {
   try {
     // `fatal` makes invalid UTF-8 an error instead of silently replacing

@@ -52,13 +52,18 @@ export interface UploadedBlob {
   readonly digest: string;
 }
 
+/** How a value's bytes are served: text, or (not valid UTF-8) binary. */
+export const TEXT_TYPE = "text/plain; charset=utf-8";
+export const BINARY_TYPE = "application/octet-stream";
+
 /**
- * Uploads a large value to R2.
+ * Uploads a large value to R2 (or a binary one, of any size).
  * @throws DomainError `payload_too_large` above MAX_LARGE_VALUE_BYTES.
  */
 export async function uploadBlob(
   bucket: R2Bucket,
   bytes: ArrayBuffer,
+  binary = false,
 ): Promise<UploadedBlob> {
   if (bytes.byteLength > MAX_LARGE_VALUE_BYTES) {
     throw new DomainError(
@@ -69,7 +74,7 @@ export async function uploadBlob(
   const blob = `${bytes.byteLength}:${crypto.randomUUID()}`;
   const digest = await sha256Hex(new Uint8Array(bytes));
   await bucket.put(blobObjectKey(blob), bytes, {
-    httpMetadata: { contentType: "text/plain; charset=utf-8" },
+    httpMetadata: { contentType: binary ? BINARY_TYPE : TEXT_TYPE },
   });
   return { blob, digest: `blob:${digest}` };
 }

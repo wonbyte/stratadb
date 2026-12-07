@@ -439,11 +439,13 @@ export function readKeys(
   keys: readonly string[],
   snapshot: number | null,
   options: ReadOptions,
+  // The batch read checks its own, larger limit before it gets here.
+  maxKeys = MAX_READ_KEYS,
 ): KvSnapshot {
-  if (keys.length > MAX_READ_KEYS) {
+  if (keys.length > maxKeys) {
     throw new DomainError(
       "invalid_request",
-      `at most ${MAX_READ_KEYS} keys can be read at once`,
+      `at most ${maxKeys} keys can be read at once`,
     );
   }
   const slot = commonSlot(keys);

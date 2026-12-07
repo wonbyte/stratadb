@@ -681,8 +681,9 @@ export class LedgerApi {
 }
 
 function keyPath(key: string): string {
-  // Slashes stay: keys may contain them, and the server reads them as is.
-  return `/kv/${key.split("/").map(encodeURIComponent).join("/")}`;
+  // Every character encoded, slashes too: an unencoded "/" would let URL
+  // normalization fold "." and ".." segments into another key's path.
+  return `/kv/${encodeURIComponent(key)}`;
 }
 
 function readMeta(response: Response): Omit<KvValue, "value"> {

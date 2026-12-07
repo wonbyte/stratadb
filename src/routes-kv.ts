@@ -20,11 +20,11 @@
 import { loadConfig } from "./config";
 import { DomainError } from "./errors";
 import {
-  decodeUtf8,
   dispatch,
   errorResponse,
   jsonResponse,
   readBodyBytes,
+  tryDecodeUtf8,
   type RequestContext,
 } from "./http";
 import {
@@ -39,6 +39,7 @@ import {
   discardBlob,
   MAX_LARGE_VALUE_BYTES,
   readBlob,
+  TEXT_TYPE,
   uploadBlob,
 } from "./large-values";
 import { log } from "./log";
@@ -272,11 +273,12 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
   if (ctx.request.headers.get("if-none-match")?.trim() === etag(version)) {
     return new Response(null, { status: 304, headers });
   }
-  headers["content-type"] = "text/plain; charset=utf-8";
+  headers["content-type"] = TEXT_TYPE;
   const blob = read.item.blob ?? null;
   if (blob !== null) {
     const object = await readBlob(ctx.env.BACKUPS, blob);
     headers["content-length"] = String(object.size);
+    headers["content-type"] = object.httpMetadata?.contentType ?? TEXT_TYPE;
     return new Response(object.body, { status: 200, headers });
   }
   return new Response(value, { status: 200, headers });
@@ -309,18 +311,26 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const idempotencyKey = writeIdempotencyKey(ctx.request);
   const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
   const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
-  const text = decodeUtf8(bytes);
-  // A value too large for a shard row goes to R2 first (large-values.ts).
+  const text = tryDecodeUtf8(bytes);
+  // A value too large for a shard row goes to R2 first (large-values.ts),
+  // and so does one that is not text, whatever its size: rows hold text.
   const uploaded =
-    bytes.byteLength > MAX_VALUE_BYTES
-      ? await uploadBlob(ctx.env.BACKUPS, bytes.buffer as ArrayBuffer)
+    text === null || bytes.byteLength > MAX_VALUE_BYTES
+      ? await uploadBlob(
+          ctx.env.BACKUPS,
+          bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ) as ArrayBuffer,
+          text === null,
+        )
       : null;
   let result;
   try {
     result = await callOwner(ctx.env, [key], (shard) =>
       shard.putValue(
         key,
-        uploaded === null ? text : "",
+        uploaded === null ? (text as string) : "",
         condition,
         idempotencyKey,
         {

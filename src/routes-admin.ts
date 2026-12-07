@@ -33,7 +33,7 @@ import {
   type Directory,
   type RebalancePlan,
 } from "./directory";
-import { DomainError, unwrap, type Result } from "./errors";
+import { unwrap, type Result } from "./errors";
 import {
   dispatch,
   jsonResponse,
@@ -162,9 +162,7 @@ async function deleteClientRoute(
   ctx: RequestContext,
   name: string,
 ): Promise<Response> {
-  if (!(await deleteClient(ctx.env, name))) {
-    throw new DomainError("not_found", `no client ${name}`);
-  }
+  await deleteClient(ctx.env, name);
   log("info", "api client revoked", { requestId: ctx.requestId, client: name });
   return new Response(null, { status: 204 });
 }

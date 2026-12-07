@@ -194,6 +194,21 @@ describe("large values", () => {
     expect(notModified.status).toBe(304);
   });
 
+  it("stores a value that is not text as bytes, whatever its size", async () => {
+    const key = unique("binary");
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0x00, 0x80]);
+    const created = await call(`/kv/${key}`, { method: "PUT", body: bytes });
+    expect(created.status, await created.clone().text()).toBe(201);
+    await created.body?.cancel();
+    expect(await blobObjects()).toHaveLength(1);
+    const got = await read(key);
+    expect(got.headers.get("content-type")).toBe("application/octet-stream");
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(bytes);
+    // A small text value still lives in its row.
+    await (await put(unique("text"), "plain")).body?.cancel();
+    expect(await blobObjects()).toHaveLength(1);
+  });
+
   it("keeps one object per write: replays and failed conditions upload nothing lasting", async () => {
     const key = unique("large-once");
     const headers = { "idempotency-key": unique("idem") };
@@ -417,6 +432,17 @@ describe("batch reads", () => {
       size: MAX_VALUE_BYTES + 10,
     });
     expect(Object.keys(body.snapshots)).toContain(String(slotOf("batch-0")));
+  });
+
+  it("reads all 100 keys of one hash tag", async () => {
+    const tag = `{${unique("batch-tag")}}`;
+    const keys = Array.from({ length: 100 }, (_, index) => `${tag}:${index}`);
+    await (await put(keys[99] as string, "last")).body?.cancel();
+    const response = await callJson("POST", "/batch/get", { keys });
+    expect(response.status, await response.clone().text()).toBe(200);
+    const body = await response.json<{ items: { value: string | null }[] }>();
+    expect(body.items).toHaveLength(100);
+    expect(body.items[99]).toMatchObject({ value: "last" });
   });
 
   it("validates the request", async () => {

@@ -583,7 +583,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     groups: readonly (readonly string[])[],
   ): Result<readonly KvSnapshot[]> {
     return capture(() =>
-      groups.map((keys) => readKeys(this.sql, keys, null, this.reading())),
+      groups.map((keys) =>
+        readKeys(this.sql, keys, null, this.reading(), Number.MAX_SAFE_INTEGER),
+      ),
     );
   }
 

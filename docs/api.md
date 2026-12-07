@@ -23,9 +23,15 @@ restore the cluster.
 | `GET /kv?prefix=<p>` | 200, a page of keys     | `after`, `limit`, `snapshot`, `values`    |
 | `POST /batch/get`    | 200                     | `{ "keys": [...] }`, up to 100, any slots |
 
-Keys are at most 512 bytes of UTF-8 and may contain slashes; `.` and `..`
-are not allowed (URLs cannot address them). Values are stored byte for
-byte, including a leading byte-order mark.
+Keys are at most 512 bytes of UTF-8 and may contain slashes, but no
+segment between slashes may be `.` or `..` (URL normalization would fold
+it into another key's path). Encode the key as one URL path segment
+(`encodeURIComponent`, slashes included); the client does. Values are
+stored byte for byte, including a leading byte-order mark. A value that
+is valid UTF-8 is text, served as `text/plain; charset=utf-8`; any other
+bytes are kept as a binary value in R2 (as large values are, whatever
+its size) and served as `application/octet-stream`. Transactions take
+text values only.
 
 **Large values.** A value above 65,536 bytes (up to 25 MiB) is stored in
 R2 and read back through the same routes, with the same versions,

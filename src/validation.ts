@@ -59,10 +59,14 @@ export function validateKey(key: string): void {
   if (key.length === 0) {
     throw new DomainError("invalid_request", "key must not be empty");
   }
-  if (key === "." || key === "..") {
-    // URL normalization turns /kv/. and /kv/.. into other paths, so such a
-    // key could be written in a transaction but never read or deleted.
-    throw new DomainError("invalid_request", `key must not be "${key}"`);
+  if (key.split("/").some((segment) => segment === "." || segment === "..")) {
+    // URL normalization folds "." and ".." path segments (even encoded as
+    // %2e) into other paths, so /kv/a/../b would read or write key "b":
+    // such a key could be written in a transaction but never addressed.
+    throw new DomainError(
+      "invalid_request",
+      'key must not have a "." or ".." segment between slashes',
+    );
   }
   if (utf8ByteLength(key) > MAX_KEY_BYTES) {
     throw new DomainError(

@@ -152,20 +152,17 @@ export async function createClient(
 }
 
 /**
- * Revokes a client. @returns false when there was no such client.
+ * Revokes a client. Idempotent: the key is deleted whether or not this
+ * Worker sees it, since a read here may be served from a cached "absent"
+ * (KV caches misses at the edge), which must not leave the token valid.
  */
 export async function deleteClient(
   env: Cloudflare.Env,
   rawName: unknown,
-): Promise<boolean> {
+): Promise<void> {
   const name = validateName(rawName);
-  const key = `${KV_PREFIX}${name}`;
-  if ((await env.CONFIG.get(key)) === null) {
-    return false;
-  }
-  await env.CONFIG.delete(key);
+  await env.CONFIG.delete(`${KV_PREFIX}${name}`);
   cache.delete(name);
-  return true;
 }
 
 /** Lists every client, by name. */

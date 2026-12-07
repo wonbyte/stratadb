@@ -203,13 +203,18 @@ describe("/kv/<key>", () => {
     await response.body?.cancel();
   });
 
-  it("rejects a body that is not valid UTF-8 with 400", async () => {
-    const response = await call(kvPath(unique("binary")), {
+  it("keeps a body that is not valid UTF-8 as bytes", async () => {
+    const key = kvPath(unique("binary"));
+    const response = await call(key, {
       method: "PUT",
       body: new Uint8Array([0xff, 0xfe, 0xfd]),
     });
-    expect(response.status).toBe(400);
-    expect((await errorOf(response)).reason).toContain("UTF-8");
+    expect(response.status).toBe(201);
+    await response.body?.cancel();
+    const read = await call(key);
+    expect(new Uint8Array(await read.arrayBuffer())).toEqual(
+      new Uint8Array([0xff, 0xfe, 0xfd]),
+    );
   });
 
   it("applies concurrent writes to different keys independently", async () => {
@@ -252,16 +257,31 @@ describe("review fixes for /kv", () => {
     expect((await errorOf(response)).error).toBe("invalid_request");
   });
 
-  it('refuses the keys "." and ".." in a transaction', async () => {
+  it('refuses keys with a "." or ".." segment in a transaction', async () => {
+    for (const key of ["..", ".", "users/../admin", "tmp/./x", "a/.."]) {
+      const response = await call("/transactions/commit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": unique("dots"),
+        },
+        body: JSON.stringify({ writes: [{ key, value: "x" }] }),
+      });
+      expect(response.status, key).toBe(400);
+      expect((await errorOf(response)).error).toBe("invalid_request");
+    }
+    // Dots inside a segment are fine.
     const response = await call("/transactions/commit", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "idempotency-key": unique("dots"),
       },
-      body: JSON.stringify({ writes: [{ key: "..", value: "x" }] }),
+      body: JSON.stringify({
+        writes: [{ key: `a/..b/${unique("c")}.`, value: "x" }],
+      }),
     });
-    expect(response.status).toBe(400);
-    expect((await errorOf(response)).error).toBe("invalid_request");
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
   });
 });

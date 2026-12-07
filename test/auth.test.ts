@@ -267,8 +267,9 @@ describe("per-client tokens", () => {
     const after = await withAuthorization("/", `Bearer ${token}`);
     expect(after.status).toBe(401);
     await after.body?.cancel();
+    // Revoking is idempotent.
     const twice = await call(`/admin/clients/${name}`, { method: "DELETE" });
-    expect(twice.status).toBe(404);
+    expect(twice.status).toBe(204);
     await twice.body?.cancel();
   });
 

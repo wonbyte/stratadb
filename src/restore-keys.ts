@@ -28,7 +28,13 @@
 import { DomainError } from "./errors";
 import { readJsonObject, type RequestContext } from "./http";
 import type { KvItem, KvScanPage } from "./kv";
-import { blobSize, discardBlob, readBlob, uploadBlob } from "./large-values";
+import {
+  BINARY_TYPE,
+  blobSize,
+  discardBlob,
+  readBlob,
+  uploadBlob,
+} from "./large-values";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { withRetry } from "./retry";
 import type { Result } from "./errors";
@@ -263,12 +269,14 @@ async function writeKey(
   now: number,
 ): Promise<void> {
   const blob = item.blob ?? null;
+  const object = blob === null ? null : await readBlob(ctx.env.BACKUPS, blob);
   const uploaded =
-    blob === null
+    object === null
       ? null
       : await uploadBlob(
           ctx.env.BACKUPS,
-          await (await readBlob(ctx.env.BACKUPS, blob)).arrayBuffer(),
+          await object.arrayBuffer(),
+          object.httpMetadata?.contentType === BINARY_TYPE,
         );
   if (
     uploaded !== null &&

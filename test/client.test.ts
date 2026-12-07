@@ -55,6 +55,17 @@ describe("client: key-value", () => {
     await db.kv.delete(key);
   });
 
+  it("addresses keys with slashes, encoded slashes and dots exactly", async () => {
+    const db = client();
+    const base = unique("client-path");
+    for (const key of [`${base}/a/b`, `${base}%2Fx`, `${base}/..x/.y`]) {
+      await db.kv.put(key, key);
+      expect((await db.kv.get(key))?.value).toBe(key);
+      await db.kv.delete(key);
+      expect(await db.kv.get(key)).toBeNull();
+    }
+  });
+
   it("round-trips bytes and JSON, and expiring keys", async () => {
     const db = client();
     const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]);
