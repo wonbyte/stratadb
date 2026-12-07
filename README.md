@@ -237,11 +237,12 @@ The [API reference](docs/api.md) has every route, header and limit.
 ## Using it from your app
 
 stratadb is plain HTTP, so any language works. From TypeScript or
-JavaScript, use the [client](client/README.md): one dependency-free file
-with typed calls and retries that never apply a write twice.
+JavaScript, use the [client](client/README.md) (`@wonbyte/stratadb-client`
+on GitHub Packages): typed calls, no dependencies, and retries that never
+apply a write twice.
 
 ```ts
-import { Strata } from "stratadb-client";
+import { Strata } from "@wonbyte/stratadb-client";
 
 const db = new Strata({ url: STRATADB_URL, token: STRATADB_TOKEN });
 const { version } = await db.kv.putJson(`cart:${userId}`, cart);

@@ -1,4 +1,4 @@
-# stratadb-client
+# @wonbyte/stratadb-client
 
 A typed client for [stratadb](../README.md): key-value, transactions and
 the ledger, with retries that never apply a write twice.
@@ -15,13 +15,29 @@ the ledger, with retries that never apply a write twice.
 
 ## Install
 
-Copy `src/index.ts` into your app, or build it (`npm run build` here
-emits `dist/` with type declarations) and depend on this folder.
+It is published to GitHub Packages. Point the `@wonbyte` scope there in
+your app's `.npmrc`, with a token that can read packages (a classic
+personal access token with `read:packages`, or `GITHUB_TOKEN` in a
+GitHub Actions workflow of a repository that has been given access):
+
+```ini
+@wonbyte:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${NPM_TOKEN}
+```
+
+```bash
+npm install @wonbyte/stratadb-client
+```
+
+Or copy `src/index.ts` into your app: it has no dependencies.
+
+To release a new version, bump `version` in `package.json` and push to
+main; the Client workflow publishes it.
 
 ## Use
 
 ```ts
-import { Strata, StrataError } from "stratadb-client";
+import { Strata, StrataError } from "@wonbyte/stratadb-client";
 
 const db = new Strata({
   url: "https://db.example.com",

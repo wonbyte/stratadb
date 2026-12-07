@@ -1,10 +1,9 @@
 {
-  "name": "stratadb-client",
+  "name": "@wonbyte/stratadb-client",
   "version": "0.1.0",
   "description": "A typed client for stratadb: key-value, transactions and ledger, with safe retries",
   "type": "module",
   "license": "UNLICENSED",
-  "private": true,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -18,5 +17,13 @@
   "scripts": {
     "build": "tsc -p ."
   },
-  "sideEffects": false
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wonbyte/stratadb.git",
+    "directory": "client"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  }
 }

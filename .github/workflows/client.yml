@@ -1,0 +1,63 @@
+# Publishes the TypeScript client (client/) to GitHub Packages as
+# @wonbyte/stratadb-client, when a push to main changes it and its
+# version is not published yet. Bump "version" in client/package.json to
+# release; a push that leaves it alone publishes nothing.
+#
+# Apps install it with an .npmrc holding
+#   @wonbyte:registry=https://npm.pkg.github.com
+#   //npm.pkg.github.com/:_authToken=<a token with read:packages>
+# (see client/README.md).
+
+name: Client
+
+on:
+  push:
+    branches: [main]
+    paths: [client/**, .github/workflows/client.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    # Publishing needs write access to this repository's packages, and
+    # nothing more.
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner image ships no Node.js. registry-url writes an .npmrc
+      # that authenticates to GitHub Packages with NODE_AUTH_TOKEN.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          registry-url: https://npm.pkg.github.com
+          scope: "@wonbyte"
+
+      - run: npm ci
+
+      # The client's own tests run in the main suite (test/client.test.ts),
+      # which a push to main has already passed through deploy.yml's gate;
+      # here it is type-checked and built.
+      - run: npx tsc -p client
+
+      - name: Publish unless this version is out already
+        working-directory: client
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already published"
+          else
+            npm publish
+          fi
