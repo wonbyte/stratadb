@@ -105,8 +105,8 @@ curl -i -X PUT "$URL/kv/user:42" -H "Authorization: Bearer $TOKEN" -d 'Ada'
 curl "$URL/kv/user:42" -H "Authorization: Bearer $TOKEN"
 # Ada
 
-curl -X DELETE "$URL/kv/user:42" -H "Authorization: Bearer $TOKEN"
-# 204 No Content
+curl -X DELETE "$URL/kv/greeting" -H "Authorization: Bearer $TOKEN"
+# (no output: 204 No Content, the key is gone)
 ```
 
 Keys can be up to 512 bytes and may contain slashes, so
@@ -122,7 +122,8 @@ can re-read and try again.
 ```bash
 curl -i -X PUT "$URL/kv/user:42" -H "Authorization: Bearer $TOKEN" \
   -H 'If-Match: "1"' -d 'Ada Lovelace'
-# 200 OK the first time. The same request again: 412 Precondition Failed.
+# HTTP/1.1 200 OK, etag: "2". The same request again: 412 Precondition Failed,
+# because user:42 is no longer at version 1.
 ```
 
 `If-None-Match: *` does the opposite: it creates a key only if it doesn't
@@ -183,6 +184,7 @@ acceptable, ask for it and skip the trip to the shard entirely:
 
 ```bash
 curl "$URL/kv/user:42" -H "Authorization: Bearer $TOKEN" -H 'Cache-Control: max-stale=10'
+# Ada Lovelace, or for up to 10 seconds after the update, the previous "Ada"
 ```
 
 The `x-stratadb-cache` header tells you how a read was served (`hit`,
@@ -196,8 +198,12 @@ Keys that share a hash tag can be listed by prefix, in order, a page at a
 time:
 
 ```bash
+curl -X PUT "$URL/kv/%7Brepo:42%7D:collab:ada"  -H "Authorization: Bearer $TOKEN" -d 'admin'
+curl -X PUT "$URL/kv/%7Brepo:42%7D:collab:alan" -H "Authorization: Bearer $TOKEN" -d 'read'
+
 curl "$URL/kv?prefix=%7Brepo:42%7D:collab:&limit=50" -H "Authorization: Bearer $TOKEN"
-# {"slot":161,"snapshot":12,"items":[{"key":"{repo:42}:collab:ada","value":"admin","version":9}, ...],"next":null}
+# {"slot":161,"snapshot":2,"items":[{"key":"{repo:42}:collab:ada","version":1,"value":"admin"},
+#   {"key":"{repo:42}:collab:alan","version":2,"value":"read"}],"next":null}
 ```
 
 So instead of one big value holding a list, store one key per item and

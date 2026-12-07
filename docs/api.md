@@ -21,7 +21,7 @@ CORS headers.
 
 Every `GET` route also answers `HEAD`, with the same status and headers
 and no body. `GET /health` answers `{ "status": "ok", "version": "<id>" }`,
-the id of the Worker version that served it (`null` locally).
+the id of the Worker version that served it.
 
 Errors are listed, with whether to retry, under [Errors](#errors).
 
@@ -260,7 +260,7 @@ the retry reports what happened.
 `POST /admin/clients` takes `{ "name", "scope"? }` (a name of 1 to 32
 lowercase letters, digits and `-`; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
-`{ "name", "token", "createdAt", "scope" }`. `GET /admin/clients` lists
+`{ "name", "token", "scope" }`. `GET /admin/clients` lists
 names, creation times and scopes. Put [Cloudflare
 Access](https://developers.cloudflare.com/cloudflare-one/applications/)
 in front of `/admin` if you can: then a leaked admin token alone is not
