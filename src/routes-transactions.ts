@@ -221,9 +221,17 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
   const outcome = await callOwner(ctx.env, [routingKey], (shard) =>
     shard.commitKeys(commit, ctx.requestId),
   );
+  // The same shape as a multi-slot commit's, plus `snapshot`: every
+  // written key's new version is the slot's commit sequence.
   return jsonResponse(
     200,
-    { snapshot: outcome.snapshot },
+    {
+      snapshot: outcome.snapshot,
+      snapshots: { [String(slotOf(routingKey))]: outcome.snapshot },
+      versions: Object.fromEntries(
+        commit.writes.map((write) => [write.key, outcome.snapshot]),
+      ),
+    },
     outcome.replayed ? { [REPLAYED_HEADER]: "true" } : {},
   );
 }

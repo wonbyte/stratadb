@@ -4,14 +4,18 @@ A typed client for [stratadb](../README.md): key-value, transactions and
 the ledger, with retries that never apply a write twice.
 
 - **One file, no dependencies.** Plain `fetch`, so it runs in Workers,
-  browsers, Node 18+, Deno and Bun.
+  Node 20+, Deno and Bun. Server-side only: a token in a browser is a
+  token for everyone, and stratadb sends no CORS headers.
 - **Safe retries.** Every write carries an idempotency key (yours, or a
   fresh one per call). After a `503`, a `429`, a dropped connection or an
   attempt that took too long, the client waits (full-jitter backoff, at least the server's `Retry-After`)
   and sends the same request again with the same key, so the write is
   applied at most once and the retry reports what happened.
 - **Typed errors.** Anything else throws a `StrataError` carrying the
-  status, the machine-readable `code`, the `reason` and the `requestId`.
+  status, the machine-readable `code`, the `reason` and the `requestId`,
+  including a request that got no answer (status 0, code `network` or
+  `timeout`).
+- **Cancellable.** Every key-value and transaction call takes a `signal`.
 
 ## Install
 
@@ -60,6 +64,7 @@ await db.kv.put("lock:job-7", "me", { ifAbsent: true, ttlSeconds: 30 });
 
 await db.kv.putJson("profile:42", profile);
 const profile = await db.kv.getJson<Profile>("profile:42");
+await db.kv.put("avatar:42", pngBytes); // not UTF-8: kept as bytes
 const bytes = await db.kv.getBytes("avatar:42"); // up to 25 MiB
 
 await db.kv.delete("cart:42");
@@ -67,8 +72,11 @@ await db.kv.delete("cart:42");
 // Every key under a hash tag, at one snapshot, page by page.
 for await (const item of db.kv.listAll("{user:42}:")) console.log(item.key);
 
-// Up to 100 keys from anywhere, in one request.
+// Keys from anywhere: 100 a request, larger lists split for you.
 const { items } = await db.kv.getMany(["a", "b", "c"]);
+
+// Give up on a slow call.
+await db.kv.get("a", { signal: AbortSignal.timeout(2_000) });
 ```
 
 ### Transactions
@@ -119,9 +127,12 @@ try {
 }
 ```
 
-A `StrataError` with `outcomeUnknown` true (a `503` that outlasted the
-retries) means the write may or may not have been applied: send it again
-with the same `idempotencyKey` to find out.
+A `StrataError` with `outcomeUnknown` true (no answer, or a `503`
+"unavailable", that outlasted the retries) means the write may or may
+not have been applied: send it again with the same `idempotencyKey` to
+find out. Any other error means it was not applied. `code` is typed as
+`StrataErrorCode`; the full list is in
+[docs/api.md](../docs/api.md#errors). `LIMITS` exports the API's limits.
 
 ## Options
 

@@ -1,7 +1,8 @@
 /**
  * A typed client for stratadb.
  *
- * Works anywhere `fetch` does: Workers, browsers, Node 18+, Deno, Bun.
+ * Works anywhere `fetch` does on a server: Workers, Node 20+, Deno, Bun.
+ * Not in browsers: a token shipped to a browser is a token for everyone.
  * From a Worker on the same account, pass the service binding as
  * `binding` and calls skip the internet.
  *
@@ -45,14 +46,69 @@ export interface StrataOptions {
   readonly maxRetryAfterMs?: number;
 }
 
+/** stratadb's limits, as its API enforces them. */
+export const LIMITS = {
+  /** Bytes of UTF-8 in a key. */
+  keyBytes: 512,
+  /** Bytes a value may have and still be read inline (in listings too). */
+  inlineValueBytes: 65_536,
+  /** Bytes of a value at most (larger than inline: stored in R2). */
+  valueBytes: 25 * 1024 * 1024,
+  /** Keys one batch read takes; `getMany` splits larger ones. */
+  batchKeys: 100,
+  /** Items in one listing page. */
+  listItems: 1_000,
+  /** Keys a transaction may read, and write. */
+  transactionReads: 64,
+  transactionWrites: 16,
+} as const;
+
+/**
+ * Error codes stratadb answers with, plus the client's own two for a
+ * request that got no answer: "network" and "timeout".
+ */
+export type StrataErrorCode =
+  | "invalid_request"
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "method_not_allowed"
+  | "payload_too_large"
+  | "account_not_found"
+  | "account_conflict"
+  | "insufficient_funds"
+  | "balance_limit_exceeded"
+  | "idempotency_conflict"
+  | "precondition_failed"
+  | "transaction_conflict"
+  | "key_locked"
+  | "keys_not_colocated"
+  | "snapshot_expired"
+  | "transfer_in_progress"
+  | "rate_limited"
+  | "read_only"
+  | "overloaded"
+  | "unavailable"
+  | "internal"
+  | "network"
+  | "timeout"
+  // Any other code a newer server may send.
+  | (string & {});
+
+/** Codes after which a write may or may not have been applied. */
+const OUTCOME_UNKNOWN = new Set(["unavailable", "network", "timeout"]);
+
 /** An error stratadb answered with (or the last one, after retries). */
 export class StrataError extends Error {
   override readonly name = "StrataError";
   constructor(
     /** The HTTP status. */
     readonly status: number,
-    /** The `error` field: "precondition_failed", "transaction_conflict"... */
-    readonly code: string,
+    /**
+     * The `error` field: "precondition_failed", "transaction_conflict"...;
+     * "network" or "timeout" (with status 0) when no answer came.
+     */
+    readonly code: StrataErrorCode,
     /** The human-readable `reason`. */
     readonly reason: string,
     readonly requestId: string | null,
@@ -63,11 +119,16 @@ export class StrataError extends Error {
   }
 
   /**
-   * True when a write's outcome is unknown (a 503): it may or may not have
-   * been applied. Send it again with the same idempotency key to find out.
+   * True when a write's outcome is unknown: no answer came, or stratadb
+   * answered "unavailable". It may or may not have been applied: send it
+   * again with the same idempotency key to find out. Other refusals (a
+   * 503 "read_only", say) were not applied.
    */
   get outcomeUnknown(): boolean {
-    return this.status === 503;
+    return (
+      OUTCOME_UNKNOWN.has(this.code) ||
+      (this.status === 503 && this.code === "http_error")
+    );
   }
 }
 
@@ -88,7 +149,16 @@ export interface KvBytes extends Omit<KvValue, "value"> {
   readonly value: Uint8Array;
 }
 
-export interface GetOptions {
+/** Options every call takes. */
+export interface CallOptions {
+  /**
+   * Cancels the call: no further attempt is made, and the call throws the
+   * signal's reason. A write already sent may still have been applied.
+   */
+  readonly signal?: AbortSignal;
+}
+
+export interface GetOptions extends CallOptions {
   /** Read as of this slot snapshot (kept for five minutes). */
   readonly snapshot?: number;
   /** Accept an answer from the edge cache up to this many seconds old. */
@@ -97,7 +167,7 @@ export interface GetOptions {
   readonly minSnapshot?: number;
 }
 
-export interface PutOptions {
+export interface PutOptions extends CallOptions {
   /** Write only if the key is still at this version (else 412). */
   readonly ifVersion?: number;
   /** Create only: fail with 412 if the key exists. */
@@ -117,7 +187,7 @@ export interface PutResult {
   readonly replayed: boolean;
 }
 
-export interface DeleteOptions {
+export interface DeleteOptions extends CallOptions {
   readonly ifVersion?: number;
   readonly idempotencyKey?: string;
 }
@@ -134,7 +204,7 @@ export interface KvItem {
   readonly expiresAt?: number;
 }
 
-export interface ListOptions {
+export interface ListOptions extends CallOptions {
   /** Start after this key (the previous page's `next`). */
   readonly after?: string;
   /** Items per page, 1 to 1,000. Default 100. */
@@ -181,7 +251,7 @@ export interface CommitResult {
   readonly snapshot: number | null;
   /** Each written slot's new snapshot, for a commit across slots. */
   readonly snapshots: Readonly<Record<string, number>>;
-  /** Each written key's new version (multi-slot commits). */
+  /** Each written key's new version. */
   readonly versions: Readonly<Record<string, number>>;
   readonly replayed: boolean;
 }
@@ -242,6 +312,7 @@ interface Send {
   readonly json?: unknown;
   /** Statuses returned to the caller instead of thrown. */
   readonly accept?: readonly number[];
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** The stratadb client. */
@@ -267,7 +338,10 @@ export class Strata {
   async health(): Promise<boolean> {
     try {
       const response = await this.#fetch(
-        this.#build({ method: "GET", path: "/health" }),
+        this.#build(
+          { method: "GET", path: "/health" },
+          AbortSignal.timeout(this.#options.timeoutMs ?? 10_000),
+        ),
       );
       await response.body?.cancel();
       return response.ok;
@@ -280,12 +354,16 @@ export class Strata {
   async send(request: Send): Promise<Response> {
     const retries = this.#options.retries ?? 3;
     for (let attempt = 0; ; attempt++) {
+      request.signal?.throwIfAborted();
       let response: Response;
       try {
-        response = await this.#fetch(this.#build(request));
+        response = await this.#attempt(request);
       } catch (error) {
+        if (request.signal?.aborted) {
+          throw request.signal.reason;
+        }
         if (attempt >= retries || !transient(error)) {
-          throw error;
+          throw transportError(error);
         }
         await sleep(this.#backoff(attempt, null));
         continue;
@@ -306,7 +384,48 @@ export class Strata {
     }
   }
 
-  #build(request: Send): Request {
+  /**
+   * One attempt. The time limit runs until the response's headers arrive,
+   * not through its body, so a large value is not cut off mid-transfer;
+   * the caller's signal still cancels the body.
+   */
+  async #attempt(request: Send): Promise<Response> {
+    const controller = new AbortController();
+    const timeoutMs = this.#options.timeoutMs ?? 10_000;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(
+            () =>
+              controller.abort(
+                new DOMException("the attempt timed out", "TimeoutError"),
+              ),
+            timeoutMs,
+          )
+        : undefined;
+    const caller = request.signal;
+    if (caller !== undefined) {
+      if (caller.aborted) {
+        controller.abort(caller.reason);
+      } else {
+        caller.addEventListener(
+          "abort",
+          () => controller.abort(caller.reason),
+          {
+            once: true,
+          },
+        );
+      }
+    }
+    try {
+      return await this.#fetch(this.#build(request, controller.signal));
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  #build(request: Send, signal: AbortSignal): Request {
     const url = new URL(`${this.#origin}${request.path}`);
     for (const [name, value] of Object.entries(request.query ?? {})) {
       if (value !== undefined) {
@@ -329,13 +448,7 @@ export class Strata {
       headers.set("content-type", "application/json");
       body = JSON.stringify(request.json);
     }
-    const timeoutMs = this.#options.timeoutMs ?? 10_000;
-    return new Request(url, {
-      method: request.method,
-      headers,
-      body,
-      ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
-    });
+    return new Request(url, { method: request.method, headers, body, signal });
   }
 
   #fetch(request: Request): Promise<Response> {
@@ -397,7 +510,7 @@ export class KvApi {
   /** Writes a key (text or bytes, up to 25 MiB). */
   async put(
     key: string,
-    value: string | Uint8Array<ArrayBuffer> | ArrayBuffer,
+    value: string | Uint8Array | ArrayBuffer,
     options: PutOptions = {},
   ): Promise<PutResult> {
     const response = await this.client.send({
@@ -415,7 +528,10 @@ export class KvApi {
             ? undefined
             : String(options.ttlSeconds),
       },
-      body: value,
+      // A Uint8Array is a valid body; recent DOM typings narrow it to
+      // ArrayBuffer-backed arrays, which this API need not demand.
+      body: value as BodyInit,
+      signal: options.signal,
     });
     const body = await json<{
       key: string;
@@ -451,6 +567,7 @@ export class KvApi {
             ? undefined
             : `"${options.ifVersion}"`,
       },
+      signal: options.signal,
     });
     await response.body?.cancel();
   }
@@ -470,6 +587,7 @@ export class KvApi {
         snapshot: options.snapshot,
         values: options.values === false ? "false" : undefined,
       },
+      signal: options.signal,
     });
     return json<ListPage>(response);
   }
@@ -494,13 +612,34 @@ export class KvApi {
   }
 
   /** Reads up to 100 keys, from any slots, in one request. */
-  async getMany(keys: readonly string[]): Promise<BatchResult> {
-    const response = await this.client.send({
-      method: "POST",
-      path: "/batch/get",
-      json: { keys },
-    });
-    return json<BatchResult>(response);
+  /**
+   * Reads many keys, from any slots, one snapshot per slot. More than
+   * LIMITS.batchKeys keys are split into several requests, sent together.
+   */
+  async getMany(
+    keys: readonly string[],
+    options: CallOptions = {},
+  ): Promise<BatchResult> {
+    const chunks: (readonly string[])[] = [];
+    for (let start = 0; start < keys.length; start += LIMITS.batchKeys) {
+      chunks.push(keys.slice(start, start + LIMITS.batchKeys));
+    }
+    const results = await Promise.all(
+      chunks.map(async (chunk) =>
+        json<BatchResult>(
+          await this.client.send({
+            method: "POST",
+            path: "/batch/get",
+            json: { keys: chunk },
+            signal: options.signal,
+          }),
+        ),
+      ),
+    );
+    return {
+      items: results.flatMap((result) => result.items),
+      snapshots: Object.assign({}, ...results.map((r) => r.snapshots)),
+    };
   }
 
   async #read(key: string, options: GetOptions): Promise<Response | null> {
@@ -519,6 +658,7 @@ export class KvApi {
             : String(options.minSnapshot),
       },
       accept: [404],
+      signal: options.signal,
     });
     if (response.status === 404) {
       await response.body?.cancel();
@@ -555,7 +695,7 @@ export class TransactionsApi {
    */
   async commit(
     commit: { reads?: readonly TxnRead[]; writes: readonly TxnWrite[] },
-    options: { idempotencyKey?: string } = {},
+    options: { readonly idempotencyKey?: string } & CallOptions = {},
   ): Promise<CommitResult> {
     const response = await this.client.send({
       method: "POST",
@@ -564,6 +704,7 @@ export class TransactionsApi {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
       },
       json: { reads: commit.reads ?? [], writes: commit.writes },
+      signal: options.signal,
     });
     const body = await json<{
       snapshot?: number;
@@ -726,6 +867,19 @@ async function errorOf(response: Response): Promise<StrataError> {
 
 async function json<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
+}
+
+/** A request that got no answer, as a StrataError the caller can test. */
+function transportError(error: unknown): StrataError {
+  const timedOut =
+    error instanceof DOMException && error.name === "TimeoutError";
+  return new StrataError(
+    0,
+    timedOut ? "timeout" : "network",
+    error instanceof Error ? error.message : String(error),
+    null,
+    null,
+  );
 }
 
 /**

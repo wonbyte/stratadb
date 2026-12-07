@@ -113,6 +113,65 @@ describe("client: key-value", () => {
   });
 });
 
+describe("client: more", () => {
+  it("splits a batch read above 100 keys", async () => {
+    const db = client();
+    const tag = `{${unique("client-many")}}`;
+    const keys = Array.from({ length: 150 }, (_, i) => `${tag}:${i}`);
+    await db.kv.put(keys[149] as string, "last");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items).toHaveLength(150);
+    expect(batch.items[149]).toMatchObject({ value: "last" });
+  });
+
+  it("cancels a call with its signal, without another attempt", async () => {
+    let calls = 0;
+    const controller = new AbortController();
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return new Promise((_, reject) =>
+          request.signal.addEventListener("abort", () =>
+            reject(request.signal.reason),
+          ),
+        );
+      },
+    });
+    const pending = db.kv.get("k", { signal: controller.signal });
+    controller.abort(new Error("stop"));
+    await expect(pending).rejects.toThrow("stop");
+    expect(calls).toBe(1);
+  });
+
+  it("reports no answer as a StrataError whose outcome is unknown", async () => {
+    const db = client({
+      retries: 0,
+      fetch: () => Promise.reject(new Error("connection reset")),
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 0, code: "network" });
+    expect((error as StrataError).outcomeUnknown).toBe(true);
+    const readOnly = new StrataError(503, "read_only", "r", null, 1);
+    expect(readOnly.outcomeUnknown).toBe(false);
+  });
+
+  it("names every written key's version, in one slot too", async () => {
+    const db = client();
+    const tag = `{${unique("client-ver")}}`;
+    const result = await db.transactions.commit({
+      writes: [
+        { key: `${tag}:a`, value: "1" },
+        { key: `${tag}:b`, value: "2" },
+      ],
+    });
+    expect(result.versions[`${tag}:a`]).toBe(result.snapshot);
+    expect((await db.kv.get(`${tag}:a`))?.version).toBe(
+      result.versions[`${tag}:a`],
+    );
+  });
+});
+
 describe("client: transactions", () => {
   it("commits across slots and retries an update after a conflict", async () => {
     const db = client();

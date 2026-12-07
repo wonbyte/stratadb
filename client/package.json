@@ -1,6 +1,6 @@
 {
   "name": "@wonbyte/stratadb-client",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A typed client for stratadb: key-value, transactions and ledger, with safe retries",
   "type": "module",
   "license": "UNLICENSED",
@@ -25,5 +25,8 @@
   },
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
