@@ -698,5 +698,3 @@ on afterwards.
 - A batch read or listing is one snapshot per slot, not one snapshot of
   the whole cluster (it never shows part of a multi-slot transaction
   without the rest, though).
-- Promoting a restored copy calls off the old shard's pending deletions
-  of large-value objects, so a few objects nobody refers to can stay in R2.

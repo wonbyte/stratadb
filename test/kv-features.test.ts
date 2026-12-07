@@ -20,6 +20,7 @@ import {
   callJson,
   initialOwner,
   unique,
+  uniqueOnShard as uniqueOn,
   type ErrorBody,
 } from "./helpers";
 
@@ -245,6 +246,59 @@ describe("large values", () => {
     await runDurableObjectAlarm(owner);
     expect(await blobObjects()).toHaveLength(0);
     expect(await (await read(key)).text()).toBe("and again");
+  });
+
+  it("after a promotion, deletes only the objects the new shard does not use", async () => {
+    const source = "shard-0";
+    const kept = uniqueOn("large-kept", source);
+    const gone = uniqueOn("large-gone", source);
+    await (await put(kept, big("restored"))).body?.cancel();
+    await shardStub(source).flushLog();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const time = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // After the restore point: the old shard overwrites the value the
+    // copy will still hold, and writes and drops one the copy never sees.
+    await (await put(kept, "small")).body?.cancel();
+    await (await put(gone, big("never restored"))).body?.cancel();
+    await (await put(gone, "small")).body?.cancel();
+    await age(kept, VERSION_RETENTION_MS + 10_000);
+    await age(gone, VERSION_RETENTION_MS + 10_000);
+    await (await put(kept, "collect")).body?.cancel();
+    await (await put(gone, "collect")).body?.cancel();
+    await shardStub(source).flushLog();
+    expect(await blobObjects()).toHaveLength(2);
+
+    const copy = `${source}-blobs`;
+    const restored = await callJson("POST", `/admin/shards/${copy}/restore`, {
+      from: source,
+      time,
+    });
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    await restored.body?.cancel();
+    const promoted = await call(`/admin/shards/${copy}/promote`, {
+      method: "POST",
+    });
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+
+    const old = shardStub(source);
+    await runInDurableObject(old, async (_i: Shard, state) => {
+      expect(
+        state.storage.sql.exec("SELECT blob FROM blob_trash").toArray(),
+      ).toHaveLength(2);
+      state.storage.sql.exec("UPDATE blob_trash SET delete_after = 0");
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(old);
+    // The copy's value is intact; the one nobody holds is gone.
+    expect(await blobObjects()).toHaveLength(1);
+    expect(await (await read(kept)).text()).toBe(big("restored"));
+    await runInDurableObject(old, (_i: Shard, state) => {
+      expect(
+        state.storage.sql.exec("SELECT blob FROM blob_trash").toArray(),
+      ).toHaveLength(0);
+    });
   });
 
   it("refuses a value above the large-value limit", async () => {

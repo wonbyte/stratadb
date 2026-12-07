@@ -1102,7 +1102,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         const sequences: Record<number, number> = {};
         for (const source of promotion.sources) {
           const fenced = await this.callShard(source.shard, (shard) =>
-            shard.fenceForPromotion(source.slots, promotion.version),
+            shard.fenceForPromotion(
+              source.slots,
+              promotion.version,
+              promotion.copies.map((copy) => copy.shard),
+            ),
           );
           for (const [slot, seq] of Object.entries(fenced)) {
             const key = Number(slot);

@@ -288,6 +288,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
       ]),
     ],
   },
+  {
+    version: 16,
+    name: "the shards a promotion handed this shard's large values to",
+    statements: [
+      // Not logged: it says where this shard's slots went, which is not
+      // data a restore of this shard should bring back.
+      "CREATE TABLE blob_heirs (shard TEXT PRIMARY KEY) WITHOUT ROWID",
+    ],
+  },
 ];
 
 /**
@@ -363,6 +372,8 @@ const IN_DOUBT_RETRY_DELAY_MS = 10_000;
 const EXPIRY_SLOTS_PER_ALARM = 16;
 /** R2 objects of large values one alarm run deletes (one batch call). */
 const BLOB_DELETES_PER_ALARM = 500;
+/** Promotions of promoted copies followed when asking who needs a value. */
+const MAX_BLOB_HEIR_DEPTH = 4;
 
 /** Holds looked into per alarm run, to bound the work of one run. */
 const IN_DOUBT_BATCH_SIZE = 50;
@@ -1043,6 +1054,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   fenceForPromotion(
     slots: readonly number[],
     mapVersion: number,
+    heirs: readonly string[] = [],
   ): Result<Record<number, number>> {
     return capture(() =>
       this.write(() => {
@@ -1050,14 +1062,61 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           requireNoParts(this.sql, slot);
         }
         fenceSlots(this.sql, slots, mapVersion);
-        // The copy taking over may still refer to large values this shard
-        // collected after the restore point; their deletion is called off.
-        // (A few objects no one needs may stay behind: storage, never a
-        // missing value.)
-        this.sql.exec("DELETE FROM blob_trash");
+        // The copies taking over may still refer to large values this
+        // shard collected after their restore point. Each deletion still
+        // happens on schedule, but only once no heir refers to the value
+        // (see sweepExpired).
+        for (const heir of heirs) {
+          this.sql.exec(
+            "INSERT INTO blob_heirs (shard) VALUES (?) ON CONFLICT DO NOTHING",
+            heir,
+          );
+        }
         return slotSequences(this.sql);
       }),
     );
+  }
+
+  /**
+   * Which of these large values this shard still needs: referenced by a
+   * version it keeps, waiting out its own grace period, or needed by a
+   * shard it handed its slots to in a promotion (asked in turn, `depth`
+   * hops at most).
+   */
+  async blobsInUse(
+    blobs: readonly string[],
+    depth = MAX_BLOB_HEIR_DEPTH,
+  ): Promise<string[]> {
+    const used = new Set(
+      blobs.filter(
+        (blob) =>
+          this.sql
+            .exec(
+              `SELECT 1 FROM kv_versions WHERE blob = ?
+               UNION ALL SELECT 1 FROM blob_trash WHERE blob = ? LIMIT 1`,
+              blob,
+              blob,
+            )
+            .toArray().length > 0,
+      ),
+    );
+    const rest = blobs.filter((blob) => !used.has(blob));
+    if (rest.length > 0 && depth > 0) {
+      for (const heir of this.blobHeirs()) {
+        const theirs: string[] = await withRetry(() =>
+          this.env.SHARD.getByName(heir).blobsInUse(rest, depth - 1),
+        );
+        theirs.forEach((blob) => used.add(blob));
+      }
+    }
+    return [...used];
+  }
+
+  private blobHeirs(): string[] {
+    return this.sql
+      .exec<{ shard: string }>("SELECT shard FROM blob_heirs")
+      .toArray()
+      .map((row) => row.shard);
   }
 
   /** Old shard, once the copy serves: delete the rows of a slot it gave up. */
@@ -1706,7 +1765,19 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       .toArray()
       .map((row) => row.blob);
     if (due.length > 0) {
-      await this.env.BACKUPS.delete(due.map(blobObjectKey));
+      // A promotion handed this shard's slots on: a value an heir still
+      // refers to is the heir's now (its own collection deletes it).
+      const kept = new Set<string>();
+      for (const heir of this.blobHeirs()) {
+        const theirs: string[] = await withRetry(() =>
+          this.env.SHARD.getByName(heir).blobsInUse(due),
+        );
+        theirs.forEach((blob) => kept.add(blob));
+      }
+      const doomed = due.filter((blob) => !kept.has(blob));
+      if (doomed.length > 0) {
+        await this.env.BACKUPS.delete(doomed.map(blobObjectKey));
+      }
       for (const blob of due) {
         this.sql.exec("DELETE FROM blob_trash WHERE blob = ?", blob);
       }

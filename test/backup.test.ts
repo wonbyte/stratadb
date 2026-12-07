@@ -197,6 +197,7 @@ describe("change capture", () => {
           "snapshot_progress",
           // R2 objects of large values waiting to be deleted (kv.ts).
           "blob_trash",
+          "blob_heirs",
         ]);
         const tables = sql
           .exec<{
