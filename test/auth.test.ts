@@ -288,10 +288,170 @@ describe("per-client tokens", () => {
     const request = new Request("https://stratadb.test/", {
       headers: { authorization: `Bearer ${token}` },
     });
-    expect(await requireBearerToken(request, env, "api", "r")).toBe(name);
+    expect(await requireBearerToken(request, env, "api", "r")).toMatchObject({
+      client: name,
+      scope: { keys: null, ledger: "write" },
+    });
     const shared = new Request("https://stratadb.test/", {
       headers: { authorization: `Bearer ${TOKEN}` },
     });
-    expect(await requireBearerToken(shared, env, "api", "r")).toBe("default");
+    expect(await requireBearerToken(shared, env, "api", "r")).toMatchObject({
+      client: "default",
+      scope: { keys: null, ledger: "system" },
+    });
+  });
+});
+
+describe("client scopes", () => {
+  async function scoped(scope: unknown): Promise<string> {
+    const name = unique("scoped").toLowerCase().slice(0, 32);
+    const response = await callJson("POST", "/admin/clients", { name, scope });
+    expect(response.status, await response.clone().text()).toBe(201);
+    return (await response.json<{ token: string }>()).token;
+  }
+
+  function as(
+    token: string,
+    path: string,
+    init: RequestInit = {},
+  ): Promise<Response> {
+    return callAnonymous(path, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        ...(init.headers as Record<string, string> | undefined),
+      },
+    });
+  }
+
+  async function status(response: Promise<Response>): Promise<number> {
+    const answered = await response;
+    await answered.body?.cancel();
+    return answered.status;
+  }
+
+  it("keeps a client inside its key prefixes, on every key route", async () => {
+    const tag = unique("app").toLowerCase();
+    const token = await scoped({ keys: [`{${tag}}:`], ledger: "none" });
+    const mine = `{${tag}}:a`;
+    const theirs = `{${unique("other")}}:a`;
+    expect(
+      await status(as(token, `/kv/${mine}`, { method: "PUT", body: "1" })),
+    ).toBe(201);
+    expect(await status(as(token, `/kv/${mine}`))).toBe(200);
+    for (const [path, init] of [
+      [`/kv/${encodeURIComponent(theirs)}`, {}],
+      [`/kv/${encodeURIComponent(theirs)}`, { method: "PUT", body: "x" }],
+      [`/kv/${encodeURIComponent(theirs)}`, { method: "DELETE" }],
+      [`/kv?prefix=${encodeURIComponent(`{${tag}`)}`, {}],
+      [
+        "/batch/get",
+        { method: "POST", body: JSON.stringify({ keys: [mine, theirs] }) },
+      ],
+      [
+        "/transactions/commit",
+        {
+          method: "POST",
+          headers: { "idempotency-key": unique("i") },
+          body: JSON.stringify({ writes: [{ key: theirs, value: "x" }] }),
+        },
+      ],
+      [
+        "/transactions/read",
+        { method: "POST", body: JSON.stringify({ keys: [theirs] }) },
+      ],
+    ] as [string, RequestInit][]) {
+      const response = await as(token, path, init);
+      expect(response.status, `${init.method ?? "GET"} ${path}`).toBe(403);
+      expect((await response.json<ErrorBody>()).error).toBe("forbidden");
+    }
+    expect(
+      await status(as(token, `/kv?prefix=${encodeURIComponent(`{${tag}}:`)}`)),
+    ).toBe(200);
+    // Ledger access "none".
+    expect(await status(as(token, `/ledger/accounts/${unique("acct")}`))).toBe(
+      403,
+    );
+  });
+
+  it("lets only the default token and system clients open system accounts", async () => {
+    const plain = await scoped(undefined);
+    const reader = await scoped({ ledger: "read" });
+    const minter = await scoped({ ledger: "system" });
+    const body = JSON.stringify({ kind: "system" });
+    expect(
+      await status(
+        as(plain, `/ledger/accounts/${unique("mint")}`, {
+          method: "PUT",
+          body,
+        }),
+      ),
+    ).toBe(403);
+    expect(
+      await status(
+        as(plain, `/ledger/accounts/${unique("user")}`, {
+          method: "PUT",
+          body: "{}",
+        }),
+      ),
+    ).toBe(201);
+    expect(
+      await status(
+        as(reader, `/ledger/accounts/${unique("user")}`, {
+          method: "PUT",
+          body: "{}",
+        }),
+      ),
+    ).toBe(403);
+    expect(await status(as(reader, `/ledger/accounts/${unique("none")}`))).toBe(
+      404,
+    );
+    expect(
+      await status(
+        as(minter, `/ledger/accounts/${unique("mint")}`, {
+          method: "PUT",
+          body,
+        }),
+      ),
+    ).toBe(201);
+    expect(
+      await status(
+        call(`/ledger/accounts/${unique("mint")}`, { method: "PUT", body }),
+      ),
+    ).toBe(201);
+  });
+
+  it("validates a scope and lists it", async () => {
+    for (const scope of [
+      "all",
+      { keys: [] },
+      { keys: [""] },
+      { ledger: "everything" },
+      { keys: null, extra: true },
+    ]) {
+      const response = await callJson("POST", "/admin/clients", {
+        name: unique("bad").toLowerCase().slice(0, 32),
+        scope,
+      });
+      expect(response.status, JSON.stringify(scope)).toBe(400);
+      await response.body?.cancel();
+    }
+    const name = unique("listed").toLowerCase().slice(0, 32);
+    const created = await callJson("POST", "/admin/clients", {
+      name,
+      scope: { keys: ["{a}:"], ledger: "read" },
+    });
+    expect(created.status).toBe(201);
+    await created.body?.cancel();
+    const listed = await (
+      await call("/admin/clients")
+    ).json<{
+      clients: { name: string; scope: unknown }[];
+    }>();
+    expect(listed.clients.find((c) => c.name === name)?.scope).toEqual({
+      keys: ["{a}:"],
+      ledger: "read",
+    });
   });
 });

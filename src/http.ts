@@ -3,6 +3,7 @@
  * single place where errors become HTTP responses, and bounded body readers.
  */
 
+import type { ClientScope } from "./clients";
 import { DomainError, type ErrorCode } from "./errors";
 import { errorFields, log } from "./log";
 import { OverloadedError, RetriesExhaustedError } from "./retry";
@@ -22,6 +23,8 @@ export interface RequestContext {
    * authentication and for /health.
    */
   client: string;
+  /** What the token may touch (clients.ts); nothing before authentication. */
+  scope: ClientScope;
 }
 
 /** A function that answers one route. */
@@ -46,6 +49,7 @@ const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   invalid_request: 400,
   unauthorized: 401,
+  forbidden: 403,
   not_found: 404,
   method_not_allowed: 405,
   payload_too_large: 413,

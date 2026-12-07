@@ -17,6 +17,7 @@
  * see its own write.
  */
 
+import { requireKeys, requirePrefix } from "./scope";
 import { loadConfig } from "./config";
 import { DomainError } from "./errors";
 import {
@@ -396,6 +397,7 @@ async function listKeys(ctx: RequestContext): Promise<Response> {
   if (prefix === null) {
     throw new DomainError("invalid_request", "a prefix parameter is required");
   }
+  requirePrefix(ctx, prefix);
   const slot = prefixSlot(prefix);
   const limit =
     optionalInteger(params.get("limit"), "limit") ?? DEFAULT_LIST_LIMIT;
@@ -470,6 +472,7 @@ export function handleKv(
   key: string,
 ): Promise<Response> | Response {
   validateKey(key);
+  requireKeys(ctx, [key]);
   return dispatch(ctx, {
     GET: () => getValue(ctx, key),
     PUT: () => putValue(ctx, key),

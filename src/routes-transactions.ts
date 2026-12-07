@@ -16,6 +16,7 @@
  * than a commit within one slot but just as atomic and serializable.
  */
 
+import { requireKeys } from "./scope";
 import { coordinatorFor } from "./coordinator";
 import { sha256Hex } from "./digest";
 import { DomainError, unwrap, type Result } from "./errors";
@@ -152,6 +153,7 @@ async function postRead(ctx: RequestContext): Promise<Response> {
   if (snapshot !== null && typeof snapshot !== "number") {
     throw invalid("snapshot must be a number");
   }
+  requireKeys(ctx, keys);
   // Checked here as well as in the shard: it decides where to route.
   commonSlot(keys);
   const [routingKey] = keys as [string, ...string[]];
@@ -210,6 +212,7 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
     ...commit.reads.map((read) => read.key),
   ];
   keys.forEach(validateKey);
+  requireKeys(ctx, keys);
   if (new Set(keys.map(slotOf)).size > 1) {
     return postMultiSlotCommit(ctx, commit);
   }

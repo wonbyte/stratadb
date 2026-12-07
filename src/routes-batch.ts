@@ -11,6 +11,7 @@
  * bytes: read those one at a time with GET /kv/<key>.
  */
 
+import { requireKeys } from "./scope";
 import { DomainError } from "./errors";
 import {
   dispatch,
@@ -87,6 +88,7 @@ async function batchGet(ctx: RequestContext): Promise<Response> {
     );
   }
   keys.forEach(validateKey);
+  requireKeys(ctx, keys);
   const unique = [...new Set(keys)];
   const groups = await groupByOwner(ctx.env, unique);
   const views = (

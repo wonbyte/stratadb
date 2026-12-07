@@ -15,6 +15,12 @@
  *
  * `API_TOKEN` keeps working alongside these, as the client "default".
  *
+ * A client may be scoped (see ClientScope): to keys under some prefixes,
+ * and to a level of ledger access. A client created without a scope may
+ * use every key and the ledger, except creating system accounts (which
+ * mint money): only the default token, and clients given ledger "system",
+ * may do that.
+ *
  * Every lookup runs whether or not the presented token is well formed, and
  * the comparison is constant-time, so timing reveals nothing about which
  * clients exist.
@@ -35,16 +41,46 @@ const CACHE_TTL_MS = 30_000;
 /** Workers KV edge cache for client records, in seconds (its minimum). */
 const KV_CACHE_TTL_SECONDS = 60;
 
+/**
+ * How much of the ledger a client may use: nothing, reading accounts and
+ * entries, also opening user accounts and moving money, or also opening
+ * system accounts (which may go negative: they mint money).
+ */
+export const LEDGER_ACCESS = ["none", "read", "write", "system"] as const;
+export type LedgerAccess = (typeof LEDGER_ACCESS)[number];
+
+/** What a token may touch. */
+export interface ClientScope {
+  /** Key prefixes it may read and write; null for every key. */
+  readonly keys: readonly string[] | null;
+  readonly ledger: LedgerAccess;
+}
+
+/** The default token's, and the admin token's: everything. */
+export const FULL_SCOPE: ClientScope = { keys: null, ledger: "system" };
+/** Before authentication: nothing. */
+export const NO_SCOPE: ClientScope = { keys: [], ledger: "none" };
+/** A client created without a scope (and every client from before scopes). */
+export const UNSCOPED_CLIENT: ClientScope = { keys: null, ledger: "write" };
+
+/** Most key prefixes one client may be given. */
+export const MAX_SCOPE_PREFIXES = 20;
+
 /** A client as operators see it. Never includes a token or its hash. */
 export interface ClientInfo {
   readonly name: string;
   readonly createdAt: number;
+  readonly scope: ClientScope;
 }
 
 interface ClientRecord {
   readonly hash: string;
   readonly createdAt: number;
+  readonly scope?: ClientScope;
 }
+
+/** Most client records one Worker keeps in memory. */
+const MAX_CACHED_RECORDS = 1_000;
 
 const encoder = new TextEncoder();
 
@@ -80,18 +116,27 @@ async function readRecord(
     type: "json",
     cacheTtl: KV_CACHE_TTL_SECONDS,
   });
+  // Bounded: any well-formed token, valid or not, names a record to look
+  // up, so the oldest entries make way for new ones.
+  cache.delete(name);
+  if (cache.size >= MAX_CACHED_RECORDS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
+  }
   cache.set(name, { record, until: Date.now() + CACHE_TTL_MS });
   return record;
 }
 
 /**
- * The name of the client a token belongs to, or null when it is not a
+ * The client a token belongs to, and its scope, or null when it is not a
  * valid client token.
  */
 export async function clientOfToken(
   env: Cloudflare.Env,
   presented: string,
-): Promise<string | null> {
+): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
   const match = TOKEN_PATTERN.exec(presented);
   const name = match?.[1] ?? DEFAULT_CLIENT;
   // The default name never has a record: a malformed token costs the same
@@ -107,7 +152,7 @@ export async function clientOfToken(
   const [mine, stored] = [encoder.encode(hash), encoder.encode(record.hash)];
   return mine.byteLength === stored.byteLength &&
     crypto.subtle.timingSafeEqual(mine, stored)
-    ? name
+    ? { name, scope: record.scope ?? UNSCOPED_CLIENT }
     : null;
 }
 
@@ -133,8 +178,14 @@ function validateName(name: unknown): string {
 export async function createClient(
   env: Cloudflare.Env,
   rawName: unknown,
-): Promise<{ readonly name: string; readonly token: string }> {
+  rawScope?: unknown,
+): Promise<{
+  readonly name: string;
+  readonly token: string;
+  readonly scope: ClientScope;
+}> {
   const name = validateName(rawName);
+  const scope = validateScope(rawScope);
   if ((await env.CONFIG.get(`${KV_PREFIX}${name}`)) !== null) {
     throw new DomainError(
       "client_exists",
@@ -143,12 +194,61 @@ export async function createClient(
   }
   const token = `sdb_${name}_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
   const createdAt = Date.now();
-  const record: ClientRecord = { hash: await sha256Hex(token), createdAt };
+  const record: ClientRecord = {
+    hash: await sha256Hex(token),
+    createdAt,
+    scope,
+  };
   await env.CONFIG.put(`${KV_PREFIX}${name}`, JSON.stringify(record), {
-    metadata: { createdAt },
+    metadata: { createdAt, scope },
   });
   cache.delete(name);
-  return { name, token };
+  return { name, token, scope };
+}
+
+function validateScope(raw: unknown): ClientScope {
+  if (raw === undefined || raw === null) {
+    return UNSCOPED_CLIENT;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new DomainError("invalid_request", "scope must be an object");
+  }
+  const { keys, ledger, ...rest } = raw as Record<string, unknown>;
+  if (Object.keys(rest).length > 0) {
+    throw new DomainError(
+      "invalid_request",
+      `scope takes only keys and ledger, not ${Object.keys(rest).join(", ")}`,
+    );
+  }
+  if (
+    keys !== undefined &&
+    keys !== null &&
+    (!Array.isArray(keys) ||
+      keys.length === 0 ||
+      keys.length > MAX_SCOPE_PREFIXES ||
+      !keys.every(
+        (prefix) =>
+          typeof prefix === "string" &&
+          prefix.length > 0 &&
+          encoder.encode(prefix).byteLength <= 512,
+      ))
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `scope.keys must be null or 1 to ${MAX_SCOPE_PREFIXES} non-empty key prefixes`,
+    );
+  }
+  const access = ledger ?? UNSCOPED_CLIENT.ledger;
+  if (!LEDGER_ACCESS.some((level) => level === access)) {
+    throw new DomainError(
+      "invalid_request",
+      `scope.ledger must be one of: ${LEDGER_ACCESS.join(", ")}`,
+    );
+  }
+  return {
+    keys: keys === undefined || keys === null ? null : [...(keys as string[])],
+    ledger: access as LedgerAccess,
+  };
 }
 
 /**
@@ -170,7 +270,10 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
   const clients: ClientInfo[] = [];
   let cursor: string | undefined;
   do {
-    const page = await env.CONFIG.list<{ createdAt: number }>({
+    const page = await env.CONFIG.list<{
+      createdAt: number;
+      scope?: ClientScope;
+    }>({
       prefix: KV_PREFIX,
       ...(cursor === undefined ? {} : { cursor }),
     });
@@ -178,6 +281,7 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
       clients.push({
         name: key.name.slice(KV_PREFIX.length),
         createdAt: key.metadata?.createdAt ?? 0,
+        scope: key.metadata?.scope ?? UNSCOPED_CLIENT,
       });
     }
     cursor = page.list_complete ? undefined : page.cursor;

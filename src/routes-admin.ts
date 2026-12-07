@@ -150,10 +150,11 @@ async function getClients(ctx: RequestContext): Promise<Response> {
 /** The token is in this response only; it is not stored and not logged. */
 async function postClient(ctx: RequestContext): Promise<Response> {
   const body = await readJsonObject(ctx.request);
-  const created = await createClient(ctx.env, body["name"]);
+  const created = await createClient(ctx.env, body["name"], body["scope"]);
   log("info", "api client created", {
     requestId: ctx.requestId,
     client: created.name,
+    scope: created.scope,
   });
   return jsonResponse(201, created);
 }

@@ -15,7 +15,12 @@
  * the client "default".
  */
 
-import { clientOfToken, DEFAULT_CLIENT } from "./clients";
+import {
+  clientOfToken,
+  DEFAULT_CLIENT,
+  FULL_SCOPE,
+  type ClientScope,
+} from "./clients";
 import { DomainError } from "./errors";
 import { log } from "./log";
 
@@ -89,7 +94,7 @@ export async function requireBearerToken(
   env: Cloudflare.Env,
   scope: TokenScope,
   requestId: string,
-): Promise<string> {
+): Promise<{ readonly client: string; readonly scope: ClientScope }> {
   const { name, value: expected, next } = secretFor(env, scope);
   if (!expected) {
     log("error", `${name} secret is not configured`, { requestId });
@@ -109,10 +114,13 @@ export async function requireBearerToken(
             : Promise.resolve(null),
         ]);
   if (current || upcoming) {
-    return scope === "admin" ? "admin" : DEFAULT_CLIENT;
+    return {
+      client: scope === "admin" ? "admin" : DEFAULT_CLIENT,
+      scope: FULL_SCOPE,
+    };
   }
   if (client !== null) {
-    return client;
+    return { client: client.name, scope: client.scope };
   }
   throw new DomainError(
     "unauthorized",

@@ -7,6 +7,7 @@
  *   POST /ledger/transfers               move money (Idempotency-Key header)
  */
 
+import { requireLedger } from "./scope";
 import { coordinatorFor } from "./coordinator";
 import { DomainError, unwrap, type Result } from "./errors";
 import {
@@ -53,6 +54,8 @@ async function putAccount(
 ): Promise<Response> {
   const body = await readJsonObject(ctx.request);
   const kind = parseKind(body["kind"]);
+  // A system account may go negative: opening one mints money.
+  requireLedger(ctx, kind === "system" ? "system" : "write");
   const outcome = await callOwner(ctx.env, [accountId], (shard) =>
     shard.createAccount(accountId, kind),
   );
@@ -63,6 +66,7 @@ async function getAccount(
   ctx: RequestContext,
   accountId: string,
 ): Promise<Response> {
+  requireLedger(ctx, "read");
   const account = await callOwner(ctx.env, [accountId], (shard) =>
     shard.getAccount(accountId),
   );
@@ -88,6 +92,7 @@ async function getEntries(
   ctx: RequestContext,
   accountId: string,
 ): Promise<Response> {
+  requireLedger(ctx, "read");
   const after = integerParam(ctx.url, "after", 0);
   const limit = integerParam(ctx.url, "limit", DEFAULT_ENTRY_PAGE_SIZE);
   const page = await callOwner(ctx.env, [accountId], (shard) =>
@@ -172,6 +177,7 @@ async function transferAcrossShards(
  * earlier request with the same key. The body is identical in both cases.
  */
 async function postTransfer(ctx: RequestContext): Promise<Response> {
+  requireLedger(ctx, "write");
   const transfer = await parseTransferRequest(ctx.request);
   const startedAt = Date.now();
   const local = await transferOnOneShard(ctx, transfer);

@@ -81,6 +81,14 @@ async function postSnapshot(
   ctx: RequestContext,
   name: string,
 ): Promise<Response> {
+  // A misspelled name would otherwise snapshot a new, empty shard into R2.
+  const status = await withRetry(() => shard(ctx, name).backupStatus());
+  if (status.currentLsn === 0) {
+    throw new DomainError(
+      "not_found",
+      `${name} holds nothing to snapshot; check the name against /admin/shard-map`,
+    );
+  }
   // Not retried: a retry could overlap the first attempt still running.
   // The shard refuses a second concurrent snapshot anyway.
   const manifest = unwrap(

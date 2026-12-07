@@ -6,6 +6,7 @@
  * and all transactional logic live in the Shard Durable Object.
  */
 
+import { NO_SCOPE } from "./clients";
 import { requireBearerToken } from "./auth";
 import { loadConfig } from "./config";
 import { DomainError } from "./errors";
@@ -115,12 +116,22 @@ async function route(ctx: RequestContext): Promise<Response> {
     await loadConfig(ctx.env),
     ctx.requestId,
   );
-  ctx.client = await requireBearerToken(
+  const caller = await requireBearerToken(
     ctx.request,
     ctx.env,
     path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
     ctx.requestId,
   );
+  ctx.client = caller.client;
+  ctx.scope = caller.scope;
+  if (path.startsWith(ADMIN_PREFIX) && ctx.request.method !== "GET") {
+    // The audit trail of operator actions: what was asked, and when.
+    log("info", "admin request", {
+      requestId: ctx.requestId,
+      method: ctx.request.method,
+      path,
+    });
+  }
   await refuseWritesWhenReadOnly(ctx);
   // Fetches the shard map hint (if this isolate's copy has expired) while
   // the rest of the request is prepared, instead of after it.
@@ -186,6 +197,7 @@ export default {
       requestId: requestIdFor(request),
       waitUntil: (work) => executionContext.waitUntil(work),
       client: "",
+      scope: NO_SCOPE,
     };
     const trace = traceOf(request);
     const response = await respond(ctx);
