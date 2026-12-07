@@ -53,12 +53,25 @@ jobs:
       # in the environment.
       - name: Follow the guide
         run: |
+          # Without pipefail, tee would hide a failed deploy.
+          set -o pipefail
           printf 'API_TOKEN=%s\nADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/stratadb.secrets
           while IFS='=' read -r name value; do
             echo "::add-mask::$value"
             echo "GUIDE_$name=$value" >> "$GITHUB_ENV"
           done < ~/stratadb.secrets
-          npx wrangler deploy --name stratadb-guide --secrets-file ~/stratadb.secrets
+          # R2 blocks a bucket name for a minute after it is deleted (code
+          # 10073), which only bites when runs follow each other closely.
+          for attempt in 1 2 3; do
+            if npx wrangler deploy --name stratadb-guide --secrets-file ~/stratadb.secrets 2>&1 | tee deploy.log; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -q 'code: 10073' deploy.log; then
+              exit 1
+            fi
+            echo "the bucket name is blocked for a minute after a deletion; again"
+            sleep 65
+          done
           rm ~/stratadb.secrets
 
       - name: Wait until it answers
