@@ -19,6 +19,9 @@ latest minor version receives fixes.
 
 ## Security model
 
+The full threat model (who can attack, what must hold, what reviews look
+for) is in [THREAT-MODEL.md](THREAT-MODEL.md).
+
 - Every route except `GET /health` needs a bearer token. Data routes and
   operator routes (`/admin`) use separate tokens, and neither opens the
   other's routes.
