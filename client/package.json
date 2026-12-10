@@ -1,6 +1,6 @@
 {
   "name": "@wonbyte/stratadb-client",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "A typed client for stratadb: key-value, transactions and ledger, with safe retries",
   "type": "module",
   "license": "Apache-2.0",

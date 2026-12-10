@@ -57,6 +57,11 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
+### 0.3.4
+
+- Published from the `npm` GitHub environment, which only `main` may
+  enter and which npm's trusted publisher requires. No code changes.
+
 ### 0.3.3
 
 - Published by trusted publishing (OIDC): no npm token exists for the
