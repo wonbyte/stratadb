@@ -20,13 +20,14 @@ jobs:
     # GitHub-hosted runner, so the pipeline keeps working if ember is down:
     # delete the variable and re-run.
     #
-    # Pull requests from forks always run on a GitHub-hosted runner. Their
-    # code is not trusted, and the ember runners also run the production
-    # deploy, which holds the Cloudflare and API tokens.
+    # Every pull request runs on a GitHub-hosted runner, forks, branches of
+    # this repository and Dependabot alike: its code has not been reviewed
+    # yet, and the ember runners also run the production deploy, which
+    # holds the Cloudflare and API tokens. Only the gate that deploy.yml
+    # calls, on reviewed code from main, uses ember.
     runs-on: >-
       ${{
-        (github.event_name == 'pull_request' &&
-         github.event.pull_request.head.repo.full_name != github.repository)
+        github.event_name == 'pull_request'
         && 'ubuntu-latest'
         || vars.RUNNER || 'ubuntu-latest'
       }}
@@ -58,8 +59,7 @@ jobs:
   oldest-node:
     runs-on: >-
       ${{
-        (github.event_name == 'pull_request' &&
-         github.event.pull_request.head.repo.full_name != github.repository)
+        github.event_name == 'pull_request'
         && 'ubuntu-latest'
         || vars.RUNNER || 'ubuntu-latest'
       }}

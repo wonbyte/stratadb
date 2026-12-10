@@ -172,6 +172,32 @@ async function transferAcrossShards(
 }
 
 /**
+ * A system account can go negative, so a transfer out of one creates
+ * money: that needs ledger access "system", like opening one (putAccount).
+ * An account's kind never changes once it exists, so checking it before
+ * the transfer cannot race with the transfer.
+ * @throws DomainError `forbidden` when a token below "system" debits a
+ *   system account; `account_not_found` when the account does not exist.
+ */
+async function requireSystemToDebitSystem(
+  ctx: RequestContext,
+  fromAccount: string,
+): Promise<void> {
+  if (ctx.scope.ledger === "system") {
+    return;
+  }
+  const from = await callOwner(ctx.env, [fromAccount], (shard) =>
+    shard.getAccount(fromAccount),
+  );
+  if (from.kind === "system") {
+    throw new DomainError(
+      "forbidden",
+      "this token may not transfer out of a system account: that creates money, which needs ledger access system",
+    );
+  }
+}
+
+/**
  * Answers 201 when the transfer was committed by this request and 200 with
  * `Idempotent-Replayed: true` when it had already been committed by an
  * earlier request with the same key. The body is identical in both cases.
@@ -179,6 +205,7 @@ async function transferAcrossShards(
 async function postTransfer(ctx: RequestContext): Promise<Response> {
   requireLedger(ctx, "write");
   const transfer = await parseTransferRequest(ctx.request);
+  await requireSystemToDebitSystem(ctx, transfer.fromAccount);
   const startedAt = Date.now();
   const local = await transferOnOneShard(ctx, transfer);
   const outcome = local ?? (await transferAcrossShards(ctx, transfer));

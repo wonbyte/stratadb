@@ -375,6 +375,43 @@ describe("client scopes", () => {
     );
   });
 
+  it("lets only system clients transfer out of a system account", async () => {
+    const plain = await scoped(undefined);
+    const minter = await scoped({ ledger: "system" });
+    const bank = unique("bank");
+    const alice = unique("alice");
+    expect(
+      await status(
+        call(`/ledger/accounts/${bank}`, {
+          method: "PUT",
+          body: JSON.stringify({ kind: "system" }),
+        }),
+      ),
+    ).toBe(201);
+    expect(
+      await status(
+        as(plain, `/ledger/accounts/${alice}`, { method: "PUT", body: "{}" }),
+      ),
+    ).toBe(201);
+    const transfer = (token: string, from: string, to: string) =>
+      as(token, "/ledger/transfers", {
+        method: "POST",
+        headers: { "idempotency-key": unique("t") },
+        body: JSON.stringify({ fromAccount: from, toAccount: to, amount: 500 }),
+      });
+
+    // A "write" token cannot mint: the system account is not debited.
+    const refused = await transfer(plain, bank, alice);
+    expect(refused.status).toBe(403);
+    expect((await refused.json<ErrorBody>()).error).toBe("forbidden");
+    const before = await as(plain, `/ledger/accounts/${alice}`);
+    expect((await before.json<{ balance: number }>()).balance).toBe(0);
+
+    // A "system" token can, and a "write" token still moves user money.
+    expect(await status(transfer(minter, bank, alice))).toBe(201);
+    expect(await status(transfer(plain, alice, bank))).toBe(201);
+  });
+
   it("lets only the default token and system clients open system accounts", async () => {
     const plain = await scoped(undefined);
     const reader = await scoped({ ledger: "read" });

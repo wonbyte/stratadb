@@ -9,6 +9,12 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- A ledger `write` token can no longer transfer out of a system account.
+  System accounts can go negative, so that created money, which needs
+  ledger access `system` (found by a security audit).
+- Every pull request's checks run on GitHub-hosted runners, never on the
+  self-hosted runners that also deploy production; the client is
+  published from a GitHub-hosted runner in the `npm` environment.
 - Licensed under Apache-2.0 (server and client).
 - A documentation site, built from README.md and docs/ and published with
   every deploy: https://docs.wonbyte.dev

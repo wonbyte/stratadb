@@ -47,8 +47,9 @@ A client can be limited with a **scope**:
   key. A request that touches any key outside them is refused whole. A
   listing's `prefix` must start with one of them.
 - `ledger`: `"none"`, `"read"` (accounts and their entries), `"write"`
-  (also create user accounts and transfer) or `"system"` (also create
-  system accounts, which can go negative and so mint money).
+  (also create user accounts and transfer out of them) or `"system"`
+  (also create system accounts and transfer out of them: they can go
+  negative, so both mint money).
 
 Without a scope a client may use every key and has ledger `"write"`.
 `API_TOKEN` has every key and ledger `"system"`. Scopes isolate what a

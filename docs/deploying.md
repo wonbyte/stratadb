@@ -90,9 +90,10 @@ Every push to `main` runs `.github/workflows/deploy.yml`:
 2. **production**: waits for approval, deploys, then a read-only smoke test
    (`scripts/smoke.mjs --read-only`).
 
-Pull requests run the gate only (`.github/workflows/ci.yml`). Pull
-requests from forks always run on a GitHub-hosted runner, never on ember,
-whose runners also carry the production deploy's secrets.
+Pull requests run the gate only (`.github/workflows/ci.yml`). Every pull
+request, from a fork, a branch of this repository or Dependabot, runs on a
+GitHub-hosted runner, never on ember: its code is not reviewed yet, and
+the ember runners also carry the production deploy's secrets.
 
 There is no staging environment, so nothing exercises a new version on
 Cloudflare before production gets it. The gate runs the whole test suite
@@ -122,6 +123,15 @@ get the approval step, and limit its **deployment branches** to `main`.
 Keep the Cloudflare credentials as secrets of that environment, not of the
 repository: repository secrets are readable by any workflow on any branch,
 which could then deploy without the approval step.
+
+Limit the **deployment branches** of every other environment to `main`
+too, or a workflow on any branch can enter it and read its secrets:
+
+- `monitoring`: holds `ANALYTICS_API_TOKEN`.
+- `npm`: holds no secret, but npm's trusted publisher for
+  `@wonbyte/stratadb-client` names it (repository `wonbyte/stratadb`,
+  workflow `client.yml`, environment `npm`), so only a job on `main` can
+  publish the client.
 
 The deploy uploads both tokens to the Worker, so the GitHub environment
 secrets are the single source of truth. Changing one cuts off every client

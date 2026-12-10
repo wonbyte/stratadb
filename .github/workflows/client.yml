@@ -6,8 +6,13 @@
 # Each version carries provenance: npm shows the commit and workflow run
 # that built it. npm authenticates this workflow by trusted publishing
 # (OIDC, the id-token permission below), set up in the package's settings
-# on npmjs.com for this repository and client.yml: no npm token is stored
-# anywhere.
+# on npmjs.com for this repository, client.yml and the `npm` environment:
+# no npm token is stored anywhere.
+#
+# The `npm` environment only admits main (its deployment-branch rule, set
+# in the repository's settings), and npm only accepts a publish from a job
+# in that environment. So a branch cannot publish, even one that edits this
+# file: the environment, not the workflow, is the control.
 
 name: Client
 
@@ -22,7 +27,10 @@ permissions:
 
 jobs:
   publish:
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    # A fresh GitHub-hosted machine for every publish: the package's
+    # identity never touches a long-lived runner.
+    runs-on: ubuntu-latest
+    environment: npm
     timeout-minutes: 10
     # id-token lets npm verify this workflow (trusted publishing) and sign
     # the provenance statement; nothing else is needed.
