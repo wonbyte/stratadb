@@ -1,0 +1,268 @@
+// Large-value objects on retried writes (src/routes-kv.ts putValue, the
+// same in src/restore-keys.ts writeKey; Shard.putValue in src/shard.ts; the
+// object's lifetime in src/large-values.ts and src/kv.ts collectGarbage).
+//
+// A write of a large value uploads it to R2 under a name of its own, then
+// asks the key's shard to commit a version referencing it, under an
+// idempotency key. Requests share that key when a client sends one again
+// (each request uploads its own object); within one request, callOwner
+// tries the shard again after an outcome it cannot know (the attempt may
+// have been applied, its reply lost). The first applied attempt stores the
+// version; every later one is a replay, answered with the object the
+// stored version references. A refused attempt (a failed condition)
+// applies nothing. A Worker may die at any point. Another write may
+// supersede the version; garbage collection then drops it and puts its
+// object in the trash, and the object is deleted after a grace period
+// (BLOB_GRACE_MS) during which restores may still need it.
+//
+// What must hold:
+// - a referenced object is never lost: every object a version references
+//   exists;
+// - a trashed object stays until its grace period is over (deleted only
+//   from the trash);
+// - the only objects that nothing references and nothing will delete
+//   (orphans) are those of a request still running, of a Worker that died,
+//   or of a request that ended without knowing whether a write applied: it
+//   gave up after outcomes it could not know, or was refused after a retry.
+//   Nothing in the code collects these; they cost storage, never
+//   correctness.
+//
+// Abstracted away: the bytes, conditions other than "refused", time-to-live,
+// the expiry of the idempotency record, heirs after a promotion
+// (blobsInUse), and restores themselves (a restore write is the case of one
+// request, with a key of its own).
+
+type Request;
+
+// Attempts callOwner makes in one request, at most.
+const MAX_ATTEMPTS: Int;
+// commit 60bc21a: a request discards its upload only when the stored
+// version references another object (the shard says which), or when its
+// one attempt was refused. Before it: when the shard said "replayed", or on
+// any refusal.
+const DISCARD_BY_REFERENCE: Bool;
+// A superseded version is collected after VERSION_RETENTION_MS (5 minutes),
+// longer than a request's retries take: never while its own request is
+// still calling.
+const PROMPT_RETRIES: Bool;
+
+type Outcome =
+    | Wrote
+    | Refused
+    | Unknown
+
+type Pc =
+    | Start
+    | Uploaded
+    | Calling
+    | Done(Outcome)
+    | Dead
+
+struct State {
+    pc: Map<Request, Pc>,
+    attempts: Map<Request, 0..=MAX_ATTEMPTS>,
+    // R2 objects, named by the request that uploaded them.
+    objects: Set<Request>,
+    // The idempotency record: whose object the stored version references.
+    record: Option<Request>,
+    // Objects referenced by a version the shard keeps, and the object of
+    // the key's current version (None once another write superseded it).
+    versions: Set<Request>,
+    current: Option<Request>,
+    trash: Set<Request>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            pc: {r -> Start for r: Request},
+            attempts: {r -> 0 for r: Request},
+            objects: {},
+            record: None,
+            versions: {},
+            current: None,
+            trash: {},
+        }
+    }
+
+    action upload(self, r: Request) -> State {
+        require self.pc[r] == Start;
+        Self {
+            ..self,
+            pc: self.pc.update(r, Uploaded),
+            objects: self.objects | {r},
+        }
+    }
+
+    fn done(self, r: Request, o: Outcome, discard: Bool) -> State {
+        Self {
+            ..self,
+            pc: self.pc.update(r, Done(o)),
+            objects: if discard { self.objects - {r} } else { self.objects },
+        }
+    }
+
+    // The reply of an applied attempt: the version's object (None when the
+    // version was collected), and whether it was a replay.
+    fn wrote(self, r: Request, blob: Option<Request>, replayed: Bool) -> State {
+        let discard = if DISCARD_BY_REFERENCE { blob != Some(r) } else { replayed };
+        self.done(r, Wrote, discard)
+    }
+
+    fn refused(self, r: Request) -> State {
+        let discard = if DISCARD_BY_REFERENCE { self.attempts[r] == 1 } else { true };
+        self.done(r, Refused, discard)
+    }
+
+    // One attempt: Shard.putValue, then its reply arrives, or is lost.
+    action call(self, r: Request) -> State {
+        require self.pc[r] == Uploaded || self.pc[r] == Calling;
+        require self.attempts[r] < MAX_ATTEMPTS;
+        let s = Self {
+            ..self,
+            pc: self.pc.update(r, Calling),
+            attempts: self.attempts.update(r, self.attempts[r] + 1),
+        };
+        match s.record {
+            Some(first) => {
+                let blob = if first in s.versions { Some(first) } else { None };
+                any { s.wrote(r, blob, true), s }
+            },
+            None => any {
+                s.refused(r),
+                {
+                    let t = Self {
+                        ..s,
+                        record: Some(r),
+                        versions: s.versions | {r},
+                        current: Some(r),
+                    };
+                    any { t.wrote(r, Some(r), false), t }
+                },
+                // Lost on the way: not applied, outcome unknown.
+                s,
+            },
+        }
+    }
+
+    // callOwner stops trying: the outcome is unknown, the object stays.
+    action give_up(self, r: Request) -> State {
+        require self.pc[r] == Calling;
+        self.done(r, Unknown, false)
+    }
+
+    action die(self, r: Request) -> State {
+        require self.pc[r] == Start || self.pc[r] == Uploaded || self.pc[r] == Calling;
+        Self {
+            ..self,
+            pc: self.pc.update(r, Dead),
+        }
+    }
+
+    // Another write supersedes the key's current version.
+    action supersede(self) -> State {
+        require self.current != None;
+        Self {
+            ..self,
+            current: None,
+        }
+    }
+
+    // collectGarbage drops a superseded version and trashes its object.
+    action collect(self, v: Request) -> State {
+        require v in self.versions && self.current != Some(v);
+        require !(PROMPT_RETRIES && self.pc[v] == Calling);
+        Self {
+            ..self,
+            versions: self.versions - {v},
+            trash: self.trash | {v},
+        }
+    }
+
+    // sweepExpired: the grace period is over.
+    action delete_trashed(self, v: Request) -> State {
+        require v in self.trash;
+        Self {
+            ..self,
+            trash: self.trash - {v},
+            objects: self.objects - {v},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.supersede(),
+            any r: Request {
+                self.upload(r),
+                self.call(r),
+                self.give_up(r),
+                self.die(r),
+                self.collect(r),
+                self.delete_trashed(r),
+            },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn referenced_kept(self) -> Bool {
+        self.versions <= self.objects
+    }
+
+    fn trash_kept(self) -> Bool {
+        self.trash <= self.objects
+    }
+
+    fn orphans_allowed(self) -> Bool {
+        all r in self.objects - self.versions - self.trash {
+            match self.pc[r] {
+                Uploaded => true,
+                Calling => true,
+                Dead => true,
+                Done(Unknown) => true,
+                Done(Refused) => self.attempts[r] > 1,
+                _ => false,
+            }
+        }
+    }
+}
+
+// Two requests under one idempotency key (a client retry), each with up to
+// two attempts.
+model fixed {
+    type Request = {r1, r2};
+    const MAX_ATTEMPTS = 2;
+    const DISCARD_BY_REFERENCE = true;
+    const PROMPT_RETRIES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::referenced_kept,
+        State::trash_kept,
+        State::orphans_allowed,
+    ];
+    deadlock = false;
+}
+
+// Before 60bc21a: the first attempt is applied and its reply lost; the
+// retry is a replay of it, and the request, told "replayed", discards the
+// object its own stored version references.
+model before_fix {
+    ..fixed;
+    const DISCARD_BY_REFERENCE = false;
+    invariants = [State::referenced_kept];
+    expect = invariant(State::referenced_kept);
+}
+
+// What PROMPT_RETRIES assumes. Were a request's retry to come after its
+// own stored version was superseded and collected, the replay would name no
+// object (the version row is gone), and the request would delete its own
+// object while it waits out its grace period in the trash, where a restore
+// may still need it. callOwner's retries take seconds; collection waits
+// five minutes.
+model slow_retries {
+    ..fixed;
+    const PROMPT_RETRIES = false;
+    invariants = [State::trash_kept];
+    expect = invariant(State::trash_kept);
+}

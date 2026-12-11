@@ -9,6 +9,12 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- Development only: `npm run check` ends with `npm run spock`, which
+  model-checks `specs/`: cross-shard transfers (money conserved, at most one
+  commit, never a stale hold committed), Idempotency-Keys shared by
+  transactions and single-slot writes, and large-value cleanup on retried
+  writes, each beside a model of the bug its fix closed. `scripts/spock.sh`
+  now runs `spock check` (spock 0.16 removed `spock test`).
 - A single-slot write that reuses the Idempotency-Key of a multi-slot
   transaction prepared in its slot is refused with `idempotency_conflict`.
   It used to take the transaction's commit record, and the transaction

@@ -383,6 +383,7 @@ flowchart LR
     tests --> chaos["fault injection: drops,<br/>duplicates, overload, evictions"]
     tests --> lin["Wing-Gong linearizability<br/>checker on concurrent histories"]
     tests --> inv["cluster audit: money conserved,<br/>transfers whole, one owner per slot"]
+    gate --> spock["spock: every behavior of<br/>small models of the protocols"]
 ```
 
 | What                    | Where                           | Checks                                                         |
@@ -392,6 +393,19 @@ flowchart LR
 | Linearizability checker | `test/linearizability.ts`       | concurrent histories of one key against a register model       |
 | Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
 | Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
+| Models                  | `specs/*.spock`                 | every interleaving of the riskiest protocols, at a small size  |
+
+The models in `specs/` are checked by [spock](https://spock.leostera.dev),
+which tries every behavior of each and reports the shortest one that breaks
+what must hold. Each file says in its header what it covers, what must hold
+and what it leaves out, and puts a model of the bug a fix closed (expected
+to fail) next to the model of the code as it is (expected to pass):
+
+| File                         | Covers                                                                                                         | Bug models                                                                           |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `specs/transfer.spock`       | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed |
+| `specs/kv-idempotency.spock` | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                  | Before commit 60bc21a, and with half of its fix                                      |
+| `specs/large-values.spock`   | Large-value objects in R2 on retried writes: never lose a referenced object, and which orphans may be left     | Before commit 60bc21a; retries slower than version collection                        |
 
 The load test writes accounts that can never be removed, so run it only
 against a deployment that holds no real data: `npm run dev` locally, or a

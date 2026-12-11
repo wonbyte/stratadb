@@ -14,7 +14,8 @@
     "docs": "node scripts/build-docs.mjs",
     "format": "prettier --write .",
     "test": "vitest run",
-    "check": "wrangler types --check && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && node scripts/build-docs.mjs && vitest run"
+    "spock": "scripts/spock.sh",
+    "check": "wrangler types --check && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && node scripts/build-docs.mjs && vitest run && npm run spock"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.1",

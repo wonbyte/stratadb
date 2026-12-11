@@ -1,0 +1,707 @@
+// Cross-shard transfers: the two-phase commit of the ledger
+// (src/coordinator.ts, the participant side in src/holds.ts, the in-doubt
+// check in src/shard.ts resolveHold).
+//
+// One transfer id, used by a client for one or more attempts. Every account
+// lives on its own shard. A Coordinator record moves through preparing,
+// committing or aborting, then committed or aborted; an aborted id may be
+// sent again, with the same or other accounts, as a new attempt with a
+// higher number, and a finished record is purged after a while (the attempt
+// numbers keep growing: they come from the clock). Prepare reserves a leg as
+// a hold, commit turns the hold into an entry, abort drops it, and a shard
+// whose hold waits too long asks the coordinator (resolve) and applies the
+// answer in a later step. Every message may be sent again, arrive late,
+// arrive after newer ones, or be lost, and so may every reply; that covers
+// a coordinator that crashes between steps (its alarm sends the outstanding
+// phase again) and a prepare whose outcome is unknown. A run that is still
+// preparing may be given up (MAX_PREPARE_RECOVERY_ATTEMPTS), and a run that
+// lost the race to decide aborts the legs it prepared itself.
+//
+// What must hold:
+// - money is conserved: the balances, plus the legs of a transfer decided
+//   to commit that are still held, always add up to what they started at;
+// - a user account never goes below zero, counting what it has promised;
+// - a transfer commits at most once: its entries all come from one attempt,
+//   one that decided to commit;
+// - a hold left by an aborted attempt, or by an earlier use of a reused
+//   transfer id, is never committed (audit finding H1): an entry is only
+//   ever made from a hold that was promised to (prepared for) the attempt
+//   that committed it.
+//
+// Abstracted away: amounts (every transfer moves 1), the balance cap,
+// several transfer ids (holds are per account and id, and ids do not
+// interact except through funds), the single-shard path (applyTransfer,
+// when both accounts share a shard), slot moves (a hold travels with its
+// slot), and timing (any step may happen at any time).
+
+type Account;
+
+// Attempts of the transfer id, at most.
+const MAX_ATTEMPT: Int;
+// Whether holds, legs and resolve carry and compare the attempt number:
+// the fix of H1. Without it, a leg is matched by its account, counterparty
+// and amount alone.
+const ATTEMPTS: Bool;
+// The (from, to) accounts a client may send the id with.
+const PARAMS: Set<(Account, Account)>;
+// Starting balances; every account is a user account.
+const FUNDS: Map<Account, Int>;
+const TOTAL: Int;
+// Messages in flight beyond which a state is checked but not explored
+// further (small_net).
+const NET: Int;
+
+type Attempt = 1..=MAX_ATTEMPT;
+
+type Balance = 0..=4;
+
+type Phase =
+    | Preparing
+    | Committing
+    | Committed
+    | Aborting
+    | Aborted
+
+struct Rec {
+    from: Account,
+    to: Account,
+    attempt: Attempt,
+    phase: Phase,
+}
+
+// One account's side of an attempt.
+struct Leg {
+    account: Account,
+    cp: Account,
+    amount: Int,
+    attempt: Attempt,
+}
+
+struct Hold {
+    cp: Account,
+    amount: Int,
+    // The attempt the shard stores with the hold (ignored without ATTEMPTS).
+    attempt: Attempt,
+    // Not in the code: the attempts this very hold was answered "prepared"
+    // for.
+    promised: Set<Attempt>,
+}
+
+struct Entry {
+    cp: Account,
+    amount: Int,
+    // Not in the code: the attempt that committed it, and whether the hold
+    // it came from had been promised to that attempt.
+    by: Attempt,
+    promised: Bool,
+}
+
+type Vote =
+    | Yes
+    | Applied
+    | No
+
+type Msg =
+    | Prepare(Leg)
+    | Commit(Leg)
+    | Abort(Leg)
+
+type Reply =
+    | Voted(Leg, Vote)
+    | Acked(Leg, Bool)
+
+type Decision =
+    | Commit
+    | Abort
+    | Pending
+
+// An in-doubt inquiry: the hold as read, the answer, and the attempt the
+// coordinator answered about.
+struct Asking {
+    hold: Hold,
+    decision: Decision,
+    about: Option<Attempt>,
+}
+
+struct State {
+    balance: Map<Account, Balance>,
+    entry: Map<Account, Option<Entry>>,
+    hold: Map<Account, Option<Hold>>,
+    asking: Map<Account, Option<Asking>>,
+    rec: Option<Rec>,
+    // The newest attempt number handed out; survives a purge.
+    last: 0..=MAX_ATTEMPT,
+    net: Set<Msg>,
+    // The coordinator's run, in memory: the votes and the acknowledgements
+    // of the decision it has for the current attempt.
+    votes: Map<Account, Option<Vote>>,
+    acks: Set<Account>,
+    // Not in the code: the attempts that decided to commit.
+    decided: Set<Attempt>,
+}
+
+fn legs_of(from: Account, to: Account, n: Attempt) -> Set<Leg> {
+    {
+        Leg { account: from, cp: to, amount: -1, attempt: n },
+        Leg { account: to, cp: from, amount: 1, attempt: n },
+    }
+}
+
+fn same_attempt(x: Attempt, y: Attempt) -> Bool {
+    !ATTEMPTS || x == y
+}
+
+// sameLeg in holds.ts.
+fn same_leg(cp: Account, amount: Int, leg: Leg) -> Bool {
+    cp == leg.cp && amount == leg.amount
+}
+
+// isHoldFor in holds.ts.
+fn is_hold_for(h: Hold, leg: Leg) -> Bool {
+    same_leg(h.cp, h.amount, leg) && same_attempt(h.attempt, leg.attempt)
+}
+
+fn sum(accounts: Set<Account>, m: Map<Account, Balance>) -> Int {
+    if accounts.len() == 0 {
+        0
+    } else {
+        let x = choose y in accounts {
+            true
+        };
+        m[x] + sum(accounts - {x}, m)
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            balance: {x -> FUNDS[x] for x: Account},
+            entry: {x -> None for x: Account},
+            hold: {x -> None for x: Account},
+            asking: {x -> None for x: Account},
+            rec: None,
+            last: 0,
+            net: {},
+            votes: {x -> None for x: Account},
+            acks: {},
+            decided: {},
+        }
+    }
+
+    fn phase_is(self, p: Phase) -> Bool {
+        match self.rec {
+            Some(r) => r.phase == p,
+            None => false,
+        }
+    }
+
+    fn set_phase(self, p: Phase) -> State {
+        match self.rec {
+            Some(r) => Self {
+                ..self,
+                rec:
+                    Some(Rec {
+                        ..r,
+                        phase: p,
+                    }),
+            },
+            None => self,
+        }
+    }
+
+    // ---- The coordinator --------------------------------------------------
+
+    // begin: a new attempt, when there is no record or the last one aborted.
+    action begin(self) -> State {
+        require self.last < MAX_ATTEMPT;
+        require match self.rec {
+            None => true,
+            Some(r) => r.phase == Aborted,
+        };
+        let p = one_of(PARAMS);
+        let (from, to) = p;
+        let n = self.last + 1;
+        Self {
+            ..self,
+            rec: Some(Rec { from, to, attempt: n, phase: Preparing }),
+            last: n,
+            votes: {x -> None for x: Account},
+            acks: {},
+        }
+    }
+
+    // The outstanding phase is sent (again): by the inline run, or the alarm.
+    action send(self) -> State {
+        require let Some(r) = self.rec;
+        let legs = legs_of(r.from, r.to, r.attempt);
+        match r.phase {
+            Preparing => Self {
+                ..self,
+                net: self.net | {Prepare(l) for l in legs},
+            },
+            Committing => Self {
+                ..self,
+                net: self.net | {Commit(l) for l in legs},
+            },
+            Aborting => Self {
+                ..self,
+                net: self.net | {Abort(l) for l in legs},
+            },
+            Committed => {
+                require false;
+                self
+            },
+            Aborted => {
+                require false;
+                self
+            },
+        }
+    }
+
+    fn voted(self, x: Account, v: Vote) -> Bool {
+        self.votes[x] == Some(v)
+    }
+
+    // decide: a compare-and-set on this attempt still preparing.
+    action decide(self) -> State {
+        require let Some(r) = self.rec;
+        require r.phase == Preparing;
+        if self.voted(r.from, No) || self.voted(r.to, No) {
+            self.set_phase(Aborting)
+        } else {
+            require self.votes[r.from] != None && self.votes[r.to] != None;
+            let phase = if self.voted(r.from, Applied) && self.voted(r.to, Applied) {
+                Committed
+            } else {
+                Committing
+            };
+            Self {
+                ..self.set_phase(phase),
+                decided: self.decided | {r.attempt},
+            }
+        }
+    }
+
+    // noteFailedRecovery: an attempt still preparing is given up.
+    action give_up(self) -> State {
+        require self.phase_is(Preparing);
+        self.set_phase(Aborting)
+    }
+
+    // finish: both shards acted on the decision.
+    action finish(self) -> State {
+        require let Some(r) = self.rec;
+        require r.from in self.acks && r.to in self.acks;
+        match r.phase {
+            Committing => self.set_phase(Committed),
+            Aborting => self.set_phase(Aborted),
+            Preparing => {
+                require false;
+                self
+            },
+            Committed => {
+                require false;
+                self
+            },
+            Aborted => {
+                require false;
+                self
+            },
+        }
+    }
+
+    // The coordinator crashes, or its run is cancelled: what it held in
+    // memory is lost. Its alarm sends the outstanding phase again.
+    action crash(self) -> State {
+        Self {
+            ..self,
+            votes: {x -> None for x: Account},
+            acks: {},
+        }
+    }
+
+    // The record of a finished transfer is deleted.
+    action purge(self) -> State {
+        require self.phase_is(Committed) || self.phase_is(Aborted);
+        Self {
+            ..self,
+            rec: None,
+        }
+    }
+
+    // resolve: what the coordinator tells a shard about a hold.
+    fn resolve(self, l: Leg) -> (Decision, Option<Attempt>) {
+        match self.rec {
+            None => (Abort, None),
+            Some(r) => {
+                let known = exists k in legs_of(r.from, r.to, r.attempt) {
+                    k.account == l.account
+                    && same_leg(k.cp, k.amount, l)
+                    && same_attempt(k.attempt, l.attempt)
+                };
+                if !known || r.phase == Aborting || r.phase == Aborted {
+                    (Abort, Some(r.attempt))
+                } else if r.phase == Preparing {
+                    (Pending, Some(r.attempt))
+                } else {
+                    (Commit, Some(r.attempt))
+                }
+            },
+        }
+    }
+
+    // ---- The shards ---------------------------------------------------------
+
+    // A reply reaches the run that sent the message. A vote for the
+    // current attempt still preparing is counted. A yes for an attempt that
+    // is not going ahead, while the record is not preparing, is a run that
+    // lost the race to decide: it aborts the leg it prepared (prepare in
+    // coordinator.ts).
+    fn reply(self, reply: Reply) -> State {
+        match self.rec {
+            None => self,
+            Some(r) => match reply {
+                Voted(l, v) => {
+                    if r.attempt == l.attempt && r.phase == Preparing {
+                        Self {
+                            ..self,
+                            votes: self.votes.update(l.account, Some(v)),
+                        }
+                    } else {
+                        let going_ahead = r.attempt == l.attempt
+                        && (r.phase == Committing || r.phase == Committed);
+                        if v != No && !going_ahead && r.phase != Preparing {
+                            Self {
+                                ..self,
+                                net: self.net | {Abort(l)},
+                            }
+                        } else {
+                            self
+                        }
+                    }
+                },
+                Acked(l, committed) => {
+                    let phase = if committed { Committing } else { Aborting };
+                    if r.attempt == l.attempt && r.phase == phase {
+                        Self {
+                            ..self,
+                            acks: self.acks | {l.account},
+                        }
+                    } else {
+                        self
+                    }
+                },
+            },
+        }
+    }
+
+    // prepareLeg.
+    fn prepare_leg(self, l: Leg) -> State {
+        let x = l.account;
+        match self.entry[x] {
+            Some(e) => self.reply(Voted(l, if same_leg(e.cp, e.amount, l) { Applied } else { No })),
+            None => match self.hold[x] {
+                Some(h) => {
+                    if ATTEMPTS && l.attempt < h.attempt {
+                        // transfer_in_progress: not a vote; the run stops.
+                        self
+                    } else if !same_leg(h.cp, h.amount, l) {
+                        if ATTEMPTS && l.attempt > h.attempt {
+                            // transfer_in_progress: still releasing an
+                            // earlier attempt.
+                            self
+                        } else {
+                            self.reply(Voted(l, No))
+                        }
+                    } else {
+                        // Adopted by a newer attempt (with ATTEMPTS).
+                        let attempt = if ATTEMPTS { l.attempt } else { h.attempt };
+                        let h2 = Hold {
+                            ..h,
+                            attempt,
+                            promised: h.promised | {l.attempt},
+                        };
+                        Self {
+                            ..self,
+                            hold: self.hold.update(x, Some(h2)),
+                        }.reply(Voted(l, Yes))
+                    }
+                },
+                None => {
+                    // No other hold on the account: one transfer id.
+                    if l.amount < 0 && self.balance[x] < -l.amount {
+                        self.reply(Voted(l, No))
+                    } else {
+                        let h = Hold {
+                            cp: l.cp,
+                            amount: l.amount,
+                            attempt: l.attempt,
+                            promised: {l.attempt},
+                        };
+                        Self {
+                            ..self,
+                            hold: self.hold.update(x, Some(h)),
+                        }.reply(Voted(l, Yes))
+                    }
+                },
+            },
+        }
+    }
+
+    // commitLeg: Some(state) when it succeeds, None when it throws
+    // (transfer_not_prepared).
+    fn commit_leg(self, l: Leg, by: Attempt) -> Option<State> {
+        let x = l.account;
+        match self.hold[x] {
+            Some(h) => if is_hold_for(h, l) {
+                let e = Entry { cp: h.cp, amount: h.amount, by, promised: by in h.promised };
+                Some(Self {
+                    ..self,
+                    balance: self.balance.update(x, self.balance[x] + h.amount),
+                    entry: self.entry.update(x, Some(e)),
+                    hold: self.hold.update(x, None),
+                })
+            } else {
+                None
+            },
+            None => match self.entry[x] {
+                Some(e) => if same_leg(e.cp, e.amount, l) { Some(self) } else { None },
+                None => None,
+            },
+        }
+    }
+
+    // abortLeg.
+    fn abort_leg(self, l: Leg) -> State {
+        let x = l.account;
+        match self.hold[x] {
+            Some(h) => if is_hold_for(h, l) {
+                Self {
+                    ..self,
+                    hold: self.hold.update(x, None),
+                }
+            } else {
+                self
+            },
+            None => self,
+        }
+    }
+
+    // A message arrives at its shard.
+    fn handle(self, m: Msg) -> State {
+        match m {
+            Prepare(l) => self.prepare_leg(l),
+            Commit(l) => match self.commit_leg(l, l.attempt) {
+                Some(t) => t.reply(Acked(l, true)),
+                None => self,
+            },
+            Abort(l) => self.abort_leg(l).reply(Acked(l, false)),
+        }
+    }
+
+    // A message arrives at its shard, and its reply arrives, or is lost
+    // (the outcome is unknown to the sender).
+    action deliver(self) -> State {
+        let m = one_of(self.net);
+        let s = Self {
+            ..self,
+            net: self.net - {m},
+        };
+        let t = s.handle(m);
+        any {
+            t,
+            Self {
+                ..t,
+                votes: s.votes,
+                acks: s.acks,
+                net: s.net,
+            },
+        }
+    }
+
+    // A message is lost.
+    action lose(self) -> State {
+        let m = one_of(self.net);
+        Self {
+            ..self,
+            net: self.net - {m},
+        }
+    }
+
+    // resolveHold, first half: the hold is read and the coordinator asked.
+    action ask(self, x: Account) -> State {
+        require self.asking[x] == None;
+        require let Some(h) = self.hold[x];
+        let l = Leg { account: x, cp: h.cp, amount: h.amount, attempt: h.attempt };
+        let (decision, about) = self.resolve(l);
+        Self {
+            ..self,
+            asking: self.asking.update(x, Some(Asking { hold: h, decision, about })),
+        }
+    }
+
+    // resolveHold, second half: the answer applied in a fresh transaction.
+    action apply(self, x: Account) -> State {
+        require let Some(a) = self.asking[x];
+        let s = Self {
+            ..self,
+            asking: self.asking.update(x, None),
+        };
+        let l = Leg { account: x, cp: a.hold.cp, amount: a.hold.amount, attempt: a.hold.attempt };
+        match a.decision {
+            Commit => {
+                let by = match a.about {
+                    Some(n) => n,
+                    None => l.attempt
+                };
+                match s.commit_leg(l, by) {
+                    Some(t) => t,
+                    None => s,
+                }
+            },
+            Abort => s.abort_leg(l),
+            Pending => s,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.begin(),
+            self.send(),
+            self.decide(),
+            self.give_up(),
+            self.finish(),
+            self.purge(),
+            self.deliver(),
+            self.lose(),
+            self.crash(),
+            any x: Account { self.ask(x), self.apply(x) },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    // The legs of an attempt decided to commit that are still held: money
+    // that has moved, but not yet landed.
+    fn in_flight(self) -> Int {
+        match self.rec {
+            Some(r) => if r.phase == Committing {
+                let held = {
+                    l for l in legs_of(r.from, r.to, r.attempt) if match self.hold[l.account] {
+                        Some(h) => same_leg(h.cp, h.amount, l),
+                        None => false,
+                    }
+                };
+                let debit = Leg { account: r.from, cp: r.to, amount: -1, attempt: r.attempt };
+                let credit = Leg { account: r.to, cp: r.from, amount: 1, attempt: r.attempt };
+                (if debit in held { -1 } else { 0 }) + (if credit in held { 1 } else { 0 })
+            } else {
+                0
+            },
+            None => 0,
+        }
+    }
+
+    fn small_net(self) -> Bool {
+        self.net.len() <= NET
+    }
+
+    fn conserved(self) -> Bool {
+        sum({x for x: Account}, self.balance) + self.in_flight() == TOTAL
+    }
+
+    // Held debits count as spent.
+    fn never_overdrawn(self) -> Bool {
+        all x: Account {
+            let debit = match self.hold[x] {
+                Some(h) => if h.amount < 0 { -h.amount } else { 0 },
+                None => 0,
+            };
+            self.balance[x] - debit >= 0
+        }
+    }
+
+    fn commits_once(self) -> Bool {
+        all x: Account {
+            all y: Account {
+                match (self.entry[x], self.entry[y]) {
+                    (Some(e), Some(f)) => e.by == f.by && e.by in self.decided,
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    fn promised_holds_only(self) -> Bool {
+        all x: Account {
+            match self.entry[x] {
+                Some(e) => e.promised && e.by in self.decided,
+                None => true,
+            }
+        }
+    }
+}
+
+// One account pays another; the id may be tried twice. At most three
+// messages in flight are explored (the constraint), enough for a stale
+// abort or prepare to outlive its attempt beside the next attempt's two.
+model fixed {
+    type Account = {a, b};
+    const MAX_ATTEMPT = 2;
+    const ATTEMPTS = true;
+    const PARAMS = {(a, b)};
+    const FUNDS = {a -> 1, b -> 0};
+    const TOTAL = 1;
+    const NET = 3;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::conserved,
+        State::never_overdrawn,
+        State::commits_once,
+        State::promised_holds_only,
+    ];
+    constraints = [State::small_net];
+    deadlock = false;
+}
+
+// The id reused, after an abort, for a transfer from another account.
+model other_accounts {
+    ..fixed;
+    type Account = {a, b, c};
+    const PARAMS = {(a, b), (c, b)};
+    const FUNDS = {a -> 1, b -> 0, c -> 1};
+    const TOTAL = 2;
+    const NET = 2;
+}
+
+// Three attempts of the same transfer.
+model three_attempts {
+    ..fixed;
+    const MAX_ATTEMPT = 3;
+    const NET = 2;
+}
+
+// H1, before the fix: holds, legs and resolve carry no attempt number. The
+// first attempt is given up and its aborts are sent twice; the first copy
+// is acknowledged and the attempt finishes. The second attempt prepares
+// both legs and decides to commit; then the late copy of the old abort
+// arrives and drops the new hold on the payer, which now matches it. The
+// payee's credit commits; the debit never can (transfer_not_prepared).
+model no_attempts {
+    ..fixed;
+    const ATTEMPTS = false;
+    expect = invariant(State::conserved);
+}
+
+// H1 as the audit put it: without attempt numbers, a hold left by an
+// aborted attempt is committed by the next one. Attempt 1's in-doubt check
+// learns "abort" and applies it after attempt 2 prepared a fresh hold,
+// which it drops; attempt 1's late prepare then makes a hold of its own,
+// and attempt 2's commit turns that one into the entry.
+model no_attempts_commits_stale_hold {
+    ..fixed;
+    const ATTEMPTS = false;
+    invariants = [State::promised_holds_only];
+    expect = invariant(State::promised_holds_only);
+}

@@ -380,7 +380,7 @@ design trade-offs and how it is tested, is in
 ## Contributing
 
 ```bash
-npm run check   # types, formatting and all 640+ tests, inside the real Workers runtime
+npm run check   # types, formatting, all 640+ tests inside the real Workers runtime, and the spock models
 ```
 
 `npm run check` must pass before every commit. The tests run in `workerd`
