@@ -17,7 +17,7 @@
     "check": "wrangler types --check && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && node scripts/build-docs.mjs && vitest run"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.10.1",
+    "@cloudflare/vitest-plugin": "1.10.3",
     "marked": "18.2.1",
     "prettier": "3.10.1",
     "typescript": "7.0.2",
