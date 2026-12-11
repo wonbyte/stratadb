@@ -1,0 +1,344 @@
+// Idempotency keys shared by single-slot writes and multi-slot key-value
+// transactions (src/kv.ts commitKeys, src/kv-txn.ts prepareKvPart,
+// commitKvPart and abortKvPart, driven by src/kv-coordinator.ts).
+//
+// A multi-slot transaction's id is the client's Idempotency-Key, and each
+// slot's part records its commit under that key (kv_commits), as a
+// single-slot write does. A client reuses the key: one transaction writes a
+// key in each of two slots, and a single-slot write (another digest, so
+// another fingerprint) writes a third key in the first slot, which the
+// transaction does not lock. Either may be sent again at any time. The
+// coordinator prepares each part, decides, and tells each part to commit or
+// abort; every call may be repeated, and its reply may be lost, and a
+// transaction still preparing may be given up.
+//
+// What must hold:
+// - a committed transaction applied its writes in every slot, and an
+//   aborted one in none;
+// - a slot's record under the key is the record of the commit that wrote
+//   there: the transaction's only where its writes landed, the single
+//   write's only where its write did;
+// - the key is never taken from a prepared transaction: no slot holds a
+//   prepared part next to a record of another commit under the same key
+//   (commit 60bc21a: commitKeys refuses it).
+//
+// Abstracted away: values and versions (a write landed or not), read
+// validation and locks (a part's prepare may simply be refused), attempts
+// (one attempt; transfer.spock covers stale attempts), the expiry of
+// kv_commits records, and the transaction's coordinator record purge.
+
+type Slot;
+
+// commit 60bc21a: commitKeys refuses a key a part prepared in its slot
+// holds, and commitKvPart refuses a record with another fingerprint as its
+// own.
+const COMMIT_KEYS_CHECKS_PARTS: Bool;
+const COMMIT_PART_CHECKS_FINGERPRINT: Bool;
+// The slot of the single-slot write.
+const FIRST: Slot;
+
+type Fp =
+    | Txn
+    | Other
+
+type Phase =
+    | Idle
+    | Preparing
+    | Committing
+    | Committed
+    | Aborting
+    | Aborted
+
+type Vote =
+    | Yes
+    | Applied
+    | No
+
+struct State {
+    // kv_commits under the key, kv_parts of the transaction, and whether
+    // the transaction's writes landed, per slot.
+    record: Map<Slot, Option<Fp>>,
+    part: Map<Slot, Bool>,
+    txn_wrote: Map<Slot, Bool>,
+    // Whether the single write landed, and what its caller was told.
+    single_wrote: Bool,
+    phase: Phase,
+    votes: Map<Slot, Option<Vote>>,
+    acks: Set<Slot>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            record: {s -> None for s: Slot},
+            part: {s -> false for s: Slot},
+            txn_wrote: {s -> false for s: Slot},
+            single_wrote: false,
+            phase: Idle,
+            votes: {s -> None for s: Slot},
+            acks: {},
+        }
+    }
+
+    // ---- The single-slot write (commitKeys) ---------------------------------
+
+    action single_write(self) -> State {
+        match self.record[FIRST] {
+            // findReplay: the same fingerprint is a replay; another one is
+            // idempotency_conflict.
+            Some(_) => {
+                require false;
+                self
+            },
+            None => {
+                require !(COMMIT_KEYS_CHECKS_PARTS && self.part[FIRST]);
+                Self {
+                    ..self,
+                    record: self.record.update(FIRST, Some(Other)),
+                    single_wrote: true,
+                }
+            },
+        }
+    }
+
+    // ---- The coordinator and the parts --------------------------------------
+
+    action begin(self) -> State {
+        require self.phase == Idle;
+        Self {
+            ..self,
+            phase: Preparing,
+        }
+    }
+
+    // prepareKvPart.
+    fn prepare_part(self, s: Slot) -> (State, Vote) {
+        match self.record[s] {
+            Some(fp) => (self, if fp == Txn { Applied } else { No }),
+            None => if self.part[s] {
+                (self, Yes)
+            } else {
+                (Self {
+                    ..self,
+                    part: self.part.update(s, true),
+                },
+                Yes)
+            },
+        }
+    }
+
+    // The reply of a call to a part reaches the coordinator's run, unless
+    // it is lost.
+    fn heard(self, lost: Bool, s: Slot, v: Option<Vote>, ack: Bool) -> State {
+        if lost {
+            self
+        } else {
+            Self {
+                ..self,
+                votes: if v != None { self.votes.update(s, v) } else { self.votes },
+                acks: if ack { self.acks | {s} } else { self.acks },
+            }
+        }
+    }
+
+    action prepare(self, s: Slot) -> State {
+        require self.phase == Preparing;
+        let (t, v) = self.prepare_part(s);
+        // Or the read validation or a lock refuses it.
+        let v2 = one_of(if v == Yes && !self.part[s] { {Yes, No} } else { {v} });
+        let t2 = if v2 == No && v == Yes { self } else { t };
+        let lost = one_of({true, false});
+        t2.heard(lost, s, Some(v2), false)
+    }
+
+    action decide(self) -> State {
+        require self.phase == Preparing;
+        if exists s: Slot {
+            self.votes[s] == Some(No)
+        } {
+            Self {
+                ..self,
+                phase: Aborting,
+            }
+        } else {
+            require all s: Slot {
+                self.votes[s] != None
+            };
+            if all s: Slot {
+                self.votes[s] == Some(Applied)
+            } {
+                Self {
+                    ..self,
+                    phase: Committed,
+                }
+            } else {
+                Self {
+                    ..self,
+                    phase: Committing,
+                }
+            }
+        }
+    }
+
+    action give_up(self) -> State {
+        require self.phase == Preparing;
+        Self {
+            ..self,
+            phase: Aborting,
+        }
+    }
+
+    // commitKvPart: None when it throws.
+    fn commit_part(self, s: Slot) -> Option<State> {
+        match self.record[s] {
+            Some(fp) => {
+                if COMMIT_PART_CHECKS_FINGERPRINT && self.part[s] && fp != Txn {
+                    None
+                } else {
+                    // Taken as this part's own record: nothing applied.
+                    Some(self)
+                }
+            },
+            None => if self.part[s] {
+                Some(Self {
+                    ..self,
+                    record: self.record.update(s, Some(Txn)),
+                    part: self.part.update(s, false),
+                    txn_wrote: self.txn_wrote.update(s, true),
+                })
+            } else {
+                None
+            },
+        }
+    }
+
+    action commit(self, s: Slot) -> State {
+        require self.phase == Committing;
+        require let Some(t) = self.commit_part(s);
+        let lost = one_of({true, false});
+        t.heard(lost, s, None, true)
+    }
+
+    action abort(self, s: Slot) -> State {
+        require self.phase == Aborting;
+        let lost = one_of({true, false});
+        Self {
+            ..self,
+            part: self.part.update(s, false),
+        }.heard(lost, s, None, true)
+    }
+
+    action finish(self) -> State {
+        require all s: Slot {
+            s in self.acks
+        };
+        match self.phase {
+            Committing => Self {
+                ..self,
+                phase: Committed,
+            },
+            Aborting => Self {
+                ..self,
+                phase: Aborted,
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    // The coordinator's run loses what it held in memory.
+    action crash(self) -> State {
+        Self {
+            ..self,
+            votes: {s -> None for s: Slot},
+            acks: {},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.single_write(),
+            self.begin(),
+            self.decide(),
+            self.give_up(),
+            self.finish(),
+            self.crash(),
+            any s: Slot { self.prepare(s), self.commit(s), self.abort(s) },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn all_or_nothing(self) -> Bool {
+        (
+            self.phase == Committed
+            ==> all s: Slot {
+                self.txn_wrote[s]
+            }
+        )
+        && (
+            self.phase == Aborted
+            ==> all s: Slot {
+                !self.txn_wrote[s]
+            }
+        )
+    }
+
+    fn records_match(self) -> Bool {
+        all s: Slot {
+            (self.record[s] == Some(Txn)) == self.txn_wrote[s]
+            && (self.record[s] == Some(Other) ==> s == FIRST && self.single_wrote)
+        }
+    }
+
+    fn key_not_taken(self) -> Bool {
+        all s: Slot {
+            self.part[s] ==> self.record[s] != Some(Other)
+        }
+    }
+}
+
+model fixed {
+    type Slot = {s1, s2};
+    const FIRST = s1;
+    const COMMIT_KEYS_CHECKS_PARTS = true;
+    const COMMIT_PART_CHECKS_FINGERPRINT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::all_or_nothing,
+        State::records_match,
+        State::key_not_taken,
+    ];
+    deadlock = false;
+}
+
+// Before 60bc21a. The transaction prepares its part in the first slot; the
+// single write under the same key commits there, beside it, and records
+// its commit under the key; the transaction's commit then finds that record,
+// takes it for its own and skips the slot's writes (and its part, with its
+// locks, stays). The transaction reports committed with one slot unwritten.
+model before_fix {
+    ..fixed;
+    const COMMIT_KEYS_CHECKS_PARTS = false;
+    const COMMIT_PART_CHECKS_FINGERPRINT = false;
+    invariants = [State::all_or_nothing];
+    expect = invariant(State::all_or_nothing);
+}
+
+// Half the fix, commitKvPart's check alone: the transaction no longer
+// skips the slot, but the single write still takes the key, and the
+// transaction's commit in that slot then fails for ever (it stays
+// committing). commitKeys' refusal is what keeps the key.
+model part_check_only {
+    ..fixed;
+    const COMMIT_KEYS_CHECKS_PARTS = false;
+    invariants = [
+        State::all_or_nothing,
+        State::records_match,
+        State::key_not_taken,
+    ];
+    expect = invariant(State::key_not_taken);
+}
