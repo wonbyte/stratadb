@@ -132,18 +132,19 @@ because they contain keys and account ids.
 
 Messages worth alerting on:
 
-| Message                                              | Meaning                                                       |
-| ---------------------------------------------------- | ------------------------------------------------------------- |
-| `unhandled error`                                    | a bug; has the stack                                          |
-| `rebalance step failed`                              | a slot move is retrying                                       |
-| `transfer recovery attempt failed`                   | a coordinator cannot reach a shard                            |
-| `transaction recovery attempt failed`                | the same, for a multi-slot key-value commit (`txnId`)         |
-| `backup to R2 failed`                                | log shipping or a snapshot failed                             |
-| `backup backlog: change records are not reaching R2` | over 10,000 unshipped records; the shard's storage is filling |
-| `in-doubt resolution failed`                         | a shard could not settle its holds                            |
-| `API_TOKEN secret is not configured`                 | every data request is being refused                           |
-| `ADMIN_TOKEN secret is not configured`               | every operator request is being refused                       |
-| `rate limiter unavailable; request allowed`          | limiting is failing open                                      |
+| Message                                              | Meaning                                                           |
+| ---------------------------------------------------- | ----------------------------------------------------------------- |
+| `unhandled error`                                    | a bug; has the stack                                              |
+| `rebalance step failed`                              | a slot move is retrying                                           |
+| `transfer recovery attempt failed`                   | a coordinator cannot reach a shard                                |
+| `transaction recovery attempt failed`                | the same, for a multi-slot key-value commit (`txnId`)             |
+| `backup to R2 failed`                                | log shipping or a snapshot failed                                 |
+| `backup backlog: change records are not reaching R2` | over 10,000 unshipped records; the shard's storage is filling     |
+| `in-doubt resolution failed`                         | a shard could not settle its holds                                |
+| `API_TOKEN secret is not configured`                 | every data request is being refused                               |
+| `ADMIN_TOKEN secret is not configured`               | every operator request is being refused                           |
+| `rate limiter unavailable; request allowed`          | limiting is failing open                                          |
+| `orphan sweep failed`                                | the orphan sweep could not finish a page; the next run repeats it |
 
 ## Metrics
 
@@ -276,7 +277,7 @@ then delete the first.
 ```sh
 curl -s -H "$AUTH" "$URL/admin/config"
 curl -s -X PUT -H "$AUTH" -H 'content-type: application/json' "$URL/admin/config" \
-  -d '{"cacheEnabled":true,"maxStaleSeconds":30,"readOnly":false,"rateLimitEnabled":true}'
+  -d '{"cacheEnabled":true,"maxStaleSeconds":30,"readOnly":false,"rateLimitEnabled":true,"orphanSweepEnabled":true}'
 ```
 
 The body replaces the whole configuration. Changes take up to about 90
@@ -284,12 +285,13 @@ seconds to reach every location (KV's edge cache of 60 seconds plus each
 isolate's copy of 30). They are operator conveniences, never a
 guarantee: do not rely on `readOnly` to mean "no write is in flight".
 
-| To...                                   | Set                       |
-| --------------------------------------- | ------------------------- |
-| stop writes for maintenance             | `readOnly: true`          |
-| take the Cache API out of the read path | `cacheEnabled: false`     |
-| forbid stale reads                      | `maxStaleSeconds: 0`      |
-| stop rate limiting during an incident   | `rateLimitEnabled: false` |
+| To...                                   | Set                         |
+| --------------------------------------- | --------------------------- |
+| stop writes for maintenance             | `readOnly: true`            |
+| take the Cache API out of the read path | `cacheEnabled: false`       |
+| forbid stale reads                      | `maxStaleSeconds: 0`        |
+| stop rate limiting during an incident   | `rateLimitEnabled: false`   |
+| stop the orphan sweep (below)           | `orphanSweepEnabled: false` |
 
 The rate limits themselves are in `wrangler.jsonc` and change with a
 deploy: 600 requests per minute per client, the same number of failed
@@ -396,11 +398,43 @@ data: every value over 64 KiB, and every binary value, is an object under
 `blobs/`, and the shard holds only a pointer to it. Deleting objects
 there, or adding a lifecycle rule, loses current data, not just history.
 
+**The orphan sweep.** A write uploads a large value before its shard
+commits it. A write that dies in between, or ends without knowing whether
+it applied, leaves an object under `blobs/` that no version references; so
+does a promotion, for the values the old shard took in after the copy's
+restore point. Every hour a Cron Trigger has the Directory carry on a pass
+over `blobs/` (src/orphan-sweep.ts): at most ten pages of 1,000 objects, or
+30 seconds, a run, continuing where the last run stopped; a new pass starts
+a day after the last one finished. An object is put in a shard's trash
+only when it was uploaded more than a day ago and no shard of the map
+references it or holds it in its trash; it is then deleted after the same
+32-day grace period as a replaced value. Nothing is deleted directly. The
+sweep waits while slots move or a copy is being promoted (`outcome`
+`waiting_for_moves`) and does nothing in read-only mode or with
+`orphanSweepEnabled` off.
+
+```sh
+curl -s -H "$AUTH" "$URL/admin/orphan-sweep"          # where it stands
+curl -s -X POST -H "$AUTH" "$URL/admin/orphan-sweep"  # run it now (a new pass if none is under way)
+```
+
+`orphan sweep run` (every run) and `orphan sweep pass finished` in the log
+count objects `scanned`, `young` (under a day old, left alone),
+`referenced`, `trashed` and `trashedBytes`; `large values deleted from the
+trash` counts what each shard's alarm deletes when grace periods end. A
+pass that trashes a large share of what it scans deserves a look before
+the grace period runs out: put `orphanSweepEnabled: false` (nothing more
+is trashed) and find out why. Trashed objects stay in R2 until their 32
+days are over; there is no route that takes one out of the trash, so a
+fix has that long to ship.
+
 **Erasing data.** Deleting a key removes it from the shard at once, but
 earlier versions stay in the backup history (log segments and snapshots)
 until it ages out, after about 30 to 37 days; a large value's object is
 deleted about 32 days after it was replaced or deleted, so that restores
-in the window still find it. A request to erase someone's data is
+in the window still find it. The bytes of a large write that never
+committed (see the orphan sweep above) are deleted about 33 to 34 days
+after the upload. A request to erase someone's data is
 therefore complete after about 37 days. To erase sooner, delete the keys,
 take a new snapshot of every shard, and accept that points before it can
 no longer be restored for those keys: there is no route that rewrites

@@ -347,8 +347,12 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
       );
     });
   } catch (error) {
-    // Only when the one attempt certainly failed; otherwise the orphan
-    // sweep removes an object nothing references.
+    // Only when the one attempt certainly failed: after an unknown outcome,
+    // or a refusal after a retry, an earlier attempt may have been applied
+    // and its version reference this upload. If none did, the object is an
+    // orphan: the Directory's orphan sweep (orphan-sweep.ts) puts it in a
+    // shard's trash once it is a day old and no shard references it, and
+    // it is deleted after the trash's grace period.
     if (uploaded !== null && attempts === 1 && !outcomeUnknown(error)) {
       ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
     }

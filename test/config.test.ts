@@ -23,6 +23,7 @@ const CUSTOM: RuntimeConfig = {
   maxStaleSeconds: 7,
   readOnly: true,
   rateLimitEnabled: false,
+  orphanSweepEnabled: false,
 };
 
 describe("validateConfig", () => {
@@ -30,11 +31,24 @@ describe("validateConfig", () => {
     expect(validateConfig({ ...CUSTOM, extra: 1 })).toEqual(CUSTOM);
   });
 
+  it("turns the orphan sweep on when a stored configuration predates it", () => {
+    const { orphanSweepEnabled: _left, ...older } = CUSTOM;
+    expect(validateConfig(older)).toEqual({
+      ...CUSTOM,
+      orphanSweepEnabled: true,
+    });
+    expect(parseConfig(older)).toEqual({ ...CUSTOM, orphanSweepEnabled: true });
+  });
+
   it.each([
     ["a missing field", { cacheEnabled: true, readOnly: false }],
     ["a non-boolean cacheEnabled", { ...CUSTOM, cacheEnabled: "yes" }],
     ["a non-boolean readOnly", { ...CUSTOM, readOnly: 1 }],
     ["a non-boolean rateLimitEnabled", { ...CUSTOM, rateLimitEnabled: "on" }],
+    [
+      "a non-boolean orphanSweepEnabled",
+      { ...CUSTOM, orphanSweepEnabled: "no" },
+    ],
     ["a negative maxStaleSeconds", { ...CUSTOM, maxStaleSeconds: -1 }],
     ["a fractional maxStaleSeconds", { ...CUSTOM, maxStaleSeconds: 1.5 }],
     [

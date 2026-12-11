@@ -9,6 +9,7 @@
 import { NO_SCOPE } from "./clients";
 import { requireBearerToken } from "./auth";
 import { loadConfig } from "./config";
+import { DIRECTORY_NAME } from "./directory";
 import { DomainError } from "./errors";
 import {
   dispatch,
@@ -20,7 +21,7 @@ import {
   toErrorResponse,
   type RequestContext,
 } from "./http";
-import { log } from "./log";
+import { errorFields, log } from "./log";
 import {
   recordRequest,
   routeNameOf,
@@ -212,7 +213,30 @@ async function respond(ctx: RequestContext): Promise<Response> {
   }
 }
 
+/**
+ * The Cron Trigger (wrangler.jsonc `triggers`): runs the orphan sweep for
+ * a bounded time (orphan-sweep.ts). The Directory checks read-only mode and
+ * `orphanSweepEnabled` itself, so the admin route obeys them too; reading
+ * the configuration here as well spares it a call when the sweep is off.
+ */
+async function scheduled(env: Cloudflare.Env): Promise<void> {
+  const config = await loadConfig(env);
+  if (config.readOnly || !config.orphanSweepEnabled) {
+    return;
+  }
+  try {
+    await env.DIRECTORY.getByName(DIRECTORY_NAME).sweepOrphans();
+  } catch (error) {
+    // The next run carries on from the last page saved.
+    log("error", "scheduled orphan sweep failed", errorFields(error));
+  }
+}
+
 export default {
+  async scheduled(_controller, env, executionContext): Promise<void> {
+    executionContext.waitUntil(scheduled(env));
+  },
+
   async fetch(request, env, executionContext): Promise<Response> {
     // Date.now() is used for the duration only, never for ordering.
     const startedAt = Date.now();

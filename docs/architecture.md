@@ -337,6 +337,42 @@ shard it was restored from, which is fenced off first and emptied after,
 and its version numbers start above the old shard's so that no version is
 ever reused.
 
+### Large values and the orphan sweep
+
+A value over 64 KiB, or one that is not text, is uploaded to R2 under
+`blobs/<random id>` first; the shard then commits an ordinary version
+whose row holds only a reference to the object. When garbage collection
+drops the last version referring to an object, the shard puts the object
+in its trash, and its alarm deletes it 32 days later: longer than backups
+reach back, so a restore to any point they cover finds every object it
+needs.
+
+Some objects are never referenced: the write's Worker died between upload
+and commit, the request gave up after outcomes it could not know, or it was
+refused after a retry (an earlier attempt may have been applied, so it
+keeps its upload). A promotion drops what the old shard took in after the
+copy's restore point, objects included. The **orphan sweep** collects
+these (`src/orphan-sweep.ts`). It runs in the Directory, the one object
+that knows every shard and every slot move, driven by an hourly Cron
+Trigger, and works through `blobs/` a bounded number of pages per run,
+saving its place after each page:
+
+- it ignores objects uploaded less than a day ago. Only the request that
+  uploaded an object can commit it, and a request's retries are over in
+  seconds; a day is also the longest idempotency record;
+- it asks every shard of the map about a page of ids at once, through an
+  index on the object id; an object is in use if any version a shard keeps
+  refers to it (superseded and expired ones included), if it is in a
+  shard's trash, or if a shard that handed its slots on in a promotion
+  needs it;
+- answers taken while a slot changes hands could miss a reference that
+  moved from a shard not yet asked to one already asked, so the sweep does
+  nothing while a move or promotion is under way and throws a page's
+  answers away if the map version changed while it asked;
+- an unused object goes to a shard's trash, and is deleted after the same
+  32 days as any other: nothing references it now, so by then no
+  restorable point can either.
+
 ## Guarantees
 
 | Property             | Guarantee                                                                                                                                                    |
@@ -401,12 +437,13 @@ what must hold. Each file says in its header what it covers, what must hold
 and what it leaves out, and puts a model of the bug a fix closed (expected
 to fail) next to the model of the code as it is (expected to pass):
 
-| File                         | Covers                                                                                                         | Bug models                                                                                 |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `specs/transfer.spock`       | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed       |
-| `specs/kv-idempotency.spock` | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                  | Before commit 60bc21a, and with half of its fix                                            |
-| `specs/large-values.spock`   | Large-value objects in R2 on retried writes: never lose a referenced object, and which orphans may be left     | Before commit 60bc21a; retries slower than version collection                              |
-| `specs/slot-moves.spock`     | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, stale routing, crashes                | No ownership check, change tracking or freeze; no move ids (before 992e482); open findings |
+| File                         | Covers                                                                                                                                        | Bug models                                                                                 |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `specs/transfer.spock`       | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages                                | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed       |
+| `specs/kv-idempotency.spock` | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                                                 | Before commit 60bc21a, and with half of its fix                                            |
+| `specs/large-values.spock`   | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard   |
+| `specs/orphan-sweep.spock`   | The orphan sweep asking several shards while a slot moves                                                                                     | A sweep with no fence on the map version                                                   |
+| `specs/slot-moves.spock`     | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, stale routing, crashes                                               | No ownership check, change tracking or freeze; no move ids (before 992e482); open findings |
 
 `specs/slot-moves.spock` also keeps models of open findings, expected to
 fail until they are fixed. Its properties hold only while a call sent by a
@@ -454,6 +491,8 @@ requests failed.
 | `src/partition.ts`           | Key to slot hashing                                 |
 | `src/shard-map.ts`           | Shard map type, validation and rebalance planning   |
 | `src/directory.ts`           | Directory Durable Object: map authority, slot moves |
+| `src/large-values.ts`        | Large values in R2: upload, read, discard           |
+| `src/orphan-sweep.ts`        | Trashing R2 objects no version references           |
 | `src/slots.ts`               | Per-shard slot ownership states                     |
 | `src/slot-data.ts`           | Paged export, import and purge of a slot            |
 | `src/slot-moves.ts`          | Move ids and change tracking for live slot copies   |

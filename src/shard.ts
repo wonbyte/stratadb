@@ -89,6 +89,8 @@ import {
   type TransferRequest,
 } from "./ledger";
 import {
+  BLOB_ID_MIGRATION_STATEMENTS,
+  blobIdInUse,
   collectGarbage,
   commitKeys,
   KV_MIGRATION_STATEMENTS,
@@ -101,6 +103,7 @@ import {
   readKeys,
   scanKeys,
   slotsWithExpiredKeys,
+  trashOrphans,
   type KvScanPage,
   type KvCommit,
   type KvCommitOutcome,
@@ -124,7 +127,7 @@ import {
   type KvPrepareOutcome,
   type PreparedPart,
 } from "./kv-txn";
-import { blobObjectKey } from "./large-values";
+import { blobObjectId, blobObjectKey, blobSize } from "./large-values";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
@@ -297,6 +300,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
       // data a restore of this shard should bring back.
       "CREATE TABLE blob_heirs (shard TEXT PRIMARY KEY) WITHOUT ROWID",
     ],
+  },
+  {
+    version: 17,
+    name: "finding a large value's object by its id",
+    statements: BLOB_ID_MIGRATION_STATEMENTS,
   },
 ];
 
@@ -1107,28 +1115,40 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     depth = MAX_BLOB_HEIR_DEPTH,
   ): Promise<string[]> {
     const used = new Set(
-      blobs.filter(
-        (blob) =>
-          this.sql
-            .exec(
-              `SELECT 1 FROM kv_versions WHERE blob = ?
-               UNION ALL SELECT 1 FROM blob_trash WHERE blob = ? LIMIT 1`,
-              blob,
-              blob,
-            )
-            .toArray().length > 0,
+      await this.objectsInUse(blobs.map(blobObjectId), depth),
+    );
+    return blobs.filter((blob) => used.has(blobObjectId(blob)));
+  }
+
+  /** {@link blobsInUse} by object id (`blobs/<id>`), for orphan-sweep.ts. */
+  async objectsInUse(
+    ids: readonly string[],
+    depth = MAX_BLOB_HEIR_DEPTH,
+  ): Promise<string[]> {
+    const used = new Set(ids.filter((id) => blobIdInUse(this.sql, id)));
+    const rest = ids.filter((id) => !used.has(id));
+    if (rest.length > 0 && depth > 0) {
+      const answers = await Promise.all(
+        this.blobHeirs().map((heir): Promise<string[]> =>
+          withRetry(() =>
+            this.env.SHARD.getByName(heir).objectsInUse(rest, depth - 1),
+          ),
+        ),
+      );
+      answers.flat().forEach((id) => used.add(id));
+    }
+    return ids.filter((id) => used.has(id));
+  }
+
+  /** Trashes objects the orphan sweep found unused: kv.ts trashOrphans. */
+  async trashOrphans(blobs: readonly string[]): Promise<Result<string[]>> {
+    const result = capture(() =>
+      this.ctx.storage.transactionSync(() =>
+        trashOrphans(this.sql, blobs, Date.now()),
       ),
     );
-    const rest = blobs.filter((blob) => !used.has(blob));
-    if (rest.length > 0 && depth > 0) {
-      for (const heir of this.blobHeirs()) {
-        const theirs: string[] = await withRetry(() =>
-          this.env.SHARD.getByName(heir).blobsInUse(rest, depth - 1),
-        );
-        theirs.forEach((blob) => used.add(blob));
-      }
-    }
-    return [...used];
+    await this.scheduleAlarm();
+    return result;
   }
 
   private blobHeirs(): string[] {
@@ -1833,6 +1853,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       const doomed = due.filter((blob) => !kept.has(blob));
       if (doomed.length > 0) {
         await this.env.BACKUPS.delete(doomed.map(blobObjectKey));
+        log("info", "large values deleted from the trash", {
+          shard: this.shardName(),
+          objects: doomed.length,
+          bytes: doomed.reduce((sum, ref) => sum + blobSize(ref), 0),
+        });
       }
       for (const blob of due) {
         this.sql.exec("DELETE FROM blob_trash WHERE blob = ?", blob);
