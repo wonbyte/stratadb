@@ -287,13 +287,16 @@ async function writeKey(
   }
   const expiresAt = item.expiresAt ?? null;
   const idempotencyKey = `restore:${crypto.randomUUID()}`;
+  let attempts = 0;
   try {
     await write();
   } catch (error) {
     // A refused write did not keep the new object; an unknown outcome
-    // may have, so it stays (as in routes-kv.ts).
+    // may have, so it stays (as in routes-kv.ts). After a retry an
+    // earlier attempt may have been applied: it stays too.
     if (
       uploaded !== null &&
+      attempts === 1 &&
       error instanceof DomainError &&
       error.code !== "unavailable"
     ) {
@@ -303,14 +306,23 @@ async function writeKey(
   }
 
   function write() {
-    return callOwner(ctx.env, [key], (shard) =>
-      shard.putValue(key, item.value ?? "", { kind: "any" }, idempotencyKey, {
-        ...(expiresAt === null ? {} : { ttlMs: Math.max(1, expiresAt - now) }),
-        ...(uploaded === null
-          ? {}
-          : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
-      }),
-    );
+    return callOwner(ctx.env, [key], (shard) => {
+      attempts++;
+      return shard.putValue(
+        key,
+        item.value ?? "",
+        { kind: "any" },
+        idempotencyKey,
+        {
+          ...(expiresAt === null
+            ? {}
+            : { ttlMs: Math.max(1, expiresAt - now) }),
+          ...(uploaded === null
+            ? {}
+            : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
+        },
+      );
+    });
   }
 }
 

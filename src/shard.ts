@@ -389,6 +389,12 @@ export interface PutResult {
   readonly version: number;
   /** True when this was a retry of a write that had already been applied. */
   readonly replayed: boolean;
+  /**
+   * The R2 object the stored version references, or null. On a replay it
+   * is the first attempt's, which can be this call's own upload when an
+   * earlier attempt of the same call was applied but its reply was lost.
+   */
+  readonly blob: string | null;
 }
 
 /** Optional parts of a single-key put. */
@@ -530,10 +536,20 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         const created = replayed
           ? !(existedBefore ?? liveBefore(this.sql, key, snapshot, Date.now()))
           : !existed;
+        const blob = replayed
+          ? (this.sql
+              .exec<{ blob: string | null }>(
+                "SELECT blob FROM kv_versions WHERE key = ? AND seq = ?",
+                key,
+                snapshot,
+              )
+              .toArray()[0]?.blob ?? null)
+          : (extras.blob?.ref ?? null);
         return {
           outcome: created ? "created" : "updated",
           version: snapshot,
           replayed,
+          blob,
         };
       }),
     );

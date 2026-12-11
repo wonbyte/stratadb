@@ -28,7 +28,7 @@ jobs:
     # Scheduled runs only where the deployment is set up, so that a fork
     # of this repository does not run them (and fail) every month.
     if: github.event_name != 'schedule' || vars.CLOUDFLARE_ACCOUNT_ID != ''
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     # For the Cloudflare credentials only; nothing here deploys production.
     environment: production

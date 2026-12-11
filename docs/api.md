@@ -259,7 +259,8 @@ the retry reports what happened.
 | `DELETE /admin/clients/<name>`          | 204     | revoke a client's token                                     |
 
 `POST /admin/clients` takes `{ "name", "scope"? }` (a name of 1 to 32
-lowercase letters, digits and `-`; the scope as in
+lowercase letters, digits and `-`, not `default` or `admin`, which name
+the deployment's own tokens; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
 `{ "name", "token", "scope" }`. `GET /admin/clients` lists
 names, creation times and scopes. Put [Cloudflare

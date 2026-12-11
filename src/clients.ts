@@ -156,15 +156,22 @@ export async function clientOfToken(
     : null;
 }
 
+/**
+ * Names the tokens of the deployment itself use: "default" for API_TOKEN,
+ * "admin" for ADMIN_TOKEN. A client with one of them would share their rate
+ * limit and their label in logs and metrics.
+ */
+const RESERVED_NAMES: ReadonlySet<string> = new Set([DEFAULT_CLIENT, "admin"]);
+
 function validateName(name: unknown): string {
   if (
     typeof name !== "string" ||
     !CLIENT_NAME_PATTERN.test(name) ||
-    name === DEFAULT_CLIENT
+    RESERVED_NAMES.has(name)
   ) {
     throw new DomainError(
       "invalid_request",
-      `a client name is 1 to 32 lowercase letters, digits and dashes, not "${DEFAULT_CLIENT}"`,
+      `a client name is 1 to 32 lowercase letters, digits and dashes, not "${DEFAULT_CLIENT}" or "admin"`,
     );
   }
   return name;

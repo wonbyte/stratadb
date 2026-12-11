@@ -198,6 +198,33 @@ describe("multi-slot key-value transactions", () => {
     expect((await read(a)).value).toBe("after");
   });
 
+  it("refuses a single-slot write that reuses a prepared transaction's idempotency key", async () => {
+    const [a, b] = keysOnDistinctShards(2, "reuse") as [string, string];
+    // Another key in a's slot (same hash tag), not locked by the transaction.
+    const neighbour = a.replace(":k", ":n");
+    expect(slotOf(neighbour)).toBe(slotOf(a));
+    const txnId = unique("reuse");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+
+    const reused = await shardStub(initialOwner(a)).commitKeys(
+      {
+        reads: [],
+        writes: [{ key: neighbour, value: "intruder" }],
+        idempotencyKey: txnId,
+        fingerprint: "other",
+      },
+      "r",
+    );
+    expect(reused.ok ? "ok" : reused.error.code).toBe("idempotency_conflict");
+
+    // The transaction still applies its writes in that slot.
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+  });
+
   it("is finished by the coordinator's alarm when the caller goes away", async () => {
     const [a, b] = keysOnDistinctShards(2, "alarm") as [string, string];
     const txnId = unique("alarm");

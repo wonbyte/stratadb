@@ -951,6 +951,23 @@ export function commitKeys(
   if (replay !== null) {
     return replay;
   }
+  // A multi-slot transaction prepared in this slot under the same key
+  // records its commit under that key: a write here would take its place,
+  // and the transaction would then skip this slot's writes.
+  if (
+    sql
+      .exec(
+        "SELECT 1 FROM kv_parts WHERE txn_id = ? AND slot = ? LIMIT 1",
+        commit.idempotencyKey,
+        slot,
+      )
+      .toArray().length > 0
+  ) {
+    throw new DomainError(
+      "idempotency_conflict",
+      `idempotency key ${commit.idempotencyKey} is in use by a transaction`,
+    );
+  }
   assertUnlocked(
     sql,
     commit.reads.map((read) => read.key),

@@ -44,7 +44,7 @@ jobs:
 
   production:
     needs: check
-    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     # With required reviewers on this environment, GitHub pauses here until
     # someone approves.

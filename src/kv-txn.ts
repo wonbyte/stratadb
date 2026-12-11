@@ -285,10 +285,19 @@ export function commitKvPart(
   now: number,
 ): number {
   const committed = findCommitted(sql, ref.txnId, ref.slot);
+  const part = findPart(sql, ref.txnId, ref.slot);
   if (committed !== null) {
+    // The record is this part's only if nothing of the part is left. A
+    // prepared part next to a record is a different commit under the same
+    // key (commitKeys refuses that now); never skip the part's writes.
+    if (part !== null && committed.fingerprint !== part.fingerprint) {
+      throw new DomainError(
+        "idempotency_conflict",
+        `idempotency key ${ref.txnId} was already used for a different commit`,
+      );
+    }
     return committed.seq;
   }
-  const part = findPart(sql, ref.txnId, ref.slot);
   if (part === null || part.attempt !== ref.attempt) {
     throw new DomainError(
       "transaction_not_prepared",

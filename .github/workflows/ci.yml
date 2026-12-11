@@ -20,16 +20,20 @@ jobs:
     # GitHub-hosted runner, so the pipeline keeps working if ember is down:
     # delete the variable and re-run.
     #
-    # Every pull request runs on a GitHub-hosted runner, forks, branches of
-    # this repository and Dependabot alike: its code has not been reviewed
-    # yet, and the ember runners also run the production deploy, which
-    # holds the Cloudflare and API tokens. Only the gate that deploy.yml
-    # calls, on reviewed code from main, uses ember.
+    # Only reviewed code from main runs on ember: every pull request (forks,
+    # branches of this repository and Dependabot alike) and every run from
+    # another branch (a manual Deploy run started on a branch, say) is
+    # GitHub-hosted. The ember runners also run the production deploy,
+    # which holds the Cloudflare and API tokens.
+    #
+    # This expression is not the control: a pull request can edit it. The
+    # control is on the runners' side (docs/deploying.md, "Self-hosted
+    # runners"): ember takes jobs only from workflows on main.
     runs-on: >-
       ${{
-        github.event_name == 'pull_request'
-        && 'ubuntu-latest'
-        || vars.RUNNER || 'ubuntu-latest'
+        github.ref == 'refs/heads/main'
+        && github.event_name != 'pull_request'
+        && vars.RUNNER || 'ubuntu-latest'
       }}
     # Always bounded: a hung job on a self-hosted runner costs money.
     timeout-minutes: 15
@@ -59,9 +63,9 @@ jobs:
   oldest-node:
     runs-on: >-
       ${{
-        github.event_name == 'pull_request'
-        && 'ubuntu-latest'
-        || vars.RUNNER || 'ubuntu-latest'
+        github.ref == 'refs/heads/main'
+        && github.event_name != 'pull_request'
+        && vars.RUNNER || 'ubuntu-latest'
       }}
     timeout-minutes: 15
     steps:

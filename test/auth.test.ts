@@ -248,7 +248,7 @@ describe("per-client tokens", () => {
     const again = await callJson("POST", "/admin/clients", { name });
     expect(again.status).toBe(409);
     expect((await again.json<ErrorBody>()).error).toBe("client_exists");
-    for (const bad of ["default", "Upper", "", "x".repeat(33), 7]) {
+    for (const bad of ["default", "admin", "Upper", "", "x".repeat(33), 7]) {
       const response = await callJson("POST", "/admin/clients", {
         name: bad,
       });

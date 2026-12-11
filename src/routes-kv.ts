@@ -327,9 +327,13 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
         )
       : null;
   let result;
+  // callOwner retries; an attempt whose outcome is unknown may have been
+  // applied, and then the version references this upload.
+  let attempts = 0;
   try {
-    result = await callOwner(ctx.env, [key], (shard) =>
-      shard.putValue(
+    result = await callOwner(ctx.env, [key], (shard) => {
+      attempts++;
+      return shard.putValue(
         key,
         uploaded === null ? (text as string) : "",
         condition,
@@ -340,16 +344,18 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
             ? {}
             : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
         },
-      ),
-    );
+      );
+    });
   } catch (error) {
-    if (uploaded !== null && !outcomeUnknown(error)) {
+    // Only when the one attempt certainly failed; otherwise the orphan
+    // sweep removes an object nothing references.
+    if (uploaded !== null && attempts === 1 && !outcomeUnknown(error)) {
       ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
     }
     throw error;
   }
-  if (uploaded !== null && result.replayed) {
-    // The first attempt's upload is the one kept.
+  if (uploaded !== null && result.blob !== uploaded.blob) {
+    // A replay of an earlier request: its upload is the one kept.
     ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
   }
   const { outcome, version, replayed } = result;

@@ -163,8 +163,11 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - reached by: P6, P5
 - input: PR code, workflow dispatch inputs
 - invariants:
-  - I14 Every pull request runs on a GitHub-hosted runner, never on the self-hosted runners that deploy
-    production, and gets no environment secret. Enforced: `.github/workflows/ci.yml` `runs-on`.
+  - I14 Only workflows on `main` run on the self-hosted runners that deploy production: every pull request
+    and every run from another branch is GitHub-hosted and gets no environment secret. Enforced: the runner
+    group's workflow restriction (or, while `RUNNER` is unset, no runner access at all), docs/deploying.md
+    "Self-hosted runners"; the `runs-on` expressions in `.github/workflows/` only choose, since a pull request
+    can edit them.
   - I15 Secrets live in GitHub environments (`production`, `monitoring`), and the client is published
     only from the `npm` environment, which npm's trusted publisher requires. Every environment admits
     only `main` (deployment-branch rule in the repository settings, docs/deploying.md). Enforced:

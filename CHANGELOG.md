@@ -9,6 +9,18 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- A single-slot write that reuses the Idempotency-Key of a multi-slot
+  transaction prepared in its slot is refused with `idempotency_conflict`.
+  It used to take the transaction's commit record, and the transaction
+  then skipped that slot's writes (found by a security audit).
+- An internal retry of a large-value write no longer deletes the R2 object
+  of the version the first attempt stored, when that attempt was applied
+  but its reply was lost (also in key restores).
+- `admin` is reserved as a client name, like `default`: such a client
+  shared the operator token's rate limit and log label.
+- Self-hosted runners are chosen only for runs on `main`, never for a run
+  started on another branch; docs/deploying.md says how to make the runners
+  themselves refuse other jobs, which is the real control.
 - A Directory read shared by the requests of an isolate is waited on for
   at most 2 seconds before a request reads for itself: a read left behind
   by a cancelled request can no longer hang later re-routing.

@@ -316,6 +316,48 @@ describe("large values", () => {
     });
   });
 
+  it("tells a replayed large write which object its stored version references", async () => {
+    // A retry of the same call carries the same upload; a retry of an
+    // earlier request carries a different one. Only the second may go.
+    const key = unique("large-replay");
+    const shard = shardStub(initialOwner(key));
+    const idempotencyKey = unique("idem");
+    const extras = (ref: string) => ({ blob: { ref, digest: "blob:d" } });
+    const first = await shard.putValue(
+      key,
+      "",
+      { kind: "any" },
+      idempotencyKey,
+      extras("10:first"),
+    );
+    expect(first.ok && first.value).toMatchObject({
+      replayed: false,
+      blob: "10:first",
+    });
+    const same = await shard.putValue(
+      key,
+      "",
+      { kind: "any" },
+      idempotencyKey,
+      extras("10:first"),
+    );
+    expect(same.ok && same.value).toMatchObject({
+      replayed: true,
+      blob: "10:first",
+    });
+    const other = await shard.putValue(
+      key,
+      "",
+      { kind: "any" },
+      idempotencyKey,
+      extras("10:second"),
+    );
+    expect(other.ok && other.value).toMatchObject({
+      replayed: true,
+      blob: "10:first",
+    });
+  });
+
   it("refuses a value above the large-value limit", async () => {
     const response = await call(`/kv/${unique("huge")}`, {
       method: "PUT",

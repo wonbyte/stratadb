@@ -133,6 +133,26 @@ too, or a workflow on any branch can enter it and read its secrets:
   workflow `client.yml`, environment `npm`), so only a job on `main` can
   publish the client.
 
+### Self-hosted runners
+
+With `RUNNER` set, the jobs that run on main (the deploy, its gate, the
+monitors and drills) use those runners; pull requests and runs from other
+branches never do. The workflow files choose the runner, though, and a pull
+request can edit a workflow file. A self-hosted runner that also deploys
+must therefore refuse such jobs itself:
+
+- Put the runners in a **runner group** that only this repository may use,
+  limited to the workflows on `refs/heads/main` (Settings → Actions →
+  Runner groups → "Selected workflows", for example
+  `wonbyte/stratadb/.github/workflows/deploy.yml@refs/heads/main`).
+- Leave "Allow public repositories" off for the group, and in Settings →
+  Actions → General require approval for workflows from fork pull requests.
+- Prefer ephemeral runners (a fresh machine for each job), so one job can
+  leave nothing behind for the next.
+- When `RUNNER` is not set, take the repository out of the runners'
+  access (for ember, the GitHub App's repository access): runners that
+  are not used should not be reachable either.
+
 The deploy uploads both tokens to the Worker, so the GitHub environment
 secrets are the single source of truth. Changing one cuts off every client
 that still uses the old value, so rotate without downtime:
