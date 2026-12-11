@@ -64,7 +64,7 @@ Copy the `production` environment in `wrangler.jsonc` and change:
 A custom domain is what makes the read cache work. Then deploy it the
 same way, with `--env <name>`, and pin the KV ids that the first deploy
 printed so that every later deploy binds the same data. For deploys from
-GitHub Actions, with an approval step, follow the one-time setup below.
+CI, follow the one-time setup below.
 
 After the first deploy:
 
@@ -84,91 +84,80 @@ There is one deployed environment, `production`: the Worker
 R2 bucket. (The top level of `wrangler.jsonc` is only for local development
 and tests.)
 
-Every push to `main` runs `.github/workflows/deploy.yml`:
+The repository lives on ore (<https://git.wonbyte.dev/wonbyte/stratadb>),
+and its pipeline is `.ore/ci.json`. Every push runs:
 
-1. **check**: the gate (`npm run check`).
-2. **production**: waits for approval, deploys, then a read-only smoke test
-   (`scripts/smoke.mjs --read-only`).
+1. **install** (`npm ci`, cached on `package-lock.json`), then **check**
+   (`npm run check`) and **oldest-node** (the same check on the step
+   image's Node.js 22, from a fresh checkout).
 
-Pull requests run the gate only (`.github/workflows/ci.yml`). Every pull
-request, from a fork, a branch of this repository or Dependabot, runs on a
-GitHub-hosted runner, never on ember: its code is not reviewed yet, and
-the ember runners also carry the production deploy's secrets.
+A push to `main`, which lands through ore's merge queue, also runs:
+
+2. **deploy**: deploys `production`, then a read-only smoke test
+   (`scripts/smoke.mjs --read-only`) against `https://db.wonbyte.dev`.
+3. **docs**: builds and deploys the docs site.
+4. **client**: publishes `@wonbyte/stratadb-client` unless its version is
+   out already (`scripts/ore/publish-client.sh`).
+
+The monitors and drills are steps with schedules of their own (UTC), so
+they run on the head of `main` with the secrets they need:
+
+| Step            | When            | What                                                            |
+| --------------- | --------------- | --------------------------------------------------------------- |
+| `latency`       | hourly at :41   | `scripts/latency-check.mjs` (runbook)                           |
+| `restore-drill` | the 3rd, 04:17  | `scripts/restore-drill.mjs` against production                  |
+| `load-test`     | Mondays, 05:23  | `scripts/ore/load-test.sh`, a throwaway Worker                  |
+| `deploy-guide`  | the 14th, 06:37 | `scripts/ore/deploy-guide.sh`, this guide's steps               |
+| `deps`          | Mondays, 07:29  | `scripts/deps-update.mjs`, a pull request of newer npm releases |
 
 There is no staging environment, so nothing exercises a new version on
 Cloudflare before production gets it. The gate runs the whole test suite
-inside the real Workers runtime, and the approval step is the last check.
+inside the real Workers runtime, and the merge queue tests each pull
+request on top of `main` before it lands.
 
 ### One-time setup
 
-In the repository's **Settings**:
+On ore, in the repository's **Settings**:
 
-| Where                              | Name                    | Value                                              |
-| ---------------------------------- | ----------------------- | -------------------------------------------------- |
-| Environment `production`, secret   | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template  |
-| Actions variables                  | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id (not a secret)           |
-| Actions variables                  | `RUNNER`                | `ember` (omit to use GitHub-hosted runners)        |
-| Environment `production`, secret   | `API_TOKEN`             | `openssl rand -hex 32` (for applications)          |
-| Environment `production`, secret   | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators) |
-| Environment `production`, variable | `WORKER_URL`            | `https://db.wonbyte.dev`                           |
-| Environment `monitoring`, secret   | `ANALYTICS_API_TOKEN`   | token with only "Account Analytics: Read"          |
+- A branch rule for `main` with required role **admin**. ore hands
+  repository secrets only to runs for refs a rule restricts to admins, so
+  a branch anyone else can push to never sees them.
+- These CI secrets:
+
+| Name                    | Value                                                   |
+| ----------------------- | ------------------------------------------------------- |
+| `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template       |
+| `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id (not a secret)                |
+| `API_TOKEN`             | `openssl rand -hex 32` (for applications)               |
+| `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators)      |
+| `ANALYTICS_API_TOKEN`   | token with only "Account Analytics: Read"               |
+| `NPM_TOKEN`             | npm token that may publish `@wonbyte/stratadb-client`   |
+| `DEPS_TOKEN`            | ore personal access token with write on this repository |
+
+A run whose steps name a secret that is not set does not start, and says
+which one is missing.
 
 Production is served on a custom domain, `db.wonbyte.dev`, because the
 Cache API is a no-op on `workers.dev` addresses: the read cache would never
 hit there. Creating the domain on deploy needs a token that may also edit
 Workers Routes and DNS on the `wonbyte.dev` zone.
 
-Add yourself as a **required reviewer** on the `production` environment to
-get the approval step, and limit its **deployment branches** to `main`.
-Keep the Cloudflare credentials as secrets of that environment, not of the
-repository: repository secrets are readable by any workflow on any branch,
-which could then deploy without the approval step.
-
-Limit the **deployment branches** of every other environment to `main`
-too, or a workflow on any branch can enter it and read its secrets:
-
-- `monitoring`: holds `ANALYTICS_API_TOKEN`.
-- `npm`: holds no secret, but npm's trusted publisher for
-  `@wonbyte/stratadb-client` names it (repository `wonbyte/stratadb`,
-  workflow `client.yml`, environment `npm`), so only a job on `main` can
-  publish the client.
-
-### Self-hosted runners
-
-With `RUNNER` set, the jobs that run on main (the deploy, its gate, the
-monitors and drills) use those runners; pull requests and runs from other
-branches never do. The workflow files choose the runner, though, and a pull
-request can edit a workflow file. A self-hosted runner that also deploys
-must therefore refuse such jobs itself:
-
-- Put the runners in a **runner group** that only this repository may use,
-  limited to the workflows on `refs/heads/main` (Settings → Actions →
-  Runner groups → "Selected workflows", for example
-  `wonbyte/stratadb/.github/workflows/deploy.yml@refs/heads/main`).
-- Leave "Allow public repositories" off for the group, and in Settings →
-  Actions → General require approval for workflows from fork pull requests.
-- Prefer ephemeral runners (a fresh machine for each job), so one job can
-  leave nothing behind for the next.
-- When `RUNNER` is not set, take the repository out of the runners'
-  access (for ember, the GitHub App's repository access): runners that
-  are not used should not be reachable either.
-
-The deploy uploads both tokens to the Worker, so the GitHub environment
-secrets are the single source of truth. Changing one cuts off every client
+The deploy uploads both tokens to the Worker, so the ore CI secrets are
+the single source of truth. Changing one cuts off every client
 that still uses the old value, so rotate without downtime:
 
 1. `wrangler secret put API_TOKEN_NEXT --env production` with the new value;
    both are now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
 2. Move every client (ore's `STRATADB_TOKEN`, say) to the new value.
-3. Set the new value as the `API_TOKEN` environment secret, re-run the Deploy
-   workflow, then `wrangler secret delete API_TOKEN_NEXT --env production`.
+3. Set the new value as the `API_TOKEN` CI secret, start a new CI run of
+   `main`, then `wrangler secret delete API_TOKEN_NEXT --env production`.
 
 The deploy refuses to run if either token is missing or if they are the
 same.
 
 ### Rules
 
-- Always deploy with `wrangler deploy` (the workflow does). The configuration
+- Always deploy with `wrangler deploy` (the pipeline does). The configuration
   declares Durable Object classes in `exports`, so `wrangler versions upload`
   and gradual rollouts are rejected by Cloudflare.
 - A rollback cannot cross a deploy that changed the `exports` block. Treat

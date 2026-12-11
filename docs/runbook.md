@@ -23,16 +23,16 @@ can NOT be reproduced locally. There is no staging environment, so they
 are first exercised on production: watch the first deploy closely, before
 real data depends on it.
 
-| Area                                     | Why it could not be verified locally                 |
-| ---------------------------------------- | ---------------------------------------------------- |
-| The deploy workflow itself               | needs the Cloudflare account and GitHub environments |
-| Automatic creation of KV and R2          | happens on the first real `wrangler deploy`          |
-| KV propagation delay (shard map, config) | local KV is instantly consistent                     |
-| Cache API across locations and its TTLs  | one local cache; simulator ignores fake timers       |
-| Analytics Engine data and queries        | local binding accepts writes but stores nothing      |
-| Rate limiting across locations           | one local counter                                    |
-| Behaviour during a Worker deploy         | version skew between Worker and objects              |
-| Real latency and throughput              | `scripts/load.mjs` has only been run locally         |
+| Area                                     | Why it could not be verified locally              |
+| ---------------------------------------- | ------------------------------------------------- |
+| The deploy pipeline itself               | needs the Cloudflare account and ore's CI secrets |
+| Automatic creation of KV and R2          | happens on the first real `wrangler deploy`       |
+| KV propagation delay (shard map, config) | local KV is instantly consistent                  |
+| Cache API across locations and its TTLs  | one local cache; simulator ignores fake timers    |
+| Analytics Engine data and queries        | local binding accepts writes but stores nothing   |
+| Rate limiting across locations           | one local counter                                 |
+| Behaviour during a Worker deploy         | version skew between Worker and objects           |
+| Real latency and throughput              | `scripts/load.mjs` has only been run locally      |
 
 ## Daily checks
 
@@ -61,7 +61,7 @@ Set up in the Cloudflare dashboard (Notifications), not in this repository:
 | `stratadb: /health failing`                   | the health check on `db.wonbyte.dev/health` fails twice in a row, and again when it recovers |
 | `Workers: new error detected (stratadb, ore)` | Workers Observability finds a new kind of error in any Worker                                |
 
-And one in this repository, the "Latency alert" workflow (below).
+And one in this repository, the `latency` CI step (below).
 
 Both send email to the account's address. The health check
 (`stratadb-production-health`, under the zone's Health Checks) probes once
@@ -72,9 +72,9 @@ audit only shows in the logs and the daily checks above.
 
 ### Latency alert
 
-The "Latency alert" workflow runs every hour at :41. It reads the last
-hour of request metrics from Analytics Engine (`scripts/latency-check.mjs`)
-and fails, which GitHub emails about, when:
+The `latency` step of `.ore/ci.json` runs every hour at :41 (UTC), on its
+own schedule. It reads the last hour of request metrics from Analytics
+Engine (`scripts/latency-check.mjs`) and fails when:
 
 - a route that served at least 50 requests in the hour is over its budget:
   `/kv` p99 1,500 ms, `/transactions/commit` p99 1,500 ms,
@@ -85,19 +85,19 @@ The budgets sit well above normal. In early December 2026, hourly `/kv`
 p99 ran 200 to 500 ms until 2026-12-04 19:00 UTC, then 700 to 1,200 ms
 with no deploy in between. The rise was in cache misses, and since callers
 are recorded the slowest misses come from ore's `cron` caller. Override
-the budgets with the repository variable `LATENCY_BUDGETS` (same format as
-the script's `--budget`).
+the budgets with `--budget` (same format as the script's) in the step's
+command in `.ore/ci.json`. A failed run shows in the repository's CI runs
+on ore.
 
 Setup, once:
 
 1. Create a Cloudflare API token with only **Account > Account Analytics
    > Read**, for this one account.
-2. In GitHub, Settings > Environments, create `monitoring` (no required
-   reviewers: an hourly check that waits for approval is useless) and add
-   the secret `ANALYTICS_API_TOKEN`. Add `CLOUDFLARE_ACCOUNT_ID` as a
-   variable there, unless it is still a repository-level secret.
+2. On ore, add it as the CI secret `ANALYTICS_API_TOKEN` of the repository
+   (`CLOUDFLARE_ACCOUNT_ID` is set already for the deploy).
 
-Until the secret exists, each run passes with a warning. To look by hand:
+Until the secret exists, the hourly run does not start and says which
+secret is missing. To look by hand:
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=... ANALYTICS_API_TOKEN=... \
@@ -206,10 +206,11 @@ GROUP BY outcome, failure
 
 ## Deploying
 
-Merging to `main` runs the gate, waits for approval, deploys production
-and runs a read-only smoke test (`.github/workflows/deploy.yml`). There is
-no staging environment: review the change and the gate result before
-approving, because approval is the last check.
+Merging to `main` (through ore's merge queue, which tests the change on
+top of `main` first) runs the gate, deploys production and runs a
+read-only smoke test (`.ore/ci.json`). There is no staging environment:
+review the change and the gate result before merging, because the merge
+is the last check.
 
 - **Always `wrangler deploy`.** The configuration declares Durable Object
   classes in `exports`; `wrangler versions upload` and gradual rollouts are
@@ -221,15 +222,15 @@ approving, because approval is the last check.
   against the new schema and the new code against the old, because a
   rollback (and the moment of a deploy) mixes versions. Never edit a
   migration that has been deployed; add a new one.
-- **Rolling back code** that did not change `exports`: re-run the Deploy
-  workflow on the previous commit, or `npx wrangler rollback --env
+- **Rolling back code** that did not change `exports`: start a CI run
+  of the previous commit on `main`, or `npx wrangler rollback --env
 production`. Data written by the newer code stays; that is what
   expand-then-contract is for.
 
 ### Tokens
 
-There are two, both secrets of the GitHub `production` environment that
-every deploy uploads with the code:
+There are two, both CI secrets of the repository on ore that every deploy
+uploads with the code:
 
 - `API_TOKEN` for applications: key-value, transactions and the ledger.
 - `ADMIN_TOKEN` for operators: everything below `/admin` (rebalancing,
@@ -239,7 +240,7 @@ They must differ; the deploy refuses identical values. To rotate one
 without cutting clients off, first add the new value as `API_TOKEN_NEXT`
 (or `ADMIN_TOKEN_NEXT`) with `wrangler secret put ... --env production`, so
 that both are accepted; move every client (ore's `STRATADB_TOKEN`) to it;
-then change the GitHub environment secret, re-run the Deploy workflow, and
+then change the CI secret, start a new CI run of `main`, and
 delete the `_NEXT` secret.
 
 **Protect `/admin`.** If the deployment has a custom domain, put a
@@ -634,9 +635,8 @@ What to know:
 - Refused while slots are moving or another promotion runs.
 
 **Run a restore drill regularly.** A backup that has never been restored is
-a hope, not a backup. The "Restore drill" workflow does it for every shard
-on the 3rd of each month (approve it like a deploy, at a quiet time) and on
-demand. By hand:
+a hope, not a backup. The `restore-drill` CI step does it for every shard
+on the 3rd of each month at 04:17 UTC, a quiet time. By hand:
 
 ```sh
 DRILL_URL=$URL DRILL_ADMIN_TOKEN=... node scripts/restore-drill.mjs
@@ -681,15 +681,14 @@ version numbers. That tool does not exist yet.
 **Production is live (it holds ore's catalog): never load-test it.** The
 load test writes accounts that can never be removed.
 
-The "Load test" workflow (Actions, "Run workflow") measures a real
+The `load-test` CI step (`scripts/ore/load-test.sh`) measures a real
 deployment without touching production: it deploys the current code as a
 separate Worker, `stratadb-loadtest`, with its own empty Durable Objects,
 KV namespaces and R2 bucket, runs `scripts/load.mjs` against it, and then
 deletes all of it (`scripts/teardown.mjs`), whether the test
-passed or not. The report, and the same as JSON, land in the run's
-summary. Inputs: duration, concurrency, accounts and latency budgets. It
-waits for approval like a deploy, because it reads the Cloudflare
-credentials from the production environment.
+passed or not. The report is in the step's log. `DURATION`,
+`CONCURRENCY`, `ACCOUNTS` and `BUDGET` change its defaults when it is run
+by hand.
 
 It also runs every Monday at 05:23 UTC as a **performance regression
 gate**: the run fails when a latency budget is broken. The default budgets
@@ -706,7 +705,7 @@ were pooled:
 Pooling cut `transfer-2pc` from p50 307 ms / p99 456 ms, with
 `transfer-2pc` throughput up from 60 to 77 per second. When a change
 legitimately moves a number, change the default in
-`.github/workflows/load-test.yml` in the same commit, and say why.
+`scripts/ore/load-test.sh` in the same commit, and say why.
 
 Its numbers err on the slow side: the deployment is on workers.dev, where
 the read cache stores nothing, so every read goes to a shard. Its rate
@@ -737,16 +736,16 @@ on afterwards.
 
 ## Deploy guide check
 
-The "Deploy guide check" workflow (Actions tab; also monthly) follows
-"Deploy your own" in `docs/deploying.md` on a fresh runner: it deploys the
+The `deploy-guide` CI step (on the 14th of each month) follows
+"Deploy your own" in `docs/deploying.md` (`scripts/ore/deploy-guide.sh`): it deploys the
 top level of `wrangler.jsonc` as `stratadb-guide` on workers.dev, runs
 every README tour and operator command against it
 (`scripts/readme-tour.mjs`, which checks each answer), then deletes the
 Worker, its KV namespaces and its bucket (`scripts/teardown.mjs
 stratadb-guide`). A failure means a newcomer would hit the same problem:
 fix the guide or the README, not the check. Like the load test, it
-borrows the `production` environment's Cloudflare credentials, so it waits
-for approval, but it never touches production.
+uses the Cloudflare credentials of the deploy, but it never touches
+production.
 
 ## Limits
 

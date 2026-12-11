@@ -25,9 +25,9 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
   client library or the API. Controls: those strings only. Trusted for: nothing.
 - P5 Operator: holder of `ADMIN_TOKEN`; runs `/admin` routes and `scripts/`. Trusted for: everything in
   the deployment, including restore, rebalance, config and client management.
-- P6 Repository contributor: opens pull requests, possibly from a fork. Controls: code and workflow files
-  of the PR. Trusted for: nothing until merged.
-- P7 Cloudflare account and the GitHub `production` environment: trusted (out of scope).
+- P6 Repository contributor: opens pull requests, possibly from a fork. Controls: code and the pipeline
+  file of the PR. Trusted for: nothing until merged.
+- P7 Cloudflare account and the repository's CI secrets on ore: trusted (out of scope).
 
 ## Assets
 
@@ -53,7 +53,7 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
   read cache answer that is staler than docs/api.md allows. Where: S2, S3, S5.
 - W6 Client library: a P4 string (key, account id) changes the method, path or route of the request the
   client sends, or a client retry applies a write twice. Where: S6.
-- W7 CI: a fork PR (P6) runs with secrets or the production environment, or workflow input injection.
+- W7 CI: a fork PR (P6) runs with the deploy's secrets, or input injection into a CI run.
   Where: S7.
 
 ## Not wanted
@@ -159,19 +159,18 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 
 ### S7 CI and release
 
-- paths: `.github/workflows/**`, `scripts/**`, `wrangler*.jsonc`
+- paths: `.ore/ci.json`, `scripts/**`, `wrangler*.jsonc`
 - reached by: P6, P5
-- input: PR code, workflow dispatch inputs
+- input: PR code, inputs of a CI run started by hand
 - invariants:
-  - I14 Only workflows on `main` run on the self-hosted runners that deploy production: every pull request
-    and every run from another branch is GitHub-hosted and gets no environment secret. Enforced: the runner
-    group's workflow restriction (or, while `RUNNER` is unset, no runner access at all), docs/deploying.md
-    "Self-hosted runners"; the `runs-on` expressions in `.github/workflows/` only choose, since a pull request
-    can edit them.
-  - I15 Secrets live in GitHub environments (`production`, `monitoring`), and the client is published
-    only from the `npm` environment, which npm's trusted publisher requires. Every environment admits
-    only `main` (deployment-branch rule in the repository settings, docs/deploying.md). Enforced:
-    `.github/workflows/client.yml` `environment`, `.github/workflows/deploy.yml`.
+  - I14 Only runs for `main` receive secrets: ore hands repository CI secrets only to runs for refs that a
+    branch rule restricts to admins, and `main` is the only such ref. Every pull request, merge queue test
+    and run of another branch gets none, and ore refuses to start one whose steps name a secret. A merge
+    queue run also leaves out every step that names a secret. Enforced: ore (src/ci/secrets.ts), the `main`
+    branch rule (required role admin), docs/deploying.md "One-time setup".
+  - I15 Scheduled steps (`latency`, `restore-drill`, `load-test`, `deploy-guide`) run the head of `main`
+    only, so they hold its secrets under I14 and nothing else. Only an admin may set inputs for a run
+    whose steps use secrets. Enforced: ore (src/ci/schedule.ts, src/ci/trigger.ts).
 - sinks: Cloudflare deploys, npm publish.
 
 ## Global invariants

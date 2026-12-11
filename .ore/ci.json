@@ -1,0 +1,109 @@
+{
+  "on": {
+    "branches": ["*"]
+  },
+  "steps": [
+    {
+      "name": "install",
+      "run": "npm ci",
+      "cache": ["package-lock.json"],
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "check",
+      "run": "node --version && npm run check",
+      "timeoutMinutes": 15,
+      "needs": ["install"]
+    },
+    {
+      "name": "oldest-node",
+      "run": "scripts/ore/oldest-node.sh",
+      "fresh": true,
+      "timeoutMinutes": 20,
+      "needs": ["install"]
+    },
+    {
+      "name": "deploy",
+      "run": "scripts/deploy.sh production && SMOKE_URL=https://db.wonbyte.dev SMOKE_API_TOKEN=\"$API_TOKEN\" SMOKE_ADMIN_TOKEN=\"$ADMIN_TOKEN\" node scripts/smoke.mjs --read-only",
+      "on": {
+        "branches": ["main"]
+      },
+      "secrets": [
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "API_TOKEN",
+        "ADMIN_TOKEN"
+      ],
+      "timeoutMinutes": 15,
+      "needs": ["check", "oldest-node"]
+    },
+    {
+      "name": "docs",
+      "run": "node scripts/build-docs.mjs && npx wrangler deploy -c wrangler.docs.jsonc",
+      "on": {
+        "branches": ["main"]
+      },
+      "secrets": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "timeoutMinutes": 10,
+      "needs": ["deploy"]
+    },
+    {
+      "name": "client",
+      "run": "scripts/ore/publish-client.sh",
+      "on": {
+        "branches": ["main"]
+      },
+      "secrets": ["NPM_TOKEN"],
+      "timeoutMinutes": 10,
+      "needs": ["check"]
+    },
+    {
+      "name": "latency",
+      "run": "node scripts/latency-check.mjs",
+      "on": {
+        "schedule": ["41 * * * *"]
+      },
+      "secrets": ["ANALYTICS_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "timeoutMinutes": 5
+    },
+    {
+      "name": "restore-drill",
+      "run": "DRILL_URL=https://db.wonbyte.dev DRILL_ADMIN_TOKEN=\"$ADMIN_TOKEN\" node scripts/restore-drill.mjs",
+      "on": {
+        "schedule": ["17 4 3 * *"]
+      },
+      "secrets": ["ADMIN_TOKEN"],
+      "timeoutMinutes": 30
+    },
+    {
+      "name": "load-test",
+      "run": "scripts/ore/load-test.sh",
+      "on": {
+        "schedule": ["23 5 * * 1"]
+      },
+      "secrets": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "timeoutMinutes": 30,
+      "needs": ["install"]
+    },
+    {
+      "name": "deploy-guide",
+      "run": "scripts/ore/deploy-guide.sh",
+      "on": {
+        "schedule": ["37 6 14 * *"]
+      },
+      "secrets": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+      "timeoutMinutes": 20,
+      "needs": ["install"]
+    },
+    {
+      "name": "deps",
+      "run": "node scripts/deps-update.mjs wonbyte/stratadb",
+      "on": {
+        "schedule": ["29 7 * * 1"]
+      },
+      "secrets": ["DEPS_TOKEN"],
+      "fresh": true,
+      "timeoutMinutes": 15
+    }
+  ]
+}
