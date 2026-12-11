@@ -8,9 +8,11 @@ import { slotOf } from "../src/partition";
 import {
   callOwner,
   clearMapCache,
+  clearSharedRead,
   mapSourceFor,
   MAX_ROUTING_ATTEMPTS,
   type MapSource,
+  sharedAuthoritativeRead,
 } from "../src/router";
 import {
   INITIAL_SHARD_COUNT,
@@ -466,5 +468,55 @@ describe("review fixes", () => {
     // The slot is still served.
     const key = keyInSlot(move.slot);
     expect((await httpPut(key, "still-writable")).status).toBe(201);
+  });
+});
+
+describe("sharedAuthoritativeRead", () => {
+  function source(...reads: (() => Promise<ShardMap>)[]): {
+    source: MapSource;
+    calls: () => number;
+  } {
+    let calls = 0;
+    return {
+      source: {
+        readHint: () => Promise.resolve(null),
+        readAuthoritative: () => {
+          const read = reads[Math.min(calls, reads.length - 1)]!;
+          calls++;
+          return read();
+        },
+      },
+      calls: () => calls,
+    };
+  }
+
+  beforeEach(() => {
+    clearSharedRead();
+  });
+
+  it("shares one Directory read between requests that need it together", async () => {
+    const { source: s, calls } = source(() => Promise.resolve(INITIAL_MAP));
+    const [a, b] = await Promise.all([
+      sharedAuthoritativeRead(s),
+      sharedAuthoritativeRead(s),
+    ]);
+    expect(a).toBe(INITIAL_MAP);
+    expect(b).toBe(INITIAL_MAP);
+    expect(calls()).toBe(1);
+  });
+
+  it("stops waiting on a read that never settles, as one left by a cancelled request", async () => {
+    // The first read belongs to a request that was cancelled: it never
+    // settles. A later request must not hang on it.
+    const { source: s, calls } = source(
+      () => new Promise<ShardMap>(() => undefined),
+      () => Promise.resolve(INITIAL_MAP),
+    );
+    void sharedAuthoritativeRead(s, 20);
+    expect(await sharedAuthoritativeRead(s, 20)).toBe(INITIAL_MAP);
+    expect(calls()).toBe(2);
+    // Once it is older than the wait, the stuck read is not joined at all.
+    expect(await sharedAuthoritativeRead(s, 20)).toBe(INITIAL_MAP);
+    expect(calls()).toBe(3);
   });
 });

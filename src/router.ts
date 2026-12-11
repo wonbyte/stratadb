@@ -175,18 +175,64 @@ export function warmShardMap(
 }
 
 /**
+ * How long a request waits on a Directory read that another request
+ * started before it starts its own. A read normally takes milliseconds.
+ */
+export const SHARED_READ_WAIT_MS = 2_000;
+
+/**
  * The Directory read in flight in this isolate, shared by every request
  * that needs one at the same moment. The Directory is a single Durable
  * Object; after a slot moves, every request that hits the old owner needs
  * the new map, and without this each of them would ask separately.
+ *
+ * Sharing breaks the rule above (nothing shared between requests): if the
+ * request that started the read is cancelled, its promise may never
+ * settle. So a request waits on someone else's read for at most
+ * SHARED_READ_WAIT_MS, then reads for itself, and a read older than that
+ * is no longer joined at all.
  */
-let authoritativeInFlight: Promise<ShardMap> | null = null;
+let authoritativeInFlight: {
+  readonly promise: Promise<ShardMap>;
+  readonly startedAt: number;
+} | null = null;
 
-function sharedAuthoritativeRead(source: MapSource): Promise<ShardMap> {
-  authoritativeInFlight ??= source.readAuthoritative().finally(() => {
-    authoritativeInFlight = null;
+/** Exported for tests. */
+export function sharedAuthoritativeRead(
+  source: MapSource,
+  waitMs = SHARED_READ_WAIT_MS,
+): Promise<ShardMap> {
+  const now = Date.now();
+  const joined = authoritativeInFlight;
+  if (joined === null || now - joined.startedAt >= waitMs) {
+    const entry = { promise: source.readAuthoritative(), startedAt: now };
+    authoritativeInFlight = entry;
+    entry.promise
+      .finally(() => {
+        if (authoritativeInFlight === entry) {
+          authoritativeInFlight = null;
+        }
+      })
+      .catch(() => undefined);
+    return entry.promise;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const own = new Promise<ShardMap>((resolve, reject) => {
+    timer = setTimeout(
+      () => {
+        source.readAuthoritative().then(resolve, reject);
+      },
+      Math.max(0, waitMs - (now - joined.startedAt)),
+    );
   });
-  return authoritativeInFlight;
+  return Promise.race([joined.promise, own]).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
+/** Forgets a shared Directory read. For tests. */
+export function clearSharedRead(): void {
+  authoritativeInFlight = null;
 }
 
 /**

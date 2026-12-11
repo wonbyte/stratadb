@@ -9,6 +9,12 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- A Directory read shared by the requests of an isolate is waited on for
+  at most 2 seconds before a request reads for itself: a read left behind
+  by a cancelled request can no longer hang later re-routing.
+- Development only: `ws` is overridden to 8.23 (GHSA-37g9-w4hg-h9qr) in
+  the test tooling. Remove the override once `@cloudflare/vitest-plugin`
+  ships a fixed `ws`.
 - Rate limiting counts an authenticated request against its client, and
   only a failed authentication against its address. Callers that share an
   address (Workers in other accounts reaching the public hostname) can no
