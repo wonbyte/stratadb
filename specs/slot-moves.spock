@@ -47,30 +47,57 @@
 // - an aborted move leaves the source serving with all its data, and the
 //   target holding no copy: once no move is in progress, the shard the map
 //   names owns the slot and holds the latest write, and the other shard
-//   neither serves, imports nor exports it, and holds none of its rows;
+//   neither serves, imports nor exports it, and holds none of its rows
+//   (unless it is gone for good: it keeps what it had, and serves nothing);
 // - (liveness, in `finishes`) every move that starts eventually ends:
-//   completed, or aborted.
+//   completed, or aborted, even when its target stops answering for good
+//   before the move committed and the operator aborts it; and an aborted
+//   move's source serves the slot again.
 //
-// Calls from a step the Directory has lost are a question of their own.
-// In `fixed` such a call either arrives before the Directory runs again or
-// never. Nothing in the code promises that: a step that crashed or was
-// evicted may leave a call in flight, every attempt goes through a new
-// stub, and no call carries anything that orders it after the calls of
-// later steps. In the `late_*` models a lost step's call may arrive at any
-// later time, after the calls of the steps that followed. One late call is
-// enough to strand an aborted move's slot and to lose a write; two make
-// two owners. Move ids do keep a single late call of one move from acting
-// on another. Those models are expected to fail: real findings, not fixed
-// here.
+// Calls from a step the Directory has lost may arrive at any later time
+// (LATE): a step that crashed or was evicted may leave a call in flight,
+// and every attempt goes through a new stub, so such a call may land after
+// the calls of the steps that followed. What orders them is the fence
+// (FENCING): every state change of a move takes a new number from one
+// counter of the Directory, every call carries the move's id and the
+// number of the state its step started from, and a shard keeps, per slot,
+// the highest number it has accepted and refuses a call with a lower one.
+// So a late call is refused once the shard has seen a call of any later
+// step, of this move or of a later one, aborts included: an abort's calls
+// leave the number behind as a tombstone of the move. A released slot (or
+// one never held) takes an import only of a move newer than the last it
+// saw, and an import of an older, dead move is replaced by a newer one. An
+// abort tells the target first, but after the target has failed for long
+// enough (GIVE_UP; one failure here) it lets the source serve without it:
+// the target can never serve the slot, because nothing ever told it to
+// activate (an aborted move never committed), and any call of the dead move
+// that reaches it later finds a newer fence or leaves a copy that the next
+// import of the slot there replaces.
 //
-// Abstracted away: keys, pages and cursors (one row, one page per pass;
-// several pages only repeat the same steps), the slot's sequence state and
-// the legacy `copying` path, other slots (moves of different slots touch
-// different rows), multi-slot transaction locks (requireNoParts refuses a
-// freeze until they clear, a retry like any other), promotions, KV
-// publishing (only a hint; routing is "any shard" here), idempotency of
-// client writes (kv-idempotency.spock), holds travelling with the slot
-// (transfer.spock), and timing.
+// The models of the code before the fences (`late_one_owner` and the
+// `late_*` models built on it) have FENCING and GIVE_UP off: one late call
+// is enough there to strand an aborted move's slot and to lose a write;
+// two make two owners; and `target_down` shows the abort waiting for the
+// target forever. Move ids alone do keep a single late call of one move
+// from acting on another.
+//
+// The fence is modelled as the pair (move id, rank of the step's state in
+// the order pending < live < freezing < frozen < committed < activated <
+// aborting), ordered by move first: for one slot that is the order of the
+// Directory's counter, since moves of a slot are planned one after another
+// and each takes its numbers after the previous one's.
+//
+// Abstracted away: a target that comes back after an abort went on without
+// it (it serves nothing, as above, and the next import of the slot there
+// replaces its copy: beginSlotImport, abortMove), how long an abort waits
+// for its target (one failure here), keys, pages and cursors (one row, one
+// page per pass; several pages only repeat the same steps), the slot's
+// sequence state and the legacy `copying` path, other slots (moves of
+// different slots touch different rows), multi-slot transaction locks
+// (requireNoParts refuses a freeze until they clear, a retry like any
+// other), promotions, KV publishing (only a hint; routing is "any shard"
+// here), idempotency of client writes (kv-idempotency.spock), holds
+// travelling with the slot (transfer.spock), and timing.
 
 type Shard;
 
@@ -85,13 +112,17 @@ const FAULTS: Int;
 // Whether a call from a step the Directory has lost (it crashed) may
 // arrive after the calls the restarted Directory makes.
 const LATE: Bool;
-// Whether the target of a move may stop answering for good: every call to
-// it fails, and the operator aborts the move (docs/runbook.md, "Aborting a
-// rebalance").
+// Whether the target of a move may stop answering for good before the move
+// committed: every call to it fails, and the operator aborts the move
+// (docs/runbook.md, "Aborting a rebalance"). A target lost after the commit
+// owns the slot; getting it back is a restore, not an abort.
 const DOWN: Bool;
 // An abort tells the target to drop its copy before the source serves
 // again (abortMove).
 const ABORT_TARGET_FIRST: Bool;
+// An abort whose target keeps failing stops waiting for it, and lets the
+// source serve again (abortMove, ABORT_TARGET_MAX_FAILURES).
+const GIVE_UP: Bool;
 // The safeguards. Each bug model turns one off.
 // The shard checks it owns the slot before every write (requireOwned),
 // whatever map the Worker routed with. Without it a shard serves what it
@@ -105,8 +136,17 @@ const FREEZE: Bool;
 // Every slot call carries the move id and a shard refuses one naming a
 // move other than the one that last touched the slot (992e482).
 const MOVE_IDS: Bool;
+// Every slot call carries a fence, and a shard refuses one older than the
+// newest it accepted for the slot (see the header).
+const FENCING: Bool;
 
 type MoveId = 1..=MOVES;
+
+// A call's fence: its move, and the rank of its step's state (see rank).
+struct Fence {
+    id: MoveId,
+    n: 1..=7,
+}
 
 type Ver = 0..=WRITES;
 
@@ -126,6 +166,8 @@ struct Rec {
     id: MoveId,
     role: Role,
     tracking: Bool,
+    // The newest fence accepted for the slot.
+    fence: Fence,
 }
 
 // One shard's view of the slot.
@@ -145,16 +187,16 @@ type Page =
     | Del
 
 type Call =
-    | BeginImport(MoveId)
-    | BeginTracking(MoveId)
-    | ExportPage(MoveId)
-    | ImportPage(MoveId, Page)
-    | BeginExport(MoveId)
-    | ExportDelta(MoveId)
-    | Activate(MoveId)
-    | Release(MoveId)
-    | AbortImport(MoveId)
-    | AbortExport(MoveId)
+    | BeginImport(Fence)
+    | BeginTracking(Fence)
+    | ExportPage(Fence)
+    | ImportPage(Fence, Page)
+    | BeginExport(Fence)
+    | ExportDelta(Fence)
+    | Activate(Fence)
+    | Release(Fence)
+    | AbortImport(Fence)
+    | AbortExport(Fence)
 
 struct Msg {
     to: Shard,
@@ -188,6 +230,8 @@ struct Move {
     from: Shard,
     to: Shard,
     st: MoveSt,
+    // The abort gave up on the target (abort_failures reached the bound).
+    skip: Bool,
 }
 
 // The step the Directory is running, in memory: the state it started
@@ -196,6 +240,7 @@ struct Run {
     st: MoveSt,
     k: 0..=2,
     page: Option<Page>,
+    skip: Bool,
 }
 
 struct State {
@@ -218,16 +263,35 @@ struct State {
     stray: Bool,
 }
 
-fn calls(st: MoveSt) -> Int {
-    match st {
+fn calls(r: Run) -> Int {
+    match r.st {
         Pending => 2,
         Live => 2,
         Freezing => 1,
         Frozen => 2,
         Committed => 1,
         Activated => 1,
-        Aborting => 2,
+        Aborting => if r.skip { 1 } else { 2 },
     }
+}
+
+// The order of a move's states, for its fences: each state change takes a
+// higher number, and an abort comes after whatever state it interrupted.
+fn rank(st: MoveSt) -> Int {
+    match st {
+        Pending => 1,
+        Live => 2,
+        Freezing => 3,
+        Frozen => 4,
+        Committed => 5,
+        Activated => 6,
+        Aborting => 7,
+    }
+}
+
+// Whether fence a is older than fence b.
+fn older(a: Fence, b: Fence) -> Bool {
+    a.id < b.id || (a.id == b.id && a.n < b.n)
 }
 
 fn uncommitted(st: MoveSt) -> Bool {
@@ -235,34 +299,39 @@ fn uncommitted(st: MoveSt) -> Bool {
 }
 
 // The call a step makes next.
+// The call a step makes next. It carries the fence of the state the step
+// started from (the move's row as the step read it).
 fn call_of(m: Move, r: Run) -> Msg {
     let page = match r.page {
         Some(p) => p,
         None => Empty,
     };
+    let f = Fence { id: m.id, n: rank(r.st) };
     match r.st {
         Pending => if r.k == 0 {
-            Msg { to: m.to, call: BeginImport(m.id) }
+            Msg { to: m.to, call: BeginImport(f) }
         } else {
-            Msg { to: m.from, call: BeginTracking(m.id) }
+            Msg { to: m.from, call: BeginTracking(f) }
         },
         Live => if r.k == 0 {
-            Msg { to: m.from, call: ExportPage(m.id) }
+            Msg { to: m.from, call: ExportPage(f) }
         } else {
-            Msg { to: m.to, call: ImportPage(m.id, page) }
+            Msg { to: m.to, call: ImportPage(f, page) }
         },
-        Freezing => Msg { to: m.from, call: BeginExport(m.id) },
+        Freezing => Msg { to: m.from, call: BeginExport(f) },
         Frozen => if r.k == 0 {
-            Msg { to: m.from, call: ExportDelta(m.id) }
+            Msg { to: m.from, call: ExportDelta(f) }
         } else {
-            Msg { to: m.to, call: ImportPage(m.id, page) }
+            Msg { to: m.to, call: ImportPage(f, page) }
         },
-        Committed => Msg { to: m.to, call: Activate(m.id) },
-        Activated => Msg { to: m.from, call: Release(m.id) },
-        Aborting => if (r.k == 0) == ABORT_TARGET_FIRST {
-            Msg { to: m.to, call: AbortImport(m.id) }
+        Committed => Msg { to: m.to, call: Activate(f) },
+        Activated => Msg { to: m.from, call: Release(f) },
+        Aborting => if r.skip {
+            Msg { to: m.from, call: AbortExport(f) }
+        } else if (r.k == 0) == ABORT_TARGET_FIRST {
+            Msg { to: m.to, call: AbortImport(f) }
         } else {
-            Msg { to: m.from, call: AbortExport(m.id) }
+            Msg { to: m.from, call: AbortExport(f) }
         },
     }
 }
@@ -277,6 +346,15 @@ fn same_move(r: Rec, id: MoveId) -> Bool {
 fn move_ok(s: Sh, id: MoveId) -> Bool {
     match s.rec {
         Some(r) => same_move(r, id),
+        None => true,
+    }
+}
+
+// requireFresh: the call is not older than the newest fence the shard
+// accepted for the slot.
+fn fresh(s: Sh, f: Fence) -> Bool {
+    match s.rec {
+        Some(r) => !FENCING || !older(f, r.fence),
         None => true,
     }
 }
@@ -325,17 +403,22 @@ fn apply_page(s: Sh, p: Page) -> Sh {
     }
 }
 
-// beginSlotImport: beginImport, purgeSlot and claimForImport.
-fn begin_import(s: Sh, id: MoveId) -> (Sh, Res) {
+// beginSlotImport: beginImport, purgeSlot and claimForImport. With fences,
+// an import of another move is of an older one (the call is fresh), which
+// is dead: the Directory runs one move of a slot at a time. It is replaced.
+// (A released slot takes only a newer move: in the code its fence must be
+// above the record's; here a fresh BeginImport is always above it, since
+// no record of the slot is ever left at rank 1 of a move that is over.)
+fn begin_import(s: Sh, f: Fence) -> (Sh, Res) {
+    let t = Sh {
+        ..s,
+        slot: Importing,
+        val: None,
+        rec: Some(Rec { id: f.id, role: Target, tracking: false, fence: f }),
+    };
     if s.slot == Importing {
-        if move_ok(s, id) { (s, Done) } else { (s, Refused) }
+        if move_ok(s, f.id) { (s, Done) } else if FENCING { (t, Done) } else { (s, Refused) }
     } else if s.slot == Unheld || s.slot == Released {
-        let t = Sh {
-            ..s,
-            slot: Importing,
-            val: None,
-            rec: Some(Rec { id, role: Target, tracking: false }),
-        };
         (t, Done)
     } else {
         (s, Refused)
@@ -343,13 +426,13 @@ fn begin_import(s: Sh, id: MoveId) -> (Sh, Res) {
 }
 
 // beginSlotTracking: beginTracking.
-fn begin_tracking(s: Sh, id: MoveId) -> (Sh, Res) {
+fn begin_tracking(s: Sh, f: Fence) -> (Sh, Res) {
     let again = match s.rec {
         Some(r) => r.role == Source && r.tracking && (s.slot == Owned || s.slot == Exporting),
         None => false,
     };
     let other = match s.rec {
-        Some(r) => r.role == Source && r.tracking && !same_move(r, id),
+        Some(r) => r.role == Source && r.tracking && !same_move(r, f.id),
         None => false,
     };
     if other {
@@ -361,7 +444,7 @@ fn begin_tracking(s: Sh, id: MoveId) -> (Sh, Res) {
     } else {
         let t = Sh {
             ..s,
-            rec: Some(Rec { id, role: Source, tracking: true }),
+            rec: Some(Rec { id: f.id, role: Source, tracking: true, fence: f }),
             dirty: false,
         };
         (t, Done)
@@ -369,12 +452,12 @@ fn begin_tracking(s: Sh, id: MoveId) -> (Sh, Res) {
 }
 
 // exportSlotPage: the live pass while tracked for this move, or frozen.
-fn export_page(s: Sh, id: MoveId) -> (Sh, Res) {
+fn export_page(s: Sh, f: Fence) -> (Sh, Res) {
     let tracked = match s.rec {
-        Some(r) => r.role == Source && r.tracking && same_move(r, id) && s.slot == Owned,
+        Some(r) => r.role == Source && r.tracking && same_move(r, f.id) && s.slot == Owned,
         None => false,
     };
-    if !move_ok(s, id) || (!tracked && s.slot != Exporting) {
+    if !move_ok(s, f.id) || (!tracked && s.slot != Exporting) {
         (s, Refused)
     } else {
         (s, Paged(row_page(s)))
@@ -382,9 +465,9 @@ fn export_page(s: Sh, id: MoveId) -> (Sh, Res) {
 }
 
 // exportSlotDelta: the current image of the rows that changed, or a delete.
-fn export_delta(s: Sh, id: MoveId) -> (Sh, Res) {
+fn export_delta(s: Sh, f: Fence) -> (Sh, Res) {
     let ours = match s.rec {
-        Some(r) => same_move(r, id) && r.tracking,
+        Some(r) => same_move(r, f.id) && r.tracking,
         None => false,
     };
     if s.slot != Exporting || !ours {
@@ -399,23 +482,23 @@ fn export_delta(s: Sh, id: MoveId) -> (Sh, Res) {
     }
 }
 
-fn import_page(s: Sh, id: MoveId, p: Page) -> (Sh, Res) {
-    if s.slot != Importing || !move_ok(s, id) { (s, Refused) } else { (apply_page(s, p), Done) }
+fn import_page(s: Sh, f: Fence, p: Page) -> (Sh, Res) {
+    if s.slot != Importing || !move_ok(s, f.id) { (s, Refused) } else { (apply_page(s, p), Done) }
 }
 
 // beginSlotExport: claimForExport, then beginExport.
-fn begin_export(s: Sh, id: MoveId) -> (Sh, Res) {
+fn begin_export(s: Sh, f: Fence) -> (Sh, Res) {
     let claimed = if tracking_source(s) {
         match s.rec {
-            Some(r) => if same_move(r, id) { Some(s) } else { None },
+            Some(r) => if same_move(r, f.id) { Some(s) } else { None },
             None => None,
         }
     } else if s.slot == Exporting {
-        if move_ok(s, id) { Some(s) } else { None }
+        if move_ok(s, f.id) { Some(s) } else { None }
     } else {
         Some(Sh {
             ..s,
-            rec: Some(Rec { id, role: Source, tracking: false }),
+            rec: Some(Rec { id: f.id, role: Source, tracking: false, fence: f }),
         })
     };
     match claimed {
@@ -434,8 +517,8 @@ fn begin_export(s: Sh, id: MoveId) -> (Sh, Res) {
     }
 }
 
-fn activate(s: Sh, id: MoveId) -> (Sh, Res) {
-    if !move_ok(s, id) {
+fn activate(s: Sh, f: Fence) -> (Sh, Res) {
+    if !move_ok(s, f.id) {
         (s, Refused)
     } else if s.slot == Owned {
         (s, Done)
@@ -450,8 +533,8 @@ fn activate(s: Sh, id: MoveId) -> (Sh, Res) {
     }
 }
 
-fn release(s: Sh, id: MoveId) -> (Sh, Res) {
-    if !move_ok(s, id) {
+fn release(s: Sh, f: Fence) -> (Sh, Res) {
+    if !move_ok(s, f.id) {
         (s, Refused)
     } else if s.slot == Released {
         (s, Done)
@@ -468,16 +551,27 @@ fn release(s: Sh, id: MoveId) -> (Sh, Res) {
     }
 }
 
-// abortSlotImport: a call for a move the shard has no record of changes
-// nothing.
-fn abort_import(s: Sh, id: MoveId) -> (Sh, Res) {
-    let mine = move_ok(s, id);
-    if !mine {
+// abortSlotImport. Without fences, a call for a move the shard has no
+// record of changes nothing. With them, a fresh abort drops an import of
+// this move or of an older, dead one, and leaves its fence and move id
+// behind as a tombstone even where nothing was imported, so a late
+// beginSlotImport of the move is refused.
+fn abort_import(s: Sh, f: Fence) -> (Sh, Res) {
+    let mine = move_ok(s, f.id);
+    if s.slot == Owned || s.slot == Exporting {
+        if mine { (s, Refused) } else { (s, Done) }
+    } else if FENCING {
+        (Sh {
+            ..s,
+            slot: if s.slot == Importing { Released } else { s.slot },
+            val: None,
+            rec: Some(Rec { id: f.id, role: Target, tracking: false, fence: f }),
+        },
+        Done)
+    } else if !mine {
         (s, Done)
     } else if s.slot == Unheld || s.slot == Released {
         (s, Done)
-    } else if s.slot != Importing {
-        (s, Refused)
     } else {
         (Sh {
             ..s,
@@ -488,14 +582,16 @@ fn abort_import(s: Sh, id: MoveId) -> (Sh, Res) {
     }
 }
 
-// abortSlotExport: serve again, stop tracking.
-fn abort_export(s: Sh, id: MoveId) -> (Sh, Res) {
-    let mine = move_ok(s, id);
+// abortSlotExport: serve again, stop tracking. With fences a fresh abort
+// is of the newest move of the slot, and leaves its tombstone, so a late
+// beginSlotTracking or beginSlotExport of the move is refused.
+fn abort_export(s: Sh, f: Fence) -> (Sh, Res) {
+    let mine = move_ok(s, f.id);
     let source = match s.rec {
         Some(r) => r.role == Source,
         None => false,
     };
-    if !mine {
+    if !FENCING && !mine {
         (s, Done)
     } else if s.slot != Owned && s.slot != Exporting {
         (s, Refused)
@@ -504,7 +600,16 @@ fn abort_export(s: Sh, id: MoveId) -> (Sh, Res) {
             ..s,
             slot: Owned,
         };
-        (if source { untrack(t) } else { t }, Done)
+        if FENCING {
+            (Sh {
+                ..t,
+                rec: Some(Rec { id: f.id, role: Source, tracking: false, fence: f }),
+                dirty: false,
+            },
+            Done)
+        } else {
+            (if source { untrack(t) } else { t }, Done)
+        }
     }
 }
 
@@ -513,18 +618,76 @@ fn serves(s: Sh) -> Bool {
     s.slot == Owned || (!FREEZE && s.slot == Exporting)
 }
 
-fn handle(s: Sh, c: Call) -> (Sh, Res) {
+fn fence_of(c: Call) -> Fence {
     match c {
-        BeginImport(id) => begin_import(s, id),
-        BeginTracking(id) => begin_tracking(s, id),
-        ExportPage(id) => export_page(s, id),
-        ImportPage(id, p) => import_page(s, id, p),
-        BeginExport(id) => begin_export(s, id),
-        ExportDelta(id) => export_delta(s, id),
-        Activate(id) => activate(s, id),
-        Release(id) => release(s, id),
-        AbortImport(id) => abort_import(s, id),
-        AbortExport(id) => abort_export(s, id),
+        BeginImport(f) => f,
+        BeginTracking(f) => f,
+        ExportPage(f) => f,
+        ImportPage(f, _) => f,
+        BeginExport(f) => f,
+        ExportDelta(f) => f,
+        Activate(f) => f,
+        Release(f) => f,
+        AbortImport(f) => f,
+        AbortExport(f) => f,
+    }
+}
+
+// The two reads, which record nothing.
+fn reads(c: Call) -> Bool {
+    match c {
+        ExportPage(_) => true,
+        ExportDelta(_) => true,
+        _ => false,
+    }
+}
+
+fn is_abort_import(c: Call) -> Bool {
+    match c {
+        AbortImport(_) => true,
+        _ => false,
+    }
+}
+
+fn handle_call(s: Sh, c: Call) -> (Sh, Res) {
+    match c {
+        BeginImport(f) => begin_import(s, f),
+        BeginTracking(f) => begin_tracking(s, f),
+        ExportPage(f) => export_page(s, f),
+        ImportPage(f, p) => import_page(s, f, p),
+        BeginExport(f) => begin_export(s, f),
+        ExportDelta(f) => export_delta(s, f),
+        Activate(f) => activate(s, f),
+        Release(f) => release(s, f),
+        AbortImport(f) => abort_import(s, f),
+        AbortExport(f) => abort_export(s, f),
+    }
+}
+
+// A call in one transaction: refused when older than the slot's fence,
+// else applied, and an applied write records its fence (recordFence).
+fn handle(s: Sh, c: Call) -> (Sh, Res) {
+    let f = fence_of(c);
+    if !fresh(s, f) {
+        (s, Refused)
+    } else {
+        let (t, res) = handle_call(s, c);
+        if !FENCING || res == Refused || reads(c) {
+            (t, res)
+        } else {
+            match t.rec {
+                Some(r) => (Sh {
+                    ..t,
+                    rec:
+                        Some(Rec {
+                            ..r,
+                            fence: f,
+                        }),
+                },
+                res),
+                None => (t, res),
+            }
+        }
     }
 }
 
@@ -591,20 +754,23 @@ impl State {
 
     // ---- The Directory --------------------------------------------------------
 
-    // POST /admin/rebalance: a move of the slot to the other shard.
+    // POST /admin/rebalance: a move of the slot to the other shard. Not to
+    // a shard known to be gone.
     action plan(self) -> State {
         require self.mv == None && self.run == None;
         require self.planned < MOVES;
+        require exists x: Shard { x != self.owner && self.down != Some(x) };
         let id = self.planned + 1;
-        let to = one_of({x for x: Shard if x != self.owner});
+        let to = one_of({x for x: Shard if x != self.owner && self.down != Some(x)});
         Self {
             ..self,
-            mv: Some(Move { id, from: self.owner, to, st: Pending }),
+            mv: Some(Move { id, from: self.owner, to, st: Pending, skip: false }),
             planned: id,
         }
     }
 
     // DELETE /admin/rebalance: abortMoves. May come while a step awaits.
+    // The move's abort_failures start again from zero.
     action abort(self) -> State {
         require let Some(m) = self.mv;
         require uncommitted(m.st);
@@ -614,8 +780,18 @@ impl State {
                 Some(Move {
                     ..m,
                     st: Aborting,
+                    skip: false,
                 }),
         }
+    }
+
+    // The operator aborts a move whose target is gone, as the runbook
+    // says. Fair in `finishes`: sooner or later someone does.
+    action abandon(self) -> State {
+        require let Some(d) = self.down;
+        require let Some(m) = self.mv;
+        require m.to == d;
+        self.abort()
     }
 
     // The alarm starts the step of the move's current state.
@@ -624,7 +800,7 @@ impl State {
         require let Some(m) = self.mv;
         Self {
             ..self,
-            run: Some(Run { st: m.st, k: 0, page: None }),
+            run: Some(Run { st: m.st, k: 0, page: None, skip: m.skip }),
         }
     }
 
@@ -632,7 +808,7 @@ impl State {
     action send(self) -> State {
         require let Some(r) = self.run;
         require let Some(m) = self.mv;
-        require r.k < calls(r.st);
+        require r.k < calls(r);
         let c = Sent { msg: call_of(m, r), epoch: self.faults };
         require !(c in self.net);
         Self {
@@ -646,7 +822,7 @@ impl State {
     action finish(self) -> State {
         require let Some(r) = self.run;
         require let Some(m) = self.mv;
-        require r.k == calls(r.st);
+        require r.k == calls(r);
         let s = Self {
             ..self,
             run: None,
@@ -736,7 +912,7 @@ impl State {
         };
         let waiting = match (self.run, self.mv) {
             (Some(r), Some(m)) => {
-                r.k < calls(r.st) && call_of(m, r) == c.msg && c.epoch == self.faults
+                r.k < calls(r) && call_of(m, r) == c.msg && c.epoch == self.faults
             },
             _ => false,
         };
@@ -794,12 +970,16 @@ impl State {
         }
     }
 
-    // A shard stops answering for good.
+    // The target of a move stops answering for good, before the move could
+    // commit (not once a frozen step has all its answers), or while it is
+    // being aborted.
     action fail(self, x: Shard) -> State {
         require DOWN && self.down == None;
-        require match self.mv {
-            Some(m) => x == m.to,
-            None => false,
+        require let Some(m) = self.mv;
+        require x == m.to && (uncommitted(m.st) || m.st == Aborting);
+        require match self.run {
+            Some(r) => !(r.st == Frozen && r.k == calls(r)),
+            None => true,
         };
         Self {
             ..self,
@@ -808,15 +988,29 @@ impl State {
     }
 
     // A call to a shard that no longer answers fails (withRetry gives up):
-    // the step throws, and the alarm starts it again later.
+    // the step throws, and the alarm starts it again later. A failed abort
+    // of the target counts towards the bound (abort_failures); with
+    // GIVE_UP the bound is one failure here, its size does not matter.
     action time_out(self) -> State {
         require let Some(d) = self.down;
         let c = one_of(self.net);
         require c.msg.to == d && c.epoch == self.faults;
+        let mv = match self.mv {
+            Some(m) => Some(if GIVE_UP && m.st == Aborting && is_abort_import(c.msg.call) {
+                Move {
+                    ..m,
+                    skip: true,
+                }
+            } else {
+                m
+            }),
+            None => None,
+        };
         Self {
             ..self,
             run: None,
             net: self.net - {c},
+            mv,
         }
     }
 
@@ -866,7 +1060,9 @@ impl State {
     }
 
     // With no move in progress, the map's shard owns the slot and holds the
-    // latest write, and the other holds nothing of it and takes no part.
+    // latest write, and every other shard that still answers holds nothing
+    // of it and takes no part. (One that is gone may keep what it was sent;
+    // it serves nothing, which one_owner checks.)
     fn settled(self) -> Bool {
         self.mv == None
         && self.run == None
@@ -875,7 +1071,7 @@ impl State {
             o.slot == Owned
             && o.val == self.last
             && all x: Shard {
-                x != self.owner
+                x != self.owner && self.down != Some(x)
                 ==> {
                     let s = self.sh[x];
                     (s.slot == Unheld || s.slot == Released) && s.val == None
@@ -923,20 +1119,24 @@ impl State {
 
 // Two moves of the slot, one after the other (back, or to the same target
 // again after an abort), with three writes racing them, and two faults:
-// crashes of the Directory, lost replies or lost calls.
+// crashes of the Directory, lost replies or lost calls. A call of a step
+// the Directory lost may arrive at any later time, and the target may stop
+// answering for good.
 model fixed {
     type Shard = {a, b};
     const FIRST = a;
     const MOVES = 2;
     const WRITES = 3;
     const FAULTS = 2;
-    const LATE = false;
-    const DOWN = false;
+    const LATE = true;
+    const DOWN = true;
     const ABORT_TARGET_FIRST = true;
+    const GIVE_UP = true;
     const OWNERSHIP_CHECK = true;
     const TRACK_CHANGES = true;
     const FREEZE = true;
     const MOVE_IDS = true;
+    const FENCING = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -948,13 +1148,15 @@ model fixed {
     deadlock = false;
 }
 
-// Every move that starts ends, completed or aborted, while the Directory's
-// steps and the calls keep going (faults are bounded).
+// Every move that starts ends, completed or aborted, and an aborted move's
+// source serves again, while the Directory's steps and the calls keep going
+// (faults are bounded), even when the target is gone for good (the operator
+// then aborts the move).
 model finishes {
     ..fixed;
     const WRITES = 2;
-    properties = [State::moves_end];
-    fairness = [weakly_fair(|s: State| s.step())];
+    properties = [State::moves_end, State::aborted_slot_serves];
+    fairness = [weakly_fair(|s: State| s.step()), weakly_fair(|s: State| s.abandon())];
 }
 
 // Without the ownership check, a shard serves whatever a Worker's map sends
@@ -987,38 +1189,42 @@ model no_freeze {
 
 // Not a bug: aborting the source first keeps every property too. The
 // target can only serve after the move committed, and a committed move is
-// never aborted; the order is a second line of defence. Its cost is in
-// target_down.
+// never aborted; the order is a second line of defence.
 model abort_source_first {
     ..fixed;
     const ABORT_TARGET_FIRST = false;
 }
 
-// A real finding, not fixed. The target stops answering after the slot
-// was frozen, and the operator aborts the move, as the runbook advises for
-// a target unreachable for good. abortMove asks the target first and
-// retries it forever, so the source never serves the slot again: it stays
-// frozen (slot_migrating, 503s) until the target comes back. With the
-// source asked first (ABORT_TARGET_FIRST = false) the slot serves again.
-model target_down {
-    ..finishes;
-    const DOWN = true;
-    properties = [State::aborted_slot_serves];
-    expect = property(State::aborted_slot_serves);
-}
-
-// Late calls (see the header): one crash. Move ids keep a late call of
-// one move from acting on another: no two shards accept writes, and only
-// the map's shard does.
+// The code before the fences: a call of a lost step may arrive late, but
+// no call carries a fence, and an abort waits for its target for ever.
+// With one crash, move ids alone keep a late call of one move from acting
+// on another: no two shards accept writes, and only the map's shard does.
 model late_one_owner {
     ..fixed;
-    const LATE = true;
+    const DOWN = false;
+    const GIVE_UP = false;
+    const FENCING = false;
     const WRITES = 2;
     const FAULTS = 1;
     invariants = [
         State::one_owner,
         State::writes_at_owner,
     ];
+}
+
+// Fixed by the fences; before them, aborting a move whose target no longer
+// answers never let the source serve again. The target stops answering
+// after the slot was frozen, and the operator aborts the move, as the
+// runbook advises for a target unreachable for good. abortMove asked the
+// target first and retried it for ever, so the source stayed frozen
+// (slot_migrating, 503s) until the target came back.
+model target_down {
+    ..finishes;
+    const LATE = false;
+    const GIVE_UP = false;
+    const FENCING = false;
+    properties = [State::aborted_slot_serves];
+    expect = property(State::aborted_slot_serves);
 }
 
 // Without move ids (before 992e482). With late calls, an abortSlotExport
@@ -1032,8 +1238,8 @@ model no_move_ids {
     expect = invariant(State::writes_at_owner);
 }
 
-// A real finding, not fixed: an aborted move strands the target. A
-// beginSlotImport sent before a crash arrives after the restarted
+// Fixed by the fences; before them, an aborted move stranded its target.
+// A beginSlotImport sent before a crash arrives after the restarted
 // Directory aborted the move and deleted it: the target opens an import
 // nothing will finish or abort, and every later move of the slot to that
 // shard is refused (slot_state_conflict, with the stale move id), aborts
@@ -1044,10 +1250,10 @@ model late_import {
     expect = invariant(State::settled);
 }
 
-// A real finding, not fixed: an aborted move leaves the source frozen. A
-// beginSlotExport sent before a crash arrives after the restarted
-// Directory aborted the move: the source freezes the slot with no move
-// left to finish or abort it, and refuses every request for it
+// Fixed by the fences; before them, an aborted move could leave its source
+// frozen. A beginSlotExport sent before a crash arrives after the
+// restarted Directory aborted the move: the source freezes the slot with no
+// move left to finish or abort it, and refuses every request for it
 // (slot_migrating) and every later move of it.
 model late_freeze {
     ..late_one_owner;
@@ -1055,24 +1261,24 @@ model late_freeze {
     expect = invariant(State::owner_serves);
 }
 
-// A real finding, not fixed: an acknowledged write is lost. A live-pass
-// importSlotPage sent before a crash arrives after the frozen pass: the
-// target overwrites the newer row the change set brought with the older
-// one the live pass read, and serves it. Move ids do not help: it is the
-// same move, and the target does not tell the passes apart.
+// Fixed by the fences; before them, an acknowledged write could be lost. A
+// live-pass importSlotPage sent before a crash arrives after the frozen
+// pass: the target overwrites the newer row the change set brought with
+// the older one the live pass read, and serves it. Move ids do not help:
+// it is the same move. The fence does: the frozen pass is a later step.
 model late_live_page {
     ..late_one_owner;
     invariants = [State::no_write_lost];
     expect = invariant(State::no_write_lost);
 }
 
-// A real finding, not fixed: two owners. Two calls of a move are late, its
-// beginSlotImport and its activateSlot. The move completes, and a second
-// move takes the slot back and releases it on the first target; then the
-// late beginSlotImport reopens the released slot there (a released slot
-// takes an import of any move, and claimForImport records its id), and the
-// late activateSlot, whose id now matches, makes it serve: both shards own
-// the slot.
+// Fixed by the fences; before them, two owners. Two calls of a move are
+// late, its beginSlotImport and its activateSlot. The move completes, and
+// a second move takes the slot back and releases it on the first target;
+// then the late beginSlotImport reopens the released slot there (a
+// released slot took an import of any move, and claimForImport recorded
+// its id), and the late activateSlot, whose id now matches, makes it
+// serve: both shards own the slot.
 model late_two_calls {
     ..late_one_owner;
     const FAULTS = 2;

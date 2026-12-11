@@ -653,3 +653,76 @@ describe("move ids", () => {
     expect(page.changes?.length).toBe(2);
   });
 });
+
+describe("fences", () => {
+  const EMPTY_PAGE = {
+    kv: [],
+    accounts: [],
+    entries: [],
+    holds: [],
+    commits: [],
+    meta: null,
+    next: null,
+  };
+
+  it("refuses a call older than the newest the slot accepted", async () => {
+    const target = unassignedShard();
+    valueOf(await target.beginSlotImport(SLOT, TEST_MOVE, 5));
+    valueOf(await target.importSlotPage(SLOT, EMPTY_PAGE, TEST_MOVE, 7));
+    expect(
+      codeOf(await target.importSlotPage(SLOT, EMPTY_PAGE, TEST_MOVE, 6)),
+    ).toBe("slot_state_conflict");
+    expect(codeOf(await target.beginSlotImport(SLOT, TEST_MOVE, 5))).toBe(
+      "slot_state_conflict",
+    );
+    // A refused call records nothing: 7 is still accepted.
+    valueOf(await target.importSlotPage(SLOT, EMPTY_PAGE, TEST_MOVE, 7));
+  });
+
+  it("replaces an open import of an older move, and keeps a newer one", async () => {
+    const target = unassignedShard();
+    valueOf(await target.beginSlotImport(SLOT, "old-move", 3));
+    expect(codeOf(await target.beginSlotImport(SLOT, "older-move", 2))).toBe(
+      "slot_state_conflict",
+    );
+    valueOf(await target.beginSlotImport(SLOT, "new-move", 9));
+    expect(
+      codeOf(await target.importSlotPage(SLOT, EMPTY_PAGE, "old-move", 9)),
+    ).toBe("slot_state_conflict");
+    valueOf(await target.importSlotPage(SLOT, EMPTY_PAGE, "new-move", 10));
+  });
+
+  it("leaves an aborted move's tombstone where nothing had arrived", async () => {
+    const target = unassignedShard();
+    valueOf(await target.abortSlotImport(SLOT, TEST_MOVE, 8));
+    expect(codeOf(await target.beginSlotImport(SLOT, TEST_MOVE, 7))).toBe(
+      "slot_state_conflict",
+    );
+    expect(
+      (await target.listSlots()).find((record) => record.slot === SLOT),
+    ).toBeUndefined();
+    // A later move may still come.
+    valueOf(await target.beginSlotImport(SLOT, "next-move", 9));
+  });
+
+  it("orders a call without a fence before every fenced one", async () => {
+    const source = await freshShard();
+    valueOf(await source.beginSlotTracking(SLOT, TEST_MOVE, 4));
+    valueOf(await source.abortSlotExport(SLOT, TEST_MOVE, 6));
+    // From a Directory older than fences: refused once fences arrived.
+    expect(codeOf(await source.beginSlotExport(SLOT, TEST_MOVE))).toBe(
+      "slot_state_conflict",
+    );
+    // A record from before fences (shard migration 18) takes it, as
+    // before, until the first fenced call.
+    await runInDurableObject(source, (_instance: Shard, state) => {
+      state.storage.sql.exec("UPDATE slot_moves SET fence = 0");
+    });
+    valueOf(await source.beginSlotTracking(SLOT, TEST_MOVE));
+    valueOf(await source.abortSlotExport(SLOT, TEST_MOVE, 1));
+    expect(codeOf(await source.beginSlotExport(SLOT, TEST_MOVE))).toBe(
+      "slot_state_conflict",
+    );
+    expect(codeOf(await put(source, "probe", "v"))).toBe("ok");
+  });
+});

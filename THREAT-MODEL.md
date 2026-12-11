@@ -152,6 +152,14 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
     the 32-day grace period like a collected value. POST /admin/orphan-sweep only runs it sooner; it takes
     no input. Enforced: `src/orphan-sweep.ts`, `src/kv.ts` `blobIdInUse`, `trashOrphans`; modelled in
     `specs/large-values.spock` and `specs/orphan-sweep.spock`.
+  - I17 During and after a slot move, at most one shard accepts writes for the slot, only the shard the
+    Directory's map names does, and no acknowledged write is lost, whatever order the Directory's calls
+    arrive in: every slot call carries the move's id and a fence, and a shard refuses one older than the
+    newest it accepted for the slot, so a call a crashed Directory step left in flight cannot freeze,
+    reopen, overwrite or activate anything once a later step or the abort reached the shard. An aborted
+    move's source serves again even when its target is gone for good. Enforced: `src/slots.ts`
+    `requireOwned`, `src/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard.ts` (the slot
+    calls), `src/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`.
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
 
 ### S6 TypeScript client
