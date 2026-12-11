@@ -9,6 +9,14 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- Rate limiting counts an authenticated request against its client, and
+  only a failed authentication against its address. Callers that share an
+  address (Workers in other accounts reaching the public hostname) can no
+  longer be throttled by an anonymous caller at the same address. One
+  client spread over many addresses now shares one budget (found by a
+  security audit).
+- `.` and `..` are refused as account and transfer ids: as a path segment
+  they fold into another route (found by a security audit).
 - A ledger `write` token can no longer transfer out of a system account.
   System accounts can go negative, so that created money, which needs
   ledger access `system` (found by a security audit).
@@ -56,6 +64,13 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### 0.3.5
+
+- A key or account id of `.` or `..` is refused with a `TypeError`.
+  `encodeURIComponent` leaves dots alone and URL parsing folds such a
+  segment into another route, so `kv.get("..")` read `/` and returned its
+  body as the value (found by a security audit).
 
 ### 0.3.4
 

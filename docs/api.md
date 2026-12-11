@@ -319,8 +319,12 @@ Things to know:
   carries `traceparent` and `x-request-id`.
 - **Metrics.** One Analytics Engine data point per request (by route, never
   by key) and per cross-shard transfer. Queries are in the runbook.
-- **Rate limiting.** 600 requests per minute per client address, before
-  authentication; 429 with `Retry-After` beyond that. `/health` is exempt.
+- **Rate limiting.** 600 requests per minute per client (the one its
+  token belongs to), and 600 failed authentications per minute per client
+  address, so guessing tokens is throttled; 429 with `Retry-After` beyond
+  that. Authenticated traffic is not counted by address, because callers
+  can share one (Workers in other accounts reach the public hostname from
+  a shared egress address). `/health` is exempt.
   Calls over a service binding have no client address; they get 6,000 a
   minute per caller name (`x-stratadb-caller`, or "untagged"), enough for
   any normal load and low enough to cut off a caller stuck in a loop.

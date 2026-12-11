@@ -28,7 +28,7 @@ for) is in [THREAT-MODEL.md](THREAT-MODEL.md).
 - Per-client tokens are stored only as SHA-256 hashes, can be revoked at
   run time and can be scoped to key prefixes and a level of ledger access.
 - Token comparisons are constant time. Requests are rate limited per
-  address before authentication.
+  client, and failed authentications per address.
 - stratadb is a server-side API: it sends no CORS headers and its tokens
   must never reach a browser.
 - Request paths, which contain keys, are never logged.

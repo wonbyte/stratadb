@@ -28,7 +28,7 @@ import {
   TRACEPARENT_HEADER,
   traceparentOf,
 } from "./observability";
-import { enforceRateLimit } from "./rate-limit";
+import { enforceRateLimit, fromEdge } from "./rate-limit";
 import { warmShardMap } from "./router";
 import { handleAdmin } from "./routes-admin";
 import { handleKv, handleKvCollection } from "./routes-kv";
@@ -116,19 +116,38 @@ async function route(ctx: RequestContext): Promise<Response> {
         }),
     });
   }
-  // Before authentication, so that guessing tokens is throttled as well.
-  await enforceRateLimit(
-    ctx.request,
-    ctx.env,
-    await loadConfig(ctx.env),
-    ctx.requestId,
-  );
-  const caller = await requireBearerToken(
-    ctx.request,
-    ctx.env,
-    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
-    ctx.requestId,
-  );
+  const config = await loadConfig(ctx.env);
+  const edge = fromEdge(ctx.request);
+  if (!edge) {
+    // A service binding: limited per caller name, before authentication.
+    await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
+  }
+  let caller: Awaited<ReturnType<typeof requireBearerToken>>;
+  try {
+    caller = await requireBearerToken(
+      ctx.request,
+      ctx.env,
+      path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+      ctx.requestId,
+    );
+  } catch (error) {
+    // A failed attempt counts against its address, so guessing tokens is
+    // throttled: over the limit, the answer is 429 instead of 401.
+    if (edge && error instanceof DomainError && error.code === "unauthorized") {
+      await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
+    }
+    throw error;
+  }
+  if (edge) {
+    // Per client, not per address: callers can share an address.
+    await enforceRateLimit(
+      ctx.request,
+      ctx.env,
+      config,
+      ctx.requestId,
+      caller.client,
+    );
+  }
   ctx.client = caller.client;
   ctx.scope = caller.scope;
   if (path.startsWith(ADMIN_PREFIX) && ctx.request.method !== "GET") {

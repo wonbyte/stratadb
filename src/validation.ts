@@ -109,6 +109,14 @@ export function validateId(id: unknown, label: string): asserts id is string {
       `${label} must be at most ${MAX_ID_BYTES} characters of A-Z a-z 0-9 _ . : @ -`,
     );
   }
+  if (id === "." || id === "..") {
+    // An id is a path segment (/ledger/accounts/<id>), and URL
+    // normalization folds "." and ".." into another route.
+    throw new DomainError(
+      "invalid_request",
+      `${label} must not be "." or ".."`,
+    );
+  }
 }
 
 /**

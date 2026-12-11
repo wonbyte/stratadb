@@ -4,7 +4,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { clearConfigCache, CONFIG_KV_KEY, DEFAULT_CONFIG } from "../src/config";
 import worker from "../src/index";
 import { routeNameOf, traceOf, traceparentOf } from "../src/observability";
-import { call, callJson, unique, type ErrorBody } from "./helpers";
+import {
+  call,
+  callAnonymous,
+  callJson,
+  unique,
+  type ErrorBody,
+} from "./helpers";
 
 afterEach(async () => {
   await env.CONFIG.delete(CONFIG_KV_KEY);
@@ -237,8 +243,8 @@ describe("rate limiting", () => {
     const body = await response.json<ErrorBody>();
     expect(body.error).toBe("rate_limited");
     expect(body.requestId).toBe(response.headers.get("x-request-id"));
-    // Clients are told apart by the address Cloudflare reports.
-    expect(keys).toEqual(["203.0.113.9"]);
+    // An authenticated request counts against its client, not its address.
+    expect(keys).toEqual(["client:default"]);
   });
 
   it("lets a client under its limit through", async () => {
@@ -250,18 +256,52 @@ describe("rate limiting", () => {
     await response.body?.cancel();
   });
 
-  it("limits before authenticating, so token guessing is throttled", async () => {
-    const { RATE_LIMITER } = fixedLimiter(false);
-    const request = new Request("https://stratadb.test/", {
-      headers: { ...FROM_INTERNET, authorization: "Bearer wrong" },
+  it("counts a failed authentication against its address, so token guessing is throttled", async () => {
+    for (const [success, status] of [
+      [false, 429],
+      [true, 401],
+    ] as const) {
+      const { keys, RATE_LIMITER } = fixedLimiter(success);
+      const request = new Request("https://stratadb.test/", {
+        headers: { ...FROM_INTERNET, authorization: "Bearer wrong" },
+      }) as WorkerRequest;
+      const response = await worker.fetch(
+        request,
+        { ...env, RATE_LIMITER },
+        createExecutionContext(),
+      );
+      expect(response.status).toBe(status);
+      await response.body?.cancel();
+      expect(keys).toEqual(["203.0.113.9"]);
+    }
+  });
+
+  it("does not let failed attempts from a shared address throttle the clients behind it", async () => {
+    // The address is over its limit, as when an anonymous caller floods
+    // from an egress address that other callers share.
+    const keys: string[] = [];
+    const RATE_LIMITER: RateLimit = {
+      limit: ({ key }: { key: string }) => {
+        keys.push(key);
+        return Promise.resolve({ success: key.startsWith("client:") });
+      },
+    };
+    const anonymous = new Request("https://stratadb.test/", {
+      headers: FROM_INTERNET,
     }) as WorkerRequest;
-    const response = await worker.fetch(
-      request,
+    const refused = await worker.fetch(
+      anonymous,
       { ...env, RATE_LIMITER },
       createExecutionContext(),
     );
-    expect(response.status).toBe(429);
+    expect(refused.status).toBe(429);
+    await refused.body?.cancel();
+    const response = await callWith({ RATE_LIMITER }, "/", {
+      headers: FROM_INTERNET,
+    });
+    expect(response.status).toBe(200);
     await response.body?.cancel();
+    expect(keys).toEqual(["203.0.113.9", "client:default"]);
   });
 
   it("never limits /health", async () => {
@@ -338,7 +378,7 @@ describe("rate limiting", () => {
 
   it("is enforced by the real binding as configured", async () => {
     // The binding in wrangler.jsonc allows 600 requests per minute per
-    // client. Send more than that from one address.
+    // key. Send more failed attempts than that from one address.
     const LIMIT = 600;
     const address = { "cf-connecting-ip": "198.51.100.77" };
     const statuses = new Map<number, number>();
@@ -350,7 +390,9 @@ describe("rate limiting", () => {
     const windowAtStart = await startEarlyInRateLimitWindow();
     for (let batch = 0; batch < 7; batch++) {
       const responses = await Promise.all(
-        Array.from({ length: 100 }, () => call("/", { headers: address })),
+        Array.from({ length: 100 }, () =>
+          callAnonymous("/", { headers: address }),
+        ),
       );
       for (const response of responses) {
         await response.body?.cancel();
@@ -358,13 +400,17 @@ describe("rate limiting", () => {
       }
     }
     expect(rateLimitWindow(Date.now())).toBe(windowAtStart);
-    expect(statuses.get(200)).toBeLessThanOrEqual(LIMIT);
+    expect(statuses.get(401)).toBeLessThanOrEqual(LIMIT);
     expect(statuses.get(429) ?? 0).toBeGreaterThanOrEqual(100);
-    // Another client is unaffected.
-    const other = await call("/", {
+    // An authenticated client at the same address is unaffected.
+    const same = await call("/", { headers: address });
+    expect(same.status).toBe(200);
+    await same.body?.cancel();
+    // So is another address.
+    const other = await callAnonymous("/", {
       headers: { "cf-connecting-ip": "198.51.100.78" },
     });
-    expect(other.status).toBe(200);
+    expect(other.status).toBe(401);
     await other.body?.cancel();
   });
 });

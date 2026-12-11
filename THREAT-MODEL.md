@@ -85,7 +85,9 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - reached by: P1, P2, P3, P5
 - input: the whole request
 - invariants:
-  - I1 Every path except `/health` passes `enforceRateLimit` then `requireBearerToken` before any routing.
+  - I1 Every path except `/health` passes `requireBearerToken` and `enforceRateLimit` before any routing: a failed
+    authentication counts against its address (so guessing tokens is throttled), an authenticated request against
+    its client, and a service-binding call against its caller name.
     Enforced: `src/index.ts` `route`.
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
     token; neither opens the other. Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`.

@@ -5,9 +5,14 @@
  * wrangler.jsonc and changes with a deploy. Whether limiting is applied at
  * all is a runtime setting (config.ts), so it can be switched off quickly.
  *
- * Clients are told apart by the address Cloudflare saw the request come
- * from (`cf-connecting-ip`). That header is set by Cloudflare on every
- * request from the internet and cannot be forged or removed by a client.
+ * A request from the internet that authenticates is limited per client
+ * (the client its token belongs to). One that fails authentication is
+ * limited per address (`cf-connecting-ip`, set by Cloudflare on every
+ * request from the internet and not forgeable by a client), so guessing
+ * tokens is throttled. Authenticated traffic is not keyed on the address
+ * because many callers can share one: Workers in other Cloudflare
+ * accounts reach the public hostname from a shared egress address, and an
+ * anonymous caller could otherwise use up their budget.
  *
  * A request without it did not come through Cloudflare's edge. In
  * production that means a call over a SERVICE BINDING from another Worker
@@ -33,8 +38,15 @@ import { errorFields, log } from "./log";
 /** Header carrying the client address, set by Cloudflare's edge. */
 const CLIENT_ADDRESS_HEADER = "cf-connecting-ip";
 
+/** Whether the request came from the internet, through Cloudflare's edge. */
+export function fromEdge(request: Request): boolean {
+  return request.headers.has(CLIENT_ADDRESS_HEADER);
+}
+
 /**
  * Refuses the request when its client has exceeded the rate limit.
+ * `authenticated` is the client name once the token is checked, or null
+ * before that and when authentication failed.
  *
  * Fails OPEN: if the limiter itself cannot be reached, the request is let
  * through and the failure is logged. An outage of the limiter must not
@@ -47,6 +59,7 @@ export async function enforceRateLimit(
   env: Cloudflare.Env,
   config: RuntimeConfig,
   requestId: string,
+  authenticated: string | null,
 ): Promise<void> {
   if (!config.rateLimitEnabled) {
     return;
@@ -58,7 +71,9 @@ export async function enforceRateLimit(
     allowed = (
       client === null
         ? await env.CALLER_RATE_LIMITER.limit({ key: `caller:${caller}` })
-        : await env.RATE_LIMITER.limit({ key: client })
+        : await env.RATE_LIMITER.limit({
+            key: authenticated === null ? client : `client:${authenticated}`,
+          })
     ).success;
   } catch (error) {
     log("warn", "rate limiter unavailable; request allowed", {
@@ -74,6 +89,9 @@ export async function enforceRateLimit(
     log("warn", "rate limited", {
       requestId,
       ...(client === null ? { caller } : {}),
+      ...(client !== null && authenticated !== null
+        ? { client: authenticated }
+        : {}),
     });
     throw new DomainError(
       "rate_limited",

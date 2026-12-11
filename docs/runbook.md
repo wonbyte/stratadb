@@ -291,7 +291,8 @@ guarantee: do not rely on `readOnly` to mean "no write is in flight".
 | stop rate limiting during an incident   | `rateLimitEnabled: false` |
 
 The rate limits themselves are in `wrangler.jsonc` and change with a
-deploy: 600 requests per minute per client address, and 6,000 per minute
+deploy: 600 requests per minute per client, the same number of failed
+authentications per client address, and 6,000 per minute
 per caller name for calls over a service binding (ore's `web`, `queue` and
 `cron`). The second one is sized at about three times ore's busiest minute
 so far (a bulk sync). If ore is refused with `rate_limited`, the log line
@@ -731,7 +732,7 @@ node scripts/load.mjs --duration=60 --concurrency=32
 
 For any host other than localhost the script refuses to start unless
 `LOAD_CONFIRM` is set to that host name. Locally, turn `rateLimitEnabled`
-off for the run (one address hits 600 requests a minute at once), and back
+off for the run (one client hits 600 requests a minute at once), and back
 on afterwards.
 
 ## Deploy guide check

@@ -768,7 +768,7 @@ export class LedgerApi {
   ): Promise<Account> {
     const response = await this.client.send({
       method: "PUT",
-      path: `/ledger/accounts/${encodeURIComponent(accountId)}`,
+      path: `/ledger/accounts/${segment(accountId, "accountId")}`,
       json: { kind },
     });
     return json<Account>(response);
@@ -778,7 +778,7 @@ export class LedgerApi {
   async account(accountId: string): Promise<Account | null> {
     const response = await this.client.send({
       method: "GET",
-      path: `/ledger/accounts/${encodeURIComponent(accountId)}`,
+      path: `/ledger/accounts/${segment(accountId, "accountId")}`,
       accept: [404],
     });
     if (response.status === 404) {
@@ -795,7 +795,7 @@ export class LedgerApi {
   ): Promise<EntryPage> {
     const response = await this.client.send({
       method: "GET",
-      path: `/ledger/accounts/${encodeURIComponent(accountId)}/entries`,
+      path: `/ledger/accounts/${segment(accountId, "accountId")}/entries`,
       query: { after: options.after, limit: options.limit },
     });
     return json<EntryPage>(response);
@@ -824,7 +824,20 @@ export class LedgerApi {
 function keyPath(key: string): string {
   // Every character encoded, slashes too: an unencoded "/" would let URL
   // normalization fold "." and ".." segments into another key's path.
-  return `/kv/${encodeURIComponent(key)}`;
+  return `/kv/${segment(key, "key")}`;
+}
+
+/**
+ * One path segment. encodeURIComponent leaves "." as it is, and URL
+ * parsing folds a whole "." or ".." segment (even as %2e) into another
+ * route, so `kv.get("..")` would read `/`. The server refuses both as keys
+ * and ids; refuse them here before they change the route.
+ */
+function segment(value: string, label: string): string {
+  if (value === "." || value === "..") {
+    throw new TypeError(`${label} must not be "." or ".."`);
+  }
+  return encodeURIComponent(value);
 }
 
 function readMeta(response: Response): Omit<KvValue, "value"> {

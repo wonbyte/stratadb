@@ -66,6 +66,22 @@ describe("client: key-value", () => {
     }
   });
 
+  it('refuses a key or account id of "." or "..", which would change the route', async () => {
+    const db = client();
+    for (const id of [".", ".."]) {
+      for (const attempt of [
+        () => db.kv.get(id),
+        () => db.kv.put(id, "x"),
+        () => db.kv.delete(id),
+        () => db.ledger.openAccount(id),
+        () => db.ledger.account(id),
+        () => db.ledger.entries(id),
+      ]) {
+        await expect(attempt()).rejects.toThrow(TypeError);
+      }
+    }
+  });
+
   it("round-trips bytes and JSON, and expiring keys", async () => {
     const db = client();
     const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]);

@@ -87,6 +87,8 @@ describe("validateId", () => {
     ["too long", "a".repeat(MAX_ID_BYTES + 1)],
     ["space", "a b"],
     ["slash", "a/b"],
+    ["a dot segment", "."],
+    ["a dot-dot segment", ".."],
     ["non-ASCII", "café"],
     ["not a string", 42],
     ["undefined", undefined],
