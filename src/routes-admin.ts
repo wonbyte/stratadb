@@ -180,6 +180,7 @@ export function handleAdmin(
     return rest.length === 0 ? handleShardAdmin(ctx, name, action) : null;
   }
   if (first === "clients" && name !== undefined && action === undefined) {
+    // semguard: -validated-path-params -- deleteClient validates the name (clients.ts, validateName) before it touches KV
     return dispatch(ctx, { DELETE: () => deleteClientRoute(ctx, name) });
   }
   if (

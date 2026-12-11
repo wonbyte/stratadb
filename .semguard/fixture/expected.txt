@@ -1,0 +1,17 @@
+src/auth.ts:11 constant-time-secret-compare
+src/auth.ts:14 constant-time-secret-compare
+src/auth.ts:7 constant-time-secret-compare
+src/index.ts:20 authenticated-routes
+src/index.ts:26 authenticated-routes
+src/index.ts:30 authenticated-routes
+src/logging.ts:11 no-logged-secrets
+src/logging.ts:12 no-logged-secrets
+src/logging.ts:7 no-logged-secrets
+src/logging.ts:8 no-logged-secrets
+src/logging.ts:9 no-logged-secrets
+src/routes-kv.ts:31 validated-path-params
+src/routes-kv.ts:35 validated-path-params
+src/routes-kv.ts:40 worker-holds-no-storage
+src/shard.ts:12 authenticated-routes
+src/shard.ts:15 kv-writers
+src/shard.ts:16 kv-writers

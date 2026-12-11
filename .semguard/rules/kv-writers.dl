@@ -1,0 +1,26 @@
+% Only their owners write the CONFIG and SHARD_MAP namespaces.
+%
+% Workers KV's CONFIG namespace holds the API clients' token hashes and the
+% runtime configuration (the read-only switch, the rate limits): a write
+% there issues a credential or opens the service. Only src/clients.ts
+% (`createClient`, `deleteClient`) and src/config.ts (`saveConfig`) put or
+% delete in it, after validating what they write. SHARD_MAP holds the
+% routing hint, written only by the Directory (src/directory.ts), which
+% owns the shard map. CONTRIBUTING.md, "Security rules".
+
+writer("CONFIG", "src/clients.ts").
+writer("CONFIG", "src/config.ts").
+writer("SHARD_MAP", "src/directory.ts").
+namespace("CONFIG"). namespace("SHARD_MAP").
+
+found(File, Line, Namespace) :-
+  ts:expr(Call, _, call, Method, File, Line),
+  matchesRegex(Method, "^(put|delete)$"),
+  startsWith(File, "src/"),
+  ts:operand(Call, 0, Member),
+  ts:operand(Member, 0, Target),
+  ts:expr(Target, _, member, Namespace, _, _),
+  namespace(Namespace),
+  !writer(Namespace, File).
+
+found(File, Line, Namespace)
