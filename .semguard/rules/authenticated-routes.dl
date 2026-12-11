@@ -1,0 +1,71 @@
+% Every route but /health authenticates before it is routed.
+%
+% `route` (src/index.ts) calls `requireBearerToken` (src/auth.ts) and
+% `enforceRateLimit` (src/rate-limit.ts) before it hands a request to a
+% route's handler (`handle*`, src/routes-*.ts) or answers it with
+% `dispatch`: an anonymous caller reaches no handler, cannot probe which
+% paths exist, and guesses tokens only as fast as the rate limit allows
+% (THREAT-MODEL.md, I1). Which call of the rate limit runs depends on
+% where the request came from; the rule sees that one is written before
+% the routing. The one exception is the branch that answers /health
+% (`if (path === "/health")`), which uptime checks call without
+% credentials. A route handler is called only from `route` or from
+% another route module (`handleAdmin` hands /admin/shards to
+% `handleShardAdmin`), so nothing reaches one around the checks.
+% CONTRIBUTING.md, "Security rules".
+
+routing_call(E, W, File, Line) :-
+  ts:expr(E, W, call, Callee, File, Line),
+  File = "src/index.ts",
+  matchesRegex(Callee, "^(dispatch|handle[A-Z]\w*)$").
+
+% The function that routes: the one in src/index.ts that calls a handler.
+router(W) :-
+  ts:expr(_, W, call, Callee, "src/index.ts", _),
+  matchesRegex(Callee, "^handle[A-Z]\w*$").
+
+% What runs before any routing: the token check, and the rate limit.
+guard(requireBearerToken). guard(enforceRateLimit).
+guard_at(W, Guard, min(Line)) :-
+  router(W),
+  guard(Guard),
+  ts:expr(_, W, call, Guard, _, Line).
+guarded(W, Guard) :- guard_at(W, Guard, _).
+
+% The lines of an `if` whose condition compares something with "/health".
+health_branch(W, From, To) :-
+  ts:statement(S, _, "if", _, From),
+  ts:statement_node(S, Id),
+  ts:node(Id, _, From, To, _),
+  ts:expr(Cmp, W, binary, "===", _, From),
+  ts:operand(Cmp, _, Health),
+  ts:expr(Health, _, string, "/health", _, _).
+in_health_branch(W, Line) :-
+  routing_call(_, W, _, Line),
+  health_branch(W, From, To), From <= Line, Line <= To.
+
+found(File, Line, Guard) :-
+  routing_call(_, W, File, Line),
+  router(W),
+  guard_at(W, Guard, At),
+  Line < At,
+  !in_health_branch(W, Line).
+found(File, Line, Guard) :-
+  routing_call(_, W, File, Line),
+  router(W),
+  guard(Guard),
+  !guarded(W, Guard),
+  !in_health_branch(W, Line).
+
+% A route handler called from outside the routing function and the route
+% modules.
+found(File, Line, Target) :-
+  ts:expr(Call, W, call, _, File, Line),
+  startsWith(File, "src/"),
+  notMatchesRegex(File, "^src/routes-[a-z-]+\.ts$"),
+  ts:operand(Call, 0, Callee),
+  ts:names(Callee, Target),
+  matchesRegex(Target, "^src/routes-[a-z-]+\.ts#handle"),
+  !router(W).
+
+found(File, Line, Problem)

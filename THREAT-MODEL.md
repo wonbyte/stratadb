@@ -88,10 +88,11 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
   - I1 Every path except `/health` passes `requireBearerToken` and `enforceRateLimit` before any routing: a failed
     authentication counts against its address (so guessing tokens is throttled), an authenticated request against
     its client, and a service-binding call against its caller name.
-    Enforced: `src/index.ts` `route`.
+    Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes`.
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
     token; neither opens the other. Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`.
-  - I3 Token comparison is constant time over SHA-256 digests. Enforced: `src/auth.ts`.
+  - I3 Token comparison is constant time over SHA-256 digests. Enforced: `src/auth.ts`; checked by semguard
+    `constant-time-secret-compare`.
   - I4 Client tokens are stored only as hashes; a revoked client is refused once cached records expire
     (N4). Enforced: `src/clients.ts` `clientOfToken`, `deleteClient`.
 - sinks: every handler.
@@ -176,5 +177,6 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
-  a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`.
+  a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
+  `no-logged-secrets`.
 - G2 No CORS headers are sent. Enforced: absence in `src/http.ts`.

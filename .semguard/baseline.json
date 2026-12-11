@@ -1,0 +1,1454 @@
+{
+  "version": 1,
+  "violations": [
+    {
+      "rule": "structure/duplicate-helpers",
+      "bindings": {
+        "Name": "requireEnv"
+      },
+      "count": 5
+    },
+    {
+      "rule": "structure/large-types",
+      "bindings": {
+        "N": 77,
+        "T": "src/shard.ts#Shard"
+      }
+    },
+    {
+      "rule": "structure/no-module-cycles",
+      "bindings": {
+        "Module": "src/coordinator.ts",
+        "Scc": "src~src/coordinator.ts"
+      }
+    },
+    {
+      "rule": "structure/no-module-cycles",
+      "bindings": {
+        "Module": "src/directory.ts",
+        "Scc": "src~src/coordinator.ts"
+      }
+    },
+    {
+      "rule": "structure/no-module-cycles",
+      "bindings": {
+        "Module": "src/kv-coordinator.ts",
+        "Scc": "src~src/coordinator.ts"
+      }
+    },
+    {
+      "rule": "structure/no-module-cycles",
+      "bindings": {
+        "Module": "src/router.ts",
+        "Scc": "src~src/coordinator.ts"
+      }
+    },
+    {
+      "rule": "structure/no-module-cycles",
+      "bindings": {
+        "Module": "src/shard.ts",
+        "Scc": "src~src/coordinator.ts"
+      }
+    },
+    {
+      "rule": "structure/utils-dumping-ground",
+      "bindings": {
+        "Name": "helpers.ts"
+      }
+    },
+    {
+      "rule": "structure/version-suffixed-files",
+      "bindings": {}
+    },
+    {
+      "rule": "structure/wide-modules",
+      "bindings": {
+        "M": "src",
+        "N": 43
+      }
+    },
+    {
+      "rule": "structure/wide-modules",
+      "bindings": {
+        "M": "test",
+        "N": 35
+      }
+    },
+    {
+      "rule": "typescript/comment-banner",
+      "bindings": {
+        "Text": "---------------------------------------------------------------------"
+      },
+      "count": 33
+    },
+    {
+      "rule": "typescript/comment-change-narration",
+      "bindings": {
+        "Text": "For a commit that writes one key: whether that key had a live value\njust before the commit. Stored with the idempotency record, so a replay\nreports what the original write found even after the old version has\nbeen garbage-collected. Null for other commits, and for records stored\nbefore this was kept."
+      }
+    },
+    {
+      "rule": "typescript/comment-change-narration",
+      "bindings": {
+        "Text": "Forward-only schema migrations for a SQLite-backed Durable Object.\n\nWhy this runs synchronously in the constructor: the constructor finishes\nbefore the object handles its first request, and synchronous SQL cannot be\ninterleaved with other events (the input gate stays closed while\nsynchronous code runs). So every request handler can rely on the schema\nbeing current without awaiting anything.\n\nRules:\n- Migrations are numbered 1, 2, 3, ... with no gaps.\n- A shipped migration is never edited. Fix mistakes with a new migration.\n- Each migration must be backward compatible with the previous code\nversion (expand first, contract in a later deploy), because during a\nrollback the old code runs against the new schema."
+      }
+    },
+    {
+      "rule": "typescript/comment-change-narration",
+      "bindings": {
+        "Text": "The next write to the slot collects the old version."
+      }
+    },
+    {
+      "rule": "typescript/comment-change-narration",
+      "bindings": {
+        "Text": "The same value, but a client holding the old version must not be"
+      }
+    },
+    {
+      "rule": "typescript/comment-legacy",
+      "bindings": {
+        "Text": "Forward-only schema migrations for a SQLite-backed Durable Object.\n\nWhy this runs synchronously in the constructor: the constructor finishes\nbefore the object handles its first request, and synchronous SQL cannot be\ninterleaved with other events (the input gate stays closed while\nsynchronous code runs). So every request handler can rely on the schema\nbeing current without awaiting anything.\n\nRules:\n- Migrations are numbered 1, 2, 3, ... with no gaps.\n- A shipped migration is never edited. Fix mistakes with a new migration.\n- Each migration must be backward compatible with the previous code\nversion (expand first, contract in a later deploy), because during a\nrollback the old code runs against the new schema."
+      }
+    },
+    {
+      "rule": "typescript/fetch-without-timeout",
+      "bindings": {}
+    },
+    {
+      "rule": "typescript/nested-closures",
+      "bindings": {
+        "F": "src/directory.ts#Directory.abortMoves~f0~f0~f0",
+        "G": "src/directory.ts#Directory.abortMoves~f0~f0",
+        "H": "src/directory.ts#Directory.abortMoves~f0",
+        "I": "src/directory.ts#Directory.abortMoves"
+      }
+    },
+    {
+      "rule": "typescript/nested-closures",
+      "bindings": {
+        "F": "src/directory.ts#Directory.abortMoves~f0~f0~f1",
+        "G": "src/directory.ts#Directory.abortMoves~f0~f0",
+        "H": "src/directory.ts#Directory.abortMoves~f0",
+        "I": "src/directory.ts#Directory.abortMoves"
+      }
+    },
+    {
+      "rule": "typescript/nested-closures",
+      "bindings": {
+        "F": "src/directory.ts#Directory.abortMoves~f0~f0~f2",
+        "G": "src/directory.ts#Directory.abortMoves~f0~f0",
+        "H": "src/directory.ts#Directory.abortMoves~f0",
+        "I": "src/directory.ts#Directory.abortMoves"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "client/src/index.ts#KvApi.put~e10",
+        "T": "client/src/index.ts#KvApi.put~t8"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "client/src/index.ts#json~e0",
+        "T": "client/src/index.ts#json~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/backup.ts#parseNdjson~f1~e0",
+        "T": "src/backup.ts#parseNdjson~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/backup.ts#readManifest~e16",
+        "T": "src/backup.ts#readManifest~t7"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/backup.ts#readProgress~e25",
+        "T": "src/backup.ts#readProgress~t13"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/backup.ts#writeSnapshot~e46",
+        "T": "src/backup.ts#writeSnapshot~t8"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/changelog.ts#dumpTablePage~e57",
+        "T": "src/changelog.ts#dumpTablePage~t13"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/changelog.ts#dumpTablePage~f1~e0",
+        "T": "src/changelog.ts#dumpTablePage~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/changelog.ts#readUnshipped~e31",
+        "T": "src/changelog.ts#readUnshipped~t14"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/clients.ts#validateScope~e102",
+        "T": "src/clients.ts#validateScope~t5"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/clients.ts#validateScope~e21",
+        "T": "src/clients.ts#validateScope~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/clients.ts#validateScope~e92",
+        "T": "src/clients.ts#validateScope~t7"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/cluster-restore.ts#sidesPresent~f0~e3",
+        "T": "src/cluster-restore.ts#sidesPresent~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/config.ts#parseConfig~e16",
+        "T": "src/config.ts#parseConfig~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/directory.ts#Directory.readMap~e3",
+        "T": "src/directory.ts#Directory.readMap~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/directory.ts#Directory.readPromotion~e13",
+        "T": "src/directory.ts#Directory.readPromotion~t19"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/directory.ts#Directory.readPromotion~e34",
+        "T": "src/directory.ts#Directory.readPromotion~t21"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/directory.ts#Directory.readPromotion~e49",
+        "T": "src/directory.ts#Directory.readPromotion~t23"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/directory.ts#Directory.readPromotion~e66",
+        "T": "src/directory.ts#Directory.readPromotion~t25"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/directory.ts#toMove~e19",
+        "T": "src/directory.ts#toMove~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/http.ts#readJsonObject~e38",
+        "T": "src/http.ts#readJsonObject~t7"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/kv-coordinator.ts#toRecord~e3",
+        "T": "src/kv-coordinator.ts#toRecord~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/kv-coordinator.ts#toRecord~e36",
+        "T": "src/kv-coordinator.ts#toRecord~t4"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/kv.ts#prefixUpperBound~e12",
+        "T": "src/kv.ts#prefixUpperBound~t5"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/kv.ts#prefixUpperBound~e8",
+        "T": "src/kv.ts#prefixUpperBound~t4"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/restore-keys.ts#isLive~e8",
+        "T": "src/restore-keys.ts#isLive~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/restore-keys.ts#parse~e131",
+        "T": "src/restore-keys.ts#parse~t4"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/restore-keys.ts#restoreKeys~e119",
+        "T": "src/restore-keys.ts#restoreKeys~t18"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/restore-keys.ts#restoreKeys~e34",
+        "T": "src/restore-keys.ts#restoreKeys~t15"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/retry.ts#hasFlag~e12",
+        "T": "src/retry.ts#hasFlag~t5"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/routes-admin.ts#postRebalance~e5",
+        "T": "src/routes-admin.ts#postRebalance~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/routes-batch.ts#readGroup~f1~e11",
+        "T": "src/routes-batch.ts#readGroup~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/routes-kv.ts#putValue~e39",
+        "T": "src/routes-kv.ts#putValue~t4"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/routes-kv.ts#putValue~f0~e10",
+        "T": "src/routes-kv.ts#putValue~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/routes-transactions.ts#objectItem~e17",
+        "T": "src/routes-transactions.ts#objectItem~t5"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/routes-transactions.ts#postCommit~e38",
+        "T": "src/routes-transactions.ts#postCommit~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/routes-transactions.ts#postRead~e40",
+        "T": "src/routes-transactions.ts#postRead~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/shard-map.ts#initialShardMap~f0~e0",
+        "T": "src/shard-map.ts#initialShardMap~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/shard-map.ts#parseShardMap~e44",
+        "T": "src/shard-map.ts#parseShardMap~t7"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/shard-map.ts#parseShardMap~e9",
+        "T": "src/shard-map.ts#parseShardMap~t4"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/shard.ts#Shard.currentVersion~e1",
+        "T": "src/shard.ts#Shard.currentVersion~t4"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/shard.ts#Shard.getValue~f0~e11",
+        "T": "src/shard.ts#Shard.getValue~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/shard.ts#Shard.readLatest~f0~e10",
+        "T": "src/shard.ts#Shard.readLatest~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/slot-moves.ts#readDelta~e41",
+        "T": "src/slot-moves.ts#readDelta~t16"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/slot-moves.ts#readDelta~e46",
+        "T": "src/slot-moves.ts#readDelta~t18"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f0~f7~e13",
+        "T": "test/auth.test.ts~f0~f7~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f0~f7~e14",
+        "T": "test/auth.test.ts~f0~f7~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f0~f7~e40",
+        "T": "test/auth.test.ts~f0~f7~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f2~f1~e0",
+        "T": "test/auth.test.ts~f2~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f2~f2~e0",
+        "T": "test/auth.test.ts~f2~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f3~f1~e28",
+        "T": "test/auth.test.ts~f3~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f4~as~e9",
+        "T": "test/auth.test.ts~f4~as~t5"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f4~f0~e48",
+        "T": "test/auth.test.ts~f4~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/backup.test.ts~f0~f3~e29",
+        "T": "test/backup.test.ts~f0~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/backup.test.ts~f2~f3~f0~e0",
+        "T": "test/backup.test.ts~f2~f3~f0~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/backup.test.ts~f2~f3~f0~e7",
+        "T": "test/backup.test.ts~f2~f3~f0~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/backup.test.ts~f2~f4~f0~e12",
+        "T": "test/backup.test.ts~f2~f4~f0~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/backup.test.ts~f2~f4~f0~e8",
+        "T": "test/backup.test.ts~f2~f4~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/backup.test.ts~f2~f5~e50",
+        "T": "test/backup.test.ts~f2~f5~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/backup.test.ts~f5~f0~e77",
+        "T": "test/backup.test.ts~f5~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/chaos.ts#chaoticNamespace~f0~e3",
+        "T": "test/chaos.ts#chaoticNamespace~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/chaos.ts#chaoticStub~f0~e4",
+        "T": "test/chaos.ts#chaoticStub~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/chaos.ts#chaoticStub~f0~f0~e6",
+        "T": "test/chaos.ts#chaoticStub~f0~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/chaos.ts#chaoticWorker~f1~e11",
+        "T": "test/chaos.ts#chaoticWorker~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/client.test.ts~f0~f5~e77",
+        "T": "test/client.test.ts~f0~f5~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/client.test.ts~f1~f0~e14",
+        "T": "test/client.test.ts~f1~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/client.test.ts~f1~f2~e33",
+        "T": "test/client.test.ts~f1~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/client.test.ts~f4~f4~e32",
+        "T": "test/client.test.ts~f4~f4~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/cluster-restore.test.ts~f0~f0~e186",
+        "T": "test/cluster-restore.test.ts~f0~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/cluster-restore.test.ts~f0~f0~e308",
+        "T": "test/cluster-restore.test.ts~f0~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/cluster-restore.test.ts~f0~f0~e321",
+        "T": "test/cluster-restore.test.ts~f0~f0~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/config.test.ts~f2~f0~e0",
+        "T": "test/config.test.ts~f2~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/config.test.ts~f2~f0~e1",
+        "T": "test/config.test.ts~f2~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/config.test.ts~f2~f1~e1",
+        "T": "test/config.test.ts~f2~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/config.test.ts~f2~f1~e2",
+        "T": "test/config.test.ts~f2~f1~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/config.test.ts~f2~f2~e1",
+        "T": "test/config.test.ts~f2~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/config.test.ts~f2~f2~e2",
+        "T": "test/config.test.ts~f2~f2~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/coordinator.test.ts~f9~f0~e151",
+        "T": "test/coordinator.test.ts~f9~f0~t7"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/coordinator.test.ts~f9~f0~f1~e0",
+        "T": "test/coordinator.test.ts~f9~f0~f1~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/directory.test.ts~f3~f0~e6",
+        "T": "test/directory.test.ts~f3~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/directory.test.ts~f3~f0~e7",
+        "T": "test/directory.test.ts~f3~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/directory.test.ts~f3~f0~f0~e0",
+        "T": "test/directory.test.ts~f3~f0~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/directory.test.ts~f3~f0~f0~e1",
+        "T": "test/directory.test.ts~f3~f0~f0~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/errors.test.ts~f1~f0~e22",
+        "T": "test/errors.test.ts~f1~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/errors.test.ts~f1~f0~e30",
+        "T": "test/errors.test.ts~f1~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-features.test.ts~f3~f0~e40",
+        "T": "test/kv-features.test.ts~f3~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-features.test.ts~f3~f1~e16",
+        "T": "test/kv-features.test.ts~f3~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f0~f3~e3",
+        "T": "test/kv-mvcc.test.ts~f0~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f0~f3~e9",
+        "T": "test/kv-mvcc.test.ts~f0~f3~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f1~f3~e45",
+        "T": "test/kv-mvcc.test.ts~f1~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f4~f0~e3",
+        "T": "test/kv-mvcc.test.ts~f4~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f4~f1~e3",
+        "T": "test/kv-mvcc.test.ts~f4~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f4~f2~e3",
+        "T": "test/kv-mvcc.test.ts~f4~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f5~f8~e3",
+        "T": "test/kv-mvcc.test.ts~f5~f8~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f5~f8~e8",
+        "T": "test/kv-mvcc.test.ts~f5~f8~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f6~f1~e43",
+        "T": "test/kv-mvcc.test.ts~f6~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-mvcc.test.ts~f6~f2~e63",
+        "T": "test/kv-mvcc.test.ts~f6~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-txn.test.ts~f0~f0~e0",
+        "T": "test/kv-txn.test.ts~f0~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-txn.test.ts~f0~f1~e0",
+        "T": "test/kv-txn.test.ts~f0~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-txn.test.ts~f0~f2~e0",
+        "T": "test/kv-txn.test.ts~f0~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-txn.test.ts~f0~f3~e0",
+        "T": "test/kv-txn.test.ts~f0~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-txn.test.ts~f0~f4~e0",
+        "T": "test/kv-txn.test.ts~f0~f4~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-txn.test.ts~f0~f5~e0",
+        "T": "test/kv-txn.test.ts~f0~f5~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/kv-txn.test.ts~f0~f6~e0",
+        "T": "test/kv-txn.test.ts~f0~f6~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/ledger.test.ts~f5~f0~f2~e0",
+        "T": "test/ledger.test.ts~f5~f0~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/ledger.test.ts~f5~f0~f3~e0",
+        "T": "test/ledger.test.ts~f5~f0~f3~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/linearizability.ts#isLinearizable~search~f3~e0",
+        "T": "test/linearizability.ts#isLinearizable~search~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/observability.test.ts#callWith~e12",
+        "T": "test/observability.test.ts#callWith~t6"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/observability.test.ts~f3~f1~e2",
+        "T": "test/observability.test.ts~f3~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/observability.test.ts~f4~f2~e11",
+        "T": "test/observability.test.ts~f4~f2~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/observability.test.ts~f4~f3~e2",
+        "T": "test/observability.test.ts~f4~f3~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/promotion.test.ts#KEY~e0",
+        "T": "test/promotion.test.ts#KEY~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/promotion.test.ts~f0~f5~f0~f0~e5",
+        "T": "test/promotion.test.ts~f0~f5~f0~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/promotion.test.ts~f0~f5~f0~f0~e6",
+        "T": "test/promotion.test.ts~f0~f5~f0~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/restore-keys.test.ts~f0~f0~e0",
+        "T": "test/restore-keys.test.ts~f0~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/restore-keys.test.ts~f0~f1~e117",
+        "T": "test/restore-keys.test.ts~f0~f1~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/restore-keys.test.ts~f0~f1~e127",
+        "T": "test/restore-keys.test.ts~f0~f1~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/restore-keys.test.ts~f0~f1~e17",
+        "T": "test/restore-keys.test.ts~f0~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/retry.test.ts~f0~f2~e25",
+        "T": "test/retry.test.ts~f0~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/retry.test.ts~f0~f2~e33",
+        "T": "test/retry.test.ts~f0~f2~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/router.test.ts~f1~f3~e33",
+        "T": "test/router.test.ts~f1~f3~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/router.test.ts~f2~f2~e27",
+        "T": "test/router.test.ts~f2~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/router.test.ts~f4~f1~e33",
+        "T": "test/router.test.ts~f4~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/router.test.ts~f4~f3~f1~e6",
+        "T": "test/router.test.ts~f4~f3~f1~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f0~f1~e22",
+        "T": "test/slots.test.ts~f0~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f2~f2~e5",
+        "T": "test/slots.test.ts~f2~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f2~f3~e5",
+        "T": "test/slots.test.ts~f2~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f2~f4~e5",
+        "T": "test/slots.test.ts~f2~f4~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f2~f5~e75",
+        "T": "test/slots.test.ts~f2~f5~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f3~f1~e22",
+        "T": "test/slots.test.ts~f3~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f3~f1~e85",
+        "T": "test/slots.test.ts~f3~f1~t8"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/slots.test.ts~f3~f1~f0~e28",
+        "T": "test/slots.test.ts~f3~f1~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/verification.test.ts~f0~f5~e1",
+        "T": "test/verification.test.ts~f0~f5~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/verification.test.ts~f1~f0~e112",
+        "T": "test/verification.test.ts~f1~f0~t10"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/verification.test.ts~f1~f0~f5~e0",
+        "T": "test/verification.test.ts~f1~f0~f5~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/verification.test.ts~f2~f0~increment~e8",
+        "T": "test/verification.test.ts~f2~f0~increment~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/verification.test.ts~f2~f1~e12",
+        "T": "test/verification.test.ts~f2~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f1~f0~e5",
+        "T": "test/worker-ledger.test.ts~f1~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f1~f1~e5",
+        "T": "test/worker-ledger.test.ts~f1~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f1~f2~e5",
+        "T": "test/worker-ledger.test.ts~f1~f2~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f1~f3~e5",
+        "T": "test/worker-ledger.test.ts~f1~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f1~f4~e5",
+        "T": "test/worker-ledger.test.ts~f1~f4~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f1~f5~e5",
+        "T": "test/worker-ledger.test.ts~f1~f5~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f2~f0~e5",
+        "T": "test/worker-ledger.test.ts~f2~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f3~f0~e82",
+        "T": "test/worker-ledger.test.ts~f3~f0~t9"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-ledger.test.ts~f3~f0~f4~e0",
+        "T": "test/worker-ledger.test.ts~f3~f0~f4~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-read-path.test.ts~f0~f3~e14",
+        "T": "test/worker-read-path.test.ts~f0~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-read-path.test.ts~f1~f3~e20",
+        "T": "test/worker-read-path.test.ts~f1~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-transactions.test.ts~f1~f1~e3",
+        "T": "test/worker-transactions.test.ts~f1~f1~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-transactions.test.ts~f1~f4~e13",
+        "T": "test/worker-transactions.test.ts~f1~f4~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-transactions.test.ts~f1~f4~e3",
+        "T": "test/worker-transactions.test.ts~f1~f4~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker-transactions.test.ts~f1~f6~increment~e6",
+        "T": "test/worker-transactions.test.ts~f1~f6~increment~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/worker.test.ts~f2~f9~e18",
+        "T": "test/worker.test.ts~f2~f9~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-await-in-loop",
+      "bindings": {},
+      "count": 107
+    },
+    {
+      "rule": "typescript/no-console",
+      "bindings": {
+        "Call": "src/log.ts#log~e22",
+        "Console": "src/log.ts#log~e25",
+        "Member": "src/log.ts#log~e23",
+        "Method": "log"
+      }
+    },
+    {
+      "rule": "typescript/no-deep-package-imports",
+      "bindings": {
+        "Specifier": "client/src/index.ts"
+      }
+    },
+    {
+      "rule": "typescript/no-floating-promise-then",
+      "bindings": {}
+    },
+    {
+      "rule": "typescript/no-hardcoded-urls",
+      "bindings": {
+        "Text": "https://cdn.jsdelivr.net/npm/mermaid@12.3.0/dist/mermaid.esm.min.mjs"
+      }
+    },
+    {
+      "rule": "typescript/no-hardcoded-urls",
+      "bindings": {
+        "Text": "https://git.wonbyte.dev"
+      }
+    },
+    {
+      "rule": "typescript/no-hardcoded-urls",
+      "bindings": {
+        "Text": "https://github.com/wonbyte/stratadb"
+      }
+    },
+    {
+      "rule": "typescript/no-hardcoded-urls",
+      "bindings": {
+        "Text": "https://stratadb.internal"
+      }
+    },
+    {
+      "rule": "typescript/no-json-roundtrip-clone",
+      "bindings": {}
+    },
+    {
+      "rule": "typescript/no-math-random-ids",
+      "bindings": {
+        "Name": "randomKey"
+      }
+    },
+    {
+      "rule": "typescript/no-non-null-assertion",
+      "bindings": {}
+    },
+    {
+      "rule": "typescript/no-sleep-in-tests",
+      "bindings": {},
+      "count": 8
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "scripts/load.mjs#report~e6"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "scripts/restore-drill.mjs#shards~e0"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "scripts/semguard-fixture.mjs#found~e0"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "src/audit.ts#auditOnce~e4"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "src/audit.ts#pairKey~e0"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "src/cluster-restore.ts#plan~e19"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "src/directory.ts#Directory.promoteCluster~e16"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "src/directory.ts#Directory.promoteCluster~e4"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/backup.test.ts~f0~f0~e9"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/backup.test.ts~f2~f6~e38"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/backup.test.ts~f4~f3~e27"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/client.test.ts~f2~f0~e25"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/client.test.ts~f2~f0~e28"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/directory.test.ts~f1~f2~e19"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/kv-mvcc.test.ts~f3~f1~e41"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/kv-mvcc.test.ts~f4~f1~e49"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/ledger.test.ts~f5~f1~e43"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/ledger.test.ts~f5~f1~e46"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/partition.test.ts~f2~f1~e34"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/partition.test.ts~f2~f2~e14"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/slots.test.ts~f3~f2~e39"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/worker-transactions.test.ts~f3~f2~e57"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
+        "Call": "test/worker.test.ts#errorOf~e9"
+      }
+    },
+    {
+      "rule": "typescript/type-guards-say-is",
+      "bindings": {
+        "F": "src/cluster-restore.ts#validateSuffix",
+        "Name": "validateSuffix",
+        "T": "src/cluster-restore.ts#validateSuffix~t1"
+      }
+    },
+    {
+      "rule": "typescript/type-guards-say-is",
+      "bindings": {
+        "F": "src/kv.ts#validateClientIdempotencyKey",
+        "Name": "validateClientIdempotencyKey",
+        "T": "src/kv.ts#validateClientIdempotencyKey~t1"
+      }
+    },
+    {
+      "rule": "typescript/type-guards-say-is",
+      "bindings": {
+        "F": "src/validation.ts#validateAmount",
+        "Name": "validateAmount",
+        "T": "src/validation.ts#validateAmount~t1"
+      }
+    },
+    {
+      "rule": "typescript/type-guards-say-is",
+      "bindings": {
+        "F": "src/validation.ts#validateId",
+        "Name": "validateId",
+        "T": "src/validation.ts#validateId~t2"
+      }
+    }
+  ]
+}

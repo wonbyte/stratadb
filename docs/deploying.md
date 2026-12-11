@@ -21,6 +21,18 @@ Dependency install scripts are approved per package and version in
 `wrangler.jsonc`, run `npm run types` to regenerate
 `worker-configuration.d.ts` (never edit that file by hand).
 
+The check ends with `npm run spock`: [spock](https://spock.leostera.dev)
+explores every behavior of the models in `specs/` (see
+[How it is verified](architecture.md#how-it-is-verified)) and compares each
+with what it expects, models of known bugs included. The binary is a pinned
+release that `scripts/tool.sh` fetches into `node_modules/.cache`. To check
+one model, or see a model of a bug fail with its shortest behavior:
+
+```sh
+scripts/spock.sh check specs/transfer.spock --model fixed
+scripts/spock.sh check specs/transfer.spock --model no_attempts --ignore-expect
+```
+
 ## Deploy your own
 
 stratadb runs on any Cloudflare account with R2 enabled (Workers Paid is

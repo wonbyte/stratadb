@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs semguard, stratadb's security rules (semguard.toml, .semguard/rules),
+# the way `npm run check` and CI do: `scripts/semguard.sh check` checks the
+# project and then that the rules still catch .semguard/fixture's
+# examples; any other arguments go to semguard as they are. The binary
+# comes from scripts/tool.sh (a pinned release).
+
+set -eu
+
+cd "$(dirname "$0")/.."
+bin="$(scripts/tool.sh semguard)"
+
+if [ "${1:-}" = check ] && [ "$#" -eq 1 ]; then
+  "$bin" check --no-server
+  SEMGUARD="$bin" node scripts/semguard-fixture.mjs
+else
+  exec "$bin" "$@"
+fi

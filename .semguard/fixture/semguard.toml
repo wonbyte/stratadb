@@ -1,0 +1,7 @@
+# stratadb's rules over small examples: scripts/semguard-fixture.mjs (run
+# by `scripts/semguard.sh check`) checks that they find exactly what
+# expected.txt lists.
+
+[rules]
+packs = []
+dir = "../rules"

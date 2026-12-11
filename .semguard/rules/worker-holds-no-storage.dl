@@ -1,0 +1,18 @@
+% The request path's modules never touch Durable Object storage.
+%
+% The Worker owns nothing (src/index.ts): the modules that authenticate,
+% parse and route a request (src/index.ts, src/http.ts, src/auth.ts,
+% src/scope.ts, src/routes-*.ts) reach data only through a Durable
+% Object's methods, so the Shard, the authority for its storage,
+% validates every write again whatever the Worker let through. None of
+% them names a Durable Object's `storage` or its `sql`.
+% CONTRIBUTING.md, "Security rules".
+
+request_path(File) :- ts:file(File), matchesRegex(File, "^src/(index|http|auth|scope|routes-[a-z-]+)\.ts$").
+
+found(File, Line, Name) :-
+  ts:expr(_, _, member, Name, File, Line),
+  matchesRegex(Name, "^(storage|sql)$"),
+  request_path(File).
+
+found(File, Line, Name)

@@ -1,0 +1,41 @@
+// Examples for .semguard/rules/validated-path-params.dl and
+// worker-holds-no-storage.dl: a function named bad... is caught, one
+// named good... (or a handler that isn't) is not.
+
+declare function validateKey(key: string): void;
+declare function validateId(id: unknown, label: string): asserts id is string;
+declare function dispatch(ctx: object, h: object): Response;
+declare function callOwner(k: string[], f: () => void): Response;
+declare function readValue(ctx: object, key: string): Response;
+
+export function handleKv(ctx: object, key: string) {
+  validateKey(key);
+  return dispatch(ctx, { GET: () => readValue(ctx, key) });
+}
+export function handleLedger(ctx: object, segments: readonly string[]) {
+  const [collection, id] = segments;
+  if (collection !== "accounts" || id === undefined) return null;
+  validateId(id, "accountId");
+  return callOwner([id], () => undefined);
+}
+export function handleAdmin(ctx: object, segments: readonly string[]) {
+  const [first, name] = segments;
+  if (first === "shards" && name !== undefined) return handleShard(ctx, name);
+  return null;
+}
+export function handleShard(ctx: object, name: string) {
+  validateId(name, "shard name");
+  return readValue(ctx, name);
+}
+export function handleBadKv(ctx: object, key: string) {
+  return dispatch(ctx, { GET: () => readValue(ctx, key) });
+}
+export function handleBadLedger(ctx: object, segments: readonly string[]) {
+  const [, id] = segments;
+  const response = callOwner([`${id}`], () => undefined);
+  validateId(id, "accountId");
+  return response;
+}
+export function badStorage(ctx: { storage: { sql: object } }) {
+  return ctx.storage.sql;
+}

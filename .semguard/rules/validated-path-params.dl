@@ -1,0 +1,72 @@
+% A path parameter is validated before it is used.
+%
+% A route handler (`handle*`, src/routes-*.ts) gets the decoded path: a
+% key (`handleKv`), segments (`handleLedger`, `handleAdmin`, ...) or a
+% name taken from them (`handleShardAdmin`). Before such a value is passed
+% to anything, toward a shard, a Durable Object's name or storage, it goes
+% through a validator (`validateKey`, `validateId`, ...: src/validation.ts)
+% earlier in the handler. A value bound out of a `segments` parameter, or a
+% handler's parameter after `ctx`, counts, and so does a use in a closure
+% written in the handler (the `dispatch` callbacks). Handing it on to
+% another handler (`handle*`, which is checked in turn) or to a validator
+% is fine, and so is comparing it. Query parameters and bodies are not
+% path parameters. CONTRIBUTING.md, "Security rules".
+
+handler(W) :-
+  ts:binding(W, _, function, Name, File, _),
+  matchesRegex(File, "^src/routes-[a-z-]+\.ts$"),
+  matchesRegex(Name, "^handle[A-Z]\w*$").
+
+% Path values: bound out of `segments`, or a handler's later parameters.
+path_value(B, W) :-
+  handler(W),
+  ts:destructures(B, E),
+  ts:expr(E, W, name, segments, _, _).
+path_value(B, W) :-
+  handler(W),
+  ts:param(W, I, B),
+  I >= 1,
+  ts:binding(B, _, param, Name, _, _),
+  Name != "segments".
+
+% The handler itself, or a closure written in it.
+in_handler(W, W) :- handler(W).
+in_handler(F, W) :- in_handler(P, W), ts:function(F, P, _, _, _).
+
+% A call in a handler, but to a validator or a handler, and every syntax
+% node inside its arguments.
+passing(Call, F, File, Line) :-
+  in_handler(F, _),
+  ts:expr(Call, F, call, Callee, File, Line),
+  notMatchesRegex(Callee, "^(validate\w*|handle[A-Z]\w*)$").
+inside(Call, Id) :- passing(Call, _, _, _), ts:argument(Call, _, A), ts:expr_node(A, Id).
+inside(Call, Id) :- inside(Call, P), ts:parent(Id, P).
+
+use(B, W, File, Line) :-
+  passing(Call, F, File, Line),
+  in_handler(F, W),
+  inside(Call, Id),
+  ts:expr_node(X, Id),
+  ts:expr(X, _, name, _, _, _),
+  ts:names(X, B),
+  path_value(B, W).
+
+validated_at(B, min(Line)) :-
+  path_value(B, W),
+  ts:expr(Call, W, call, Callee, _, Line),
+  matchesRegex(Callee, "^validate\w*$"),
+  ts:argument(Call, _, X),
+  ts:names(X, B).
+validated(B) :- validated_at(B, _).
+
+found(File, Line, Name) :-
+  use(B, _, File, Line),
+  !validated(B),
+  ts:binding(B, _, _, Name, _, _).
+found(File, Line, Name) :-
+  use(B, _, File, Line),
+  validated_at(B, At),
+  Line <= At,
+  ts:binding(B, _, _, Name, _, _).
+
+found(File, Line, Name)
