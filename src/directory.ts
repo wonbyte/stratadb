@@ -28,6 +28,12 @@
  *   aborting   B.abortSlotImport (drops the copy), then
  *              A.abortSlotExport (serves again)              -> (row deleted)
  *
+ * If B keeps failing (ABORT_TARGET_MAX_FAILURES attempts in a row that
+ * could not reach it), the abort stops waiting for it and lets A serve
+ * again: a target that is gone for good must not keep the slot frozen. B
+ * never serves the slot, as nothing ever told it to activate; see
+ * `abortMove`.
+ *
  * So the slot is unavailable only while the rows that changed during the
  * live copy are sent, not while all of it is. A move planned before the
  * live copy existed may still be in state `copying`, which copies the
@@ -35,6 +41,19 @@
  *
  * Every move has an id, sent with every shard call, so a shard can refuse
  * a call that belongs to some other move of the same slot.
+ *
+ * And every move has a fence, also sent with every shard call: a number
+ * from one counter (`move_fence`) that only grows, taken anew by every
+ * state change of the move, in the same write as the change (the step's
+ * compare-and-set, or the abort). A call carries the fence of the state
+ * its step started from. A shard keeps the highest fence it accepted per
+ * slot and refuses lower ones (slot-moves.ts). That orders what nothing
+ * else does: a call that a crashed or evicted step left in flight may land
+ * after the calls of the steps that followed, even after the move was
+ * aborted and forgotten, and it is then refused instead of freezing a
+ * slot nobody will unfreeze, opening an import nobody will close, putting
+ * a live page over the frozen pass, or reopening a released slot.
+ * specs/slot-moves.spock checks this with such late calls.
  *
  * The Directory also drives the promotion of a restored copy into service
  * (one row in the `promotion` table; see `promote`), by the same rules,
@@ -120,6 +139,16 @@ export interface Move {
   readonly cursor: SlotCursor;
   /** The map version that assigns the slot to `to`. Set once committed. */
   readonly commitVersion: number | null;
+  /**
+   * The fence of the move's current state, sent with every shard call of
+   * the step that state starts. See the module comment.
+   */
+  readonly fence: number;
+  /**
+   * While aborting: attempts in a row that could not reach the target, by
+   * this move or any other aborting move to the same shard.
+   */
+  readonly abortFailures: number;
 }
 
 /** What the Directory knows, for operators and tests. */
@@ -215,6 +244,13 @@ const MIN_PUBLISH_INTERVAL_MS = 1_100;
 const MAX_STEPS_PER_ALARM = 64;
 /** Delay before the alarm retries after a failed step, in milliseconds. */
 const ALARM_RETRY_DELAY_MS = 2_000;
+/**
+ * Attempts in a row that may fail to reach the target of aborting moves
+ * before their aborts go on without it. Each attempt is a few calls
+ * (withRetry), and the alarm waits ALARM_RETRY_DELAY_MS between attempts:
+ * over a minute in all, long enough to ride out a restart or a deploy.
+ */
+export const ABORT_TARGET_MAX_FAILURES = 30;
 
 const DIRECTORY_MIGRATIONS: readonly Migration[] = [
   {
@@ -342,6 +378,25 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
     name: "where the orphan sweep stands",
     statements: ORPHAN_SWEEP_MIGRATION_STATEMENTS,
   },
+  {
+    version: 8,
+    name: "fences of slot moves",
+    statements: [
+      // Exactly one row: the last fence handed out (see the module
+      // comment). Moves already under way take fence 1: every shard's
+      // record starts at 0 (shard migration 18), so their next calls are
+      // accepted, and every later state change takes 2 or more. A call a
+      // Directory of the previous version left in flight carries no fence
+      // and counts as 0, below all of these.
+      `CREATE TABLE move_fence (
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         last INTEGER NOT NULL
+       )`,
+      "INSERT INTO move_fence (id, last) VALUES (1, 1)",
+      "ALTER TABLE moves ADD COLUMN fence INTEGER NOT NULL DEFAULT 1",
+      "ALTER TABLE moves ADD COLUMN abort_failures INTEGER NOT NULL DEFAULT 0",
+    ],
+  },
 ];
 
 type MapRow = {
@@ -359,6 +414,8 @@ type MoveRow = {
   state: string;
   cursor: string;
   commit_version: number | null;
+  fence: number;
+  abort_failures: number;
 };
 
 const MOVE_STATES: readonly MoveState[] = [
@@ -371,6 +428,47 @@ const MOVE_STATES: readonly MoveState[] = [
   "activated",
   "aborting",
 ];
+
+/** A fence higher than every one handed out before. */
+function nextFence(sql: SqlStorage): number {
+  return sql
+    .exec<{
+      last: number;
+    }>("UPDATE move_fence SET last = last + 1 RETURNING last")
+    .one().last;
+}
+
+/**
+ * A step's compare-and-set: moves `move` from state `from` to `to` with a
+ * new fence (and, for `frozen`, the first cursor of its pass), only if it
+ * is still in `from` with the fence the step read.
+ */
+function moveOn(
+  sql: SqlStorage,
+  move: Move,
+  from: MoveState,
+  to: MoveState,
+  cursor?: SlotCursor,
+): void {
+  const current = sql
+    .exec<{ cursor: string }>(
+      "SELECT cursor FROM moves WHERE slot = ? AND state = ? AND fence = ?",
+      move.slot,
+      from,
+      move.fence,
+    )
+    .toArray()[0];
+  if (current === undefined) {
+    return;
+  }
+  sql.exec(
+    "UPDATE moves SET state = ?, fence = ?, cursor = ? WHERE slot = ?",
+    to,
+    nextFence(sql),
+    cursor === undefined ? current.cursor : JSON.stringify(cursor),
+    move.slot,
+  );
+}
 
 function toMove(row: MoveRow): Move {
   const state = MOVE_STATES.find((candidate) => candidate === row.state);
@@ -387,6 +485,8 @@ function toMove(row: MoveRow): Move {
     // Written only by this class, always from a SlotCursor.
     cursor: JSON.parse(row.cursor) as SlotCursor,
     commitVersion: row.commit_version,
+    fence: row.fence,
+    abortFailures: row.abort_failures,
   };
 }
 
@@ -478,13 +578,20 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     const report = this.ctx.storage.transactionSync(() => {
       const uncommitted =
         "state IN ('pending', 'live', 'freezing', 'frozen', 'copying')";
-      const aborting =
-        this.sql
-          .exec<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM moves WHERE ${uncommitted}`,
-          )
-          .toArray()[0]?.n ?? 0;
-      this.sql.exec(`UPDATE moves SET state = 'aborting' WHERE ${uncommitted}`);
+      const slots = this.sql
+        .exec<{ slot: number }>(`SELECT slot FROM moves WHERE ${uncommitted}`)
+        .toArray();
+      const aborting = slots.length;
+      // A new fence each: the abort's calls must outrank every call the
+      // move made before, so that none of those can undo the abort.
+      for (const { slot } of slots) {
+        this.sql.exec(
+          `UPDATE moves SET state = 'aborting', fence = ?, abort_failures = 0
+           WHERE slot = ?`,
+          nextFence(this.sql),
+          slot,
+        );
+      }
       this.sql.exec("DELETE FROM rebalance");
       const counts = this.sql
         .exec<{ state: string; n: number }>(
@@ -684,13 +791,15 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     );
     for (const move of moves) {
       this.sql.exec(
-        `INSERT INTO moves (slot, move_id, from_shard, to_shard, state, cursor)
-         VALUES (?, ?, ?, ?, 'pending', ?)`,
+        `INSERT INTO moves
+           (slot, move_id, from_shard, to_shard, state, cursor, fence)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
         move.slot,
         crypto.randomUUID(),
         move.from,
         move.to,
         JSON.stringify(FIRST_SLOT_CURSOR),
+        nextFence(this.sql),
       );
     }
     return { version: map.version, plannedMoves: moves.length };
@@ -728,28 +837,20 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     // happened on the source. Tracking must be on before the first page is
     // read, so that every change the live copy could miss is recorded.
     await this.callShard(move.to, (shard) =>
-      shard.beginSlotImport(move.slot, move.id),
+      shard.beginSlotImport(move.slot, move.id, move.fence),
     );
     await this.callShard(move.from, (shard) =>
-      shard.beginSlotTracking(move.slot, move.id),
+      shard.beginSlotTracking(move.slot, move.id, move.fence),
     );
-    this.sql.exec(
-      "UPDATE moves SET state = 'live' WHERE slot = ? AND state = 'pending'",
-      move.slot,
-    );
+    moveOn(this.sql, move, "pending", "live");
   }
 
   /** freezing -> frozen: the source stops serving the slot. */
   private async freeze(move: Move): Promise<void> {
     await this.callShard(move.from, (shard) =>
-      shard.beginSlotExport(move.slot, move.id),
+      shard.beginSlotExport(move.slot, move.id, move.fence),
     );
-    this.sql.exec(
-      `UPDATE moves SET state = 'frozen', cursor = ?
-       WHERE slot = ? AND state = 'freezing'`,
-      JSON.stringify(FIRST_DELTA_CURSOR),
-      move.slot,
-    );
+    moveOn(this.sql, move, "freezing", "frozen", FIRST_DELTA_CURSOR);
   }
 
   /**
@@ -765,11 +866,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   ): Promise<void> {
     const page = await this.callShard(move.from, (shard) =>
       pass === "frozen"
-        ? shard.exportSlotDelta(move.slot, move.cursor, move.id)
-        : shard.exportSlotPage(move.slot, move.cursor, move.id),
+        ? shard.exportSlotDelta(move.slot, move.cursor, move.id, move.fence)
+        : shard.exportSlotPage(move.slot, move.cursor, move.id, move.fence),
     );
     await this.callShard(move.to, (shard) =>
-      shard.importSlotPage(move.slot, page, move.id),
+      shard.importSlotPage(move.slot, page, move.id, move.fence),
     );
 
     this.ctx.storage.transactionSync(() => {
@@ -783,6 +884,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         return;
       }
       if (page.next !== null) {
+        // The same pass goes on: same state, same fence.
         this.sql.exec(
           "UPDATE moves SET cursor = ? WHERE slot = ?",
           JSON.stringify(page.next),
@@ -791,10 +893,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         return;
       }
       if (pass === "live") {
-        this.sql.exec(
-          "UPDATE moves SET state = 'freezing' WHERE slot = ?",
-          move.slot,
-        );
+        moveOn(this.sql, move, "live", "freezing");
         return;
       }
       const map = this.readMap();
@@ -807,8 +906,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         JSON.stringify(slots),
       );
       this.sql.exec(
-        "UPDATE moves SET state = 'committed', commit_version = ? WHERE slot = ?",
+        `UPDATE moves SET state = 'committed', commit_version = ?, fence = ?
+         WHERE slot = ?`,
         version,
+        nextFence(this.sql),
         move.slot,
       );
       log("info", "slot move committed", { ...move, version });
@@ -819,12 +920,9 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   private async activate(move: Move): Promise<void> {
     const version = this.requireCommitVersion(move);
     await this.callShard(move.to, (shard) =>
-      shard.activateSlot(move.slot, version, move.id),
+      shard.activateSlot(move.slot, version, move.id, move.fence),
     );
-    this.sql.exec(
-      "UPDATE moves SET state = 'activated' WHERE slot = ? AND state = 'committed'",
-      move.slot,
-    );
+    moveOn(this.sql, move, "committed", "activated");
   }
 
   /**
@@ -836,7 +934,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     const version = this.requireCommitVersion(move);
     await this.publishOpportunistically();
     await this.callShard(move.from, (shard) =>
-      shard.releaseSlot(move.slot, version, move.id),
+      shard.releaseSlot(move.slot, version, move.id, move.fence),
     );
     this.sql.exec(
       "DELETE FROM moves WHERE slot = ? AND state = 'activated'",
@@ -846,17 +944,51 @@ export class Directory extends DurableObject<Cloudflare.Env> {
 
   /**
    * aborting -> done: the target drops what it copied, then the source
-   * serves again. Target first: once the source serves again the target
-   * must already be unable to activate, or two shards could own the slot.
-   * The map never changed, so Workers kept routing the slot to the source
+   * serves again. Target first, as a second line of defence: the target
+   * cannot activate anyway, since activateSlot is only ever sent for a
+   * committed move, and a committed move is never aborted.
+   *
+   * That is also why the target need not answer. A target that is gone
+   * for good would otherwise keep the source frozen for ever. So after
+   * ABORT_TARGET_MAX_FAILURES attempts in a row that could not reach it,
+   * counted per target shard (a refusal from a target that answers does
+   * not count: that is a bug to see in the logs, and it is retried like
+   * any other), the abort goes on without it. Whatever the target holds
+   * stays an import that never serves; a late call of this move that
+   * reaches it finds the abort's tombstone if the abort got there after
+   * all, or leaves a copy that the next import of the slot to that shard
+   * replaces (beginSlotImport) and that no read or write ever sees. The map
+   * never changed, so Workers kept routing the slot to the source
    * throughout.
    */
   private async abortMove(move: Move): Promise<void> {
-    await this.callShard(move.to, (shard) =>
-      shard.abortSlotImport(move.slot, move.id),
-    );
+    if (move.abortFailures < ABORT_TARGET_MAX_FAILURES) {
+      try {
+        await this.callShard(move.to, (shard) =>
+          shard.abortSlotImport(move.slot, move.id, move.fence),
+        );
+      } catch (error) {
+        if (!(error instanceof DomainError)) {
+          // Counted for every aborting move to that shard: the attempts
+          // tell whether the shard is gone, not this move, so the other
+          // slots of a dead target need not wait out the bound each.
+          this.sql.exec(
+            `UPDATE moves SET abort_failures = abort_failures + 1
+             WHERE state = 'aborting' AND to_shard = ?`,
+            move.to,
+          );
+        }
+        throw error;
+      }
+      this.sql.exec(
+        "UPDATE moves SET abort_failures = 0 WHERE state = 'aborting' AND to_shard = ?",
+        move.to,
+      );
+    } else {
+      log("warn", "slot move aborted without its target", { ...move });
+    }
     await this.callShard(move.from, (shard) =>
-      shard.abortSlotExport(move.slot, move.id),
+      shard.abortSlotExport(move.slot, move.id, move.fence),
     );
     this.sql.exec(
       "DELETE FROM moves WHERE slot = ? AND state = 'aborting'",
@@ -1390,7 +1522,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     return this.sql
       .exec<MoveRow>(
         `SELECT slot, move_id, from_shard, to_shard, state, cursor,
-                commit_version
+                commit_version, fence, abort_failures
          FROM moves ORDER BY slot`,
       )
       .toArray()

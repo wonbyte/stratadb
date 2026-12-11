@@ -123,11 +123,21 @@ the slot is. Requests for a frozen slot wait briefly and otherwise get
 
 Every move has an id that goes with every call the Directory makes for it.
 A shard refuses a call that names a different move of the same slot, so a
-late or duplicated call from one move can never act on another.
+late or duplicated call from one move can never act on another. Every call
+also carries a **fence**: each state change of a move takes a new number
+from one counter in the Directory, and a call carries the number of the
+state its step started from. A shard keeps the highest fence it accepted
+for each slot and refuses lower ones. So a call that a crashed Directory
+step left in flight is refused once anything later reached the shard,
+including the abort of its move, which leaves its fence behind as a
+tombstone.
 
 `DELETE /admin/rebalance` aborts a rebalance: moves that have not committed
 are undone (the target drops its copy first, then the source serves again)
-and committed ones finish.
+and committed ones finish. An abort whose target cannot be reached for
+over a minute lets the source serve again without it: the
+target never serves the slot (nothing told it to activate), and the next
+import of the slot there replaces whatever it kept.
 
 A slot is the unit of placement: all keys under one `{hash tag}` live in
 one slot, on one shard, served by one single-threaded Durable Object, and
@@ -437,23 +447,26 @@ what must hold. Each file says in its header what it covers, what must hold
 and what it leaves out, and puts a model of the bug a fix closed (expected
 to fail) next to the model of the code as it is (expected to pass):
 
-| File                         | Covers                                                                                                                                        | Bug models                                                                                 |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `specs/transfer.spock`       | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages                                | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed       |
-| `specs/kv-idempotency.spock` | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                                                 | Before commit 60bc21a, and with half of its fix                                            |
-| `specs/large-values.spock`   | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard   |
-| `specs/orphan-sweep.spock`   | The orphan sweep asking several shards while a slot moves                                                                                     | A sweep with no fence on the map version                                                   |
-| `specs/slot-moves.spock`     | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, stale routing, crashes                                               | No ownership check, change tracking or freeze; no move ids (before 992e482); open findings |
+| File                         | Covers                                                                                                                                        | Bug models                                                                               |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `specs/transfer.spock`       | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages                                | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed     |
+| `specs/kv-idempotency.spock` | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                                                 | Before commit 60bc21a, and with half of its fix                                          |
+| `specs/large-values.spock`   | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard |
+| `specs/orphan-sweep.spock`   | The orphan sweep asking several shards while a slot moves                                                                                     | A sweep with no fence on the map version                                                 |
+| `specs/slot-moves.spock`     | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, fences, stale routing, crashes, late calls, a target gone for good   | No ownership check, change tracking or freeze; no move ids (before 992e482); no fences   |
 
-`specs/slot-moves.spock` also keeps models of open findings, expected to
-fail until they are fixed. Its properties hold only while a call sent by a
-Directory step that crashed arrives before the restarted Directory's own
-calls, or never. A call that arrives later can strand an aborted move's
-slot frozen on its source or importing on its target, overwrite a frozen
-pass with an older live page (a lost write), or, two late calls together,
-reopen and activate a slot on a shard that released it (two owners). And an
-abort waits for the target forever, so a frozen slot stays frozen while its
-target is down. The file's models say which run shows each.
+In `specs/slot-moves.spock` a call sent by a Directory step that crashed
+may arrive at any later time, after the calls of the steps that followed,
+and a target may stop answering for good. The fences keep every property
+then: a late call older than what its shard has seen is refused, so it
+cannot strand an aborted move's slot frozen on its source or importing on
+its target, put an older live page over the frozen pass (a lost write), or,
+two late calls together, reopen and activate a slot on a shard that
+released it (two owners); a released slot takes an import only of a newer
+move. An abort whose target is gone lets the source serve again, so every
+move ends and an aborted slot serves. The models of the code before fences
+(`late_import`, `late_freeze`, `late_live_page`, `late_two_calls`,
+`target_down`) show the run that breaks each.
 
 The load test writes accounts that can never be removed, so run it only
 against a deployment that holds no real data: `npm run dev` locally, or a

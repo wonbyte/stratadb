@@ -136,6 +136,7 @@ Messages worth alerting on:
 | ---------------------------------------------------- | ----------------------------------------------------------------- |
 | `unhandled error`                                    | a bug; has the stack                                              |
 | `rebalance step failed`                              | a slot move is retrying                                           |
+| `slot move aborted without its target`               | an abort gave up on an unreachable target; is that shard gone?    |
 | `transfer recovery attempt failed`                   | a coordinator cannot reach a shard                                |
 | `transaction recovery attempt failed`                | the same, for a multi-slot key-value commit (`txnId`)             |
 | `backup to R2 failed`                                | log shipping or a snapshot failed                                 |
@@ -343,12 +344,30 @@ watch -n 5 "curl -s -H '$AUTH' $URL/admin/shard-map | jq '.moves'"
 It answers 202 with `{ newlyAborted, aborting, finishing }`. Every move
 that has not committed turns `aborting`: the alarm tells its target to
 drop the rows copied so far, then lets its source serve the slot again.
-Target first, so the slot can never be owned by two shards. Moves already
-`committed` or `activated` are past the point of no return and finish
-normally (`finishing`). The map never changes for an aborted slot, so
-Workers keep routing it to its source throughout. Once `moves` is empty,
-any rebalance may be asked for again. Aborting is idempotent; an aborting
-move whose target cannot be reached retries like any other step.
+Moves already `committed` or `activated` are past the point of no return
+and finish normally (`finishing`). The map never changes for an aborted
+slot, so Workers keep routing it to its source throughout. Once `moves` is
+empty, any rebalance may be asked for again. Aborting is idempotent.
+
+An aborting move whose target cannot be reached retries it, and counts
+the attempts in a row that failed, for every aborting move to that shard
+(`abortFailures` in `moves`). After 30, over a minute, the aborts to that
+shard go on without it: the log says `slot move aborted without its
+target` for each, and their sources serve the slots again. That is the case for a target that is gone for good: nothing more
+needs doing for the slot. It is safe because an aborted move never told
+its target to serve (only committed moves do), and every call of the move
+carries a fence that the shards check, so nothing the target still holds
+or still receives can make it serve. If the target comes back, it may
+still hold the unfinished import of the slot: it never serves it (the map
+does not name it, and it refuses requests for the slot with
+`slot_migrating`), and the next move of the slot to that shard replaces
+it. Until then its rows take storage there. A target that answers but
+refuses the abort is not skipped: that is a bug, and the log of
+`rebalance step failed` says why.
+
+A target lost **after** its move committed owns the slot: an abort cannot
+help, and the slot is unavailable until the shard is back or restored
+(see "Backup and restore").
 
 ## Transfers
 

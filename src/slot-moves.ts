@@ -14,6 +14,36 @@
  *  A slot whose migration state was entered before ids existed has no row
  *  here; calls for it are accepted as before.
  *
+ * Fences
+ *  A call can arrive long after it was sent: a Directory step that crashed
+ *  or was evicted may leave one in flight, and the restarted Directory
+ *  repeats the step, moves on and may even finish or abort the move before
+ *  it lands. Move ids cannot order such a call within its own move, nor
+ *  tell an old move from a new one. So every call also carries a fence:
+ *  each state change of a move in the Directory takes a new number from
+ *  one counter that only grows (directory.ts), and a call carries the
+ *  number of the state its step started from. Here each slot keeps the
+ *  highest fence it has accepted (`fence` in its row), and a call with a
+ *  lower one is refused (`requireFresh`). That gives:
+ *   - a late call of an earlier step is refused once a call of a later
+ *     step reached the slot: a live page after the frozen pass began
+ *     (which would put an older row over a newer one), or a freeze or an
+ *     import after the move's abort;
+ *   - an abort leaves its move id and fence behind even where it found
+ *     nothing to undo, a tombstone that refuses whatever of the move is
+ *     still in flight;
+ *   - a released slot, or one never held, takes an import only of a move
+ *     newer than the last that touched it, so a late import of an old move
+ *     cannot reopen it; and an import of an older move still open here
+ *     (its move was aborted without this shard, see abortMove) is replaced
+ *     by a newer move's, since the Directory runs one move of a slot at a
+ *     time.
+ *  Reads record nothing. A refused call changes nothing: the transaction
+ *  that checked rolls back. Rows from before fences have fence 0, and a
+ *  call from a Directory of that age carries none and counts as 0: it is
+ *  ordered before every fenced call, and refused once one has reached the
+ *  slot.
+ *
  * Copying while serving
  *  A move copies most of a slot while the source still serves it, then
  *  freezes the slot and copies only what changed meanwhile. To know what
@@ -44,7 +74,12 @@ export interface SlotMoveRecord {
   readonly role: MoveRole;
   /** Whether changes to the slot's rows are being recorded. */
   readonly tracking: boolean;
+  /** The highest fence accepted for the slot. See the module comment. */
+  readonly fence: number;
 }
+
+/** The fence of a call from a Directory that predates fences. */
+export const UNFENCED = 0;
 
 /**
  * The tables whose rows travel with a slot and are tracked while it is
@@ -103,6 +138,11 @@ export const SLOT_MOVES_MIGRATION_STATEMENTS: Migration["statements"] = [
   ...TRACKED_AT_MIGRATION_11.flatMap(trackingTriggers),
 ];
 
+/** The fence of each slot's moves. See the module comment. */
+export const SLOT_MOVE_FENCE_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE slot_moves ADD COLUMN fence INTEGER NOT NULL DEFAULT 0",
+];
+
 /** Reads a slot's move record, or null when there is none. */
 export function findSlotMove(
   sql: SqlStorage,
@@ -113,7 +153,11 @@ export function findSlotMove(
       move_id: string;
       role: string;
       tracking: number;
-    }>("SELECT move_id, role, tracking FROM slot_moves WHERE slot = ?", slot)
+      fence: number;
+    }>(
+      "SELECT move_id, role, tracking, fence FROM slot_moves WHERE slot = ?",
+      slot,
+    )
     .toArray()[0];
   if (row === undefined) {
     return null;
@@ -123,26 +167,92 @@ export function findSlotMove(
     moveId: row.move_id,
     role: row.role === "source" ? "source" : "target",
     tracking: row.tracking === 1,
+    fence: row.fence,
   };
 }
 
+/** Writes a slot's move record. Its fence never goes down. */
 function writeSlotMove(
   sql: SqlStorage,
   slot: number,
   moveId: string,
   role: MoveRole,
   tracking: boolean,
+  fence: number,
 ): void {
   sql.exec(
-    `INSERT INTO slot_moves (slot, move_id, role, tracking) VALUES (?, ?, ?, ?)
+    `INSERT INTO slot_moves (slot, move_id, role, tracking, fence)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT (slot) DO UPDATE
        SET move_id = excluded.move_id, role = excluded.role,
-           tracking = excluded.tracking`,
+           tracking = excluded.tracking,
+           fence = MAX(slot_moves.fence, excluded.fence)`,
     slot,
     moveId,
     role,
     tracking ? 1 : 0,
+    fence,
   );
+}
+
+/**
+ * Asserts that a call is not older than the newest one the slot accepted.
+ * Every slot call runs this first.
+ * @throws DomainError `slot_state_conflict` when its fence is lower.
+ */
+export function requireFresh(
+  sql: SqlStorage,
+  slot: number,
+  moveId: string,
+  fence: number,
+): void {
+  const record = findSlotMove(sql, slot);
+  if (record !== null && fence < record.fence) {
+    throw new DomainError(
+      "slot_state_conflict",
+      `a call of move ${moveId} at fence ${fence} for slot ${slot} is older than fence ${record.fence} (move ${record.moveId})`,
+    );
+  }
+}
+
+/**
+ * Raises the slot's fence to that of a call that changed something. Runs
+ * last in the call's transaction, after requireFresh and the change, so a
+ * call that is refused or throws records nothing.
+ */
+export function recordFence(
+  sql: SqlStorage,
+  slot: number,
+  fence: number,
+): void {
+  sql.exec(
+    "UPDATE slot_moves SET fence = MAX(fence, ?) WHERE slot = ?",
+    fence,
+    slot,
+  );
+}
+
+/**
+ * Asserts that a move may start an import on the slot: the slot has no
+ * record, or its record is of an older move (a lower fence). Fresh calls
+ * of the same fence cannot be of another move, except two from before
+ * fences (both 0): those are refused, so a released slot never takes an
+ * import of a move it cannot place after the one that released it.
+ * @throws DomainError `slot_state_conflict` otherwise.
+ */
+export function requireNewerMove(
+  sql: SqlStorage,
+  slot: number,
+  moveId: string,
+  fence: number,
+): void {
+  const record = findSlotMove(sql, slot);
+  if (record !== null && record.fence >= fence) {
+    throw new DomainError(
+      "slot_state_conflict",
+      `slot ${slot} was last touched by move ${record.moveId} at fence ${record.fence}; move ${moveId} at fence ${fence} is not newer`,
+    );
+  }
 }
 
 function wrongMove(slot: number, moveId: string, record: SlotMoveRecord) {
@@ -180,6 +290,7 @@ export function beginTracking(
   sql: SqlStorage,
   slot: number,
   moveId: string,
+  fence: number,
 ): void {
   const state = findSlot(sql, slot)?.state ?? "none";
   const record = findSlotMove(sql, slot);
@@ -198,7 +309,7 @@ export function beginTracking(
     );
   }
   sql.exec("DELETE FROM slot_dirty WHERE slot = ?", slot);
-  writeSlotMove(sql, slot, moveId, "source", true);
+  writeSlotMove(sql, slot, moveId, "source", true, fence);
 }
 
 /**
@@ -212,6 +323,7 @@ export function claimForExport(
   sql: SqlStorage,
   slot: number,
   moveId: string,
+  fence: number,
 ): void {
   const record = findSlotMove(sql, slot);
   if (record?.role === "source" && record.tracking) {
@@ -225,7 +337,7 @@ export function claimForExport(
     requireMove(sql, slot, moveId);
     return;
   }
-  writeSlotMove(sql, slot, moveId, "source", false);
+  writeSlotMove(sql, slot, moveId, "source", false, fence);
 }
 
 /**
@@ -248,14 +360,31 @@ export function isTrackedFor(
 
 /**
  * Target, when an import starts: records the move. A different move
- * replaces the record of whatever touched the slot before.
+ * replaces the record of whatever touched the slot before (the caller has
+ * checked that it is newer: requireNewerMove).
  */
 export function claimForImport(
   sql: SqlStorage,
   slot: number,
   moveId: string,
+  fence: number,
 ): void {
-  writeSlotMove(sql, slot, moveId, "target", false);
+  writeSlotMove(sql, slot, moveId, "target", false, fence);
+}
+
+/**
+ * Either side, when a move is aborted: records the move as the last to
+ * touch the slot, at the abort's fence, whatever was there. The tombstone
+ * of the move: a late call of it carries a lower fence and is refused.
+ */
+export function markAborted(
+  sql: SqlStorage,
+  slot: number,
+  moveId: string,
+  role: MoveRole,
+  fence: number,
+): void {
+  writeSlotMove(sql, slot, moveId, role, false, fence);
 }
 
 /** Source, on release: stop tracking and forget the change set. */

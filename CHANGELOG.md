@@ -9,6 +9,36 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- Slot moves are fenced against late calls. A call that a crashed or
+  evicted Directory step left in flight could land after the calls of the
+  steps that followed, and: leave an aborted move's target importing for
+  good (refusing every later move of the slot to it), freeze an aborted
+  move's source for good (its slot answering 503), put a page of the live
+  copy over the frozen pass on the target (losing an acknowledged write),
+  or, two such calls together, reopen and activate a slot on a shard that
+  had released it (two shards owning it). Now every state change of a move
+  takes a new number from a counter in the Directory, every slot call
+  carries the number of its step's state, and a shard keeps the highest it
+  accepted per slot and refuses lower ones; an abort leaves its number
+  behind as a tombstone even where it found nothing to undo. A released
+  slot takes an import only of a newer move, and an import of an older,
+  dead move is replaced by a newer one. Refusals are `slot_state_conflict`.
+- An abort whose target cannot be reached no longer waits for it for ever,
+  which kept a frozen slot answering 503 while its target was down. After
+  30 attempts in a row fail to reach a shard (over a minute), the aborts
+  of moves to it go on without it and their sources serve again; the log
+  says `slot move aborted without its target`. The target never serves
+  the slot, and the next move of the slot there replaces whatever it kept
+  (runbook, "Aborting a rebalance"). `GET /admin/shard-map` shows each
+  move's `fence` and `abortFailures`.
+- Shards get migration 18 (a fence per slot move record, 0 for rows
+  already there), the Directory migration 8 (the counter, and a fence and
+  an abort failure count per move; moves already under way take fence 1).
+  A move in flight across the deploy stays safe: its next calls carry
+  fence 1 or more and are accepted, a call the previous version left in
+  flight carries none and counts as 0, so it is refused once any fenced
+  call has reached its slot, and before that it is ordered as before this
+  change. Deploying with no rebalance in progress avoids even that window.
 - The R2 objects of large values that no version references are now
   collected. Writes that died between upload and commit, gave up after
   unknown outcomes or were refused after a retry, and values a promotion
@@ -41,12 +71,10 @@ published when `client/package.json` changes.
   crashes): no acknowledged write is lost, one shard owns the slot, an
   aborted move leaves its source serving, and every move ends, beside
   models without the ownership check, change tracking, the freeze, and
-  move ids. It also records open findings, not fixed yet: a call from a
-  crashed Directory step that arrives after the restarted Directory's
-  calls can leave an aborted move's slot frozen or a target importing for
-  good, lose a write (a live page landing after the frozen pass), or, with
-  a second late call, make two shards own the slot; and aborting a move
-  whose target no longer answers never lets a frozen source serve again.
+  move ids. Its `fixed` model has calls of crashed Directory steps that
+  arrive after the restarted Directory's calls, and targets that stop
+  answering for good, and the `late_*` and `target_down` models show what
+  went wrong there before the fences (see above).
 - Development only: `npm run check` ends with `npm run spock`, which
   model-checks `specs/`: cross-shard transfers (money conserved, at most one
   commit, never a stale hold committed), Idempotency-Keys shared by
