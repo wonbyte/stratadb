@@ -37,7 +37,10 @@
  * a call that belongs to some other move of the same slot.
  *
  * The Directory also drives the promotion of a restored copy into service
- * (one row in the `promotion` table; see `promote`), by the same rules.
+ * (one row in the `promotion` table; see `promote`), by the same rules,
+ * and runs the sweep for R2 objects of large values that nothing
+ * references (`sweepOrphans`, orphan-sweep.ts), which needs to know that no
+ * slot changes hands while it asks the shards.
  *
  * The rules this follows
  *  - Persist before you act. Each state is in SQLite before the calls that
@@ -55,10 +58,21 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
+import { loadConfig } from "./config";
 import { capture, DomainError, unwrap, type Result } from "./errors";
 import { errorFields, log } from "./log";
 import { runMigrations, type Migration } from "./migrations";
-import { SLOT_COUNT } from "./partition";
+import {
+  busyRun,
+  ORPHAN_SWEEP_MIGRATION_STATEMENTS,
+  orphanSweepStatus,
+  runOrphanSweep,
+  type OrphanSweepRun,
+  type OrphanSweepStatus,
+  type SweepCluster,
+  type SweepLimits,
+} from "./orphan-sweep";
+import { slotOf, SLOT_COUNT } from "./partition";
 import { requireSlotsPresent } from "./promotion";
 import type { SlotRecord } from "./slots";
 import { withRetry } from "./retry";
@@ -67,6 +81,7 @@ import {
   INITIAL_SHARD_COUNT,
   initialShardMap,
   MAX_SHARD_COUNT,
+  ownerOfSlot,
   planRebalance,
   SHARD_MAP_KV_KEY,
   shardNames,
@@ -322,6 +337,11 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE promotion ADD COLUMN sources TEXT",
     ],
   },
+  {
+    version: 7,
+    name: "where the orphan sweep stands",
+    statements: ORPHAN_SWEEP_MIGRATION_STATEMENTS,
+  },
 ];
 
 type MapRow = {
@@ -379,6 +399,12 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * throttling: losing it on eviction just allows one early write.
    */
   private lastPublishAt = 0;
+
+  /**
+   * Whether this instance is running the orphan sweep. In memory only:
+   * after an eviction no run is under way.
+   */
+  private sweeping = false;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -522,6 +548,61 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       retryDelayMs = ALARM_RETRY_DELAY_MS;
     }
     await this.ctx.storage.setAlarm(Date.now() + retryDelayMs);
+  }
+
+  /**
+   * Runs the orphan sweep (orphan-sweep.ts) for a bounded time: carries on
+   * with the pass under way, or starts one when it is due (`force`: now).
+   * Does nothing in read-only mode or with `orphanSweepEnabled` off; a
+   * failed step is logged and reported in `outcome`, not thrown. Called by
+   * the Worker's Cron Trigger and by POST /admin/orphan-sweep; tests ask
+   * for smaller `limits` to see a pass span several runs.
+   */
+  async sweepOrphans(
+    force = false,
+    limits: Partial<SweepLimits> = {},
+  ): Promise<OrphanSweepRun> {
+    if (this.sweeping) {
+      return busyRun(Date.now());
+    }
+    this.sweeping = true;
+    try {
+      await this.getMap();
+      return await runOrphanSweep(
+        this.sql,
+        this.env.BACKUPS,
+        this.sweepCluster(),
+        await loadConfig(this.env),
+        force,
+        limits,
+      );
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  /** Where the orphan sweep stands. */
+  orphanSweepStatus(): OrphanSweepStatus {
+    return orphanSweepStatus(this.sql);
+  }
+
+  private sweepCluster(): SweepCluster {
+    return {
+      fence: () => {
+        const map = this.readMap();
+        return {
+          version: map.version,
+          changing:
+            this.readMoves().length > 0 || this.readPromotion() !== null,
+          shards: [...slotsByShard(map).keys()],
+          trashOf: (id) => ownerOfSlot(map, slotOf(id)),
+        };
+      },
+      objectsInUse: (shard, ids) =>
+        withRetry(() => this.shard(shard).objectsInUse([...ids])),
+      trashOrphans: (shard, refs) =>
+        this.callShard(shard, (stub) => stub.trashOrphans([...refs])),
+    };
   }
 
   // ---------------------------------------------------------------------

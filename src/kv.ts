@@ -251,6 +251,44 @@ export const KV_V15_MIGRATION_STATEMENTS: Migration["statements"] = [
  */
 export const BLOB_GRACE_MS = 32 * 24 * 60 * 60 * 1_000;
 
+/**
+ * Shard migration 17: finds the versions and trash entries of one R2
+ * object by its id (what follows the first ":" of a reference, see
+ * large-values.ts), for the Directory's orphan sweep (orphan-sweep.ts) and
+ * for the questions a promotion's heirs are asked. Without them each
+ * question is a scan of the whole table. The expression is spelled out
+ * here, not shared: a migration must never change, and the queries in
+ * {@link blobIdInUse} match it exactly so that SQLite uses the indexes.
+ */
+export const BLOB_ID_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE INDEX kv_versions_by_blob_id
+     ON kv_versions (substr(blob, instr(blob, ':') + 1))
+     WHERE blob IS NOT NULL`,
+  `CREATE INDEX blob_trash_by_blob_id
+     ON blob_trash (substr(blob, instr(blob, ':') + 1))`,
+];
+
+/**
+ * Whether this shard still needs the R2 object `id`: a version it keeps
+ * refers to it (current, superseded or past its time-to-live, in any slot
+ * it holds rows for), or it waits out its grace period in the trash.
+ */
+export function blobIdInUse(sql: SqlStorage, id: string): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM kv_versions
+         WHERE blob IS NOT NULL AND substr(blob, instr(blob, ':') + 1) = ?
+         UNION ALL
+         SELECT 1 FROM blob_trash WHERE substr(blob, instr(blob, ':') + 1) = ?
+         LIMIT 1`,
+        id,
+        id,
+      )
+      .toArray().length > 0
+  );
+}
+
 /** A slot's commit sequence and snapshot floor. */
 export interface KvSlotMeta {
   readonly seq: number;
@@ -835,6 +873,28 @@ export function trashBlob(sql: SqlStorage, blob: string, now: number): void {
     blob,
     now + BLOB_GRACE_MS,
   );
+}
+
+/**
+ * Puts R2 objects the orphan sweep found unused (orphan-sweep.ts) in the
+ * trash, to be deleted after BLOB_GRACE_MS like the object of a collected
+ * version. Each is checked here once more, in the caller's transaction:
+ * one this shard uses, or already has in its trash, is left alone, so
+ * sweeping an object twice changes nothing.
+ * @returns the references put in the trash.
+ */
+export function trashOrphans(
+  sql: SqlStorage,
+  blobs: readonly string[],
+  now: number,
+): string[] {
+  return blobs.filter((blob) => {
+    if (blobIdInUse(sql, blob.slice(blob.indexOf(":") + 1))) {
+      return false;
+    }
+    trashBlob(sql, blob, now);
+    return true;
+  });
 }
 
 /**

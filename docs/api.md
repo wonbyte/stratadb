@@ -254,6 +254,8 @@ the retry reports what happened.
 | `GET /admin/audit`                      | 200     | invariant check; `?deep=true` checks transfers              |
 | `GET /admin/config`                     | 200     | the runtime configuration in use                            |
 | `PUT /admin/config`                     | 200     | replace the runtime configuration                           |
+| `GET /admin/orphan-sweep`               | 200     | where the sweep of unreferenced large-value objects stands  |
+| `POST /admin/orphan-sweep`              | 200     | run that sweep now for a bounded time; answers what it did  |
 | `GET /admin/clients`                    | 200     | named API clients (never their tokens)                      |
 | `POST /admin/clients`                   | 201     | create a client; answers its token, once                    |
 | `DELETE /admin/clients/<name>`          | 204     | revoke a client's token                                     |
@@ -271,12 +273,25 @@ enough.
 The runtime configuration lives in Workers KV and can be changed without a
 deploy. Changes reach all locations within about a minute.
 
-| Field              | Default | Meaning                                              |
-| ------------------ | ------- | ---------------------------------------------------- |
-| `cacheEnabled`     | `true`  | whether key-value reads may use the Cache API        |
-| `maxStaleSeconds`  | `30`    | cap on `max-stale` a client may ask for; 0 disables  |
-| `readOnly`         | `false` | maintenance mode: writes answer 503 with Retry-After |
-| `rateLimitEnabled` | `true`  | whether per-client rate limiting is applied          |
+| Field                | Default | Meaning                                              |
+| -------------------- | ------- | ---------------------------------------------------- |
+| `cacheEnabled`       | `true`  | whether key-value reads may use the Cache API        |
+| `maxStaleSeconds`    | `30`    | cap on `max-stale` a client may ask for; 0 disables  |
+| `readOnly`           | `false` | maintenance mode: writes answer 503 with Retry-After |
+| `rateLimitEnabled`   | `true`  | whether per-client rate limiting is applied          |
+| `orphanSweepEnabled` | `true`  | whether the orphan sweep runs (may be left out: on)  |
+
+The orphan sweep puts the R2 objects of large values that no version
+references (the leftovers of writes that died or ended without knowing
+their outcome) in the trash, once they are a day old; they are deleted 32
+days later. It runs every hour from a Cron Trigger and stops in read-only
+mode. `POST /admin/orphan-sweep` runs it at once, starting a new pass if
+none is under way, and answers
+`{ "outcome", "at", "pages", "scanned", "young", "referenced", "trashed", "trashedBytes" }`
+for that run; `outcome` is `swept` (more to do), `pass_finished`, `idle`,
+`read_only`, `disabled`, `busy`, `waiting_for_moves` or `failed`.
+`GET /admin/orphan-sweep` answers
+`{ "passStartedAt", "current", "resumed", "nextPassAt", "lastPass", "lastRun", "minAgeMs" }`.
 
 ### Backup and restore
 

@@ -16,8 +16,12 @@
  *    object, the shard schedules its deletion for BLOB_GRACE_MS later,
  *    beyond the reach of backups, so a point-in-time restore still finds
  *    it.
- *  - A Worker that dies between upload and commit leaves an object no
- *    version refers to. That costs storage, never correctness.
+ *  - A Worker that dies between upload and commit, or a request that
+ *    ends without knowing whether its write applied, leaves an object no
+ *    version refers to (an orphan). The Directory's orphan sweep
+ *    (orphan-sweep.ts) finds objects older than a day that no shard
+ *    references and puts them in a shard's trash, with the same grace
+ *    period.
  *
  * A reference reads `<size>:<id>`: the byte size, for listings, and the id
  * of the object (`blobs/<id>` in the backup bucket).
@@ -29,10 +33,17 @@ import { sha256Hex } from "./digest";
 /** The largest value accepted, in bytes. */
 export const MAX_LARGE_VALUE_BYTES = 25 * 1024 * 1024;
 
+/** Where the objects of large values are, in the backup bucket. */
+export const BLOB_KEY_PREFIX = "blobs/";
+
+/** The id of a reference's R2 object: what follows the first ":". */
+export function blobObjectId(blob: string): string {
+  return blob.slice(blob.indexOf(":") + 1);
+}
+
 /** The R2 object of a reference. */
 export function blobObjectKey(blob: string): string {
-  const id = blob.slice(blob.indexOf(":") + 1);
-  return `blobs/${id}`;
+  return `${BLOB_KEY_PREFIX}${blobObjectId(blob)}`;
 }
 
 /** The byte size a reference records. */
@@ -87,7 +98,8 @@ export async function discardBlob(
   try {
     await bucket.delete(blobObjectKey(blob));
   } catch {
-    // An orphan costs storage only; the next attempt is no better.
+    // An orphan costs storage only, and the orphan sweep collects it; the
+    // next attempt is no better.
   }
 }
 

@@ -11,9 +11,13 @@
     {
       "rule": "structure/large-types",
       "bindings": {
-        "N": 77,
+        "N": 79,
         "T": "src/shard.ts#Shard"
       }
+    },
+    {
+      "rule": "structure/long-files",
+      "bindings": {}
     },
     {
       "rule": "structure/no-module-cycles",
@@ -64,14 +68,14 @@
       "rule": "structure/wide-modules",
       "bindings": {
         "M": "src",
-        "N": 43
+        "N": 44
       }
     },
     {
       "rule": "structure/wide-modules",
       "bindings": {
         "M": "test",
-        "N": 35
+        "N": 36
       }
     },
     {

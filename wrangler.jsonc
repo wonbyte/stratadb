@@ -62,6 +62,12 @@
     "Directory": { "type": "durable-object", "storage": "sqlite" },
     "Coordinator": { "type": "durable-object", "storage": "sqlite" }
   },
+  // Cron Trigger: the orphan sweep of large-value objects in R2 runs for a
+  // bounded time every hour (src/orphan-sweep.ts; `scheduled` in
+  // src/index.ts). A pass over every object is due once a day; the hourly
+  // runs carry it on from where the last one stopped. Repeated in each
+  // environment, like the bindings.
+  "triggers": { "crons": ["23 * * * *"] },
   // DEPLOYMENT names the read cache's namespace. It must differ between
   // deployments that could share a zone's cache, and must not depend on the
   // address a request used: public and service-binding traffic share it.
@@ -86,6 +92,7 @@
       // it from being switched back on by accident (the read cache would
       // silently stop working for anyone using that address).
       "workers_dev": false,
+      "triggers": { "crons": ["23 * * * *"] },
       "durable_objects": {
         "bindings": [
           { "name": "SHARD", "class_name": "Shard" },
@@ -136,6 +143,7 @@
       "name": "stratadb-loadtest",
       "vars": { "DEPLOYMENT": "stratadb-loadtest" },
       "workers_dev": true,
+      "triggers": { "crons": ["23 * * * *"] },
       "durable_objects": {
         "bindings": [
           { "name": "SHARD", "class_name": "Shard" },

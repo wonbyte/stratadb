@@ -61,8 +61,9 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - N1 Denial of service by an authenticated client within its rate limit. Reason: accepted risk. Source:
   SECURITY.md.
 - N2 Anything that needs the Cloudflare account itself. Reason: trusted principal. Source: SECURITY.md.
-- N3 Deleted values staying in R2 backup history for 30 to 37 days. Reason: documented behaviour with an
-  erasure procedure. Source: SECURITY.md, docs/runbook.md "Erasing data".
+- N3 Deleted values staying in R2 backup history for 30 to 37 days (and the bytes of a large write that
+  never committed, until the orphan sweep and the trash delete them, 33 to 34 days). Reason: documented
+  behaviour with an erasure procedure. Source: SECURITY.md, docs/runbook.md "Erasing data".
 - N4 A revoked or replaced client token working for up to about two minutes. Reason: per-isolate cache
   of client records over eventually consistent KV; rotate by creating the new client first. Source:
   `src/clients.ts` header, docs/api.md, docs/runbook.md.
@@ -140,13 +141,18 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - paths: `src/routes-admin.ts`, `src/routes-backup.ts`, `src/backup.ts`, `src/restore-keys.ts`,
   `src/cluster-restore.ts`, `src/promotion.ts`, `src/slot-moves.ts`, `src/slots.ts`, `src/slot-data.ts`,
   `src/partition.ts`, `src/directory.ts`, `src/shard.ts`, `src/changelog.ts`, `src/digest.ts`,
-  `src/migrations.ts`
-- reached by: P5 (and internally by alarms)
+  `src/migrations.ts`, `src/orphan-sweep.ts`
+- reached by: P5 (and internally by alarms and the hourly Cron Trigger)
 - input: shard names and suffixes, times, shard counts, config JSON, client names and scopes
 - invariants:
   - I11 Only `ADMIN_TOKEN` reaches these routes (I2). Live shards refuse restore-delete. Enforced:
     `src/routes-backup.ts`.
-- sinks: R2 backups, shard replacement, shard map, runtime config.
+  - I16 The orphan sweep never trashes an object that a version in a shard of the map refers to, that is
+    in a shard's trash, or that is under a day old, and deletes nothing itself: what it trashes waits out
+    the 32-day grace period like a collected value. POST /admin/orphan-sweep only runs it sooner; it takes
+    no input. Enforced: `src/orphan-sweep.ts`, `src/kv.ts` `blobIdInUse`, `trashOrphans`; modelled in
+    `specs/large-values.spock` and `specs/orphan-sweep.spock`.
+- sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
 
 ### S6 TypeScript client
 

@@ -1,6 +1,7 @@
 // Large-value objects on retried writes (src/routes-kv.ts putValue, the
 // same in src/restore-keys.ts writeKey; Shard.putValue in src/shard.ts; the
-// object's lifetime in src/large-values.ts and src/kv.ts collectGarbage).
+// object's lifetime in src/large-values.ts and src/kv.ts collectGarbage),
+// and the orphan sweep that runs beside them (src/orphan-sweep.ts).
 //
 // A write of a large value uploads it to R2 under a name of its own, then
 // asks the key's shard to commit a version referencing it, under an
@@ -15,6 +16,13 @@
 // object in the trash, and the object is deleted after a grace period
 // (BLOB_GRACE_MS) during which restores may still need it.
 //
+// The orphan sweep, at any moment, lists an object and asks the shards
+// whether a version references it or it is in the trash; later (after
+// awaits, during which anything else may happen) it puts an object found
+// unused in the trash. It only considers objects uploaded a day ago
+// (ORPHAN_MIN_AGE_MS): by then the request that uploaded the object is
+// over, its attempts included, which is what the model's guard says.
+//
 // What must hold:
 // - a referenced object is never lost: every object a version references
 //   exists;
@@ -24,13 +32,16 @@
 //   (orphans) are those of a request still running, of a Worker that died,
 //   or of a request that ended without knowing whether a write applied: it
 //   gave up after outcomes it could not know, or was refused after a retry.
-//   Nothing in the code collects these; they cost storage, never
-//   correctness.
+//   The orphan sweep puts them in the trash once their request is over;
+//   until then they cost storage, never correctness;
+// - the trash holds only objects no version references.
 //
 // Abstracted away: the bytes, conditions other than "refused", time-to-live,
 // the expiry of the idempotency record, heirs after a promotion
-// (blobsInUse), and restores themselves (a restore write is the case of one
-// request, with a key of its own).
+// (blobsInUse), restores themselves (a restore write is the case of one
+// request, with a key of its own), the shards and slot moves (the sweep's
+// fence on the map version makes its questions to several shards one
+// answer: the key's one shard here), and the sweep's listing and paging.
 
 type Request;
 
@@ -45,6 +56,8 @@ const DISCARD_BY_REFERENCE: Bool;
 // longer than a request's retries take: never while its own request is
 // still calling.
 const PROMPT_RETRIES: Bool;
+// The orphan sweep considers only objects a day old, whose request is over.
+const AGE_GUARD: Bool;
 
 type Outcome =
     | Wrote
@@ -70,6 +83,8 @@ struct State {
     versions: Set<Request>,
     current: Option<Request>,
     trash: Set<Request>,
+    // Objects the orphan sweep found unused and will put in the trash.
+    swept: Set<Request>,
 }
 
 impl State {
@@ -82,6 +97,7 @@ impl State {
             versions: {},
             current: None,
             trash: {},
+            swept: {},
         }
     }
 
@@ -189,6 +205,38 @@ impl State {
         }
     }
 
+    // A request is over: no attempt of it can still reach the shard.
+    fn over(self, r: Request) -> Bool {
+        match self.pc[r] {
+            Done(_) => true,
+            Dead => true,
+            _ => false,
+        }
+    }
+
+    // The orphan sweep finds an object no version references and that is
+    // not in the trash (Shard.objectsInUse, asked of every shard)...
+    action sweep_find(self, r: Request) -> State {
+        require r in self.objects && !(r in self.versions) && !(r in self.trash);
+        require !(r in self.swept);
+        require !AGE_GUARD || self.over(r);
+        Self {
+            ..self,
+            swept: self.swept | {r},
+        }
+    }
+
+    // ...and later puts it in the trash (Shard.trashOrphans), without
+    // asking again.
+    action sweep_trash(self, r: Request) -> State {
+        require r in self.swept;
+        Self {
+            ..self,
+            swept: self.swept - {r},
+            trash: self.trash | {r},
+        }
+    }
+
     action next(self) -> State {
         any {
             self.supersede(),
@@ -199,6 +247,8 @@ impl State {
                 self.die(r),
                 self.collect(r),
                 self.delete_trashed(r),
+                self.sweep_find(r),
+                self.sweep_trash(r),
             },
         }
     }
@@ -211,6 +261,10 @@ impl State {
 
     fn trash_kept(self) -> Bool {
         self.trash <= self.objects
+    }
+
+    fn trash_unreferenced(self) -> Bool {
+        all r in self.trash { !(r in self.versions) }
     }
 
     fn orphans_allowed(self) -> Bool {
@@ -228,17 +282,19 @@ impl State {
 }
 
 // Two requests under one idempotency key (a client retry), each with up to
-// two attempts.
+// two attempts, and the orphan sweep running at any moment.
 model fixed {
     type Request = {r1, r2};
     const MAX_ATTEMPTS = 2;
     const DISCARD_BY_REFERENCE = true;
     const PROMPT_RETRIES = true;
+    const AGE_GUARD = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::referenced_kept,
         State::trash_kept,
+        State::trash_unreferenced,
         State::orphans_allowed,
     ];
     deadlock = false;
@@ -265,4 +321,15 @@ model slow_retries {
     const PROMPT_RETRIES = false;
     invariants = [State::trash_kept];
     expect = invariant(State::trash_kept);
+}
+
+// A sweep without the age guard: it finds a request's object while the
+// request is still calling (uploaded, its first attempt not yet arrived),
+// the attempt then commits a version referencing it, the sweep trashes
+// it, and the grace period ends: the current value's bytes are gone.
+model sweep_without_age_guard {
+    ..fixed;
+    const AGE_GUARD = false;
+    invariants = [State::referenced_kept];
+    expect = invariant(State::referenced_kept);
 }

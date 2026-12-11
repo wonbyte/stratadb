@@ -28,6 +28,12 @@ export interface RuntimeConfig {
   readonly readOnly: boolean;
   /** Whether per-client rate limiting is applied (see rate-limit.ts). */
   readonly rateLimitEnabled: boolean;
+  /**
+   * Whether the Directory's orphan sweep runs (orphan-sweep.ts): it puts
+   * the R2 objects of large values that nothing references in the trash.
+   * It also stops while `readOnly` is on.
+   */
+  readonly orphanSweepEnabled: boolean;
 }
 
 /** The KV key holding the configuration. */
@@ -42,6 +48,7 @@ export const DEFAULT_CONFIG: RuntimeConfig = {
   maxStaleSeconds: 30,
   readOnly: false,
   rateLimitEnabled: true,
+  orphanSweepEnabled: true,
 };
 
 /**
@@ -52,10 +59,13 @@ export const CONFIG_CACHE_TTL_MS = 30_000;
 
 /**
  * Validates a complete configuration, as submitted by an operator.
+ * `orphanSweepEnabled` may be left out (it came later): it is then on, so
+ * that a configuration stored before it still validates as a whole.
  * @throws DomainError `invalid_request` naming the offending field.
  */
 export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
   const { cacheEnabled, maxStaleSeconds, readOnly, rateLimitEnabled } = value;
+  const orphanSweepEnabled = value["orphanSweepEnabled"] ?? true;
   if (typeof cacheEnabled !== "boolean") {
     throw new DomainError("invalid_request", "cacheEnabled must be a boolean");
   }
@@ -66,6 +76,12 @@ export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
     throw new DomainError(
       "invalid_request",
       "rateLimitEnabled must be a boolean",
+    );
+  }
+  if (typeof orphanSweepEnabled !== "boolean") {
+    throw new DomainError(
+      "invalid_request",
+      "orphanSweepEnabled must be a boolean",
     );
   }
   if (
@@ -79,7 +95,13 @@ export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
       `maxStaleSeconds must be an integer between 0 and ${MAX_STALE_SECONDS_LIMIT}`,
     );
   }
-  return { cacheEnabled, maxStaleSeconds, readOnly, rateLimitEnabled };
+  return {
+    cacheEnabled,
+    maxStaleSeconds,
+    readOnly,
+    rateLimitEnabled,
+    orphanSweepEnabled,
+  };
 }
 
 /**

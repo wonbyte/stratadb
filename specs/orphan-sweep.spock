@@ -1,0 +1,154 @@
+// The orphan sweep's questions to several shards while a slot moves
+// (src/orphan-sweep.ts sweepPage; the move in src/directory.ts).
+//
+// An object old enough for the sweep can gain no new reference (see
+// specs/large-values.spock, the age guard), but its reference can move:
+// a slot move copies the slot's rows, the version referencing the object
+// among them, from shard a to shard b, then commits a new map version,
+// then deletes the rows from a. The sweep asks every shard of the map, one
+// after the other, whether a version references the object, and trashes
+// the object when none does. With no fence the answers belong to different
+// moments: b is asked before the copy, a after the delete, and neither has
+// the row. The fence: the sweep starts only when no move is under way and
+// throws its answers away if the map version changed, or a move started,
+// while it asked.
+//
+// What must hold: a referenced object is never trashed.
+//
+// Abstracted away: everything about the object but where its version's
+// row is (specs/large-values.spock has the writes and the trash); more
+// shards, slots and moves (one move already lets the row leave a shard not
+// yet asked for one already asked); aborted moves (the copy is dropped,
+// the source keeps its rows); and promotions (the same fence: a promotion
+// row, then a new map version, then the old shard's rows deleted).
+
+// The slot's old owner and its new one.
+type Shard =
+    | A
+    | B
+
+// Whether the sweep checks the fence.
+const FENCED: Bool;
+
+type MovePc =
+    | NoMove
+    | Copied
+    | Committed
+    | Released
+
+type SweepPc =
+    | Ready
+    | Asking
+    | Kept
+    | Retried
+    | Trashed
+
+struct State {
+    // The shards holding the row of the version that references the object.
+    rows: Set<Shard>,
+    map_version: 0..=1,
+    move_pc: MovePc,
+    sweep: SweepPc,
+    // The map version when the sweep started asking. Shards are asked in
+    // any order.
+    fence: 0..=1,
+    asked: Set<Shard>,
+    found: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            rows: {A},
+            map_version: 0,
+            move_pc: NoMove,
+            sweep: Ready,
+            fence: 0,
+            asked: {},
+            found: false,
+        }
+    }
+
+    fn moving(self) -> Bool {
+        self.move_pc == Copied || self.move_pc == Committed
+    }
+
+    // ---- The move of the slot from a to b -----------------------------------
+
+    action copy(self) -> State {
+        require self.move_pc == NoMove;
+        Self { ..self, move_pc: Copied, rows: self.rows | {B} }
+    }
+
+    action commit(self) -> State {
+        require self.move_pc == Copied;
+        Self { ..self, move_pc: Committed, map_version: 1 }
+    }
+
+    action release(self) -> State {
+        require self.move_pc == Committed;
+        Self { ..self, move_pc: Released, rows: self.rows - {A} }
+    }
+
+    // ---- The sweep, for one page holding the object ------------------------
+
+    action start(self) -> State {
+        require self.sweep == Ready;
+        require !FENCED || !self.moving();
+        Self { ..self, sweep: Asking, fence: self.map_version, asked: {}, found: false }
+    }
+
+    action ask(self, s: Shard) -> State {
+        require self.sweep == Asking && !(s in self.asked);
+        Self {
+            ..self,
+            asked: self.asked | {s},
+            found: self.found || s in self.rows,
+        }
+    }
+
+    action decide(self) -> State {
+        require self.sweep == Asking && self.asked == {A, B};
+        let moved = self.moving() || self.map_version != self.fence;
+        if self.found {
+            Self { ..self, sweep: Kept }
+        } else if FENCED && moved {
+            Self { ..self, sweep: Retried }
+        } else {
+            Self { ..self, sweep: Trashed }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.copy(),
+            self.commit(),
+            self.release(),
+            self.start(),
+            self.decide(),
+            any s: Shard { self.ask(s) },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn referenced_never_trashed(self) -> Bool {
+        self.sweep != Trashed || self.rows == {}
+    }
+}
+
+model fenced {
+    const FENCED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::referenced_never_trashed];
+    deadlock = false;
+}
+
+// Without the fence: b is asked before the copy reaches it, a after the
+// move deleted its rows, and the object of a live version is trashed.
+model unfenced {
+    ..fenced;
+    const FENCED = false;
+    expect = invariant(State::referenced_never_trashed);
+}

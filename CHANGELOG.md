@@ -9,6 +9,25 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- The R2 objects of large values that no version references are now
+  collected. Writes that died between upload and commit, gave up after
+  unknown outcomes or were refused after a retry, and values a promotion
+  dropped, used to leave their bytes in R2 for ever. An hourly Cron Trigger
+  has the Directory sweep `blobs/` a bounded number of pages at a time,
+  resuming where it stopped; an object over a day old that no shard of the
+  map references or holds in its trash goes to a shard's trash and is
+  deleted after the usual 32-day grace period. It waits while slots move,
+  stops in read-only mode, and has its own switch, `orphanSweepEnabled` in
+  the runtime configuration (on when left out). `GET /admin/orphan-sweep`
+  shows its progress, `POST /admin/orphan-sweep` runs it now. Shards get
+  migration 17 (indexes to find an object's versions and trash entries by
+  its id), the Directory migration 7. Deletions from the trash are now
+  logged (`large values deleted from the trash`, with counts and bytes).
+- Development only: `specs/large-values.spock` models the orphan sweep
+  beside retried writes (with a model of a sweep without its age guard,
+  which loses a live value's bytes), and `specs/orphan-sweep.spock` the
+  sweep's questions to several shards during a slot move (with a model of
+  a sweep without its fence on the map version).
 - Development only: `npm run check` ends with `npm run semguard`, which
   checks stratadb's security rules (`.semguard/rules`, CONTRIBUTING.md
   "Security rules"): every route but /health authenticates and is rate

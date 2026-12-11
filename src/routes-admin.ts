@@ -14,6 +14,10 @@
  *   GET  /admin/config       the runtime configuration this Worker is using
  *   PUT  /admin/config       replace the runtime configuration
  *   GET  /admin/audit        cluster-wide invariant check (?deep=true)
+ *   GET  /admin/orphan-sweep where the sweep of unreferenced large-value
+ *                            objects stands (orphan-sweep.ts)
+ *   POST /admin/orphan-sweep run it now for a bounded time, starting a pass
+ *                            if none is under way
  *   GET  /admin/clients      named API clients (never their tokens)
  *   POST /admin/clients      create one: { "name": "..." } -> its token, once
  *   DELETE /admin/clients/<name>  revoke one
@@ -43,6 +47,7 @@ import {
 import { createClient, deleteClient, listClients } from "./clients";
 import { loadConfig, saveConfig, validateConfig } from "./config";
 import { log } from "./log";
+import type { OrphanSweepStatus } from "./orphan-sweep";
 import { withRetry } from "./retry";
 import { handleShardAdmin } from "./routes-backup";
 
@@ -125,6 +130,25 @@ async function deleteClusterRestore(ctx: RequestContext): Promise<Response> {
 async function getAudit(ctx: RequestContext): Promise<Response> {
   const deep = ctx.url.searchParams.get("deep") === "true";
   return jsonResponse(200, await auditCluster(ctx.env, deep));
+}
+
+/** Read-only, so it goes through the retry policy. */
+async function getOrphanSweep(ctx: RequestContext): Promise<Response> {
+  const status = await withRetry(
+    async (): Promise<OrphanSweepStatus> =>
+      await directory(ctx.env).orphanSweepStatus(),
+  );
+  return jsonResponse(200, status);
+}
+
+/**
+ * Runs the sweep for a bounded time and answers what the run did. Always
+ * 200: read-only mode, the switch, or a run already under way show in
+ * `outcome`. Not retried; sending it again just runs the sweep again.
+ */
+async function postOrphanSweep(ctx: RequestContext): Promise<Response> {
+  const run = await directory(ctx.env).sweepOrphans(true);
+  return jsonResponse(200, run);
 }
 
 async function getConfig(ctx: RequestContext): Promise<Response> {
@@ -215,6 +239,9 @@ export function handleAdmin(
   }
   if (segments[0] === "audit") {
     return dispatch(ctx, { GET: getAudit });
+  }
+  if (segments[0] === "orphan-sweep") {
+    return dispatch(ctx, { GET: getOrphanSweep, POST: postOrphanSweep });
   }
   if (segments[0] === "config") {
     return dispatch(ctx, { GET: getConfig, PUT: putConfig });
