@@ -401,11 +401,22 @@ what must hold. Each file says in its header what it covers, what must hold
 and what it leaves out, and puts a model of the bug a fix closed (expected
 to fail) next to the model of the code as it is (expected to pass):
 
-| File                         | Covers                                                                                                         | Bug models                                                                           |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `specs/transfer.spock`       | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed |
-| `specs/kv-idempotency.spock` | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                  | Before commit 60bc21a, and with half of its fix                                      |
-| `specs/large-values.spock`   | Large-value objects in R2 on retried writes: never lose a referenced object, and which orphans may be left     | Before commit 60bc21a; retries slower than version collection                        |
+| File                         | Covers                                                                                                         | Bug models                                                                                 |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `specs/transfer.spock`       | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed       |
+| `specs/kv-idempotency.spock` | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                  | Before commit 60bc21a, and with half of its fix                                            |
+| `specs/large-values.spock`   | Large-value objects in R2 on retried writes: never lose a referenced object, and which orphans may be left     | Before commit 60bc21a; retries slower than version collection                              |
+| `specs/slot-moves.spock`     | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, stale routing, crashes                | No ownership check, change tracking or freeze; no move ids (before 992e482); open findings |
+
+`specs/slot-moves.spock` also keeps models of open findings, expected to
+fail until they are fixed. Its properties hold only while a call sent by a
+Directory step that crashed arrives before the restarted Directory's own
+calls, or never. A call that arrives later can strand an aborted move's
+slot frozen on its source or importing on its target, overwrite a frozen
+pass with an older live page (a lost write), or, two late calls together,
+reopen and activate a slot on a shard that released it (two owners). And an
+abort waits for the target forever, so a frozen slot stays frozen while its
+target is down. The file's models say which run shows each.
 
 The load test writes accounts that can never be removed, so run it only
 against a deployment that holds no real data: `npm run dev` locally, or a

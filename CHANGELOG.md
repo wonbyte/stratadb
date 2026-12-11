@@ -16,6 +16,18 @@ published when `client/package.json` changes.
   tokens are never compared with `===`; logs carry no tokens, keys or
   stored values; only their owners write the CONFIG and SHARD_MAP
   namespaces; the request path never touches Durable Object storage.
+- Development only: `specs/slot-moves.spock` model-checks slot moves
+  (copy while serving with change tracking, freeze, commit, activate,
+  release, abort, move ids, stale routing, lost calls and Directory
+  crashes): no acknowledged write is lost, one shard owns the slot, an
+  aborted move leaves its source serving, and every move ends, beside
+  models without the ownership check, change tracking, the freeze, and
+  move ids. It also records open findings, not fixed yet: a call from a
+  crashed Directory step that arrives after the restarted Directory's
+  calls can leave an aborted move's slot frozen or a target importing for
+  good, lose a write (a live page landing after the frozen pass), or, with
+  a second late call, make two shards own the slot; and aborting a move
+  whose target no longer answers never lets a frozen source serve again.
 - Development only: `npm run check` ends with `npm run spock`, which
   model-checks `specs/`: cross-shard transfers (money conserved, at most one
   commit, never a stale hold committed), Idempotency-Keys shared by
