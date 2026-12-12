@@ -201,14 +201,23 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - input: PR code, inputs of a CI run started by hand
 - invariants:
   - I14 Only runs for `main` receive secrets: ore hands repository CI secrets only to runs for refs that a
-    branch rule restricts to admins, and `main` is the only such ref. Every pull request, merge queue test
+    rule restricts to admins, and `main` is the only such branch (release tags, under their admin tag rule,
+    run no step that names a secret: `scripts/release-bundle.test.mjs`). Every pull request, merge queue test
     and run of another branch gets none, and ore refuses to start one whose steps name a secret. A merge
     queue run also leaves out every step that names a secret. Enforced: ore (src/ci/secrets.ts), the `main`
     branch rule (required role admin), docs/deploying.md "One-time setup".
   - I15 Scheduled steps (`latency`, `restore-drill`, `load-test`, `deploy-guide`) run the head of `main`
     only, so they hold its secrets under I14 and nothing else. Only an admin may set inputs for a run
     whose steps use secrets. Enforced: ore (src/ci/schedule.ts, src/ci/trigger.ts).
-- sinks: Cloudflare deploys, npm publish.
+  - I21 A release bundle is built from the tag's sources alone and holds no account's values and no secret
+    values: the `bundles` step has no secrets and deploys nothing, the build is `wrangler deploy --dry-run`
+    against sentinel names, and every per-install value is a placeholder (a sentinel left over stops the
+    build). Its integrity for an installer comes from checksums: the SHA-256 of every file in
+    `manifest.json`, checked before any write, and the archive's SHA-256, which ore's installer pins. The
+    build is reproducible, so anyone can rebuild a tag and compare the manifest. Release tags are created
+    only by admins and never moved (the tag rule). Enforced: `scripts/release-bundle.mjs`,
+    `scripts/release-bundle.test.mjs`, ore (cli/src/bundle.mjs), docs/deploying.md "One-time setup".
+- sinks: Cloudflare deploys, npm publish, release files (the bundle).
 
 ## Global invariants
 

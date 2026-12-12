@@ -1,0 +1,141 @@
+{
+  "about": "What ore's own builder (wonbyte/ore scripts/release-bundles.mjs, assembleWorker and bundleFiles, at 7c51e19) makes from this input. scripts/release-bundle.test.mjs checks that stratadb's builder makes the same bytes.",
+  "input": {
+    "upload": {
+      "metadata": {
+        "main_module": "index.js",
+        "bindings": [
+          {
+            "name": "DEPLOYMENT",
+            "type": "plain_text",
+            "text": "tplx-stratadb"
+          },
+          {
+            "name": "SHARD_MAP",
+            "type": "inherit"
+          },
+          {
+            "name": "CONFIG",
+            "type": "inherit"
+          },
+          {
+            "name": "SHARD",
+            "type": "durable_object_namespace",
+            "class_name": "Shard"
+          },
+          {
+            "name": "DIRECTORY",
+            "type": "durable_object_namespace",
+            "class_name": "Directory"
+          },
+          {
+            "name": "COORDINATOR",
+            "type": "durable_object_namespace",
+            "class_name": "Coordinator"
+          },
+          {
+            "name": "BACKUPS",
+            "type": "r2_bucket",
+            "bucket_name": "tplx-backups"
+          },
+          {
+            "name": "RATE_LIMITER",
+            "type": "ratelimit",
+            "namespace_id": "1999999011",
+            "simple": {
+              "limit": 600,
+              "period": 60
+            }
+          },
+          {
+            "name": "CALLER_RATE_LIMITER",
+            "type": "ratelimit",
+            "namespace_id": "1999999012",
+            "simple": {
+              "limit": 6000,
+              "period": 60
+            }
+          },
+          {
+            "name": "METRICS",
+            "type": "analytics_engine",
+            "dataset": "tplx_metrics"
+          },
+          {
+            "name": "CF_VERSION_METADATA",
+            "type": "version_metadata"
+          },
+          {
+            "name": "API_TOKEN",
+            "type": "inherit"
+          },
+          {
+            "name": "ADMIN_TOKEN",
+            "type": "inherit"
+          }
+        ],
+        "compatibility_date": "2026-11-27",
+        "compatibility_flags": [],
+        "code_update_strategy": {
+          "mode": "deferred",
+          "max_delay": 300
+        },
+        "exports": {
+          "Shard": {
+            "type": "durable-object",
+            "storage": "sqlite"
+          },
+          "Directory": {
+            "type": "durable-object",
+            "storage": "sqlite"
+          },
+          "Coordinator": {
+            "type": "durable-object",
+            "storage": "sqlite"
+          }
+        },
+        "keep_bindings": ["secret_text", "secret_key"],
+        "observability": {
+          "enabled": true
+        }
+      },
+      "modules": [
+        {
+          "name": "index.js",
+          "contentType": "application/javascript+module",
+          "text": "export default { fetch() { return new Response(\"ok\"); } };\n"
+        },
+        {
+          "name": "chunk.wasm",
+          "contentType": "application/wasm",
+          "text": "\u0000asm"
+        }
+      ]
+    },
+    "env": {
+      "kv_namespaces": [
+        {
+          "binding": "SHARD_MAP"
+        },
+        {
+          "binding": "CONFIG"
+        }
+      ],
+      "secrets": {
+        "required": ["API_TOKEN", "ADMIN_TOKEN"]
+      },
+      "triggers": {
+        "crons": ["23 * * * *"]
+      }
+    },
+    "version": "v1.2.3"
+  },
+  "files": [
+    "stratadb/chunk.wasm",
+    "stratadb/index.js",
+    "manifest.json",
+    "SHA256SUMS"
+  ],
+  "manifest": "{\n  \"format\": \"ore-bundles/1\",\n  \"source\": \"stratadb\",\n  \"version\": \"v1.2.3\",\n  \"workers\": {\n    \"stratadb\": {\n      \"mainModule\": \"index.js\",\n      \"modules\": [\n        {\n          \"name\": \"index.js\",\n          \"contentType\": \"application/javascript+module\",\n          \"file\": \"stratadb/index.js\",\n          \"sha256\": \"539f6fb64c42eb070b8284f98987ed103b0aeba310a8e14a1b21cc7ec7cf125c\",\n          \"size\": 59\n        },\n        {\n          \"name\": \"chunk.wasm\",\n          \"contentType\": \"application/wasm\",\n          \"file\": \"stratadb/chunk.wasm\",\n          \"sha256\": \"cd5d4935a48c0672cb06407bb443bc0087aff947c6b864bac886982c73b3027f\",\n          \"size\": 4\n        }\n      ],\n      \"metadata\": {\n        \"main_module\": \"index.js\",\n        \"bindings\": [\n          {\n            \"name\": \"DEPLOYMENT\",\n            \"type\": \"plain_text\",\n            \"text\": \"{{stratadbWorker}}\"\n          },\n          {\n            \"name\": \"SHARD_MAP\",\n            \"type\": \"kv_namespace\",\n            \"namespace_id\": \"{{kv.SHARD_MAP}}\"\n          },\n          {\n            \"name\": \"CONFIG\",\n            \"type\": \"kv_namespace\",\n            \"namespace_id\": \"{{kv.CONFIG}}\"\n          },\n          {\n            \"name\": \"SHARD\",\n            \"type\": \"durable_object_namespace\",\n            \"class_name\": \"Shard\"\n          },\n          {\n            \"name\": \"DIRECTORY\",\n            \"type\": \"durable_object_namespace\",\n            \"class_name\": \"Directory\"\n          },\n          {\n            \"name\": \"COORDINATOR\",\n            \"type\": \"durable_object_namespace\",\n            \"class_name\": \"Coordinator\"\n          },\n          {\n            \"name\": \"BACKUPS\",\n            \"type\": \"r2_bucket\",\n            \"bucket_name\": \"{{backupBucket}}\"\n          },\n          {\n            \"name\": \"RATE_LIMITER\",\n            \"type\": \"ratelimit\",\n            \"namespace_id\": \"{{rateLimit.RATE_LIMITER}}\",\n            \"simple\": {\n              \"limit\": 600,\n              \"period\": 60\n            }\n          },\n          {\n            \"name\": \"CALLER_RATE_LIMITER\",\n            \"type\": \"ratelimit\",\n            \"namespace_id\": \"{{rateLimit.CALLER_RATE_LIMITER}}\",\n            \"simple\": {\n              \"limit\": 6000,\n              \"period\": 60\n            }\n          },\n          {\n            \"name\": \"METRICS\",\n            \"type\": \"analytics_engine\",\n            \"dataset\": \"{{metricsDataset}}\"\n          },\n          {\n            \"name\": \"CF_VERSION_METADATA\",\n            \"type\": \"version_metadata\"\n          }\n        ],\n        \"compatibility_date\": \"2026-11-27\",\n        \"compatibility_flags\": [],\n        \"code_update_strategy\": {\n          \"mode\": \"deferred\",\n          \"max_delay\": 300\n        },\n        \"exports\": {\n          \"Shard\": {\n            \"type\": \"durable-object\",\n            \"storage\": \"sqlite\"\n          },\n          \"Directory\": {\n            \"type\": \"durable-object\",\n            \"storage\": \"sqlite\"\n          },\n          \"Coordinator\": {\n            \"type\": \"durable-object\",\n            \"storage\": \"sqlite\"\n          }\n        },\n        \"keep_bindings\": [\n          \"secret_text\",\n          \"secret_key\"\n        ],\n        \"observability\": {\n          \"enabled\": true\n        }\n      },\n      \"placeholders\": [\n        \"backupBucket\",\n        \"kv.CONFIG\",\n        \"kv.SHARD_MAP\",\n        \"metricsDataset\",\n        \"rateLimit.CALLER_RATE_LIMITER\",\n        \"rateLimit.RATE_LIMITER\",\n        \"stratadbWorker\"\n      ],\n      \"secrets\": [\n        \"ADMIN_TOKEN\",\n        \"API_TOKEN\"\n      ],\n      \"features\": {},\n      \"crons\": [\n        \"23 * * * *\"\n      ],\n      \"queueConsumers\": [],\n      \"workflows\": [],\n      \"containers\": []\n    }\n  }\n}\n",
+  "sha256sums": "cd5d4935a48c0672cb06407bb443bc0087aff947c6b864bac886982c73b3027f  stratadb/chunk.wasm\n539f6fb64c42eb070b8284f98987ed103b0aeba310a8e14a1b21cc7ec7cf125c  stratadb/index.js\nafae79318de9fbd985acc7d847c5a458926cd0b21a84715d0688c7e7650c78ee  manifest.json\n"
+}
