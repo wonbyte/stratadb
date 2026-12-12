@@ -33,11 +33,16 @@ scripts/spock.sh check specs/transfer.spock --model fixed
 scripts/spock.sh check specs/transfer.spock --model no_attempts --ignore-expect
 ```
 
-## Deploy your own
+## Deploy to your own account
 
 stratadb runs on any Cloudflare account with R2 enabled (Workers Paid is
-recommended for production: higher request, CPU and storage limits). Nothing in it is tied to the account
-it was built on except the `production` entry of `wrangler.jsonc`.
+recommended for production: higher request, CPU and storage limits).
+Nothing in the code or in `wrangler.jsonc` is tied to an account: every
+value that belongs to one deployment lives in a settings file,
+`deploy/<name>.json`, and `scripts/deploy.sh <name>` deploys
+`wrangler.jsonc` with those values in place. `deploy/production.json` is
+this repository's own production; `deploy/example.json` is the starting
+point for yours.
 
 ### Try it on workers.dev
 
@@ -61,22 +66,69 @@ the Cache API stores nothing there, so every read goes to a shard.
 
 ### A real deployment
 
-Copy the `production` environment in `wrangler.jsonc` and change:
+1. **Enable R2** once in the Cloudflare dashboard (R2 Object Storage)
+   before the first bucket can be created. Without it the deploy fails.
+2. **Write the settings.** Copy the example under a name of your own and
+   change every value (the fields are described below):
 
-| Field                          | To                                                             |
-| ------------------------------ | -------------------------------------------------------------- |
-| `name`                         | your Worker's name                                             |
-| `vars.DEPLOYMENT`              | the same name (it namespaces the read cache)                   |
-| `routes[0].pattern`            | a hostname on a zone in your account, such as `db.example.com` |
-| `kv_namespaces[*].id`          | remove the ids for the first deploy, then pin what it created  |
-| `r2_buckets[0].bucket_name`    | a bucket name of your own                                      |
-| `analytics_engine_datasets[0]` | a dataset name of your own                                     |
-| `ratelimits[*].namespace_id`   | numbers no other deployment on the account uses                |
+   ```sh
+   cp deploy/example.json deploy/mydb.json
+   ```
 
-A custom domain is what makes the read cache work. Then deploy it the
-same way, with `--env <name>`, and pin the KV ids that the first deploy
-printed so that every later deploy binds the same data. For deploys from
-CI, follow the one-time setup below.
+3. **Check what will be deployed**, without deploying anything:
+
+   ```sh
+   npx wrangler deploy --dry-run -c "$(node scripts/deploy-config.mjs mydb)" --env mydb
+   ```
+
+   It lists every binding with its name; a mistake in the settings stops
+   here with the field's name.
+
+4. **Deploy.** Wrangler needs a Cloudflare API token from the "Edit
+   Cloudflare Workers" template; for a custom domain it must also edit
+   Workers Routes and DNS on that zone. (`npx wrangler login` works too,
+   in place of the two `CLOUDFLARE_` variables.)
+
+   ```sh
+   export CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=...
+   export API_TOKEN="$(openssl rand -hex 32)" ADMIN_TOKEN="$(openssl rand -hex 32)"
+   scripts/deploy.sh mydb
+   curl https://db.example.com/health
+   ```
+
+   Keep both tokens in a password manager or your CI's secrets: every
+   later deploy uploads them again, and changing one cuts clients off
+   (see the rotation steps below).
+
+5. **Optionally pin the KV namespaces.** The first deploy creates them and
+   later deploys find them through the deployed Worker. To make every
+   deploy bind exactly those namespaces, even if the Worker is deleted and
+   created again, copy their ids (`npx wrangler kv namespace list`, titled
+   `<worker>-shard-map` and `<worker>-config`) into `kvNamespaceIds`.
+
+The settings file is plain JSON, so its fields are described here:
+
+| Field                            | Required | What                                                                                                                                                                                                            |
+| -------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker`                         | yes      | the Worker's name, unique in the account. It also namespaces the read cache (`DEPLOYMENT`)                                                                                                                      |
+| `domain`                         | no       | a host name on a zone in the account, such as `db.example.com`, served as a custom domain and as the only address. Leave it out to serve on `<worker>.<subdomain>.workers.dev`, where the read cache never hits |
+| `kvNamespaceIds`                 | no       | `{ "SHARD_MAP": "<id>", "CONFIG": "<id>" }`, either or both. Without an id the first deploy creates the namespace                                                                                               |
+| `backupBucket`                   | yes      | the R2 bucket for change logs, snapshots and large values. Created by the first deploy                                                                                                                          |
+| `metricsDataset`                 | yes      | the Analytics Engine dataset for request metrics (letters, digits, `_`). Created on the first write                                                                                                             |
+| `rateLimits.RATE_LIMITER`        | yes      | `namespaceId`, `limit`: requests per minute per client address                                                                                                                                                  |
+| `rateLimits.CALLER_RATE_LIMITER` | yes      | `namespaceId`, `limit`: service-binding calls per minute per caller name (ore's web, queue and cron). Size it at a few times your busiest minute                                                                |
+
+A rate limit's `namespaceId` is a positive integer of your choosing that
+no other Worker on the account uses: two Workers with the same id share
+one counter, and Cloudflare offers no way to list the ids in use, so pick
+numbers unlikely to clash, such as two random six-digit ones (not the
+example's). The tokens are never in the
+settings file.
+
+Without a `domain`, everything works but the read cache: the Cache API
+stores nothing on workers.dev, so every read goes to a shard. Whether a
+service-binding caller such as ore gets cache hits on a deployment without
+a custom domain has not been checked.
 
 After the first deploy:
 
@@ -85,16 +137,24 @@ After the first deploy:
    `API_TOKEN` for yourself.
 2. Put Cloudflare Access in front of `/admin` if you can.
 3. Read the [runbook](runbook.md), at least "Daily checks", "Tokens" and
-   "Backup and restore".
+   "Backup and restore". Its commands use this repository's production
+   names: replace `stratadb-production` and `db.wonbyte.dev` with your
+   `worker` and `domain`, and the dataset with your `metricsDataset`
+   (`node scripts/latency-check.mjs --deployment=mydb` reads it from your
+   settings).
 
 ## Deploying
 
 The rest of this page describes the repository's own deployment.
 
-There is one deployed environment, `production`: the Worker
-`stratadb-production`, with its own Durable Object data, KV namespaces and
-R2 bucket. (The top level of `wrangler.jsonc` is only for local development
-and tests.)
+There is one deployment, `production` (`deploy/production.json`): the
+Worker `stratadb-production` on the custom domain `db.wonbyte.dev`, with its
+own Durable Object data, KV namespaces (pinned by id) and R2 bucket. The
+top level of `wrangler.jsonc` is only for local development and tests;
+`deploy/loadtest.json` is the load test's throwaway deployment.
+`npm run check` proves that both deploy exactly what the `env` block of
+`wrangler.jsonc` deployed before the settings files replaced it
+(`scripts/deploy-config.test.mjs`).
 
 The repository lives on ore (<https://git.wonbyte.dev/wonbyte/stratadb>),
 and its pipeline is `.ore/ci.json`. Every push runs:
@@ -158,11 +218,11 @@ The deploy uploads both tokens to the Worker, so the ore CI secrets are
 the single source of truth. Changing one cuts off every client
 that still uses the old value, so rotate without downtime:
 
-1. `wrangler secret put API_TOKEN_NEXT --env production` with the new value;
+1. `wrangler secret put API_TOKEN_NEXT --name stratadb-production` with the new value;
    both are now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
 2. Move every client (ore's `STRATADB_TOKEN`, say) to the new value.
 3. Set the new value as the `API_TOKEN` CI secret, start a new CI run of
-   `main`, then `wrangler secret delete API_TOKEN_NEXT --env production`.
+   `main`, then `wrangler secret delete API_TOKEN_NEXT --name stratadb-production`.
 
 The deploy refuses to run if either token is missing or if they are the
 same.

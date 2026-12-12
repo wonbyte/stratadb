@@ -111,8 +111,8 @@ look at the logs.
 
 ## Logs
 
-Every log line is one JSON object (Workers Logs, or `npx wrangler tail --env
-production`). Useful fields:
+Every log line is one JSON object (Workers Logs, or `npx wrangler tail
+stratadb-production`). Useful fields:
 
 | Field                                    | Meaning                                              |
 | ---------------------------------------- | ---------------------------------------------------- |
@@ -225,8 +225,8 @@ is the last check.
   rollback (and the moment of a deploy) mixes versions. Never edit a
   migration that has been deployed; add a new one.
 - **Rolling back code** that did not change `exports`: start a CI run
-  of the previous commit on `main`, or `npx wrangler rollback --env
-production`. Data written by the newer code stays; that is what
+  of the previous commit on `main`, or `npx wrangler rollback --name
+stratadb-production`. Data written by the newer code stays; that is what
   expand-then-contract is for.
 
 ### Tokens
@@ -240,7 +240,7 @@ uploads with the code:
 
 They must differ; the deploy refuses identical values. To rotate one
 without cutting clients off, first add the new value as `API_TOKEN_NEXT`
-(or `ADMIN_TOKEN_NEXT`) with `wrangler secret put ... --env production`, so
+(or `ADMIN_TOKEN_NEXT`) with `wrangler secret put ... --name stratadb-production`, so
 that both are accepted; move every client (ore's `STRATADB_TOKEN`) to it;
 then change the CI secret, start a new CI run of `main`, and
 delete the `_NEXT` secret.

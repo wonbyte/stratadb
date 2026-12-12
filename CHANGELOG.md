@@ -9,6 +9,16 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- Deployments are described by settings files, `deploy/<name>.json`
+  (Worker name, optional custom domain, bucket and dataset names, optional
+  KV namespace ids, rate limits), instead of `env` entries in
+  `wrangler.jsonc`, which now holds no account's values.
+  `scripts/deploy.sh <name>` generates the Wrangler configuration from it
+  (`scripts/deploy-config.mjs`). Production and the load test deploy
+  exactly what they did before, which `npm run check` proves against the
+  old `env` block. `docs/deploying.md` has the steps for another account,
+  starting from `deploy/example.json`.
+
 - Slot moves are fenced against late calls. A call that a crashed or
   evicted Directory step left in flight could land after the calls of the
   steps that followed, and: leave an aborted move's target importing for

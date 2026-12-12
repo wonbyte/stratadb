@@ -317,7 +317,7 @@ without a deploy, take snapshots, and restore a shard or the whole
 cluster to a point in time. The [runbook](docs/runbook.md) walks through
 each of these, plus alerts and incident playbooks. To deploy your own
 copy on your own Cloudflare account, follow
-[Deploy your own](docs/deploying.md#deploy-your-own): about ten minutes,
+[Deploy to your own account](docs/deploying.md#deploy-to-your-own-account): about ten minutes,
 five commands.
 
 ## How it works, in one minute

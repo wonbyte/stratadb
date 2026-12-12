@@ -10,7 +10,7 @@
 // this waits that minute out.
 //
 // The prefix names the deployment, and must be one of THROWAWAY: the
-// load test's ("loadtest" environment in wrangler.jsonc) or the deploy
+// load test's (deploy/loadtest.json) or the deploy
 // guide check's. It only ever touches resources whose names start with it;
 // production's are named stratadb-production* and cannot match.
 

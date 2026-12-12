@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
-# Deploys one environment and sets its secrets in the same step.
+# Deploys one deployment and sets its secrets in the same step.
 #
-# Usage: scripts/deploy.sh <environment>   (an entry under "env" in wrangler.jsonc)
+# Usage: scripts/deploy.sh <name>   (the settings file deploy/<name>.json)
+#
+# The Wrangler configuration is generated from wrangler.jsonc and the
+# settings file (scripts/deploy-config.mjs) and deployed with `-c` and
+# `--env <name>`.
 #
 # Required environment variables:
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   read by Wrangler
 #   API_TOKEN                                     the bearer token clients of
-#                                                 this environment must send
+#                                                 this deployment must send
 #   ADMIN_TOKEN                                   the bearer token for the
 #                                                 operator routes (/admin)
 #
 # Why the secrets travel with the deploy: `wrangler deploy --secrets-file`
-# uploads them together with the code, so a brand-new environment is never
-# live without its tokens, and the values in the GitHub environment are the
+# uploads them together with the code, so a brand-new deployment is never
+# live without its tokens, and the values in the CI secrets are the
 # single source of truth.
 set -euo pipefail
 
-environment="${1:?usage: scripts/deploy.sh <environment>}"
+name="${1:?usage: scripts/deploy.sh <name>}"
 
 for secret in API_TOKEN ADMIN_TOKEN; do
   if [ -z "${!secret:-}" ]; then
-    echo "deploy: the ${secret} secret is not set for the '${environment}' GitHub environment" >&2
+    echo "deploy: the ${secret} secret is not set for the '${name}' deployment" >&2
     exit 2
   fi
 done
@@ -48,4 +52,5 @@ SECRETS_FILE="${secrets_file}" node -e '
 
 # Always `wrangler deploy`: the configuration declares Durable Object classes
 # in `exports`, which `wrangler versions upload` and gradual rollouts reject.
-npx wrangler deploy --env "${environment}" --secrets-file "${secrets_file}"
+config="$(node scripts/deploy-config.mjs "${name}")"
+npx wrangler deploy -c "${config}" --env "${name}" --secrets-file "${secrets_file}"
