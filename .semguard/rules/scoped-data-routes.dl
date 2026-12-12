@@ -1,0 +1,79 @@
+% A data route checks the token's scope before it reaches a shard.
+%
+% A per-client token may hold a scope: key prefixes and a ledger level
+% (src/clients.ts). The data routes (src/routes-kv.ts, routes-batch.ts,
+% routes-transactions.ts, routes-ledger.ts) check it with `requireKeys`,
+% `requirePrefix` or `requireLedger` (src/scope.ts) before any shard,
+% coordinator, read cache or R2 object is reached, so a refused request
+% changes nothing and reveals nothing (THREAT-MODEL.md, I5, I7, I9).
+% Followed from each route handler (`handle*`) through the functions of
+% those modules that it calls or hands on (`{ POST: postTransfer }`): a
+% function that calls a scope check covers what it calls or hands on
+% after that line, and what it reaches that way. A call to a shard
+% (`callOwner`, `callSharedOwner`, `groupByOwner`, `coordinatorFor`, a
+% stub's `getByName`), to the read cache (`readThroughCache`) or to an R2
+% object (`readBlob`, `uploadBlob`) that no check covers is a finding.
+% Which keys a check names is for review and the tests to judge: the rule
+% sees that one runs first. CONTRIBUTING.md, "Security rules".
+
+data_route_file(File) :-
+  ts:file(File),
+  matchesRegex(File, "^src/routes-(kv|batch|transactions|ledger)\.ts$").
+
+scope_check("src/scope.ts#requireKeys").
+scope_check("src/scope.ts#requirePrefix").
+scope_check("src/scope.ts#requireLedger").
+
+sink("src/router.ts#callOwner").
+sink("src/router.ts#callSharedOwner").
+sink("src/router.ts#groupByOwner").
+sink("src/coordinator.ts#coordinatorFor").
+sink("src/read-cache.ts#readThroughCache").
+sink("src/large-values.ts#readBlob").
+sink("src/large-values.ts#uploadBlob").
+
+% The first line of a function that checks the scope.
+checked_at(F, min(Line)) :-
+  ref(F, Check, call, File, Line),
+  data_route_file(File),
+  scope_check(Check).
+covered(F, Line) :-
+  ref(F, _, _, _, Line), checked_at(F, At), At < Line.
+covered(F, Line) :-
+  top(W, F), ts:expr(_, W, call, _, _, Line), checked_at(F, At), At < Line.
+
+% A function of a data route module, its closures' calls counted as its.
+route_function(F) :-
+  symbol(F, function, _),
+  defined_at(F, File, _),
+  data_route_file(File).
+
+reaches(F, G, Line) :-
+  route_function(F),
+  ref(F, G, Kind, _, Line),
+  matchesRegex(Kind, "^(call|value)$"),
+  route_function(G).
+
+% Reached from a handler with no scope check on the way.
+exposed(F) :-
+  route_function(F),
+  ts:binding(F, _, function, Name, _, _),
+  matchesRegex(Name, "^handle[A-Z]\w*$").
+exposed(G) :- exposed(F), reaches(F, G, Line), !covered(F, Line).
+
+found(File, Line, Sink) :-
+  exposed(F),
+  ref(F, Sink, call, File, Line),
+  sink(Sink),
+  !covered(F, Line).
+
+% A Durable Object stub fetched by name: `env.SHARD.getByName(...)`.
+top(F, F) :- route_function(F).
+top(C, F) :- top(P, F), ts:function(C, P, _, _, _).
+found(File, Line, "getByName") :-
+  exposed(F),
+  top(W, F),
+  ts:expr(_, W, call, getByName, File, Line),
+  !covered(F, Line).
+
+found(File, Line, What)

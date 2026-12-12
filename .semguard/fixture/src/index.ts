@@ -1,9 +1,14 @@
 // Examples for .semguard/rules/authenticated-routes.dl: a function named
 // bad... is caught, one named good... is not.
 
+import { handleAdmin } from "./routes-admin";
 import { handleKv } from "./routes-kv";
 
-declare function requireBearerToken(r: Request): Promise<string>;
+declare function requireBearerToken(
+  r: Request,
+  scope: "api" | "admin",
+): Promise<string>;
+const ADMIN_PREFIX = "/admin/";
 declare function enforceRateLimit(r: Request): Promise<void>;
 declare function dispatch(r: Request, h: object): Response;
 
@@ -12,20 +17,60 @@ export async function goodRoute(request: Request, path: string) {
     return dispatch(request, { GET: () => new Response("ok") });
   }
   await enforceRateLimit(request);
-  await requireBearerToken(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
   if (path === "/") return dispatch(request, {});
   return handleKv(request, path);
 }
 export async function badLate(request: Request, path: string) {
   if (path.startsWith("/kv/")) return handleKv(request, path);
   await enforceRateLimit(request);
-  await requireBearerToken(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
   return null;
 }
 export function badOpen(request: Request, path: string) {
   return handleKv(request, path);
 }
 export async function badUnthrottled(request: Request, path: string) {
-  await requireBearerToken(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
   return handleKv(request, path);
+}
+// Examples for .semguard/rules/admin-token-routes.dl.
+export async function goodAdmin(request: Request, path: string) {
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  if (path.startsWith(ADMIN_PREFIX)) {
+    return handleAdmin(request, path.split("/"));
+  }
+  return null;
+}
+export async function badAdminScope(request: Request, path: string) {
+  await enforceRateLimit(request);
+  await requireBearerToken(request, "api");
+  if (path.startsWith(ADMIN_PREFIX)) {
+    return handleAdmin(request, path.split("/"));
+  }
+  return null;
+}
+export async function badAdminBranch(request: Request, path: string) {
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  if (path.startsWith("/admin")) {
+    return handleAdmin(request, path.split("/"));
+  }
+  return null;
 }

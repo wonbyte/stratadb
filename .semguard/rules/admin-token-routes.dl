@@ -1,0 +1,129 @@
+% /admin needs the admin token, and no data token opens it.
+%
+% `route` (src/index.ts) asks `requireBearerToken` for the token of the
+% path's kind: `path.startsWith(ADMIN_PREFIX) ? "admin" : "api"`, and hands
+% a request to the admin routes only under `if (path.startsWith(
+% ADMIN_PREFIX))`, the same test, so what reaches them was checked against
+% `ADMIN_TOKEN` (THREAT-MODEL.md, I2, I11, W3). In src/auth.ts the
+% secrets are read in one place each: `ADMIN_TOKEN` and its `_NEXT` only
+% in the branch of `scope === "admin"`, `API_TOKEN` and its `_NEXT` only
+% in the other, and a per-client token (`clientOfToken`) is looked up only
+% for `scope === "api"`; no other module reads a token secret. The data
+% route modules (src/routes-kv.ts, routes-batch.ts,
+% routes-transactions.ts, routes-ledger.ts) reach no operator action: not
+% the admin route modules, not the restore, audit, client and
+% configuration functions, and not the Directory's or a shard's operator
+% methods. CONTRIBUTING.md, "Security rules".
+
+% `<x>.startsWith(ADMIN_PREFIX)`.
+admin_test(E) :-
+  ts:expr(E, _, call, startsWith, _, _),
+  ts:argument(E, 0, A),
+  ts:expr(A, _, name, "ADMIN_PREFIX", _, _).
+
+% `<admin test> ? "admin" : "api"`.
+scope_choice(C) :-
+  ts:expr(C, _, conditional, _, _, _),
+  ts:operand(C, 0, T), admin_test(T),
+  ts:operand(C, 1, Yes), ts:expr(Yes, _, string, "admin", _, _),
+  ts:operand(C, 2, No), ts:expr(No, _, string, "api", _, _).
+chooses_scope(Call) :- ts:argument(Call, _, C), scope_choice(C).
+
+found(File, Line, "requireBearerToken") :-
+  ts:expr(Call, _, call, requireBearerToken, File, Line),
+  startsWith(File, "src/"),
+  File != "src/auth.ts",
+  !chooses_scope(Call).
+
+% The lines of an `if` whose condition is the admin test.
+admin_branch(W, From, To) :-
+  ts:statement(S, _, "if", _, From),
+  ts:statement_node(S, Id),
+  ts:node(Id, _, From, To, _),
+  ts:expr(T, W, call, startsWith, _, From),
+  admin_test(T).
+in_admin_branch(W, Line) :-
+  ts:expr(_, W, call, _, "src/index.ts", Line),
+  admin_branch(W, From, To), From <= Line, Line <= To.
+
+admin_module(File) :-
+  ts:file(File),
+  matchesRegex(File, "^src/routes-(admin|backup)\.ts$").
+
+% A call of an admin route handler from outside the admin route modules:
+% only `route`, in the admin branch.
+found(File, Line, Target) :-
+  ts:expr(Call, W, call, _, File, Line),
+  startsWith(File, "src/"),
+  !admin_module(File),
+  ts:operand(Call, 0, Callee),
+  ts:names(Callee, Target),
+  matchesRegex(Target, "^src/routes-(admin|backup)\.ts#handle"),
+  !in_admin_branch(W, Line).
+
+% Token secrets: read only in src/auth.ts, each in its own branch.
+secret(N) :-
+  ts:expr(_, _, member, N, _, _),
+  matchesRegex(N, "^(API|ADMIN)_TOKEN(_NEXT)?$").
+
+scope_test(C, Scope) :-
+  ts:expr(C, _, conditional, _, _, _),
+  ts:operand(C, 0, T),
+  ts:expr(T, _, binary, "===", _, _),
+  ts:operand(T, _, S),
+  ts:expr(S, _, string, Scope, _, _),
+  matchesRegex(Scope, "^(admin|api)$").
+% The syntax nodes in operand I of a conditional.
+in_branch(C, I, Id) :- scope_test(C, _), ts:operand(C, I, B), I > 0, ts:expr_node(B, Id).
+in_branch(C, I, Id) :- in_branch(C, I, P), ts:parent(Id, P).
+% Under `scope === Scope ? <here> : ...` or `scope === other ? ... : <here>`.
+under(E, "admin") :- ts:expr_node(E, Id), scope_test(C, "admin"), in_branch(C, 1, Id).
+under(E, "admin") :- ts:expr_node(E, Id), scope_test(C, "api"), in_branch(C, 2, Id).
+under(E, "api") :- ts:expr_node(E, Id), scope_test(C, "api"), in_branch(C, 1, Id).
+under(E, "api") :- ts:expr_node(E, Id), scope_test(C, "admin"), in_branch(C, 2, Id).
+
+found(File, Line, Name) :-
+  ts:expr(_, _, member, Name, File, Line),
+  secret(Name),
+  startsWith(File, "src/"),
+  File != "src/auth.ts".
+found(File, Line, Name) :-
+  ts:expr(E, _, member, Name, File, Line),
+  File = "src/auth.ts",
+  matchesRegex(Name, "^ADMIN_TOKEN(_NEXT)?$"),
+  !under(E, "admin").
+found(File, Line, Name) :-
+  ts:expr(E, _, member, Name, File, Line),
+  File = "src/auth.ts",
+  matchesRegex(Name, "^API_TOKEN(_NEXT)?$"),
+  !under(E, "api").
+found(File, Line, "clientOfToken") :-
+  ts:expr(E, _, call, clientOfToken, File, Line),
+  File = "src/auth.ts",
+  !under(E, "api").
+
+% What a data route module must not reach.
+data_route_file(File) :-
+  ts:file(File),
+  matchesRegex(File, "^src/routes-(kv|batch|transactions|ledger)\.ts$").
+operator_function(T) :-
+  ref(_, T, _, _, _),
+  matchesRegex(T, "^src/(routes-admin|routes-backup|cluster-restore|restore-keys|audit|promotion)\.ts#").
+operator_function(T) :-
+  ref(_, T, _, _, _),
+  matchesRegex(T, "^src/(clients\.ts#(createClient|deleteClient|listClients)|config\.ts#(saveConfig|validateConfig))$").
+operator_method(M) :-
+  ts:expr(_, _, call, M, _, _),
+  matchesRegex(M, "^(rebalance|abortMoves|assignSlots|stepMoves|promote|promoteCluster|promoteCopy|fenceForPromotion|purgeAfterPromotion|sweepOrphans|trashOrphans|restoreFrom|advanceRestore|discardCopy|takeSnapshot|flushLog|trimRestoredCopy|settleRestoredHolds|settleRestoredKvParts|beginSlotExport|beginSlotImport|beginSlotTracking|importSlotPage|activateSlot|releaseSlot|abortSlotExport|abortSlotImport)$").
+
+found(File, Line, Target) :-
+  ref(_, Target, Kind, File, Line),
+  data_route_file(File),
+  matchesRegex(Kind, "^(call|value|use)$"),
+  operator_function(Target).
+found(File, Line, Method) :-
+  ts:expr(_, _, call, Method, File, Line),
+  data_route_file(File),
+  operator_method(Method).
+
+found(File, Line, What)
