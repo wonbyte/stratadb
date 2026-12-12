@@ -1,0 +1,298 @@
+// A cluster-wide consistent restore of cross-shard transfers
+// (src/cluster-restore.ts restoreCluster: closeCut, then settling the
+// restored holds; the transfers' two-phase commit in src/coordinator.ts).
+//
+// Live, each transfer prepares a hold on each of its two shards (or a
+// shard refuses), the coordinator decides, and each shard then turns its
+// hold into a committed leg, or releases it, in its own time. Each shard
+// logs what it does. A cluster restore rebuilds each shard into a copy as
+// of a time by its own clock, so the copies stop at unrelated points of
+// their logs: one can show a transfer's leg committed while the other has
+// not even prepared it. closeCut then advances a copy, along its own log,
+// to just past the earliest row of a side whose other side another copy
+// shows committed, unless the copy holds that side already, and repeats
+// until nothing moves. Settling commits each restored hold whose other
+// side is a committed leg in the other copy, and releases the rest.
+//
+// What must hold: whatever points the copies stop at (any clock skew
+// within MAX_CLOCK_SKEW_MS, so every row closeCut looks for is in reach),
+// the copies end with no hold, and every transfer has both legs or none:
+// money is neither created nor lost, so the audit passes and the copies
+// can be promoted.
+//
+// With three shards, advancing one copy can bring in a committed leg of
+// another transfer whose other side is missing from a third copy: closing
+// takes more than one round.
+//
+// Abstracted away: accounts and amounts (each transfer debits one shard
+// and credits another; settling also checks the counterparty and the
+// amount match), attempts (transfer.spock), multi-slot key-value parts
+// (settled the same way, by a commit record in any copy), slots that were
+// moving at the cut (the trim step), and a skew beyond the bound (the
+// audit then refuses the copies).
+
+type Shard;
+
+type Txn;
+
+// The two shards of each transfer.
+const FROM: Map<Txn, Shard>;
+const TO: Map<Txn, Shard>;
+// The fixes: advance copies to close the cut, as many rounds as it takes
+// (MAX_CLOSURE_ROUNDS), and settle a hold by its other side instead of
+// releasing every hold.
+const CLOSE_CUT: Bool;
+const ROUNDS: Int;
+const SETTLE_BY_OTHER_SIDE: Bool;
+
+type Event =
+    | Hold(Txn)
+    | Leg(Txn)
+    | Release(Txn)
+
+type Phase =
+    | Preparing
+    | Committing
+    | Aborting
+
+// What a copy ends with for one transfer.
+type Side =
+    | Nothing
+    | Held
+    | Applied
+
+struct State {
+    logs: Map<Shard, Seq<Event>>,
+    phase: Map<Txn, Phase>,
+    // Shards that prepared (hold logged), refused, and finished.
+    yes: Map<Txn, Set<Shard>>,
+    no: Map<Txn, Set<Shard>>,
+    done: Map<Txn, Set<Shard>>,
+    // The copies after a restore: each transfer's side in each.
+    restored: Option<Map<(Txn, Shard), Side>>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            logs: {s -> [] for s: Shard},
+            phase: {t -> Preparing for t: Txn},
+            yes: {t -> {} for t: Txn},
+            no: {t -> {} for t: Txn},
+            done: {t -> {} for t: Txn},
+            restored: None,
+        }
+    }
+
+    fn log(self, s: Shard, e: Event) -> Map<Shard, Seq<Event>> {
+        self.logs.update(s, self.logs[s].push(e))
+    }
+
+    // ---- The transfers, live ------------------------------------------------
+
+    fn parties(t: Txn) -> Set<Shard> {
+        {FROM[t], TO[t]}
+    }
+
+    fn counterpart(t: Txn, s: Shard) -> Shard {
+        if s == FROM[t] { TO[t] } else { FROM[t] }
+    }
+
+    action prepare(self, t: Txn, s: Shard) -> State {
+        require self.phase[t] == Preparing;
+        require s in State::parties(t);
+        require !(s in self.yes[t]) && !(s in self.no[t]);
+        any {
+            Self {
+                ..self,
+                logs: self.log(s, Hold(t)),
+                yes: self.yes.update(t, self.yes[t] | {s}),
+            },
+            Self {
+                ..self,
+                no: self.no.update(t, self.no[t] | {s}),
+            },
+        }
+    }
+
+    action decide(self, t: Txn) -> State {
+        require self.phase[t] == Preparing;
+        if self.yes[t] == State::parties(t) {
+            any {
+                Self {
+                    ..self,
+                    phase: self.phase.update(t, Committing),
+                },
+                // Given up: a reply was lost.
+                Self {
+                    ..self,
+                    phase: self.phase.update(t, Aborting),
+                },
+            }
+        } else {
+            Self {
+                ..self,
+                phase: self.phase.update(t, Aborting),
+            }
+        }
+    }
+
+    action finish(self, t: Txn, s: Shard) -> State {
+        require !(s in self.done[t]);
+        require s in self.yes[t];
+        require self.phase[t] != Preparing;
+        let e = if self.phase[t] == Committing { Leg(t) } else { Release(t) };
+        Self {
+            ..self,
+            logs: self.log(s, e),
+            done: self.done.update(t, self.done[t] | {s}),
+        }
+    }
+
+    // ---- The restore --------------------------------------------------------
+
+    // A copy of `s` stopped after `cut` records: its side of `t`.
+    fn side(self, s: Shard, cut: Int, t: Txn) -> Side {
+        self.side_upto(s, cut, t, 0, Nothing)
+    }
+
+    fn side_upto(self, s: Shard, cut: Int, t: Txn, i: Int, acc: Side) -> Side {
+        if i >= cut {
+            acc
+        } else {
+            let next = match self.logs[s][i] {
+                Hold(u) => if u == t { Held } else { acc },
+                Leg(u) => if u == t { Applied } else { acc },
+                Release(u) => if u == t { Nothing } else { acc },
+            };
+            self.side_upto(s, cut, t, i + 1, next)
+        }
+    }
+
+    // Whether the copy of the other shard of `t` shows it committed.
+    fn committed_elsewhere(self, cuts: Map<Shard, Int>, t: Txn, s: Shard) -> Bool {
+        let o = State::counterpart(t, s);
+        self.side(o, cuts[o], t) == Applied
+    }
+
+    // Where closeCut moves copy `s`: just past the earliest row, after its
+    // cut, of a side whose other side the other copy shows committed and
+    // that the copy does not hold yet.
+    fn target(self, cuts: Map<Shard, Int>, s: Shard) -> Int {
+        let wanted = {
+            i + 1 for i in 0..self.logs[s].len() if i >= cuts[s]
+            && (
+                match self.logs[s][i] {
+                    Hold(t) => self.committed_elsewhere(cuts, t, s)
+                    && self.side(s, cuts[s], t) == Nothing,
+                    Leg(t) => self.committed_elsewhere(cuts, t, s)
+                    && self.side(s, cuts[s], t) == Nothing,
+                    Release(_) => false,
+                }
+            )
+        };
+        if wanted.len() == 0 { cuts[s] } else { wanted.min() }
+    }
+
+    fn close(self, cuts: Map<Shard, Int>, rounds: Int) -> Map<Shard, Int> {
+        let moved = {s -> self.target(cuts, s) for s: Shard};
+        if moved == cuts || rounds == 0 { cuts } else { self.close(moved, rounds - 1) }
+    }
+
+    fn settle(self, cuts: Map<Shard, Int>) -> Map<(Txn, Shard), Side> {
+        {
+            (t, s) -> (
+                match self.side(s, cuts[s], t) {
+                    Held => if SETTLE_BY_OTHER_SIDE && self.committed_elsewhere(cuts, t, s) {
+                        Applied
+                    } else {
+                        Nothing
+                    },
+                    other => other,
+                }
+            ) for t: Txn,
+            s: Shard
+        }
+    }
+
+    // Each copy stops at any point of its log.
+    action restore(self) -> State {
+        require self.restored == None;
+        let shards = {s -> 0 for s: Shard}.keys();
+        let cuts = one_of(
+            {
+                m for m in maps(shards, 0..=4) if all s: Shard {
+                    m[s] <= self.logs[s].len()
+                }
+            }
+        );
+        let closed = if CLOSE_CUT { self.close(cuts, ROUNDS) } else { cuts };
+        Self {
+            ..self,
+            restored: Some(self.settle(closed)),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.restore(),
+            any t: Txn {
+                self.decide(t)
+            },
+            any t: Txn,
+            s: Shard { self.prepare(t, s), self.finish(t, s) },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn copies_consistent(self) -> Bool {
+        match self.restored {
+            None => true,
+            Some(m) => all t: Txn {
+                m[(t, FROM[t])] != Held && m[(t, TO[t])] != Held && m[(t, FROM[t])] == m[(t, TO[t])]
+            },
+        }
+    }
+}
+
+// Two transfers over three shards: t1 between a and b, t2 between a and c.
+model fixed {
+    type Shard = {a, b, c};
+    type Txn = {t1, t2};
+    const FROM = {t1 -> a, t2 -> a};
+    const TO = {t1 -> b, t2 -> c};
+    const CLOSE_CUT = true;
+    const ROUNDS = 8;
+    const SETTLE_BY_OTHER_SIDE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::copies_consistent];
+    deadlock = false;
+}
+
+// Restoring each shard to the time alone: one copy stops before it
+// prepared a transfer that the other copy shows committed; the credit is
+// there, the debit is not, and money is created.
+model no_close {
+    ..fixed;
+    const CLOSE_CUT = false;
+    expect = invariant(State::copies_consistent);
+}
+
+// One round of closing: advancing a past its hold of t2 (c shows t2
+// committed) brings in a's committed leg of t1, which b's copy stopped
+// before preparing; a second round would advance b.
+model one_round {
+    ..fixed;
+    const ROUNDS = 1;
+    expect = invariant(State::copies_consistent);
+}
+
+// Releasing every restored hold: a transfer committed on one copy and only
+// held on the other loses its second leg.
+model release_all {
+    ..fixed;
+    const SETTLE_BY_OTHER_SIDE = false;
+    expect = invariant(State::copies_consistent);
+}
