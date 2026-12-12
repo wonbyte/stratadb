@@ -35,21 +35,27 @@ checks the code against rules over its syntax, and a rule that denies
 fails the check. stratadb's own rules, one per security invariant, are
 in `.semguard/rules`:
 
-| Rule                           | Holds that                                                                                                                                       |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `authenticated-routes`         | `route` calls `requireBearerToken` and `enforceRateLimit` before any handler or `dispatch`, but for /health; only routing code calls a `handle*` |
-| `validated-path-params`        | A route handler passes a path value (a key, a segment, a shard name) to nothing before a `validate*` call on it                                  |
-| `constant-time-secret-compare` | Tokens, secrets and token hashes are never compared with `===`; `timingSafeEqual` does it (`secretsMatch`, `clientOfToken`)                      |
-| `no-logged-secrets`            | No `log` or `console.*` call names a token, secret, hash, authorization header, client address, key, stored value or URL                         |
-| `kv-writers`                   | Only `src/clients.ts` and `src/config.ts` write the CONFIG namespace (client token hashes, runtime config); only the Directory writes SHARD_MAP  |
-| `worker-holds-no-storage`      | The request path's modules (`index`, `http`, `auth`, `scope`, `routes-*`) never touch a Durable Object's `storage` or `sql`                      |
+| Rule                           | Holds that                                                                                                                                                                           |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `authenticated-routes`         | `route` calls `requireBearerToken` and `enforceRateLimit` before any handler or `dispatch`, but for /health; only routing code calls a `handle*`                                     |
+| `validated-path-params`        | A route handler passes a path value (a key, a segment, a shard name) to nothing before a `validate*` call on it                                                                      |
+| `constant-time-secret-compare` | Tokens, secrets and token hashes are never compared with `===`; `timingSafeEqual` does it (`secretsMatch`, `clientOfToken`)                                                          |
+| `no-logged-secrets`            | No `log` or `console.*` call names a token, secret, hash, authorization header, client address, key, stored value or URL                                                             |
+| `kv-writers`                   | Only `src/clients.ts` and `src/config.ts` write the CONFIG namespace (client token hashes, runtime config); only the Directory writes SHARD_MAP                                      |
+| `worker-holds-no-storage`      | The request path's modules (`index`, `http`, `auth`, `scope`, `routes-*`) never touch a Durable Object's `storage` or `sql`                                                          |
+| `scoped-data-routes`           | From every data route handler, no shard, coordinator, read cache or R2 object is reached before `requireKeys`, `requirePrefix` or `requireLedger`                                    |
+| `admin-token-routes`           | `route` asks for the admin token by `ADMIN_PREFIX` and hands only that branch to the admin routes; each token secret is read in its own branch; data routes reach no operator action |
+| `r2-writers`                   | Only `backup.ts`, `large-values.ts` and `shard.ts` put or delete objects in the bucket; the orphan sweep deletes nothing                                                             |
+| `no-outbound-requests`         | Nothing in `src/` calls `fetch`, opens a socket or a WebSocket                                                                                                                       |
+| `no-cors-headers`              | No string in `src/` names an `Access-Control-*` header                                                                                                                               |
 
 Each rule's comment says what it accepts. A justified exception is
 written where it is made, with its reason:
 `// semguard: -validated-path-params -- <reason>` on the line before
 (`semguard-file:` for a whole file). `.semguard/fixture` holds a caught
 and an allowed example of each rule, and `scripts/semguard-fixture.mjs`
-(run by the same step) fails if what the rules find there changes; after
+(run by the same step) fails if what the rules find there changes, or if
+a rule catches none of them; after
 changing a rule on purpose, `SEMGUARD=$(scripts/tool.sh semguard) node
 scripts/semguard-fixture.mjs --update` rewrites `expected.txt`.
 
