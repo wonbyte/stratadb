@@ -1,0 +1,23 @@
+% The Worker and its Durable Objects make no outbound network requests.
+%
+% stratadb talks to its Durable Objects over RPC and to KV, R2 and the
+% Cache API through their bindings; it never needs to reach a URL. A
+% `fetch(...)` (global, `globalThis.fetch` or a stub's), a socket from
+% `cloudflare:sockets` or a WebSocket opened from src/ would be a way to
+% make the service send requests where a caller says (server-side request
+% forgery) or carry data out of it, so there is none. If one is ever
+% needed, it goes to a fixed host from configuration, and this rule says
+% which. CONTRIBUTING.md, "Security rules".
+
+found(File, Line, "fetch") :-
+  ts:expr(_, _, call, fetch, File, Line),
+  startsWith(File, "src/").
+found(File, Line, "WebSocket") :-
+  ts:expr(_, _, new, "WebSocket", File, Line),
+  startsWith(File, "src/").
+found(File, Line, Module) :-
+  ts:import(File, _, Module, _, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Module, "^(cloudflare:sockets|node:(http|https|net|tls|dgram))$").
+
+found(File, Line, What)

@@ -2,10 +2,12 @@
 // they are for: runs them over .semguard/fixture, whose files hold a
 // violating and an allowed example of each, and compares the findings
 // with .semguard/fixture/expected.txt. Run with --update to rewrite it.
+// Every rule must catch at least one example, so that a rule cannot pass
+// by matching nothing.
 // scripts/semguard.sh runs it, with SEMGUARD naming the binary.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const root = ".semguard/fixture";
 const expectedPath = `${root}/expected.txt`;
@@ -32,6 +34,18 @@ const found = [
   ),
 ].sort();
 const text = `${found.join("\n")}\n`;
+
+const caught = new Set(found.map((line) => line.split(" ")[1]));
+const idle = readdirSync(".semguard/rules")
+  .filter((name) => name.endsWith(".dl"))
+  .map((name) => name.slice(0, -".dl".length))
+  .filter((rule) => !caught.has(rule));
+if (idle.length > 0) {
+  console.error(
+    `semguard fixture: no example in ${root} is caught by ${idle.join(", ")}; add one`,
+  );
+  process.exit(1);
+}
 
 if (process.argv.includes("--update")) {
   writeFileSync(expectedPath, text);

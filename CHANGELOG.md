@@ -9,6 +9,26 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- Development only: five more security rules in `.semguard/rules`.
+  `scoped-data-routes`: no data route reaches a shard, a coordinator, the
+  read cache or an R2 object before its token's scope is checked.
+  `admin-token-routes`: `/admin` is checked against the admin token and
+  only that branch reaches the admin routes, each token secret is read in
+  its own branch of `src/auth.ts`, and no data route reaches an operator
+  action. `r2-writers`: only `backup.ts`, `large-values.ts` and `shard.ts`
+  write or delete objects in the bucket (the orphan sweep deletes
+  nothing). `no-outbound-requests` and `no-cors-headers`: no `fetch`,
+  socket or WebSocket, and no `Access-Control-*` header, anywhere in
+  `src/`. The fixture check now fails when a rule catches none of its
+  examples.
+- Development only: three more spock models. `specs/backup-restore.spock`
+  (log shipping, fuzzy snapshots, pruning, a restore by LSN: exact when it
+  succeeds, and always possible inside the retention window),
+  `specs/cluster-restore.spock` (copies cut at unrelated points, closeCut
+  and settling over three shards: every transfer whole, no hold left) and
+  `specs/promotion.spock` (no version issued twice, one owner), each beside
+  models of the bugs they rule out.
+
 - Deployments are described by settings files, `deploy/<name>.json`
   (Worker name, optional custom domain, bucket and dataset names, optional
   KV namespace ids, rate limits), instead of `env` entries in

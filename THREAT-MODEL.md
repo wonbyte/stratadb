@@ -91,7 +91,9 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
     its client, and a service-binding call against its caller name.
     Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes`.
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
-    token; neither opens the other. Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`.
+    token; neither opens the other. Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
+    `route`; checked by semguard `admin-token-routes` (the token is chosen by `ADMIN_PREFIX`, only that branch
+    reaches the admin routes, each secret and the client-token lookup sit in their own scope's branch).
   - I3 Token comparison is constant time over SHA-256 digests. Enforced: `src/auth.ts`; checked by semguard
     `constant-time-secret-compare`.
   - I4 Client tokens are stored only as hashes; a revoked client is refused once cached records expire
@@ -106,7 +108,9 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - input: key (path), prefix and paging parameters, `If-Match`/`If-None-Match`, TTL, idempotency key, body
 - invariants:
   - I5 Every key named by a request, and every listing prefix, is checked against the token's prefixes
-    before any shard is called. Enforced: `src/scope.ts` `requireKeys`, `requirePrefix`.
+    before any shard is called. Enforced: `src/scope.ts` `requireKeys`, `requirePrefix`; checked by semguard
+    `scoped-data-routes` (a check runs before any shard, coordinator, read cache or R2 call on every path from
+    a data route handler; which keys it names is left to review and tests).
   - I6 Reads at a snapshot, conditional writes and idempotent replays answer only for the same key and
     request. Enforced: `src/kv.ts`.
 - sinks: shard SQL, R2 large-value objects, Cache API entries.
@@ -118,7 +122,7 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - input: read set with versions, write set, snapshot, idempotency key
 - invariants:
   - I7 Every key in `reads` and `writes` is checked against the token's prefixes. Enforced:
-    `src/routes-transactions.ts`, `src/scope.ts`.
+    `src/routes-transactions.ts`, `src/scope.ts`; checked by semguard `scoped-data-routes`.
   - I8 A commit applies all writes or none, only if every read is still at its version. Enforced:
     `src/kv-txn.ts`, `src/coordinator.ts`.
 - sinks: shard SQL across slots.
@@ -131,7 +135,8 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - invariants:
   - I9 Opening a `system` account, or transferring out of one, needs ledger level `system` (both create
     money); other transfers need `write`; reads need `read`. Enforced: `src/scope.ts` `requireLedger`,
-    `src/routes-ledger.ts` `putAccount`, `requireSystemToDebitSystem`.
+    `src/routes-ledger.ts` `putAccount`, `requireSystemToDebitSystem`; checked by semguard `scoped-data-routes`
+    (that a check runs first, not which level it asks for).
   - I10 A user account never goes below zero; a transfer id moves money at most once. Enforced:
     `src/ledger.ts`, `src/coordinator.ts`.
 - sinks: balances and entries in shard SQL.
@@ -145,13 +150,17 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - reached by: P5 (and internally by alarms and the hourly Cron Trigger)
 - input: shard names and suffixes, times, shard counts, config JSON, client names and scopes
 - invariants:
-  - I11 Only `ADMIN_TOKEN` reaches these routes (I2). Live shards refuse restore-delete. Enforced:
-    `src/routes-backup.ts`.
+  - I11 Only `ADMIN_TOKEN` reaches these routes (I2), and no data route reaches an operator action (the
+    admin route modules, restore, audit, client and config functions, the Directory's and shards' operator
+    methods). Live shards refuse restore-delete. Enforced: `src/routes-backup.ts`, `Shard.discardCopy`; checked
+    by semguard `admin-token-routes`.
   - I16 The orphan sweep never trashes an object that a version in a shard of the map refers to, that is
     in a shard's trash, or that is under a day old, and deletes nothing itself: what it trashes waits out
     the 32-day grace period like a collected value. POST /admin/orphan-sweep only runs it sooner; it takes
     no input. Enforced: `src/orphan-sweep.ts`, `src/kv.ts` `blobIdInUse`, `trashOrphans`; modelled in
-    `specs/large-values.spock` and `specs/orphan-sweep.spock`.
+    `specs/large-values.spock` and `specs/orphan-sweep.spock`; that the sweep deletes nothing itself, and
+    that only `src/backup.ts`, `src/large-values.ts` and `src/shard.ts` put or delete R2 objects at all, is
+    checked by semguard `r2-writers`.
   - I17 During and after a slot move, at most one shard accepts writes for the slot, only the shard the
     Directory's map names does, and no acknowledged write is lost, whatever order the Directory's calls
     arrive in: every slot call carries the move's id and a fence, and a shard refuses one older than the
@@ -160,6 +169,19 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
     move's source serves again even when its target is gone for good. Enforced: `src/slots.ts`
     `requireOwned`, `src/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard.ts` (the slot
     calls), `src/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`.
+  - I18 A restore from R2 that succeeds gives exactly the source's state at the LSN it reports, never a
+    state with a missing log taken as nothing to replay, and every point inside the retention window stays
+    restorable: a snapshot is complete only once the log to its end is in R2, a restore replays from the
+    snapshot's start, and pruning keeps the log after the base's start. Enforced: `src/backup.ts`
+    `writeSnapshot`, `restoreFromBackup`, `pruneBackups`; modelled in `specs/backup-restore.spock`.
+  - I19 A cluster restore's copies, whatever points of their logs each stops at within `MAX_CLOCK_SKEW_MS`,
+    end with no hold and every transfer either whole or absent, so the audit passes; otherwise they are not
+    promotable. Enforced: `src/cluster-restore.ts` (`closeCut`, settling, `auditCopies`); modelled in
+    `specs/cluster-restore.spock`.
+  - I20 Promoting a restored copy never issues a version twice for different values (the copy's commit
+    sequences jump past what the fenced source reported in the fence's transaction) and never leaves two
+    shards owning a slot (the source is fenced first). Enforced: `src/promotion.ts`, `Shard.fenceForPromotion`,
+    `promoteCopy`, `src/directory.ts` (`advancePromotion`); modelled in `specs/promotion.spock`.
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
 
 ### S6 TypeScript client
@@ -193,4 +215,7 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
   `no-logged-secrets`.
-- G2 No CORS headers are sent. Enforced: absence in `src/http.ts`.
+- G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
+- G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
+  nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard
+  `no-outbound-requests`.

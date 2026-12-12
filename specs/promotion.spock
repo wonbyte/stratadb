@@ -1,0 +1,221 @@
+// Promoting a restored copy in place of the shard it was restored from
+// (src/promotion.ts fenceSlots, slotSequences, adoptSlots; the steps in
+// src/directory.ts promote; Shard.fenceForPromotion and promoteCopy).
+//
+// A copy is restored from the old shard's backup as of some point; the
+// old shard goes on serving and issuing versions after it. A version is
+// the slot's commit sequence at a write, and it must never name two
+// values: the read cache keeps values by (key, version) for good, and
+// clients hold versions as ETags. The Directory promotes in steps: fence
+// (the old shard releases the slot and, in the same transaction, reports
+// its commit sequence), promote (the copy owns the slot and moves its
+// sequence past the old shard's), commit (the map points at the copy),
+// purge (the old shard deletes the slot's rows). Writes may reach either
+// shard at any time (a stale map), and each shard takes one only while it
+// owns the slot.
+//
+// What must hold:
+// - no version is issued for two different values, by either shard;
+// - at most one shard owns the slot.
+//
+// A cluster promotion (Directory.promoteCluster) runs the same steps over
+// every shard of the map: every source is fenced, and each slot's highest
+// reported sequence taken, before any copy is promoted.
+//
+// Abstracted away: keys (one; versions are per slot anyway), the snapshot
+// floor (raised with the sequence, so a read as of an old version is
+// refused), prepared transactions (fenceForPromotion refuses a slot with
+// a prepared part, requireNoParts), large values kept for the heirs,
+// retries of each step (each is idempotent), and many slots.
+
+const MAX: Int;
+
+type Num = 0..=MAX;
+
+// The fixes: the copy's sequence jumps past the old shard's; the old
+// shard reports its sequence in the fence's transaction, not before; and
+// the copy owns the slot only after the old shard released it.
+const JUMP: Bool;
+const REPORT_IN_FENCE: Bool;
+const FENCE_FIRST: Bool;
+
+type Shard =
+    | Old
+    | Copy
+
+type SlotState =
+    | Absent
+    | Owned
+    | Released
+
+type Step =
+    | Idle
+    | Reported
+    | Fenced
+    | Promoted
+    | Committed
+
+struct State {
+    slot: Map<Shard, SlotState>,
+    seq: Map<Shard, Num>,
+    // Whether the copy was restored, and the values written so far.
+    restored: Bool,
+    writes: Num,
+    // Every (version, value) either shard ever issued.
+    issued: Set<(Num, Num)>,
+    step: Step,
+    // The old shard's sequence as the Directory was told it.
+    reported: Num,
+    // Where the map points.
+    map: Shard,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            slot: {Old -> Owned, Copy -> Absent},
+            seq: {Old -> 0, Copy -> 0},
+            restored: false,
+            writes: 0,
+            issued: {},
+            step: Idle,
+            reported: 0,
+            map: Old,
+        }
+    }
+
+    // A client's write, routed by a map of any age.
+    action write(self, s: Shard) -> State {
+        require self.writes < MAX && self.slot[s] == Owned;
+        let v = self.seq[s] + 1;
+        require v <= MAX;
+        Self {
+            ..self,
+            seq: self.seq.update(s, v),
+            writes: self.writes + 1,
+            issued: self.issued | {(v, self.writes + 1)},
+        }
+    }
+
+    // The copy, rebuilt from the backup as of now: the history so far.
+    action restore(self) -> State {
+        require !self.restored && self.step == Idle;
+        Self {
+            ..self,
+            restored: true,
+            seq: self.seq.update(Copy, self.seq[Old]),
+        }
+    }
+
+    // ---- The Directory's steps -----------------------------------------------
+
+    action report(self) -> State {
+        require !REPORT_IN_FENCE && self.restored && self.step == Idle;
+        Self {
+            ..self,
+            step: Reported,
+            reported: self.seq[Old],
+        }
+    }
+
+    action fence(self) -> State {
+        require self.restored;
+        require if REPORT_IN_FENCE { self.step == Idle } else { self.step == Reported };
+        Self {
+            ..self,
+            slot: self.slot.update(Old, Released),
+            step: Fenced,
+            reported: if REPORT_IN_FENCE { self.seq[Old] } else { self.reported },
+        }
+    }
+
+    action promote(self) -> State {
+        require self.restored && self.slot[Copy] == Absent;
+        require if FENCE_FIRST { self.step == Fenced } else { self.step != Committed };
+        let mine = self.seq[Copy];
+        let seq = if JUMP && self.reported > mine { self.reported } else { mine };
+        Self {
+            ..self,
+            slot: self.slot.update(Copy, Owned),
+            seq: self.seq.update(Copy, seq),
+            step: if self.step == Fenced { Promoted } else { self.step },
+        }
+    }
+
+    action commit(self) -> State {
+        require self.step == Promoted;
+        Self {
+            ..self,
+            step: Committed,
+            map: Copy,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.restore(),
+            self.report(),
+            self.fence(),
+            self.promote(),
+            self.commit(),
+            any s: Shard {
+                self.write(s)
+            },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn versions_unique(self) -> Bool {
+        all p in self.issued {
+            all q in self.issued {
+                p.0 == q.0 ==> p.1 == q.1
+            }
+        }
+    }
+
+    fn one_owner(self) -> Bool {
+        !(self.slot[Old] == Owned && self.slot[Copy] == Owned)
+    }
+}
+
+model fixed {
+    const MAX = 4;
+    const JUMP = true;
+    const REPORT_IN_FENCE = true;
+    const FENCE_FIRST = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::versions_unique,
+        State::one_owner,
+    ];
+    deadlock = false;
+}
+
+// The copy keeps its own sequence: the old shard wrote version 1 after
+// the restore point, and the copy's first write is version 1 again, for
+// another value.
+model no_jump {
+    ..fixed;
+    const JUMP = false;
+    invariants = [State::versions_unique];
+    expect = invariant(State::versions_unique);
+}
+
+// The sequence read in a call before the fence: a write lands between the
+// two, and the copy jumps only past the sequence it was told.
+model report_before_fence {
+    ..fixed;
+    const REPORT_IN_FENCE = false;
+    invariants = [State::versions_unique];
+    expect = invariant(State::versions_unique);
+}
+
+// The copy takes the slot before the old shard gave it up: both own it.
+model own_before_fence {
+    ..fixed;
+    const FENCE_FIRST = false;
+    invariants = [State::one_owner];
+    expect = invariant(State::one_owner);
+}
