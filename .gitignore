@@ -5,3 +5,4 @@ node_modules
 client/dist
 site
 /.wrangler.*.jsonc
+/dist

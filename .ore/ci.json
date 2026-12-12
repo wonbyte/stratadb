@@ -1,6 +1,7 @@
 {
   "on": {
-    "branches": ["*"]
+    "branches": ["*"],
+    "tags": ["*"]
   },
   "steps": [
     {
@@ -21,6 +22,17 @@
       "fresh": true,
       "timeoutMinutes": 20,
       "needs": ["install"]
+    },
+    {
+      "name": "bundles",
+      "run": "node scripts/release-bundle.mjs --out dist/bundles",
+      "on": {
+        "tags": ["*"]
+      },
+      "outputs": ["dist/bundles"],
+      "release": true,
+      "timeoutMinutes": 10,
+      "needs": ["check", "oldest-node"]
     },
     {
       "name": "deploy",
