@@ -1,0 +1,10 @@
+{
+  "worker": "stratadb-mydb",
+  "domain": "db.example.com",
+  "backupBucket": "stratadb-mydb-backups",
+  "metricsDataset": "stratadb_requests_mydb",
+  "rateLimits": {
+    "RATE_LIMITER": { "namespaceId": "740101", "limit": 600 },
+    "CALLER_RATE_LIMITER": { "namespaceId": "740102", "limit": 6000 }
+  }
+}

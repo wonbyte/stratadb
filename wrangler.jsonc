@@ -1,11 +1,12 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  // The top level is used by local development (`wrangler dev`) and by the
-  // tests. The real deployment is the "production" environment:
-  //   wrangler deploy --env production
-  // An environment is a separate Worker with its own name, so its Durable
-  // Object data, KV namespaces and bucket are its own. There is no staging
-  // environment; one can be added back as a second entry under "env".
+  // Local development (`wrangler dev`) and the tests use this file as it
+  // is. A deployment is described by a settings file, deploy/<name>.json
+  // (its Worker name, domain, resource names and rate limits), and
+  // scripts/deploy.sh <name> deploys this file with those values in place
+  // (scripts/deploy-config.mjs; docs/deploying.md). Each deployment is a
+  // separate Worker with its own name, so its Durable Object data, KV
+  // namespaces and bucket are its own.
   "name": "stratadb",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-27",
@@ -26,11 +27,12 @@
   // BACKUPS (R2): change log segments and snapshots of every shard.
   // METRICS (Analytics Engine): one data point per request and transfer.
   // RATE_LIMITER: requests per client address; the limit is set here and
-  // changes with a deploy. Each environment has its own namespace_id, so
+  // changes with a deploy. Each deployment has its own namespace_id, so
   // local development never counts against production.
   // No `id` or bucket name: Wrangler creates each resource on first deploy
-  // (automatic provisioning) and keeps it linked to the Worker, so each
-  // environment gets its own namespaces and its own bucket.
+  // (automatic provisioning) and keeps it linked to the Worker. A
+  // deployment's settings name its bucket and dataset, and may pin its KV
+  // namespace ids.
   "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
   "r2_buckets": [{ "binding": "BACKUPS" }],
   // The running version's id and upload time, reported by /health.
@@ -65,117 +67,16 @@
   // Cron Trigger: the orphan sweep of large-value objects in R2 runs for a
   // bounded time every hour (src/orphan-sweep.ts; `scheduled` in
   // src/index.ts). A pass over every object is due once a day; the hourly
-  // runs carry it on from where the last one stopped. Repeated in each
-  // environment, like the bindings.
+  // runs carry it on from where the last one stopped.
   "triggers": { "crons": ["23 * * * *"] },
   // DEPLOYMENT names the read cache's namespace. It must differ between
   // deployments that could share a zone's cache, and must not depend on the
   // address a request used: public and service-binding traffic share it.
+  // A deployment sets it to its Worker's name.
   "vars": { "DEPLOYMENT": "stratadb" },
   // Secrets the Worker cannot run without. Values are never stored here:
   // locally they come from .dev.vars, in deployments from Wrangler secrets.
   "secrets": {
     "required": ["API_TOKEN", "ADMIN_TOKEN"]
-  },
-  // Bindings (`durable_objects`, `kv_namespaces`) and `secrets` are not
-  // inherited by environments, so they are repeated in each one.
-  "env": {
-    "production": {
-      "name": "stratadb-production",
-      "vars": { "DEPLOYMENT": "stratadb-production" },
-      // A custom domain, because the Cache API does nothing on workers.dev:
-      // there, `put` stores nothing and `match` always misses, without an
-      // error, so every read would be a cache miss.
-      "routes": [{ "pattern": "db.wonbyte.dev", "custom_domain": true }],
-      // The custom domain is the only address. Wrangler already turns the
-      // workers.dev address off when routes are set; saying so here keeps
-      // it from being switched back on by accident (the read cache would
-      // silently stop working for anyone using that address).
-      "workers_dev": false,
-      "triggers": { "crons": ["23 * * * *"] },
-      "durable_objects": {
-        "bindings": [
-          { "name": "SHARD", "class_name": "Shard" },
-          { "name": "DIRECTORY", "class_name": "Directory" },
-          { "name": "COORDINATOR", "class_name": "Coordinator" }
-        ]
-      },
-      // Pinned to the resources the first deploy created, so that every later
-      // deploy (from any machine or runner) binds the same data instead of
-      // relying on automatic provisioning to find them again.
-      "kv_namespaces": [
-        { "binding": "SHARD_MAP", "id": "2d28c9f808b744feb907b309fca3a758" },
-        { "binding": "CONFIG", "id": "0197f574a1c44b18a70e6ad298a044f8" }
-      ],
-      // Named explicitly. Without a name, a deploy to an account where R2 is
-      // not enabled skips creating the bucket and fails later with the
-      // unhelpful "cannot inherit bindings" (code 10057).
-      "r2_buckets": [
-        { "binding": "BACKUPS", "bucket_name": "stratadb-production-backups" }
-      ],
-      "version_metadata": { "binding": "CF_VERSION_METADATA" },
-      "analytics_engine_datasets": [
-        { "binding": "METRICS", "dataset": "stratadb_requests_production" }
-      ],
-      "ratelimits": [
-        {
-          "name": "RATE_LIMITER",
-          "namespace_id": "1002",
-          "simple": { "limit": 600, "period": 60 }
-        },
-        // About three times the busiest minute seen so far (a bulk sync).
-        {
-          "name": "CALLER_RATE_LIMITER",
-          "namespace_id": "1003",
-          "simple": { "limit": 6000, "period": 60 }
-        }
-      ],
-      "secrets": {
-        "required": ["API_TOKEN", "ADMIN_TOKEN"]
-      }
-    },
-    // A throwaway deployment for the "Load test" workflow, which creates it,
-    // drives it and deletes it again with all its data
-    // (scripts/teardown-loadtest.mjs). Nothing else may use these names.
-    // On workers.dev, where the Cache API stores nothing: every read goes to
-    // a shard, so its numbers err on the slow side.
-    "loadtest": {
-      "name": "stratadb-loadtest",
-      "vars": { "DEPLOYMENT": "stratadb-loadtest" },
-      "workers_dev": true,
-      "triggers": { "crons": ["23 * * * *"] },
-      "durable_objects": {
-        "bindings": [
-          { "name": "SHARD", "class_name": "Shard" },
-          { "name": "DIRECTORY", "class_name": "Directory" },
-          { "name": "COORDINATOR", "class_name": "Coordinator" }
-        ]
-      },
-      // Created by the deploy (automatic provisioning), deleted by teardown.
-      "kv_namespaces": [{ "binding": "SHARD_MAP" }, { "binding": "CONFIG" }],
-      "r2_buckets": [
-        { "binding": "BACKUPS", "bucket_name": "stratadb-loadtest-backups" }
-      ],
-      "version_metadata": { "binding": "CF_VERSION_METADATA" },
-      "analytics_engine_datasets": [
-        { "binding": "METRICS", "dataset": "stratadb_requests_loadtest" }
-      ],
-      // High enough never to trip: the load comes from one address.
-      "ratelimits": [
-        {
-          "name": "RATE_LIMITER",
-          "namespace_id": "1004",
-          "simple": { "limit": 1000000, "period": 60 }
-        },
-        {
-          "name": "CALLER_RATE_LIMITER",
-          "namespace_id": "1005",
-          "simple": { "limit": 1000000, "period": 60 }
-        }
-      ],
-      "secrets": {
-        "required": ["API_TOKEN", "ADMIN_TOKEN"]
-      }
-    }
   }
 }
