@@ -210,11 +210,26 @@ function dropPart(sql: SqlStorage, txnId: string, slot: number): void {
 }
 
 /**
+ * How long after an attempt began its prepare is still taken, in
+ * milliseconds: as long as a commit record lives (CLIENT_KEY_RETENTION_MS).
+ * An attempt's number is the time it began, or a little later
+ * (coordinator.ts nextAttempt), and an attempt prepares for minutes at
+ * most before it is decided or given up. A prepare arriving later is a
+ * stale message of an attempt decided long ago: if that attempt committed
+ * here and its commit record has expired since, preparing it again would
+ * make a fresh part that the in-doubt check, told the attempt committed
+ * (the coordinator remembers that for a month, kv_committed), would apply
+ * a second time over later writes.
+ */
+export const PREPARE_HORIZON_MS = CLIENT_KEY_RETENTION_MS;
+
+/**
  * Phase one: validate and lock. Idempotent.
  * @throws DomainError `invalid_request` (keys outside the part's slot),
  *   `stale_map` / `slot_migrating` (not this shard's slot),
- *   `idempotency_conflict`, `transaction_conflict` (a read is outdated, or
- *   a key is locked by another transaction).
+ *   `idempotency_conflict`, `transaction_conflict` (a read is outdated, a
+ *   key is locked by another transaction, or the attempt began more than
+ *   PREPARE_HORIZON_MS ago).
  */
 export function prepareKvPart(
   sql: SqlStorage,
@@ -243,6 +258,13 @@ export function prepareKvPart(
     }
     return "applied";
   }
+  // semguard: -clock-orders-nothing -- an expiry: the attempt number is when the attempt began, and a prepare is taken only for a day after that (PREPARE_HORIZON_MS)
+  if (part.attempt + PREPARE_HORIZON_MS <= now) {
+    throw new DomainError(
+      "transaction_conflict",
+      `attempt ${part.attempt} of transaction ${part.txnId} is too old to prepare`,
+    );
+  }
   const existing = findPart(sql, part.txnId, part.slot);
   if (existing !== null) {
     if (existing.attempt === part.attempt) {
@@ -269,6 +291,24 @@ export function prepareKvPart(
         part.txnId,
         part.slot,
       );
+      // The same writes (the fingerprint covers each key, value and
+      // time-to-live), but an expiry is absolute: the earlier attempt's
+      // was counted from its own request, this one's from now. Without
+      // this, the adopted part would apply the earlier, sooner expiry
+      // while the transaction's other parts apply this attempt's. (Given
+      // back by an abort, the part keeps this one's: a little later than
+      // its own attempt asked.)
+      for (const write of part.writes) {
+        sql.exec(
+          `UPDATE kv_locks SET value = ?, expires_at = ?
+           WHERE key = ? AND txn_id = ? AND slot = ? AND mode = 'write'`,
+          write.value,
+          write.expiresAt ?? null,
+          write.key,
+          part.txnId,
+          part.slot,
+        );
+      }
       return "prepared";
     }
     // Left by an earlier attempt of another transaction under the same

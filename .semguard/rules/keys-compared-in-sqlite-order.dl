@@ -12,8 +12,12 @@
 % `<`, `<=`, `>` or `>=` has an operand that is a name or member called
 % key, after, prefix, upTo, cursor or next (in any case), outside
 % `compareKeys`; one compared with a number literal, or a name declared
-% as a `number`, is a number, not a key. CONTRIBUTING.md, "Security
-% rules".
+% as a `number`, is a number, not a key; `String(key)` is still a key.
+% Nor does src/ order strings any other way that is not SQLite's: no
+% `.sort()` or `.toSorted()` without a comparator (UTF-16 order again)
+% and no `localeCompare` (a locale's order). Where the strings are ASCII
+% (shard names, account ids), the order is the same, and the line says
+% so in an exception. CONTRIBUTING.md, "Security rules".
 
 order("<"). order("<="). order(">"). order(">=").
 
@@ -21,6 +25,11 @@ keyish(X) :-
   ts:expr(X, _, Kind, N, _, _),
   matchesRegex(Kind, "^(name|member)$"),
   matchesRegex(N, "(?i)^(key|after|prefix|upTo|cursor|next)$").
+
+keyish(X) :-
+  ts:expr(X, _, call, "String", _, _),
+  ts:argument(X, 0, A),
+  keyish(A).
 
 numeric(X) :- ts:expr(X, _, number, _, _, _).
 numeric(X) :-
@@ -45,5 +54,16 @@ found(File, Line, Name) :-
   ts:operand(C, _, Y),
   Y != X,
   !numeric(Y).
+
+% Other orders of strings.
+has_argument(E) :- ts:argument(E, 0, _).
+found(File, Line, Method) :-
+  ts:expr(E, _, call, Method, File, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Method, "^(sort|toSorted)$"),
+  !has_argument(E).
+found(File, Line, "localeCompare") :-
+  ts:expr(_, _, call, localeCompare, File, Line),
+  startsWith(File, "src/").
 
 found(File, Line, What)

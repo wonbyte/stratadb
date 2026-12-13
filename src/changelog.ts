@@ -142,12 +142,18 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
     columns: ["key", "txn_id", "slot", "mode", "value", "expires_at"],
     primaryKey: ["key", "txn_id"],
   },
+  {
+    name: "lost_legs",
+    columns: ["account_id", "transfer_id", "slot", "attempt", "expires_at"],
+    primaryKey: ["account_id", "transfer_id"],
+  },
 ];
 
 /** Logged tables created after shard migration 5, by later migrations. */
 const TABLES_AFTER_MIGRATION_5: ReadonlySet<string> = new Set([
   "kv_parts",
   "kv_locks",
+  "lost_legs",
 ]);
 
 /**

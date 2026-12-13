@@ -15,7 +15,7 @@
 % request indexed by a computed name (`request[method]`) or destructured
 % for its `body` (`const { body } = request`) is caught too. Responses
 % and R2 objects the service wrote itself are not requests.
-% CONTRIBUTING.md, "Security rules".
+% (THREAT-MODEL.md, G6) CONTRIBUTING.md, "Security rules".
 
 request(E) :- ts:expr(E, _, name, request, _, _).
 request(E) :- ts:expr(E, _, member, request, _, _).

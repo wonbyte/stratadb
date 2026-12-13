@@ -424,16 +424,127 @@ describe("commit records that expire part by part", () => {
               .items[0]?.value,
         );
       // Day 0: X commits in both slots, then Y overwrites both keys.
-      expect(both("X", "x", 1, t0)).toEqual(["prepared", "prepared"]);
-      both("Y", "y", 1, t0 + 60_000);
+      // (An attempt's number is the time it began: nextAttempt.)
+      expect(both("X", "x", t0, t0)).toEqual(["prepared", "prepared"]);
+      both("Y", "y", t0 + 60_000, t0 + 60_000);
       // A day later a write in a's slot collects X's record there; b's
       // slot is quiet, so X's expired record is still stored.
       const t1 = t0 + CLIENT_KEY_RETENTION_MS + 3_600_000;
       run(() => collectGarbage(sql, slotOf(a), t1));
       // The coordinator forgot X too; the client sends X again. Both parts
       // are new, so X applies whole (or, within the retention, not at all).
-      expect(both("X", "x", 2, t1)).toEqual(["prepared", "prepared"]);
+      expect(both("X", "x", t1, t1)).toEqual(["prepared", "prepared"]);
       expect(values(t1)).toEqual(["x", "x"]);
+    });
+  });
+});
+
+describe("a prepare that arrives late", () => {
+  it("is refused once its attempt is older than a commit record lives", async () => {
+    const shard = await freshShard();
+    const key = unique("{late-prepare}k");
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      const sql = state.storage.sql;
+      const t0 = 1_000_000_000_000;
+      const run = <T>(apply: () => T): T =>
+        state.storage.transactionSync(apply);
+      const part = {
+        txnId: "late-prepare",
+        attempt: t0,
+        slot: slotOf(key),
+        reads: [],
+        writes: [{ key, value: "v1" }],
+        fingerprint: "fp-late-prepare",
+      };
+      run(() => prepareKvPart(sql, part, t0, t0));
+      run(() =>
+        commitKvPart(
+          sql,
+          { txnId: part.txnId, attempt: t0, slot: part.slot },
+          t0,
+        ),
+      );
+      // Overwritten later; then the commit record expires and is
+      // collected by a later write's garbage collection.
+      const t1 = t0 + CLIENT_KEY_RETENTION_MS + 3_600_000;
+      run(() => collectGarbage(sql, slotOf(key), t1));
+      // A copy of the attempt's prepare, delayed all this time, must not
+      // make a fresh part: its in-doubt check would be told the attempt
+      // committed and apply it again.
+      expect(() => run(() => prepareKvPart(sql, part, t1, t1))).toThrow(
+        "too old to prepare",
+      );
+      expect(
+        sql
+          .exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM kv_parts WHERE txn_id = 'late-prepare'",
+          )
+          .one().n,
+      ).toBe(0);
+      // Within the horizon, and with its record live, it answers as before.
+      expect(
+        run(() =>
+          prepareKvPart(
+            sql,
+            { ...part, txnId: "late-prepare-2", attempt: t1 - 60_000 },
+            t1,
+            t1,
+          ),
+        ),
+      ).toBe("prepared");
+    });
+  });
+});
+
+describe("an adopted part", () => {
+  it("takes the adopting attempt's expiry, counted from its own request", async () => {
+    const shard = await freshShard();
+    const key = unique("{adopt-ttl}k");
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      const sql = state.storage.sql;
+      const t0 = 1_000_000_000_000;
+      const ttl = 60_000;
+      const part = (attempt: number, requestedAt: number) => ({
+        txnId: "adopt-ttl",
+        attempt,
+        slot: slotOf(key),
+        reads: [],
+        writes: [{ key, value: "v", expiresAt: requestedAt + ttl }],
+        fingerprint: "fp-adopt-ttl",
+      });
+      const run = <T>(apply: () => T): T =>
+        state.storage.transactionSync(apply);
+      // An attempt's number is the time it began (nextAttempt).
+      run(() => prepareKvPart(sql, part(t0, t0), t0, t0));
+      // That attempt was aborted, its abort not delivered here yet; the
+      // client sent the transaction again an hour later.
+      const later = t0 + 3_600_000;
+      expect(
+        run(() => prepareKvPart(sql, part(later, later), later, later)),
+      ).toBe("prepared");
+      expect(
+        sql
+          .exec<{ expires_at: number | null }>(
+            "SELECT expires_at FROM kv_locks WHERE txn_id = 'adopt-ttl'",
+          )
+          .one().expires_at,
+      ).toBe(later + ttl);
+      run(() =>
+        commitKvPart(
+          sql,
+          { txnId: "adopt-ttl", attempt: later, slot: slotOf(key) },
+          later,
+        ),
+      );
+      // The key expires when this attempt's time-to-live says.
+      expect(
+        sql
+          .exec<{ expires_at: number | null }>(
+            "SELECT expires_at FROM kv_versions WHERE key = ?",
+            key,
+          )
+          .one().expires_at,
+      ).toBe(later + ttl);
     });
   });
 });
@@ -567,6 +678,47 @@ describe("a promoted copy's prepared parts", () => {
     expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
       "unknown",
     );
+  });
+
+  it("sets its alarm to forget a committed transaction's tombstone when nothing else is left", async () => {
+    // A coordinator of its own: its only row is one tombstone.
+    const stub = env.COORDINATOR.getByName(unique("idle-coordinator"));
+    const forgetAt = Date.now() + 60_000;
+    const alarm = await runInDurableObject(
+      stub,
+      async (instance: Coordinator, state) => {
+        expect(instance.kvStatus("none")).toBeNull(); // creates the schema
+        state.storage.sql.exec(
+          `INSERT INTO kv_committed (txn_id, attempt, fingerprint, slots, forget_at)
+           VALUES ('t', 1, 'f', '[1]', ?)`,
+          forgetAt,
+        );
+        await state.storage.deleteAlarm();
+        await instance.alarm();
+        return state.storage.getAlarm();
+      },
+    );
+    expect(alarm).toBe(forgetAt);
+    // Due, the alarm forgets it and has nothing left to wake up for.
+    const after = await runInDurableObject(
+      stub,
+      async (instance: Coordinator, state) => {
+        state.storage.sql.exec("UPDATE kv_committed SET forget_at = 1");
+        await instance.alarm();
+        return {
+          rows: state.storage.sql
+            .exec<{ n: number }>("SELECT COUNT(*) AS n FROM kv_committed")
+            .one().n,
+          lean: state.storage.sql
+            .exec<{ sql: string }>(
+              "SELECT sql FROM sqlite_master WHERE name = 'kv_committed'",
+            )
+            .one()
+            .sql.includes("WITHOUT ROWID"),
+        };
+      },
+    );
+    expect(after).toEqual({ rows: 0, lean: true });
   });
 
   it("keeps a committed transaction whole when it is sent again after a purge and that attempt is given up", async () => {

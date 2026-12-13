@@ -81,12 +81,29 @@ export function validatePrefix(prefix: string): void {
 }
 
 /**
+ * A lone UTF-16 surrogate: with the `u` flag a well-formed pair is one
+ * code point, which is not in the category, so only a half of one matches.
+ */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/**
  * Checks a key-value key.
- * @throws DomainError `invalid_request` when the key is empty or too long.
+ * @throws DomainError `invalid_request` when the key is empty, too long,
+ *   has a "." or ".." segment, or is not well-formed UTF-16.
  */
 export function validateKey(key: string): void {
   if (key.length === 0) {
     throw new DomainError("invalid_request", "key must not be empty");
+  }
+  if (LONE_SURROGATE.test(key)) {
+    // A lone surrogate has no UTF-8: such a key could be written in a
+    // JSON body but never addressed as /kv/<key>, since no percent-encoding
+    // decodes to it, and its byte length and hash tag would be measured
+    // on the U+FFFD that TextEncoder puts in its place.
+    throw new DomainError(
+      "invalid_request",
+      "key must be well-formed Unicode (no lone surrogate)",
+    );
   }
   if (key.split("/").some((segment) => segment === "." || segment === "..")) {
     // URL normalization folds "." and ".." path segments (even encoded as

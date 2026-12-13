@@ -23,7 +23,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { coordinatorFor, type Decision } from "./coordinator";
+import { coordinatorFor, TXN_RETENTION_MS, type Decision } from "./coordinator";
 import {
   pruneBackups,
   restoreFromBackup,
@@ -59,14 +59,20 @@ import { capture, DomainError, type Result } from "./errors";
 import {
   abortLeg,
   commitLeg,
+  commitLegOrRecordLost,
   deferHold,
   dueHolds,
   listHolds,
   HOLD_ADOPTED_MIGRATION_STATEMENTS,
   HOLD_ATTEMPT_MIGRATION_STATEMENTS,
   HOLDS_MIGRATION_STATEMENTS,
+  LOST_LEGS_COLUMNS,
+  LOST_LEGS_MIGRATION_STATEMENTS,
   nextHoldCheck,
+  nextLostLegExpiry,
+  notPrepared,
   prepareLeg,
+  sweepLostLegs,
   type Hold,
   type PrepareOutcome,
   type TransferLeg,
@@ -131,7 +137,7 @@ import {
   type PreparedPart,
 } from "./kv-txn";
 import { blobObjectId, blobObjectKey, blobSize } from "./large-values";
-import { errorFields, log } from "./log";
+import { errorFields, log, logRef } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
 import { sha256Hex } from "./digest";
@@ -143,7 +149,9 @@ import {
   PROMOTION_MIGRATION_STATEMENTS,
   forgetEnded,
   hasEnded,
+  isStaleEnd,
   PROMOTION_END_MIGRATION_STATEMENTS,
+  PROMOTION_REOPEN_MIGRATION_STATEMENTS,
   purgeFencedSlot,
   recordEnded,
   requireNotEnded,
@@ -169,6 +177,7 @@ import {
   requireNewerMove,
   SLOT_MOVE_FENCE_MIGRATION_STATEMENTS,
   SLOT_MOVES_MIGRATION_STATEMENTS,
+  trackingStatements,
   UNFENCED,
 } from "./slot-moves";
 import {
@@ -357,6 +366,20 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
       ]),
     ],
   },
+  {
+    version: 22,
+    name: "tombstones of transfer legs a commit found lost",
+    statements: [
+      ...LOST_LEGS_MIGRATION_STATEMENTS,
+      ...triggerStatements("lost_legs", LOST_LEGS_COLUMNS),
+      ...trackingStatements("lost_legs"),
+    ],
+  },
+  {
+    version: 23,
+    name: "rounds of abandoned promotions a copy reopened",
+    statements: PROMOTION_REOPEN_MIGRATION_STATEMENTS,
+  },
 ];
 
 /**
@@ -434,6 +457,16 @@ const EXPIRY_SLOTS_PER_ALARM = 16;
 const BLOB_DELETES_PER_ALARM = 500;
 /** Promotions of promoted copies followed when asking who needs a value. */
 const MAX_BLOB_HEIR_DEPTH = 4;
+
+/**
+ * How long the tombstone of a lost transfer leg is kept, in milliseconds
+ * (see holds.ts). A week: well past the day the coordinator keeps the
+ * record that names the leg lost (TXN_RETENTION_MS), and past any message
+ * of that attempt still in flight.
+ */
+export const LOST_LEG_RETENTION_MS = 7 * TXN_RETENTION_MS;
+/** Expired tombstones of lost legs one alarm run deletes. */
+const LOST_LEG_SWEEP_BATCH = 500;
 
 /** Holds looked into per alarm run, to bound the work of one run. */
 const IN_DOUBT_BATCH_SIZE = 50;
@@ -773,7 +806,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     );
     log("info", "transfer", {
       requestId,
-      transferId: request.transferId,
+      transferRef: logRef(request.transferId),
       shard: this.ctx.id.name,
       outcome: describeTransferResult(result),
     });
@@ -809,10 +842,23 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /**
    * Phase two: turn the hold for exactly this leg (and attempt) into a
-   * ledger entry. Idempotent.
+   * ledger entry. Idempotent. A leg neither held nor applied is answered
+   * `transfer_not_prepared` and leaves a tombstone that refuses a late
+   * prepare of the attempt (holds.ts), committed before the answer.
    */
   commitTransfer(leg: TransferLeg, requestId: string): Result<void> {
-    const result = capture(() => this.write(() => commitLeg(this.sql, leg)));
+    const result = capture(() => {
+      const committed = this.write(() =>
+        commitLegOrRecordLost(
+          this.sql,
+          leg,
+          Date.now() + LOST_LEG_RETENTION_MS,
+        ),
+      );
+      if (!committed) {
+        throw notPrepared(leg);
+      }
+    });
     this.logLeg("commit", leg, requestId, result);
     return result;
   }
@@ -901,6 +947,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       }
     } catch (error) {
       log("error", "in-doubt resolution failed", errorFields(error));
+    }
+    try {
+      this.write(() =>
+        sweepLostLegs(this.sql, Date.now(), LOST_LEG_SWEEP_BATCH),
+      );
+    } catch (error) {
+      log("error", "lost-leg sweep failed", errorFields(error));
     }
     try {
       await this.sweepExpired();
@@ -1339,30 +1392,40 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /**
    * Copy, when the Directory abandons a promotion: from now on refuse to
-   * take over in it (see promotion.ts ended_promotions).
+   * take over in it (see promotion.ts ended_promotions). `round` is the
+   * Directory's abandonment round (absent from a Directory from before
+   * rounds): an end of a round this copy has seen reopened is a late
+   * retry, and records nothing. Nor does an end reaching a shard that is
+   * no restored copy (one discarded, which forgot what it reopened): it
+   * cannot take over, and once restored again it asks the Directory
+   * first, which refuses while the promotion is being abandoned.
    * @returns whether this copy took over in it already, in which case the
    *   promotion cannot be abandoned and nothing is recorded.
    */
-  endPromotion(promotionId: string): boolean {
+  endPromotion(promotionId: string, round?: number): boolean {
     return this.ctx.storage.transactionSync(() => {
       if (this.hasPromotion(promotionId)) {
         return true;
       }
-      recordEnded(this.sql, promotionId, Date.now());
+      const copy = readBackupState(this.sql).restoredFrom !== null;
+      if (copy && !isStaleEnd(this.sql, promotionId, round)) {
+        recordEnded(this.sql, promotionId, Date.now());
+      }
       return false;
     });
   }
 
   /**
    * Copy, when the Directory calls off abandoning a promotion because
-   * another copy took over first: undo {@link endPromotion}, so that this
-   * copy can take over too. Idempotent; does nothing on a copy that took
-   * over (endPromotion recorded nothing there).
+   * another copy took over first: undo {@link endPromotion} of `round`
+   * and every earlier one, so that this copy can take over too.
+   * Idempotent; does nothing on a copy that took over (endPromotion
+   * recorded nothing there).
    */
-  reopenPromotion(promotionId: string): void {
+  reopenPromotion(promotionId: string, round?: number): void {
     this.ctx.storage.transactionSync(() => {
       if (!this.hasPromotion(promotionId)) {
-        forgetEnded(this.sql, promotionId);
+        forgetEnded(this.sql, promotionId, round, Date.now());
       }
     });
   }
@@ -2039,7 +2102,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         this.write(() => this.applyDecision(hold, decision)),
       );
       log("info", "in-doubt hold resolved", {
-        transferId: hold.transferId,
+        transferRef: logRef(hold.transferId),
         side: hold.amount < 0 ? "debit" : "credit",
         shard: this.ctx.id.name,
         decision,
@@ -2049,7 +2112,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       });
     } catch (error) {
       log("warn", "in-doubt inquiry failed", {
-        transferId: hold.transferId,
+        transferRef: logRef(hold.transferId),
         ...errorFields(error),
       });
     }
@@ -2232,7 +2295,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ? []
         : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
-      ...[nextExpirySweep(this.sql), nextBlobDelete(this.sql)]
+      ...[
+        nextExpirySweep(this.sql),
+        nextBlobDelete(this.sql),
+        nextLostLegExpiry(this.sql),
+      ]
         .filter((at): at is number => at !== null)
         .map((at) => Math.max(at, now + LOG_SHIP_DELAY_MS)),
       // An unfinished snapshot carries on in the next run.
@@ -2287,7 +2354,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): void {
     log("info", `transfer ${phase}`, {
       requestId,
-      transferId: leg.transferId,
+      transferRef: logRef(leg.transferId),
       side: leg.amount < 0 ? "debit" : "credit",
       shard: this.ctx.id.name,
       outcome: result.ok ? (result.value ?? "ok") : result.error.code,

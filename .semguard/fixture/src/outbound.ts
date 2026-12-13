@@ -45,3 +45,13 @@ export function badCorsBuilt(headers: Headers) {
 export function goodBuilt(headers: Headers, name: string) {
   headers.set("x-" + name, "1");
 }
+// Found in review: the global object searched by a name the rule cannot
+// read.
+export async function badFetchHidden(url: string, name: string) {
+  await (Reflect.get(globalThis, "fet" + "ch") as typeof fetch)(url);
+  await (globalThis as Record<string, typeof fetch>)[name]!(url);
+  return (self as unknown as Record<string, typeof fetch>)["fe" + "tch"]!(url);
+}
+export function goodReflect(target: object) {
+  return Reflect.ownKeys(target);
+}

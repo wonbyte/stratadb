@@ -10,8 +10,13 @@
 % route handler (`handle*`) through the module's functions as in
 % ledger-account-scope, a call to `callSharedOwner` (the one-shard
 % transfer) or `coordinatorFor` (the two-phase one) is covered by an
-% earlier `requireTransferId` in a function on the way. CONTRIBUTING.md,
-% "Security rules".
+% earlier `requireTransferId` in a function on the way. So is a stub's
+% `transfer(...)` or `run(...)` (the Shard's and the Coordinator's RPCs
+% that move money) called directly, in such a function or a callback
+% inside it (`callOwner(..., (s) => s.transfer(...))`,
+% `env.COORDINATOR.getByName(...).run(...)`). The check is by line, not by
+% branch: an `if (...) requireTransferId(...)` counts as a check, which
+% review has to judge. CONTRIBUTING.md, "Security rules".
 
 ledger_file("src/routes-ledger.ts").
 
@@ -47,5 +52,26 @@ found(File, Line, Sink) :-
   ref(F, Sink, call, File, Line),
   sink(Sink),
   !covered(F, Line).
+
+% The money-moving RPCs called by name, from a handler's function or a
+% callback nested in it.
+enclosing(W, W) :- ts:function(W, _, _, _, _).
+enclosing(W, F) :- ts:function(W, P, _, _, _), enclosing(P, F).
+member_sink(W, Method, File, Line) :-
+  ts:expr(E, W, call, Method, File, Line),
+  ledger_file(File),
+  matchesRegex(Method, "^(transfer|run)$"),
+  ts:operand(E, 0, Callee),
+  ts:expr(Callee, _, member, Method, _, _).
+checked_before(F, Line) :-
+  member_sink(W, _, _, Line),
+  enclosing(W, F),
+  checked_at(F, At),
+  At < Line.
+found(File, Line, Method) :-
+  member_sink(W, Method, File, Line),
+  enclosing(W, F),
+  exposed(F),
+  !checked_before(F, Line).
 
 found(File, Line, What)

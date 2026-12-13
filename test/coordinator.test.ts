@@ -1519,17 +1519,29 @@ describe("a leg rewound by a restore", () => {
     expect((await txnOf(transfer.transferId))?.failure?.code).toBe(
       "transfer_not_prepared",
     );
-    // A late prepare of the attempt reaches bob's shard afterwards; its
-    // in-doubt check is told to abort.
+    // An in-doubt check of the attempt's leg would be told to abort...
     const { credit } = legsOf(transfer);
-    await prepareLeg(credit);
     expect(await coordinatorStub(transfer.transferId).resolve(credit)).toBe(
       "abort",
     );
-    await makeHoldsDue(ownerStub(bob));
-    await runDurableObjectAlarm(ownerStub(bob));
+    // ...but a late prepare of the attempt reaching bob's shard holds
+    // nothing at all: the commit left a tombstone of the lost leg. So a
+    // late copy of the commit, arriving after it, applies nothing either.
+    const late = await ownerStub(bob).prepareTransfer(credit, REQUEST_ID);
+    expect(late.ok ? late.value : late.error.code).toBe("transfer_in_progress");
     expect(await pendingHolds()).toBe(0);
+    const lateCommit = await ownerStub(bob).commitTransfer(credit, REQUEST_ID);
+    expect(lateCommit.ok ? "ok" : lateCommit.error.code).toBe(
+      "transfer_not_prepared",
+    );
     expect(await balanceOf(bob)).toBe(0);
+    // The transfer sent again, which is how the runbook puts a lost leg
+    // right, is a later attempt and is not refused.
+    const resent = { ...credit, attempt: credit.attempt + 1 };
+    const prepared = await ownerStub(bob).prepareTransfer(resent, REQUEST_ID);
+    expect(prepared.ok ? prepared.value : prepared.error.code).toBe("prepared");
+    await ownerStub(bob).abortTransfer(resent, REQUEST_ID);
+    expect(await pendingHolds()).toBe(0);
   });
 
   it("commits, recording the lost leg, when one leg is applied and the other refused", async () => {

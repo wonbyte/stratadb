@@ -20,7 +20,12 @@ import {
 
 declare function dispatch(ctx: object, h: object): Response;
 declare function validateId(id: string): void;
-declare const env: { SHARD: { getByName(name: string): object } };
+declare const env: {
+  SHARD: { getByName(name: string): object };
+  COORDINATOR: {
+    getByName(name: string): { run(id: string): Promise<object> };
+  };
+};
 
 async function readAccount(ctx: object, id: string) {
   requireLedger(ctx, "read");
@@ -87,10 +92,36 @@ async function transferUnchecked(ctx: object) {
     shard.transfer("other.1"),
   );
 }
+// Found in review: the money-moving RPCs called by name, not through
+// callSharedOwner or coordinatorFor, before the check.
+async function transferThroughCallOwner(ctx: object) {
+  requireLedger(ctx, "write");
+  requireAccounts(ctx, ["from"]);
+  const moved = await callOwner(ctx, ["from"], (shard) =>
+    shard.transfer("other.2"),
+  );
+  requireTransferId(ctx, "other.2");
+  return moved;
+}
+async function transferThroughCoordinator(ctx: object) {
+  requireLedger(ctx, "write");
+  requireAccounts(ctx, ["from"]);
+  return env.COORDINATOR.getByName("pool#1").run("other.3");
+}
+// Accepted: the check is by line, not by branch (review judges a
+// conditional check).
+async function transferCheckedInBranch(ctx: object, strict: boolean) {
+  requireLedger(ctx, "write");
+  requireAccounts(ctx, ["from"]);
+  if (strict) requireTransferId(ctx, "from.4");
+  return env.COORDINATOR.getByName("pool#1").run("from.4");
+}
 export function handleTransfers(ctx: object, which: string) {
   validateId(which);
   return dispatch(ctx, {
     POST: which === "checked" ? transferChecked : transferUnchecked,
+    PUT: which === "owner" ? transferThroughCallOwner : transferCheckedInBranch,
+    PATCH: transferThroughCoordinator,
   });
 }
 
@@ -112,4 +143,30 @@ export function badTiming(client: string, headers: Headers) {
     headers.set("server-timing", "x");
   }
   return client === DEFAULT_CLIENT ? {} : { [SERVER_TIMING_HEADER]: "x" };
+}
+// Found in review: a test that only contains the comparison.
+export function badTimingTests(client: string, headers: Headers) {
+  if (!(client === DEFAULT_CLIENT)) {
+    headers.set("server-timing", "x");
+  }
+  if (client === DEFAULT_CLIENT || client !== "") {
+    headers.set("server-timing", "x");
+  }
+}
+export function goodTimingConjunct(client: string, on: boolean) {
+  return on && client === DEFAULT_CLIENT ? { [SERVER_TIMING_HEADER]: "x" } : {};
+}
+
+// Examples for .semguard/rules/data-routes-reach-objects-via-router.dl
+// (with handleBadStub and the transfers through env.COORDINATOR above).
+declare function coordinatorFor(
+  env: object,
+  id: string,
+): { run(id: string): Promise<object> };
+export function badNamespaces(ctx: { env: Record<string, object> }) {
+  const { DIRECTORY } = ctx.env;
+  return [DIRECTORY, ctx.env["SHARD"]];
+}
+export function goodHelper(ctx: { env: object }) {
+  return coordinatorFor(ctx.env, "from.5");
 }

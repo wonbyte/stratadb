@@ -10,7 +10,12 @@
 % "idempotency-key", or a constant of the file set to that string) is read
 % only into a local name, that name is passed to a `validate*` call, and
 % before that call it is handed to no other call. Comparing it (`=== null`)
-% is fine. And a request's headers are read one at a time (`get`, `has`):
+% is fine. A header name is "idempotency-key" (any case), the constant, or
+% a name bound in the file to one, followed through aliases
+% (`const H2 = IDEMPOTENCY_KEY_HEADER`); no such alias but the constant
+% itself is exported, since another file could not see what it names
+% (header-reads-by-constant keeps every other header argument a literal
+% or a constant). And a request's headers are read one at a time (`get`, `has`):
 % never handed whole to a call (`Object.fromEntries(request.headers)`) or
 % iterated, which would carry the header past its check. A request is as
 % in bounded-body-reads. CONTRIBUTING.md, "Security rules".
@@ -21,8 +26,17 @@ header_name(H) :-
   ts:expr(H, _, name, _, _, _),
   ts:names(H, B),
   ts:binding_init(B, I),
-  ts:expr(I, _, string, N, _, _),
-  matchesRegex(N, "(?i)^idempotency-key$").
+  header_name(I).
+
+% An alias of the header's name, exported: the importing file would not
+% know what it names.
+found(File, Line, Name) :-
+  ts:export(File, _, B),
+  startsWith(File, "src/"),
+  ts:binding_init(B, I),
+  header_name(I),
+  ts:binding(B, _, _, Name, _, Line),
+  Name != "IDEMPOTENCY_KEY_HEADER".
 
 request(E) :- ts:expr(E, _, name, request, _, _).
 request(E) :- ts:expr(E, _, member, request, _, _).

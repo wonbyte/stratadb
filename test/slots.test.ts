@@ -4,6 +4,7 @@ import type { ErrorCode, Result } from "../src/errors";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
 import { EXPORT_PAGE_ROWS, FIRST_SLOT_CURSOR } from "../src/slot-data";
+import type { RowChange } from "../src/slot-moves";
 import {
   ALL_SLOTS,
   copySlot,
@@ -43,7 +44,8 @@ function rowsHeld(shard: ShardStub, slot: number): Promise<number> {
       count("kv_versions") +
       count("accounts") +
       count("entries") +
-      count("holds")
+      count("holds") +
+      count("lost_legs")
     );
   });
 }
@@ -308,6 +310,42 @@ describe("slot move protocol", () => {
     expect((await target.auditLedger()).pendingHolds).toBe(0);
   });
 
+  it("moves the tombstones of lost legs, so a late prepare stays refused", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    const [alice] = keysInSlot(SLOT, 1, "acct") as [string];
+    valueOf(await source.createAccount(alice, "user"));
+    const leg = {
+      transferId: "lost-1",
+      accountId: alice,
+      counterparty: "someone-else",
+      amount: 10,
+      attempt: 3,
+    };
+    // The commit finds the leg neither held nor applied (a restored copy
+    // lost it): it leaves a tombstone.
+    expect(codeOf(await source.commitTransfer(leg, "r1"))).toBe(
+      "transfer_not_prepared",
+    );
+    expect(codeOf(await source.prepareTransfer(leg, "r2"))).toBe(
+      "transfer_in_progress",
+    );
+
+    await moveSlot(source, target, SLOT, 2);
+
+    expect(await rowsHeld(source, SLOT)).toBe(0);
+    for (const attempt of [2, 3]) {
+      expect(
+        codeOf(await target.prepareTransfer({ ...leg, attempt }, "r3")),
+      ).toBe("transfer_in_progress");
+    }
+    expect((await target.auditLedger()).pendingHolds).toBe(0);
+    // A later attempt is not refused.
+    expect(
+      valueOf(await target.prepareTransfer({ ...leg, attempt: 4 }, "r4")),
+    ).toBe("prepared");
+  });
+
   it("is frozen on the source and closed on the target during the copy", async () => {
     const source = await freshShard();
     const target = unassignedShard();
@@ -465,6 +503,7 @@ function slotRows(
       accounts: "account_id",
       entries: "account_id, version",
       holds: "account_id, transfer_id",
+      lost_legs: "account_id, transfer_id",
     };
     return Object.fromEntries(
       Object.entries(tables).map(([table, order]) => [
@@ -517,6 +556,20 @@ describe("copying while serving", () => {
         "r0",
       ),
     );
+    expect(
+      codeOf(
+        await source.commitTransfer(
+          {
+            transferId: "lost-early",
+            accountId: alice,
+            counterparty: "elsewhere",
+            amount: 5,
+            attempt: 1,
+          },
+          "r0",
+        ),
+      ),
+    ).toBe("transfer_not_prepared");
 
     let frozen: Record<string, unknown[][]> = {};
     await moveSlot(source, target, SLOT, 2, async () => {
@@ -535,6 +588,21 @@ describe("copying while serving", () => {
           "r1",
         ),
       );
+      // A lost leg's tombstone, written after the live copy.
+      expect(
+        codeOf(
+          await source.commitTransfer(
+            {
+              transferId: "lost-late",
+              accountId: bob,
+              counterparty: "elsewhere",
+              amount: 5,
+              attempt: 1,
+            },
+            "r2",
+          ),
+        ),
+      ).toBe("transfer_not_prepared");
       await runInDurableObject(source, (_instance: Shard, state) => {
         state.storage.sql.exec(
           "DELETE FROM kv_versions WHERE key = ? AND slot = ?",
@@ -557,6 +625,62 @@ describe("copying while serving", () => {
           .one().n,
       ).toBe(0);
     });
+  });
+
+  it("takes changed rows from a source of an older version, with fewer columns", async () => {
+    const target = unassignedShard();
+    valueOf(await target.beginSlotImport(SLOT, TEST_MOVE));
+    const [alice] = keysInSlot(SLOT, 1, "acct") as [string];
+    const page = (changes: RowChange[]) => ({
+      kv: [],
+      accounts: [],
+      entries: [],
+      holds: [],
+      commits: [],
+      meta: null,
+      next: null,
+      changes,
+    });
+    // A hold as code from before adopted_from (shard migration 20) sends
+    // it during a deploy: seven values. The column gets its default.
+    valueOf(
+      await target.importSlotPage(
+        SLOT,
+        page([
+          {
+            table: "holds",
+            op: "put",
+            row: [alice, "x1", SLOT, "elsewhere", -5, 123, 2],
+          },
+        ]),
+        TEST_MOVE,
+      ),
+    );
+    const rows = await runInDurableObject(target, (_instance: Shard, state) =>
+      state.storage.sql
+        .exec(
+          "SELECT attempt, adopted_from FROM holds WHERE account_id = ?",
+          alice,
+        )
+        .toArray(),
+    );
+    expect(rows).toEqual([{ attempt: 2, adopted_from: null }]);
+    // More values than this code knows (newer code), or too few to name
+    // the row and its slot, are refused.
+    for (const row of [
+      [alice, "x2", SLOT, "elsewhere", -5, 123, 2, null, 0],
+      [alice, "x2"],
+    ]) {
+      expect(
+        codeOf(
+          await target.importSlotPage(
+            SLOT,
+            page([{ table: "holds", op: "put", row }]),
+            TEST_MOVE,
+          ),
+        ),
+      ).toBe("invalid_request");
+    }
   });
 
   it("sends only what changed while the slot is frozen", async () => {

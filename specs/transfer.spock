@@ -53,6 +53,16 @@
 // answers "applied" on one leg and "no" on the other is committed, its
 // lost leg recorded (APPLIED_COMMITS).
 //
+// A commit that finds its leg neither held nor applied leaves a tombstone
+// of the attempt on the shard (lost_legs in holds.ts, logged and moved
+// with its slot like a hold, so it rewinds with the shard), and a prepare
+// of that attempt or an earlier one is refused there (TOMBSTONES). Without
+// it, a late prepare of the attempt makes a fresh hold after the commit
+// recorded the leg lost, and a late copy of the commit applies it: the
+// record's lost accounts would name a leg that is in the ledger
+// (`lost_is_true`). The tombstone outlives the record (a week against a
+// day), so its expiry is left out.
+//
 // Abstracted away: amounts (every transfer moves 1), the balance cap,
 // several transfer ids (holds are per account and id, and ids do not
 // interact except through funds), the single-shard path (applyTransfer,
@@ -94,6 +104,7 @@ const KNOWN_SINCE: Bool;
 const OLDER_COMMIT: Bool;
 const LOST_ABORTS: Bool;
 const APPLIED_COMMITS: Bool;
+const TOMBSTONES: Bool;
 
 type Attempt = 1..=MAX_ATTEMPT;
 
@@ -180,12 +191,16 @@ struct Side {
     balance: Balance,
     entry: Option<Entry>,
     hold: Option<Hold>,
+    tomb: 0..=MAX_ATTEMPT,
 }
 
 struct State {
     balance: Map<Account, Balance>,
     entry: Map<Account, Option<Entry>>,
     hold: Map<Account, Option<Hold>>,
+    // The newest attempt a commit recorded lost on the account's shard
+    // (lost_legs); 0 for none.
+    tomb: Map<Account, 0..=MAX_ATTEMPT>,
     asking: Map<Account, Option<Asking>>,
     rec: Option<Rec>,
     // The newest attempt number handed out; survives a purge.
@@ -248,6 +263,7 @@ impl State {
             balance: {x -> FUNDS[x] for x: Account},
             entry: {x -> None for x: Account},
             hold: {x -> None for x: Account},
+            tomb: {x -> 0 for x: Account},
             asking: {x -> None for x: Account},
             rec: None,
             last: 0,
@@ -475,7 +491,7 @@ impl State {
     // A restore point of one shard is taken (its log is shipped).
     action save(self, x: Account) -> State {
         require REWIND && !self.rewound;
-        let side = Side { balance: self.balance[x], entry: self.entry[x], hold: self.hold[x] };
+        let side = Side { balance: self.balance[x], entry: self.entry[x], hold: self.hold[x], tomb: self.tomb[x] };
         Self {
             ..self,
             saved: self.saved.update(x, Some(side)),
@@ -492,6 +508,7 @@ impl State {
             balance: self.balance.update(x, side.balance),
             entry: self.entry.update(x, side.entry),
             hold: self.hold.update(x, side.hold),
+            tomb: self.tomb.update(x, side.tomb),
             asking: self.asking.update(x, None),
             rewound: true,
             missing:
@@ -554,7 +571,11 @@ impl State {
         let x = l.account;
         match self.entry[x] {
             Some(e) => self.reply(Voted(l, if same_leg(e.cp, e.amount, l) { Applied } else { No })),
-            None => match self.hold[x] {
+            None => if TOMBSTONES && l.attempt <= self.tomb[x] {
+                // transfer_in_progress: a commit recorded this attempt's
+                // leg lost; not a vote, the run stops.
+                self
+            } else { match self.hold[x] {
                 Some(h) => {
                     if ATTEMPTS && l.attempt < h.attempt {
                         // transfer_in_progress: not a vote; the run stops.
@@ -606,7 +627,7 @@ impl State {
                         }.reply(Voted(l, Yes))
                     }
                 },
-            },
+            } },
         }
     }
 
@@ -674,7 +695,18 @@ impl State {
                 // transfer_not_prepared: after a rewind the coordinator
                 // records the leg as lost and finishes (finish in
                 // coordinator.ts). Unreachable otherwise.
-                None => if self.rewound { self.reply(Acked(l, true, true)) } else { self },
+                // With TOMBSTONES, a leg neither held nor applied leaves
+                // its tombstone (commitTransfer in shard.ts).
+                None => if self.rewound {
+                    let x = l.account;
+                    let none = self.hold[x] == None && self.entry[x] == None;
+                    let t = if TOMBSTONES && none && l.attempt > self.tomb[x] {
+                        Self { ..self, tomb: self.tomb.update(x, l.attempt) }
+                    } else {
+                        self
+                    };
+                    t.reply(Acked(l, true, true))
+                } else { self },
             },
             Abort(l) => self.abort_leg(l).reply(Acked(l, false, false)),
         }
@@ -856,6 +888,15 @@ impl State {
         !self.lost_applied
     }
 
+    // A leg the record says was lost is not in its account's ledger while
+    // the record is kept.
+    fn lost_is_true(self) -> Bool {
+        match self.rec {
+            Some(r) => all x: Account { (x in r.lost) ==> (self.entry[x] == None) },
+            None => true,
+        }
+    }
+
     // Every entry comes from an attempt that decided to commit.
     fn decided_only(self) -> Bool {
         all x: Account {
@@ -895,6 +936,7 @@ model fixed {
     const OLDER_COMMIT = true;
     const LOST_ABORTS = true;
     const APPLIED_COMMITS = true;
+    const TOMBSTONES = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -969,6 +1011,7 @@ model rewound {
         State::decided_only,
         State::never_overdrawn,
         State::lost_stays_lost,
+        State::lost_is_true,
     ];
 }
 
@@ -1026,4 +1069,25 @@ model rewound_lost_leg_applied {
     const LOST_ABORTS = false;
     invariants = [State::lost_stays_lost];
     expect = invariant(State::lost_stays_lost);
+}
+
+// One attempt, a shard rewound, and three messages in flight: enough for a
+// prepare and a commit of the attempt to arrive late, after the commit
+// that recorded the leg lost.
+model rewound_late_messages {
+    ..rewound;
+    const MAX_ATTEMPT = 1;
+    const NET = 3;
+}
+
+// Before the fix: the payer's shard is rewound to before it held its
+// debit, after the coordinator decided to commit. The commit finds nothing
+// and the coordinator records the leg lost and finishes; then a late copy
+// of the prepare makes a fresh hold and a late copy of the commit applies
+// it: the leg recorded lost is in the ledger.
+model rewound_late_prepare_applies_lost_leg {
+    ..rewound_late_messages;
+    const TOMBSTONES = false;
+    invariants = [State::lost_is_true];
+    expect = invariant(State::lost_is_true);
 }

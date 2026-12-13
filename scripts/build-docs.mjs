@@ -7,6 +7,10 @@
 //
 // Links between the Markdown files are rewritten to the pages; links to
 // anything else in the repository (source files, LICENSE) go to GitHub.
+// A link to anything but http(s), mailto, an anchor or a relative path
+// (`javascript:`, `data:`) is rendered as a dead "#" link, and raw HTML
+// in the Markdown keeps only a few tags and attributes (the README's logo
+// and badges), so a page cannot carry script.
 
 import {
   cpSync,
@@ -23,8 +27,36 @@ import { Marked } from "marked";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = join(ROOT, process.argv[2] ?? "site");
 const REPO = "https://github.com/wonbyte/stratadb";
-const MERMAID =
-  "https://cdn.jsdelivr.net/npm/mermaid@12.3.0/dist/mermaid.esm.min.mjs";
+const MERMAID_VERSION = "12.3.0";
+const MERMAID_BASE = `https://cdn.jsdelivr.net/npm/mermaid@${MERMAID_VERSION}/dist/`;
+const MERMAID = `${MERMAID_BASE}mermaid.esm.min.mjs`;
+// Subresource integrity for mermaid's ESM build and every chunk it can
+// import, as an import map's "integrity": the SHA-384 of each file of the
+// npm package (which jsDelivr's /npm/ serves unchanged). After changing
+// the version, regenerate it from the package's dist/ directory:
+//   npm pack mermaid@<version> && tar -xzf mermaid-<version>.tgz
+//   then hash package/dist/mermaid.esm.min.mjs and
+//   package/dist/chunks/mermaid.esm.min/*.mjs (sha384, base64).
+const MERMAID_INTEGRITY = JSON.parse(
+  readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "mermaid-integrity.json"),
+    "utf8",
+  ),
+);
+if (MERMAID_INTEGRITY.version !== MERMAID_VERSION) {
+  throw new Error(
+    `scripts/mermaid-integrity.json is for mermaid ${MERMAID_INTEGRITY.version}, not ${MERMAID_VERSION}`,
+  );
+}
+const MERMAID_IMPORT_MAP = JSON.stringify({
+  imports: {},
+  integrity: Object.fromEntries(
+    Object.entries(MERMAID_INTEGRITY.files).map(([file, hash]) => [
+      MERMAID_BASE + file,
+      hash,
+    ]),
+  ),
+});
 
 /** Every page: its source, its file, and its place in the navigation. */
 const PAGES = [
@@ -112,7 +144,9 @@ function escapeHtml(text) {
 
 /** A link from `source` (a repository path) rewritten for the site. */
 function rewriteLink(href, source) {
-  if (/^([a-z]+:|#|\/\/)/i.test(href)) return href;
+  // Any other scheme (`javascript:`, `data:`, `vbscript:`) goes nowhere.
+  if (/^(https?:|mailto:|#)/i.test(href)) return href;
+  if (/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) return "#";
   const [path, hash = ""] = href.split("#");
   // Already a link within the site (rewritten by the Markdown renderer).
   if (SITE_FILES.has(path) || path.startsWith("assets/")) return href;
@@ -127,6 +161,78 @@ function rewriteLink(href, source) {
     // Not in the repository: GitHub answers 404, as it would there.
   }
   return `${REPO}/${kind}/main/${target}${hash ? `#${hash}` : ""}`;
+}
+
+/** Tags and attributes raw HTML in the Markdown may keep. */
+const HTML_TAGS = new Set([
+  "a",
+  "b",
+  "br",
+  "code",
+  "details",
+  "div",
+  "em",
+  "i",
+  "img",
+  "kbd",
+  "p",
+  "picture",
+  "source",
+  "span",
+  "strong",
+  "sub",
+  "summary",
+  "sup",
+]);
+const HTML_ATTRIBUTES = new Set([
+  "align",
+  "alt",
+  "height",
+  "href",
+  "id",
+  "media",
+  "src",
+  "srcset",
+  "title",
+  "width",
+]);
+
+/**
+ * Raw HTML with only allowed tags and attributes: any other tag is shown
+ * as text, any other attribute (an `on*` handler, `style`) dropped, and a
+ * URL by `rewriteLink`'s rules. Comments are dropped.
+ */
+function sanitizeHtml(html, source) {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(
+      /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g,
+      (tag, close, name, rest) => {
+        const lower = name.toLowerCase();
+        if (!HTML_TAGS.has(lower)) return escapeHtml(tag);
+        if (close) return `</${lower}>`;
+        const attributes = [];
+        for (const [, attribute, a, b, c] of rest.matchAll(
+          /([a-zA-Z_:][a-zA-Z0-9_:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g,
+        )) {
+          const key = attribute.toLowerCase();
+          if (!HTML_ATTRIBUTES.has(key)) continue;
+          let value = a ?? b ?? c ?? "";
+          if (key === "href" || key === "src")
+            value = rewriteLink(value, source);
+          if (
+            key === "srcset" &&
+            /[a-z][a-z0-9+.-]*:/i.test(value) &&
+            !/^https?:/i.test(value)
+          )
+            continue;
+          attributes.push(` ${key}="${escapeHtml(value)}"`);
+        }
+        const selfClosing = /\/\s*$/.test(rest) ? " /" : "";
+        return `<${lower}${attributes.join("")}${selfClosing}>`;
+      },
+    )
+    .replace(/<(?![a-zA-Z/])/g, "&lt;");
 }
 
 function render(page) {
@@ -156,6 +262,9 @@ function render(page) {
         return `<a href="${escapeHtml(rewriteLink(href, page.source))}"${
           linkTitle ? ` title="${escapeHtml(linkTitle)}"` : ""
         }${external ? ' rel="noopener"' : ""}>${text}</a>`;
+      },
+      html({ text }) {
+        return sanitizeHtml(text, page.source);
       },
       image({ href, title: imageTitle, text }) {
         return `<img src="${escapeHtml(rewriteLink(href, page.source))}" alt="${escapeHtml(text)}"${
@@ -234,7 +343,8 @@ ${contents}
 </script>
 ${
   body.includes('class="mermaid"')
-    ? `<script type="module">
+    ? `<script type="importmap">${MERMAID_IMPORT_MAP}</script>
+<script type="module">
   import mermaid from "${MERMAID}";
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
   mermaid.initialize({ startOnLoad: true, theme: dark ? "dark" : "neutral", securityLevel: "strict" });

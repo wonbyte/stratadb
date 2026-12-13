@@ -54,9 +54,10 @@ import type {
   TransferRequest,
   TransferTiming,
 } from "./ledger";
-import { errorFields, log } from "./log";
+import { errorFields, log, logRef, logRefs } from "./log";
 import {
   KV_COMMITTED_MIGRATION,
+  KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
   KV_TXNS_MIGRATION,
   KvTxnEngine,
   type KvTxnOutcome,
@@ -282,6 +283,11 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     name: "committed key-value transactions remembered after their purge",
     statements: KV_COMMITTED_MIGRATION,
   },
+  {
+    version: 7,
+    name: "remembered key-value transactions without a rowid",
+    statements: KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
+  },
 ];
 
 type TxnRow = {
@@ -486,7 +492,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     } catch (error) {
       log("warn", "transfer left to the recovery alarm", {
         requestId,
-        transferId: request.transferId,
+        transferRef: logRef(request.transferId),
         ...errorFields(error),
       });
       return {
@@ -749,7 +755,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     } catch (error) {
       const attempts = this.noteFailedRecovery(transferId);
       log("warn", "transfer recovery attempt failed", {
-        transferId,
+        transferRef: logRef(transferId),
         requestId: row.request_id,
         attempts,
         ...errorFields(error),
@@ -834,7 +840,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       // leg. Aborting would not undo the applied leg; committing records
       // the lost leg (finish) where an operator looks for it.
       log("warn", "transfer refused on one leg but applied on the other", {
-        transferId: record.transfer.transferId,
+        transferRef: logRef(record.transfer.transferId),
         requestId: record.requestId,
         failure: refusal.failure.code,
       });
@@ -914,7 +920,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     );
     if (rowsWritten > 0) {
       log("info", "transfer decided", {
-        transferId: record.transfer.transferId,
+        transferRef: logRef(record.transfer.transferId),
         requestId: record.requestId,
         decision: state,
         failure: failure?.code,
@@ -969,9 +975,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
           };
     if (lost.length > 0) {
       log("error", "transfer committed with a leg lost to a restore", {
-        transferId,
+        transferRef: logRef(transferId),
         requestId: record.requestId,
-        lostLegs: lost.map((leg) => leg.accountId),
+        lostLegs: logRefs(lost.map((leg) => leg.accountId)),
       });
     }
     this.sql.exec(
@@ -990,7 +996,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       record.attempt,
     );
     log("info", "transfer finished", {
-      transferId,
+      transferRef: logRef(transferId),
       requestId: record.requestId,
       state: terminal,
     });
@@ -1067,13 +1073,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const transfers = this.sql
       .exec<{ next: number | null }>("SELECT MIN(due_at) AS next FROM txns")
       .one().next;
-    const kv = this.kv.nextDue();
-    const next =
-      transfers === null
-        ? kv
-        : kv === null
-          ? transfers
-          : Math.min(transfers, kv);
+    // Tombstones of committed key-value transactions are forgotten by the
+    // alarm too, also once no transaction is left to wake it.
+    const due = [transfers, this.kv.nextDue(), this.kv.nextForget()].filter(
+      (at): at is number => at !== null,
+    );
+    const next = due.length === 0 ? null : Math.min(...due);
     // semguard: -keys-compared-in-sqlite-order -- next is an alarm time in milliseconds, not a key
     if (next === null || (this.alarmAt !== null && this.alarmAt <= next)) {
       return;

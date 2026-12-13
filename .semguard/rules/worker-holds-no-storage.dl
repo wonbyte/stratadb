@@ -6,7 +6,7 @@
 % Object's methods, so the Shard, the authority for its storage,
 % validates every write again whatever the Worker let through. None of
 % them names a Durable Object's `storage` or its `sql`.
-% CONTRIBUTING.md, "Security rules".
+% (THREAT-MODEL.md, G9) CONTRIBUTING.md, "Security rules".
 
 request_path(File) :- ts:file(File), matchesRegex(File, "^src/(index|http|auth|scope|routes-[a-z-]+)\.ts$").
 

@@ -66,7 +66,13 @@
 // the first takes over (CHECK_ALL); abandoning marks the row and tells
 // every copy before any old shard serves again (MARK_FIRST); when a copy
 // took over all the same, every other copy forgets that the promotion
-// ended before it carries on (REOPEN, Shard.reopenPromotion).
+// ended before it carries on (REOPEN, Shard.reopenPromotion); each
+// abandonment of a promotion is a numbered round, a copy's end records
+// it and a reopen the round it called off, and an end of a round no later
+// than the one called off (a retry of endPromotion that lands after the
+// reopen, STALE_ENDS) is ignored, as is any end reaching a shard that is
+// not a restored copy (one discarded, which forgets what it reopened)
+// (ROUNDS).
 //
 // discardCopy asks the Directory whether a promotion names the copy, then
 // deletes it after the await: a plan stored in between still names it, so
@@ -104,6 +110,8 @@ const PLAN_CHECK: Bool;
 const CHECK_ALL: Bool;
 const MARK_FIRST: Bool;
 const REOPEN: Bool;
+const ROUNDS: Bool;
+const STALE_ENDS: Bool;
 
 type Shard =
     | Old
@@ -324,6 +332,9 @@ type K = 0..COPIES;
 
 type Pid = 1..=PROMOS;
 
+// Abandonment rounds of one promotion (abandon_round in the Directory).
+type Round = 0..=2;
+
 // A restore of a copy: 0 for none (never restored, or discarded).
 type Gen = 0..=GENS;
 
@@ -347,6 +358,7 @@ struct Row {
     // The restore of each copy the plan was made from.
     gens: Map<K, Gen>,
     abandoning: Bool,
+    round: Round,
 }
 
 type Call =
@@ -354,6 +366,8 @@ type Call =
     | Unfence(K, Pid)
     | Promote(K, Pid, Gen)
     | Purge(K, Pid)
+    // Shard.endPromotion, as a retry that may land late.
+    | End(K, Pid, Round)
 
 struct OldSh {
     st: OldSt,
@@ -370,6 +384,8 @@ struct CopySh {
     // A takeover past the Directory's answer, not yet adopted.
     asked: Option<Pid>,
     ended: Set<Pid>,
+    // The latest round of each promotion a reopen called off here.
+    reopened: Map<Pid, Round>,
     // A discardCopy past the Directory's answer, not yet deleting.
     discarding: Bool,
 }
@@ -395,7 +411,15 @@ struct Steps {
 }
 
 fn fresh_copy() -> CopySh {
-    CopySh { gen: 0, took: None, ok: true, asked: None, ended: {}, discarding: false }
+    CopySh {
+        gen: 0,
+        took: None,
+        ok: true,
+        asked: None,
+        ended: {},
+        reopened: {p -> 0 for p: Pid},
+        discarding: false,
+    }
 }
 
 impl Steps {
@@ -517,7 +541,7 @@ impl Steps {
         let id = self.started + 1;
         Self {
             ..self,
-            row: Some(Row { id, phase: PFence, gens, abandoning: false }),
+            row: Some(Row { id, phase: PFence, gens, abandoning: false, round: 0 }),
             started: id,
             plans: self.plans.update(id, gens),
         }
@@ -641,7 +665,7 @@ impl Steps {
             && (
                 !run.row.abandoning
                 || exists k: K {
-                    !(run.row.id in self.cp[k].ended)
+                    !self.has_ended(k, run.row.id)
                 }
             )
         );
@@ -665,9 +689,11 @@ impl Steps {
         require let Some(run) = self.runs[r];
         require run.row.phase == PActivate && !run.row.abandoning;
         require self.may_act(run) && self.abandons(run.row);
+        require run.row.round < 2;
         let marked = Row {
             ..run.row,
             abandoning: true,
+            round: run.row.round + 1,
         };
         Self {
             ..self,
@@ -684,15 +710,29 @@ impl Steps {
         }
     }
 
-    // MARK_FIRST: Shard.endPromotion, one copy at a time.
+    // Whether a copy has done what endPromotion asks: recorded the end,
+    // or (ROUNDS) has nothing to record, not being a restored copy.
+    fn has_ended(self, k: K, id: Pid) -> Bool {
+        id in self.cp[k].ended || (ROUNDS && self.cp[k].gen == 0)
+    }
+
+    // MARK_FIRST: Shard.endPromotion, one copy at a time. With STALE_ENDS a
+    // copy of the call stays in flight: a retry whose first attempt also
+    // lands.
     action end_copy(self, r: RunId, k: K) -> Steps {
         require MARK_FIRST;
         require let Some(run) = self.runs[r];
         require run.row.abandoning && !run.sent && self.may_act(run);
         let c = self.cp[k];
-        require c.took != Some(run.row.id) && !(run.row.id in c.ended);
+        require c.took != Some(run.row.id) && !self.has_ended(k, run.row.id);
         Self {
             ..self,
+            net:
+                if STALE_ENDS {
+                    self.net | {End(k, run.row.id, run.row.round)}
+                } else {
+                    self.net
+                },
             cp:
                 self.cp.update(
                     k,
@@ -713,7 +753,7 @@ impl Steps {
         require run.row.abandoning && !run.sent && self.may_act(run);
         require self.took_any(run.row.id);
         require all k: K {
-            self.cp[k].took == Some(run.row.id) || run.row.id in self.cp[k].ended
+            self.cp[k].took == Some(run.row.id) || self.has_ended(k, run.row.id)
         };
         let id = run.row.id;
         Self {
@@ -724,6 +764,12 @@ impl Steps {
                         k -> CopySh {
                             ..self.cp[k],
                             ended: self.cp[k].ended - {id},
+                            reopened:
+                                if ROUNDS && self.cp[k].reopened[id] < run.row.round {
+                                    self.cp[k].reopened.update(id, run.row.round)
+                                } else {
+                                    self.cp[k].reopened
+                                },
                         }
                         for k: K
                     }
@@ -755,7 +801,7 @@ impl Steps {
                 && (
                     !MARK_FIRST
                     || all k: K {
-                        row.id in self.cp[k].ended
+                        self.has_ended(k, row.id)
                     }
                 )
                 && all k: K {
@@ -908,6 +954,24 @@ impl Steps {
                                 ended: if IDS { o.ended | {id} } else { o.ended },
                             }
                         ),
+                }
+            },
+            End(k, id, round) => {
+                let cs = s.cp[k];
+                if cs.took == Some(id) || (ROUNDS && (cs.gen == 0 || round <= cs.reopened[id])) {
+                    s
+                } else {
+                    Self {
+                        ..s,
+                        cp:
+                            s.cp.update(
+                                k,
+                                CopySh {
+                                    ..cs,
+                                    ended: cs.ended | {id},
+                                }
+                            ),
+                    }
                 }
             },
             Promote(k, id, g) => {
@@ -1075,6 +1139,8 @@ model fixed {
     const CHECK_ALL = true;
     const MARK_FIRST = true;
     const REOPEN = true;
+    const ROUNDS = true;
+    const STALE_ENDS = false;
     init = State::init;
     next = State::next;
     invariants = [
@@ -1299,5 +1365,25 @@ model carried_on {
 model carried_on_not_reopened {
     ..carried_on;
     const REOPEN = false;
+    expect = property(Steps::carried_on);
+}
+
+// Two copies, and every endPromotion may land again later (a retry whose
+// first attempt also landed): after the reopen, also on a copy discarded
+// meanwhile (which forgets what it reopened) and then restored as planned.
+// The promotion still ends committed.
+model carried_on_late_end {
+    ..carried_on;
+    const COPIES = 2;
+    const STALE_ENDS = true;
+}
+
+// Before the fix: a retry of the abandonment's endPromotion lands on a
+// copy after the reopen, and the copy records the promotion as ended
+// again: it refuses to take over for good, and its source's slots stay
+// fenced.
+model carried_on_stale_end {
+    ..carried_on_late_end;
+    const ROUNDS = false;
     expect = property(Steps::carried_on);
 }

@@ -13,13 +13,48 @@
 % (`validateClientIdempotencyKey`, `validateId`) or a comparison
 % (`=== null`): it reaches no other call, is bound to no other name and
 % is returned as it is nowhere, so only the stored form can reach a shard
-% or a coordinator. CONTRIBUTING.md, "Security rules".
+% or a coordinator. A header name is followed through the file's aliases
+% (`const H2 = IDEMPOTENCY_KEY_HEADER`), and in these files every
+% `headers.get` names its header by a string literal or a constant
+% (an UPPER_CASE name, set in the file to a string or alias of one when
+% it is the file's own): a name built at run time
+% (`"idempotency" + "-key"`, a template) could be the header unseen.
+% CONTRIBUTING.md, "Security rules".
 
 scoped_file("src/routes-kv.ts").
 scoped_file("src/routes-transactions.ts").
 
 header_name(H) :- ts:expr(H, _, name, "IDEMPOTENCY_KEY_HEADER", _, _).
 header_name(H) :- ts:expr(H, _, string, N, _, _), matchesRegex(N, "(?i)^idempotency-key$").
+header_name(H) :-
+  ts:expr(H, _, name, _, _, _),
+  ts:names(H, B),
+  ts:binding_init(B, I),
+  header_name(I).
+
+% A header named by a literal or a constant.
+constant_name(A) :- ts:expr(A, _, string, _, _, _).
+constant_name(A) :-
+  ts:expr(A, _, name, N, _, _),
+  matchesRegex(N, "^[A-Z][A-Z0-9_]*$"),
+  !local(A).
+constant_name(A) :-
+  ts:expr(A, _, name, N, _, _),
+  matchesRegex(N, "^[A-Z][A-Z0-9_]*$"),
+  ts:names(A, B),
+  ts:binding_init(B, I),
+  constant_name(I).
+local(A) :- ts:names(A, B), ts:binding_init(B, _).
+headers_get(E, File, Line) :-
+  ts:expr(E, _, call, get, File, Line),
+  ts:operand(E, 0, M),
+  ts:operand(M, 0, O),
+  ts:expr(O, _, member, headers, _, _).
+found(File, Line, "headers.get") :-
+  headers_get(E, File, Line),
+  scoped_file(File),
+  ts:argument(E, 0, A),
+  !constant_name(A).
 
 read_into(B) :-
   ts:binding_init(B, E),

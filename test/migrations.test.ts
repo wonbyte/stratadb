@@ -1,8 +1,14 @@
 import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import type { Coordinator } from "../src/coordinator";
+import {
+  KV_COMMITTED_MIGRATION,
+  KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
+} from "../src/kv-coordinator";
 import { runMigrations, type Migration } from "../src/migrations";
 import { SHARD_MIGRATIONS, type Shard } from "../src/shard";
-import { freshShard } from "./helpers";
+import { freshShard, unique } from "./helpers";
 
 function appliedVersions(storage: DurableObjectStorage): number[] {
   return storage.sql
@@ -102,6 +108,54 @@ describe("runMigrations", () => {
         { version: NEXT_VERSION + 1, name: "skips one", statements: [] },
       ];
       expect(() => runMigrations(state.storage, gap)).toThrow(/expected/);
+    });
+  });
+});
+
+describe("coordinator migration 7", () => {
+  it("rebuilds kv_committed without a rowid, keeping its rows", async () => {
+    // An object that never ran a migration: the table as migration 6
+    // made it (its first statement alters kv_txns, made by migration 4).
+    const stub = env.COORDINATOR.getByName(unique("migration-7"));
+    await runInDurableObject(stub, (_instance: Coordinator, state) => {
+      const sql = state.storage.sql;
+      sql.exec("CREATE TABLE kv_txns (txn_id TEXT PRIMARY KEY)");
+      for (const statement of KV_COMMITTED_MIGRATION) sql.exec(statement);
+      sql.exec(
+        `INSERT INTO kv_committed (txn_id, attempt, fingerprint, slots, forget_at)
+         VALUES ('a', 3, 'fa', '[1, 2]', 100), ('b', 4, 'fb', '[3]', 50)`,
+      );
+      for (const statement of KV_COMMITTED_WITHOUT_ROWID_MIGRATION) {
+        sql.exec(statement);
+      }
+      expect(
+        sql.exec("SELECT * FROM kv_committed ORDER BY txn_id").toArray(),
+      ).toEqual([
+        {
+          txn_id: "a",
+          attempt: 3,
+          fingerprint: "fa",
+          slots: "[1, 2]",
+          forget_at: 100,
+        },
+        {
+          txn_id: "b",
+          attempt: 4,
+          fingerprint: "fb",
+          slots: "[3]",
+          forget_at: 50,
+        },
+      ]);
+      const objects = sql
+        .exec<{ name: string; sql: string }>(
+          "SELECT name, sql FROM sqlite_master WHERE tbl_name = 'kv_committed' ORDER BY name",
+        )
+        .toArray();
+      expect(objects.map((object) => object.name)).toEqual([
+        "kv_committed",
+        "kv_committed_by_forget",
+      ]);
+      expect(objects[0]?.sql).toContain("WITHOUT ROWID");
     });
   });
 });

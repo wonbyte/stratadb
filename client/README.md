@@ -9,16 +9,18 @@ the ledger, with retries that never apply a write twice.
 - **Safe retries.** Every key-value write, commit and transfer carries an
   idempotency key (yours, or a fresh one per call, made before the first
   attempt); opening an account needs none, as opening it again returns
-  it. After a `503`, a `429`, a dropped connection or an attempt that took
-  too long, the client waits (full-jitter backoff, at least the server's
+  it. After a `503`, a `429`, a dropped connection (before or during the
+  answer's body) or an attempt that took too long, the client waits (full-jitter backoff, at least the server's
   `Retry-After`) and sends the same request again with the same key, so
   the write is applied at most once and the retry reports what happened.
 - **Typed errors.** Anything else throws a `StrataError` carrying the
   status, the machine-readable `code`, the `reason` and the `requestId`,
   including a request that got no answer (status 0, code `network` or
-  `timeout`), a success whose body is not JSON (code `bad_response`) and
-  a request the client could not build, such as a header value with a
-  newline (status 0, code `invalid_request`, never sent).
+  `timeout`), an answer whose body broke off or stalled (its status, code
+  `network` or `timeout`), a success whose body is not JSON (code
+  `bad_response`) and a request the client could not build, such as a
+  header value with a newline or a key with a lone UTF-16 surrogate
+  (status 0, code `invalid_request`, never sent).
 - **Cancellable.** Every key-value, transaction and ledger call takes a
   `signal`.
 
@@ -132,8 +134,8 @@ try {
 
 A `StrataError` with `outcomeUnknown` true means the write may or may
 not have been applied: send it again with the same `idempotencyKey` to
-find out. That is: no answer (`network`, `timeout`), an answer that is
-not JSON (`bad_response`), or a 5xx that outlasted the retries, unless it
+find out. That is: no answer or only part of one (`network`, `timeout`),
+an answer that is not JSON (`bad_response`), or a 5xx that outlasted the retries, unless it
 is one that changes nothing (`read_only`, `key_locked`, `stale_map`,
 `slot_migrating`). That includes `unavailable`, `transfer_in_progress`,
 `overloaded`, `internal` and a gateway's error without a code (a 502,
@@ -296,18 +298,23 @@ async function handle(db: Strata, key: string): Promise<Response> {
 
 ## Options
 
-| Option            | Default | Meaning                                          |
-| ----------------- | ------- | ------------------------------------------------ |
-| `token`           |         | the app's API token (required)                   |
-| `url`             |         | the deployment's URL; or pass `binding`          |
-| `binding`         |         | a service binding to the stratadb Worker         |
-| `caller`          |         | your app's name in stratadb's logs and limits    |
-| `retries`         | 3       | retries after a 503, a 429 or a network error    |
-| `retryBaseMs`     | 100     | base of the exponential backoff                  |
-| `retryMaxMs`      | 5000    | longest wait between retries                     |
-| `timeoutMs`       | 10000   | how long one attempt may take; 0 for no limit    |
-| `maxRetryAfterMs` | 30000   | a longer `Retry-After` is thrown, not waited out |
-| `fetch`           |         | a `fetch` to use instead of the global one       |
+| Option            | Default | Meaning                                                      |
+| ----------------- | ------- | ------------------------------------------------------------ |
+| `token`           |         | the app's API token (required)                               |
+| `url`             |         | the deployment's URL; or pass `binding`                      |
+| `binding`         |         | a service binding to the stratadb Worker                     |
+| `caller`          |         | your app's name in stratadb's logs and limits                |
+| `retries`         | 3       | retries after a 503, a 429 or a network error                |
+| `retryBaseMs`     | 100     | base of the exponential backoff                              |
+| `retryMaxMs`      | 5000    | longest wait between retries                                 |
+| `timeoutMs`       | 10000   | how long one attempt may take, body included; 0 for no limit |
+| `maxRetryAfterMs` | 30000   | a longer `Retry-After` is thrown, not waited out             |
+| `fetch`           |         | a `fetch` to use instead of the global one                   |
+
+`timeoutMs` runs until the whole answer has arrived, its body included: a
+value read with `get` or `getBytes` too. A body that stalls is given up
+and retried like a lost connection; raise `timeoutMs` (or pass 0 and a
+`signal`) to read large values over a slow link.
 
 ## License
 
