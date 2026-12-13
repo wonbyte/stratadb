@@ -79,6 +79,7 @@ import {
   LEDGER_MIGRATION_STATEMENTS,
   listEntries,
   listEntryLegs,
+  ownedAccountSlot,
   type Account,
   type AccountKind,
   type CreateAccountOutcome,
@@ -143,6 +144,7 @@ import {
   type PromotionPlan,
 } from "./promotion";
 import { withRetry } from "./retry";
+import { callOwner } from "./router";
 import {
   beginTracking,
   claimForExport,
@@ -675,6 +677,26 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /** Reads a ledger account. */
   getAccount(accountId: string): Result<Account> {
     return capture(() => getAccount(this.sql, accountId));
+  }
+
+  /**
+   * The leg a transfer left in an account's ledger, or null when it left
+   * none. Asked by the holder of the transfer's other leg once no
+   * coordinator remembers the transfer (see resolveHold).
+   * @returns `stale_map` or `slot_migrating` if this shard does not serve
+   *   the account.
+   */
+  committedLeg(
+    accountId: string,
+    transferId: string,
+  ): Result<{ counterparty: string; amount: number } | null> {
+    return capture(() => {
+      ownedAccountSlot(this.sql, accountId);
+      const entry = findEntry(this.sql, accountId, transferId);
+      return entry === null
+        ? null
+        : { counterparty: entry.counterparty, amount: entry.amount };
+    });
   }
 
   /**
@@ -1804,8 +1826,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           this.env.COORDINATOR.getByName(hold.transferId).resolve(leg),
         );
       }
-      // Known to neither: over and forgotten, never a missed commit.
-      const decision: Decision = answer === "unknown" ? "abort" : answer;
+      const decision: Decision =
+        answer === "unknown" ? await this.decideForgotten(hold) : answer;
       const applied = capture(() =>
         this.write(() => this.applyDecision(hold, decision)),
       );
@@ -1824,6 +1846,29 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ...errorFields(error),
       });
     }
+  }
+
+  /**
+   * The decision for a hold no coordinator remembers. On a shard that was
+   * never rewound that is a transfer over and forgotten: a commit removes
+   * both holds before the record is deleted, so it was aborted. But a
+   * restored copy put into service (a promotion) can hold a leg its
+   * coordinator committed after the restore point and has since
+   * forgotten: aborting it would keep the other leg's money moved on one
+   * side only. The other leg's ledger, on its live owner, still says what
+   * happened: an entry for this transfer that pairs with this hold means
+   * it committed. Its absence means it did not: the other side then
+   * holds its leg or nothing, and decides abort by this same rule.
+   */
+  private async decideForgotten(hold: Hold): Promise<Decision> {
+    const other = await callOwner(this.env, [hold.counterparty], (shard) =>
+      shard.committedLeg(hold.counterparty, hold.transferId),
+    );
+    return other !== null &&
+      other.counterparty === hold.accountId &&
+      other.amount === -hold.amount
+      ? "commit"
+      : "abort";
   }
 
   /** Asks the coordinator of one prepared part for its decision. */

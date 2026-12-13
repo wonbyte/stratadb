@@ -10,6 +10,15 @@ changes.
 
 ### Unreleased
 
+- Fix: a promoted restored copy aborted a hold it had restored once the
+  transfer's coordinator had forgotten it (a day after it finished), even
+  when the transfer had committed and the other leg's money had moved: the
+  ledger no longer balanced. A shard now settles a hold no coordinator
+  knows from the other leg's ledger, committing it when that leg
+  committed. And a coordinator committing a transfer whose leg a restore
+  had dropped retried for ever; it now commits the other leg, records
+  `transfer_not_prepared` on the transfer and logs an error.
+
 - Fix: multi-slot transactions whose commit records expire part by part.
   A transaction still committing when one part's record expired (a shard
   of another part away for more than a day) was retried for ever; it now

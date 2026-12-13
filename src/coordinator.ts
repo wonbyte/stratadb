@@ -494,12 +494,13 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * that does not match the stored transfer, is told to abort: committing it
    * would apply a transfer nobody decided.
    *
-   * "No record" is answered `unknown`, which the asker treats as abort
-   * once no other coordinator can know the transfer either (see
-   * Shard.resolveHold): a record is always written before the first
-   * prepare is sent, so a missing record means the transaction is over and
-   * forgotten. That cannot be a commit the asker missed, because a commit
-   * removes both holds before the record is ever deleted.
+   * "No record" is answered `unknown`: a record is always written before
+   * the first prepare is sent, so a missing record means the transaction
+   * is over and forgotten. On a shard that was never rewound that cannot
+   * be a commit the asker missed, because a commit removes both holds
+   * before the record is ever deleted; a promoted restored copy can hold
+   * one, so the asker decides from the other leg's ledger (see
+   * Shard.decideForgotten).
    */
   resolve(leg: TransferLeg): Decision | "unknown" {
     const record = this.read(leg.transferId);
@@ -832,20 +833,56 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     terminal: "committed" | "aborted",
   ): Promise<void> {
     const { transferId } = record.transfer;
+    const lost: TransferLeg[] = [];
     await Promise.all(
-      legsOf(record).map((leg) =>
-        callOwner(this.env, [leg.accountId], (shard) =>
-          terminal === "committed"
-            ? shard.commitTransfer(leg, record.requestId)
-            : shard.abortTransfer(leg, record.requestId),
-        ),
-      ),
+      legsOf(record).map(async (leg) => {
+        try {
+          await callOwner(this.env, [leg.accountId], (shard) =>
+            terminal === "committed"
+              ? shard.commitTransfer(leg, record.requestId)
+              : shard.abortTransfer(leg, record.requestId),
+          );
+        } catch (error) {
+          // A leg that voted yes is neither held nor applied: a restored
+          // copy put into service in place of its shard (a promotion) was
+          // restored to before its prepare. Nothing can bring it back, so
+          // repeating the commit for ever would only hide that. The other
+          // leg still commits; the deep audit lists the transfer as
+          // unpaired, and the runbook says how to put it right.
+          if (
+            terminal === "committed" &&
+            error instanceof DomainError &&
+            error.code === "transfer_not_prepared"
+          ) {
+            lost.push(leg);
+            return;
+          }
+          throw error;
+        }
+      }),
     );
+    const failure: Failure | null =
+      lost.length === 0
+        ? record.failure
+        : {
+            code: "transfer_not_prepared",
+            reason: `committed, but the leg on ${lost.map((leg) => leg.accountId).join(" and ")} was lost to a restore and not applied`,
+          };
+    if (lost.length > 0) {
+      log("error", "transfer committed with a leg lost to a restore", {
+        transferId,
+        requestId: record.requestId,
+        lostLegs: lost.map((leg) => leg.accountId),
+      });
+    }
     this.sql.exec(
-      `UPDATE txns SET state = ?, purge_at = ?
+      `UPDATE txns SET state = ?, purge_at = ?, failure_code = ?,
+                       failure_reason = ?
        WHERE transfer_id = ? AND state = ? AND attempt = ?`,
       terminal,
       Date.now() + TXN_RETENTION_MS,
+      failure?.code ?? null,
+      failure?.reason ?? null,
       transferId,
       record.state,
       record.attempt,

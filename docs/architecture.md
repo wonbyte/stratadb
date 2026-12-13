@@ -309,7 +309,9 @@ What makes it safe:
 - **Two independent recovery paths.** The coordinator's alarm repeats the
   outstanding step until the transfer is over. Each shard's alarm also asks
   the coordinator about any hold that has waited too long. A decided
-  transfer is never abandoned.
+  transfer is never abandoned. A hold no coordinator remembers (only a
+  promoted restored copy can have one) is settled from the other leg's
+  ledger: an entry that pairs with it means the transfer committed.
 - **Resharding-safe.** Participants are addressed by account through the
   stale-map-aware router, and holds move with their slot.
 
