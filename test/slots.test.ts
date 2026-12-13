@@ -665,6 +665,44 @@ describe("copying while serving", () => {
         .toArray(),
     );
     expect(rows).toEqual([{ attempt: 2, adopted_from: null }]);
+    // A row the target already holds in full (copied before the source
+    // was rolled back to older code) keeps its trailing values when a
+    // short image of it changes the others.
+    valueOf(
+      await target.importSlotPage(
+        SLOT,
+        page([
+          {
+            table: "holds",
+            op: "put",
+            row: [alice, "x3", SLOT, "elsewhere", -5, 123, 4, 3],
+          },
+        ]),
+        TEST_MOVE,
+      ),
+    );
+    valueOf(
+      await target.importSlotPage(
+        SLOT,
+        page([
+          {
+            table: "holds",
+            op: "put",
+            row: [alice, "x3", SLOT, "elsewhere", -5, 456, 4],
+          },
+        ]),
+        TEST_MOVE,
+      ),
+    );
+    const held = await runInDurableObject(target, (_instance: Shard, state) =>
+      state.storage.sql
+        .exec(
+          "SELECT check_at, attempt, adopted_from FROM holds WHERE account_id = ? AND transfer_id = 'x3'",
+          alice,
+        )
+        .toArray(),
+    );
+    expect(held).toEqual([{ check_at: 456, attempt: 4, adopted_from: 3 }]);
     // More values than this code knows (newer code), or too few to name
     // the row and its slot, are refused.
     for (const row of [

@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- Fix: during a slot move whose source runs older code than the target
+  (a rollback in the middle of a move), a changed row from the source,
+  which lacks the newer trailing columns, no longer resets them on a row
+  the target already holds (a hold's `adopted_from`, the attempt an
+  adopted hold goes back to on an abort): it updates only the columns it
+  has.
+
 - Behaviour change: a value with a lone UTF-16 surrogate in
   `/transactions/commit` (`"x\ud800y"` in the JSON) answers 400
   `invalid_request`. It was stored as other bytes than it named and read
