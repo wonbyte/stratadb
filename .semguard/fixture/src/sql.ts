@@ -75,3 +75,27 @@ export function goodPlaceholders(values: string[], count: number) {
   sql.exec(`SELECT * FROM kv WHERE key IN (${placeholders(values.length)})`);
   sql.exec(`SELECT * FROM kv WHERE key IN (${placeholders(count)})`);
 }
+// More ways around it (found in review): a spec handed in as a
+// parameter, a `.map` callback that returns data or is not written in
+// place, an `exec` on a receiver of any other name, and `exec`
+// destructured off its receiver.
+const KEY_PATTERN = /^k(\d+)$/;
+export function badSqlMore(
+  spec: { name: string },
+  input: string,
+  anything: { exec(q: string): unknown },
+) {
+  sql.exec(`SELECT * FROM ${spec.name}`);
+  anything.exec(`SELECT ${input}`);
+  const { exec } = sql;
+  const { exec: run } = sql;
+  return [exec, run];
+}
+export function badSqlMap(input: string, format: (c: string) => string) {
+  sql.exec(`SELECT ${spec.columns.map(() => input).join(", ")} FROM kv`);
+  sql.exec(`SELECT ${spec.columns.map(format).join(", ")} FROM kv`);
+}
+export function goodSqlMore(input: string) {
+  const pattern = new RegExp("^k");
+  return [KEY_PATTERN.exec(input), pattern.exec(input), /k/.exec(input)];
+}

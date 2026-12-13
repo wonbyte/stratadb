@@ -367,6 +367,12 @@ src/sql.ts:51 sql-text-from-constants
 src/sql.ts:68 sql-text-from-constants
 src/sql.ts:71 sql-text-from-constants
 src/sql.ts:72 sql-text-from-constants
+src/sql.ts:88 sql-text-from-constants
+src/sql.ts:89 sql-text-from-constants
+src/sql.ts:90 sql-text-from-constants
+src/sql.ts:91 sql-text-from-constants
+src/sql.ts:95 sql-text-from-constants
+src/sql.ts:96 sql-text-from-constants
 src/transactions.ts:23 no-await-in-transactionSync
 src/transactions.ts:26 no-await-in-transactionSync
 src/transactions.ts:27 no-await-in-transactionSync

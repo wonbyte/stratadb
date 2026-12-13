@@ -5,54 +5,43 @@
 % text put together at run time is the way around that: a table name, a
 % column list or a `WHERE` clause spliced into a template from what a
 % caller passed would be an injection (THREAT-MODEL.md, I5, I8). So in
-% src/, the first argument of `sql.exec` (on a `sql` or `.sql`, a name
-% declared `SqlStorage` or an object type with an `exec`, or a local set to
-% one; `exec` is never taken off
-% it, as by `.bind`) is a string literal, an UPPER_CASE `const` set to SQL
-% text (not a parameter or `let`), a `const` set to SQL text, or a
-% template whose every substitution is SQL text: a string literal, an
+% src/, the first argument of every `.exec(...)` but a regular
+% expression's (a literal, or a name set to one or to `new RegExp`),
+% whatever its receiver is called (`exec` is never taken off it, by
+% `.bind` or by destructuring), is a string literal, an UPPER_CASE `const`
+% set to SQL text (not a parameter or `let`), a `const` set to SQL text,
+% or a template whose every substitution is SQL text: a string literal, an
 % UPPER_CASE constant (`HOLD_COLUMNS`), a `const` set to SQL text (`where`,
-% `columns`), a conditional or `??` / `||` of SQL text, `placeholders(n)` (src/changelog.ts's,
-% of a number literal, a `.length` or a name declared `number`),
-% or a table spec's `.name`, `.columns` or `.primaryKey` (a name `spec`,
-% which by convention holds one of the module's table specs:
-% `LOGGED_TABLES`, `specOf`, `trackedSpec`; one set to an object literal
-% holds only string literals and arrays of them), optionally `.slice(...)`,
-% `.map(...)`-ed and `.join(...)`-ed. What a `.map` callback returns is not
-% followed (it formats a column name). A statement handed in by a caller
-% (a migration's, a literal query) carries an exception that says where it
-% comes from. CONTRIBUTING.md, "Security rules".
+% `columns`), a conditional or `??` / `||` of SQL text, `placeholders(n)`
+% (src/changelog.ts's, of a number literal, a `.length` or a name declared
+% `number`), or a table spec's `.name`, `.columns` or `.primaryKey` (a
+% `const` named `spec`, which by convention holds one of the module's
+% table specs: `LOGGED_TABLES`, `specOf`, `trackedSpec`, never a
+% parameter; one set to an object literal holds only string literals and
+% arrays of them), optionally `.slice(...)`, `.map(...)`-ed and
+% `.join(...)`-ed. A `.map` takes a function written in place, whose
+% return is SQL text too (its parameters are the elements: SQL text). A
+% statement handed in by a caller (a migration's, a literal query)
+% carries an exception that says where it comes from. CONTRIBUTING.md,
+% "Security rules".
 
-sql_receiver(R) :- ts:expr(R, _, name, sql, _, _).
-sql_receiver(R) :- ts:expr(R, _, member, sql, _, _).
-% However it is spelled: a name declared `SqlStorage`, or a local set to
-% a receiver (`const s = db.sql`).
-sql_receiver(R) :-
-  ts:expr(R, _, name, _, _, _),
-  ts:names(R, B),
-  ts:binding_type(B, T),
-  ts:type(T, "reference", "SqlStorage", _, _).
-sql_receiver(R) :-
+% Every `.exec(...)` in src/ but a regular expression's (a literal, or a
+% name set to one or to `new RegExp(...)`): an `exec` on a receiver of
+% another spelling is checked too.
+regexp(R) :- ts:expr(R, _, regexp, _, _, _).
+regexp(R) :- ts:expr(R, _, new, "RegExp", _, _).
+regexp(R) :-
   ts:expr(R, _, name, _, _, _),
   ts:names(R, B),
   ts:binding_init(B, I),
-  sql_receiver(I).
-% Or one declared with an object type of its own that has an `exec`
-% (`s: { exec(query: string): unknown }`): SqlStorage by another name.
-sql_receiver(R) :-
-  ts:expr(R, _, name, _, _, _),
-  ts:names(R, B),
-  ts:binding_type(B, T),
-  ts:type(T, "type_literal", _, _, _),
-  ts:type_member(T, "exec", _, _).
-
+  regexp(I).
 sql_exec(C, File, Line) :-
   ts:expr(C, _, call, exec, File, Line),
   startsWith(File, "src/"),
   ts:operand(C, 0, M),
   ts:expr(M, _, member, exec, _, _),
   ts:operand(M, 0, R),
-  sql_receiver(R).
+  !regexp(R).
 
 % What is not SQL text, followed down the expression (no negation of a
 % recursive relation, so that the rule stratifies).
@@ -66,7 +55,9 @@ spec_member(X) :-
   ts:expr(X, _, member, N, _, _),
   matchesRegex(N, "^(name|columns|primaryKey)$"),
   ts:operand(X, 0, S),
-  ts:expr(S, _, name, spec, _, _).
+  ts:expr(S, _, name, spec, _, _),
+  ts:names(S, B),
+  ts:binding(B, _, "const", _, _, _).
 receiver(X, Y) :-
   ts:expr(X, _, call, Method, _, _),
   ts:operand(X, 0, M),
@@ -77,7 +68,14 @@ has_receiver(X) :- receiver(X, _).
 bad(X) :-
   ts:expr(X, _, Kind, _, _, _),
   notMatchesRegex(Kind, "^(string|name|template|logical|conditional|call|member)$").
-bad(X) :- ts:expr(X, _, name, _, _, _), !upper(X), !has_const_init(X).
+% A `.map` callback's parameters: the elements (and index) of SQL text.
+map_param(X) :-
+  ts:expr(X, _, name, _, _, _),
+  ts:names(X, B),
+  ts:param(F, _, B),
+  ts:expr(C, _, call, map, _, _),
+  ts:argument(C, 0, F).
+bad(X) :- ts:expr(X, _, name, _, _, _), !upper(X), !has_const_init(X), !map_param(X).
 % An UPPER_CASE name is a constant only if it is one: not a parameter or a
 % `let`, and a `const` set to SQL text.
 not_const(X) :-
@@ -140,6 +138,18 @@ bad(X) :-
   matchesRegex(Method, "^(slice|map|join)$"),
   receiver(X, Y),
   bad(Y).
+% What a `.map` callback returns is SQL text too.
+bad(X) :-
+  ts:expr(X, _, call, map, _, _),
+  ts:argument(X, 0, F),
+  ts:return(F, E),
+  bad(E).
+% A `.map` of anything but a function written in place is not followed.
+inline_function(F) :- ts:expr(F, _, function, _, _, _).
+bad(X) :-
+  ts:expr(X, _, call, map, _, _),
+  ts:argument(X, 0, F),
+  !inline_function(F).
 
 found(File, Line, "sql text") :-
   sql_exec(C, File, Line),
@@ -153,7 +163,17 @@ found(File, Line, "exec taken off its receiver") :-
   ts:expr(M, _, member, exec, File, Line),
   startsWith(File, "src/"),
   ts:operand(M, 0, R),
-  sql_receiver(R),
+  !regexp(R),
   !called(M).
+% Or destructured off it (`const { exec } = sql`, `{ exec: run }`).
+found(File, Line, "exec taken off its receiver") :-
+  ts:destructures(B, _),
+  ts:binding(B, _, _, _, File, Line),
+  startsWith(File, "src/"),
+  ts:identifier("exec", "name", File, Line).
+found(File, Line, "exec taken off its receiver") :-
+  ts:destructures(B, _),
+  ts:binding(B, _, _, "exec", File, Line),
+  startsWith(File, "src/").
 
 found(File, Line, What)
