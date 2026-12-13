@@ -271,13 +271,26 @@ export async function readBodyText(
 }
 
 /**
+ * Most bytes reserved for a body before any of it has arrived. A
+ * Content-Length is only the client's word: reserving all of it up front
+ * would let a client that declares the limit and then trickles bytes pin
+ * that much memory per request.
+ */
+export const INITIAL_BODY_BUFFER_BYTES = 1024 * 1024;
+
+/**
  * Reads a request body as bytes, refusing more than `maxBytes` without
  * buffering the excess.
  *
- * Holds one copy of the body where it can: with a Content-Length, the
- * bytes are written straight into a buffer of that size; a body that
- * arrives in one chunk is returned as it is. Only a body of unknown
- * length in several chunks is joined at the end.
+ * Holds one copy of the body where it can. With a Content-Length, the
+ * bytes are written straight into one buffer, which starts at no more than
+ * INITIAL_BODY_BUFFER_BYTES and grows as bytes arrive: doubling, and to
+ * the declared length once a quarter of it has arrived. So memory follows
+ * what was sent (at most four times it, plus the first megabyte), and an
+ * honest large body is copied at most once more, from a buffer of at most
+ * half its size. A body that arrives in one chunk is returned as it is.
+ * Only a body of unknown length in several chunks is joined at the end.
+ * What is returned never pins a buffer much larger than itself.
  *
  * @throws DomainError `payload_too_large`.
  */
@@ -295,7 +308,10 @@ export async function readBodyBytes(
     return new Uint8Array(0);
   }
 
-  let buffer = declared === null ? null : new Uint8Array(declared);
+  let buffer: Uint8Array | null =
+    declared === null
+      ? null
+      : new Uint8Array(Math.min(declared, INITIAL_BODY_BUFFER_BYTES));
   const chunks: Uint8Array[] = [];
   let total = 0;
   const reader = request.body.getReader();
@@ -310,7 +326,10 @@ export async function readBodyBytes(
       await reader.cancel();
       throw tooLarge(maxBytes);
     }
-    if (buffer !== null && total <= buffer.byteLength) {
+    if (buffer !== null && declared !== null && total <= declared) {
+      if (total > buffer.byteLength) {
+        buffer = grown(buffer, start, total, declared);
+      }
       buffer.set(value, start);
       continue;
     }
@@ -322,10 +341,10 @@ export async function readBodyBytes(
     chunks.push(value);
   }
   if (buffer !== null) {
-    return total === buffer.byteLength ? buffer : buffer.subarray(0, total);
+    return exactly(buffer, total);
   }
   if (chunks.length === 1 && chunks[0] !== undefined) {
-    return chunks[0];
+    return exactly(chunks[0], total);
   }
   const bytes = new Uint8Array(total);
   let offset = 0;
@@ -336,6 +355,42 @@ export async function readBodyBytes(
     chunks[index] = EMPTY;
   }
   return bytes;
+}
+
+/**
+ * A larger buffer holding the first `used` bytes of `buffer`, with room
+ * for `needed`: twice the size, or the declared length once that doubling
+ * passes half of it (so the last copy is from at most half the body).
+ */
+function grown(
+  buffer: Uint8Array,
+  used: number,
+  needed: number,
+  declared: number,
+): Uint8Array {
+  let size = Math.max(buffer.byteLength * 2, needed);
+  if (size * 2 > declared) {
+    size = declared;
+  }
+  const next = new Uint8Array(size);
+  next.set(buffer.subarray(0, used));
+  return next;
+}
+
+/** Slack beyond which a result is copied out of its larger buffer. */
+const MAX_BODY_SLACK_BYTES = 64 * 1024;
+
+/**
+ * The first `length` bytes of `bytes`, copied into a buffer of their own
+ * when a view would keep much more memory alive than it shows.
+ */
+function exactly(bytes: Uint8Array, length: number): Uint8Array {
+  if (length === bytes.byteLength && bytes.buffer.byteLength === length) {
+    return bytes;
+  }
+  return bytes.buffer.byteLength - length > MAX_BODY_SLACK_BYTES
+    ? bytes.slice(0, length)
+    : bytes.subarray(0, length);
 }
 
 /** The bytes as text, or null when they are not valid UTF-8. */

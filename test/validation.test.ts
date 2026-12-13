@@ -179,6 +179,34 @@ describe("reading a request body", () => {
     );
     expect([...longer]).toEqual([1, 2, 3, 4]);
   });
+
+  it("reserves memory for what arrives, not for what Content-Length claims", async () => {
+    // A client declaring 25 MiB and sending two bytes costs two bytes, not
+    // a 25 MiB buffer held for the whole request.
+    const read = await readBodyBytes(
+      streamed([bytes(1, 2)], { "content-length": String(25 * 1024 * 1024) }),
+      25 * 1024 * 1024,
+    );
+    expect([...read]).toEqual([1, 2]);
+    expect(read.buffer.byteLength).toBe(2);
+  });
+
+  it("grows a buffer for an honest large body and ends with one exact copy", async () => {
+    const mib = 1024 * 1024;
+    const chunks = Array.from({ length: 6 }, (_, index) =>
+      new Uint8Array(mib).fill(index + 1),
+    );
+    const read = await readBodyBytes(
+      streamed(chunks, { "content-length": String(6 * mib) }),
+      25 * mib,
+    );
+    expect(read.byteLength).toBe(6 * mib);
+    expect(read.buffer.byteLength).toBe(6 * mib);
+    for (let index = 0; index < 6; index++) {
+      expect(read[index * mib]).toBe(index + 1);
+      expect(read[index * mib + mib - 1]).toBe(index + 1);
+    }
+  });
 });
 
 describe("checking UTF-8 without decoding to one string", () => {
