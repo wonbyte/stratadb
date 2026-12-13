@@ -1,0 +1,26 @@
+// Examples for .semguard/rules/client-encodes-paths.dl: a function named
+// bad... is caught, one named good... is not.
+
+declare function send(request: object): Promise<Response>;
+declare function segment(value: string, label: string): string;
+declare function keyPath(key: string): string;
+
+export async function goodRequests(key: string, id: string) {
+  await send({ method: "GET", path: "/kv" });
+  await send({
+    method: "PUT",
+    path: keyPath(key),
+    headers: { "idempotency-key": crypto.randomUUID() },
+  });
+  await send({ method: "PUT", path: `/ledger/accounts/${segment(id, "id")}` });
+  await send({
+    method: "POST",
+    path: "/ledger/transfers",
+    headers: { "idempotency-key": id },
+  });
+}
+export async function badRequests(key: string, id: string) {
+  await send({ method: "GET", path: `/ledger/accounts/${id}` });
+  await send({ method: "DELETE", path: keyPath(key) });
+  await send({ method: "POST", path: "/transactions/commit", headers: {} });
+}

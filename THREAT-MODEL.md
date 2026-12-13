@@ -102,7 +102,8 @@ and the docs site do not ship in the Worker.
     its client, and a service-binding call against its caller name. From an address over its limit, a client
     token that would need a KV lookup is counted first, and unknown client names are cached apart from real
     ones, so guesses can neither cost lookups nor evict real clients' records.
-    Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes`.
+    Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes` (which also holds that
+    `refuseWritesWhenReadOnly` runs before any routing).
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
     token; neither opens the other, and a data token equal to an admin token refuses every request (503).
     Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
@@ -129,7 +130,8 @@ and the docs site do not ship in the Worker.
     request. Enforced: `src/kv.ts`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
-    `readLatest`.
+    `readLatest`. That only `src/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
+    `cacheOrigin` and never the request's URL or Host, is checked by semguard `cache-namespace`.
 - sinks: shard SQL, R2 large-value objects, Cache API entries.
 
 ### S3 Transactions
@@ -158,7 +160,9 @@ and the docs site do not ship in the Worker.
     token's account prefixes (when it has any); the credited account need not be. Enforced: `src/scope.ts`
     `requireAccounts`, `src/routes-ledger.ts`.
   - I10 A user account never goes below zero; a transfer id moves money at most once. Enforced:
-    `src/ledger.ts`, `src/coordinator.ts`.
+    `src/ledger.ts`, `src/coordinator.ts`; that the Worker and the Durable Objects retry only methods on an
+    idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
+    `idempotent-retries`.
 - sinks: balances and entries in shard SQL.
 
 ### S5 Operator routes, backup and restore, slot moves
@@ -210,11 +214,13 @@ and the docs site do not ship in the Worker.
 - reached by: P4 (through an application)
 - input: keys, account ids, values, options passed by the application
 - invariants:
-  - I12 Keys and ids are percent-encoded into the path. Enforced: `client/src/index.ts`.
+  - I12 Keys and ids are percent-encoded into the path. Enforced: `client/src/index.ts`; checked by semguard
+    `client-encodes-paths` (a path interpolates only `segment(...)` and `keyPath(...)`).
   - I13 Retries reuse one idempotency key per call, and `outcomeUnknown` is true after any answer (or none)
     that a write may have outlived: every 5xx but the four refusals that change nothing, no answer, and a
     success that is not JSON. A request the client cannot build is never sent. Enforced:
-    `client/src/index.ts`.
+    `client/src/index.ts`; that every retried write (a key's PUT or DELETE, a commit, a transfer) sends an
+    `idempotency-key` is checked by semguard `client-encodes-paths`.
 - sinks: the HTTP request to stratadb.
 
 ### S7 CI
@@ -246,7 +252,8 @@ and the docs site do not ship in the Worker.
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
-  `no-logged-secrets`.
+  `no-logged-secrets` (no path, prefix or `after` cursor is logged; the /admin audit line, which logs an
+  operator's path, is its one marked exception).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard

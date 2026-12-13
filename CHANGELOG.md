@@ -86,6 +86,22 @@ changes.
   and so is the release bundle that server tags built, which nothing
   released. `docs/deploying.md`, "Deploying".
 
+- Development only: six more security rules in `.semguard/rules`, and
+  two extended. `idempotent-retries`: a method called through
+  `withRetry`, `callOwner`, `callSharedOwner` or the Directory's
+  `callShard` is on a list of idempotent methods. `bounded-body-reads`:
+  request bodies are read only by `src/http.ts`, always with a limit.
+  `client-encodes-paths`: the client's paths interpolate only
+  `segment(...)` and `keyPath(...)`, and its retried writes send an
+  idempotency key. `cache-namespace`: only `src/read-cache.ts` uses the
+  Cache API, under the origin from `cacheOrigin`. `errors-carry-no-internals`:
+  a caught exception's text never reaches an error response or a
+  `DomainError`. `crypto-randomness`: `Math.random` only for backoff
+  jitter. `no-logged-secrets` now also forbids logging a path, a prefix
+  or an `after` cursor (the `/admin` audit line is a marked exception),
+  and `authenticated-routes` holds that `refuseWritesWhenReadOnly` runs
+  before any routing.
+
 - Development only: five more security rules in `.semguard/rules`.
   `scoped-data-routes`: no data route reaches a shard, a coordinator, the
   read cache or an R2 object before its token's scope is checked.

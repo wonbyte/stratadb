@@ -11,6 +11,7 @@ declare function requireBearerToken(
 const ADMIN_PREFIX = "/admin/";
 declare function enforceRateLimit(r: Request): Promise<void>;
 declare function dispatch(r: Request, h: object): Response;
+declare function refuseWritesWhenReadOnly(r: Request): Promise<void>;
 
 export async function goodRoute(request: Request, path: string) {
   if (path === "/health") {
@@ -21,6 +22,7 @@ export async function goodRoute(request: Request, path: string) {
     request,
     path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
   );
+  await refuseWritesWhenReadOnly(request);
   if (path === "/") return dispatch(request, {});
   return handleKv(request, path);
 }
@@ -32,6 +34,14 @@ export async function badLate(request: Request, path: string) {
     path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
   );
   return null;
+}
+export async function badWritable(request: Request, path: string) {
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  return handleKv(request, path);
 }
 export function badOpen(request: Request, path: string) {
   return handleKv(request, path);
@@ -50,6 +60,7 @@ export async function goodAdmin(request: Request, path: string) {
     request,
     path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
   );
+  await refuseWritesWhenReadOnly(request);
   if (path.startsWith(ADMIN_PREFIX)) {
     return handleAdmin(request, path.split("/"));
   }
@@ -58,6 +69,7 @@ export async function goodAdmin(request: Request, path: string) {
 export async function badAdminScope(request: Request, path: string) {
   await enforceRateLimit(request);
   await requireBearerToken(request, "api");
+  await refuseWritesWhenReadOnly(request);
   if (path.startsWith(ADMIN_PREFIX)) {
     return handleAdmin(request, path.split("/"));
   }
@@ -69,6 +81,7 @@ export async function badAdminBranch(request: Request, path: string) {
     request,
     path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
   );
+  await refuseWritesWhenReadOnly(request);
   if (path.startsWith("/admin")) {
     return handleAdmin(request, path.split("/"));
   }
