@@ -394,8 +394,9 @@ reachable.
 
 Transfer ids are unique per account, not globally. Reusing an id for a
 transfer between other accounts is accepted on one shard; across shards the
-coordinator for that id refuses it as a conflict. Clients should simply use
-a fresh id per transfer.
+coordinator for that id refuses it as a conflict (while it keeps the first
+transfer's record, 24 hours). Clients should treat transfer ids as one
+namespace and use a fresh id per transfer.
 
 **The audit reports `unpairedTransfers`.** If `pendingHolds` is also
 non-zero, a transfer is between its two commits: run the audit again in a

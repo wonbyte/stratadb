@@ -88,8 +88,10 @@ export function requireAccounts(
 }
 
 /**
- * A transfer id is the idempotency key of a transfer, and transfer ids are
- * one namespace for the whole deployment. A client with account prefixes
+ * A transfer id is the idempotency key of a transfer. It is remembered per
+ * account, but a coordinator is named after the id alone, so reusing one
+ * for other accounts may be refused: transfer ids are best treated as one
+ * namespace for the whole deployment (docs/api.md, "Ledger"). A client with account prefixes
  * names its transfers under one of them too, so that it can neither take
  * an id another tenant will use (answering it `idempotency_conflict` or
  * `transfer_in_progress`) nor learn, from such an answer, that another

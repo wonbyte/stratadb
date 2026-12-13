@@ -67,9 +67,9 @@ A client can be limited with a **scope**:
   whether the account exists (404 `account_not_found` otherwise). The
   client's transfer ids (its `Idempotency-Key`s on `POST
 /ledger/transfers`) must start with one of them too (403 otherwise):
-  transfer ids are one namespace for the deployment, and this keeps one
-  tenant from taking an id another will use, or learning that it was
-  used.
+  transfer ids are best treated as one namespace for the deployment (see
+  [Ledger](#ledger)), and this keeps one tenant from taking an id another
+  will use, or learning that it was used.
 
 Without a scope a client may use every key and every account, and has
 ledger `"write"`.
@@ -285,9 +285,15 @@ A client with account prefixes uses transfer ids under one of them
 (`shop:order-42`).
 Repeating a request with the same key returns the stored transfer with
 `Idempotent-Replayed: true` and moves no money. Reusing a key with different
-parameters is a 409. A transfer id is unique per account: the record of a
-transfer lives in the two accounts' histories, so it moves with them when
-data is rebalanced.
+parameters is a 409. The record of a transfer lives in the two accounts'
+histories (so it moves with them when data is rebalanced), and a transfer
+id is remembered per account: reusing one for a transfer that touches
+either account is a replay or a 409. Reusing it for two other accounts is
+not reliably caught: it may be refused (409, while the coordinator that
+ran the first, for 24 hours after it, remembers it) or applied as a new
+transfer (when the two accounts share a shard). So treat transfer ids as
+one namespace for the whole deployment and never reuse one; a client with
+account prefixes is held to ids under them for that reason (above).
 
 Failed transfers are not remembered: a transfer that was refused (for
 example for insufficient funds) changed nothing, so the same key may be

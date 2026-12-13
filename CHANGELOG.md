@@ -40,6 +40,13 @@ changes.
   Content-Length: a client that declared 25 MiB and trickled bytes held
   25 MiB per request. A short body no longer pins a larger buffer.
 
+- Docs: transfer ids are remembered per account, but reusing one for two
+  other accounts may be refused by the first transfer's coordinator or
+  applied, depending on where the accounts live; the API reference, the
+  README and the runbook now all say to treat them as one namespace.
+  `wrangler.jsonc` says what `RATE_LIMITER` counts: per client for an
+  authenticated request, per address for a failed one.
+
 - `POST /admin/restore-keys` checks `prefix` and `after` as `GET /kv`
   does (400 for a prefix longer than a key, or an `after` that is not a
   valid key; an empty or null `after` is the start), and reads a body
