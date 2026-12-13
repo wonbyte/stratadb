@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- API: a key listing (`GET /kv?prefix=`) looks at no more than 10,000
+  keys per page, deleted and expired ones included, and then ends the
+  page with a `next`: a prefix with many deleted keys no longer keeps one
+  request (and its shard) busy until they are all skipped. A page can
+  therefore hold fewer items than `limit`, or none, and still have a
+  `next`, which is then not always the last item's key; page until `next`
+  is null (the client's `listAll` does).
 - Logs: Workers Logs' real-time Issues are turned off
   (`observability.issues.enabled: false`) and query strings are redacted
   from any URL the platform still records

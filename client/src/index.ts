@@ -277,7 +277,11 @@ export interface ListPage {
   readonly slot: number;
   readonly snapshot: number;
   readonly items: readonly KvItem[];
-  /** Pass as `after` for the next page; null on the last page. */
+  /**
+   * Pass as `after` for the next page; null on the last page. A page can
+   * hold fewer items than `limit`, or none, and still have one (the server
+   * stops after looking at so many deleted keys): page until it is null.
+   */
   readonly next: string | null;
 }
 

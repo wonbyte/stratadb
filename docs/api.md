@@ -152,9 +152,12 @@ not `user:`), so that every matching key lives in one slot and the listing
 is one cheap, consistent range read. It answers
 `{ "slot", "snapshot", "items": [{ key, value, version }], "next" }`, at
 most `limit` items (default 100, at most 1,000; a page also ends after
-about 1 MiB of values). When `next` is not null, ask again with
+about 1 MiB of values, or after looking at 10,000 keys, deleted and
+expired ones included). When `next` is not null, ask again with
 `after=<next>&snapshot=<snapshot>` for the following page: every page
-then shows the same moment (for five minutes). `values=false` lists keys
+then shows the same moment (for five minutes). A page can hold fewer
+items than `limit`, or none, and still have a `next`: keep going until
+`next` is null. `next` is not always the last item's key. `values=false` lists keys
 and versions only. A `prefix` longer than a key may be, or an `after`
 that is not a valid key, answers 400.
 

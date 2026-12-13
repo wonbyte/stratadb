@@ -131,6 +131,13 @@ export const MAX_SCAN_LIMIT = 1_000;
  * it (always with at least one item), and `next` continues it.
  */
 export const SCAN_PAGE_BYTES = 1024 * 1024;
+/**
+ * Most keys one scan page looks at, live or not. Deleted and expired keys
+ * are skipped, and a prefix of many could otherwise keep one request (and
+ * the Durable Object) busy for as long as it takes to skip them all; at
+ * this many the page ends, even short or empty, and `next` continues it.
+ */
+export const SCAN_MAX_ROWS = 10_000;
 
 /**
  * How long a superseded version (and so the snapshots that need it) is
@@ -541,7 +548,11 @@ function snapshotFor(meta: KvSlotMeta, requested: number | null): number {
 
 /** One page of a prefix scan. */
 export interface KvScanPage extends KvSnapshot {
-  /** The key to continue after (with the same snapshot); null at the end. */
+  /**
+   * The key to continue after (with the same snapshot); null at the end.
+   * Not always a listed key: a page that stopped among deleted keys ends
+   * at the last one it looked at.
+   */
   readonly next: string | null;
 }
 
@@ -611,7 +622,9 @@ export function prefixSlot(prefix: string): number {
 /**
  * Lists the live keys of one slot that start with `prefix`, in key order,
  * after `after`, at one snapshot. Consecutive pages read with the snapshot
- * of the first see one consistent state (for five minutes).
+ * of the first see one consistent state (for five minutes). A page looks
+ * at no more than `maxRows` keys, deleted and expired ones included, so a
+ * page can be short, or empty, and still have a `next`.
  *
  * @param withValues false to list keys and versions only.
  * @throws DomainError as {@link readKeys}, and `key_locked` while a
@@ -627,6 +640,7 @@ export function scanKeys(
     readonly withValues: boolean;
   },
   options: ReadOptions,
+  maxRows: number = SCAN_MAX_ROWS,
 ): KvScanPage {
   const slot = prefixSlot(scan.prefix);
   if (
@@ -668,6 +682,8 @@ export function scanKeys(
   const items: KvItem[] = [];
   let bytes = 0;
   let more = false;
+  let examined = 0;
+  let lastExamined: string | null = null;
   // One row per key: the newest version at or below the snapshot. The
   // primary key (key, seq) makes this a range scan of the prefix. No await
   // happens while the cursor is open, so stopping early is safe.
@@ -687,8 +703,16 @@ export function scanKeys(
     at,
     at,
   )) {
+    if (examined === maxRows) {
+      // Ends at the last key looked at, live or not: the next page starts
+      // after it.
+      more = true;
+      break;
+    }
+    examined += 1;
     const item = itemOf(row.key, row, options.now);
     if (item.version === null) {
+      lastExamined = row.key;
       continue;
     }
     if (
@@ -698,6 +722,7 @@ export function scanKeys(
       more = true;
       break;
     }
+    lastExamined = row.key;
     const value = scan.withValues ? item.value : null;
     items.push({ ...item, value });
     bytes += row.key.length + (value?.length ?? 0);
@@ -705,7 +730,7 @@ export function scanKeys(
   return {
     snapshot: at,
     items,
-    next: more ? (items.at(-1)?.key ?? null) : null,
+    next: more ? lastExamined : null,
   };
 }
 
