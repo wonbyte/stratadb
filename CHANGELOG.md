@@ -160,6 +160,18 @@ client_exists`. Not always: two creations, even from one location, can
   the same transfer again once its coordinator forgot it, not with a
   reversing transfer under a new id.
 
+- Fix: a leg the coordinator recorded as lost could still be applied by
+  a late copy of its attempt's prepare (which made a fresh hold) followed
+  by a late copy of the commit, so `lost_accounts` named a leg that was in
+  the ledger and the runbook's repair would have moved the money twice. A
+  commit that finds its leg neither held nor applied now leaves a
+  tombstone of the attempt (shard migration 22, table `lost_legs`: logged,
+  backed up, restored and moved with its slot, deleted after a week), and
+  a prepare of that attempt or an earlier one is refused
+  (`transfer_in_progress`). The transfer sent again, a later attempt, is
+  not refused. `specs/transfer.spock` checks that a leg recorded lost is
+  not in the ledger, with three messages in flight.
+
 - Fix: a promoted copy holding a prepared part of a multi-slot
   transaction aborted it when the part was of an earlier attempt of the
   same transaction that then committed, or when the coordinator had

@@ -200,8 +200,10 @@ and the docs site do not ship in the Worker.
     rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
     (unless that shard was restored to before it held the leg), also when the transfer is sent again after
     its record's purge and that attempt is given up (an adopted hold goes back to the attempt it was made
-    for); a leg the coordinator recorded as lost is never applied later. Enforced: `src/ledger.ts`,
-    `src/holds.ts` (`abortLeg`), `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
+    for); a leg the coordinator recorded as lost is never applied later by that attempt (its commit leaves a
+    tombstone that refuses a late prepare, `lost_legs`, which moves with its slot), only by the transfer
+    sent again. Enforced: `src/ledger.ts`,
+    `src/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
     `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.

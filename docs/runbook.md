@@ -596,7 +596,10 @@ What to know before promoting:
   prepared after it too is committed without that leg (logged as
   `transfer committed with a leg lost to a restore`, the record's
   `failure` is `transfer_not_prepared`); it shows in `unpairedTransfers`,
-  and that leg is never applied later by the in-doubt check.
+  and that leg is never applied later by that attempt: neither by the
+  in-doubt check nor by a late copy of its prepare and commit (the commit
+  leaves a tombstone on the shard, kept for a week, that refuses the
+  prepare). Sending the transfer again, as above, applies it.
 - Promotion is refused while slots are being moved, and a rebalance is
   refused while a promotion runs. It is also refused when a slot the
   source owns now moved onto it after the restore point: the copy has no

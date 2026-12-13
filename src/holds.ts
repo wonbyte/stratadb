@@ -23,6 +23,17 @@
  *  - commit on a leg that is already applied does nothing;
  *  - abort on a leg with no hold does nothing.
  *
+ * A commit that finds its leg neither held nor applied (a restored copy put
+ * into service lost the hold) leaves a tombstone of the attempt in
+ * `lost_legs`, and a prepare of that attempt or an earlier one is refused
+ * from then on. The coordinator records such a leg as lost and finishes
+ * without it; without the tombstone a late copy of the prepare would make a
+ * fresh hold, and a late copy of the commit would apply it, so the leg
+ * recorded lost would be in the ledger after all. A later attempt (the
+ * transfer sent again, which is how an operator puts the lost leg right)
+ * is not refused. Tombstones are data: logged, backed up, restored and
+ * moved with their slot like holds, and deleted once they expire.
+ *
  * Like the rest of the ledger, every function is synchronous and runs
  * inside `transactionSync`.
  */
@@ -111,6 +122,49 @@ export const HOLD_ATTEMPT_MIGRATION_STATEMENTS: Migration["statements"] = [
 export const HOLD_ADOPTED_MIGRATION_STATEMENTS: Migration["statements"] = [
   "ALTER TABLE holds ADD COLUMN adopted_from INTEGER",
 ];
+
+/**
+ * Tombstones of legs a commit found neither held nor applied (see the
+ * module comment). One per account and transfer id: the newest attempt.
+ */
+export const LOST_LEGS_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE TABLE lost_legs (
+     account_id TEXT NOT NULL,
+     transfer_id TEXT NOT NULL,
+     slot INTEGER NOT NULL,
+     attempt INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL,
+     PRIMARY KEY (account_id, transfer_id)
+   ) WITHOUT ROWID`,
+  `CREATE INDEX lost_legs_by_slot ON lost_legs (slot, account_id, transfer_id)`,
+  `CREATE INDEX lost_legs_by_expiry ON lost_legs (expires_at)`,
+];
+
+/** The columns of `lost_legs`, in the order row images list them. */
+export const LOST_LEGS_COLUMNS: readonly string[] = [
+  "account_id",
+  "transfer_id",
+  "slot",
+  "attempt",
+  "expires_at",
+];
+
+/** The newest attempt whose leg a commit recorded lost, or null. */
+function lostAttempt(
+  sql: SqlStorage,
+  accountId: string,
+  transferId: string,
+): number | null {
+  return (
+    sql
+      .exec<{ attempt: number }>(
+        "SELECT attempt FROM lost_legs WHERE account_id = ? AND transfer_id = ?",
+        accountId,
+        transferId,
+      )
+      .toArray()[0]?.attempt ?? null
+  );
+}
 
 type HoldRow = {
   account_id: string;
@@ -224,6 +278,17 @@ export function prepareLeg(
     }
     return "applied";
   }
+  // A commit of this attempt, or of a later one, found the leg neither
+  // held nor applied and the coordinator recorded it lost: a late prepare
+  // must not make a hold that a late commit would then apply.
+  const lost = lostAttempt(sql, leg.accountId, leg.transferId);
+  if (lost !== null && leg.attempt <= lost) {
+    // Not a "no" vote: the attempt is decided; this message is stale.
+    throw new DomainError(
+      "transfer_in_progress",
+      `transfer ${leg.transferId} was committed without this leg; it cannot be prepared again under that attempt`,
+    );
+  }
   // Already prepared (a retried or duplicated prepare), possibly by an
   // earlier attempt with the same parameters. A newer attempt adopts that
   // reservation; an older one never takes it back, so a late message from
@@ -302,14 +367,69 @@ export function prepareLeg(
  *   this means a restored copy put into service lost the leg.
  */
 export function commitLeg(sql: SqlStorage, leg: TransferLeg): void {
+  if (settleCommit(sql, leg) !== "done") {
+    throw notPrepared(leg);
+  }
+}
+
+/**
+ * commitLeg for the coordinator's commit message: a leg neither held nor
+ * applied also leaves its tombstone, expiring at `expiresAt` (see the
+ * module comment). Returns false for such a leg, and for a leg held or
+ * applied with other parameters, instead of throwing, so that the caller
+ * commits the tombstone before it reports `notPrepared`.
+ */
+export function commitLegOrRecordLost(
+  sql: SqlStorage,
+  leg: TransferLeg,
+  expiresAt: number,
+): boolean {
+  const outcome = settleCommit(sql, leg);
+  if (outcome === "lost") {
+    sql.exec(
+      `INSERT INTO lost_legs
+         (account_id, transfer_id, slot, attempt, expires_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (account_id, transfer_id) DO UPDATE
+         SET attempt = MAX(attempt, excluded.attempt),
+             expires_at = MAX(expires_at, excluded.expires_at)`,
+      leg.accountId,
+      leg.transferId,
+      ownedAccountSlot(sql, leg.accountId),
+      leg.attempt,
+      expiresAt,
+    );
+  }
+  return outcome === "done";
+}
+
+/** The `transfer_not_prepared` failure of a commit. */
+export function notPrepared(leg: TransferLeg): DomainError {
+  return new DomainError(
+    "transfer_not_prepared",
+    `transfer ${leg.transferId} has no matching prepared leg on account ${leg.accountId}`,
+  );
+}
+
+/**
+ * The commit itself: "done" when the leg is applied (now or before),
+ * "lost" when it is neither held nor applied, "mismatch" when the account
+ * holds or applied something else under the transfer id.
+ */
+function settleCommit(
+  sql: SqlStorage,
+  leg: TransferLeg,
+): "done" | "lost" | "mismatch" {
   const slot = ownedAccountSlot(sql, leg.accountId);
   const hold = findHold(sql, leg.accountId, leg.transferId);
   if (hold === null) {
     const entry = findEntry(sql, leg.accountId, leg.transferId);
-    if (entry !== null && sameLeg(entry, leg)) {
-      return;
+    if (entry === null) {
+      return "lost";
     }
-  } else if (canCommit(hold, leg)) {
+    return sameLeg(entry, leg) ? "done" : "mismatch";
+  }
+  if (canCommit(hold, leg)) {
     // The prepare-time checks plus the hold guarantee this cannot overdraw.
     const account = requireAccount(sql, leg.accountId);
     postEntry(
@@ -321,12 +441,9 @@ export function commitLeg(sql: SqlStorage, leg: TransferLeg): void {
       hold.amount,
     );
     deleteHold(sql, leg.accountId, leg.transferId);
-    return;
+    return "done";
   }
-  throw new DomainError(
-    "transfer_not_prepared",
-    `transfer ${leg.transferId} has no matching prepared leg on account ${leg.accountId}`,
-  );
+  return "mismatch";
 }
 
 /**
@@ -422,6 +539,37 @@ export function nextHoldCheck(sql: SqlStorage): number | null {
   return sql
     .exec<{ at: number | null }>(
       `SELECT MIN(check_at) AS at FROM holds
+       WHERE slot IN (SELECT slot FROM slots WHERE state = 'owned')`,
+    )
+    .one().at;
+}
+
+/**
+ * Deletes up to `limit` tombstones of lost legs that expired by `now`, in
+ * slots this shard owns (one in a frozen or moving slot goes with it).
+ * Returns how many it deleted.
+ */
+export function sweepLostLegs(
+  sql: SqlStorage,
+  now: number,
+  limit: number,
+): number {
+  return sql.exec(
+    `DELETE FROM lost_legs WHERE (account_id, transfer_id) IN (
+       SELECT account_id, transfer_id FROM lost_legs
+       WHERE expires_at <= ?
+         AND slot IN (SELECT slot FROM slots WHERE state = 'owned')
+       ORDER BY expires_at LIMIT ?)`,
+    now,
+    limit,
+  ).rowsWritten;
+}
+
+/** When the next tombstone in an owned slot expires, or null for none. */
+export function nextLostLegExpiry(sql: SqlStorage): number | null {
+  return sql
+    .exec<{ at: number | null }>(
+      `SELECT MIN(expires_at) AS at FROM lost_legs
        WHERE slot IN (SELECT slot FROM slots WHERE state = 'owned')`,
     )
     .one().at;

@@ -343,6 +343,59 @@ describe("attempts", () => {
   });
 });
 
+describe("tombstones of lost legs", () => {
+  it("refuses a late prepare of a lost leg's attempt, and expires", async () => {
+    const shard = await openShard();
+    const leg = { ...credit("lost", 10), attempt: 5 };
+    expect(codeOf(await shard.commitTransfer(leg, REQUEST_ID))).toBe(
+      "transfer_not_prepared",
+    );
+    for (const attempt of [4, 5]) {
+      expect(
+        codeOf(await shard.prepareTransfer({ ...leg, attempt }, REQUEST_ID)),
+      ).toBe("transfer_in_progress");
+    }
+    expect((await shard.auditLedger()).pendingHolds).toBe(0);
+    // A later commit recording the leg lost again raises the attempt.
+    expect(
+      codeOf(await shard.commitTransfer({ ...leg, attempt: 7 }, REQUEST_ID)),
+    ).toBe("transfer_not_prepared");
+    expect(
+      codeOf(await shard.prepareTransfer({ ...leg, attempt: 6 }, REQUEST_ID)),
+    ).toBe("transfer_in_progress");
+
+    // Expired, the alarm deletes it.
+    await runInDurableObject(shard, async (instance: Shard, state) => {
+      state.storage.sql.exec("UPDATE lost_legs SET expires_at = 1");
+      await instance.alarm();
+      expect(
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM lost_legs")
+          .one().n,
+      ).toBe(0);
+    });
+    expect(
+      valueOf(await shard.prepareTransfer({ ...leg, attempt: 6 }, REQUEST_ID)),
+    ).toBe("prepared");
+  });
+
+  it("leaves no tombstone for a leg applied or held with other parameters", async () => {
+    const shard = await openShard();
+    const leg = credit("other", 10);
+    valueOf(await shard.prepareTransfer(leg, REQUEST_ID));
+    expect(
+      codeOf(await shard.commitTransfer({ ...leg, amount: 11 }, REQUEST_ID)),
+    ).toBe("transfer_not_prepared");
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      expect(
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM lost_legs")
+          .one().n,
+      ).toBe(0);
+    });
+  });
+});
+
 describe("single-shard transfers and holds", () => {
   it("steps aside when the same transfer id is in flight as a prepared leg", async () => {
     const shard = await openShard();

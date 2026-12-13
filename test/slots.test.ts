@@ -43,7 +43,8 @@ function rowsHeld(shard: ShardStub, slot: number): Promise<number> {
       count("kv_versions") +
       count("accounts") +
       count("entries") +
-      count("holds")
+      count("holds") +
+      count("lost_legs")
     );
   });
 }
@@ -308,6 +309,42 @@ describe("slot move protocol", () => {
     expect((await target.auditLedger()).pendingHolds).toBe(0);
   });
 
+  it("moves the tombstones of lost legs, so a late prepare stays refused", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    const [alice] = keysInSlot(SLOT, 1, "acct") as [string];
+    valueOf(await source.createAccount(alice, "user"));
+    const leg = {
+      transferId: "lost-1",
+      accountId: alice,
+      counterparty: "someone-else",
+      amount: 10,
+      attempt: 3,
+    };
+    // The commit finds the leg neither held nor applied (a restored copy
+    // lost it): it leaves a tombstone.
+    expect(codeOf(await source.commitTransfer(leg, "r1"))).toBe(
+      "transfer_not_prepared",
+    );
+    expect(codeOf(await source.prepareTransfer(leg, "r2"))).toBe(
+      "transfer_in_progress",
+    );
+
+    await moveSlot(source, target, SLOT, 2);
+
+    expect(await rowsHeld(source, SLOT)).toBe(0);
+    for (const attempt of [2, 3]) {
+      expect(
+        codeOf(await target.prepareTransfer({ ...leg, attempt }, "r3")),
+      ).toBe("transfer_in_progress");
+    }
+    expect((await target.auditLedger()).pendingHolds).toBe(0);
+    // A later attempt is not refused.
+    expect(
+      valueOf(await target.prepareTransfer({ ...leg, attempt: 4 }, "r4")),
+    ).toBe("prepared");
+  });
+
   it("is frozen on the source and closed on the target during the copy", async () => {
     const source = await freshShard();
     const target = unassignedShard();
@@ -465,6 +502,7 @@ function slotRows(
       accounts: "account_id",
       entries: "account_id, version",
       holds: "account_id, transfer_id",
+      lost_legs: "account_id, transfer_id",
     };
     return Object.fromEntries(
       Object.entries(tables).map(([table, order]) => [
@@ -517,6 +555,20 @@ describe("copying while serving", () => {
         "r0",
       ),
     );
+    expect(
+      codeOf(
+        await source.commitTransfer(
+          {
+            transferId: "lost-early",
+            accountId: alice,
+            counterparty: "elsewhere",
+            amount: 5,
+            attempt: 1,
+          },
+          "r0",
+        ),
+      ),
+    ).toBe("transfer_not_prepared");
 
     let frozen: Record<string, unknown[][]> = {};
     await moveSlot(source, target, SLOT, 2, async () => {
@@ -535,6 +587,21 @@ describe("copying while serving", () => {
           "r1",
         ),
       );
+      // A lost leg's tombstone, written after the live copy.
+      expect(
+        codeOf(
+          await source.commitTransfer(
+            {
+              transferId: "lost-late",
+              accountId: bob,
+              counterparty: "elsewhere",
+              amount: 5,
+              attempt: 1,
+            },
+            "r2",
+          ),
+        ),
+      ).toBe("transfer_not_prepared");
       await runInDurableObject(source, (_instance: Shard, state) => {
         state.storage.sql.exec(
           "DELETE FROM kv_versions WHERE key = ? AND slot = ?",

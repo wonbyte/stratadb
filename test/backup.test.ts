@@ -83,8 +83,8 @@ let transferCounter = 0;
 
 /**
  * Applies a mix of every kind of change the shard supports: key-value
- * writes, overwrites, deletes, a multi-key commit, accounts, transfers and
- * a prepared (undecided) transfer leg.
+ * writes, overwrites, deletes, a multi-key commit, accounts, transfers, a
+ * prepared (undecided) transfer leg and a lost one.
  */
 async function writeMixedData(shard: ShardStub, round: string): Promise<void> {
   const any = { kind: "any" } as const;
@@ -156,7 +156,19 @@ async function writeMixedData(shard: ShardStub, round: string): Promise<void> {
       },
       REQUEST_ID,
     ),
+  ); // A commit that finds its leg neither held nor applied leaves a
+  // tombstone (holds.ts lost_legs).
+  const lost = await shard.commitTransfer(
+    {
+      transferId: `${round}-lost`,
+      accountId: `${round}-alice`,
+      counterparty: "elsewhere",
+      amount: 5,
+      attempt: 1,
+    },
+    REQUEST_ID,
   );
+  expect(lost.ok ? "ok" : lost.error.code).toBe("transfer_not_prepared");
 }
 
 /** Restores `source` into a brand-new shard and returns that shard. */

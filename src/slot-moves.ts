@@ -98,10 +98,20 @@ const TRACKED_AT_MIGRATION_11: readonly {
   { name: "holds", primaryKey: ["account_id", "transfer_id"] },
 ];
 
+/** Tracked tables created after migration 11, by the migration named. */
+const TRACKED_AFTER_MIGRATION_11: readonly {
+  readonly name: string;
+  readonly primaryKey: readonly string[];
+}[] = [
+  // Shard migration 22.
+  { name: "lost_legs", primaryKey: ["account_id", "transfer_id"] },
+];
+
 /** The names of the tracked tables. */
-export const TRACKED_TABLES: readonly string[] = TRACKED_AT_MIGRATION_11.map(
-  (table) => table.name,
-);
+export const TRACKED_TABLES: readonly string[] = [
+  ...TRACKED_AT_MIGRATION_11,
+  ...TRACKED_AFTER_MIGRATION_11,
+].map((table) => table.name);
 
 function trackingTriggers(table: {
   readonly name: string;
@@ -137,6 +147,20 @@ export const SLOT_MOVES_MIGRATION_STATEMENTS: Migration["statements"] = [
    ) WITHOUT ROWID`,
   ...TRACKED_AT_MIGRATION_11.flatMap(trackingTriggers),
 ];
+
+/**
+ * The tracking triggers of a table created after migration 11, for the
+ * migration that creates it.
+ */
+export function trackingStatements(table: string): string[] {
+  const spec = TRACKED_AFTER_MIGRATION_11.find(
+    (candidate) => candidate.name === table,
+  );
+  if (spec === undefined) {
+    throw new Error(`table ${table} is not tracked`);
+  }
+  return trackingTriggers(spec);
+}
 
 /** The fence of each slot's moves. See the module comment. */
 export const SLOT_MOVE_FENCE_MIGRATION_STATEMENTS: Migration["statements"] = [
