@@ -1,13 +1,29 @@
 # Changelog
 
 Notable changes to the stratadb server and to the TypeScript client
-(`@wonbyte/stratadb-client`). The server is deployed from `main`; the
-client is versioned with [Semantic Versioning](https://semver.org) and
-published when `client/package.json` changes.
+(`@wonbyte/stratadb-client`). The server is deployed by hand from `main`;
+the client is versioned with [Semantic Versioning](https://semver.org) and
+published by hand when `client/package.json` changes.
 
 ## Server
 
 ### Unreleased
+
+- Development only: GitHub Actions now only runs checks. `ci.yml` runs
+  `npm run check` on every pull request and push to `main`, on
+  GitHub-hosted runners, and is the only workflow: the deploy, client
+  publish, latency alert, restore drill, load test and deploy guide check
+  workflows are removed, so no workflow holds a secret or talks to
+  Cloudflare. Deploys are manual: `wrangler.jsonc` is the one
+  configuration, deployed with `npx wrangler deploy` (KV namespaces
+  provisioned on the first deploy, the R2 bucket `stratadb-backups`
+  named), followed by the read-only smoke test. `scripts/deploy.sh`,
+  `scripts/deploy-config.mjs` and its test, `deploy/*.json`,
+  `scripts/teardown.mjs` and `scripts/wait-for.mjs` are removed;
+  `scripts/latency-check.mjs` takes `--dataset` in place of
+  `--deployment`. The latency check, restore drill, load test and README
+  tour are run by hand (`docs/runbook.md`). `docs/deploying.md`, "Deploy
+  to your own account".
 
 - Development only: stratadb is a standalone project on GitHub again.
   CI, the production deploy, the client publish and the scheduled
@@ -196,6 +212,12 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### Unreleased
+
+- Published by hand (`npm publish` from `client/`), not by a workflow.
+  `publishConfig` no longer asks for provenance, which npm can only
+  generate in CI. No code changes.
 
 ### 0.3.5
 

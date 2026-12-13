@@ -68,7 +68,7 @@ const account = process.env.CLOUDFLARE_ACCOUNT_ID;
 const token = process.env.ANALYTICS_API_TOKEN;
 if (!token) {
   console.log(
-    "::warning::ANALYTICS_API_TOKEN is not set: latency alert skipped (see docs/runbook.md)",
+    "::warning::ANALYTICS_API_TOKEN is not set: latency check skipped (see docs/runbook.md)",
   );
   process.exit(0);
 }

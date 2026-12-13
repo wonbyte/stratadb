@@ -8,9 +8,10 @@ current" in that skill, and change it like code. -->
 
 stratadb is a key-value store with multi-key transactions and a double-entry ledger, run as a Cloudflare
 Worker (`src/index.ts`) over SQLite Durable Objects (shards), with KV (shard map, runtime config), R2
-(backups, large values) and the Cache API (read cache). It is one deployment (`db.wonbyte.dev`), single
-operator, used by server-side applications. The TypeScript client (`client/`) is published
-on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do not ship in the Worker.
+(backups, large values) and the Cache API (read cache). Each deployment is one Worker, deployed by hand
+with Wrangler from `wrangler.jsonc`, with a single operator, used by server-side applications. The
+TypeScript client (`client/`) is published on npm by hand. Tests (`test/`), `scripts/` (operator tools)
+and the docs site do not ship in the Worker.
 
 ## Principals
 
@@ -27,7 +28,7 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
   the deployment, including restore, rebalance, config and client management.
 - P6 Repository contributor: opens pull requests, possibly from a fork. Controls: code and the pipeline
   file of the PR. Trusted for: nothing until merged.
-- P7 Cloudflare account, the GitHub repository's admins and its environment secrets: trusted (out of scope).
+- P7 Cloudflare account and the GitHub repository's admins: trusted (out of scope).
 
 ## Assets
 
@@ -53,8 +54,8 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
   read cache answer that is staler than docs/api.md allows. Where: S2, S3, S5.
 - W6 Client library: a P4 string (key, account id) changes the method, path or route of the request the
   client sends, or a client retry applies a write twice. Where: S6.
-- W7 CI: a fork PR (P6) runs with the deploy's secrets, or input injection into a CI run.
-  Where: S7.
+- W7 CI: a PR (P6) gets a secret, write access to the repository or a way to reach Cloudflare through
+  a CI run, or input injection into a CI run. Where: S7.
 
 ## Not wanted
 
@@ -194,32 +195,25 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
   - I13 Retries reuse one idempotency key per call. Enforced: `client/src/index.ts`.
 - sinks: the HTTP request to stratadb.
 
-### S7 CI and release
+### S7 CI
 
-- paths: `.github/workflows/**`, `.github/dependabot.yml`, `scripts/**`, `deploy/*.json`, `wrangler*.jsonc`
-- reached by: P6, P5
-- input: PR code, workflow dispatch inputs (load test durations, budgets)
+- paths: `.github/workflows/ci.yml`, `.github/dependabot.yml`
+- reached by: P6
+- input: PR code, including changes to the workflow file itself
 - invariants:
-  - I14 Pull request code never runs with secrets or on a runner that deploys: every pull request (forks,
-    branches of this repository and Dependabot alike) runs the gate on a GitHub-hosted runner with a
-    read-only `GITHUB_TOKEN` and no environment, and the self-hosted runners chosen by `RUNNER`, when set,
-    take jobs only from workflows on `main`. Enforced: the runner group's workflow restriction (or, while
-    `RUNNER` is unset, no runner access at all), approval for fork pull requests, docs/deploying.md
-    "Self-hosted runners"; the `runs-on` expressions in `.github/workflows/` only choose, since a pull
-    request can edit them.
-  - I15 Secrets live in GitHub environments (`production`, `monitoring`), never as repository secrets, and
-    every environment admits only `main` (deployment-branch rule). `production` (the deploy, the restore
-    drill, the load test and the deploy guide check) waits for a required reviewer; the client is
-    published only from the `npm` environment, which npm's trusted publisher requires, so no npm token
-    exists. Every workflow's `GITHUB_TOKEN` is `contents: read` (plus `id-token: write` for the client
-    publish), and checkouts keep no credentials. Enforced: `environment` in `.github/workflows/*.yml`,
-    the repository's environment settings, docs/deploying.md "One-time setup".
-  - I22 The production deploy finishes with the read-only smoke test only: nothing a workflow runs writes
-    test data to production, and the load test and the deploy guide check deploy their own throwaway
-    Workers (`stratadb-loadtest`, `stratadb-guide`), which `scripts/teardown.mjs` deletes by those names
-    only. Enforced: `.github/workflows/deploy.yml`, `scripts/smoke.mjs --read-only`,
-    `scripts/teardown.mjs`.
-- sinks: Cloudflare deploys, npm publish.
+  - I14 GitHub Actions only checks: its one workflow, `ci.yml`, runs `npm run check` on pull requests and
+    pushes to `main` on GitHub-hosted runners, with a `contents: read` `GITHUB_TOKEN` and checkouts that
+    keep no credentials. No workflow deploys, publishes or talks to Cloudflare, and the repository holds
+    no Actions secrets or environments, so a pull request (forks, branches of this repository and
+    Dependabot alike) has nothing to steal. Enforced: `.github/workflows/ci.yml` (`permissions`,
+    `persist-credentials: false`, no `secrets.` reference), approval for fork pull requests,
+    docs/deploying.md "Continuous integration".
+  - I22 A deploy by hand to a deployment that holds real data ends with the read-only smoke test only:
+    the full smoke test, the load test and the README tour, which write data, run only against
+    `wrangler dev` or a throwaway deployment. Enforced: docs/deploying.md "Rules", docs/runbook.md
+    "Deploying"; `scripts/load.mjs` (`LOAD_CONFIRM`) and `scripts/readme-tour.mjs` (`TOUR_CONFIRM`,
+    production's address refused) refuse any host but localhost unless confirmed.
+- sinks: none outside GitHub: the job's output and status.
 
 ## Global invariants
 

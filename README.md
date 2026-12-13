@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml"><img alt="Deploy" src="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml/badge.svg"></a>
+  <a href="https://github.com/wonbyte/stratadb/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/wonbyte/stratadb/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <img alt="TypeScript strict" src="https://img.shields.io/badge/TypeScript-strict-3178c6">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20dependencies-0-success">
@@ -56,7 +56,7 @@ no runtime dependencies.
 | ⚡ **Fast reads**         | Reads are served from Cloudflare's edge cache whenever it holds the current version, and are never stale unless you ask.                                                              |
 | 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                                                                               |
 | 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                                                                         |
-| 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and an hourly latency alert.                                                                                      |
+| 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and a latency check for your alerts.                                                                              |
 
 **Good fit:** application state, user settings, carts and orders, feature
 data, balances and credits: anything that needs correctness more than
@@ -319,7 +319,7 @@ cluster to a point in time. The [runbook](docs/runbook.md) walks through
 each of these, plus alerts and incident playbooks. To deploy your own
 copy on your own Cloudflare account, follow
 [Deploy to your own account](docs/deploying.md#deploy-to-your-own-account): about ten minutes,
-five commands.
+by hand with Wrangler.
 
 ## How it works, in one minute
 
@@ -372,7 +372,7 @@ design trade-offs and how it is tested, is in
 | --------------------------------------------- | ------------------------------------------------------------ |
 | [API reference](docs/api.md)                  | Every route, header, status code and limit                   |
 | [How stratadb works](docs/architecture.md)    | Architecture, protocols, guarantees, design decisions, tests |
-| [Developing and deploying](docs/deploying.md) | Local development, CI, production setup, token rotation      |
+| [Developing and deploying](docs/deploying.md) | Local development, CI, deploying by hand, token rotation     |
 | [Runbook](docs/runbook.md)                    | Operating, monitoring, backups, restores and incidents       |
 | [TypeScript client](client/README.md)         | Calling stratadb from an app, with typed calls and retries   |
 | [Changelog](CHANGELOG.md)                     | What changed in each release of the server and the client    |

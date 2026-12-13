@@ -6,14 +6,15 @@ take the admin token; data routes take the API token, and neither token
 opens the other's routes:
 
 ```sh
-export URL=https://db.wonbyte.dev
+export URL=https://db.example.com    # your deployment's address
 export AUTH="authorization: Bearer <ADMIN_TOKEN>"
 export DATA_AUTH="authorization: Bearer <API_TOKEN>"
 ```
 
-Production is served on the custom domain `db.wonbyte.dev`, not on its
-`workers.dev` address, because the Cache API is a no-op on `workers.dev`:
-the read cache would never hit there.
+Worker names and datasets below are the defaults in `wrangler.jsonc`
+(`stratadb`, `stratadb_requests`); use yours if you changed them. Serve
+production on a custom domain, not on its `workers.dev` address: the Cache
+API is a no-op on `workers.dev`, so the read cache would never hit there.
 
 ## What has and has not been verified
 
@@ -25,7 +26,7 @@ real data depends on it.
 
 | Area                                     | Why it could not be verified locally            |
 | ---------------------------------------- | ----------------------------------------------- |
-| The deploy pipeline itself               | needs the Cloudflare account and the CI secrets |
+| A deploy itself                          | needs a Cloudflare account                      |
 | Automatic creation of KV and R2          | happens on the first real `wrangler deploy`     |
 | KV propagation delay (shard map, config) | local KV is instantly consistent                |
 | Cache API across locations and its TTLs  | one local cache; simulator ignores fake timers  |
@@ -49,32 +50,32 @@ within a second or two of `currentLsn`.
 
 The audit reads every account of every shard, and each shard serves
 nothing else while it is being read. That is quick on small shards; on
-large ones, run it at a quiet time. The deploy's smoke test deliberately
-does not run it.
+large ones, run it at a quiet time. The read-only smoke test that ends a
+deploy deliberately does not run it.
 
 ## Alerts
 
-Set up in the Cloudflare dashboard (Notifications), not in this repository:
+Set these up in the Cloudflare dashboard (Notifications); nothing in this
+repository sends alerts:
 
-| Alert                         | Fires when                                                                                   |
-| ----------------------------- | -------------------------------------------------------------------------------------------- |
-| `stratadb: /health failing`   | the health check on `db.wonbyte.dev/health` fails twice in a row, and again when it recovers |
-| `Workers: new error detected` | Workers Observability finds a new kind of error in any Worker of the account                 |
+| Alert                         | Fires when                                                                           |
+| ----------------------------- | ------------------------------------------------------------------------------------ |
+| `stratadb: /health failing`   | the health check on `<host>/health` fails twice in a row, and again when it recovers |
+| `Workers: new error detected` | Workers Observability finds a new kind of error in any Worker of the account         |
 
-And one in this repository, the Latency alert workflow (below).
+Add the latency check (below) on a schedule of your own.
 
-Both send email to the account's address. The health check
-(`stratadb-production-health`, under the zone's Health Checks) probes once
+Both send email to the account's address. The health check (under the
+zone's Health Checks) probes once
 a minute from Cloudflare's locations; `/health` is exempt from the WAF rule
 and the rate limit, so it reaches the Worker. The health check proves the
 Worker is up, not that the shards are: a backlog, a stuck move or a failing
 audit only shows in the logs and the daily checks above.
 
-### Latency alert
+### Latency check
 
-The Latency alert workflow (`.github/workflows/latency-alert.yml`) runs
-every hour at :41 (UTC). It reads the last hour of request metrics from Analytics
-Engine (`scripts/latency-check.mjs`) and fails when:
+`scripts/latency-check.mjs` reads the last hour of request metrics from
+Analytics Engine and fails (exit status 1) when:
 
 - a route that served at least 50 requests in the hour is over its budget:
   `/kv` p99 1,500 ms, `/transactions/commit` p99 1,500 ms,
@@ -85,35 +86,29 @@ The budgets sit well above normal. In early December 2026, hourly `/kv`
 p99 ran 200 to 500 ms until 2026-12-04 19:00 UTC, then 700 to 1,200 ms
 with no deploy in between. The rise was in cache misses, and since callers
 are recorded the slowest misses come from one application's `cron`
-caller. Override the budgets with the repository variable
-`LATENCY_BUDGETS` (the format of the script's `--budget`). A failed
-scheduled run is GitHub's notification (to whoever last changed the
-schedule) and shows in the repository's Actions tab.
+caller. Override the budgets with `--budget` (see the script's header for
+the format).
 
-Setup, once:
+It needs a Cloudflare API token with only **Account > Account Analytics
 
-1. Create a Cloudflare API token with only **Account > Account Analytics
-   > Read**, for this one account.
-2. Add it as the secret `ANALYTICS_API_TOKEN` of the repository's
-   `monitoring` environment, next to `CLOUDFLARE_ACCOUNT_ID`.
-
-Until the token exists, the hourly run passes with a warning. To look by
-hand:
+> Read**, for this one account. Nothing runs it for you: run it by hand, or
+> hourly from a scheduler you control (cron on a machine of yours, for
+> example), and alert on a non-zero exit:
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=... ANALYTICS_API_TOKEN=... \
-  node scripts/latency-check.mjs --window=180
+  node scripts/latency-check.mjs --window=180 --dataset=stratadb_requests
 ```
 
-Each failed run's summary lists every route's request count, 5xx count and
-p50/p95/p99. A breach in one hour with nothing in the logs is usually a
-burst of cold reads: watch the next hour. Two in a row, or 5xx, warrant a
-look at the logs.
+Without the token it passes with a warning. Its output lists every route's
+request count, 5xx count and p50/p95/p99. A breach in one hour with
+nothing in the logs is usually a burst of cold reads: watch the next hour.
+Two in a row, or 5xx, warrant a look at the logs.
 
 ## Logs
 
 Every log line is one JSON object (Workers Logs, or `npx wrangler tail
-stratadb-production`). Useful fields:
+stratadb`). Useful fields:
 
 | Field                                    | Meaning                                              |
 | ---------------------------------------- | ---------------------------------------------------- |
@@ -150,7 +145,8 @@ Messages worth alerting on:
 
 ## Metrics
 
-Dataset `stratadb_requests_<environment>` in Workers Analytics Engine.
+The dataset in `wrangler.jsonc` (`stratadb_requests` by default), in Workers
+Analytics Engine.
 
 Request rate, errors and latency by route, last hour:
 
@@ -161,7 +157,7 @@ SELECT
   SUM(IF(blob4 = '5xx', _sample_interval, 0)) AS errors,
   quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
   quantileExactWeighted(0.99)(double1, _sample_interval) AS p99_ms
-FROM stratadb_requests_production
+FROM stratadb_requests
 WHERE index1 != 'transfer' AND timestamp > NOW() - INTERVAL '1' HOUR
 GROUP BY route
 ORDER BY requests DESC
@@ -179,7 +175,7 @@ SELECT
   blob7 AS colo,
   SUM(_sample_interval) AS requests,
   quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms
-FROM stratadb_requests_production
+FROM stratadb_requests
 WHERE index1 != 'transfer' AND timestamp > NOW() - INTERVAL '1' DAY
 GROUP BY caller, colo
 ORDER BY requests DESC
@@ -189,7 +185,7 @@ Cache hit rate of key-value reads:
 
 ```sql
 SELECT blob5 AS cache, SUM(_sample_interval) AS reads
-FROM stratadb_requests_production
+FROM stratadb_requests
 WHERE blob1 = '/kv' AND blob2 = 'GET' AND timestamp > NOW() - INTERVAL '1' HOUR
 GROUP BY cache
 ```
@@ -202,18 +198,27 @@ SELECT
   blob3 AS failure,
   SUM(_sample_interval) AS transfers,
   SUM(IF(double1 > 0, _sample_interval, 0)) AS needed_recovery
-FROM stratadb_requests_production
+FROM stratadb_requests
 WHERE index1 = 'transfer' AND timestamp > NOW() - INTERVAL '1' DAY
 GROUP BY outcome, failure
 ```
 
 ## Deploying
 
-Merging to `main` runs the gate, waits for approval in the `production`
-environment, deploys production and runs a read-only smoke test
-(`.github/workflows/deploy.yml`). There is no staging environment:
-review the change and the gate result before approving, because the
-approval is the last check.
+Nothing deploys automatically: GitHub Actions only runs the checks. Deploy
+by hand from an up-to-date `main` whose CI passed, then run the read-only
+smoke test, and nothing else, against production
+([deploying](deploying.md#deploy-to-your-own-account)):
+
+```sh
+git switch main && git pull --ff-only && npm ci && npm run check
+npx wrangler deploy
+SMOKE_URL=$URL SMOKE_API_TOKEN=... SMOKE_ADMIN_TOKEN=... \
+  node scripts/smoke.mjs --read-only
+```
+
+There is no staging environment: review the change before deploying,
+because whoever deploys is the last check.
 
 - **Always `wrangler deploy`.** The configuration declares Durable Object
   classes in `exports`; `wrangler versions upload` and gradual rollouts are
@@ -226,29 +231,28 @@ approval is the last check.
   rollback (and the moment of a deploy) mixes versions. Never edit a
   migration that has been deployed; add a new one.
 - **Rolling back code** that did not change `exports`: revert the change
-  on `main` (the Deploy workflow deploys the revert), or `npx wrangler rollback --name
-stratadb-production`. Data written by the newer code stays; that is what
+  on `main` and deploy the revert by hand, or `npx wrangler rollback`. Data written by the newer code stays; that is what
   expand-then-contract is for.
 
 ### Tokens
 
-There are two, both secrets of the repository's `production` environment
-that every deploy uploads with the code:
+There are two, both Wrangler secrets of the Worker (set with the first
+deploy's `--secrets-file` or `npx wrangler secret put`):
 
 - `API_TOKEN` for applications: key-value, transactions and the ledger.
 - `ADMIN_TOKEN` for operators: everything below `/admin` (rebalancing,
   runtime configuration, backups, restores, the audit).
 
-They must differ; the deploy refuses identical values. To rotate one
-without cutting clients off, first add the new value as `API_TOKEN_NEXT`
-(or `ADMIN_TOKEN_NEXT`) with `wrangler secret put ... --name stratadb-production`, so
-that both are accepted; move every client to it; then change the
-environment secret, re-run the Deploy workflow, and delete the `_NEXT`
-secret.
+They must differ. To rotate one without cutting clients off, first add
+the new value as `API_TOKEN_NEXT` (or `ADMIN_TOKEN_NEXT`) with
+`npx wrangler secret put API_TOKEN_NEXT`, so that both are accepted; move
+every client to it; then set it as `API_TOKEN` with
+`npx wrangler secret put API_TOKEN` and remove the `_NEXT` secret with
+`npx wrangler secret delete API_TOKEN_NEXT`.
 
 **Protect `/admin`.** If the deployment has a custom domain, put a
 Cloudflare Access application on `<host>/admin*` (service token for
-scripts and CI): a leaked `ADMIN_TOKEN` alone then opens nothing. Every
+scripts): a leaked `ADMIN_TOKEN` alone then opens nothing. Every
 non-GET admin request is logged as `admin request` with its method and
 path, as an audit trail.
 
@@ -690,10 +694,8 @@ What to know:
 - Refused while slots are moving or another promotion runs.
 
 **Run a restore drill regularly.** A backup that has never been restored is
-a hope, not a backup. The Restore drill workflow does it for every shard
-on the 3rd of each month at 04:17 UTC, a quiet time; like the load test
-and the deploy guide check, each run waits for approval in the
-`production` environment, so approve it when traffic is low. By hand:
+a hope, not a backup. Nothing runs the drill for you: run it by hand, for
+every shard, once a month or so, at a quiet time:
 
 ```sh
 DRILL_URL=$URL DRILL_ADMIN_TOKEN=... node scripts/restore-drill.mjs
@@ -738,19 +740,26 @@ version numbers. That tool does not exist yet.
 **Production is live (it holds applications' data): never load-test it.** The
 load test writes accounts that can never be removed.
 
-The Load test workflow (`.github/workflows/load-test.yml`) measures a real
-deployment without touching production: it deploys the current code as a
-separate Worker, `stratadb-loadtest`, with its own empty Durable Objects,
-KV namespaces and R2 bucket, runs `scripts/load.mjs` against it, and then
-deletes all of it (`scripts/teardown.mjs`), whether the test
-passed or not. The report is in the run's summary. Its inputs (duration,
-concurrency, accounts, budget) change the defaults when it is run by
-hand.
+To measure a real deployment, deploy the current code by hand as a
+separate, throwaway Worker with its own empty Durable Objects, KV
+namespaces and R2 bucket. Do it from a separate checkout whose
+`wrangler.jsonc` has a different `name` and `vars.DEPLOYMENT` (such as
+`stratadb-loadtest`), a different `bucket_name` and dataset, rate limit
+`namespace_id`s no other Worker uses and limits too high to trip (all the
+load comes from one machine). Never only `--name`: the bucket name and the
+rate limit counters would still be production's. Then:
 
-It also runs every Monday at 05:23 UTC as a **performance regression
-gate**: the run fails when a latency budget is broken. The default budgets
-are about twice what was measured with 32 clients after the coordinators
-were pooled:
+```sh
+LOAD_URL=https://stratadb-loadtest.<your-subdomain>.workers.dev \
+LOAD_API_TOKEN=... LOAD_ADMIN_TOKEN=... \
+LOAD_CONFIRM=stratadb-loadtest.<your-subdomain>.workers.dev \
+node scripts/load.mjs --duration=60 --concurrency=32 --accounts=40 \
+  --budget=kv-read:p99:250,kv-write:p99:300,kv-list:p99:400,kv-batch:p99:500,kv-commit-2pc:p99:700,transfer-local:p99:250,transfer-2pc:p50:320,transfer-2pc:p99:650
+```
+
+It fails when a latency budget is broken, which makes it a **performance
+regression check** before a deploy. The budgets in that command are about
+twice what was measured with 32 clients after the coordinators were pooled:
 
 | Operation        | Measured p50 / p99 | Budget                 |
 | ---------------- | ------------------ | ---------------------- |
@@ -761,21 +770,18 @@ were pooled:
 
 Pooling cut `transfer-2pc` from p50 307 ms / p99 456 ms, with
 `transfer-2pc` throughput up from 60 to 77 per second. When a change
-legitimately moves a number, change the default in
-`.github/workflows/load-test.yml` in the same commit, and say why.
+legitimately moves a number, update this table in the same commit, and
+say why.
 
-Its numbers err on the slow side: the deployment is on workers.dev, where
-the read cache stores nothing, so every read goes to a shard. Its rate
-limits are set too high to trip, since all the load comes from one runner.
+Numbers from workers.dev err on the slow side: the read cache stores
+nothing there, so every read goes to a shard.
 
-If a run was cancelled before its last step, the next run removes the
-leftovers first; or remove them by hand:
-
-```sh
-CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... node scripts/teardown.mjs
-```
-
-It only deletes resources named `stratadb-loadtest*`.
+Afterwards delete the throwaway Worker and its resources by hand:
+`npx wrangler delete` from that checkout, then its two KV namespaces
+(`npx wrangler kv namespace list`, then `npx wrangler kv namespace delete
+--namespace-id <id>`) and its bucket (empty it, then
+`npx wrangler r2 bucket delete <name>`). Check every name twice before
+deleting: nothing stops these commands from deleting production's.
 
 Locally, against `npm run dev`:
 
@@ -791,19 +797,21 @@ For any host other than localhost the script refuses to start unless
 off for the run (one client hits 600 requests a minute at once), and back
 on afterwards.
 
-## Deploy guide check
+## README tour
 
-The Deploy guide check workflow (`.github/workflows/deploy-guide.yml`, on
-the 14th of each month) follows "Try it on workers.dev" in
-`docs/deploying.md`: it deploys the
-top level of `wrangler.jsonc` as `stratadb-guide` on workers.dev, runs
-every README tour and operator command against it
-(`scripts/readme-tour.mjs`, which checks each answer), then deletes the
-Worker, its KV namespaces and its bucket (`scripts/teardown.mjs
-stratadb-guide`). A failure means a newcomer would hit the same problem:
-fix the guide or the README, not the check. Like the load test, it
-uses the Cloudflare credentials of the deploy, but it never touches
-production.
+`scripts/readme-tour.mjs` runs every README tour and operator command,
+exactly as written, and checks each answer. It writes data and rebalances,
+so run it against `npm run dev` or a throwaway deployment (as for the load
+test), never production; for any host but localhost, `TOUR_CONFIRM` must
+repeat the host name:
+
+```sh
+TOUR_URL=http://localhost:8787 TOUR_TOKEN=<API_TOKEN> \
+TOUR_ADMIN_TOKEN=<ADMIN_TOKEN> node scripts/readme-tour.mjs
+```
+
+A failure means a newcomer would hit the same problem: fix the guide or
+the README, not the tour.
 
 ## Limits
 
