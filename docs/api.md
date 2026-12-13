@@ -157,7 +157,10 @@ keys in one request, from any slots, asking each shard once, in parallel.
 It answers `{ "items": [...], "snapshots": { "<slot>": n } }`, items in
 request order (a missing key has `value` and `version` null). Keys of one
 slot are read at one snapshot; the batch as a whole is not one snapshot
-across slots.
+across slots. Its body may be up to 131,072 bytes (128 KiB; 413
+`payload_too_large` beyond): enough for 100 keys of the longest length
+unless JSON escapes them (a control character takes six bytes). The
+client's `getMany` splits by both the key count and the body size.
 
 **Reads wait for transactions in flight.** While a multi-slot transaction
 is applying its writes, reads of the keys it writes (and listings that

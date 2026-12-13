@@ -449,6 +449,11 @@ structured logs, tracing and metrics. See the git history for details.
   longer than 91 characters is cut to its first 91, so the id still fits
   128 characters and still starts with the account's prefix.
 
+- `kv.getMany` also splits by the size of a batch request's body
+  (`LIMITS.batchBodyBytes`, 128 KiB), not only by its 100 keys: keys that
+  JSON escapes (control characters take six bytes each) could make one
+  request the server refuses with 413.
+
 - `outcomeUnknown` no longer misreports writes that may have been
   applied: it is true for `transfer_in_progress`, `overloaded`,
   `internal`, `bad_response` and any 5xx other than `read_only`,

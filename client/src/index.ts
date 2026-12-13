@@ -56,6 +56,12 @@ export const LIMITS = {
   valueBytes: 25 * 1024 * 1024,
   /** Keys one batch read takes; `getMany` splits larger ones. */
   batchKeys: 100,
+  /**
+   * Bytes of a batch read's JSON body; `getMany` splits larger ones (100
+   * keys of control characters, which JSON escapes six bytes each, would
+   * pass it).
+   */
+  batchBodyBytes: 131_072,
   /** Items in one listing page. */
   listItems: 1_000,
   /** Keys a transaction may read, and write. */
@@ -700,10 +706,11 @@ export class KvApi {
 
   /**
    * Reads many keys, from any slots, one snapshot per slot. More than
-   * LIMITS.batchKeys keys are split into several requests, at most
+   * LIMITS.batchKeys keys (or LIMITS.batchBodyBytes of them as JSON) are
+   * split into several requests, at most
    * GET_MANY_CONCURRENCY of them in flight at once, keeping each slot's
    * keys in one request so that they are read at one snapshot. A slot
-   * with more than LIMITS.batchKeys keys cannot be: its keys are read at
+   * with more keys than one request takes cannot be: its keys are read at
    * more than one snapshot, and `snapshots` gives the earliest of them.
    * The first request that fails stops the others, and its error is
    * thrown.
@@ -1014,10 +1021,24 @@ function slotOf(key: string): number {
   return ((hash ^ (hash >>> 16)) >>> 0) % 256;
 }
 
+/** Bytes the keys of one batch body may take: `{"keys":[...]}` around them. */
+const BATCH_KEYS_BYTES = LIMITS.batchBodyBytes - '{"keys":[]}'.length;
+
+/** Bytes a key takes in a batch body: its JSON and a comma. */
+function batchBytes(key: string): number {
+  return new TextEncoder().encode(JSON.stringify(key)).byteLength + 1;
+}
+
+interface BatchChunk {
+  readonly keys: string[];
+  bytes: number;
+}
+
 /**
- * Splits keys into batch requests of at most LIMITS.batchKeys, keeping
- * each slot's keys in one request (first fit, in the order slots first
- * appear). Only a slot with more keys than one request takes is split.
+ * Splits keys into batch requests of at most LIMITS.batchKeys keys and
+ * LIMITS.batchBodyBytes of body, keeping each slot's keys in one request
+ * (first fit, in the order slots first appear). Only a slot with more
+ * keys than one request takes is split.
  */
 function batchChunks(keys: readonly string[]): string[][] {
   const bySlot = new Map<number, string[]>();
@@ -1030,22 +1051,36 @@ function batchChunks(keys: readonly string[]): string[][] {
       group.push(key);
     }
   }
-  const chunks: string[][] = [];
-  for (let group of bySlot.values()) {
-    while (group.length > LIMITS.batchKeys) {
-      chunks.push(group.slice(0, LIMITS.batchKeys));
-      group = group.slice(LIMITS.batchKeys);
+  const chunks: BatchChunk[] = [];
+  for (const group of bySlot.values()) {
+    // The slot's keys in pieces that each fit one request: all but the
+    // last are full and go alone.
+    let piece: BatchChunk = { keys: [], bytes: 0 };
+    for (const key of group) {
+      const bytes = batchBytes(key);
+      if (
+        piece.keys.length === LIMITS.batchKeys ||
+        piece.bytes + bytes > BATCH_KEYS_BYTES
+      ) {
+        chunks.push(piece);
+        piece = { keys: [], bytes: 0 };
+      }
+      piece.keys.push(key);
+      piece.bytes += bytes;
     }
     const room = chunks.find(
-      (chunk) => chunk.length + group.length <= LIMITS.batchKeys,
+      (chunk) =>
+        chunk.keys.length + piece.keys.length <= LIMITS.batchKeys &&
+        chunk.bytes + piece.bytes <= BATCH_KEYS_BYTES,
     );
     if (room === undefined) {
-      chunks.push(group);
+      chunks.push(piece);
     } else {
-      room.push(...group);
+      room.keys.push(...piece.keys);
+      room.bytes += piece.bytes;
     }
   }
-  return chunks;
+  return chunks.map((chunk) => chunk.keys);
 }
 
 function keyPath(key: string): string {

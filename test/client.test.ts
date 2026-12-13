@@ -3,7 +3,7 @@
  */
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { Strata, StrataError } from "../client/src/index";
+import { LIMITS, Strata, StrataError } from "../client/src/index";
 import { resetCluster } from "./cluster";
 import { callJson, unique, uniqueOnShard } from "./helpers";
 import { slotOf } from "../src/partition";
@@ -363,6 +363,33 @@ describe("client: more", () => {
     expect(new Set(Object.keys(batch.snapshots))).toEqual(
       new Set(tags.map((tag) => String(slotOf(`${tag}:0`)))),
     );
+  });
+
+  it("splits a batch read whose body would pass the server's limit", async () => {
+    // 100 keys of control characters, six bytes each as JSON, made a body
+    // the server refuses (413) with only the key count checked (found in
+    // review).
+    const sent: number[] = [];
+    const db = client({
+      fetch: async (request) => {
+        if (new URL(request.url).pathname === "/batch/get") {
+          sent.push((await request.clone().arrayBuffer()).byteLength);
+        }
+        return worker(request);
+      },
+    });
+    const tag = `{${unique("client-bytes")}}`;
+    const keys = Array.from({ length: 100 }, (_, i) =>
+      `${tag}:${i}:`.padEnd(400, "\u0001"),
+    );
+    await db.kv.put(keys[99] as string, "last");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items).toHaveLength(100);
+    expect(batch.items[99]).toMatchObject({ value: "last" });
+    expect(sent.length).toBeGreaterThan(1);
+    for (const bytes of sent) {
+      expect(bytes).toBeLessThanOrEqual(LIMITS.batchBodyBytes);
+    }
   });
 
   it("stops a batch read's other requests after one fails", async () => {
