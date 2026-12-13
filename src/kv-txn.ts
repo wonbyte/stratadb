@@ -32,6 +32,7 @@
  */
 
 import { DomainError } from "./errors";
+import type { AbortBy } from "./holds";
 import {
   assertUnlocked,
   CLIENT_KEY_RETENTION_MS,
@@ -120,6 +121,9 @@ export const KV_TXN_MIGRATION_STATEMENTS: Migration["statements"] = [
 /**
  * Adds the attempt a part was prepared for before a newer attempt of the
  * same transaction adopted it (see prepareKvPart). NULL: not adopted.
+ * Equal to `attempt` for a part a promotion restored or an abort gave
+ * back: an abort message leaves such a part to the in-doubt check (see
+ * abortKvPart).
  */
 export const KV_PART_ADOPTED_MIGRATION_STATEMENTS: Migration["statements"] = [
   "ALTER TABLE kv_parts ADD COLUMN adopted_from INTEGER",
@@ -468,16 +472,29 @@ export function commitKvPart(
  * Idempotent; a no-op when there is no such part.
  *
  * A part this attempt adopted from an earlier one goes back to that
- * attempt instead, due for an in-doubt check at `returnedCheckAt` (as a
- * transfer's adopted hold does, holds.ts abortLeg); null drops it all the
- * same, for a decision made from the whole restored cluster.
+ * attempt instead, due for an in-doubt check now (as a transfer's adopted
+ * hold does, holds.ts abortLeg), still marked as given back.
+ *
+ * A part whose `adopted_from` is its own attempt is one a promotion
+ * restored (Shard.promoteCopy marks them) or one given back as above. The
+ * slot holding it may be behind what happened since: on the shard as it
+ * was, a later attempt of the transaction may have committed there
+ * (adopting this part, or preparing afresh after it was dropped). A late
+ * abort message of the part's own attempt (one that was given up) says
+ * nothing about that, so it does not drop the part: it only makes it due
+ * for an in-doubt check now, which asks the coordinator about the
+ * transaction as it is (Shard.resolvePart); that check's own abort drops
+ * it. Meanwhile a commit of the later attempt applies it (commitKvPart).
+ *
+ * `by` null drops the part all the same, for a decision made from the
+ * whole restored cluster.
  * @throws DomainError `stale_map` / `slot_migrating` when this shard does
  *   not own the slot.
  */
 export function abortKvPart(
   sql: SqlStorage,
   ref: KvPartRef,
-  returnedCheckAt: number | null,
+  by: AbortBy | null,
 ): void {
   // As in commitKvPart: an abort that reached a former owner is rerouted.
   requireOwned(sql, ref.slot);
@@ -485,22 +502,41 @@ export function abortKvPart(
   if (part === null || part.attempt !== ref.attempt) {
     return;
   }
-  if (
-    returnedCheckAt !== null &&
-    part.adoptedFrom !== null &&
-    part.adoptedFrom < part.attempt
-  ) {
-    sql.exec(
-      `UPDATE kv_parts SET attempt = adopted_from, adopted_from = NULL,
-                           check_at = ?
-       WHERE txn_id = ? AND slot = ?`,
-      returnedCheckAt,
-      ref.txnId,
-      ref.slot,
-    );
-    return;
+  if (by !== null && part.adoptedFrom !== null) {
+    if (part.adoptedFrom < part.attempt) {
+      // Back to the attempt it was prepared for, still marked as given back.
+      sql.exec(
+        `UPDATE kv_parts SET attempt = adopted_from, check_at = ?
+         WHERE txn_id = ? AND slot = ?`,
+        by.now,
+        ref.txnId,
+        ref.slot,
+      );
+      return;
+    }
+    if (part.adoptedFrom === part.attempt && by.by === "message") {
+      sql.exec(
+        `UPDATE kv_parts SET check_at = MIN(check_at, ?)
+         WHERE txn_id = ? AND slot = ?`,
+        by.now,
+        ref.txnId,
+        ref.slot,
+      );
+      return;
+    }
   }
   dropPart(sql, ref.txnId, ref.slot);
+}
+
+/**
+ * Marks every part not adopted as restored (`adopted_from` its own
+ * attempt), for a restored copy taking over (Shard.promoteCopy): see
+ * abortKvPart. An adopted part keeps the attempt it was prepared for.
+ */
+export function markRestoredKvParts(sql: SqlStorage): void {
+  sql.exec(
+    "UPDATE kv_parts SET adopted_from = attempt WHERE adopted_from IS NULL",
+  );
 }
 
 /** Every prepared part, oldest check first. For restored copies. */

@@ -1,11 +1,15 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   isMissingMethod,
   type Directory,
   type Promotion,
 } from "../src/directory";
+import { coordinatorFor, type Coordinator } from "../src/coordinator";
 import type { Result } from "../src/errors";
+import type { KvTxnRequest } from "../src/kv-coordinator";
+import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
 import {
   directory,
@@ -827,6 +831,108 @@ describe("a promoted copy's in-doubt holds", () => {
     expect(holds).toBe(0);
     expect(await balance(alice)).toBe(60);
     expect(await balance(bob)).toBe(40);
+  });
+});
+
+describe("a promoted copy's prepared key-value parts", () => {
+  let counter = 0;
+  /** A fresh key that the initial map places on `shard`. */
+  function keyOn(prefix: string, shard: string): string {
+    for (;;) {
+      const key = `{${prefix}-${Date.now()}-${++counter}}:k`;
+      if (initialOwner(key) === shard) return key;
+    }
+  }
+
+  async function partsOn(
+    shard: string,
+  ): Promise<
+    { attempt: number; adopted_from: number | null; check_at: number }[]
+  > {
+    return runInDurableObject(shardStub(shard), (_instance, state) =>
+      state.storage.sql
+        .exec<{
+          attempt: number;
+          adopted_from: number | null;
+          check_at: number;
+        }>("SELECT attempt, adopted_from, check_at FROM kv_parts")
+        .toArray(),
+    );
+  }
+
+  it("leaves a restored part to the in-doubt check when a late abort of its attempt arrives", async () => {
+    const a = keyOn("late-abort-a", SOURCE);
+    const b = keyOn("late-abort-b", "shard-2");
+    const txnId = unique("late-abort");
+    const stub = coordinatorFor(env, txnId);
+    const request: KvTxnRequest = {
+      txnId,
+      fingerprint: `fp-${txnId}`,
+      parts: [a, b]
+        .map((key) => ({
+          slot: slotOf(key),
+          reads: [],
+          writes: [{ key, value: `${txnId}:${key}` }],
+        }))
+        .sort((x, y) => x.slot - y.slot),
+    };
+    // Attempt 1 prepares a's part; the restore point is taken; then
+    // attempt 1 is given up and aborted, and a copy of its abort to a is
+    // delayed.
+    await stub.beginKv(request, "r");
+    const first = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    const earlier = { txnId, attempt: first, slot: slotOf(a) };
+    valueOf(
+      await shardStub(SOURCE).prepareKvPart(
+        {
+          ...earlier,
+          reads: [],
+          writes: [{ key: a, value: `${txnId}:${a}` }],
+          fingerprint: request.fingerprint,
+          peers: request.parts.map((part) => part.slot),
+        },
+        "r",
+      ),
+    );
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    await runInDurableObject(stub, (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET state = 'aborted' WHERE txn_id = ?",
+        txnId,
+      );
+    });
+    valueOf(await shardStub(SOURCE).abortKvPart(earlier, "r"));
+    // The client sends it again: attempt 2 prepares both parts afresh and
+    // commits them.
+    await stub.beginKv(request, "r2");
+    expect((await stub.kvStatus(txnId))?.attempt).toBeGreaterThan(first);
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+    await shardStub(SOURCE).flushLog();
+    // a's shard is restored to the restore point and promoted: it holds
+    // attempt 1's part, marked as restored, and not attempt 2's writes.
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const promoted = await promote(COPY);
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    expect(await partsOn(COPY)).toMatchObject([
+      { attempt: first, adopted_from: first },
+    ]);
+    // The delayed abort of attempt 1 reaches the copy. Dropping the part
+    // would leave the transaction in b only.
+    valueOf(await shardStub(COPY).abortKvPart(earlier, "r"));
+    const pending = await partsOn(COPY);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.check_at).toBeLessThanOrEqual(Date.now());
+    // The in-doubt check asks about the transaction as it is: attempt 2
+    // committed, so the part, with the same writes, is applied.
+    await runInDurableObject(shardStub(COPY), (_instance, state) => {
+      state.storage.sql.exec("UPDATE kv_parts SET check_at = 0");
+    });
+    await runDurableObjectAlarm(shardStub(COPY));
+    expect(await partsOn(COPY)).toHaveLength(0);
+    expect((await getKey(a)).value).toBe(`${txnId}:${a}`);
+    expect((await getKey(b)).value).toBe(`${txnId}:${b}`);
   });
 });
 

@@ -129,6 +129,7 @@ import {
   KV_TXN_MIGRATION_STATEMENTS,
   KV_PART_ADOPTED_MIGRATION_STATEMENTS,
   listParts,
+  markRestoredKvParts,
   nextPartCheck,
   prepareKvPart,
   requireNoParts,
@@ -911,10 +912,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return result;
   }
 
-  /** Phase two: drop the part's locks. Idempotent. */
+  /**
+   * Phase two: drop the part's locks. Idempotent; a part a promotion
+   * restored is left to the in-doubt check (kv-txn.ts abortKvPart).
+   */
   abortKvPart(ref: KvPartRef, requestId: string): Result<void> {
     const result = capture(() =>
-      this.write(() => abortKvPart(this.sql, ref, Date.now())),
+      this.write(() =>
+        abortKvPart(this.sql, ref, { by: "message", now: Date.now() }),
+      ),
     );
     this.logPart("abort", ref, requestId, result);
     return result;
@@ -1507,6 +1513,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           // shard as it was, a later attempt may have committed its leg.
           // The in-doubt check settles those (holds.ts abortLeg).
           markRestoredHolds(this.sql);
+          // The same for prepared key-value parts: a later attempt may have
+          // committed there (kv-txn.ts abortKvPart).
+          markRestoredKvParts(this.sql);
           // Its own history starts here; the snapshot below covers all of
           // it, so the records of this very transaction need not ship.
           this.sql.exec("DELETE FROM changelog");
@@ -2165,7 +2174,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           if (decision === "commit") {
             commitKvPart(this.sql, part, Date.now());
           } else if (decision === "abort") {
-            abortKvPart(this.sql, part, Date.now());
+            abortKvPart(this.sql, part, { by: "inquiry", now: Date.now() });
           } else {
             requireOwned(this.sql, part.slot);
             deferPart(this.sql, part, Date.now() + IN_DOUBT_RETRY_DELAY_MS);

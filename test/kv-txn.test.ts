@@ -778,6 +778,13 @@ describe("a promoted copy's prepared parts", () => {
       ).ok,
     ).toBe(true);
     expect(await partsOn(owner)).toBe(1);
+    // Given back, it stays marked: an abort message of the attempt it went
+    // back to leaves it to the in-doubt check, which asks about the
+    // transaction as it is.
+    expect(
+      (await owner.abortKvPart({ txnId, attempt, slot: slotOf(a) }, "r")).ok,
+    ).toBe(true);
+    expect(await partsOn(owner)).toBe(1);
     await settleParts(owner);
     expect(await partsOn(owner)).toBe(0);
     expect((await read(a)).value).toBe(`${txnId}:${a}`);
