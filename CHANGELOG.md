@@ -170,7 +170,10 @@ client_exists`. Not always: two creations, even from one location, can
   a prepare of that attempt or an earlier one is refused
   (`transfer_in_progress`). The transfer sent again, a later attempt, is
   not refused. `specs/transfer.spock` checks that a leg recorded lost is
-  not in the ledger, with three messages in flight.
+  not in the ledger, with three messages in flight. Code older than this
+  release cannot restore a backup that holds such a tombstone
+  (`backup_incomplete`): after a rollback, restore such a shard with this
+  release or a later one.
 
 - Fix: a slot move between a shard on older code and one on newer code,
   during a deploy, stalled: the target refused every changed row whose
