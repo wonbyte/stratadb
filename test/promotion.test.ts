@@ -258,13 +258,14 @@ describe("a promotion whose copy goes away", () => {
   /** Plans the promotion of COPY from these facts, without running it. */
   async function plan(backup: unknown, records: unknown): Promise<void> {
     await runInDurableObject(directory(), (instance: Directory, state) => {
-      state.storage.transactionSync(() =>
-        (
-          instance as unknown as {
-            planPromotion: (...args: unknown[]) => unknown;
-          }
-        ).planPromotion(COPY, backup, records),
-      );
+      // Private: called as the Directory's promote does, with these facts.
+      const planPromotion: unknown = Reflect.get(instance, "planPromotion");
+      expect(typeof planPromotion).toBe("function");
+      if (typeof planPromotion === "function") {
+        state.storage.transactionSync(() =>
+          planPromotion.call(instance, COPY, backup, records),
+        );
+      }
     });
   }
 

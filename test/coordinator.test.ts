@@ -1102,96 +1102,6 @@ describe("pooled coordinators", () => {
   });
 });
 
-/**
- * A restored copy put into service in place of its shard (a promotion)
- * holds that shard's state as of the restore point, while the other shard
- * and the coordinator went on. These tests build that state on the live
- * cluster by changing one shard's rows by hand.
- */
-describe("a leg rewound by a restore", () => {
-  it("commits a restored hold whose transfer committed and was forgotten", async () => {
-    const { alice, bob } = await openAccounts();
-    const transfer = {
-      transferId: unique("rewound"),
-      fromAccount: alice,
-      toAccount: bob,
-      amount: 40,
-    };
-    await recordOnly(transfer);
-    expect(await decide(transfer)).toBe("committing");
-    // The credit commits; alice's shard is a copy restored to before its
-    // debit committed, so it still holds the debit.
-    const { credit } = legsOf(transfer);
-    expect((await ownerStub(bob).commitTransfer(credit, REQUEST_ID)).ok).toBe(
-      true,
-    );
-    // The coordinator's record is deleted after its retention time.
-    await runInDurableObject(
-      coordinatorStub(transfer.transferId),
-      (_instance: Coordinator, state) => {
-        state.storage.sql.exec(
-          "DELETE FROM txns WHERE transfer_id = ?",
-          transfer.transferId,
-        );
-      },
-    );
-    await makeHoldsDue(ownerStub(alice));
-    await runDurableObjectAlarm(ownerStub(alice));
-    expect(await pendingHolds()).toBe(0);
-    expect(await balanceOf(bob)).toBe(40);
-    expect(await balanceOf(alice)).toBe(FUNDING - 40);
-    await expectQuiescentAndBalanced();
-  });
-
-  it("aborts a forgotten hold whose other leg holds nothing either", async () => {
-    const { alice, bob } = await openAccounts();
-    const transfer = {
-      transferId: unique("rewound"),
-      fromAccount: alice,
-      toAccount: bob,
-      amount: 40,
-    };
-    recordedAttempts.set(transfer.transferId, 7);
-    const { debit, credit } = legsOf(transfer);
-    await prepareLeg(debit);
-    await prepareLeg(credit);
-    for (const account of [alice, bob]) {
-      await makeHoldsDue(ownerStub(account));
-      await runDurableObjectAlarm(ownerStub(account));
-    }
-    expect(await pendingHolds()).toBe(0);
-    expect(await balanceOf(alice)).toBe(FUNDING);
-    expect(await balanceOf(bob)).toBe(0);
-  });
-
-  it("finishes a committing transfer whose leg the restore dropped", async () => {
-    const { alice, bob } = await openAccounts();
-    const transfer = {
-      transferId: unique("dropped"),
-      fromAccount: alice,
-      toAccount: bob,
-      amount: 40,
-    };
-    await recordOnly(transfer);
-    expect(await decide(transfer)).toBe("committing");
-    // bob's shard was restored to before its credit was prepared.
-    await runInDurableObject(ownerStub(bob), (_instance: Shard, state) => {
-      state.storage.sql.exec(
-        "DELETE FROM holds WHERE transfer_id = ?",
-        transfer.transferId,
-      );
-    });
-    // The commit can never reach bob; the coordinator records that once
-    // instead of repeating it for ever.
-    expect(await decide(transfer)).toBe("committed");
-    const record = await txnOf(transfer.transferId);
-    expect(record?.failure?.code).toBe("transfer_not_prepared");
-    expect(await balanceOf(alice)).toBe(FUNDING - 40);
-    expect(await balanceOf(bob)).toBe(0);
-    expect(await pendingHolds()).toBe(0);
-  });
-});
-
 describe("coordinator record lifetime", () => {
   it("deletes its record after the retention time, and still replays", async () => {
     const { alice, bob } = await openAccounts();
@@ -1354,4 +1264,94 @@ describe("invariant across shards", () => {
     expect(total).toBe(users.length * FUNDING);
     expect(await balanceOf(bank)).toBe(-users.length * FUNDING);
   }, 60_000);
+});
+
+/**
+ * A restored copy put into service in place of its shard (a promotion)
+ * holds that shard's state as of the restore point, while the other shard
+ * and the coordinator went on. These tests build that state on the live
+ * cluster by changing one shard's rows by hand.
+ */
+describe("a leg rewound by a restore", () => {
+  it("commits a restored hold whose transfer committed and was forgotten", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("rewound"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    expect(await decide(transfer)).toBe("committing");
+    // The credit commits; alice's shard is a copy restored to before its
+    // debit committed, so it still holds the debit.
+    const { credit } = legsOf(transfer);
+    expect((await ownerStub(bob).commitTransfer(credit, REQUEST_ID)).ok).toBe(
+      true,
+    );
+    // The coordinator's record is deleted after its retention time.
+    await runInDurableObject(
+      coordinatorStub(transfer.transferId),
+      (_instance: Coordinator, state) => {
+        state.storage.sql.exec(
+          "DELETE FROM txns WHERE transfer_id = ?",
+          transfer.transferId,
+        );
+      },
+    );
+    await makeHoldsDue(ownerStub(alice));
+    await runDurableObjectAlarm(ownerStub(alice));
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(bob)).toBe(40);
+    expect(await balanceOf(alice)).toBe(FUNDING - 40);
+    await expectQuiescentAndBalanced();
+  });
+
+  it("aborts a forgotten hold whose other leg holds nothing either", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("rewound"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    recordedAttempts.set(transfer.transferId, 7);
+    const { debit, credit } = legsOf(transfer);
+    await prepareLeg(debit);
+    await prepareLeg(credit);
+    for (const account of [alice, bob]) {
+      await makeHoldsDue(ownerStub(account));
+      await runDurableObjectAlarm(ownerStub(account));
+    }
+    expect(await pendingHolds()).toBe(0);
+    expect(await balanceOf(alice)).toBe(FUNDING);
+    expect(await balanceOf(bob)).toBe(0);
+  });
+
+  it("finishes a committing transfer whose leg the restore dropped", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("dropped"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    expect(await decide(transfer)).toBe("committing");
+    // bob's shard was restored to before its credit was prepared.
+    await runInDurableObject(ownerStub(bob), (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "DELETE FROM holds WHERE transfer_id = ?",
+        transfer.transferId,
+      );
+    });
+    // The commit can never reach bob; the coordinator records that once
+    // instead of repeating it for ever.
+    expect(await decide(transfer)).toBe("committed");
+    const record = await txnOf(transfer.transferId);
+    expect(record?.failure?.code).toBe("transfer_not_prepared");
+    expect(await balanceOf(alice)).toBe(FUNDING - 40);
+    expect(await balanceOf(bob)).toBe(0);
+    expect(await pendingHolds()).toBe(0);
+  });
 });

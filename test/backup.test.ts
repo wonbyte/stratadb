@@ -1123,9 +1123,8 @@ describe("a restored copy", () => {
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
-      const bucket = { put: async () => ({}) } as unknown as R2Bucket;
       try {
-        await writeSnapshot(bucket, "copy", sql);
+        await writeSnapshot(env.BACKUPS, unique("copy"), sql);
         return { reads, error: "" };
       } catch (error) {
         return { reads, error: String(error) };

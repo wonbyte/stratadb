@@ -56,50 +56,6 @@ async function balanceOf(accountId: string): Promise<number> {
 }
 
 describe("invariant checker", () => {
-  it("adds per-shard sums exactly, beyond 2^53", async () => {
-    await directory().getMap();
-    // One unpaired leg on each of two shards. Each shard is consistent on
-    // its own; together they create 1 unit of money. As numbers, the two
-    // sums cancel out to 0.
-    const legs: [string, string, bigint][] = [
-      [
-        uniqueOnShard("big-credit", "shard-0"),
-        "shard-0",
-        12_000_000_000_000_001n,
-      ],
-      [
-        uniqueOnShard("big-debit", "shard-1"),
-        "shard-1",
-        -12_000_000_000_000_000n,
-      ],
-    ];
-    const transferId = unique("big");
-    for (const [account, shard, amount] of legs) {
-      await runInDurableObject(shardStub(shard), (_instance: Shard, state) => {
-        const slot = slotOf(account);
-        state.storage.sql.exec(
-          `INSERT INTO accounts (account_id, slot, kind, balance, version)
-           VALUES (?, ?, 'system', ${amount}, 1)`,
-          account,
-          slot,
-        );
-        state.storage.sql.exec(
-          `INSERT INTO entries (account_id, version, slot, transfer_id,
-                                counterparty, amount, balance_after)
-           VALUES (?, 1, ?, ?, 'elsewhere', ${amount}, ${amount})`,
-          account,
-          slot,
-          transferId,
-        );
-      });
-    }
-    const report = await audit(false);
-    expect(report.shards.every((shard) => shard.ledger.consistent)).toBe(true);
-    expect(report.exactBalanceSum).toBe("1");
-    expect(report.balanceSum).toBe(1);
-    expect(report.consistent).toBe(false);
-  });
-
   it("passes on a fresh cluster", async () => {
     await directory().getMap();
     const report = await audit();
@@ -697,5 +653,51 @@ describe("linearizability of confirmed reads", () => {
 
     expect(recorder.operations.at(-1)?.value).toBe("old");
     expect(isLinearizable(recorder.operations)).toBe(false);
+  });
+});
+
+describe("invariant checker over large sums", () => {
+  it("adds per-shard sums exactly, beyond 2^53", async () => {
+    await directory().getMap();
+    // One unpaired leg on each of two shards. Each shard is consistent on
+    // its own; together they create 1 unit of money. As numbers, the two
+    // sums cancel out to 0.
+    const legs: [string, string, bigint][] = [
+      [
+        uniqueOnShard("big-credit", "shard-0"),
+        "shard-0",
+        12_000_000_000_000_001n,
+      ],
+      [
+        uniqueOnShard("big-debit", "shard-1"),
+        "shard-1",
+        -12_000_000_000_000_000n,
+      ],
+    ];
+    const transferId = unique("big");
+    for (const [account, shard, amount] of legs) {
+      await runInDurableObject(shardStub(shard), (_instance: Shard, state) => {
+        const slot = slotOf(account);
+        state.storage.sql.exec(
+          `INSERT INTO accounts (account_id, slot, kind, balance, version)
+           VALUES (?, ?, 'system', ${amount}, 1)`,
+          account,
+          slot,
+        );
+        state.storage.sql.exec(
+          `INSERT INTO entries (account_id, version, slot, transfer_id,
+                                counterparty, amount, balance_after)
+           VALUES (?, 1, ?, ?, 'elsewhere', ${amount}, ${amount})`,
+          account,
+          slot,
+          transferId,
+        );
+      });
+    }
+    const report = await audit(false);
+    expect(report.shards.every((shard) => shard.ledger.consistent)).toBe(true);
+    expect(report.exactBalanceSum).toBe("1");
+    expect(report.balanceSum).toBe(1);
+    expect(report.consistent).toBe(false);
   });
 });

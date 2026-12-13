@@ -315,7 +315,7 @@ describe("multi-slot key-value transactions", () => {
 
 describe("commit records that expire part by part", () => {
   it("finishes a committing transaction whose committed part's record expired meanwhile", async () => {
-    const [a, b] = keysOnDistinctShards(2, "expired-part") as [string, string];
+    const [a = "", b = ""] = keysOnDistinctShards(2, "expired-part");
     const txnId = unique("expired-part");
     const request: KvTxnRequest = {
       txnId,
