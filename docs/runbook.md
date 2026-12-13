@@ -108,17 +108,17 @@ Two in a row, or 5xx, warrant a look at the logs.
 Every log line is one JSON object (Workers Logs, or `npx wrangler tail
 stratadb`). Useful fields:
 
-| Field                                    | Meaning                                              |
-| ---------------------------------------- | ---------------------------------------------------- |
-| `level`                                  | `info`, `warn`, `error`. Start with `warn` and above |
-| `message`                                | what happened: `request`, `transfer decided`, ...    |
-| `requestId`                              | one HTTP request, across Worker and Durable Objects  |
-| `transferRef`                            | one transfer, on the coordinator's and shards' lines |
-| `txnRef`                                 | one multi-slot key-value commit (below)              |
-| `errorName`, `errorCode`, `errorMessage` | what failed; a domain error has a code, no message   |
-| `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line    |
-| `route`, `status`, `durationMs`, `cache` | on the `request` line                                |
-| `shard`                                  | which shard logged the line                          |
+| Field                                    | Meaning                                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------ |
+| `level`                                  | `info`, `warn`, `error`. Start with `warn` and above                     |
+| `message`                                | what happened: `request`, `transfer decided`, ...                        |
+| `requestId`                              | one HTTP request, across Worker and Durable Objects                      |
+| `transferRef`                            | one transfer, on the coordinator's and shards' lines                     |
+| `txnRef`                                 | one multi-slot key-value commit (below)                                  |
+| `errorName`, `errorCode`, `errorMessage` | what failed; a domain error has a code, no message (nor a `SyntaxError`) |
+| `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line                        |
+| `route`, `status`, `durationMs`, `cache` | on the `request` line                                                    |
+| `shard`                                  | which shard logged the line                                              |
 
 To follow a request: filter on `requestId` (it is in every response as
 `x-request-id`). To follow a transfer: filter on `requestId`, or on its

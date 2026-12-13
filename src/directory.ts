@@ -128,6 +128,23 @@ export type MoveState =
   | "aborting";
 
 /** One slot move in progress. */
+/**
+ * What a log line says of a move: never its cursor, whose key and primary
+ * key are a key, an account id, an idempotency key or a transfer id
+ * (THREAT-MODEL.md G1).
+ */
+function moveFields(move: Move): Record<string, string | number | null> {
+  return {
+    slot: move.slot,
+    id: move.id,
+    from: move.from,
+    to: move.to,
+    state: move.state,
+    fence: move.fence,
+    commitVersion: move.commitVersion,
+  };
+}
+
 export interface Move {
   readonly slot: number;
   /** Sent with every shard call of this move. */
@@ -984,7 +1001,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         nextFence(this.sql),
         move.slot,
       );
-      log("info", "slot move committed", { ...move, version });
+      log("info", "slot move committed", { ...moveFields(move), version });
     });
   }
 
@@ -1057,7 +1074,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         move.to,
       );
     } else {
-      log("warn", "slot move aborted without its target", { ...move });
+      log("warn", "slot move aborted without its target", moveFields(move));
     }
     await this.callShard(move.from, (shard) =>
       shard.abortSlotExport(move.slot, move.id, move.fence),
@@ -1066,7 +1083,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       "DELETE FROM moves WHERE slot = ? AND state = 'aborting'",
       move.slot,
     );
-    log("info", "slot move aborted", { ...move });
+    log("info", "slot move aborted", moveFields(move));
   }
 
   private requireCommitVersion(move: Move): number {

@@ -143,6 +143,42 @@ describe("bootstrap", () => {
 });
 
 describe("rebalance", () => {
+  it("logs a move's slot, shards and state, never its copy cursor", async () => {
+    const written = await writeKeys(40);
+    const spy = vi.spyOn(console, "log");
+    try {
+      await planRebalance(INITIAL_SHARD_COUNT + 1);
+      await finishRebalance();
+      const lines = spy.mock.calls.map((call) => String(call[0]));
+      const committed = lines
+        .filter((line) => line.includes('"slot move committed"'))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(committed.length).toBeGreaterThan(0);
+      for (const line of committed) {
+        expect(Object.keys(line).sort()).toEqual(
+          [
+            "level",
+            "message",
+            "slot",
+            "id",
+            "from",
+            "to",
+            "state",
+            "fence",
+            "commitVersion",
+            "version",
+          ].sort(),
+        );
+      }
+      const text = lines.join("\n");
+      for (const key of written.keys()) {
+        expect(text).not.toContain(`"${key}"`);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("moves slots to a new shard and keeps every key and balance", async () => {
     const written = await writeKeys(120);
     const accountIds = await openLedger();

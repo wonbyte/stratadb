@@ -742,7 +742,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     );
     log("info", "kv commit", {
       requestId,
-      transactionId: commit.idempotencyKey,
+      txnRef: logRef(commit.idempotencyKey),
       shard: this.ctx.id.name,
       outcome: !result.ok
         ? result.error.code

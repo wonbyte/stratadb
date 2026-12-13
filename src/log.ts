@@ -41,11 +41,17 @@ export function log(
  * A {@link DomainError} is logged by its code alone: its message is the
  * reason told to the client, and names what the client named (a key, a
  * transfer or transaction id), which no log line may carry [G1]. Its
- * stack, which repeats the message, is left out with it.
+ * stack, which repeats the message, is left out with it. So is a
+ * SyntaxError's: JSON.parse quotes what it failed to parse.
  */
 export function errorFields(error: unknown): LogFields {
   if (error instanceof DomainError) {
     return { errorName: error.name, errorCode: error.code };
+  }
+  if (error instanceof SyntaxError) {
+    // JSON.parse's messages quote the text it was given (stored data, a
+    // body), and the stack repeats the message: the name alone.
+    return { errorName: error.name };
   }
   if (error instanceof Error) {
     return {

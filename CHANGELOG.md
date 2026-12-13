@@ -10,6 +10,16 @@ changes.
 
 ### Unreleased
 
+- Logs: the slot-move lines (`slot move committed`, `slot move aborted`)
+  no longer carry the move's copy cursor, whose key could be a key, an
+  account id, an idempotency key or a transfer id; they log the move's
+  slot, id, shards, state, fence and versions. The single-shard `kv
+commit` line names its idempotency key by `txnRef` (its `logRef`),
+  not as `transactionId`. `api client created` logs the scope's ledger
+  access and how many key and account prefixes it has, not the prefixes.
+  A `SyntaxError` (JSON.parse of stored data quotes what it read) is
+  logged by its name alone.
+
 - Slot moves during a deploy: a changed row from a source on older code
   (fewer columns) keeps the target's values of the missing columns only
   when it is still the same row (a hold's or transaction part's attempt,

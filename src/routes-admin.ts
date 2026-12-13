@@ -184,7 +184,10 @@ async function postClient(ctx: RequestContext): Promise<Response> {
   log("info", "api client created", {
     requestId: ctx.requestId,
     client: created.name,
-    scope: created.scope,
+    // Not the prefixes: they are key and account id prefixes (G1).
+    ledger: created.scope.ledger,
+    keyPrefixes: created.scope.keys?.length ?? null,
+    accountPrefixes: created.scope.accounts?.length ?? null,
   });
   return jsonResponse(201, created);
 }
