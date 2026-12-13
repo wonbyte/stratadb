@@ -10,6 +10,52 @@ changes.
 
 ### Unreleased
 
+- Security: idempotency keys and transfer ids are no longer one namespace
+  for every client. A client whose scope has `accounts` must use transfer
+  ids under one of its account prefixes (403 otherwise); account prefixes
+  are new in this release, so no existing client is affected. A client
+  whose scope has `keys` gets key-value and transaction idempotency keys
+  of its own (stored as `@<client>:<key>`, or by digest when that is too
+  long). Before, a scoped client could take an id another tenant would use,
+  answering it `idempotency_conflict` or `transfer_in_progress`, and learn
+  from the answer that it had been used. A key-scoped client's retry that
+  spans this deploy (or a rollback of it) does not find its first
+  attempt's record; `API_TOKEN` and unscoped clients are unchanged.
+  `docs/api.md`, "Per-client tokens and scopes".
+
+- Security: account prefixes in a client's scope must end in a separator
+  (`:` `.` `@` `_` `-`), so that `shop:` cannot also cover `shopify:`. Key
+  prefixes are matched as given; the docs say to end them in one.
+
+- Security: a request body's buffer grows as bytes arrive, starting at no
+  more than 1 MiB, instead of being allocated at its declared
+  Content-Length: a client that declared 25 MiB and trickled bytes held
+  25 MiB per request. A short body no longer pins a larger buffer.
+
+- `GET /kv?prefix=` answers 400 for a prefix longer than a key, or an
+  `after` cursor that is not a valid key; both went to the shard
+  unchecked.
+
+- Fix: `POST /admin/clients` with a long but valid scope answered 500
+  (KV metadata holds at most 1024 bytes). Such a scope is now kept in the
+  record only, and `GET /admin/clients` reads it from there.
+
+- Fix: two creations of one client name at once could both answer 201,
+  the first handing out a token that no longer worked. The record is read
+  back after it is written, and the loser answers `409 client_exists`
+  (two creations in different locations within KV's propagation delay
+  still can both succeed; `docs/api.md`).
+
+- Development only: new semguard rules `ledger-account-scope`,
+  `error-codes-complete`, `no-await-in-transactionSync`,
+  `idempotency-header-validated`, `secrets-only-in-secretFor`,
+  `console-only-in-log`, `storage-deleteAll-sanctioned`,
+  `domain-errors-not-thrown-over-rpc`, `no-dynamic-code`,
+  `validated-query-params` and `clock-orders-nothing`; `r2-writers` now
+  allows deletes only in `pruneBackups`, `discardBlob` and the shard's
+  trash sweep. Tests check that every error code is documented and that
+  every documented route has a fixed metrics name.
+
 - A restore that cannot apply a row image answers `backup_incomplete`
   without SQLite's message, which named tables and columns; the message
   is logged instead.
@@ -322,6 +368,20 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `StrataErrorCode` names every code the server answers with: it lacked
+  `transaction_not_prepared`, `transfer_not_prepared`,
+  `rebalance_in_progress`, `stale_map`, `slot_migrating`,
+  `slot_state_conflict`, `backup_incomplete`, `snapshot_in_progress`,
+  `restore_target_not_empty`, `client_exists` and `promotion_refused`.
+- `kv.getMany` keeps each slot's keys in one batch request where they
+  fit, so they are read at one snapshot (before, keys were split at every
+  100th, and one slot's keys could be read at two); a slot with more than
+  100 keys reports its earliest snapshot. After one request fails, the
+  others are cancelled and no more are sent; that first error is thrown.
+- `ledger.transfer` without an `id` uses `<from>.<uuid>` (a bare UUID
+  when `from` is too long), which a token with account prefixes may use;
+  a bare UUID would be refused.
 
 - `outcomeUnknown` no longer misreports writes that may have been
   applied: it is true for `transfer_in_progress`, `overloaded`,

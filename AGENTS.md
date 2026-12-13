@@ -120,17 +120,25 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
 And in the code:
 
 - Domain failures cross Durable Object RPC as a `Result`, never thrown
-  (`src/errors.ts`): anything thrown out of a stub is infrastructure.
+  (`src/errors.ts`): anything thrown out of a stub is infrastructure
+  (semguard `domain-errors-not-thrown-over-rpc`).
 - Only idempotent RPCs are retried (`withRetry`, `callOwner`,
   `callSharedOwner`, `callShard`); the list is in
   `.semguard/rules/idempotent-retries.dl`.
 - A new error code goes in `ERROR_CODES` (`src/errors.ts`), gets a
   `STATUS_BY_CODE` entry (`src/http.ts`), a row in the docs/api.md
-  "Errors" table, and a place in the client's `StrataErrorCode`.
+  "Errors" table, a place in the client's `StrataErrorCode`, and a line
+  in `.semguard/rules/error-codes-complete.dl`.
 - No `await` inside a `transactionSync` callback (ledger, key-value and
-  slot changes): it must run to completion synchronously.
+  slot changes): it must run to completion synchronously (semguard
+  `no-await-in-transactionSync`).
 - `Date.now()` never orders anything: versions and commits are ordered by
   sequence numbers; the clock is for expiry, throttling and durations.
+  One named exception: a transfer attempt's number (`nextAttempt`,
+  `src/coordinator.ts`) is `max(previous + 1, Date.now())`, so that it
+  never repeats even after the coordinator purged the record and lost
+  the counter; it only has to be new, and the `+ 1` keeps it increasing
+  (semguard `clock-orders-nothing`, which marks it).
 - Schema and RPC changes are expand-then-contract: a rollback runs the old
   code against the new data.
 - No runtime dependencies (`package.json` has only `devDependencies`).
