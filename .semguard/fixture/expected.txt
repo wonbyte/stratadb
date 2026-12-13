@@ -335,6 +335,10 @@ src/routes-ledger.ts:72 scoped-data-routes
 src/routes-ledger.ts:78 admin-token-routes
 src/routes-ledger.ts:91 transfer-id-scoped
 src/routes-ledger.ts:92 transfer-id-scoped
+src/routes-rpcs.ts:16 data-routes-call-allowed-rpcs
+src/routes-rpcs.ts:18 data-routes-call-allowed-rpcs
+src/routes-rpcs.ts:19 data-routes-call-allowed-rpcs
+src/routes-rpcs.ts:20 data-routes-call-allowed-rpcs
 src/scope-prefixes.ts:13 scope-prefixes-validated
 src/scope-prefixes.ts:40 scope-prefixes-validated
 src/scope-prefixes.ts:44 scope-prefixes-validated

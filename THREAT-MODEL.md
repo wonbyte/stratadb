@@ -269,8 +269,9 @@ and the docs site do not ship in the Worker.
   - I11 Only `ADMIN_TOKEN` reaches these routes (I2), and no data route reaches an operator action (the
     admin route modules, restore, audit, client and config functions, the Directory's and shards' operator
     methods). Live shards refuse restore-delete. Enforced: `src/routes-backup.ts`, `Shard.discardCopy`; checked
-    by semguard `admin-token-routes`, and that `discardCopy` is the one caller of `storage.deleteAll` by
-    `storage-deleteAll-sanctioned`.
+    by semguard `admin-token-routes`, that `discardCopy` is the one caller of `storage.deleteAll` by
+    `storage-deleteAll-sanctioned`, and that the data routes call only the Shard's data RPCs and only
+    `run`/`runKv` on a coordinator by `data-routes-call-allowed-rpcs`.
   - I16 The orphan sweep never trashes an object that a version in a shard of the map refers to, that is
     in a shard's trash, or that is under a day old, and deletes nothing itself: what it trashes waits out
     the 32-day grace period like a collected value. POST /admin/orphan-sweep only runs it sooner; it takes

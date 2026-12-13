@@ -129,7 +129,8 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
   time (semguard `header-reads-by-constant`). The data routes reach the
   Durable Objects only through `callOwner` / `callSharedOwner` and
   `coordinatorFor`, never a namespace of their own
-  (`data-routes-reach-objects-via-router`).
+  (`data-routes-reach-objects-via-router`), and call only the data RPCs
+  (`data-routes-call-allowed-rpcs`, which lists them).
 - Keys are well-formed Unicode: `validateKey` refuses a lone surrogate.
 
 And in the code:

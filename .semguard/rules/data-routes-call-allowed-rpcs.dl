@@ -1,0 +1,73 @@
+% Data routes call only the data RPCs of the Durable Objects.
+%
+% A data token reaches no operator action (THREAT-MODEL.md, I2, I11): the
+% Shard also serves the Directory's and an operator's RPCs (slot moves,
+% restores, promotions, purges), and the Coordinator its recovery and
+% purge calls, none of which checks a token itself. A data route that
+% called one, even with a scope check before it, would hand a data token an
+% operator's power. So in the data routes (every src/routes-*.ts but
+% routes-admin.ts and routes-backup.ts, as data-routes-reach-objects-via-router),
+% the shard a `callOwner` / `callSharedOwner` callback is handed is used
+% only to call one of the data RPCs: `getValue`, `readLatest`, `putValue`,
+% `deleteValue`, `readKeys`, `readSlots`, `scanKeys`, `commitKeys`,
+% `createAccount`, `getAccount`, `listEntries` and `transfer`; the
+% callback is a function written in place (whose parameter can be
+% followed); and `coordinatorFor(...)` is only ever the receiver of a
+% `.run(...)` (a transfer) or `.runKv(...)` (a multi-slot commit) call. A
+% new data RPC is added to the list here, where a reviewer sees it.
+% CONTRIBUTING.md, "Security rules".
+
+data_route(File) :-
+  ts:file(File),
+  startsWith(File, "src/routes-"),
+  notMatchesRegex(File, "^src/routes-(admin|backup)\.ts$").
+
+allowed("getValue"). allowed("readLatest"). allowed("putValue").
+allowed("deleteValue"). allowed("readKeys"). allowed("readSlots").
+allowed("scanKeys"). allowed("commitKeys"). allowed("createAccount").
+allowed("getAccount"). allowed("listEntries"). allowed("transfer").
+
+owner_call(C, File, Line) :-
+  ts:expr(C, _, call, _, File, Line),
+  data_route(File),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, D),
+  matchesRegex(D, "^src/router\.ts#(callOwner|callSharedOwner)$").
+
+inline_function(F) :- ts:expr(F, _, function, _, _, _).
+found(File, Line, "shard callback not written in place") :-
+  owner_call(C, File, Line),
+  ts:argument(C, 2, F),
+  !inline_function(F).
+
+% A use of the shard that calls an allowed method on it.
+allowed_use(X) :-
+  ts:expr(M, _, member, P, _, _),
+  ts:operand(M, 0, X),
+  allowed(P),
+  ts:expr(Call, _, call, P, _, _),
+  ts:operand(Call, 0, M).
+found(File, Line, Name) :-
+  owner_call(C, _, _),
+  ts:argument(C, 2, F),
+  ts:param(F, 0, B),
+  ts:names(X, B),
+  !allowed_use(X),
+  ts:expr(X, _, _, Name, File, Line).
+
+coordinator_call(C, File, Line) :-
+  ts:expr(C, _, call, _, File, Line),
+  data_route(File),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/coordinator.ts#coordinatorFor").
+run_receiver(C) :-
+  ts:expr(M, _, member, P, _, _),
+  ts:operand(M, 0, C),
+  matchesRegex(P, "^(run|runKv)$"),
+  ts:expr(Call, _, call, P, _, _),
+  ts:operand(Call, 0, M).
+found(File, Line, "coordinatorFor used but to run or runKv") :-
+  coordinator_call(C, File, Line),
+  !run_receiver(C).
+
+found(File, Line, What)
