@@ -144,8 +144,9 @@ reason (the text a client sees, which can name a key or an id): an error
 is logged by its `errorCode`. A failure of the Cache API (whose
 messages quote the entry's URL, a key) or of the rate limiter (whose may
 quote a client address) is logged by its `errorName` alone (`cache write
-failed`, `rate limiter unavailable; request allowed`; a failed cache read
-fails the request as `CacheReadError`). The platform's own per-request lines
+failed`, `cache read failed; treated as a miss`, `rate limiter
+unavailable; request allowed`); a failed cache read is answered by the
+shard, as a miss. The platform's own per-request lines
 (Workers Logs invocation logs, which record the URL and headers) and
 traces are turned off in `wrangler.jsonc` for the same reason, so every
 line in Workers Logs is one of the Worker's own.

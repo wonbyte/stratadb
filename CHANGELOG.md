@@ -22,10 +22,11 @@ changes.
 
 - Logs: a failed Cache API write (`cache write failed`) and an
   unreachable rate limiter are logged by the error's name alone
-  (`errorNameFields`, `src/log.ts`), and a failed Cache API read fails
-  the request as a `CacheReadError` that names only the platform error:
-  the Cache API's messages quote the entry's URL, which holds a key, and
-  a limiter's may quote its key, a client address.
+  (`errorNameFields`, `src/log.ts`), and so is a failed Cache API read
+  (`cache read failed; treated as a miss`), which no longer fails the
+  request: the read goes to the shard as on a miss. The Cache API's
+  messages quote the entry's URL, which holds a key, and a limiter's may
+  quote its key, a client address.
 - Logs: the slot-move lines name a move's id and shards `moveId`,
   `fromShard` and `toShard` (were `id`, `from`, `to`), a promotion's
   source is `sourceShard` (was `source`), and `restored copy advanced`
