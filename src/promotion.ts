@@ -80,8 +80,8 @@ export const PROMOTION_MIGRATION_STATEMENTS: readonly string[] = [
  *   Directory's question), the abandonment is called off and every copy
  *   forgets the id again (Shard.reopenPromotion) before any copy is asked
  *   to take over: otherwise the copies that recorded it would refuse for
- *   good a promotion that can no longer be undone;
- * - a restore starts a new copy, which has no ended promotions.
+ *   good a promotion that can no longer be undone. The missing copy is
+ *   told too, so restoring it as planned afterwards is enough.
  *
  * Not logged or backed up, like `promotions`: they only have to outlive
  * the calls of a promotion.

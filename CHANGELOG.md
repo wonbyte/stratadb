@@ -126,11 +126,11 @@ changes.
   but the other copies had recorded it as ended and refused to take over
   for good: their slots answered 503 until an operator intervened. The
   Directory now has those copies forget it again
-  (`Shard.reopenPromotion`) before carrying on, and a restore starts a
-  copy with no ended promotions. A promotion step that reaches a shard
-  still running code without the step's method (a rolling deploy) is
-  logged as `promotion waits for shards not yet upgraded`; the runbook
-  says not to deploy or roll back while a promotion is in progress.
+  (`Shard.reopenPromotion`) before carrying on. A promotion step that
+  reaches a shard still running code without the step's method (a
+  rolling deploy) is logged as `promotion waits for shards not yet
+  upgraded`; the runbook says not to deploy or roll back while a
+  promotion is in progress.
 
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`

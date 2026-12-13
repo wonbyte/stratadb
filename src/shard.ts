@@ -1098,9 +1098,6 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           this.sql.exec(`DELETE FROM ${spec.name}`);
         }
         this.sql.exec("DELETE FROM changelog");
-        // A new copy: no promotion it was refused before is over for it
-        // (see promotion.ts ended_promotions).
-        this.sql.exec("DELETE FROM ended_promotions");
         this.sql.exec(
           `UPDATE backup_state
            SET restored_from = ?, restored_lsn = NULL, restore_done = 0`,
