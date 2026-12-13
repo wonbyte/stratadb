@@ -362,7 +362,9 @@ Things to know:
   a shared egress address). `/health` is exempt.
   Calls over a service binding have no client address; they get 6,000 a
   minute per caller name (`x-stratadb-caller`, or "untagged"), enough for
-  any normal load and low enough to cut off a caller stuck in a loop.
+  any normal load and low enough to cut off a caller stuck in a loop. The
+  caller chooses its own name, so this budget guards against runaway
+  Workers of the same account, not against one that means harm.
 - **Responses** carry `x-content-type-options: nosniff` and are `no-store`
   unless a route allows revalidated reuse.
 

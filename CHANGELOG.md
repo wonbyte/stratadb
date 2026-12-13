@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- `CALLER_RATE_LIMITER` in `wrangler.jsonc` is the documented 6,000 calls
+  a minute per caller name; it was 1,000,000 so that the test suite never
+  tripped it. The tests now raise it in `vitest.config.ts` instead. The
+  docs say that the caller chooses its own name.
+
 - Security: token guessing costs fewer lookups. Once an address is over
   its limit for failed authentications, a client token it sends is
   counted against the address before its record is read from KV, so

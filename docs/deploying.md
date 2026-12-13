@@ -94,8 +94,11 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
      created on the first write.
    - `ratelimits`: `simple.limit` is requests per minute per client
      address (`RATE_LIMITER`) and service-binding calls per minute per
-     caller name (`CALLER_RATE_LIMITER`, set very high for the tests; size
-     it at a few times your busiest minute). A `namespace_id` is a positive
+     caller name (`CALLER_RATE_LIMITER`, 6,000; size it at a few times
+     your busiest caller's busiest minute; the tests raise it in
+     `vitest.config.ts`). The caller name is whatever the calling Worker
+     sends in `x-stratadb-caller`, so this limit catches runaway loops,
+     not a caller that changes its name. A `namespace_id` is a positive
      integer no other Worker on the account uses: two Workers with the same
      id share one counter.
    - For a custom domain, add a `routes` entry with your host as `pattern`
