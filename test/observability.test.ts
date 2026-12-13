@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
 import { clearConfigCache, CONFIG_KV_KEY, DEFAULT_CONFIG } from "../src/config";
 import worker from "../src/index";
+import apiDoc from "../docs/api.md?raw";
 import { routeNameOf, traceOf, traceparentOf } from "../src/observability";
 import { clearThrottled } from "../src/rate-limit";
 import {
@@ -59,6 +60,23 @@ describe("routeNameOf", () => {
     ["/nope", "other"],
   ])("maps %s to %s", (path, name) => {
     expect(routeNameOf(path)).toBe(name);
+  });
+
+  it("gives every route in docs/api.md a fixed name of its own", () => {
+    const routes = [
+      ...new Set(
+        [...apiDoc.matchAll(/`(?:GET|PUT|POST|DELETE) (\/[^`?]*)/g)].map(
+          (match) => match[1] as string,
+        ),
+      ),
+    ];
+    expect(routes.length).toBeGreaterThan(20);
+    for (const route of routes) {
+      const path = route.replaceAll(/<[a-z]+>/g, "value-42");
+      const name = routeNameOf(path);
+      expect(name, route).not.toBe("other");
+      expect(name, route).not.toContain("value-42");
+    }
   });
 
   it("never lets a key or account id into the route name", () => {
