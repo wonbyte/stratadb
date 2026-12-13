@@ -51,10 +51,12 @@ export interface TransferLeg {
   /**
    * Which attempt of the transfer this leg belongs to (see coordinator.ts).
    * An aborted transfer id may be tried again, so one id can have several
-   * attempts over time. A hold remembers its attempt, and commit, abort and
-   * the in-doubt inquiry only act on a hold of the attempt they are about.
-   * Without this, a hold left behind by an aborted attempt could be
-   * committed under a later attempt with different accounts.
+   * attempts over time. A hold remembers its attempt, and abort and the
+   * in-doubt inquiry only act on a hold of the attempt they are about;
+   * commit also takes the same leg held by an earlier attempt (see
+   * canCommit), never a different one. Without this, a hold left behind by
+   * an aborted attempt could be committed under a later attempt with
+   * different accounts.
    */
   readonly attempt: number;
 }
@@ -69,6 +71,13 @@ export type PrepareOutcome = "prepared" | "applied";
 export interface Hold extends TransferLeg {
   /** When the shard should next ask the coordinator what was decided. */
   readonly checkAt: number;
+  /**
+   * The attempt the hold was made for, when a newer attempt has since
+   * adopted it (see prepareLeg); null for a hold still of the attempt that
+   * made it. An abort of the adopting attempt gives the hold back to this
+   * attempt instead of dropping it (see abortLeg).
+   */
+  readonly adoptedFrom: number | null;
 }
 
 /** Schema of the holds table. */
@@ -95,6 +104,14 @@ export const HOLD_ATTEMPT_MIGRATION_STATEMENTS: Migration["statements"] = [
   "ALTER TABLE holds ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
 ];
 
+/**
+ * Adds the attempt a hold was made for before a newer attempt adopted it.
+ * NULL (every row from before it) means not adopted.
+ */
+export const HOLD_ADOPTED_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE holds ADD COLUMN adopted_from INTEGER",
+];
+
 type HoldRow = {
   account_id: string;
   transfer_id: string;
@@ -102,6 +119,7 @@ type HoldRow = {
   amount: number;
   check_at: number;
   attempt: number;
+  adopted_from: number | null;
 };
 
 function toHold(row: HoldRow): Hold {
@@ -112,11 +130,12 @@ function toHold(row: HoldRow): Hold {
     amount: row.amount,
     checkAt: row.check_at,
     attempt: row.attempt,
+    adoptedFrom: row.adopted_from,
   };
 }
 
 const HOLD_COLUMNS =
-  "account_id, transfer_id, counterparty, amount, check_at, attempt";
+  "account_id, transfer_id, counterparty, amount, check_at, attempt, adopted_from";
 
 function findHold(
   sql: SqlStorage,
@@ -162,6 +181,18 @@ function sameLeg(
 /** Whether `hold` is exactly the reservation `leg` describes. */
 function isHoldFor(hold: Hold, leg: TransferLeg): boolean {
   return sameLeg(hold, leg) && hold.attempt === leg.attempt;
+}
+
+/**
+ * Whether `leg` may commit `hold`: the hold is this leg, of this attempt or
+ * of an earlier one. An earlier attempt's hold of the same leg (one per
+ * account and transfer id) is what prepareLeg would have adopted; a shard
+ * holds one at commit time only when it is a promoted copy restored to
+ * before the adoption. Committing it makes exactly the entry this attempt's
+ * hold would have.
+ */
+function canCommit(hold: Hold, leg: TransferLeg): boolean {
+  return sameLeg(hold, leg) && hold.attempt <= leg.attempt;
 }
 
 /**
@@ -221,9 +252,14 @@ export function prepareLeg(
       throw conflict(leg);
     }
     if (leg.attempt > hold.attempt) {
+      // Remember the attempt it was made for: if this attempt aborts, the
+      // hold goes back to that one (see abortLeg). Adopted twice, it keeps
+      // the first.
       sql.exec(
-        "UPDATE holds SET attempt = ? WHERE account_id = ? AND transfer_id = ?",
+        `UPDATE holds SET attempt = ?, adopted_from = COALESCE(adopted_from, ?)
+         WHERE account_id = ? AND transfer_id = ?`,
         leg.attempt,
+        hold.attempt,
         leg.accountId,
         leg.transferId,
       );
@@ -257,10 +293,13 @@ export function prepareLeg(
  * Phase two, commit: turns the hold into a ledger entry, atomically.
  * Idempotent: a leg that is already applied is left alone.
  *
- * @throws DomainError `transfer_not_prepared` when this exact leg (same
- *   counterparty, amount and attempt) is neither held nor applied. The
- *   coordinator only commits legs it saw prepared, so this indicates a bug
- *   and is surfaced instead of ignored.
+ * Commits a hold of this leg made for an earlier attempt too (see
+ * canCommit).
+ *
+ * @throws DomainError `transfer_not_prepared` when this leg (same
+ *   counterparty and amount, this attempt or an earlier one) is neither
+ *   held nor applied. The coordinator only commits legs it saw prepared, so
+ *   this means a restored copy put into service lost the leg.
  */
 export function commitLeg(sql: SqlStorage, leg: TransferLeg): void {
   const slot = ownedAccountSlot(sql, leg.accountId);
@@ -270,7 +309,7 @@ export function commitLeg(sql: SqlStorage, leg: TransferLeg): void {
     if (entry !== null && sameLeg(entry, leg)) {
       return;
     }
-  } else if (isHoldFor(hold, leg)) {
+  } else if (canCommit(hold, leg)) {
     // The prepare-time checks plus the hold guarantee this cannot overdraw.
     const account = requireAccount(sql, leg.accountId);
     postEntry(
@@ -294,13 +333,43 @@ export function commitLeg(sql: SqlStorage, leg: TransferLeg): void {
  * Phase two, abort: drops the hold, but only if it is this exact leg of
  * this attempt. Idempotent, and a no-op when there is no such hold: a hold
  * belonging to another attempt is not this abort's to remove.
+ *
+ * A hold this attempt adopted from an earlier one is not this attempt's to
+ * drop either: it was made for the earlier attempt, whose outcome this
+ * abort says nothing about. That attempt may have committed (its record
+ * since purged, and this shard a promoted copy restored to before the
+ * commit), with the other leg's money moved. So the hold goes back to the
+ * attempt it was made for and is due for an in-doubt check at
+ * `returnedCheckAt`, which asks about that attempt (Shard.resolveHold).
+ * Null drops it all the same: for a caller that decided from the whole
+ * ledger, not from this attempt (a cluster restore).
  */
-export function abortLeg(sql: SqlStorage, leg: TransferLeg): void {
+export function abortLeg(
+  sql: SqlStorage,
+  leg: TransferLeg,
+  returnedCheckAt: number | null,
+): void {
   ownedAccountSlot(sql, leg.accountId);
   const hold = findHold(sql, leg.accountId, leg.transferId);
-  if (hold !== null && isHoldFor(hold, leg)) {
-    deleteHold(sql, leg.accountId, leg.transferId);
+  if (hold === null || !isHoldFor(hold, leg)) {
+    return;
   }
+  if (
+    returnedCheckAt !== null &&
+    hold.adoptedFrom !== null &&
+    hold.adoptedFrom < hold.attempt
+  ) {
+    sql.exec(
+      `UPDATE holds SET attempt = adopted_from, adopted_from = NULL,
+                        check_at = ?
+       WHERE account_id = ? AND transfer_id = ?`,
+      returnedCheckAt,
+      leg.accountId,
+      leg.transferId,
+    );
+    return;
+  }
+  deleteHold(sql, leg.accountId, leg.transferId);
 }
 
 /** Every hold on this shard, in key order. For restored copies. */

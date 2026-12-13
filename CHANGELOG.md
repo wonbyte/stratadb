@@ -86,6 +86,30 @@ changes.
   that was never rewound such a hold is adopted by the next attempt's
   prepare, so nothing changes there.
 
+- Fix: a committed transfer sent again after its coordinator purged the
+  record could end on one leg only. On a promoted copy still holding the
+  first attempt's leg, the new attempt adopted that hold; if the new
+  attempt was given up (the other shard unreachable), its abort dropped
+  the hold although the other leg's money had moved. A hold now remembers
+  the attempt it was made for when adopted (shard migration 20), an abort
+  of the adopting attempt gives it back to that attempt, due for an
+  in-doubt check, and the coordinator answers `unknown` for an attempt
+  from before its record existed (coordinator migration 5 records the
+  first attempt a record knew), so the shard settles it from the other
+  leg's ledger.
+
+- Fix: a commit that reached a promoted copy holding an earlier attempt's
+  hold of the same leg recorded the leg as lost to a restore
+  (`transfer_not_prepared`), though the in-doubt check later committed
+  the hold anyway. The commit now applies such a hold as it would have
+  been adopted. A leg the coordinator did record as lost is never applied
+  later: an in-doubt hold of it (a late prepare) is told to abort. And a
+  transfer sent again whose one leg answers "already applied" while the
+  other refuses is committed, recording the lost leg, instead of aborted
+  with the refusal. The runbook says to put a lost leg right by sending
+  the same transfer again once its coordinator forgot it, not with a
+  reversing transfer under a new id.
+
 - Fix: a cluster promotion one of whose copies took over while the
   Directory was abandoning it (a takeover already in flight) carried on,
   but the other copies had recorded it as ended and refused to take over

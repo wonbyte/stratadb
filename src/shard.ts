@@ -62,6 +62,7 @@ import {
   deferHold,
   dueHolds,
   listHolds,
+  HOLD_ADOPTED_MIGRATION_STATEMENTS,
   HOLD_ATTEMPT_MIGRATION_STATEMENTS,
   HOLDS_MIGRATION_STATEMENTS,
   nextHoldCheck,
@@ -331,6 +332,17 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 19,
     name: "ended promotions",
     statements: PROMOTION_END_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 20,
+    name: "the attempt an adopted hold was made for",
+    statements: [
+      ...HOLD_ADOPTED_MIGRATION_STATEMENTS,
+      ...retriggerStatements("holds", [
+        ...HOLDS_COLUMNS_AT_MIGRATION_6,
+        "adopted_from",
+      ]),
+    ],
   },
 ];
 
@@ -797,7 +809,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * a hold of another attempt is left alone.
    */
   abortTransfer(leg: TransferLeg, requestId: string): Result<void> {
-    const result = capture(() => this.write(() => abortLeg(this.sql, leg)));
+    const result = capture(() =>
+      this.write(() => abortLeg(this.sql, leg, Date.now())),
+    );
     this.logLeg("abort", leg, requestId, result);
     return result;
   }
@@ -1575,7 +1589,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         if (commit) {
           commitLeg(this.sql, leg);
         } else {
-          abortLeg(this.sql, leg);
+          abortLeg(this.sql, leg, null);
         }
       }
     }, true);
@@ -2092,7 +2106,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     if (decision === "commit") {
       commitLeg(this.sql, holdLeg(hold));
     } else if (decision === "abort") {
-      abortLeg(this.sql, holdLeg(hold));
+      abortLeg(this.sql, holdLeg(hold), Date.now());
     } else {
       // Still undecided: look again later, and let other holds go first.
       requireOwned(this.sql, slotOf(hold.accountId));

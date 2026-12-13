@@ -120,6 +120,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "amount",
       "check_at",
       "attempt",
+      "adopted_from",
     ],
     primaryKey: ["account_id", "transfer_id"],
   },

@@ -570,16 +570,29 @@ What to know before promoting:
 - **Cross-shard transfers can be left half done.** A transfer whose leg on
   the source came after the restore point still has its other leg on
   another shard. The deep audit lists such transfers (`unpairedTransfers`,
-  and `balanceSum` is off by their amounts). Put them right with
-  compensating transfers. Transfers that were prepared before the restore
+  and `balanceSum` is off by their amounts). Put one right by sending the
+  same transfer again (same id, accounts and amount) once its coordinator
+  has forgotten it (more than a day after it finished; before that the
+  resend is answered as a replay and does nothing): the applied leg answers "already applied", the missing
+  leg is prepared and committed, exactly once. Do not reverse the applied
+  leg with a transfer under a new id: a later resend of the original id
+  by its client would then apply the missing leg as well, moving the
+  money twice. Transfers that were prepared before the restore
   point and decided after it are settled by the copy itself: it asks their
   coordinator, or, once the coordinator has forgotten the transfer (a day
   after it finished), looks for the other leg in its account's ledger and
   commits only if that leg committed. A hold on the copy from an earlier,
   aborted attempt of a transfer whose id was then sent again with the same
-  parameters takes the decision of the attempt that followed. A transfer decided after the restore
-  point whose leg on the source was prepared after it too is committed
-  without that leg; it shows in `unpairedTransfers`.
+  parameters takes the decision of the attempt that followed, and the
+  coordinator commits it as that attempt's leg. A transfer sent again
+  after its coordinator forgot it adopts such a hold; if that attempt is
+  aborted (given up while the other shard is unreachable), the hold goes
+  back to the earlier attempt and is settled from the other leg's ledger.
+  A transfer decided after the restore point whose leg on the source was
+  prepared after it too is committed without that leg (logged as
+  `transfer committed with a leg lost to a restore`, the record's
+  `failure` is `transfer_not_prepared`); it shows in `unpairedTransfers`,
+  and that leg is never applied later by the in-doubt check.
 - Promotion is refused while slots are being moved, and a rebalance is
   refused while a promotion runs. It is also refused when a slot the
   source owns now moved onto it after the restore point: the copy has no
