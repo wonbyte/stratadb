@@ -33,3 +33,18 @@ export type StrataErrorCode = "invalid_request" | "network" | (string & {});
 export function badLogging(error: unknown) {
   console.warn("request failed", error);
 }
+
+// For .semguard/rules/client-bodies-typed.dl: a body read anywhere but
+// readBody (found in review: json() and get() read it after the attempt's
+// time limit, where a dropped connection was a raw TypeError).
+export async function readBody(response: Response): Promise<Uint8Array> {
+  const reader = response.body!.getReader();
+  const chunks = await Promise.all([reader.read()]);
+  return chunks[0]!.value ?? new Uint8Array(0);
+}
+export async function badBodies(response: Response) {
+  const text = await response.text();
+  const parsed: unknown = await response.clone().json();
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return [text, parsed, bytes];
+}

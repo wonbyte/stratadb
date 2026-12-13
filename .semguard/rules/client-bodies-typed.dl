@@ -1,0 +1,29 @@
+% The client reads an answer's body in one place, which maps its failures.
+%
+% A body can break off or stall after the status has come. Read where a
+% failure becomes a raw `TypeError` (or hangs past the attempt's time
+% limit), it reaches the caller as something `outcomeUnknown` cannot be
+% asked of, and a caller retrying a transfer without its own id would
+% move the money twice (THREAT-MODEL.md, I13; found in review). So in
+% client/src, an answer's body is read only in `readBody`, under the
+% attempt's time limit and signal, which turns a failure into a
+% StrataError ("network" or "timeout"): no `.text()`, `.json()`,
+% `.arrayBuffer()`, `.blob()`, `.formData()`, `.bytes()` or
+% `.getReader()` call anywhere else (in a callback inside `readBody`
+% too is fine). CONTRIBUTING.md, "Security rules".
+
+reader("client/src/index.ts#readBody").
+
+enclosing(W, W) :- ts:function(W, _, _, _, _).
+enclosing(W, F) :- ts:function(W, P, _, _, _), enclosing(P, F).
+in_reader(W) :- enclosing(W, F), reader(F).
+
+found(File, Line, Method) :-
+  ts:expr(C, W, call, Method, File, Line),
+  startsWith(File, "client/src/"),
+  matchesRegex(Method, "^(text|json|arrayBuffer|blob|formData|bytes|getReader)$"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, Method, _, _),
+  !in_reader(W).
+
+found(File, Line, What)

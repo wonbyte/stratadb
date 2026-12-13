@@ -3,6 +3,9 @@ client/src/index.ts:24 client-encodes-paths
 client/src/index.ts:25 client-encodes-paths
 client/src/index.ts:30 error-codes-complete
 client/src/index.ts:34 console-only-in-log
+client/src/index.ts:46 client-bodies-typed
+client/src/index.ts:47 client-bodies-typed
+client/src/index.ts:48 client-bodies-typed
 src/admin.ts:6 admin-token-routes
 src/admin.ts:6 secrets-only-in-secretFor
 src/auth.ts:11 admin-token-routes

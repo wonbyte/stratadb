@@ -279,10 +279,13 @@ and the docs site do not ship in the Worker.
     `client-encodes-paths` (a path interpolates only `segment(...)` and `keyPath(...)`).
   - I13 Retries reuse one idempotency key per call, and `outcomeUnknown` is true after any answer (or none)
     that a write may have outlived: every 5xx but the four refusals that change nothing, no answer, and a
-    success that is not JSON. A request the client cannot build is never sent. Enforced:
+    success that is not JSON, and an answer whose body broke off or stalled past the attempt's time limit
+    (a StrataError "network" or "timeout", retried under the same key like a lost connection). A request the
+    client cannot build (a key with a lone surrogate, a key too large for any batch) is never sent. Enforced:
     `client/src/index.ts`; that every retried write (a key's PUT or DELETE, a commit, a transfer) sends an
     `idempotency-key` is checked by semguard `client-encodes-paths`, and that `StrataErrorCode` names every
-    server error code by `error-codes-complete`. The client never writes to the application's console
+    server error code by `error-codes-complete`, and that a body is read only in `readBody`, under the time
+    limit and with its failures mapped, by `client-bodies-typed`. The client never writes to the application's console
     (semguard `console-only-in-log`).
 - sinks: the HTTP request to stratadb.
 
