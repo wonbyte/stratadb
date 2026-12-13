@@ -56,7 +56,9 @@ export async function badBodyStreams(response: Response) {
   }
   const piped = response.body!.pipeThrough(new TextDecoderStream());
   const text = await Response.prototype.text.call(response);
-  const fetched = await fetch("https://example.invalid/");
+  const fetched = await fetch("https://example.invalid/", {
+    redirect: "manual",
+  });
   const stream = fetched.body;
   return [piped, text, stream];
 }
@@ -139,15 +141,32 @@ export function goodQuoted(token: string) {
 
 // For .semguard/rules/client-requests-no-redirect.dl: a request that
 // would follow a redirect, with the token, wherever it pointed.
+const REDIRECT = "manual";
 export async function badRedirects(url: string, headers: Headers) {
   const init = { method: "GET", headers };
-  await fetch(new Request(url, init));
-  await fetch(new Request(url, { ...init }));
-  await fetch(new Request(url));
-  await fetch(url, { headers, redirect: "manual" });
+  await fetch(new Request(url, init), { redirect: "manual" });
+  await fetch(new Request(url, { ...init }), { redirect: "manual" });
+  await fetch(new Request(url), { redirect: "manual" });
+  await fetch(url);
+}
+// Ways around it (found in review): another mode, a spread after the
+// mode (which overrides it), fetch without an init, Request or fetch
+// taken as a value or off the global object.
+export async function badRedirectsIndirect(url: string, other: RequestInit) {
+  const follow = { redirect: "follow" as const };
+  await fetch(url, { ...follow });
+  await fetch(url, { redirect: "manual", ...other });
+  await fetch(new Request(url, { redirect: REDIRECT }));
+  const R = Request;
+  const f = fetch;
+  await globalThis.fetch(url, { redirect: "manual" });
+  return [R, f];
 }
 export async function goodRedirects(url: string, headers: Headers) {
   const init: RequestInit = { method: "GET", headers, redirect: "manual" };
-  await fetch(new Request(url, { ...init, signal: null }));
-  await fetch(new Request(url, { method: "GET", redirect: "manual" }));
+  const request = new Request(url, { ...init, signal: null });
+  await fetch(request, { redirect: REDIRECT });
+  await fetch(new Request(url, { method: "GET", redirect: "manual" }), {
+    ...init,
+  });
 }

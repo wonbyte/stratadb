@@ -645,7 +645,7 @@ export class Strata {
     if (this.#options.binding !== undefined) {
       return this.#options.binding.fetch(request);
     }
-    return fetch(request);
+    return fetch(request, { redirect: REDIRECT });
   }
 
   /** @internal How long to wait before retry number `attempt` + 1. */
