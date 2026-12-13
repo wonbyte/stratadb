@@ -10,6 +10,10 @@ changes.
 
 ### Unreleased
 
+- A restore that cannot apply a row image answers `backup_incomplete`
+  without SQLite's message, which named tables and columns; the message
+  is logged instead.
+
 - A large `PUT` holds less memory. With a `Content-Length` the body is
   written straight into one buffer (a body of unknown length is joined
   once, freeing its chunks as they are copied), a value above the row
