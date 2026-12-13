@@ -10,6 +10,19 @@ changes.
 
 ### Unreleased
 
+- Development only: new semguard rule `sql-text-from-constants` (the SQL
+  text of every `sql.exec` is built from the code's own constants and
+  table specs; values go as bound parameters). Rules closed against ways
+  around them found in review, each now a caught fixture example:
+  `client-bodies-typed` (a body iterated with `for await`, piped, or read
+  through `Response.prototype.text.call`), `data-routes-reach-objects-via-router`
+  (every data route module, not four named ones; stubs taken only in the
+  modules that own the objects or run operator flows; `env[name]`),
+  `env-never-whole` (an alias, a literal holding `env`, `structuredClone`,
+  `Reflect.ownKeys`, `Object.getOwnPropertyNames`) and
+  `header-reads-by-constant` (an UPPER_CASE parameter or `let` is no
+  constant).
+
 - Docs site: raw HTML in the Markdown is read tag by tag, and every `<`
   that does not start a whole allowed tag is escaped. An unterminated tag
   at the end of an HTML block (`<div` then `onmouseover="..."` on the

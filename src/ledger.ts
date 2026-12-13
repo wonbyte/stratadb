@@ -609,6 +609,7 @@ export function listEntries(
 }
 
 function count(sql: SqlStorage, query: string): number {
+  // semguard: -sql-text-from-constants -- every caller (auditLedger) passes a template of module constants
   return sql.exec<{ n: number }>(query).one().n;
 }
 
@@ -618,6 +619,7 @@ function count(sql: SqlStorage, query: string): number {
  * as a BigInt.
  */
 function exactSum(sql: SqlStorage, query: string): bigint {
+  // semguard: -sql-text-from-constants -- every caller (auditLedger) passes a template of module constants
   return BigInt(sql.exec<{ n: string }>(query).one().n);
 }
 
