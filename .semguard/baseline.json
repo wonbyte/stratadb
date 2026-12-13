@@ -1250,12 +1250,6 @@
     {
       "rule": "typescript/no-hardcoded-urls",
       "bindings": {
-        "Text": "https://git.wonbyte.dev"
-      }
-    },
-    {
-      "rule": "typescript/no-hardcoded-urls",
-      "bindings": {
         "Text": "https://github.com/wonbyte/stratadb"
       }
     },

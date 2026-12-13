@@ -1,0 +1,13 @@
+# Dependabot opens pull requests when a pinned dependency has a new version.
+# Versions are pinned exactly (npm) or to a commit SHA (actions), so nothing
+# changes without a reviewed pull request that has passed the gate.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

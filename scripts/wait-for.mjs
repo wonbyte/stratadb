@@ -1,7 +1,7 @@
 // Waits until a Worker's workers.dev address answers steadily and prints
 // that address.
 //
-//   node scripts/ore/wait-for.mjs <worker> <streak>
+//   node scripts/wait-for.mjs <worker> <streak>
 //
 // Up means <streak> good answers in a row, alternating /health and / (the
 // second with GUIDE_API_TOKEN as its bearer token, when set), within five
@@ -9,7 +9,7 @@
 const [worker, streakArg] = process.argv.slice(2);
 const wanted = Number(streakArg ?? "1");
 if (!worker || !Number.isInteger(wanted) || wanted < 1) {
-  console.error("usage: node scripts/ore/wait-for.mjs <worker> <streak>");
+  console.error("usage: node scripts/wait-for.mjs <worker> <streak>");
   process.exit(2);
 }
 const account = process.env.CLOUDFLARE_ACCOUNT_ID;
