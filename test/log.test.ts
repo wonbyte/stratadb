@@ -26,6 +26,36 @@ describe("logRef", () => {
     expect(logRef("abc")).toBe("ba7816bf8f01cfea");
     expect(logRefs(["a", "abc"])).toEqual([logRef("a"), logRef("abc")]);
   });
+
+  it("matches crypto.subtle on random ids of every length up to 300", async () => {
+    // A fixed seed, so a failure repeats.
+    let seed = 0x2545f491;
+    const next = (): number => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return seed >>> 0;
+    };
+    for (let length = 0; length <= 300; length++) {
+      let id = "";
+      for (let i = 0; i < length; i++) {
+        // Mostly ASCII, some of two, three and four UTF-8 bytes.
+        const pick = next() % 8;
+        const point =
+          pick < 5
+            ? 0x20 + (next() % 0x5f)
+            : pick === 5
+              ? 0x80 + (next() % 0x700)
+              : pick === 6
+                ? 0x800 + (next() % 0xd000)
+                : 0x10000 + (next() % 0xfffff);
+        id += String.fromCodePoint(point);
+      }
+      expect(logRef(id), `length ${length}`).toBe(
+        (await sha256Hex(id)).slice(0, 16),
+      );
+    }
+  });
 });
 
 describe("errorFields", () => {
