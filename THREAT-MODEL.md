@@ -1,8 +1,8 @@
 # Threat model: stratadb
 
 <!-- threat-model-format: 1 -->
-<!-- Read by security reviews (the security-audit skill and reviewers). Keep it current: see "Keep it
-current" in that skill, and change it like code. -->
+<!-- Read by security reviews. Keep it current, and change it like code: a change that adds a surface,
+a principal or an invariant updates this file in the same pull request. -->
 
 ## System
 
@@ -37,7 +37,8 @@ and the docs site do not ship in the Worker.
 - A2 Ledger balances and entries: money must be neither created, lost nor moved twice.
 - A3 Tokens: `API_TOKEN`, `ADMIN_TOKEN`, per-client tokens (stored as SHA-256 hashes in KV).
 - A4 Backups and restored copies in R2 (30 to 37 days of history, including deleted values).
-- A5 The Cloudflare and npm deploy credentials used by CI.
+- A5 The right to publish the client on npm. CI holds no Cloudflare credentials and no npm token:
+  `client.yml` publishes by npm's trusted publishing (OIDC), from `main` only.
 - A6 Availability and integrity of the shard map during slot moves.
 
 ## Wanted
@@ -86,7 +87,7 @@ and the docs site do not ship in the Worker.
 - V1 A finding names the request (method, path, headers that matter), the token class that sends it
   (P1 to P5), and the handler path from `src/index.ts` `route` to the operation.
 - V2 Behaviour can be checked with the workerd test suite: `npm run check` (vitest in workerd with the real
-  Durable Objects, KV and R2 simulators). Write-heavy checks never run against production.
+  Durable Objects, KV and R2 simulators). Write-heavy checks never run against a deployment that holds real data.
 
 ## Surfaces
 
@@ -237,8 +238,8 @@ and the docs site do not ship in the Worker.
   - I22 A deploy by hand to a deployment that holds real data ends with the read-only smoke test only:
     the full smoke test, the load test and the README tour, which write data, run only against
     `wrangler dev` or a throwaway deployment. Enforced: docs/deploying.md "Rules", docs/runbook.md
-    "Deploying"; `scripts/load.mjs` (`LOAD_CONFIRM`) and `scripts/readme-tour.mjs` (`TOUR_CONFIRM`,
-    production's address refused) refuse any host but localhost unless confirmed.
+    "Deploying"; `scripts/load.mjs` (`LOAD_CONFIRM`) and `scripts/readme-tour.mjs` (`TOUR_CONFIRM`) refuse
+    any host but a local one unless the variable repeats its host name: that confirmation is the guard.
 - sinks: none outside GitHub: the job's output and status.
 
 ## Global invariants

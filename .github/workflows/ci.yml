@@ -1,8 +1,7 @@
 # The gate: everything `npm run check` runs (types, formatting, the docs
-# build, the semguard security rules, the spock models, the deploy
-# configuration tests and the full test suite inside workerd, the real
-# Workers runtime), on the Node.js of .nvmrc and on the oldest Node.js that
-# package.json's "engines" allows.
+# build, the semguard security rules, the spock models and the full test
+# suite inside workerd, the real Workers runtime), on the Node.js of .nvmrc
+# and on the oldest Node.js that package.json's "engines" allows.
 #
 # Runs on every pull request and on every push to main, and is called by
 # client.yml before it publishes the client to npm. GitHub Actions builds
@@ -37,8 +36,8 @@ jobs:
           # Nothing here pushes, so do not leave the token in git config.
           persist-credentials: false
 
-      # The runners ship no Node.js; this installs the version in .nvmrc
-      # and restores the npm download cache.
+      # The runner image's own Node.js may be any version; this installs
+      # the one in .nvmrc and restores the npm download cache.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc

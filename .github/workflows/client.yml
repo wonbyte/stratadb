@@ -48,8 +48,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # The runner image ships no Node.js. npm 11.5 or later (Node.js 24+)
-      # authenticates by trusted publishing on its own.
+      # The runner image's own Node.js may be any version; this installs
+      # the one in .nvmrc. npm 11.5 or later (Node.js 24+) authenticates by
+      # trusted publishing on its own.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
