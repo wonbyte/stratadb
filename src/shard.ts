@@ -137,7 +137,7 @@ import {
   type PreparedPart,
 } from "./kv-txn";
 import { blobObjectId, blobObjectKey, blobSize } from "./large-values";
-import { errorFields, log } from "./log";
+import { errorFields, log, logRef } from "./log";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
 import { sha256Hex } from "./digest";
@@ -806,7 +806,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     );
     log("info", "transfer", {
       requestId,
-      transferId: request.transferId,
+      transferRef: logRef(request.transferId),
       shard: this.ctx.id.name,
       outcome: describeTransferResult(result),
     });
@@ -2102,7 +2102,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         this.write(() => this.applyDecision(hold, decision)),
       );
       log("info", "in-doubt hold resolved", {
-        transferId: hold.transferId,
+        transferRef: logRef(hold.transferId),
         side: hold.amount < 0 ? "debit" : "credit",
         shard: this.ctx.id.name,
         decision,
@@ -2112,7 +2112,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       });
     } catch (error) {
       log("warn", "in-doubt inquiry failed", {
-        transferId: hold.transferId,
+        transferRef: logRef(hold.transferId),
         ...errorFields(error),
       });
     }
@@ -2354,7 +2354,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): void {
     log("info", `transfer ${phase}`, {
       requestId,
-      transferId: leg.transferId,
+      transferRef: logRef(leg.transferId),
       side: leg.amount < 0 ? "debit" : "credit",
       shard: this.ctx.id.name,
       outcome: result.ok ? (result.value ?? "ok") : result.error.code,

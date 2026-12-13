@@ -326,11 +326,10 @@ and the docs site do not ship in the Worker.
   `no-logged-secrets` (no path, prefix or `after` cursor is logged; the /admin audit line, which logs an
   operator's path, is its one marked exception) and `console-only-in-log` (every line goes through
   `src/log.ts`). Account ids and transfer ids (the client's default transfer id is `<from>.<uuid>`, so it
-  starts with an account's id) are logged by the Coordinator only as `logRef` (`src/log.ts`: the first 16 hex
+  starts with an account's id) are logged by the Coordinator and the Shard only as `logRef` (`src/log.ts`: the first 16 hex
   digits of their SHA-256, which an operator can compute from an id; account ids are guessable, so this keeps
   them out of the logs' text, not secret from someone with a candidate id); checked by the same rule (no
-  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). Remaining: `src/shard.ts` still
-  logs a leg's or a hold's raw `transferId` (the rule names it as the file still to change), and multi-slot
+  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). Remaining: multi-slot
   key-value commits log their `txnId` (the client's `Idempotency-Key`). The environment (every binding and token), a
   request (its `Authorization` header) and a request's context are never handled whole: checked by semguard
   `env-never-whole` (none is logged, serialized, enumerated with `Object.*` or spread).
