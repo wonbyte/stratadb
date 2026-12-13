@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { requireBearerToken } from "../src/auth";
+import { sha256Hex } from "../src/digest";
 import { DomainError } from "../src/errors";
 import {
   call,
@@ -290,7 +291,7 @@ describe("per-client tokens", () => {
     });
     expect(await requireBearerToken(request, env, "api", "r")).toMatchObject({
       client: name,
-      scope: { keys: null, ledger: "write" },
+      scope: { keys: null, ledger: "write", accounts: null },
     });
     const shared = new Request("https://stratadb.test/", {
       headers: { authorization: `Bearer ${TOKEN}` },
@@ -459,6 +460,107 @@ describe("client scopes", () => {
     ).toBe(201);
   });
 
+  it("keeps a ledger client inside its account prefixes", async () => {
+    // Before account scopes, a client limited to its own keys could still
+    // debit any account (found in review).
+    const shop = await scoped({
+      keys: ["{shop:"],
+      ledger: "write",
+      accounts: ["shop:"],
+    });
+    const bank = unique("bank");
+    const victim = unique("victim");
+    const mine = `shop:${unique("till")}`;
+    const theirs = `other:${unique("till")}`;
+    const open = (token: string | null, id: string, body = "{}") =>
+      token === null
+        ? call(`/ledger/accounts/${id}`, { method: "PUT", body })
+        : as(token, `/ledger/accounts/${id}`, { method: "PUT", body });
+    expect(await status(open(null, bank, '{"kind":"system"}'))).toBe(201);
+    expect(await status(open(null, victim))).toBe(201);
+    expect(await status(open(null, theirs))).toBe(201);
+    expect(await status(open(shop, mine))).toBe(201);
+    const transfer = (
+      token: string | null,
+      from: string,
+      to: string,
+      amount = 100,
+    ) => {
+      const init = {
+        method: "POST",
+        headers: { "idempotency-key": unique("t") },
+        body: JSON.stringify({ fromAccount: from, toAccount: to, amount }),
+      };
+      return token === null
+        ? call("/ledger/transfers", init)
+        : as(token, "/ledger/transfers", init);
+    };
+    expect(await status(transfer(null, bank, victim, 1_000))).toBe(201);
+    expect(await status(transfer(null, bank, mine, 1_000))).toBe(201);
+
+    // Out of scope: opening, reading, history, and debiting.
+    for (const response of [
+      open(shop, `other:${unique("new")}`),
+      as(shop, `/ledger/accounts/${victim}`),
+      as(shop, `/ledger/accounts/${victim}/entries`),
+      transfer(shop, victim, mine, 1_000),
+    ]) {
+      const answered = await response;
+      expect(answered.status).toBe(403);
+      expect((await answered.json<ErrorBody>()).error).toBe("forbidden");
+    }
+    const victimAccount = await call(`/ledger/accounts/${victim}`);
+    expect((await victimAccount.json<{ balance: number }>()).balance).toBe(
+      1_000,
+    );
+
+    // In scope: its own accounts, and paying into any account.
+    expect(await status(as(shop, `/ledger/accounts/${mine}`))).toBe(200);
+    expect(await status(as(shop, `/ledger/accounts/${mine}/entries`))).toBe(
+      200,
+    );
+    expect(await status(transfer(shop, mine, theirs))).toBe(201);
+    const paid = await call(`/ledger/accounts/${theirs}`);
+    expect((await paid.json<{ balance: number }>()).balance).toBe(100);
+  });
+
+  it("treats a record from before account scopes as every account", async () => {
+    const name = unique("legacy").toLowerCase().slice(0, 32);
+    const secret = btoa(
+      String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))),
+    )
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+    const legacyToken = `sdb_${name}_${secret}`;
+    await env.CONFIG.put(
+      `client:${name}`,
+      JSON.stringify({
+        hash: await sha256Hex(legacyToken),
+        createdAt: 1,
+        scope: { keys: null, ledger: "write" },
+      }),
+    );
+    const request = new Request("https://stratadb.test/", {
+      headers: { authorization: `Bearer ${legacyToken}` },
+    });
+    expect(await requireBearerToken(request, env, "api", "r")).toMatchObject({
+      client: name,
+      scope: { keys: null, ledger: "write", accounts: null },
+    });
+  });
+
+  it("lets a client without account prefixes use every account", async () => {
+    const plain = await scoped({ ledger: "write" });
+    const id = unique("any");
+    expect(
+      await status(
+        as(plain, `/ledger/accounts/${id}`, { method: "PUT", body: "{}" }),
+      ),
+    ).toBe(201);
+    expect(await status(as(plain, `/ledger/accounts/${id}`))).toBe(200);
+  });
+
   it("validates a scope and lists it", async () => {
     for (const scope of [
       "all",
@@ -466,6 +568,10 @@ describe("client scopes", () => {
       { keys: [""] },
       { ledger: "everything" },
       { keys: null, extra: true },
+      { accounts: [] },
+      { accounts: [""] },
+      { accounts: ["has/slash"] },
+      { accounts: "shop:" },
     ]) {
       const response = await callJson("POST", "/admin/clients", {
         name: unique("bad").toLowerCase().slice(0, 32),
@@ -477,7 +583,7 @@ describe("client scopes", () => {
     const name = unique("listed").toLowerCase().slice(0, 32);
     const created = await callJson("POST", "/admin/clients", {
       name,
-      scope: { keys: ["{a}:"], ledger: "read" },
+      scope: { keys: ["{a}:"], ledger: "read", accounts: ["a:"] },
     });
     expect(created.status).toBe(201);
     await created.body?.cancel();
@@ -489,6 +595,7 @@ describe("client scopes", () => {
     expect(listed.clients.find((c) => c.name === name)?.scope).toEqual({
       keys: ["{a}:"],
       ledger: "read",
+      accounts: ["a:"],
     });
   });
 });

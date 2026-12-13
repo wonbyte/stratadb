@@ -17,9 +17,10 @@ and the docs site do not ship in the Worker.
 
 - P1 Anonymous internet caller: anyone who can reach the Worker. Controls: method, path, headers, body of
   any request. Trusted for: `GET /health` only.
-- P2 Scoped client: an application holding a per-client token created with a `scope` (key prefixes and a
-  ledger level none/read/write/system). Controls: everything P1 controls, with that token. Trusted for:
-  keys under its prefixes and ledger actions up to its level.
+- P2 Scoped client: an application holding a per-client token created with a `scope` (key prefixes, a
+  ledger level none/read/write/system and ledger account prefixes). Controls: everything P1 controls, with
+  that token. Trusted for: keys under its prefixes, and ledger actions up to its level on accounts under
+  its account prefixes (crediting any account).
 - P3 Full data client: holder of `API_TOKEN` (or a client token without a scope). Controls: as P2. Trusted
   for: every data route (`/kv`, `/batch`, `/transactions`, `/ledger`), not `/admin`.
 - P4 End user of an application: supplies keys, account ids and values that an application passes to the
@@ -42,8 +43,8 @@ and the docs site do not ship in the Worker.
 ## Wanted
 
 - W1 P1 reaches any route other than `/health`, or reads data or timing that reveals a token. Where: S1.
-- W2 A P2 token reads, lists, writes or deletes a key outside its prefixes, or exceeds its ledger level,
-  by any route (kv, list, batch, transactions, large values, read cache, replays). Where: S2, S3, S4.
+- W2 A P2 token reads, lists, writes or deletes a key outside its prefixes, exceeds its ledger level, or
+  opens, reads or debits an account outside its account prefixes, by any route (kv, list, batch, transactions, large values, read cache, replays). Where: S2, S3, S4.
 - W3 A data token (P2/P3) reaches an `/admin` operation, or an admin action can be triggered through a
   data route. Where: S1, S5.
 - W4 Ledger integrity: a transfer applied twice, a user balance below zero, money created or lost across
@@ -149,6 +150,9 @@ and the docs site do not ship in the Worker.
     money); other transfers need `write`; reads need `read`. Enforced: `src/scope.ts` `requireLedger`,
     `src/routes-ledger.ts` `putAccount`, `requireSystemToDebitSystem`; checked by semguard `scoped-data-routes`
     (that a check runs first, not which level it asks for).
+  - Opening or reading an account, its entries, and the debited account of a transfer must be under the
+    token's account prefixes (when it has any); the credited account need not be. Enforced: `src/scope.ts`
+    `requireAccounts`, `src/routes-ledger.ts`.
   - I10 A user account never goes below zero; a transfer id moves money at most once. Enforced:
     `src/ledger.ts`, `src/coordinator.ts`.
 - sinks: balances and entries in shard SQL.

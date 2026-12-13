@@ -38,7 +38,11 @@ A client can be limited with a **scope**:
 ```json
 {
   "name": "shop",
-  "scope": { "keys": ["{shop:", "shop/"], "ledger": "read" }
+  "scope": {
+    "keys": ["{shop:", "shop/"],
+    "ledger": "write",
+    "accounts": ["shop:"]
+  }
 }
 ```
 
@@ -50,8 +54,15 @@ A client can be limited with a **scope**:
   (also create user accounts and transfer out of them) or `"system"`
   (also create system accounts and transfer out of them: they can go
   negative, so both mint money).
+- `accounts`: the ledger account id prefixes the client may open, read
+  (the account and its entries) and transfer out of (1 to 20 prefixes),
+  or `null` (the default) for every account. A transfer's `toAccount`
+  need not be in them: a client may pay into any account, but cannot read
+  it. Such a transfer does tell the client whether the account exists
+  (404 `account_not_found` otherwise).
 
-Without a scope a client may use every key and has ledger `"write"`.
+Without a scope a client may use every key and every account, and has
+ledger `"write"`.
 `API_TOKEN` has every key and ledger `"system"`. Scopes isolate what a
 token may touch; they are not separate namespaces. Two clients that use
 the same key see the same value, and **idempotency keys are not

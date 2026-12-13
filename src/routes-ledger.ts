@@ -7,7 +7,7 @@
  *   POST /ledger/transfers               move money (Idempotency-Key header)
  */
 
-import { requireLedger } from "./scope";
+import { requireAccounts, requireLedger } from "./scope";
 import { coordinatorFor } from "./coordinator";
 import { DomainError, unwrap, type Result } from "./errors";
 import {
@@ -56,6 +56,7 @@ async function putAccount(
   const kind = parseKind(body["kind"]);
   // A system account may go negative: opening one mints money.
   requireLedger(ctx, kind === "system" ? "system" : "write");
+  requireAccounts(ctx, [accountId]);
   const outcome = await callOwner(ctx.env, [accountId], (shard) =>
     shard.createAccount(accountId, kind),
   );
@@ -67,6 +68,7 @@ async function getAccount(
   accountId: string,
 ): Promise<Response> {
   requireLedger(ctx, "read");
+  requireAccounts(ctx, [accountId]);
   const account = await callOwner(ctx.env, [accountId], (shard) =>
     shard.getAccount(accountId),
   );
@@ -93,6 +95,7 @@ async function getEntries(
   accountId: string,
 ): Promise<Response> {
   requireLedger(ctx, "read");
+  requireAccounts(ctx, [accountId]);
   const after = integerParam(ctx.url, "after", 0);
   const limit = integerParam(ctx.url, "limit", DEFAULT_ENTRY_PAGE_SIZE);
   const page = await callOwner(ctx.env, [accountId], (shard) =>
@@ -205,6 +208,10 @@ async function requireSystemToDebitSystem(
 async function postTransfer(ctx: RequestContext): Promise<Response> {
   requireLedger(ctx, "write");
   const transfer = await parseTransferRequest(ctx.request);
+  // Only the account debited must be the token's own. Money may be sent to
+  // any account, as a payment to another application's customer would be;
+  // reading that account still needs it in scope.
+  requireAccounts(ctx, [transfer.fromAccount]);
   await requireSystemToDebitSystem(ctx, transfer.fromAccount);
   const startedAt = Date.now();
   const local = await transferOnOneShard(ctx, transfer);

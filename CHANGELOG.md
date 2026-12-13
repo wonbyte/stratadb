@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Security: ledger scopes have an account dimension. A client's `scope`
+  takes `accounts`, a list of account id prefixes; such a client may open,
+  read (with entries) and transfer out of only those accounts, though it
+  may pay into any account. Absent or `null`, as for every existing
+  client, means every account. Before, a client with ledger `write` could
+  transfer out of any user account. `docs/api.md`, "Per-client tokens and
+  scopes".
+
 - Security: a cached key-value read is checked against the shard. With
   "unchanged" the shard now sends the SHA-256 of the current value, and
   the Worker serves its cached copy only if it matches; anything else

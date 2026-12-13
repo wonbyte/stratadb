@@ -16,7 +16,7 @@
  * `API_TOKEN` keeps working alongside these, as the client "default".
  *
  * A client may be scoped (see ClientScope): to keys under some prefixes,
- * and to a level of ledger access. A client created without a scope may
+ * to a level of ledger access, and to ledger accounts under some prefixes. A client created without a scope may
  * use every key and the ledger, except creating system accounts (which
  * mint money): only the default token, and clients given ledger "system",
  * may do that.
@@ -27,12 +27,16 @@
  */
 
 import { DomainError } from "./errors";
+import { MAX_ID_BYTES } from "./validation";
 
 /** Allowed client names: the same shape as caller names (see http.ts). */
 export const CLIENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** The client name of the shared `API_TOKEN`. Not available for clients. */
 export const DEFAULT_CLIENT = "default";
+
+/** The characters of an account id (validation.ts), for its prefixes. */
+const ACCOUNT_PREFIX_PATTERN = /^[A-Za-z0-9_.:@-]+$/;
 
 const TOKEN_PATTERN = /^sdb_([a-z0-9][a-z0-9-]{0,31})_([A-Za-z0-9_-]{43})$/;
 const KV_PREFIX = "client:";
@@ -54,17 +58,40 @@ export interface ClientScope {
   /** Key prefixes it may read and write; null for every key. */
   readonly keys: readonly string[] | null;
   readonly ledger: LedgerAccess;
+  /**
+   * Ledger account id prefixes it may open, read and transfer out of; null
+   * for every account. Absent in records from before account scopes, which
+   * means every account.
+   */
+  readonly accounts: readonly string[] | null;
 }
 
 /** The default token's, and the admin token's: everything. */
-export const FULL_SCOPE: ClientScope = { keys: null, ledger: "system" };
+export const FULL_SCOPE: ClientScope = {
+  keys: null,
+  ledger: "system",
+  accounts: null,
+};
 /** Before authentication: nothing. */
-export const NO_SCOPE: ClientScope = { keys: [], ledger: "none" };
+export const NO_SCOPE: ClientScope = { keys: [], ledger: "none", accounts: [] };
 /** A client created without a scope (and every client from before scopes). */
-export const UNSCOPED_CLIENT: ClientScope = { keys: null, ledger: "write" };
+export const UNSCOPED_CLIENT: ClientScope = {
+  keys: null,
+  ledger: "write",
+  accounts: null,
+};
 
-/** Most key prefixes one client may be given. */
+/** Most key prefixes, or account id prefixes, one client may be given. */
 export const MAX_SCOPE_PREFIXES = 20;
+
+/** A stored scope as it is enforced: what an older record lacks is "all". */
+function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {
+  return {
+    keys: scope?.keys ?? UNSCOPED_CLIENT.keys,
+    ledger: scope?.ledger ?? UNSCOPED_CLIENT.ledger,
+    accounts: scope?.accounts ?? null,
+  };
+}
 
 /** A client as operators see it. Never includes a token or its hash. */
 export interface ClientInfo {
@@ -76,7 +103,7 @@ export interface ClientInfo {
 interface ClientRecord {
   readonly hash: string;
   readonly createdAt: number;
-  readonly scope?: ClientScope;
+  readonly scope?: Partial<ClientScope>;
 }
 
 /** Most client records one Worker keeps in memory. */
@@ -152,7 +179,7 @@ export async function clientOfToken(
   const [mine, stored] = [encoder.encode(hash), encoder.encode(record.hash)];
   return mine.byteLength === stored.byteLength &&
     crypto.subtle.timingSafeEqual(mine, stored)
-    ? { name, scope: record.scope ?? UNSCOPED_CLIENT }
+    ? { name, scope: storedScope(record.scope) }
     : null;
 }
 
@@ -220,11 +247,30 @@ function validateScope(raw: unknown): ClientScope {
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new DomainError("invalid_request", "scope must be an object");
   }
-  const { keys, ledger, ...rest } = raw as Record<string, unknown>;
+  const { keys, ledger, accounts, ...rest } = raw as Record<string, unknown>;
   if (Object.keys(rest).length > 0) {
     throw new DomainError(
       "invalid_request",
-      `scope takes only keys and ledger, not ${Object.keys(rest).join(", ")}`,
+      `scope takes only keys, ledger and accounts, not ${Object.keys(rest).join(", ")}`,
+    );
+  }
+  if (
+    accounts !== undefined &&
+    accounts !== null &&
+    (!Array.isArray(accounts) ||
+      accounts.length === 0 ||
+      accounts.length > MAX_SCOPE_PREFIXES ||
+      !accounts.every(
+        (prefix) =>
+          typeof prefix === "string" &&
+          prefix.length > 0 &&
+          prefix.length <= MAX_ID_BYTES &&
+          ACCOUNT_PREFIX_PATTERN.test(prefix),
+      ))
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `scope.accounts must be null or 1 to ${MAX_SCOPE_PREFIXES} non-empty account id prefixes`,
     );
   }
   if (
@@ -255,6 +301,10 @@ function validateScope(raw: unknown): ClientScope {
   return {
     keys: keys === undefined || keys === null ? null : [...(keys as string[])],
     ledger: access as LedgerAccess,
+    accounts:
+      accounts === undefined || accounts === null
+        ? null
+        : [...(accounts as string[])],
   };
 }
 
@@ -279,7 +329,7 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
   do {
     const page = await env.CONFIG.list<{
       createdAt: number;
-      scope?: ClientScope;
+      scope?: Partial<ClientScope>;
     }>({
       prefix: KV_PREFIX,
       ...(cursor === undefined ? {} : { cursor }),
@@ -288,7 +338,7 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
       clients.push({
         name: key.name.slice(KV_PREFIX.length),
         createdAt: key.metadata?.createdAt ?? 0,
-        scope: key.metadata?.scope ?? UNSCOPED_CLIENT,
+        scope: storedScope(key.metadata?.scope),
       });
     }
     cursor = page.list_complete ? undefined : page.cursor;
