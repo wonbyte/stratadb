@@ -77,17 +77,29 @@ impl State {
 
     action copy(self) -> State {
         require self.move_pc == NoMove;
-        Self { ..self, move_pc: Copied, rows: self.rows | {B} }
+        Self {
+            ..self,
+            move_pc: Copied,
+            rows: self.rows | {B},
+        }
     }
 
     action commit(self) -> State {
         require self.move_pc == Copied;
-        Self { ..self, move_pc: Committed, map_version: 1 }
+        Self {
+            ..self,
+            move_pc: Committed,
+            map_version: 1,
+        }
     }
 
     action release(self) -> State {
         require self.move_pc == Committed;
-        Self { ..self, move_pc: Released, rows: self.rows - {A} }
+        Self {
+            ..self,
+            move_pc: Released,
+            rows: self.rows - {A},
+        }
     }
 
     // ---- The sweep, for one page holding the object ------------------------
@@ -95,7 +107,13 @@ impl State {
     action start(self) -> State {
         require self.sweep == Ready;
         require !FENCED || !self.moving();
-        Self { ..self, sweep: Asking, fence: self.map_version, asked: {}, found: false }
+        Self {
+            ..self,
+            sweep: Asking,
+            fence: self.map_version,
+            asked: {},
+            found: false,
+        }
     }
 
     action ask(self, s: Shard) -> State {
@@ -111,11 +129,20 @@ impl State {
         require self.sweep == Asking && self.asked == {A, B};
         let moved = self.moving() || self.map_version != self.fence;
         if self.found {
-            Self { ..self, sweep: Kept }
+            Self {
+                ..self,
+                sweep: Kept,
+            }
         } else if FENCED && moved {
-            Self { ..self, sweep: Retried }
+            Self {
+                ..self,
+                sweep: Retried,
+            }
         } else {
-            Self { ..self, sweep: Trashed }
+            Self {
+                ..self,
+                sweep: Trashed,
+            }
         }
     }
 
@@ -126,7 +153,9 @@ impl State {
             self.release(),
             self.start(),
             self.decide(),
-            any s: Shard { self.ask(s) },
+            any s: Shard {
+                self.ask(s)
+            },
         }
     }
 

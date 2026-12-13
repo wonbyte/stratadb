@@ -734,12 +734,7 @@ impl Steps {
         require c.took != Some(run.row.id) && !self.has_ended(k, run.row.id);
         Self {
             ..self,
-            net:
-                if STALE_ENDS {
-                    self.net | {End(k, run.row.id, run.row.round)}
-                } else {
-                    self.net
-                },
+            net: if STALE_ENDS { self.net | {End(k, run.row.id, run.row.round)} } else { self.net },
             cp:
                 self.cp.update(
                     k,
@@ -783,8 +778,7 @@ impl Steps {
                                 } else {
                                     self.cp[k].reopened
                                 },
-                        }
-                        for k: K
+                        } for k: K
                     }
                 } else {
                     self.cp
@@ -1088,7 +1082,7 @@ impl Steps {
                 self.restore(k),
                 self.discard_begin(k),
                 self.discard_end(k),
-                self.rerestore(k)
+                self.rerestore(k),
             },
         }
     }
@@ -1238,7 +1232,7 @@ model served {
     ..fixed;
     const MAX = 2;
     properties = [State::served_again];
-    fairness = [weakly_fair(|s: State| s.step())];
+    fairness = [weakly_fair(fn(s: State) { s.step() })];
 }
 
 // Before the fixes: the copy is discarded after the plan, the old shard
@@ -1298,9 +1292,9 @@ model steps_end {
     ];
     properties = [Steps::ends];
     fairness = [
-        weakly_fair(|s: Steps| s.dir()),
-        weakly_fair(|s: Steps| s.shards()),
-        weakly_fair(|s: Steps| s.operator()),
+        weakly_fair(fn(s: Steps) { s.dir() }),
+        weakly_fair(fn(s: Steps) { s.shards() }),
+        weakly_fair(fn(s: Steps) { s.operator() }),
     ];
 }
 
@@ -1420,9 +1414,9 @@ model carried_on {
     ];
     properties = [Steps::carried_on];
     fairness = [
-        weakly_fair(|s: Steps| s.dir()),
-        weakly_fair(|s: Steps| s.shards()),
-        weakly_fair(|s: Steps| s.operator()),
+        weakly_fair(fn(s: Steps) { s.dir() }),
+        weakly_fair(fn(s: Steps) { s.shards() }),
+        weakly_fair(fn(s: Steps) { s.operator() }),
     ];
 }
 

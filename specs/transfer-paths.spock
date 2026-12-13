@@ -27,6 +27,7 @@
 type Leg =
     | Debit
     | Credit
+
 type Att = 1..=ATTEMPTS;
 
 const ATTEMPTS: Int;
@@ -81,7 +82,13 @@ impl State {
     action begin(self) -> State {
         require !self.together && self.phase == Idle && !self.remembered;
         require self.attempt < ATTEMPTS;
-        Self { ..self, phase: Preparing, attempt: self.attempt + 1, voted: {}, acked: {} }
+        Self {
+            ..self,
+            phase: Preparing,
+            attempt: self.attempt + 1,
+            voted: {},
+            acked: {},
+        }
     }
 
     // prepareLeg: "applied" for an entry; refused for an attempt its
@@ -89,16 +96,26 @@ impl State {
     action prepare(self, l: Leg) -> State {
         require self.phase == Preparing && !(l in self.voted);
         if self.applied[l] > 0 {
-            Self { ..self, voted: self.voted | {l} }
+            Self {
+                ..self,
+                voted: self.voted | {l},
+            }
         } else {
             require self.tomb[l] < self.attempt;
-            Self { ..self, hold: self.hold.update(l, Some(self.attempt)), voted: self.voted | {l} }
+            Self {
+                ..self,
+                hold: self.hold.update(l, Some(self.attempt)),
+                voted: self.voted | {l},
+            }
         }
     }
 
     action decide(self) -> State {
         require self.phase == Preparing && self.voted == {Debit, Credit};
-        Self { ..self, phase: Committing }
+        Self {
+            ..self,
+            phase: Committing,
+        }
     }
 
     // commitLegOrRecordLost.
@@ -113,15 +130,25 @@ impl State {
                     applied: self.applied.update(l, self.applied[l] + 1),
                     hold: self.hold.update(l, None),
                 },
-                None => Self { ..self, tomb: self.tomb.update(l, self.attempt) },
+                None => Self {
+                    ..self,
+                    tomb: self.tomb.update(l, self.attempt),
+                },
             }
         };
-        Self { ..t, acked: t.acked | {l} }
+        Self {
+            ..t,
+            acked: t.acked | {l},
+        }
     }
 
     action finish(self) -> State {
         require self.phase == Committing && self.acked == {Debit, Credit};
-        Self { ..self, phase: Idle, remembered: true }
+        Self {
+            ..self,
+            phase: Idle,
+            remembered: true,
+        }
     }
 
     // A late copy of a prepare of an attempt so far, its run long gone.
@@ -131,7 +158,10 @@ impl State {
             self
         } else {
             match self.hold[l] {
-                None => Self { ..self, hold: self.hold.update(l, Some(a)) },
+                None => Self {
+                    ..self,
+                    hold: self.hold.update(l, Some(a)),
+                },
                 Some(_) => self,
             }
         }
@@ -141,31 +171,48 @@ impl State {
     action late_commit(self, l: Leg) -> State {
         require self.phase == Idle && self.applied[l] == 0;
         require let Some(_) = self.hold[l];
-        Self { ..self, applied: self.applied.update(l, 1), hold: self.hold.update(l, None) }
+        Self {
+            ..self,
+            applied: self.applied.update(l, 1),
+            hold: self.hold.update(l, None),
+        }
     }
 
     // The coordinator forgets the transfer a day after it finished.
     action forget(self) -> State {
         require self.remembered;
-        Self { ..self, remembered: false }
+        Self {
+            ..self,
+            remembered: false,
+        }
     }
 
     // A promotion rewinds a leg's shard to before its prepare.
     action rewind(self, l: Leg) -> State {
         require !self.rewound && self.applied[l] == 0;
-        Self { ..self, hold: self.hold.update(l, None), rewound: true }
+        Self {
+            ..self,
+            hold: self.hold.update(l, None),
+            rewound: true,
+        }
     }
 
     // A rebalance puts both accounts on one shard, once the coordinator
     // is between attempts (a move mid-attempt only reroutes its calls).
     action rebalance(self) -> State {
         require !self.together && self.phase == Idle;
-        Self { ..self, together: true }
+        Self {
+            ..self,
+            together: true,
+        }
     }
 
     action resend(self) -> State {
         require self.together && !self.resent;
-        Self { ..self, resent: true }
+        Self {
+            ..self,
+            resent: true,
+        }
     }
 
     // applyTransfer: steps aside while a hold is left; a replay for both
@@ -178,13 +225,23 @@ impl State {
         let c = self.applied[Credit] > 0;
         require !(d && c);
         if !d && !c {
-            Self { ..self, applied: {l -> self.applied[l] + 1 for l: Leg} }
+            Self {
+                ..self,
+                applied: {l -> self.applied[l] + 1 for l: Leg},
+            }
         } else {
             require HEAL;
             if NAIVE {
-                Self { ..self, applied: {l -> self.applied[l] + 1 for l: Leg} }
+                Self {
+                    ..self,
+                    applied: {l -> self.applied[l] + 1 for l: Leg},
+                }
             } else {
-                Self { ..self, applied: {l -> if self.applied[l] > 0 { self.applied[l] } else { 1 } for l: Leg} }
+                Self {
+                    ..self,
+                    applied:
+                        {l -> if self.applied[l] > 0 { self.applied[l] } else { 1 } for l: Leg},
+                }
             }
         }
     }
@@ -203,13 +260,17 @@ impl State {
                 self.commit(l),
                 self.late_commit(l),
                 self.rewind(l),
-                any a: Att { self.late_prepare(l, a) },
+                any a: Att {
+                    self.late_prepare(l, a)
+                },
             },
         }
     }
 
     fn once(self) -> Bool {
-        all l: Leg { self.applied[l] <= 1 }
+        all l: Leg {
+            self.applied[l] <= 1
+        }
     }
 
     fn sent_together(self) -> Bool {
@@ -217,7 +278,9 @@ impl State {
     }
 
     fn whole(self) -> Bool {
-        all l: Leg { self.applied[l] == 1 }
+        all l: Leg {
+            self.applied[l] == 1
+        }
     }
 
     fn heals() -> Temporal {
@@ -245,8 +308,14 @@ model heals {
     ..fixed;
     properties = [State::heals];
     fairness = [
-        weakly_fair(|s: State| s.single()),
-        weakly_fair(|s: State| any l: Leg { s.late_commit(l) }),
+        weakly_fair(fn(s: State) { s.single() }),
+        weakly_fair(
+            fn(s: State) {
+                any l: Leg {
+                    s.late_commit(l)
+                }
+            }
+        ),
     ];
 }
 

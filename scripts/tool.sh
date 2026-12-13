@@ -15,23 +15,23 @@ platform="$(uname -s)/$(uname -m)"
 
 case "$tool" in
   semguard)
-    version=0.8.0
-    url=https://github.com/leostera/semguard/releases/download/v0.8
+    version=0.10.0
+    url=https://github.com/leostera/semguard/releases/download/v0.10
     case "$platform" in
-      Linux/x86_64) sha=6767ea85fa9f48759029c7905f77a1cff9ac4d7bb482cd35b6e538631a7fca15 ;;
-      Linux/aarch64 | Linux/arm64) sha=9ebc3874ebe8a658a9ab9bea1c306ee28a204e84416726c51e4f1320927aff4f ;;
-      Darwin/arm64) sha=3170bb2cc4a25c52359beb16c2bd6d91b12fbb5700db9a6695e463e803bf1e37 ;;
-      Darwin/x86_64) sha=fd0bce7baed86ac114cfe3a0a0c85aa8768c3826d0f7218c576f57e5bbdc7a90 ;;
+      Linux/x86_64) sha=eca1803086fc06c3fccca783fbfd2231b15f633a63871968414308dd0e113ac0 ;;
+      Linux/aarch64 | Linux/arm64) sha=6781dc4fc52c6a1d9f702dc31fb77e74fb2b8e260231f26b85e14217b50f79fa ;;
+      Darwin/arm64) sha=974ab57fcbb54842e68d6b5a6dbbe67e0c46be55607a5eda6b11ecb823bc6415 ;;
+      Darwin/x86_64) sha=d75f1b50ee5980143440949949d1751e838ec6a296267a8b3c97ff4a3907429a ;;
       *) sha= ;;
     esac ;;
   spock)
-    version=0.16.0
-    url=https://github.com/leostera/spock/releases/download/v0.16.0
+    version=0.17.0
+    url=https://github.com/leostera/spock/releases/download/v0.17.0
     case "$platform" in
-      Linux/x86_64) sha=42a763ad81e02e09602b8cb2dfb3a19297e69ad5bd2b0f24a077dad1ea5f0b8d ;;
-      Linux/aarch64 | Linux/arm64) sha=b561c9882210d56e11120732832b9d533ca60f95005ad021d92822e29278758f ;;
-      Darwin/arm64) sha=026710743c053cb3920ae4b8332eafd1c7e1a08d5dd32957ae31d297b709d603 ;;
-      Darwin/x86_64) sha=b255c9a00ba2876e3be99c6d8651d4dc16a2d9bd7de083a0fbfb543b8fedcc92 ;;
+      Linux/x86_64) sha=aca0698b14b9d3db33cedf60f9babd191cc1ec5ba91b149e6b2bdf4467de8cdf ;;
+      Linux/aarch64 | Linux/arm64) sha=382fa79e240a6dbb99a0d6f525ba18fca232b80d0c6cc45562a3863aa36dd9d4 ;;
+      Darwin/arm64) sha=12c13aac7c4b18f425ce9a47bf92a8a1def9c8650ec7e8726ff0f99a064a6b4a ;;
+      Darwin/x86_64) sha=7e7fcb9389d6be071cc030da89c5d76e806f4d8900893c99fc1724eafff3070c ;;
       *) sha= ;;
     esac ;;
   *)

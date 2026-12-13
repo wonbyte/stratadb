@@ -424,7 +424,12 @@ impl State {
         match r.phase {
             Committing => Self {
                 ..self,
-                rec: Some(Rec { ..r, phase: Committed, lost: self.lost_run }),
+                rec:
+                    Some(Rec {
+                        ..r,
+                        phase: Committed,
+                        lost: self.lost_run,
+                    }),
             },
             Aborting => self.set_phase(Aborted),
             Preparing => {
@@ -517,7 +522,12 @@ impl State {
     // A restore point of one shard is taken (its log is shipped).
     action save(self, x: Account) -> State {
         require REWIND && !self.rewound && x in REWINDABLE;
-        let side = Side { balance: self.balance[x], entry: self.entry[x], hold: self.hold[x], tomb: self.tomb[x] };
+        let side = Side {
+            balance: self.balance[x],
+            entry: self.entry[x],
+            hold: self.hold[x],
+            tomb: self.tomb[x],
+        };
         Self {
             ..self,
             saved: self.saved.update(x, Some(side)),
@@ -534,14 +544,21 @@ impl State {
             ..self,
             balance: self.balance.update(x, side.balance),
             entry: self.entry.update(x, side.entry),
-            hold: self.hold.update(x, match side.hold {
-                Some(h) => if RESTORED_INQUIRY && h.adopted == None {
-                    Some(Hold { ..h, adopted: Some(h.attempt) })
-                } else {
-                    Some(h)
-                },
-                None => None,
-            }),
+            hold:
+                self.hold.update(
+                    x,
+                    match side.hold {
+                        Some(h) => if RESTORED_INQUIRY && h.adopted == None {
+                            Some(Hold {
+                                ..h,
+                                adopted: Some(h.attempt),
+                            })
+                        } else {
+                            Some(h)
+                        },
+                        None => None,
+                    }
+                ),
             tomb: self.tomb.update(x, side.tomb),
             asking: self.asking.update(x, None),
             rewound: true,
@@ -593,7 +610,8 @@ impl State {
                         Self {
                             ..self,
                             acks: self.acks | {l.account},
-                            lost_run: if lost { self.lost_run | {l.account} } else { self.lost_run },
+                            lost_run:
+                                if lost { self.lost_run | {l.account} } else { self.lost_run },
                         }
                     } else {
                         self
@@ -612,59 +630,61 @@ impl State {
                 // transfer_in_progress: a commit recorded this attempt's
                 // leg lost; not a vote, the run stops.
                 self
-            } else { match self.hold[x] {
-                Some(h) => {
-                    if ATTEMPTS && l.attempt < h.attempt {
-                        // transfer_in_progress: not a vote; the run stops.
-                        self
-                    } else if !same_leg(h.cp, h.amount, l) {
-                        if ATTEMPTS && l.attempt > h.attempt {
-                            // transfer_in_progress: still releasing an
-                            // earlier attempt.
+            } else {
+                match self.hold[x] {
+                    Some(h) => {
+                        if ATTEMPTS && l.attempt < h.attempt {
+                            // transfer_in_progress: not a vote; the run stops.
                             self
+                        } else if !same_leg(h.cp, h.amount, l) {
+                            if ATTEMPTS && l.attempt > h.attempt {
+                                // transfer_in_progress: still releasing an
+                                // earlier attempt.
+                                self
+                            } else {
+                                self.reply(Voted(l, No))
+                            }
                         } else {
-                            self.reply(Voted(l, No))
+                            // Adopted by a newer attempt (with ATTEMPTS).
+                            let adopting = ATTEMPTS && l.attempt > h.attempt;
+                            let attempt = if adopting { l.attempt } else { h.attempt };
+                            let adopted = if adopting && h.adopted == None {
+                                Some(h.attempt)
+                            } else {
+                                h.adopted
+                            };
+                            let h2 = Hold {
+                                ..h,
+                                attempt,
+                                adopted,
+                                promised: h.promised | {l.attempt},
+                            };
+                            Self {
+                                ..self,
+                                hold: self.hold.update(x, Some(h2)),
+                            }.reply(Voted(l, Yes))
                         }
-                    } else {
-                        // Adopted by a newer attempt (with ATTEMPTS).
-                        let adopting = ATTEMPTS && l.attempt > h.attempt;
-                        let attempt = if adopting { l.attempt } else { h.attempt };
-                        let adopted = if adopting && h.adopted == None {
-                            Some(h.attempt)
+                    },
+                    None => {
+                        // No other hold on the account: one transfer id.
+                        if l.amount < 0 && self.balance[x] < -l.amount {
+                            self.reply(Voted(l, No))
                         } else {
-                            h.adopted
-                        };
-                        let h2 = Hold {
-                            ..h,
-                            attempt,
-                            adopted,
-                            promised: h.promised | {l.attempt},
-                        };
-                        Self {
-                            ..self,
-                            hold: self.hold.update(x, Some(h2)),
-                        }.reply(Voted(l, Yes))
-                    }
-                },
-                None => {
-                    // No other hold on the account: one transfer id.
-                    if l.amount < 0 && self.balance[x] < -l.amount {
-                        self.reply(Voted(l, No))
-                    } else {
-                        let h = Hold {
-                            cp: l.cp,
-                            amount: l.amount,
-                            attempt: l.attempt,
-                            adopted: None,
-                            promised: {l.attempt},
-                        };
-                        Self {
-                            ..self,
-                            hold: self.hold.update(x, Some(h)),
-                        }.reply(Voted(l, Yes))
-                    }
-                },
-            } },
+                            let h = Hold {
+                                cp: l.cp,
+                                amount: l.amount,
+                                attempt: l.attempt,
+                                adopted: None,
+                                promised: {l.attempt},
+                            };
+                            Self {
+                                ..self,
+                                hold: self.hold.update(x, Some(h)),
+                            }.reply(Voted(l, Yes))
+                        }
+                    },
+                }
+            },
         }
     }
 
@@ -674,7 +694,8 @@ impl State {
     fn commit_leg(self, l: Leg, by: Attempt) -> Option<State> {
         let x = l.account;
         match self.hold[x] {
-            Some(h) => if is_hold_for(h, l) || (OLDER_COMMIT && ATTEMPTS && same_leg(h.cp, h.amount, l) && h.attempt < l.attempt) {
+            Some(h) => if is_hold_for(h, l)
+            || (OLDER_COMMIT && ATTEMPTS && same_leg(h.cp, h.amount, l) && h.attempt < l.attempt) {
                 let e = Entry { cp: h.cp, amount: h.amount, by, promised: by in h.promised };
                 Some(Self {
                     ..self,
@@ -707,7 +728,15 @@ impl State {
                         let back = if RESTORED_INQUIRY { Some(o) } else { None };
                         Self {
                             ..self,
-                            hold: self.hold.update(x, Some(Hold { ..h, attempt: o, adopted: back })),
+                            hold:
+                                self.hold.update(
+                                    x,
+                                    Some(Hold {
+                                        ..h,
+                                        attempt: o,
+                                        adopted: back,
+                                    })
+                                ),
                         }
                     } else if o == h.attempt && !inquiry {
                         self
@@ -744,12 +773,17 @@ impl State {
                     let x = l.account;
                     let none = self.hold[x] == None && self.entry[x] == None;
                     let t = if TOMBSTONES && none && l.attempt > self.tomb[x] {
-                        Self { ..self, tomb: self.tomb.update(x, l.attempt) }
+                        Self {
+                            ..self,
+                            tomb: self.tomb.update(x, l.attempt),
+                        }
                     } else {
                         self
                     };
                     t.reply(Acked(l, true, true))
-                } else { self },
+                } else {
+                    self
+                },
             },
             Abort(l) => self.abort_leg(l, false).reply(Acked(l, false, false)),
         }
@@ -935,7 +969,9 @@ impl State {
     // the record is kept.
     fn lost_is_true(self) -> Bool {
         match self.rec {
-            Some(r) => all x: Account { (x in r.lost) ==> (self.entry[x] == None) },
+            Some(r) => all x: Account {
+                (x in r.lost) ==> (self.entry[x] == None)
+            },
             None => true,
         }
     }
