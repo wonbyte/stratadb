@@ -56,6 +56,13 @@ changes.
   trash sweep. Tests check that every error code is documented and that
   every documented route has a fixed metrics name.
 
+- Development only: a spock model of the read cache,
+  `specs/read-cache.spock` (pointer and value entries, slow and lost
+  puts, planted entries, the digest check, `max-stale` and
+  `minSnapshot`), with models of a missing digest check, a missing
+  `minSnapshot` check and a pointer stamped when its put lands, each
+  expected to fail.
+
 - A restore that cannot apply a row image answers `backup_incomplete`
   without SQLite's message, which named tables and columns; the message
   is logged instead.

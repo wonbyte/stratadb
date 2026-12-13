@@ -1,0 +1,295 @@
+// The read cache of one key (src/read-cache.ts readThroughCache).
+//
+// The Cache API has no compare-and-set, may store nothing on a put, drops
+// entries when it likes (and after their TTL), and is shared by every
+// Worker on the zone. So it holds two kinds of entry: VALUE entries keyed
+// by (key, version), which are right or absent unless someone plants one,
+// and a POINTER "the key was at version v as of snapshot s, confirmed at
+// time t", which may be out of date. A confirmed read (the default) takes
+// the pointer as a hint: it asks the shard whether the key is still at v,
+// and serves its cached value only if the SHA-256 the shard sends with
+// "unchanged" matches it; anything else is a miss. A `max-stale` read
+// trusts a pointer confirmed at most MAX_STALE ago, and, when the client
+// sends the snapshot of its own last write (`minSnapshot`), only one at
+// least that recent. Pointers are written in the background after a
+// confirmed read, so a slow put can replace a newer pointer with an older
+// one; its time stays the time ITS version was confirmed.
+//
+// What must hold:
+//  - a confirmed read serves the key's current value, never a planted one;
+//  - a stale read serves a version that was current no longer than
+//    MAX_STALE ago;
+//  - a stale read with minSnapshot never serves a version older than the
+//    client's own last write.
+//
+// Abstracted away: other keys and slots (a slot's snapshot is the key's
+// version here); deletes and expiry (a version that expires is served as
+// absent from the same pointer); large values (never cached); the time
+// between the shard's answer and the pointer's timestamp (one instant);
+// pointers planted by another Worker, which a confirmed read only uses as
+// a hint and a stale read trusts (THREAT-MODEL.md N6: stratadb gets a zone
+// of its own); and the refresh interval (a pointer is always rewritten,
+// which allows every behaviour a skipped rewrite would).
+
+const VERSIONS: Int;
+const MAX_T: Int;
+const MAX_STALE: Int;
+
+type Ver = 1..=VERSIONS;
+type Time = 0..=MAX_T;
+
+// Whether a confirmed read checks the shard's digest of the cached value.
+const DIGEST: Bool;
+// Whether a stale read refuses a pointer older than minSnapshot.
+const MIN_SNAPSHOT: Bool;
+// Whether a pointer is stamped when its put lands, not when its version
+// was confirmed.
+const STAMP_ON_LAND: Bool;
+
+type Entry =
+    | Good
+    | Planted
+
+struct Pointer {
+    ver: Ver,
+    at: Time,
+}
+
+type Mode =
+    | Confirmed
+    | Stale
+
+struct Served {
+    mode: Mode,
+    ver: Ver,
+    entry: Entry,
+    // Whether the version served was current at some moment no earlier
+    // than MAX_STALE before it was served.
+    fresh_enough: Bool,
+    // The client's last write when it was served.
+    min: 0..=VERSIONS,
+}
+
+struct State {
+    now: Time,
+    cur: Ver,
+    // When each version stopped being current (None while it is).
+    superseded: Map<Ver, Option<Time>>,
+    // The client's own last write, sent as minSnapshot (0: none).
+    last_write: 0..=VERSIONS,
+    values: Map<Ver, Option<Entry>>,
+    pointer: Option<Pointer>,
+    // Pointer puts not landed yet, in any order.
+    pending: Set<Pointer>,
+    // A confirmed read between looking in the cache and asking the shard:
+    // the pointer's version and the cached value it found, if any.
+    reading: Option<(Ver, Option<Entry>)>,
+    served: Option<Served>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            cur: 1,
+            superseded: {v -> None for v: Ver},
+            last_write: 0,
+            values: {v -> None for v: Ver},
+            pointer: None,
+            pending: {},
+            reading: None,
+            served: None,
+        }
+    }
+
+    fn current_since(self, v: Int) -> Bool {
+        match self.superseded[v] {
+            None => true,
+            Some(t) => t + MAX_STALE >= self.now,
+        }
+    }
+
+    // ---- The world ----------------------------------------------------------
+
+    action tick(self) -> State {
+        require self.now < MAX_T;
+        Self { ..self, now: self.now + 1 }
+    }
+
+    action write(self, mine: Bool) -> State {
+        require self.cur < VERSIONS;
+        let next = self.cur + 1;
+        Self {
+            ..self,
+            cur: next,
+            superseded: self.superseded.update(self.cur, Some(self.now)),
+            last_write: if mine { next } else { self.last_write },
+        }
+    }
+
+    // Another Worker on the zone writes a value entry of its own.
+    action plant(self, v: Ver) -> State {
+        Self { ..self, values: self.values.update(v, Some(Planted)) }
+    }
+
+    // The cache drops an entry (its TTL ran out, or it made room).
+    action evict_pointer(self) -> State {
+        require self.pointer != None;
+        Self { ..self, pointer: None }
+    }
+
+    action evict_value(self, v: Ver) -> State {
+        require self.values[v] != None;
+        Self { ..self, values: self.values.update(v, None) }
+    }
+
+    // A background pointer put lands, or is lost.
+    action land(self, p: Pointer) -> State {
+        require p in self.pending;
+        let stamped = if STAMP_ON_LAND { Pointer { ver: p.ver, at: self.now } } else { p };
+        Self { ..self, pending: self.pending - {p}, pointer: Some(stamped) }
+    }
+
+    action lose(self, p: Pointer) -> State {
+        require p in self.pending;
+        Self { ..self, pending: self.pending - {p} }
+    }
+
+    // ---- Reads --------------------------------------------------------------
+
+    fn serve(self, mode: Mode, v: Int, entry: Entry) -> State {
+        Self {
+            ..self,
+            reading: None,
+            served: Some(Served {
+                mode: mode,
+                ver: v,
+                entry: entry,
+                fresh_enough: self.current_since(v),
+                min: self.last_write,
+            }),
+        }
+    }
+
+    // A max-stale read: from the cache alone, when it may.
+    action read_stale(self) -> State {
+        require self.reading == None;
+        require let Some(p) = self.pointer;
+        require self.now - p.at <= MAX_STALE;
+        require !MIN_SNAPSHOT || p.ver >= self.last_write;
+        require let Some(entry) = self.values[p.ver];
+        self.serve(Stale, p.ver, entry)
+    }
+
+    // A confirmed read looks in the cache: the pointer, and the value of
+    // its version.
+    action look(self) -> State {
+        require self.reading == None;
+        match self.pointer {
+            None => Self { ..self, reading: Some((1, None)) },
+            Some(p) => Self { ..self, reading: Some((p.ver, self.values[p.ver])) },
+        }
+    }
+
+    // ...then asks the shard, serves, and remembers in the background. A
+    // value entry put after a miss may store nothing.
+    action ask(self, stored: Bool) -> State {
+        require let Some((known, cached)) = self.reading;
+        let confirm = Pointer { ver: self.cur, at: self.now };
+        let remembered = Self { ..self, pending: self.pending | {confirm} };
+        let hit = match cached {
+            None => false,
+            Some(entry) => known == self.cur && (!DIGEST || entry == Good),
+        };
+        if hit {
+            let entry = match cached { None => Good, Some(e) => e };
+            remembered.serve(Confirmed, known, entry)
+        } else {
+            let fetched = if stored {
+                Self { ..remembered, values: remembered.values.update(self.cur, Some(Good)) }
+            } else {
+                remembered
+            };
+            fetched.serve(Confirmed, self.cur, Good)
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.write(true),
+            self.write(false),
+            self.evict_pointer(),
+            self.read_stale(),
+            self.look(),
+            self.ask(true),
+            self.ask(false),
+            any v: Ver { self.plant(v), self.evict_value(v) },
+            any p: Pointer { self.land(p), self.lose(p) },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn confirmed_reads_are_true(self) -> Bool {
+        match self.served {
+            None => true,
+            Some(s) => s.mode != Confirmed || (s.entry == Good && s.fresh_enough),
+        }
+    }
+
+    fn stale_reads_within_bound(self) -> Bool {
+        match self.served {
+            None => true,
+            Some(s) => s.mode != Stale || s.fresh_enough,
+        }
+    }
+
+    fn reads_see_own_writes(self) -> Bool {
+        match self.served {
+            Some(s) => s.ver >= s.min,
+            None => true,
+        }
+    }
+}
+
+model fixed {
+    const VERSIONS = 3;
+    const MAX_T = 2;
+    const MAX_STALE = 1;
+    const DIGEST = true;
+    const MIN_SNAPSHOT = true;
+    const STAMP_ON_LAND = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::confirmed_reads_are_true,
+        State::stale_reads_within_bound,
+        State::reads_see_own_writes,
+    ];
+    deadlock = false;
+}
+
+// Without the digest check: a value entry planted by another Worker on
+// the zone, under the version the shard confirms, is served.
+model no_digest {
+    ..fixed;
+    const DIGEST = false;
+    expect = invariant(State::confirmed_reads_are_true);
+}
+
+// Without the minSnapshot check: a pointer confirmed just before the
+// client's own write is young enough, and the read misses that write.
+model no_min_snapshot {
+    ..fixed;
+    const MIN_SNAPSHOT = false;
+    expect = invariant(State::reads_see_own_writes);
+}
+
+// Stamping a pointer when its slow put lands: an old version confirmed
+// long ago looks freshly confirmed and is served past the bound.
+model stamp_on_land {
+    ..fixed;
+    const STAMP_ON_LAND = true;
+    expect = invariant(State::stale_reads_within_bound);
+}

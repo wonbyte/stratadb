@@ -139,7 +139,8 @@ and the docs site do not ship in the Worker.
     learn that it used one. Enforced: `src/kv.ts`, `src/scope.ts` `storedIdempotencyKey`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
-    `readLatest`. That only `src/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
+    `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
+    `specs/read-cache.spock`. That only `src/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
     `cacheOrigin` and never the request's URL or Host, is checked by semguard `cache-namespace`.
   - I23 Every value a request names is validated before it is used: path values, query parameters
     (`prefix` and `after` no longer than a key, numbers as numbers) and the `Idempotency-Key` (an id's length
