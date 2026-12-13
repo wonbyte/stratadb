@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- A multi-slot key-value commit or abort that reaches a shard which no
+  longer owns the part's slot (routed with an outdated map) answers
+  `stale_map` and is rerouted to the owner. It answered
+  `transaction_not_prepared`, which the coordinator took for a part
+  committed earlier whose record had expired, so the transaction could
+  be reported committed with that part never applied.
+
 - A restore that cannot apply a row image answers `backup_incomplete`
   without SQLite's message, which named tables and columns; the message
   is logged instead.
