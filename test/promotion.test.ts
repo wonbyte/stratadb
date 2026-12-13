@@ -772,6 +772,62 @@ describe("a promoted copy's in-doubt holds", () => {
     expect(await balance(alice)).toBe(60);
     expect(await balance(bob)).toBe(40);
   });
+
+  it("leaves a restored hold to the in-doubt check when a late abort of its attempt arrives", async () => {
+    const bank = accountOn("bank", "shard-3");
+    const alice = accountOn("alice", SOURCE);
+    const bob = accountOn("bob", "shard-2");
+    await open(bank, "system");
+    await open(alice);
+    await open(bob);
+    await transfer(accountOn("fund", "shard-3"), bank, alice, 100);
+    const transferId = accountOn("t", "shard-3");
+    // Attempt 1 prepares alice's debit; the restore point is taken; then
+    // attempt 1 is aborted, and a copy of its abort is delayed.
+    const earlier = {
+      transferId,
+      accountId: alice,
+      counterparty: bob,
+      amount: -40,
+      attempt: 1,
+    };
+    valueOf(await shardStub(SOURCE).prepareTransfer(earlier, "r"));
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(SOURCE).abortTransfer(earlier, "r"));
+    // A new attempt commits the transfer.
+    await transfer(transferId, alice, bob, 40);
+    await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const promoted = await promote(COPY);
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    // The delayed abort of attempt 1 reaches the copy, which holds attempt
+    // 1's debit. Dropping it would leave bob's credit unpaired.
+    valueOf(await shardStub(COPY).abortTransfer(earlier, "r"));
+    const pending = await runInDurableObject(
+      shardStub(COPY),
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{ check_at: number }>("SELECT check_at FROM holds")
+          .toArray(),
+    );
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.check_at).toBeLessThanOrEqual(Date.now());
+    await runInDurableObject(shardStub(COPY), (_instance, state) => {
+      state.storage.sql.exec("UPDATE holds SET check_at = 0");
+    });
+    await runDurableObjectAlarm(shardStub(COPY));
+    const holds = await runInDurableObject(
+      shardStub(COPY),
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM holds")
+          .one().n,
+    );
+    expect(holds).toBe(0);
+    expect(await balance(alice)).toBe(60);
+    expect(await balance(bob)).toBe(40);
+  });
 });
 
 describe("a promotion step during a rolling deploy", () => {

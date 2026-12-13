@@ -86,7 +86,9 @@ export interface Hold extends TransferLeg {
    * The attempt the hold was made for, when a newer attempt has since
    * adopted it (see prepareLeg); null for a hold still of the attempt that
    * made it. An abort of the adopting attempt gives the hold back to this
-   * attempt instead of dropping it (see abortLeg).
+   * attempt instead of dropping it (see abortLeg). Equal to `attempt` for a
+   * hold a promotion restored or an abort gave back: an abort message
+   * leaves such a hold to the in-doubt check (see abortLeg).
    */
   readonly adoptedFrom: number | null;
 }
@@ -447,6 +449,16 @@ function settleCommit(
 }
 
 /**
+ * Who is aborting a leg (see abortLeg): the coordinator's abort message
+ * ("message"), or the shard's own in-doubt check, which has just asked
+ * about the hold ("inquiry"), each at `now`.
+ */
+export interface AbortBy {
+  readonly by: "message" | "inquiry";
+  readonly now: number;
+}
+
+/**
  * Phase two, abort: drops the hold, but only if it is this exact leg of
  * this attempt. Idempotent, and a no-op when there is no such hold: a hold
  * belonging to another attempt is not this abort's to remove.
@@ -456,37 +468,67 @@ function settleCommit(
  * abort says nothing about. That attempt may have committed (its record
  * since purged, and this shard a promoted copy restored to before the
  * commit), with the other leg's money moved. So the hold goes back to the
- * attempt it was made for and is due for an in-doubt check at
- * `returnedCheckAt`, which asks about that attempt (Shard.resolveHold).
- * Null drops it all the same: for a caller that decided from the whole
- * ledger, not from this attempt (a cluster restore).
+ * attempt it was made for and is due for an in-doubt check now, which asks
+ * about that attempt (Shard.resolveHold).
+ *
+ * A hold whose `adoptedFrom` is its own attempt is one a promotion
+ * restored (Shard.promoteCopy marks them) or one given back as above. The
+ * shard holding it may be behind what happened since: on the shard as it
+ * was, a later attempt may have committed the same leg (adopting this
+ * hold, or holding the leg afresh after it was dropped), its other leg's
+ * money moved. A late abort message of the hold's own attempt (an aborted
+ * one) says nothing about that, so it does not drop the hold: it only
+ * makes it due for an in-doubt check now, which asks the coordinator about
+ * the transfer as it is. That check's own abort drops it.
+ *
+ * `by` null drops the hold all the same: for a caller that decided from
+ * the whole ledger, not from this attempt (a cluster restore).
  */
 export function abortLeg(
   sql: SqlStorage,
   leg: TransferLeg,
-  returnedCheckAt: number | null,
+  by: AbortBy | null,
 ): void {
   ownedAccountSlot(sql, leg.accountId);
   const hold = findHold(sql, leg.accountId, leg.transferId);
   if (hold === null || !isHoldFor(hold, leg)) {
     return;
   }
-  if (
-    returnedCheckAt !== null &&
-    hold.adoptedFrom !== null &&
-    hold.adoptedFrom < hold.attempt
-  ) {
-    sql.exec(
-      `UPDATE holds SET attempt = adopted_from, adopted_from = NULL,
-                        check_at = ?
-       WHERE account_id = ? AND transfer_id = ?`,
-      returnedCheckAt,
-      leg.accountId,
-      leg.transferId,
-    );
-    return;
+  if (by !== null && hold.adoptedFrom !== null) {
+    if (hold.adoptedFrom < hold.attempt) {
+      // Back to the attempt it was made for, still marked as given back.
+      sql.exec(
+        `UPDATE holds SET attempt = adopted_from, check_at = ?
+         WHERE account_id = ? AND transfer_id = ?`,
+        by.now,
+        leg.accountId,
+        leg.transferId,
+      );
+      return;
+    }
+    if (hold.adoptedFrom === hold.attempt && by.by === "message") {
+      sql.exec(
+        `UPDATE holds SET check_at = MIN(check_at, ?)
+         WHERE account_id = ? AND transfer_id = ?`,
+        by.now,
+        leg.accountId,
+        leg.transferId,
+      );
+      return;
+    }
   }
   deleteHold(sql, leg.accountId, leg.transferId);
+}
+
+/**
+ * Marks every hold not adopted as restored (`adoptedFrom` its own
+ * attempt), for a restored copy taking over (Shard.promoteCopy): see
+ * abortLeg. An adopted hold keeps the attempt it was made for.
+ */
+export function markRestoredHolds(sql: SqlStorage): void {
+  sql.exec(
+    "UPDATE holds SET adopted_from = attempt WHERE adopted_from IS NULL",
+  );
 }
 
 /** Every hold on this shard, in key order. For restored copies. */

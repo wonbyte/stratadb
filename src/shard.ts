@@ -63,6 +63,7 @@ import {
   deferHold,
   dueHolds,
   listHolds,
+  markRestoredHolds,
   HOLD_ADOPTED_MIGRATION_STATEMENTS,
   HOLD_ATTEMPT_MIGRATION_STATEMENTS,
   HOLDS_MIGRATION_STATEMENTS,
@@ -865,11 +866,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /**
    * Phase two: drop the hold for exactly this leg (and attempt). Idempotent;
-   * a hold of another attempt is left alone.
+   * a hold of another attempt is left alone, and a hold a promotion
+   * restored is left to the in-doubt check (holds.ts abortLeg).
    */
   abortTransfer(leg: TransferLeg, requestId: string): Result<void> {
     const result = capture(() =>
-      this.write(() => abortLeg(this.sql, leg, Date.now())),
+      this.write(() =>
+        abortLeg(this.sql, leg, { by: "message", now: Date.now() }),
+      ),
     );
     this.logLeg("abort", leg, requestId, result);
     return result;
@@ -1499,6 +1503,10 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           // Abandoned meanwhile: endPromotion reached this copy first.
           requireNotEnded(this.sql, plan.promotionId);
           adoptSlots(this.sql, plan);
+          // A late abort message must not drop a hold it restored: on the
+          // shard as it was, a later attempt may have committed its leg.
+          // The in-doubt check settles those (holds.ts abortLeg).
+          markRestoredHolds(this.sql);
           // Its own history starts here; the snapshot below covers all of
           // it, so the records of this very transaction need not ship.
           this.sql.exec("DELETE FROM changelog");
@@ -2183,7 +2191,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     if (decision === "commit") {
       commitLeg(this.sql, holdLeg(hold));
     } else if (decision === "abort") {
-      abortLeg(this.sql, holdLeg(hold), Date.now());
+      abortLeg(this.sql, holdLeg(hold), { by: "inquiry", now: Date.now() });
     } else {
       // Still undecided: look again later, and let other holds go first.
       requireOwned(this.sql, slotOf(hold.accountId));
