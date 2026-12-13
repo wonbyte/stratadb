@@ -18,8 +18,18 @@
 % `Reflect.ownKeys`, nor of a log call (`log`, `console.*`) or a field of
 % an object handed to one, nor spread (`...env`). Nor is a local name set
 % to one (`const e = env`), or an array or object literal holding one at
-% any depth (`JSON.stringify([env])`, `{ a: { env } }`). What a function
-% returns is not followed. CONTRIBUTING.md, "Security rules".
+% any depth (`JSON.stringify([env])`, `{ a: { env } }`). Nor are they put
+% in a response (`Response.json`, `jsonResponse` of src/http.ts, `new
+% Response`) or copied by `Array.from`; a whole value's `.entries()`,
+% `.keys()` and `.values()` are whole too. And none is handed to a function
+% but the project's own that take one (the route handlers, `dispatch`, the
+% router, the helpers that read a request or the environment: the list
+% below, defined in src/), a method of `this` (or of `this.<field>`),
+% `super(...)`, or a `WeakMap` or `Map` of the module's (keyed by the
+% environment): handed to anything else (`dump(env)`, a library) it is out
+% of this rule's sight. A function added to the list reads one named
+% field at a time like the rest. What a function returns is not followed.
+% CONTRIBUTING.md, "Security rules".
 
 whole(X) :- ts:expr(X, _, name, N, _, _), matchesRegex(N, "^(env|ctx|request)$").
 whole(X) :- ts:expr(X, _, member, N, _, _), matchesRegex(N, "^(env|request)$").
@@ -48,6 +58,14 @@ whole(X) :-
   ts:names(X, B),
   ts:binding_init(B, I),
   whole(I).
+% `request.headers.entries()`, `env.keys()`...: still the whole.
+whole(X) :-
+  ts:expr(X, _, call, Method, _, _),
+  matchesRegex(Method, "^(entries|keys|values)$"),
+  ts:operand(X, 0, M),
+  ts:expr(M, _, member, Method, _, _),
+  ts:operand(M, 0, R),
+  whole(R).
 % An array or object literal holding one.
 element(A, X) :-
   ts:expr(A, _, array, _, _, _),
@@ -90,8 +108,61 @@ sink(C, File, Line) :-
   ts:operand(Member, 0, Target),
   ts:expr(Target, _, name, console, _, _).
 
+sink(C, File, Line) :- global_call(C, "Response", "json", File, Line).
+sink(C, File, Line) :- global_call(C, "Array", "from", File, Line).
+sink(C, File, Line) :-
+  ts:expr(C, _, new, "Response", File, Line),
+  startsWith(File, "src/").
+sink(C, File, Line) :-
+  ts:expr(C, _, call, jsonResponse, File, Line),
+  startsWith(File, "src/").
+
+% The callees a whole value may be handed to: the project's own functions
+% that take one, by name, defined in src/.
+known_callee(C) :-
+  ts:operand(C, 0, F),
+  ts:names(F, Fn),
+  matchesRegex(Fn, "^src/[^#]+#(KvTxnEngine|acceptedStalenessSeconds|appliedLegs|applyTransfer|auditCluster|auditCopies|auditOnce|batchGet|cacheOrigin|callOwner|callSharedOwner|callerOf|clientOfToken|clientRequestIdOf|closeCut|compareTokens|coordinatorFor|createClient|deleteClient|deleteClientRoute|deleteKey|deleteRestore|deleteValue|directory|discardRestoredCluster|dispatch|dispatch~get|dispatch~handler|enforceRateLimit|findUnpairedTransfers|fromEdge|getAccount|getBackup|getEntries|getValue|groupByOwner|handleAdmin|handleBatch|handleKv|handleKvCollection|handleLedger|handleShardAdmin|handleTransactions|holders|listClients|listKeys|liveKeys|loadConfig|mapSourceFor|parseCommit|parseTransferRequest|plan|postMultiSlotCommit|postPromote|postRestore|postSnapshot|promoteRestoredCluster|putAccount|putValue|readAtSnapshot|readBodyBytes|readBodyText|readGroup|readJsonObject|readLatest|readRecord|recentlyThrottled|recordRequest|recordTransfer|refuseWritesWhenReadOnly|requestIdFor|requireAccounts|requireBearerToken|requireKeys|requireLedger|requirePrefix|requireSystemToDebitSystem|requireTransferId|respond|restoreCluster|restoreKeys|route|sameTransfer|saveConfig|scheduled|secretFor|settleKvParts|shard|sidesPresent|storedIdempotencyKey|tokensAreDistinct|traceOf|transferAcrossShards|transferOnOneShard|validateTransferRequest|warmShardMap|writeConditionOf|writeIdempotencyKey|writeKey)$").
+% A method of the object itself: `this.run(request)`, `this.kv.begin(...)`.
+known_callee(C) :-
+  ts:operand(C, 0, M),
+  ts:expr(M, _, member, _, _, _),
+  ts:operand(M, 0, T),
+  ts:expr(T, _, this, _, _, _).
+known_callee(C) :-
+  ts:operand(C, 0, M),
+  ts:expr(M, _, member, _, _, _),
+  ts:operand(M, 0, T),
+  ts:expr(T, _, member, _, _, _),
+  ts:operand(T, 0, U),
+  ts:expr(U, _, this, _, _, _).
+known_callee(C) :- ts:operand(C, 0, S), ts:expr(S, _, super, _, _, _).
+% A module's own WeakMap or Map, keyed by the environment.
+known_callee(C) :-
+  ts:operand(C, 0, M),
+  ts:expr(M, _, member, Method, _, _),
+  matchesRegex(Method, "^(get|set|has|delete)$"),
+  ts:operand(M, 0, R),
+  ts:expr(R, _, name, _, _, _),
+  ts:names(R, B),
+  ts:binding_init(B, I),
+  ts:expr(I, _, new, Kind, _, _),
+  matchesRegex(Kind, "^(WeakMap|Map)$").
+
+handed(C, File, Line) :-
+  ts:expr(C, _, Kind, _, File, Line),
+  matchesRegex(Kind, "^(call|new)$"),
+  startsWith(File, "src/"),
+  !sink(C, File, Line),
+  !known_callee(C).
+
 found(File, Line, Name) :-
   sink(C, File, Line),
+  ts:argument(C, _, X),
+  whole(X),
+  ts:expr(X, _, _, Name, _, _).
+found(File, Line, Name) :-
+  handed(C, File, Line),
   ts:argument(C, _, X),
   whole(X),
   ts:expr(X, _, _, Name, _, _).

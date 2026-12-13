@@ -6,21 +6,64 @@
 % put in its place; `validatePrefix` (src/validation.ts) refuses one, and
 % one longer than a key, for a request's prefix. A scope's prefixes were
 % once measured by hand and took a lone surrogate (found in review). So in
-% src/, a scope built in code (an object literal with `keys`, `ledger` and
-% `accounts`) whose `keys` is not a literal (`null`, an array of string
-% literals) or
-% an UPPER_CASE constant's member is built in a function that calls
-% `validatePrefix`. A scope read back from storage, checked when it was
+% src/, every scope's `keys` comes from prefixes that went through
+% `validatePrefix`. A scope here is an object literal with `keys` and
+% `ledger` and `accounts`, or with `keys` and a spread (`{ ...FULL, keys }`),
+% or with `keys` returned from a function declared to return a
+% `ClientScope` or set to a name declared one, or handed to
+% `Object.assign`; and any assignment to a `.keys` (`s.keys = keys`). Its
+% `keys` is a literal (`null`, an array of string literals), an UPPER_CASE
+% constant's member, or made only of names (spread into an array, cast,
+% chosen by a conditional) that were validated: the name itself passed to
+% `validatePrefix`, or a `for ... of` over it whose variable was. A
+% `validatePrefix` of something else (`validatePrefix("")`) vouches for
+% nothing. A scope read back from storage, checked when it was
 % written, carries an exception that says so:
 % `// semguard: -scope-prefixes-validated -- <reason>`. CONTRIBUTING.md,
 % "Security rules".
 
-scope_literal(O, F, V) :-
-  ts:expr(O, F, object, _, File, _),
+% Object literals that are scopes.
+has_keys(O, V) :-
+  ts:expr(O, _, object, _, File, _),
   startsWith(File, "src/"),
-  ts:property(O, "keys", V),
+  ts:property(O, "keys", V).
+spread_in(O) :-
+  ts:expr_node(O, ON),
+  ts:parent(S, ON),
+  ts:node(S, "SpreadElement", _, _, _).
+client_scope_type(T) :- ts:type(T, "reference", "ClientScope", _, _).
+scope_value(V) :-
+  has_keys(O, V),
   ts:property(O, "ledger", _),
   ts:property(O, "accounts", _).
+scope_value(V) :- has_keys(O, V), spread_in(O).
+scope_value(V) :-
+  has_keys(O, V),
+  ts:return(F, O),
+  ts:returns(F, T),
+  client_scope_type(T).
+scope_value(V) :-
+  has_keys(O, V),
+  ts:binding_init(B, O),
+  ts:binding_type(B, T),
+  client_scope_type(T).
+scope_value(V) :-
+  has_keys(O, V),
+  ts:expr(C, _, call, assign, _, _),
+  ts:operand(C, 0, M),
+  ts:expr(M, _, member, assign, _, _),
+  ts:operand(M, 0, G),
+  ts:expr(G, _, name, "Object", _, _),
+  ts:argument(C, _, O).
+% `x.keys = value`: the assignment's operand is its value.
+scope_value(V) :-
+  ts:expr(A, _, assign, _, File, Line),
+  startsWith(File, "src/"),
+  ts:identifier("keys", "member", File, Line),
+  ts:expr_node(A, AN),
+  ts:parent(MN, AN),
+  ts:node(MN, "StaticMemberExpression", _, _, _),
+  ts:operand(A, 0, V).
 
 fixed(V) :- ts:expr(V, _, null, _, _, _).
 fixed(V) :-
@@ -40,18 +83,62 @@ fixed(V) :-
   ts:expr(C, _, name, N, _, _),
   matchesRegex(N, "^[A-Z][A-Z0-9_]*$").
 
-enclosing(W, W) :- ts:function(W, _, _, _, _).
-enclosing(W, F) :- ts:function(W, P, _, _, _), enclosing(P, F).
-validates(F) :-
-  ts:expr(C, W, call, validatePrefix, _, _),
+% The binding a validatePrefix argument names (through `String(...)` and
+% casts).
+root(A, B) :- ts:expr(A, _, name, _, _, _), ts:names(A, B).
+root(A, B) :- ts:expr(A, _, as, _, _, _), ts:operand(A, 0, X), root(X, B).
+root(A, B) :- ts:expr(A, _, call, "String", _, _), ts:argument(A, 0, X), root(X, B).
+checked(B) :-
+  ts:expr(C, _, call, validatePrefix, _, _),
   ts:operand(C, 0, Callee),
   ts:names(Callee, "src/validation.ts#validatePrefix"),
-  enclosing(W, F).
+  ts:argument(C, 0, A),
+  root(A, B).
+% `for (const prefix of keys) validatePrefix(prefix)` validates `keys`: the
+% loop's variable is declared on the line of the name it iterates.
+loop_over(P, B) :-
+  ts:node(S, "ForOfStatement", _, _, _),
+  ts:parent(XN, S),
+  ts:expr_node(X, XN),
+  ts:names(X, B),
+  ts:expr(X, _, _, _, File, Line),
+  ts:binding(P, _, "const", _, File, Line),
+  P != B.
+validated(B) :- checked(B).
+validated(B) :- loop_over(P, B), checked(P).
+
+% Made only of validated names: a name, a cast, an array of spreads of
+% them, a conditional whose branches are, or a fixed value.
+from_validated(V) :- fixed(V).
+from_validated(V) :- ts:expr(V, _, name, _, _, _), ts:names(V, B), validated(B).
+from_validated(V) :- ts:expr(V, _, as, _, _, _), ts:operand(V, 0, X), from_validated(X).
+from_validated(V) :-
+  ts:expr(V, _, conditional, _, _, _),
+  ts:operand(V, 1, A),
+  from_validated(A),
+  ts:operand(V, 2, C),
+  from_validated(C).
+% An array whose elements are all spreads (no plain element) of validated
+% values.
+plain_element(N) :-
+  ts:parent(XN, N),
+  ts:expr_node(X, XN),
+  ts:expr(X, _, _, _, _, _).
+spread_value(V, X) :- ts:expr(V, _, array, _, _, _), ts:spread(V, X).
+has_spread(V) :- spread_value(V, _).
+validated_name(X) :- ts:expr(X, _, name, _, _, _), ts:names(X, B), validated(B).
+validated_name(X) :- ts:expr(X, _, as, _, _, _), ts:operand(X, 0, Y), validated_name(Y).
+unvalidated_spread(V) :- spread_value(V, X), !validated_name(X).
+from_validated(V) :-
+  ts:expr(V, _, array, _, _, _),
+  has_spread(V),
+  ts:expr_node(V, N),
+  !plain_element(N),
+  !unvalidated_spread(V).
 
 found(File, Line, "scope keys") :-
-  scope_literal(_, F, V),
-  !fixed(V),
-  !validates(F),
+  scope_value(V),
+  !from_validated(V),
   ts:expr(V, _, _, _, File, Line).
 
 found(File, Line, What)

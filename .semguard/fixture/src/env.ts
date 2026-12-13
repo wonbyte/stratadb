@@ -21,7 +21,8 @@ export function badWhole(env: Record<string, string>, ctx: Ctx) {
   return [values, copy, headers, entries, Object.keys(env)];
 }
 export function goodFields(ctx: Ctx) {
-  log("info", "request", { requestId: ctx.requestId });
+  const requestId: string = ctx.requestId;
+  log("info", "request", { requestId });
   return [
     JSON.stringify({ id: ctx.requestId }),
     Object.keys({ a: 1 }),
@@ -61,6 +62,30 @@ export function badTyped(environment: Env, r: Request) {
 }
 export function goodTyped(environment: Env, r: Request) {
   return [environment.REGION, r.headers.get("if-match"), r.method];
+}
+// Ways around the sinks (found in review): put in a response, copied by
+// Array.from, handed to a function of no known use.
+declare function jsonResponse(status: number, body: unknown): Response;
+function dump(x: unknown): string {
+  return JSON.stringify(x);
+}
+export function badHanded(environment: Env, request: Request) {
+  return [
+    Response.json(environment),
+    dump(environment),
+    jsonResponse(200, { h: request.headers }),
+    new Response(JSON.stringify(Array.from(request.headers.entries()))),
+  ];
+}
+declare function loadConfig(env: Env): Promise<void>;
+export function goodHanded(environment: Env, request: Request) {
+  const seen = new WeakMap<object, number>();
+  seen.set(environment, 1);
+  return [
+    loadConfig(environment),
+    Response.json({ method: request.method }),
+    seen.get(environment),
+  ];
 }
 interface Env {
   REGION: string;

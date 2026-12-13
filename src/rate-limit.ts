@@ -35,7 +35,7 @@
 import type { RuntimeConfig } from "./config";
 import { DomainError } from "./errors";
 import { callerOf } from "./http";
-import { errorFields, log } from "./log";
+import { errorNameFields, log } from "./log";
 
 /** Header carrying the client address, set by Cloudflare's edge. */
 const CLIENT_ADDRESS_HEADER = "cf-connecting-ip";
@@ -127,9 +127,11 @@ export async function enforceRateLimit(
           })
     ).success;
   } catch (error) {
+    // By its name: a limiter's message may quote its key, a client
+    // address [G1].
     log("warn", "rate limiter unavailable; request allowed", {
       requestId,
-      ...errorFields(error),
+      ...errorNameFields(error),
     });
     return;
   }

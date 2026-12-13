@@ -971,7 +971,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       const map = this.readMap();
       const slots = [...map.slots];
       slots[move.slot] = move.to;
-      const version = map.version + 1;
+      const version: number = map.version + 1;
       this.sql.exec(
         "UPDATE shard_map SET version = ?, slots = ?",
         version,
@@ -988,9 +988,9 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       // or a transfer id (THREAT-MODEL.md G1).
       log("info", "slot move committed", {
         slot: move.slot,
-        id: move.id,
-        from: move.from,
-        to: move.to,
+        moveId: move.id,
+        fromShard: move.from,
+        toShard: move.to,
         state: move.state,
         fence: move.fence,
         commitVersion: move.commitVersion,
@@ -1070,9 +1070,9 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     } else {
       log("warn", "slot move aborted without its target", {
         slot: move.slot,
-        id: move.id,
-        from: move.from,
-        to: move.to,
+        moveId: move.id,
+        fromShard: move.from,
+        toShard: move.to,
         state: move.state,
         fence: move.fence,
         commitVersion: move.commitVersion,
@@ -1087,9 +1087,9 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     );
     log("info", "slot move aborted", {
       slot: move.slot,
-      id: move.id,
-      from: move.from,
-      to: move.to,
+      moveId: move.id,
+      fromShard: move.from,
+      toShard: move.to,
       state: move.state,
       fence: move.fence,
       commitVersion: move.commitVersion,
@@ -1403,7 +1403,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     log("info", "promotion planned", {
       promotionId: promotion.id,
       copy: promotion.copy,
-      source: promotion.source,
+      sourceShard: promotion.source,
       slots: promotion.slots.length,
     });
     return promotion;
@@ -1592,7 +1592,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         log("info", "promotion committed", {
           promotionId: promotion.id,
           copy: promotion.copy,
-          source: promotion.source,
+          sourceShard: promotion.source,
           mapVersion: promotion.version,
         });
         await this.publishOpportunistically();
@@ -1612,7 +1612,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         log("info", "promotion finished", {
           promotionId: promotion.id,
           copy: promotion.copy,
-          source: promotion.source,
+          sourceShard: promotion.source,
         });
         return;
     }
@@ -1654,9 +1654,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     if (!tookOver) {
       return "abandon";
     }
+    const copy: string = unfit;
     log("error", "promotion stuck: a copy is gone after another took over", {
       promotionId: promotion.id,
-      copy: unfit,
+      copy,
     });
     return "stuck";
   }
@@ -1745,7 +1746,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     log("warn", "promotion abandoned: a copy is gone", {
       promotionId: promotion.id,
       copy: promotion.copy,
-      source: promotion.source,
+      sourceShard: promotion.source,
     });
   }
 

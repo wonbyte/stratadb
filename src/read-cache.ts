@@ -33,7 +33,7 @@
 
 import { digestsEqual, sha256Hex } from "./digest";
 import type { KvItem } from "./kv";
-import { errorFields, log } from "./log";
+import { errorNameFields, log } from "./log";
 
 /** The small part of the Cache API this module uses. Injectable for tests. */
 export interface CacheStore {
@@ -152,12 +152,38 @@ function cacheable(body: string, ttlSeconds: number): Response {
   });
 }
 
+/**
+ * A Cache API read that failed, by the platform error's name alone: the
+ * Cache API's messages quote the entry's URL, which holds a key, and the
+ * request's failure is logged with its message [G1].
+ */
+export class CacheReadError extends Error {
+  override readonly name = "CacheReadError";
+  constructor(cause: unknown) {
+    super(
+      `cache read failed: ${cause instanceof Error ? cause.name : typeof cause}`,
+    );
+  }
+}
+
+/** `store.match`, failing with a {@link CacheReadError}. */
+async function matchEntry(
+  deps: ReadDeps,
+  url: string,
+): Promise<Response | undefined> {
+  try {
+    return await deps.store.match(url);
+  } catch (error) {
+    throw new CacheReadError(error);
+  }
+}
+
 /** Reads a pointer entry; anything unexpected counts as "no pointer". */
 async function readPointer(
   deps: ReadDeps,
   key: string,
 ): Promise<Pointer | null> {
-  const response = await deps.store.match(pointerUrl(deps.origin, key));
+  const response = await matchEntry(deps, pointerUrl(deps.origin, key));
   if (response === undefined) {
     return null;
   }
@@ -185,7 +211,7 @@ async function readValue(
   key: string,
   version: number,
 ): Promise<string | null> {
-  const response = await deps.store.match(valueUrl(deps.origin, key, version));
+  const response = await matchEntry(deps, valueUrl(deps.origin, key, version));
   if (response === undefined) {
     return null;
   }
@@ -244,7 +270,8 @@ function putInBackground(
 ): void {
   deps.background(
     deps.store.put(url, response).catch((error: unknown) => {
-      log("warn", "cache write failed", errorFields(error));
+      // By its name: the Cache API's message quotes the URL, a key [G1].
+      log("warn", "cache write failed", errorNameFields(error));
     }),
   );
 }

@@ -193,9 +193,10 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
     );
   }
   if (error instanceof RetriesExhaustedError) {
+    const attempts: number = error.attempts;
     log("warn", "shard unavailable", {
       requestId,
-      attempts: error.attempts,
+      attempts,
       ...errorFields(error.cause),
     });
     return errorResponse(

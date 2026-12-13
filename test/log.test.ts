@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/digest";
 import { DomainError } from "../src/errors";
 import { toErrorResponse } from "../src/http";
-import { errorFields, logRef, logRefs } from "../src/log";
+import { errorFields, errorNameFields, logRef, logRefs } from "../src/log";
 import { callJson, freshShard, unique } from "./helpers";
 
 describe("logRef", () => {
@@ -56,6 +56,14 @@ describe("logRef", () => {
         (await sha256Hex(id)).slice(0, 16),
       );
     }
+  });
+});
+
+describe("errorNameFields", () => {
+  it("keeps a platform error's name and nothing else", () => {
+    const failure = new TypeError("cannot put https://cache.test/users/alice");
+    expect(errorNameFields(failure)).toEqual({ errorName: "TypeError" });
+    expect(errorNameFields("users/alice")).toEqual({ errorName: "string" });
   });
 });
 

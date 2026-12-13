@@ -504,10 +504,11 @@ export class KvTxnEngine {
     try {
       await this.drive(txnId);
     } catch (error) {
-      const attempts = this.noteFailedRecovery(txnId);
+      const attempts: number = this.noteFailedRecovery(txnId);
+      const requestId: string = row.request_id;
       log("warn", "transaction recovery attempt failed", {
         txnRef: logRef(txnId),
-        requestId: row.request_id,
+        requestId,
         attempts,
         ...errorFields(error),
       });

@@ -55,7 +55,7 @@ import {
   type BackupState,
   type TableDigest,
 } from "./changelog";
-import { capture, DomainError, type Result } from "./errors";
+import { capture, DomainError, type ErrorCode, type Result } from "./errors";
 import {
   abortLeg,
   commitLeg,
@@ -806,11 +806,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     const result = capture(() =>
       this.write(() => applyTransfer(this.sql, request)),
     );
+    const outcome: "replayed" | "committed" | ErrorCode =
+      describeTransferResult(result);
     log("info", "transfer", {
       requestId,
       transferRef: logRef(request.transferId),
       shard: this.ctx.id.name,
-      outcome: describeTransferResult(result),
+      outcome,
     });
     return result;
   }
@@ -1611,11 +1613,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         "UPDATE backup_state SET restored_lsn = ?, restore_done = 1",
         report.restoredLsn,
       );
+      const fromLsn: number = state.restoredLsn;
+      const toLsn: number = report.restoredLsn;
+      const sourceShard: string = source;
       log("info", "restored copy advanced", {
         shard: this.shardName(),
-        sourceShard: source,
-        from: state.restoredLsn,
-        to: report.restoredLsn,
+        sourceShard,
+        fromLsn,
+        toLsn,
       });
       return { ok: true, value: report };
     } catch (error) {
@@ -2349,7 +2354,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /** Logs one step of a transaction part. Keys are left out. */
   private logPart(
-    phase: string,
+    phase: "prepare" | "commit" | "abort",
     part: KvPartRef,
     requestId: string,
     result: Result<unknown>,
@@ -2370,17 +2375,20 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * transfer id and the side identify the leg.
    */
   private logLeg(
-    phase: string,
+    phase: "prepare" | "commit" | "abort",
     leg: TransferLeg,
     requestId: string,
-    result: Result<unknown>,
+    result: Result<PrepareOutcome | void>,
   ): void {
+    const outcome: PrepareOutcome | "ok" | ErrorCode = result.ok
+      ? (result.value ?? "ok")
+      : result.error.code;
     log("info", `transfer ${phase}`, {
       requestId,
       transferRef: logRef(leg.transferId),
       side: leg.amount < 0 ? "debit" : "credit",
       shard: this.ctx.id.name,
-      outcome: result.ok ? (result.value ?? "ok") : result.error.code,
+      outcome,
     });
   }
 
@@ -2436,7 +2444,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 }
 
 /** A short label for the transfer log line. */
-function describeTransferResult(result: Result<TransferOutcome>): string {
+function describeTransferResult(
+  result: Result<TransferOutcome>,
+): "replayed" | "committed" | ErrorCode {
   if (!result.ok) {
     return result.error.code;
   }

@@ -65,7 +65,7 @@ function secretFor(
   env: Cloudflare.Env,
   scope: TokenScope,
 ): {
-  name: string;
+  name: "ADMIN_TOKEN" | "API_TOKEN";
   value: string | undefined;
   next: string | undefined;
 } {
@@ -132,7 +132,9 @@ export async function requireBearerToken(
   requestId: string,
   beforeLookup?: () => Promise<void>,
 ): Promise<{ readonly client: string; readonly scope: ClientScope }> {
-  const { name, value: expected, next } = secretFor(env, scope);
+  const secret = secretFor(env, scope);
+  const name: "ADMIN_TOKEN" | "API_TOKEN" = secret.name;
+  const { value: expected, next } = secret;
   if (!expected) {
     log("error", `${name} secret is not configured`, { requestId });
     throw new DomainError("unavailable", "authentication is not configured");

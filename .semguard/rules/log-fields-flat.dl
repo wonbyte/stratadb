@@ -7,19 +7,38 @@
 % `transactionId: commit.idempotencyKey` a client's idempotency key, and
 % `scope: created.scope` a client's key prefixes (THREAT-MODEL.md, G1).
 % So in src/, the fields of a `log(...)` call (src/log.ts) are an object
-% literal, or `errorFields(...)` (which logs a domain error by its code),
+% literal, or `errorFields(...)` (which logs a domain error by its code)
+% or `errorNameFields(...)` (an error's name alone),
 % and in that literal:
 % - the only spread is `...errorFields(...)`;
 % - every field's value is a literal, an UPPER_CASE constant, a
 %   `logRef(...)` / `logRefs(...)` call, a number or a boolean by its
 %   shape (a `.length` or `.size`, arithmetic other than `+`, a comparison,
-%   `!`, a name declared `number` or `boolean`), or a conditional or
-%   `??` / `||` / `&&` of those;
+%   `!`, a name of a flat type)
+%   (a name declared `number`, `boolean`, a string literal type or a union
+%   of those, or one of the service's state types, but not one set by an
+%   `as` cast), or a conditional or `??` / `||` / `&&` of those;
 % - or the field has one of a short list of names whose values are, in
 %   this code, identifiers the service makes or counts: the request and
 %   trace ids, shard, copy and client names, the route, method and status,
 %   slots, states and decisions, attempts, versions, fences and move and
-%   promotion ids.
+%   promotion ids. A name on the list vouches only for a value that is
+%   flat, a member (never `.error`, `.cause`, `.message`, `.reason` or
+%   `.stack`) of a name declared one of the service's own record types
+%   (a slot `Move`, a `Promotion`, a transaction record, a request's
+%   context...), the shard's own name (`ctx.id.name`), a domain error's
+%   `.code`, a `const` set to one of those, or a string named as the field
+%   (`requestId`, `{ method }`), not destructured. `id`, `from`, `to` and
+%   `source`, which name anything, are not on it: a move's are logged as
+%   `moveId`, `fromShard`, `toShard`, a promotion's source as
+%   `sourceShard`.
+% The message (the second argument) is a string literal or a template
+% whose substitutions are flat; `errorFields(...)` and
+% `errorNameFields(...)` take a caught error (a `catch` binding, a
+% parameter named `error`, `e` or `err`, or its `.cause`); no argument is
+% spread (`log(...args)`); and `log` is only ever called by its name:
+% taken as a value (aliased, `.call`, `Reflect.apply`, a namespace import's
+% `L.log`) the calls above would not see it.
 % Anything else (an object logged whole or spread, a renamed key, a
 % `String(error)`) needs an exception that says what it holds:
 % `// semguard: -log-fields-flat -- <reason>`. CONTRIBUTING.md, "Security
@@ -33,7 +52,9 @@ log_call(Call, File, Line) :-
 
 fields_of(Call, A) :- log_call(Call, _, _), ts:argument(Call, 2, A).
 
-error_fields(X) :- ts:expr(X, _, call, errorFields, _, _).
+error_fields(X) :-
+  ts:expr(X, _, call, Callee, _, _),
+  matchesRegex(Callee, "^(errorFields|errorNameFields)$").
 
 % The fields are a literal or errorFields(...).
 found(File, Line, "fields not an object literal") :-
@@ -54,10 +75,64 @@ found(File, Line, "spread into a log line") :-
   !error_fields(X),
   ts:expr(X, _, _, _, File, Line).
 
+% Arguments spread into the call: `log(...args)`.
+found(File, Line, "arguments spread into log") :-
+  log_call(C, File, Line),
+  ts:argument(C, _, A),
+  ts:expr(A, _, spread, _, _, _).
+
+% `log` taken as a value, not called by its name.
+found(File, Line, "log not called directly") :-
+  ref(_, "src/log.ts#log", "value", File, Line),
+  startsWith(File, "src/").
+
+% errorFields(...) of what is not a caught error: a string, a new Error
+% with a message built from data.
+caught(X) :-
+  ts:expr(X, _, name, _, _, _),
+  ts:names(X, B),
+  ts:binding(B, _, "catch", _, _, _).
+caught(X) :-
+  ts:expr(X, _, name, N, _, _),
+  matchesRegex(N, "^(error|e|err)$"),
+  ts:names(X, B),
+  ts:binding(B, _, "param", _, _, _).
+caught(X) :- ts:expr(X, _, member, "cause", _, _), ts:operand(X, 0, Y), caught(Y).
+found(File, Line, "errorFields of what is not a caught error") :-
+  error_fields(X),
+  ts:expr(X, _, _, _, File, Line),
+  startsWith(File, "src/"),
+  ts:argument(X, 0, A),
+  !caught(A).
+
 % Names whose values are the service's own identifiers or counts.
 safe_name(F) :-
   ts:property(_, F, _),
-  matchesRegex(F, "^(requestId|clientRequestId|traceId|spanId|shard|sourceShard|source|copy|from|to|client|route|method|status|cache|slot|slots|state|decision|outcome|failure|side|table|attempt|attempts|replayed|existed|consistent|version|mapVersion|commitVersion|fence|id|promotionId|suffix|time|ledger)$").
+  matchesRegex(F, "^(requestId|clientRequestId|traceId|spanId|shard|sourceShard|fromShard|toShard|copy|client|route|method|status|cache|slot|slots|state|decision|outcome|failure|side|table|attempt|attempts|replayed|existed|consistent|version|mapVersion|commitVersion|fence|moveId|promotionId|suffix|time|ledger)$").
+
+% A flat type: a number, a boolean, a literal, one of the service's state
+% types (unions of string literals: `TxnState`, `ErrorCode`...), a union of
+% those, or an array of numbers (slot numbers).
+flat_part(P) :-
+  ts:type(P, Kind, _, _, _),
+  matchesRegex(Kind, "^(number|boolean|literal|null|undefined)$").
+flat_part(P) :-
+  ts:type(P, "reference", N, _, _),
+  matchesRegex(N, "^(TxnState|KvTxnState|Decision|MoveState|PutOutcome|PrepareOutcome|CacheStatus|LedgerAccess|ErrorCode)$").
+nonflat_part(T) :-
+  ts:type(T, "union", _, _, _),
+  ts:type_part(T, _, P),
+  !flat_part(P).
+flat_type(T) :-
+  ts:type(T, Kind, _, _, _),
+  matchesRegex(Kind, "^(number|boolean|literal)$").
+flat_type(T) :- ts:type(T, "reference", _, _, _), flat_part(T).
+flat_type(T) :- ts:type(T, "union", _, _, _), !nonflat_part(T).
+flat_type(T) :-
+  ts:type(T, "array", _, _, _),
+  ts:type_part(T, _, P),
+  ts:type(P, "number", _, _, _).
+cast_init(B) :- ts:binding_init(B, I), ts:expr(I, _, as, _, _, _).
 
 literal(V) :-
   ts:expr(V, _, Kind, _, _, _),
@@ -73,8 +148,8 @@ literal(V) :-
   ts:expr(V, _, name, _, _, _),
   ts:names(V, B),
   ts:binding_type(B, T),
-  ts:type(T, Kind, _, _, _),
-  matchesRegex(Kind, "^(number|boolean)$").
+  flat_type(T),
+  !cast_init(B).
 
 % A conditional (its branches, not its test) or a logical of what is not
 % flat is not flat. No negation of a recursive relation: what is not flat
@@ -86,6 +161,78 @@ unsafe(V) :-
 unsafe(V) :- ts:expr(V, _, conditional, _, _, _), ts:operand(V, I, X), I > 0, unsafe(X).
 unsafe(V) :- ts:expr(V, _, logical, _, _, _), ts:operand(V, _, X), unsafe(X).
 
+% What a name on the list vouches for: a flat value, a member of one of the
+% service's own records (never its error), the shard's own name, a domain
+% error's code, or a const set to one of those; or a conditional or
+% logical of those.
+sourced(V) :- literal(V).
+sourced(V) :-
+  ts:expr(V, _, conditional, _, _, _),
+  ts:operand(V, 1, A),
+  sourced(A),
+  ts:operand(V, 2, C),
+  sourced(C).
+sourced(V) :-
+  ts:expr(V, _, logical, _, _, _),
+  ts:operand(V, 0, A),
+  sourced(A),
+  ts:operand(V, 1, C),
+  sourced(C).
+service_record(R) :-
+  ts:expr(R, _, name, _, _, _),
+  ts:names(R, B),
+  ts:binding_type(B, T),
+  ts:type(T, "reference", N, _, _),
+  matchesRegex(N, "^(Move|Promotion|PromotionPlan|PreparedPart|KvPartRef|TxnRecord|KvTxnRecord|RequestContext|Trace|TableRow|ClusterRestoreReport)$").
+sourced(V) :-
+  ts:expr(V, _, member, P, _, _),
+  notMatchesRegex(P, "^(error|cause|message|reason|stack)$"),
+  ts:operand(V, 0, R),
+  service_record(R).
+% `this.ctx.id.name` (or a context's `ctx.id.name`): the shard's own name.
+sourced(V) :-
+  ts:expr(V, _, member, "name", _, _),
+  ts:operand(V, 0, I),
+  ts:expr(I, _, member, "id", _, _),
+  ts:operand(I, 0, C),
+  ts:expr(C, _, _, "ctx", _, _).
+% The shard's name (`this.shardName()`), and a client's request id, which
+% clientRequestIdOf (src/http.ts) returns only when it matches its pattern.
+sourced(V) :-
+  ts:expr(V, _, call, "shardName", _, _),
+  ts:operand(V, 0, M),
+  ts:operand(M, 0, T),
+  ts:expr(T, _, this, _, _, _).
+sourced(V) :-
+  ts:expr(V, _, call, "clientRequestIdOf", _, _),
+  ts:operand(V, 0, C),
+  ts:names(C, "src/http.ts#clientRequestIdOf").
+% A domain error's code: `failure.code`, `result.error.code`.
+sourced(V) :-
+  ts:expr(V, _, member, "code", _, _),
+  ts:operand(V, 0, X),
+  ts:expr(X, _, _, N, _, _),
+  matchesRegex(N, "^(failure|error|refusal)$").
+% A const set to one, not destructured (a destructured binding's init is
+% the whole record).
+destructured(B) :- ts:destructures(B, _).
+sourced(V) :-
+  ts:expr(V, _, name, _, _, _),
+  ts:names(V, B),
+  ts:binding(B, _, "const", _, _, _),
+  !destructured(B),
+  ts:binding_init(B, I),
+  sourced(I).
+% A string named as its field (`requestId`, `{ method }`), declared, not
+% destructured.
+string_type(T) :- ts:type(T, "string", _, _, _).
+named_as(F, V) :-
+  ts:expr(V, _, name, F, _, _),
+  ts:names(V, B),
+  !destructured(B),
+  ts:binding_type(B, T),
+  string_type(T).
+
 found(File, Line, Field) :-
   fields_of(_, A),
   ts:expr(A, _, object, _, _, _),
@@ -93,5 +240,27 @@ found(File, Line, Field) :-
   !safe_name(Field),
   unsafe(V),
   ts:expr(V, _, _, _, File, Line).
+found(File, Line, Field) :-
+  fields_of(_, A),
+  ts:expr(A, _, object, _, _, _),
+  ts:property(A, Field, V),
+  safe_name(Field),
+  !sourced(V),
+  !named_as(Field, V),
+  ts:expr(V, _, _, _, File, Line).
+
+% The message: a literal, or a template of flat substitutions.
+found(File, Line, "log message not a literal") :-
+  log_call(C, _, _),
+  ts:argument(C, 1, M),
+  ts:expr(M, _, Kind, _, File, Line),
+  Kind != "string",
+  Kind != "template".
+found(File, Line, "log message not a literal") :-
+  log_call(C, _, _),
+  ts:argument(C, 1, M),
+  ts:expr(M, _, template, _, File, Line),
+  ts:operand(M, _, S),
+  unsafe(S).
 
 found(File, Line, What)

@@ -20,6 +20,42 @@ changes.
   retention period (docs/deploying.md, "Workers Logs"). A test fails if
   the setting is removed.
 
+- Logs: a failed Cache API write (`cache write failed`) and an
+  unreachable rate limiter are logged by the error's name alone
+  (`errorNameFields`, `src/log.ts`), and a failed Cache API read fails
+  the request as a `CacheReadError` that names only the platform error:
+  the Cache API's messages quote the entry's URL, which holds a key, and
+  a limiter's may quote its key, a client address.
+- Logs: the slot-move lines name a move's id and shards `moveId`,
+  `fromShard` and `toShard` (were `id`, `from`, `to`), a promotion's
+  source is `sourceShard` (was `source`), and `restored copy advanced`
+  logs `fromLsn` and `toLsn` (were `from`, `to`): those generic names are
+  no longer trusted by `log-fields-flat`. Update saved Workers Logs
+  queries that filter on them.
+- docs/runbook.md: `txnRef` is on the single-slot `kv commit` line too,
+  and is the `logRef` of the idempotency key as stored, which for a
+  key-scoped client is `@<client>:<Idempotency-Key>`; the instructions
+  said to hash the header alone.
+
+- Development only: semguard rules closed against ways around them found
+  in review, each a caught fixture example: `log-fields-flat` (a name on
+  its list vouches only for a flat value, a member of one of the
+  service's records, the shard's name, a domain error's code or a string
+  named as the field, so not `{ id: mark.id }`, a destructured `{ id }`,
+  `{ state: item.name }` or `{ failure: result.error }`; `id`, `from`,
+  `to` and `source` are off the list; the message is a literal or a
+  template of flat values; `errorFields` takes a caught error; `log` is
+  not aliased, `.call`-ed, `Reflect.apply`-ed, imported as a namespace or
+  given spread arguments), `scope-prefixes-validated` (a scope spread from
+  a constant, declared or returned as a `ClientScope`, merged with
+  `Object.assign` or assigned `.keys =` is checked, and `validatePrefix`
+  of something else no longer counts), `env-never-whole` (`Response.json`,
+  `jsonResponse`, `new Response`, `Array.from`, a whole value's
+  `.entries()`, and any function but a list of the project's own),
+  `sql-text-from-constants` (only src/changelog.ts's `placeholders`, of a
+  count; a receiver declared with an object type that has `exec`). New
+  rules `client-errors-quote-no-input` and `client-requests-no-redirect`.
+
 - Development only: the client's publish job installs with
   `npm ci --ignore-scripts`, so no dependency's install script runs while
   the job holds `id-token` (which can publish the client); a test fails if

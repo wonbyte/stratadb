@@ -1,0 +1,57 @@
+% The client's errors never quote what a caught error says.
+%
+% A request the client cannot build fails in `URL`, `Headers` or
+% `Request`, and their messages quote what they were given: the token
+% (`Bearer ...`), an idempotency key, a URL's password. The client once
+% copied that message into its `StrataError`, which callers log
+% (THREAT-MODEL.md, I12; found in review). So in client/src, a caught
+% error (a `catch` binding) is never read for its `.message` or
+% `.stack`, never turned into text (`String(e)`, `` `${e}` ``,
+% `e.toString()`), and never passed whole (nor as a field of an object, `{ cause: e }`) to a
+% constructor or call but
+% `transient`, `transportError`, `BodyFailure` (which map a transport
+% failure, whose message names no input the client was given), a
+% stream's `cancel` or a controller's `abort` (which hand it on as it
+% is), or a `throw`. Name the input that is wrong instead, without its value.
+% CONTRIBUTING.md, "Security rules".
+
+caught(X, File, Line) :-
+  ts:expr(X, _, name, _, File, Line),
+  startsWith(File, "client/src/"),
+  ts:names(X, B),
+  ts:binding(B, _, "catch", _, _, _).
+
+found(File, Line, Member) :-
+  caught(X, File, Line),
+  ts:expr(M, _, member, Member, _, _),
+  matchesRegex(Member, "^(message|stack|toString)$"),
+  ts:operand(M, 0, X).
+found(File, Line, "String") :-
+  caught(X, File, Line),
+  ts:expr(C, _, call, "String", _, _),
+  ts:argument(C, 0, X).
+found(File, Line, "template") :-
+  caught(X, File, Line),
+  ts:expr(T, _, template, _, _, _),
+  ts:operand(T, _, X).
+% Handed whole to anything but the transport's own mapping.
+mapper(C) :-
+  ts:expr(C, _, Kind, Callee, _, _),
+  matchesRegex(Kind, "^(call|new)$"),
+  matchesRegex(Callee, "^(transient|transportError|BodyFailure|cancel|abort)$").
+found(File, Line, Callee) :-
+  caught(X, File, Line),
+  ts:expr(C, _, Kind, Callee, _, _),
+  matchesRegex(Kind, "^(call|new)$"),
+  ts:argument(C, _, X),
+  !mapper(C).
+% Or as a field of an object handed to one (`{ cause: error }`).
+found(File, Line, Callee) :-
+  caught(X, File, Line),
+  ts:property(O, _, X),
+  ts:expr(C, _, Kind, Callee, _, _),
+  matchesRegex(Kind, "^(call|new)$"),
+  ts:argument(C, _, O),
+  !mapper(C).
+
+found(File, Line, What)

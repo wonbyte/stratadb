@@ -119,6 +119,9 @@ stratadb`). Useful fields:
 | `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line                        |
 | `route`, `status`, `durationMs`, `cache` | on the `request` line                                                    |
 | `shard`                                  | which shard logged the line                                              |
+| `moveId`, `fromShard`, `toShard`, `slot` | a slot move, on `slot move committed` / `slot move aborted`              |
+| `promotionId`, `copy`, `sourceShard`     | a promotion; `sourceShard` is also a restored copy's source              |
+| `fromLsn`, `toLsn`                       | how far a restored copy advanced (`restored copy advanced`)              |
 
 To follow a request: filter on `requestId` (it is in every response as
 `x-request-id`). To follow a transfer: filter on `requestId`, or on its
@@ -138,7 +141,11 @@ that form is stored as `@<client>.` and a digest of it, so look such a
 commit up by `requestId` instead. Paths are deliberately not logged,
 because they contain keys and account ids; nor is a domain error's
 reason (the text a client sees, which can name a key or an id): an error
-is logged by its `errorCode`. The platform's own per-request lines
+is logged by its `errorCode`. A failure of the Cache API (whose
+messages quote the entry's URL, a key) or of the rate limiter (whose may
+quote a client address) is logged by its `errorName` alone (`cache write
+failed`, `rate limiter unavailable; request allowed`; a failed cache read
+fails the request as `CacheReadError`). The platform's own per-request lines
 (Workers Logs invocation logs, which record the URL and headers) and
 traces are turned off in `wrangler.jsonc` for the same reason, so every
 line in Workers Logs is one of the Worker's own.

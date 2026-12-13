@@ -2,14 +2,24 @@
 // bad... is caught, one named good... is not.
 
 import { log, logRef } from "./log";
+import * as L from "./log";
 
 declare function errorFields(error: unknown): object;
+declare function errorNameFields(error: unknown): object;
 
 interface Move {
   slot: number;
   id: string;
   cursor: { key: string; pk: string | null };
 }
+interface LogMark {
+  table: string;
+  id: string;
+  of: string;
+}
+type TxnState = "preparing" | "committed";
+type Failure = { code: string; reason: string };
+type Outcome = { ok: false; error: Failure } | { ok: true; value: number };
 interface Scope {
   keys: string[] | null;
   ledger: string;
@@ -41,6 +51,59 @@ export function badRenamed(
   log("info", "transfer", { who });
   log("info", "transfer", { ids: Object.values(t) });
 }
+// Ways around the list of names (found in review): a name on the list
+// set to anything at all, a destructured id, an error object.
+export function badListed(
+  mark: LogMark,
+  item: { name: string; state: string },
+  result: Outcome,
+) {
+  log("info", "x", { id: mark.id, table: mark.table });
+  log("info", "x", { source: mark.of, state: item.name });
+  const { id } = mark;
+  log("info", "x", { id });
+  if (!result.ok) {
+    log("warn", "x", { failure: result.error, outcome: result.error });
+    const f = result.error;
+    log("warn", "x", { state: f });
+  }
+  const n: number = mark.id as unknown as number;
+  log("info", "x", { n });
+}
+// The message and errorFields' argument carry data; log taken as a value.
+export function badCalls(v: string) {
+  log("info", `read ${v}`, {});
+  log("warn", "x", errorFields(v));
+  log("warn", "x", { ...errorFields(new Error(`missing ${v}`)) });
+  log("warn", "x", errorNameFields(v));
+  const l = log;
+  l("info", "x", { data: v });
+  log.call(null, "info", "x", { data: v });
+  const args = ["info", "x", { data: v }] as const;
+  log(...args);
+  L.log("info", "x", { data: v });
+  Reflect.apply(log, null, ["info", "x", { data: v }]);
+}
+export function goodCalls(
+  phase: "prepare" | "commit",
+  state: TxnState,
+  failure: Failure,
+  requestId: string,
+  shards: number[],
+) {
+  log("info", `transfer ${phase}`, {
+    requestId,
+    decision: state,
+    failure: failure.code,
+    slots: shards,
+  });
+  try {
+    log("info", "x");
+  } catch (caughtError) {
+    log("warn", "x", errorFields(caughtError));
+    log("warn", "x", errorNameFields(caughtError));
+  }
+}
 export function goodFields(
   move: Move,
   commit: { idempotencyKey: string },
@@ -50,14 +113,17 @@ export function goodFields(
 ) {
   log("info", "slot move committed", {
     slot: move.slot,
-    id: move.id,
+    moveId: move.id,
     version: 2,
   });
   log("info", "kv commit", { txnRef: logRef(commit.idempotencyKey) });
   const keyPrefixes: number = created.scope.keys?.length ?? 0;
+  const client: string = created.name;
+  const ledger: "read" | "write" =
+    created.scope.ledger === "read" ? "read" : "write";
   log("info", "api client created", {
-    client: created.name,
-    ledger: created.scope.ledger,
+    client,
+    ledger,
     keyPrefixes,
     rows: count,
     found: count > 0,

@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/digest";
 import {
+  CacheReadError,
   POINTER_REFRESH_MS,
   readThroughCache,
   type CacheStore,
@@ -272,6 +273,48 @@ describe("cache failures", () => {
     shard.write("hello");
     const read = await readThroughCache(deps, KEY, CONSISTENT);
     expect(read).toMatchObject({ item: { value: "hello" }, cache: "miss" });
+  });
+
+  // The Cache API's messages quote the entry's URL, which holds the key.
+  it("logs a failed cache write by its name, never its message", async () => {
+    const { store, shard, deps } = setup();
+    const key = `secret-key-${crypto.randomUUID()}`;
+    const written: Promise<unknown>[] = [];
+    store.put = (url) => Promise.reject(new TypeError(`cannot put ${url}`));
+    shard.write("hello");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await readThroughCache(
+        { ...deps, background: (work) => void written.push(work) },
+        key,
+        CONSISTENT,
+      );
+      await Promise.all(written);
+      const lines = warn.mock.calls.map((call) => String(call[0]));
+      expect(lines.some((line) => line.includes("cache write failed"))).toBe(
+        true,
+      );
+      expect(lines.join("\n")).not.toContain("secret-key");
+      expect(lines.join("\n")).toContain('"errorName":"TypeError"');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("fails a cache read without the platform's message", async () => {
+    const { store, shard, deps } = setup();
+    const key = `secret-key-${crypto.randomUUID()}`;
+    store.match = (url) => Promise.reject(new TypeError(`cannot match ${url}`));
+    shard.write("hello");
+    const failure = await readThroughCache(deps, key, stale(10_000)).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(CacheReadError);
+    expect(String((failure as Error).message)).toBe(
+      "cache read failed: TypeError",
+    );
+    expect(String((failure as Error).stack)).not.toContain("secret-key");
   });
 
   it("does not wait for cache writes before answering", async () => {

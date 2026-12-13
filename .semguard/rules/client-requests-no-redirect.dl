@@ -1,0 +1,43 @@
+% The client follows no redirect.
+%
+% `fetch` follows a redirect by default, and takes the request's headers
+% along: the `Authorization` header with the token, and a write's body,
+% would go wherever a misconfigured proxy or a hijacked host pointed
+% (THREAT-MODEL.md, I12; found in review). Workers have no `redirect:
+% "error"`, so every request is made with `redirect: "manual"` and
+% `refuseRedirect` turns a redirect into an error. So in client/src, every
+% `new Request(...)` has an init object (its second argument) that sets
+% `redirect` itself or spreads a `const` set to an object literal that
+% does; and `fetch` is never given a URL and an init of its own (its one
+% argument is a Request built that way).
+% CONTRIBUTING.md, "Security rules".
+
+client_new_request(C, File, Line) :-
+  ts:expr(C, _, new, "Request", File, Line),
+  startsWith(File, "client/src/").
+
+sets_redirect(O) :- ts:property(O, "redirect", _).
+sets_redirect(O) :-
+  ts:spread(O, X),
+  ts:expr(X, _, name, _, _, _),
+  ts:names(X, B),
+  ts:binding(B, _, "const", _, _, _),
+  ts:binding_init(B, I),
+  ts:property(I, "redirect", _).
+
+init_ok(C) :-
+  ts:argument(C, 1, O),
+  ts:expr(O, _, object, _, _, _),
+  sets_redirect(O).
+
+found(File, Line, "a Request without redirect") :-
+  client_new_request(C, File, Line),
+  !init_ok(C).
+
+% `fetch(url, init)`: a request made without the checks above.
+found(File, Line, "fetch with an init") :-
+  ts:expr(C, _, call, fetch, File, Line),
+  startsWith(File, "client/src/"),
+  ts:argument(C, 1, _).
+
+found(File, Line, What)

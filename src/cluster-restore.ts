@@ -324,8 +324,8 @@ export async function restoreCluster(
   const holdsCommitted: number = report.holds.committed;
   const holdsAborted: number = report.holds.aborted;
   log(report.consistent ? "info" : "error", "cluster restored", {
-    suffix,
-    time,
+    suffix: report.suffix,
+    time: report.time,
     copies: pairs.length,
     copiesAdvanced: advanced.length,
     holdsCommitted,

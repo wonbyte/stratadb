@@ -64,6 +64,16 @@ export function errorFields(error: unknown): LogFields {
 }
 
 /**
+ * Reduces a platform failure to its name alone. For a call whose error
+ * message may name what it touched: the Cache API's quotes the entry's
+ * URL (which holds a key), a rate limiter's may quote its key (a client
+ * address). No log line may carry either [G1].
+ */
+export function errorNameFields(error: unknown): LogFields {
+  return { errorName: error instanceof Error ? error.name : typeof error };
+}
+
+/**
  * Names an id that may carry an account's id (an account id, a transfer
  * id: the client's default is `<from>.<uuid>`) in a log line without
  * writing it: the first 16 hex digits of the SHA-256 of its UTF-8. An
