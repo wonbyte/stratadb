@@ -143,56 +143,6 @@ After the first deploy:
    (`node scripts/latency-check.mjs --deployment=mydb` reads it from your
    settings).
 
-### From a release bundle
-
-Every server release (a tag `vX.Y.Z`) carries
-`stratadb-bundles-<tag>.tar.gz`: the Worker built and ready to upload
-through the Cloudflare API, for installers that run neither git, npm nor
-Wrangler. ore installs stratadb from it: its install site and `ore-cli`'s
-API runner (wonbyte/ore, `cli/src/api-install.mjs`) download the
-archive, check it, create the KV namespaces and bucket, and upload the
-Worker with its secrets, its cron and its custom domain. Installing by
-hand with Wrangler, as above, needs none of this.
-
-The archive holds `manifest.json` in ore's format, `ore-bundles/1`
-(wonbyte/ore, `cli/src/bundle.mjs`), the Worker's modules under
-`stratadb/`, and `SHA256SUMS`:
-
-| Field          | What                                                                                                                                                                                      |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `modules`      | each module's name, content type, file, size and SHA-256                                                                                                                                  |
-| `metadata`     | Wrangler's upload metadata: the bindings, the compatibility date, the Durable Object classes (`exports`), observability                                                                   |
-| `placeholders` | the values each install fills in: `stratadbWorker`, `backupBucket`, `metricsDataset`, `kv.SHARD_MAP`, `kv.CONFIG`, `rateLimit.RATE_LIMITER`, `rateLimit.CALLER_RATE_LIMITER` (`{{name}}`) |
-| `secrets`      | `API_TOKEN` and `ADMIN_TOKEN`, by name only: the installer adds their values to the upload, so the Worker is never live without them                                                      |
-| `crons`        | the Cron Trigger of `wrangler.jsonc`                                                                                                                                                      |
-
-The rate limits are 600 requests a minute per address and 6000 calls a
-minute per caller, as in `deploy/example.json`. A route is not in the
-bundle: the installer attaches the custom domain itself, or serves on
-workers.dev without one.
-
-An installer checks every file against the manifest before it changes
-anything, and should pin the archive's own SHA-256 (ore's install site
-takes it in its deploy settings): the manifest's checksums catch a
-damaged download, the pinned one a replaced archive. `SHA256SUMS` lists
-the same checksums for people.
-
-To build one yourself, from a checkout of the tag:
-
-```sh
-node scripts/release-bundle.mjs --version v1.2.3 --out dist/bundles --archive stratadb-bundles-v1.2.3.tar.gz
-```
-
-It renders `wrangler.jsonc` for a made-up deployment whose every name is
-a sentinel, has `wrangler deploy --dry-run --outfile` write what it would
-upload (nothing is sent, no account or token is used), and turns each
-sentinel into its placeholder; a sentinel left anywhere else stops it.
-The output depends only on the sources, so building the same tag again
-gives the same files and the same archive. ore's own builder
-(`scripts/release-bundles.mjs --stratadb <checkout>` in ore) makes the
-same bundle, which `scripts/release-bundle.test.mjs` checks against a
-fixture it made.
-
 ## Deploying
 
 The rest of this page describes the repository's own deployment.
@@ -220,19 +170,6 @@ A push to `main`, which lands through ore's merge queue, also runs:
 3. **docs**: builds and deploys the docs site.
 4. **client**: publishes `@wonbyte/stratadb-client` unless its version is
    out already (`scripts/ore/publish-client.sh`).
-
-A server release tag (`vX.Y.Z`, on a commit of `main`) runs install,
-check and oldest-node, then:
-
-5. **bundles**: `node scripts/release-bundle.mjs --out dist/bundles`
-   builds the release bundle (above). It is a release step with no
-   secrets, and deploys nothing: when the run passes, ore attaches its
-   outputs to the tag's release as `stratadb-bundles-<tag>.tar.gz`
-   (making the release if there is none). The pipeline runs for every tag
-   (ore's tag patterns are a name, a `prefix/*` or `*`, so `v*` cannot be
-   written); a tag that is not a server release tag fails the step instead
-   of publishing a bundle under the wrong name. The client is not tagged:
-   it is published from `main` by its version.
 
 The monitors and drills are steps with schedules of their own (UTC), so
 they run on the head of `main` with the secrets they need:
@@ -271,12 +208,6 @@ On ore, in the repository's **Settings**:
 
 A run whose steps name a secret that is not set does not start, and says
 which one is missing.
-
-- A tag rule for `*` with required role **admin**, moves and deletes not
-  allowed. Only admins then create release tags, and a tag, once its
-  bundle is published, keeps naming the commit it was built from. Tag
-  runs are eligible for secrets under that rule, but no step that runs for
-  a tag names one (`scripts/release-bundle.test.mjs` checks the pipeline).
 
 Production is served on a custom domain, `db.wonbyte.dev`, because the
 Cache API is a no-op on `workers.dev` addresses: the read cache would never

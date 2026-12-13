@@ -1,27 +1,13 @@
 # Changelog
 
 Notable changes to the stratadb server and to the TypeScript client
-(`@wonbyte/stratadb-client`). The server is deployed from `main`, and a
-server release is a tag `vX.Y.Z` on it, which publishes the release
-bundle; the client is versioned with [Semantic
-Versioning](https://semver.org) and published when `client/package.json`
-changes.
+(`@wonbyte/stratadb-client`). The server is deployed from `main`; the
+client is versioned with [Semantic Versioning](https://semver.org) and
+published when `client/package.json` changes.
 
 ## Server
 
 ### Unreleased
-
-- Server releases publish a release bundle. A tag `vX.Y.Z` runs a new
-  pipeline step, `bundles`, which builds the Worker in ore's
-  `ore-bundles/1` format (`scripts/release-bundle.mjs`: modules, upload
-  metadata with a `{{placeholder}}` for every per-install name, the
-  required secrets by name, the Durable Object classes, the cron, and the
-  SHA-256 of every file) and attaches it to the tag's release as
-  `stratadb-bundles-<tag>.tar.gz`. ore's install site and `ore-cli`
-  install stratadb from it through the Cloudflare API, without building
-  it. The step has no secrets and deploys nothing; the build is
-  `wrangler deploy --dry-run` against a made-up deployment and is
-  reproducible. `docs/deploying.md`, "From a release bundle".
 
 - Development only: five more security rules in `.semguard/rules`.
   `scoped-data-routes`: no data route reaches a shard, a coordinator, the

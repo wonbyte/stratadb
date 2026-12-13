@@ -89,20 +89,6 @@ The TypeScript client lives in `client/`. Bump its version in
 `client/package.json` (Semantic Versioning) and add a `CHANGELOG.md`
 entry; merging to `main` publishes it.
 
-## Server releases
-
-The server deploys from `main` on every merge; a release names one of
-those commits for people who install stratadb elsewhere (ore's installer
-takes stratadb from a release). An admin tags a commit of `main` that
-production runs, `vX.Y.Z` (Semantic Versioning; `vX.Y.Z-rc.1` makes a
-prerelease), and pushes the tag. Move the `CHANGELOG.md` entries under
-"Unreleased" to a heading for the version first. The tag's pipeline
-runs the checks and the `bundles` step, which attaches
-`stratadb-bundles-<tag>.tar.gz` to the tag's release
-([deploying](docs/deploying.md#from-a-release-bundle)). Tags of any other
-shape fail that step, so don't tag the client: it is released by its
-version alone.
-
 ## Security issues
 
 Please don't open public issues for vulnerabilities. See
