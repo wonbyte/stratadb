@@ -32,3 +32,30 @@ export function badSql(table: string, request: { order: string }, key: string) {
   sql.exec(table);
   sql.exec(`SELECT * FROM kv WHERE key IN (${[key].join(", ")})`);
 }
+// Ways around it (found in review): an UPPER_CASE name set from data, a
+// spec made from what a caller passed, another name for the storage, and
+// `exec` taken off its receiver.
+export function badSqlNames(
+  table: string,
+  input: string,
+  db: { sql: SqlStorage },
+  storage: SqlStorage,
+) {
+  const WHERE = input;
+  sql.exec(`SELECT * FROM kv WHERE ${WHERE}`);
+  const spec = { name: table, columns: [input], primaryKey: [input] };
+  sql.exec(`SELECT * FROM ${spec.name}`);
+  const s = db.sql;
+  s.exec(`SELECT ${input}`);
+  storage.exec(`SELECT ${input}`);
+  const exec = sql.exec.bind(sql);
+  return exec(`SELECT ${input}`);
+}
+const WHERE_KEY = "WHERE key = ?";
+export function goodSqlNames(db: { sql: SqlStorage }, key: string) {
+  const s = db.sql;
+  s.exec(`SELECT value FROM kv ${WHERE_KEY}`, key);
+}
+interface SqlStorage {
+  exec(query: string, ...values: unknown[]): unknown;
+}

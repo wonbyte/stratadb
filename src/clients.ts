@@ -112,6 +112,7 @@ export const MAX_CREATE_CLIENT_BODY_BYTES =
 /** A stored scope as it is enforced: what an older record lacks is "all". */
 function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {
   return {
+    // semguard: -scope-prefixes-validated -- a stored record's, checked by validateScope when it was written
     keys: scope?.keys ?? UNSCOPED_CLIENT.keys,
     ledger: scope?.ledger ?? UNSCOPED_CLIENT.ledger,
     accounts: scope?.accounts ?? null,
@@ -389,9 +390,7 @@ function validateScope(raw: unknown): ClientScope {
     (!Array.isArray(keys) ||
       keys.length === 0 ||
       keys.length > MAX_SCOPE_PREFIXES ||
-      !keys.every(
-        (prefix) => typeof prefix === "string" && prefix.length > 0,
-      ))
+      !keys.every((prefix) => typeof prefix === "string" && prefix.length > 0))
   ) {
     throw new DomainError(
       "invalid_request",

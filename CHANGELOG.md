@@ -10,6 +10,26 @@ changes.
 
 ### Unreleased
 
+- Development only: new semguard rules `log-fields-flat` (every log
+  line's fields are flat: literals, constants, `logRef`s, numbers and
+  booleans by their shape, or a short list of identifier names; no
+  object spread or logged whole) and `scope-prefixes-validated` (a
+  client scope's key prefixes go through `validatePrefix`). Rules closed
+  against ways around them found in review, each now a caught fixture
+  example: `no-logged-secrets` (`cursor`, `pk`, and `transactionId` /
+  `idempotencyKey` but through `logRef`), `domain-errors-logged-by-code`
+  (`.stack`, `String(e)`, `` `${e}` ``, `toString`, a local set to the
+  message, a destructured message), `env-never-whole` (any name declared
+  `Cloudflare.Env`, `Request`, `RequestContext` or `Headers`; `for ... in`
+  / `for ... of`), `header-reads-by-constant` (headers aliased, declared
+  `Headers` or copied into `new Headers`), `data-routes-reach-objects-via-router`
+  (`env` destructured in a data route, `Reflect.get` of `env` through a
+  local), `client-bodies-typed` (a body method bound or reached through
+  `Reflect.apply` or a computed name, a response destructured) and
+  `sql-text-from-constants` (an UPPER_CASE parameter or local set from
+  data, a `spec` built from a caller's values, a receiver declared
+  `SqlStorage` or aliased, `exec` taken off its receiver).
+
 - `POST /admin/clients` checks each key prefix of a scope as a request's
   prefix is checked (`validatePrefix`): a prefix with a lone surrogate,
   under which no key could be addressed, is refused with
@@ -21,7 +41,8 @@ changes.
   slot, id, shards, state, fence and versions. The single-shard `kv
 commit` line names its idempotency key by `txnRef` (its `logRef`),
   not as `transactionId`. `api client created` logs the scope's ledger
-  access and how many key and account prefixes it has, not the prefixes.
+  access and how many key and account prefixes it has (0 for every key
+  or account), not the prefixes.
   A `SyntaxError` (JSON.parse of stored data quotes what it read) is
   logged by its name alone.
 

@@ -35,3 +35,13 @@ export function badUpperNames(request: Request, HEADER_NAME: string) {
   LATER_HEADER = HEADER_NAME;
   return [request.headers.get(HEADER_NAME), request.headers.get(LATER_HEADER)];
 }
+// Ways around `.headers.get` (found in review): the headers aliased,
+// declared Headers, or copied into a new Headers.
+export function badHeaderObjects(request: Request, name: string, h: Headers) {
+  const hs = request.headers;
+  return [hs.get(name), h.get(name), new Headers(request.headers).get(name)];
+}
+export function goodHeaderObjects(h: Headers) {
+  const fresh = new Headers();
+  return [h.get("if-match"), h.has(TTL_HEADER), fresh.get("if-match")];
+}

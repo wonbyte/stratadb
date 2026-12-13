@@ -457,6 +457,7 @@ export async function runOrphanSweep(
     sql.exec("UPDATE orphan_sweep SET last_run = ?", JSON.stringify(report));
     log(outcome === "failed" ? "warn" : "info", "orphan sweep run", {
       prefix: BLOB_KEY_PREFIX,
+      // semguard: -log-fields-flat -- an OrphanSweepRun: an outcome, a time and counts
       ...report,
     });
     return report;
@@ -514,6 +515,7 @@ export async function runOrphanSweep(
         );
         log("info", "orphan sweep pass finished", {
           prefix: BLOB_KEY_PREFIX,
+          // semguard: -log-fields-flat -- an OrphanSweepPass: two times and counts
           ...finished,
         });
         return finish("pass_finished", run);

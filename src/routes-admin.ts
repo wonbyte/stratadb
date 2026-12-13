@@ -181,13 +181,16 @@ async function getClients(ctx: RequestContext): Promise<Response> {
 async function postClient(ctx: RequestContext): Promise<Response> {
   const body = await readJsonObject(ctx.request, MAX_CREATE_CLIENT_BODY_BYTES);
   const created = await createClient(ctx.env, body["name"], body["scope"]);
+  // Not the prefixes, which are key and account id prefixes (G1): how many
+  // there are, 0 for every key or account (a scope's list is never empty).
+  const keyPrefixes: number = created.scope.keys?.length ?? 0;
+  const accountPrefixes: number = created.scope.accounts?.length ?? 0;
   log("info", "api client created", {
     requestId: ctx.requestId,
     client: created.name,
-    // Not the prefixes: they are key and account id prefixes (G1).
     ledger: created.scope.ledger,
-    keyPrefixes: created.scope.keys?.length ?? null,
-    accountPrefixes: created.scope.accounts?.length ?? null,
+    keyPrefixes,
+    accountPrefixes,
   });
   return jsonResponse(201, created);
 }

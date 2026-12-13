@@ -142,7 +142,9 @@ and the docs site do not ship in the Worker.
     (the data routes name no Durable Object namespace, take no stub and read no `env` binding by a computed
     name, so the router's and `coordinatorFor`'s calls are the only ways in that rule has to know). A key,
     prefix or cursor reaches SQLite only as a bound parameter, never as SQL text: checked by semguard
-    `sql-text-from-constants`. Keys, prefixes and cursors are
+    `sql-text-from-constants`. A token's own key prefixes are checked as a request's prefix is
+    (`validatePrefix`: well-formed Unicode, no longer than a key) when its client is created: `src/clients.ts`
+    `validateScope`; checked by semguard `scope-prefixes-validated`. Keys, prefixes and cursors are
     ordered as the shard's SQLite orders them (UTF-8 bytes), never with JavaScript's `<`, which orders
     UTF-16 code units: `src/kv.ts` `compareKeys`; checked by semguard `keys-compared-in-sqlite-order` (also
     no comparator-less `.sort()` and no `localeCompare` in `src/`; sorts of ASCII shard names and account ids
@@ -347,20 +349,30 @@ and the docs site do not ship in the Worker.
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
-  `no-logged-secrets` (no path, prefix or `after` cursor is logged; the /admin audit line, which logs an
-  operator's path, is its one marked exception) and `console-only-in-log` (every line goes through
-  `src/log.ts`). Account ids and transfer ids (the client's default transfer id is `<from>.<uuid>`, so it
+  `no-logged-secrets` (no path, prefix, `after` or `cursor`, nor a slot move's row key `pk`, is logged;
+  the /admin audit line, which logs an operator's path, is its one marked exception) and
+  `console-only-in-log` (every line goes through `src/log.ts`). Since a field named otherwise slips past a
+  rule of names, every log line is flat: its fields are an object literal with no spread but
+  `...errorFields(...)`, each a literal, a constant, a `logRef`, a number or boolean by its shape, or under a
+  short list of names of the service's own identifiers (request id, shard, slot, state, version, move and
+  promotion ids...); a slot move is logged by those fields, never with its copy cursor, and a client's
+  scope by its ledger access and prefix counts, never its prefixes. Checked by semguard
+  `log-fields-flat` (the few reports of counts spread whole carry marked exceptions). Account ids and transfer ids (the client's default transfer id is `<from>.<uuid>`, so it
   starts with an account's id) are logged by the Coordinator and the Shard only as `logRef` (`src/log.ts`: the first 16 hex
   digits of their SHA-256, which an operator can compute from an id; account ids are guessable, so this keeps
   them out of the logs' text, not secret from someone with a candidate id); checked by the same rule (no
-  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). So is a multi-slot
-  key-value commit's `txnId` (the client's `Idempotency-Key`), as `txnRef`. A domain error's reason, the
+  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). So is a key-value commit's
+  `txnId` or idempotency key (the client's `Idempotency-Key`), as `txnRef`, single-slot or multi-slot
+  (no field named `transactionId` or `idempotencyKey` but through `logRef`). A domain error's reason, the
   text a client sees, can name a key, an account or an id: errors are logged by `errorFields`
   (`src/log.ts`), which logs a `DomainError` by its code alone; checked by semguard
-  `domain-errors-logged-by-code` (no log line reads a `.message` or `.reason`). The environment (every binding and token), a
+  `domain-errors-logged-by-code` (no log line reads a `.message`, `.reason` or `.stack`, calls `String` or
+  `toString`, puts an error in a template, or names a local holding an error's message). A `SyntaxError`,
+  whose message quotes what `JSON.parse` read (stored data), is logged by its name alone. The environment (every binding and token), a
   request (its `Authorization` header) and a request's context are never handled whole: checked by semguard
-  `env-never-whole` (none is logged, serialized, cloned, enumerated with `Object.*` or `Reflect.ownKeys` or
-  spread, nor a local set to one or a literal holding one).
+  `env-never-whole` (none is logged, serialized, cloned, enumerated with `Object.*`, `Reflect.ownKeys`,
+  `for ... in` or `for ... of`, or spread, nor a local set to one or a literal holding one; known by name
+  or by its declared type, `Cloudflare.Env`, `Request`, `RequestContext` or `Headers`).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard

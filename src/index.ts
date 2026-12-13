@@ -181,6 +181,7 @@ async function route(ctx: RequestContext): Promise<Response> {
     log("info", "admin request", {
       requestId: ctx.requestId,
       method: ctx.request.method,
+      // semguard: -log-fields-flat -- an /admin path, as above
       path,
     });
   }
@@ -306,6 +307,7 @@ export default {
       clientRequestId: clientRequestIdOf(request),
       traceId: trace.traceId,
       spanId: trace.spanId,
+      // semguard: -log-fields-flat -- the request's metric: route name, method, status, duration, cache, caller, colo and client name
       ...metric,
     });
     return response;

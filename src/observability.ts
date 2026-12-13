@@ -19,7 +19,7 @@
  *  key or account, so cardinality stays bounded.
  */
 
-import { log } from "./log";
+import { errorFields, log } from "./log";
 
 /** Identifiers that tie one request's log lines together. */
 export interface Trace {
@@ -151,7 +151,7 @@ export function recordRequest(
       doubles: [metric.durationMs],
     });
   } catch (error) {
-    log("warn", "metric not recorded", { error: String(error) });
+    log("warn", "metric not recorded", errorFields(error));
   }
 }
 
@@ -177,6 +177,6 @@ export function recordTransfer(
       doubles: [recoveryAttempts],
     });
   } catch (error) {
-    log("warn", "metric not recorded", { error: String(error) });
+    log("warn", "metric not recorded", errorFields(error));
   }
 }

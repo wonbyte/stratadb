@@ -18,3 +18,13 @@ export function badComputed(env: Env, binding: string) {
 export function goodNewRoute(env: Env, key: string) {
   return callOwner(env, [key]);
 }
+// Ways around it (found in review): a binding destructured out of env,
+// and env read with Reflect.get through a local.
+export function badDestructured(ctx: { env: Env }) {
+  const { SHARD: s } = ctx.env;
+  return s;
+}
+export function badReflect(ctx: { env: Env }) {
+  const e = ctx.env;
+  return Reflect.get(e, "SH" + "ARD");
+}
