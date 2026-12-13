@@ -64,3 +64,23 @@ export function badNeverStored(request: Request) {
   const alias = sent as string;
   return alias;
 }
+// Found in review: an alias of the header's name, and a name built at run
+// time, each read the raw key past the rule.
+export async function badAliasedHeader(ctx: object, request: Request) {
+  const H2 = IDEMPOTENCY_KEY_HEADER;
+  const raw = request.headers.get(H2)!;
+  validateClientIdempotencyKey(raw);
+  return commit(storedIdempotencyKey(ctx, "x") && raw);
+}
+export function badBuiltHeaderName(request: Request) {
+  const joined = request.headers.get("idempotency" + "-key");
+  const templated = request.headers.get(`idempotency-key`);
+  return commit(`${joined}${templated}`);
+}
+const KEY_HEADER = IDEMPOTENCY_KEY_HEADER;
+export function goodAliasedHeader(ctx: object, request: Request) {
+  const supplied = request.headers.get(KEY_HEADER);
+  if (supplied === null) return null;
+  validateClientIdempotencyKey(supplied);
+  return commit(storedIdempotencyKey(ctx, supplied));
+}

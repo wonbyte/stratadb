@@ -1,0 +1,52 @@
+% Headers are read by a name fixed in the code.
+%
+% Rules that follow a header's value (idempotency-header-validated,
+% idempotency-keys-client-scoped, no-logged-secrets' private headers)
+% know a header by the name it is read with: a string literal or a
+% constant set to one. A name built at run time (`"idempotency" + "-key"`,
+% a template, a local variable, a parameter) would read the same header
+% past them (THREAT-MODEL.md, I23). So in src/, every `headers.get(...)`
+% and `headers.has(...)` names its header by a string literal or a
+% constant: an UPPER_CASE name that is, when the file has its binding,
+% set to a literal or to another such constant (an imported one is held
+% to the same in its own file); and a module constant named `*_HEADER` is
+% set to a literal or another constant. CONTRIBUTING.md, "Security rules".
+
+constant_name(A) :- ts:expr(A, _, string, _, _, _).
+constant_name(A) :-
+  ts:expr(A, _, name, N, _, _),
+  matchesRegex(N, "^[A-Z][A-Z0-9_]*$"),
+  !local(A).
+constant_name(A) :-
+  ts:expr(A, _, name, N, _, _),
+  matchesRegex(N, "^[A-Z][A-Z0-9_]*$"),
+  ts:names(A, B),
+  ts:binding_init(B, I),
+  constant_name(I).
+local(A) :- ts:names(A, B), ts:binding_init(B, _).
+
+header_read(E, File, Line) :-
+  ts:expr(E, _, call, Method, File, Line),
+  matchesRegex(Method, "^(get|has)$"),
+  startsWith(File, "src/"),
+  ts:operand(E, 0, M),
+  ts:expr(M, _, member, Method, _, _),
+  ts:operand(M, 0, O),
+  ts:expr(O, _, member, headers, _, _).
+
+found(File, Line, "header name") :-
+  header_read(E, File, Line),
+  ts:argument(E, 0, A),
+  !constant_name(A).
+found(File, Line, "header name") :-
+  header_read(E, File, Line),
+  !ts:argument(E, 0, _).
+
+found(File, Line, Name) :-
+  ts:binding(B, _, "const", Name, File, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Name, "^[A-Z][A-Z0-9_]*_HEADER$"),
+  ts:binding_init(B, I),
+  !constant_name(I).
+
+found(File, Line, What)

@@ -146,7 +146,8 @@ and the docs site do not ship in the Worker.
     `Idempotency-Key` starting with `@` is refused, so a token whose keys are stored as sent cannot name
     one. Enforced: `src/kv.ts` `validateClientIdempotencyKey`, `src/scope.ts` `storedIdempotencyKey`;
     checked by semguard `idempotency-keys-client-scoped` (in the key-value and transaction routes the
-    header's value goes to `storedIdempotencyKey` and to nothing else but a validator or a comparison).
+    header's value goes to `storedIdempotencyKey` and to nothing else but a validator or a comparison; the
+    header's name is followed through aliases, and every header there is read by a literal or a constant).
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
@@ -155,7 +156,9 @@ and the docs site do not ship in the Worker.
   - I23 Every value a request names is validated before it is used: path values, query parameters
     (`prefix` and `after` no longer than a key, numbers as numbers) and the `Idempotency-Key` (an id's length
     and alphabet). Enforced: `src/validation.ts`, the route modules; checked by semguard
-    `validated-path-params`, `validated-query-params` and `idempotency-header-validated`.
+    `validated-path-params`, `validated-query-params` and `idempotency-header-validated`, and that every
+    header is read by a name fixed in the code (a literal or a constant, never one built at run time, which
+    could read the `Idempotency-Key` past those rules) by `header-reads-by-constant`.
 - sinks: shard SQL, R2 large-value objects, Cache API entries.
 
 ### S3 Transactions

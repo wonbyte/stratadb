@@ -32,3 +32,16 @@ export async function goodRenamed(request: Request) {
   validateId(key, "Idempotency-Key");
   return [key, request.headers.has("if-match")];
 }
+// Found in review: an alias of the constant was not followed.
+export async function badAliased(request: Request) {
+  const H2 = IDEMPOTENCY_KEY_HEADER;
+  const raw = request.headers.get(H2);
+  await send(raw ?? "");
+}
+export const EXPORTED_ALIAS = IDEMPOTENCY;
+export async function goodAliased(request: Request) {
+  const H2 = IDEMPOTENCY_KEY_HEADER;
+  const key = request.headers.get(H2);
+  validateId(key, "Idempotency-Key");
+  await send(key);
+}
