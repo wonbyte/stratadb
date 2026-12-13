@@ -703,6 +703,64 @@ describe("copying while serving", () => {
         .toArray(),
     );
     expect(held).toEqual([{ check_at: 456, attempt: 4, adopted_from: 3 }]);
+    // The source, on older code, drops the hold and makes a new one under
+    // the same key, of another attempt: it has no adopted_from, and the
+    // target's must not stay from the row it replaced.
+    valueOf(
+      await target.importSlotPage(
+        SLOT,
+        page([
+          {
+            table: "holds",
+            op: "put",
+            row: [alice, "x3", SLOT, "elsewhere", -5, 789, 5],
+          },
+        ]),
+        TEST_MOVE,
+      ),
+    );
+    const remade = await runInDurableObject(target, (_instance: Shard, state) =>
+      state.storage.sql
+        .exec(
+          "SELECT check_at, attempt, adopted_from FROM holds WHERE account_id = ? AND transfer_id = 'x3'",
+          alice,
+        )
+        .toArray(),
+    );
+    expect(remade).toEqual([{ check_at: 789, attempt: 5, adopted_from: null }]);
+    // The same for a commit record made again under its idempotency key
+    // by a new commit (another sequence number): its peers are not the
+    // old record's.
+    const commitOf = (seq: number, peers?: string) => ({
+      table: "kv_commits",
+      op: "put" as const,
+      row: [
+        SLOT,
+        "c1",
+        "fp",
+        seq,
+        99,
+        0,
+        ...(peers === undefined ? [] : [peers]),
+      ],
+    });
+    for (const change of [commitOf(7, "[1,2]"), commitOf(7), commitOf(8)]) {
+      valueOf(await target.importSlotPage(SLOT, page([change]), TEST_MOVE));
+      const [record] = await runInDurableObject(
+        target,
+        (_instance: Shard, state) =>
+          state.storage.sql
+            .exec<{ seq: number; peers: string | null }>(
+              "SELECT seq, peers FROM kv_commits WHERE slot = ? AND idempotency_key = 'c1'",
+              SLOT,
+            )
+            .toArray(),
+      );
+      expect(record).toEqual({
+        seq: change.row[3],
+        peers: change.row[3] === 7 ? "[1,2]" : null,
+      });
+    }
     // More values than this code knows (newer code), or too few to name
     // the row and its slot, are refused.
     for (const row of [

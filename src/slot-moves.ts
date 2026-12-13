@@ -447,6 +447,19 @@ export interface DeltaPage {
   readonly next: DeltaCursor | null;
 }
 
+/**
+ * Tables whose rows may be deleted and made afresh under the same key, and
+ * the column that tells one such row from the next (see applyDelta).
+ * kv_versions rows are never made again (their key holds the sequence
+ * number); kv_locks has none, its trailing `expires_at` belongs to the
+ * lock's write, which a new lock of the same transaction repeats.
+ */
+const GENERATION_COLUMNS: ReadonlyMap<string, string> = new Map([
+  ["holds", "attempt"],
+  ["kv_parts", "attempt"],
+  ["kv_commits", "seq"],
+]);
+
 function trackedSpec(table: string): TableSpec {
   const spec = LOGGED_TABLES.find((candidate) => candidate.name === table);
   if (spec === undefined || !TRACKED_TABLES.includes(table)) {
@@ -524,9 +537,9 @@ export function readDelta(
  * An image from a source running older code, from before a column was
  * added (during a deploy, or after a rollback), has fewer values: a row
  * the target already holds keeps its own values of the missing trailing
- * columns, and a new row gets their schema defaults, as the migration
- * that added them gave them to the rows that existed then (as applyRow
- * does for a restore). An image
+ * columns (when it is the same row: GENERATION_COLUMNS), and a new row
+ * gets their schema defaults, as the migration that added them gave them
+ * to the rows that existed then (as applyRow does for a restore). An image
  * from newer code, with more columns than this code knows, is refused;
  * the runbook says not to rebalance during a deploy.
  * @throws DomainError `invalid_request` for an image of another slot, one
@@ -560,17 +573,34 @@ export function applyDelta(
       if (columns.length < spec.columns.length) {
         // A short image updates only the columns it has: a row the target
         // already holds keeps its own trailing values (copied in full
-        // before the source was rolled back to code without them).
+        // before the source was rolled back to code without them), if it
+        // is still the same row. A table whose rows are made afresh under
+        // the same key (a hold or part of a new attempt, a commit record
+        // of a new commit) names the column that tells them apart: a row
+        // of another generation takes the schema defaults, as the source
+        // gave its own new row, never the old row's trailing values.
         const key = spec.primaryKey.map(
           (column) => change.row[spec.columns.indexOf(column)] ?? null,
         );
         const where = spec.primaryKey
           .map((column) => `${column} = ?`)
           .join(" AND ");
+        const generationIndex = spec.columns.indexOf(
+          GENERATION_COLUMNS.get(spec.name) ?? "",
+        );
+        const heldRow = sql
+          .exec(
+            `SELECT ${spec.columns.join(", ")} FROM ${spec.name}
+             WHERE ${where}`,
+            ...key,
+          )
+          .raw()
+          .next().value as ColumnValue[] | undefined;
         const held =
-          sql
-            .exec(`SELECT 1 FROM ${spec.name} WHERE ${where}`, ...key)
-            .toArray().length > 0;
+          heldRow !== undefined &&
+          (generationIndex < 0 ||
+            (generationIndex < change.row.length &&
+              heldRow[generationIndex] === change.row[generationIndex]));
         if (held) {
           sql.exec(
             `UPDATE OR REPLACE ${spec.name}
