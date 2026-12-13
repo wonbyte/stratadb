@@ -10,6 +10,26 @@ changes.
 
 ### Unreleased
 
+- Tools: semguard 0.10 and spock 0.17 (`scripts/tool.sh`). The specs
+  are migrated with `spock fmt`, and `npm run spock` now also fails on a
+  spec that `spock fmt --check` would change. semguard 0.10's rule packs
+  add warnings, taken into the baseline; they fail nothing.
+- Security rules: new `data-routes-call-allowed-rpcs` (the data routes
+  call only the Shard's data RPCs, and only `run`/`runKv` on a
+  coordinator). Closed bypasses found in review: `log-fields-flat` and
+  `no-logged-secrets` find log calls by what they name and forbid
+  importing src/log.ts's functions renamed; `log-fields-flat` takes a
+  service record's identifier members only, an UPPER_CASE name as a
+  constant only when it is one, no `let` or `any`-typed value, and
+  `errorFields` of caught errors only; `client-errors-quote-no-input`
+  follows aliases, casts, `+`, computed members, `join`, destructuring
+  and `.catch` callbacks; `client-requests-no-redirect` wants `redirect:
+"manual"` after any spread, an init on every global `fetch`, and no
+  `fetch`/`Request` alias; `sql-text-from-constants` checks every `.exec`
+  but a regular expression's, `.map` callbacks and `const` specs only;
+  `scope-prefixes-validated` follows a spread name to its initializer;
+  `no-cors-headers` reads a template's literal parts (semguard 0.10's
+  `ts:template_part`), lifting its documented limit.
 - API: a key listing (`GET /kv?prefix=`) looks at no more than 10,000
   keys per page, deleted and expired ones included, and then ends the
   page with a `next`: a prefix with many deleted keys no longer keeps one

@@ -26,8 +26,9 @@ npm ci                     # install exactly package-lock.json
 npm run check              # the gate; must pass before every commit
 npx vitest run test/retry.test.ts                  # one test file
 npx vitest run test/retry.test.ts -t "overloaded"  # tests whose name matches
-scripts/spock.sh                                   # every spock model
+scripts/spock.sh                                   # specs formatted, then every model
 scripts/spock.sh check specs/transfer.spock --model fixed   # one model
+scripts/spock.sh fmt specs                         # format the specs
 scripts/semguard.sh check  # the security rules and their fixture
 SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
                            # rewrite .semguard/fixture/expected.txt after a rule change
@@ -196,7 +197,9 @@ A justified exception is a comment on the line before:
 an existing spec: a header comment with what it covers, what must hold
 and what it abstracts away; a `model fixed` of the code as it is,
 expected to pass, and models of the bugs it rules out, each with its
-`expect`. Check it with `scripts/spock.sh check specs/<file>.spock`, list
+`expect`. Format it with `scripts/spock.sh fmt specs` (the check fails on
+an unformatted spec), check it with
+`scripts/spock.sh check specs/<file>.spock`, list
 it in docs/architecture.md "How it is verified", and name it in the
 invariant it models in THREAT-MODEL.md.
 

@@ -429,7 +429,7 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/changelog.ts#dumpTablePage~e57",
+        "E": "src/changelog.ts#dumpTablePage~e61",
         "T": "src/changelog.ts#dumpTablePage~t13"
       }
     },
@@ -856,6 +856,13 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
+        "E": "test/backup.test.ts~f4~f9~f0~f0~f2~e1",
+        "T": "test/backup.test.ts~f4~f9~f0~f0~f2~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
         "E": "test/backup.test.ts~f5~f0~e77",
         "T": "test/backup.test.ts~f5~f0~t0"
       }
@@ -1003,36 +1010,57 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/client.test.ts~f5~f2~e31",
+        "E": "test/client.test.ts~f5~f2~e29",
         "T": "test/client.test.ts~f5~f2~t0"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/client.test.ts~f5~f2~e42",
+        "E": "test/client.test.ts~f5~f2~e40",
         "T": "test/client.test.ts~f5~f2~t1"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/client.test.ts~f5~f3~e34",
-        "T": "test/client.test.ts~f5~f3~t2"
+        "E": "test/client.test.ts~f5~f2~e51",
+        "T": "test/client.test.ts~f5~f2~t2"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/client.test.ts~f5~f4~e46",
-        "T": "test/client.test.ts~f5~f4~t0"
+        "E": "test/client.test.ts~f5~f3~e31",
+        "T": "test/client.test.ts~f5~f3~t0"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/client.test.ts~f5~f5~e27",
+        "E": "test/client.test.ts~f5~f3~e42",
+        "T": "test/client.test.ts~f5~f3~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/client.test.ts~f5~f4~e34",
+        "T": "test/client.test.ts~f5~f4~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/client.test.ts~f5~f5~e46",
         "T": "test/client.test.ts~f5~f5~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/client.test.ts~f5~f6~e27",
+        "T": "test/client.test.ts~f5~f6~t0"
       }
     },
     {
@@ -1514,22 +1542,15 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/read-cache.test.ts~f1~f2~e36",
-        "T": "test/read-cache.test.ts~f1~f2~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/read-cache.test.ts~f1~f2~e47",
-        "T": "test/read-cache.test.ts~f1~f2~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "test/repo-config.test.ts~f0~e0",
         "T": "test/repo-config.test.ts~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/repo-config.test.ts~f1~f1~e0",
+        "T": "test/repo-config.test.ts~f1~f1~t0"
       }
     },
     {
@@ -2016,7 +2037,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1168
+        "Aw": 1170
       }
     },
     {
@@ -2028,7 +2049,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1217
+        "Aw": 1219
       }
     },
     {
@@ -2046,7 +2067,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1289
+        "Aw": 1291
       }
     },
     {
@@ -2281,7 +2302,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2674
+        "Aw": 2682
       }
     },
     {
@@ -2299,7 +2320,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2770
+        "Aw": 2786
       }
     },
     {
@@ -2389,7 +2410,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 4896
+        "Aw": 4920
       }
     },
     {
@@ -2493,7 +2514,7 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 465
+        "N": 611
       }
     },
     {
@@ -2709,7 +2730,7 @@
     {
       "rule": "typescript/sort-has-comparator",
       "bindings": {
-        "Call": "test/repo-config.test.ts~f1~f2~e5"
+        "Call": "test/repo-config.test.ts~f1~f3~e5"
       }
     },
     {
