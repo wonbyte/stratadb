@@ -4,10 +4,11 @@
 # Workers runtime), on the Node.js of .nvmrc and on the oldest Node.js that
 # package.json's "engines" allows.
 #
-# Runs on every pull request and on every push to main. This is all GitHub
-# Actions does for stratadb: it builds and tests. Nothing here deploys or
-# talks to Cloudflare, and no workflow holds a secret (docs/deploying.md
-# says how to deploy by hand).
+# Runs on every pull request and on every push to main, and is called by
+# client.yml before it publishes the client to npm. GitHub Actions builds
+# and tests stratadb and publishes the client; nothing deploys or talks to
+# Cloudflare, and no workflow holds a secret (docs/deploying.md says how to
+# deploy by hand).
 
 name: CI
 
@@ -15,6 +16,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 # The job's GITHUB_TOKEN can only read the repository's code.
 permissions:
