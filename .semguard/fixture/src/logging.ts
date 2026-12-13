@@ -14,6 +14,10 @@ export function bad(request: Request, token: string, key: string) {
   log("warn", "rate limited", { from: client });
   console.error(JSON.stringify({ url: request.url }));
 }
+// A header named by a template without substitutions (found in review).
+export function badTemplateHeader(request: Request) {
+  log("warn", "auth", { sent: request.headers.get(`authorization`) });
+}
 export function badPaths(path: string, prefix: string, cursor: string) {
   log("info", "admin request", { path });
   log("info", "list", { prefix, after: cursor });
