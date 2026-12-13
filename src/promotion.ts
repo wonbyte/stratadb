@@ -94,6 +94,21 @@ export const PROMOTION_END_MIGRATION_STATEMENTS: readonly string[] = [
 ];
 
 /**
+ * The latest abandonment round of each promotion a copy reopened
+ * (Shard.reopenPromotion). endPromotion is retried, so a retry whose first
+ * attempt also landed can reach the copy after the reopen: an end of a
+ * round no later than this one is ignored. Not logged, like
+ * `ended_promotions`.
+ */
+export const PROMOTION_REOPEN_MIGRATION_STATEMENTS: readonly string[] = [
+  `CREATE TABLE reopened_promotions (
+     promotion_id TEXT PRIMARY KEY,
+     round INTEGER NOT NULL,
+     reopened_at INTEGER NOT NULL
+   )`,
+];
+
+/**
  * How long an ended promotion's id is remembered: far longer than any
  * call of it can be delayed.
  */
@@ -120,10 +135,53 @@ export function recordEnded(
 /**
  * Forgets that `promotionId` is over here: the Directory abandoned it, but
  * another copy took over first, so the promotion carries on after all
- * (see Shard.reopenPromotion).
+ * (see Shard.reopenPromotion). Remembers `round`, the abandonment called
+ * off, when given (a Directory from before rounds sends none).
  */
-export function forgetEnded(sql: SqlStorage, promotionId: string): void {
+export function forgetEnded(
+  sql: SqlStorage,
+  promotionId: string,
+  round: number | undefined,
+  now: number,
+): void {
   sql.exec("DELETE FROM ended_promotions WHERE promotion_id = ?", promotionId);
+  if (round === undefined) {
+    return;
+  }
+  sql.exec(
+    "DELETE FROM reopened_promotions WHERE reopened_at < ?",
+    now - ENDED_PROMOTION_RETENTION_MS,
+  );
+  sql.exec(
+    `INSERT INTO reopened_promotions (promotion_id, round, reopened_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT (promotion_id) DO UPDATE
+       SET round = MAX(round, excluded.round), reopened_at = excluded.reopened_at`,
+    promotionId,
+    round,
+    now,
+  );
+}
+
+/**
+ * Whether an end of `promotionId` in abandonment round `round` is stale:
+ * a reopen of that round or a later one reached this copy first.
+ */
+export function isStaleEnd(
+  sql: SqlStorage,
+  promotionId: string,
+  round: number | undefined,
+): boolean {
+  if (round === undefined) {
+    return false;
+  }
+  const reopened = sql
+    .exec<{ round: number }>(
+      "SELECT round FROM reopened_promotions WHERE promotion_id = ?",
+      promotionId,
+    )
+    .toArray()[0]?.round;
+  return reopened !== undefined && round <= reopened;
 }
 
 /** Whether `promotionId` is over here. */

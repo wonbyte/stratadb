@@ -256,7 +256,7 @@ and the docs site do not ship in the Worker.
     and a copy takes over only for the promotion in progress for it, only as the restore it was planned from,
     and never once it has been told the promotion is abandoned; if one took over while the promotion was
     being abandoned, the Directory has the others forget the abandonment (`reopenPromotion`) and carries
-    on. Enforced: `src/promotion.ts`,
+    on, and a late retry of that abandonment's end (it carries the abandonment's round) is ignored. Enforced: `src/promotion.ts`,
     `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `reopenPromotion`, `promoteCopy`,
     `src/directory.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
     `specs/promotion.spock`; checked by

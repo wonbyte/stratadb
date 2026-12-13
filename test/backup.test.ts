@@ -206,6 +206,7 @@ describe("change capture", () => {
           // Which promotions this shard went through (see promotion.ts).
           "promotions",
           "ended_promotions",
+          "reopened_promotions",
           // Where an unfinished snapshot stands (see backup.ts).
           "snapshot_progress",
           // R2 objects of large values waiting to be deleted (kv.ts).

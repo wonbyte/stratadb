@@ -149,7 +149,9 @@ import {
   PROMOTION_MIGRATION_STATEMENTS,
   forgetEnded,
   hasEnded,
+  isStaleEnd,
   PROMOTION_END_MIGRATION_STATEMENTS,
+  PROMOTION_REOPEN_MIGRATION_STATEMENTS,
   purgeFencedSlot,
   recordEnded,
   requireNotEnded,
@@ -372,6 +374,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
       ...triggerStatements("lost_legs", LOST_LEGS_COLUMNS),
       ...trackingStatements("lost_legs"),
     ],
+  },
+  {
+    version: 23,
+    name: "rounds of abandoned promotions a copy reopened",
+    statements: PROMOTION_REOPEN_MIGRATION_STATEMENTS,
   },
 ];
 
@@ -1385,30 +1392,40 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /**
    * Copy, when the Directory abandons a promotion: from now on refuse to
-   * take over in it (see promotion.ts ended_promotions).
+   * take over in it (see promotion.ts ended_promotions). `round` is the
+   * Directory's abandonment round (absent from a Directory from before
+   * rounds): an end of a round this copy has seen reopened is a late
+   * retry, and records nothing. Nor does an end reaching a shard that is
+   * no restored copy (one discarded, which forgot what it reopened): it
+   * cannot take over, and once restored again it asks the Directory
+   * first, which refuses while the promotion is being abandoned.
    * @returns whether this copy took over in it already, in which case the
    *   promotion cannot be abandoned and nothing is recorded.
    */
-  endPromotion(promotionId: string): boolean {
+  endPromotion(promotionId: string, round?: number): boolean {
     return this.ctx.storage.transactionSync(() => {
       if (this.hasPromotion(promotionId)) {
         return true;
       }
-      recordEnded(this.sql, promotionId, Date.now());
+      const copy = readBackupState(this.sql).restoredFrom !== null;
+      if (copy && !isStaleEnd(this.sql, promotionId, round)) {
+        recordEnded(this.sql, promotionId, Date.now());
+      }
       return false;
     });
   }
 
   /**
    * Copy, when the Directory calls off abandoning a promotion because
-   * another copy took over first: undo {@link endPromotion}, so that this
-   * copy can take over too. Idempotent; does nothing on a copy that took
-   * over (endPromotion recorded nothing there).
+   * another copy took over first: undo {@link endPromotion} of `round`
+   * and every earlier one, so that this copy can take over too.
+   * Idempotent; does nothing on a copy that took over (endPromotion
+   * recorded nothing there).
    */
-  reopenPromotion(promotionId: string): void {
+  reopenPromotion(promotionId: string, round?: number): void {
     this.ctx.storage.transactionSync(() => {
       if (!this.hasPromotion(promotionId)) {
-        forgetEnded(this.sql, promotionId);
+        forgetEnded(this.sql, promotionId, round, Date.now());
       }
     });
   }

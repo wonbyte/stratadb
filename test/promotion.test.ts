@@ -6,6 +6,7 @@ import {
   type Promotion,
 } from "../src/directory";
 import type { Result } from "../src/errors";
+import type { Shard } from "../src/shard";
 import {
   directory,
   finishRebalance,
@@ -14,7 +15,13 @@ import {
   shardStub,
   status,
 } from "./cluster";
-import { call, callJson, initialOwner, type ErrorBody } from "./helpers";
+import {
+  call,
+  callJson,
+  initialOwner,
+  unique,
+  type ErrorBody,
+} from "./helpers";
 
 function valueOf<T>(result: Result<T>): T {
   if (!result.ok) {
@@ -472,6 +479,53 @@ describe("late and repeated steps of an abandoned promotion", () => {
     await directory().stepMoves();
     expect((await status()).promotion).toBeNull();
     expect((await getKey(KEY)).value).toBe(`${KEY}-again`);
+  });
+
+  it("ignores a late end of an abandonment that was called off", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const promotion = await plan(
+      await copy.backupStatus(),
+      await copy.listSlots(),
+    );
+    const ended = (): Promise<number> =>
+      runInDurableObject(
+        copy,
+        (_instance: Shard, state) =>
+          state.storage.sql
+            .exec<{ n: number }>(
+              "SELECT COUNT(*) AS n FROM ended_promotions WHERE promotion_id = ?",
+              promotion.id,
+            )
+            .one().n,
+      );
+    // Round 1 of abandoning it ends it here; another copy took over, so
+    // the Directory reopens it. A retry of round 1's end that also landed
+    // arrives after that, and changes nothing.
+    expect(await copy.endPromotion(promotion.id, 1)).toBe(false);
+    expect(await ended()).toBe(1);
+    await copy.reopenPromotion(promotion.id, 1);
+    expect(await ended()).toBe(0);
+    expect(await copy.endPromotion(promotion.id, 1)).toBe(false);
+    expect(await ended()).toBe(0);
+    // A later round, or a Directory from before rounds, still ends it.
+    expect(await copy.endPromotion(promotion.id, 2)).toBe(false);
+    expect(await ended()).toBe(1);
+    await copy.reopenPromotion(promotion.id, 2);
+    expect(await copy.endPromotion(promotion.id)).toBe(false);
+    expect(await ended()).toBe(1);
+    // A shard that is no restored copy (one discarded) records nothing: a
+    // late end there would outlive its restore as planned.
+    const empty = shardStub(unique("discarded"));
+    expect(await empty.endPromotion(promotion.id, 1)).toBe(false);
+    const recorded = await runInDurableObject(
+      empty,
+      (_instance: Shard, state) =>
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM ended_promotions")
+          .one().n,
+    );
+    expect(recorded).toBe(0);
   });
 
   it("is abandoned when its copy was restored again from another point", async () => {
