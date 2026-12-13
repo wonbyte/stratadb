@@ -9,6 +9,7 @@ import {
   nextExpirySweep,
   prefixUpperBound,
   readKeys,
+  scanKeys,
   slotsWithExpiredKeys,
   VERSION_RETENTION_MS,
 } from "../src/kv";
@@ -720,5 +721,71 @@ describe("a version written after its own expiry", () => {
         .items[0];
       expect(item?.expiresAt).toBe(t0 + 60_000);
     });
+  });
+});
+
+describe("prefix scans over deleted keys", () => {
+  it("stop after so many keys looked at, and carry on from there", async () => {
+    const shard = await freshShard();
+    const tag = unique("{scan-cap}");
+    const keys = Array.from({ length: 8 }, (_, index) => `${tag}:${index}`);
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      state.storage.transactionSync(() => {
+        commitKeys(
+          sql,
+          {
+            reads: [],
+            writes: keys.map((key) => ({ key, value: "v" })),
+            idempotencyKey: unique("w"),
+            fingerprint: "put",
+          },
+          "transaction_conflict",
+          Date.now(),
+        );
+        // All but the last two deleted.
+        commitKeys(
+          sql,
+          {
+            reads: [],
+            writes: keys.slice(0, 6).map((key) => ({ key, value: null })),
+            idempotencyKey: unique("d"),
+            fingerprint: "delete",
+          },
+          "transaction_conflict",
+          Date.now(),
+        );
+      });
+    });
+    const pages = await runInDurableObject(shard, (_instance, state) => {
+      const found: { items: string[]; next: string | null }[] = [];
+      let after: string | null = null;
+      for (let page = 0; page < 10; page++) {
+        const scanned = scanKeys(
+          state.storage.sql,
+          {
+            prefix: `${tag}:`,
+            after,
+            limit: 100,
+            snapshot: null,
+            withValues: false,
+          },
+          { now: Date.now(), waitForCommits: false },
+          4,
+        );
+        found.push({
+          items: scanned.items.map((item) => item.key),
+          next: scanned.next,
+        });
+        if (scanned.next === null) break;
+        after = scanned.next;
+      }
+      return found;
+    });
+    expect(pages).toEqual([
+      // Four deleted keys looked at: an empty page that goes on.
+      { items: [], next: keys[3] },
+      { items: [keys[6], keys[7]], next: null },
+    ]);
   });
 });

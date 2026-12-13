@@ -26,8 +26,9 @@ npm ci                     # install exactly package-lock.json
 npm run check              # the gate; must pass before every commit
 npx vitest run test/retry.test.ts                  # one test file
 npx vitest run test/retry.test.ts -t "overloaded"  # tests whose name matches
-scripts/spock.sh                                   # every spock model
+scripts/spock.sh                                   # specs formatted, then every model
 scripts/spock.sh check specs/transfer.spock --model fixed   # one model
+scripts/spock.sh fmt specs                         # format the specs
 scripts/semguard.sh check  # the security rules and their fixture
 SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
                            # rewrite .semguard/fixture/expected.txt after a rule change
@@ -129,7 +130,8 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
   time (semguard `header-reads-by-constant`). The data routes reach the
   Durable Objects only through `callOwner` / `callSharedOwner` and
   `coordinatorFor`, never a namespace of their own
-  (`data-routes-reach-objects-via-router`).
+  (`data-routes-reach-objects-via-router`), and call only the data RPCs
+  (`data-routes-call-allowed-rpcs`, which lists them).
 - Keys are well-formed Unicode: `validateKey` refuses a lone surrogate.
 
 And in the code:
@@ -195,7 +197,9 @@ A justified exception is a comment on the line before:
 an existing spec: a header comment with what it covers, what must hold
 and what it abstracts away; a `model fixed` of the code as it is,
 expected to pass, and models of the bugs it rules out, each with its
-`expect`. Check it with `scripts/spock.sh check specs/<file>.spock`, list
+`expect`. Format it with `scripts/spock.sh fmt specs` (the check fails on
+an unformatted spec), check it with
+`scripts/spock.sh check specs/<file>.spock`, list
 it in docs/architecture.md "How it is verified", and name it in the
 invariant it models in THREAT-MODEL.md.
 

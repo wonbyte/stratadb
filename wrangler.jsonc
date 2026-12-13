@@ -15,15 +15,21 @@
   // writes one per request by default, with the request's URL (its path:
   // keys, account ids, prefixes, cursors) and headers, which no log line
   // may carry (THREAT-MODEL.md, G1). Traces are off for the same reason:
-  // their spans record URLs. test/repo-config.test.ts fails if either is
-  // turned back on.
+  // their spans record URLs. Real-time Issues are off too: an issue keeps
+  // the context of the invocation that raised it. Query strings (prefixes,
+  // cursors) are redacted from whatever URL is still recorded.
+  // test/repo-config.test.ts fails if any of these is turned back on.
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
     "logs": {
       "enabled": true,
       "invocation_logs": false
     },
     "traces": {
+      "enabled": false
+    },
+    "issues": {
       "enabled": false
     }
   },

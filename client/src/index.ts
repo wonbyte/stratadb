@@ -277,7 +277,11 @@ export interface ListPage {
   readonly slot: number;
   readonly snapshot: number;
   readonly items: readonly KvItem[];
-  /** Pass as `after` for the next page; null on the last page. */
+  /**
+   * Pass as `after` for the next page; null on the last page. A page can
+   * hold fewer items than `limit`, or none, and still have one (the server
+   * stops after looking at so many deleted keys): page until it is null.
+   */
   readonly next: string | null;
 }
 
@@ -401,7 +405,9 @@ class BodyFailure extends Error {
     readonly status: number,
     override readonly cause: unknown,
   ) {
-    super(cause instanceof Error ? cause.message : String(cause));
+    // Not the cause's message: a platform's can quote the URL (a key),
+    // and a caller's own fetch can say anything.
+    super(`the body broke off (${errorName(cause)})`);
   }
 }
 
@@ -430,8 +436,13 @@ export class Strata {
         "stratadb: the caller has characters a header cannot carry",
       );
     }
+    // A binding carries requests inside Cloudflare, but a `fetch` given
+    // too is what sends them (see #fetch): over the network.
     if (options.url !== undefined) {
-      checkUrl(options.url, options.binding === undefined);
+      checkUrl(
+        options.url,
+        options.binding === undefined || options.fetch !== undefined,
+      );
     }
     this.#options = options;
     this.#origin = (options.url ?? DEFAULT_ORIGIN).replace(/\/+$/, "");
@@ -620,9 +631,7 @@ export class Strata {
       throw new StrataError(
         0,
         "invalid_request",
-        `stratadb: the request cannot be built (${
-          error instanceof Error ? error.name : typeof error
-        })`,
+        `stratadb: the request cannot be built (${errorName(error)})`,
         null,
         null,
       );
@@ -636,7 +645,7 @@ export class Strata {
     if (this.#options.binding !== undefined) {
       return this.#options.binding.fetch(request);
     }
-    return fetch(request);
+    return fetch(request, { redirect: REDIRECT });
   }
 
   /** @internal How long to wait before retry number `attempt` + 1. */
@@ -1317,13 +1326,24 @@ function transportError(error: unknown): StrataError {
   const cause = error instanceof BodyFailure ? error.cause : error;
   const timedOut =
     cause instanceof DOMException && cause.name === "TimeoutError";
+  // Not the cause's message: Deno's quotes the URL (a key), and a
+  // caller's own fetch can say anything. Its name, and fixed text.
   return new StrataError(
     status,
     timedOut ? "timeout" : "network",
-    cause instanceof Error ? cause.message : String(cause),
+    timedOut
+      ? "stratadb: the request timed out"
+      : transient(cause)
+        ? `stratadb: the request failed (${errorName(cause)})`
+        : "stratadb: the Worker has made too many subrequests",
     null,
     null,
   );
+}
+
+/** An error's name (`TypeError`), or what a thrown non-error is. */
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
 }
 
 /**
@@ -1471,6 +1491,7 @@ function decode(bytes: Uint8Array): string {
  * connection, a timed-out attempt) may not.
  */
 function transient(error: unknown): boolean {
+  // semguard: -client-errors-quote-no-input -- tested against a fixed pattern, never quoted
   const message = error instanceof Error ? error.message : String(error);
   return !/too many subrequests/i.test(message);
 }

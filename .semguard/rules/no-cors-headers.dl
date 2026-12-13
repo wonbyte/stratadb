@@ -6,9 +6,11 @@
 % whose answer it reads, with a token the browser holds (THREAT-MODEL.md,
 % G2). No string or template in src/ names such a header, as a value or as
 % an object's property, and none is built by concatenation: a `+` with a
-% string operand that is `Access-` or starts `Control-` is caught too. A
-% template with substitutions shows the rule no text, so one that builds
-% a header name is for review. CONTRIBUTING.md, "Security rules".
+% string operand that is `Access-` or starts `Control-` is caught too, and
+% so is a template with substitutions any of whose literal parts names one
+% or is such a piece (`` `Access-${"Control"}-Allow-Origin` ``,
+% `` `${prefix}Control-Allow-Origin` ``). CONTRIBUTING.md, "Security
+% rules".
 
 found(File, Line, Header) :-
   ts:expr(_, _, string, Header, File, Line),
@@ -29,5 +31,11 @@ found(File, Line, Part) :-
   ts:operand(Plus, _, X),
   ts:expr(X, _, string, Part, _, _),
   matchesRegex(Part, "(?i)^(access-?|-?control-.*)$").
+
+found(File, Line, Part) :-
+  ts:expr(T, _, template, _, File, Line),
+  startsWith(File, "src/"),
+  ts:template_part(T, _, Part, _),
+  matchesRegex(Part, "(?i)(access-control-|^access-?$|^-?control-)").
 
 found(File, Line, Header)

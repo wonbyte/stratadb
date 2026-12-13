@@ -36,6 +36,7 @@ const MAX_T: Int;
 const MAX_STALE: Int;
 
 type Ver = 1..=VERSIONS;
+
 type Time = 0..=MAX_T;
 
 // Whether a confirmed read checks the shard's digest of the cached value.
@@ -113,7 +114,10 @@ impl State {
 
     action tick(self) -> State {
         require self.now < MAX_T;
-        Self { ..self, now: self.now + 1 }
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
     }
 
     action write(self, mine: Bool) -> State {
@@ -129,30 +133,46 @@ impl State {
 
     // Another Worker on the zone writes a value entry of its own.
     action plant(self, v: Ver) -> State {
-        Self { ..self, values: self.values.update(v, Some(Planted)) }
+        Self {
+            ..self,
+            values: self.values.update(v, Some(Planted)),
+        }
     }
 
     // The cache drops an entry (its TTL ran out, or it made room).
     action evict_pointer(self) -> State {
         require self.pointer != None;
-        Self { ..self, pointer: None }
+        Self {
+            ..self,
+            pointer: None,
+        }
     }
 
     action evict_value(self, v: Ver) -> State {
         require self.values[v] != None;
-        Self { ..self, values: self.values.update(v, None) }
+        Self {
+            ..self,
+            values: self.values.update(v, None),
+        }
     }
 
     // A background pointer put lands, or is lost.
     action land(self, p: Pointer) -> State {
         require p in self.pending;
         let stamped = if STAMP_ON_LAND { Pointer { ver: p.ver, at: self.now } } else { p };
-        Self { ..self, pending: self.pending - {p}, pointer: Some(stamped) }
+        Self {
+            ..self,
+            pending: self.pending - {p},
+            pointer: Some(stamped),
+        }
     }
 
     action lose(self, p: Pointer) -> State {
         require p in self.pending;
-        Self { ..self, pending: self.pending - {p} }
+        Self {
+            ..self,
+            pending: self.pending - {p},
+        }
     }
 
     // ---- Reads --------------------------------------------------------------
@@ -161,13 +181,14 @@ impl State {
         Self {
             ..self,
             reading: None,
-            served: Some(Served {
-                mode: mode,
-                ver: v,
-                entry: entry,
-                fresh_enough: self.current_since(v),
-                min: self.last_write,
-            }),
+            served:
+                Some(Served {
+                    mode: mode,
+                    ver: v,
+                    entry: entry,
+                    fresh_enough: self.current_since(v),
+                    min: self.last_write,
+                }),
         }
     }
 
@@ -186,8 +207,14 @@ impl State {
     action look(self) -> State {
         require self.reading == None;
         match self.pointer {
-            None => Self { ..self, reading: Some((1, None)) },
-            Some(p) => Self { ..self, reading: Some((p.ver, self.values[p.ver])) },
+            None => Self {
+                ..self,
+                reading: Some((1, None)),
+            },
+            Some(p) => Self {
+                ..self,
+                reading: Some((p.ver, self.values[p.ver])),
+            },
         }
     }
 
@@ -196,17 +223,26 @@ impl State {
     action ask(self, stored: Bool) -> State {
         require let Some((known, cached)) = self.reading;
         let confirm = Pointer { ver: self.cur, at: self.now };
-        let remembered = Self { ..self, pending: self.pending | {confirm} };
+        let remembered = Self {
+            ..self,
+            pending: self.pending | {confirm},
+        };
         let hit = match cached {
             None => false,
             Some(entry) => known == self.cur && (!DIGEST || entry == Good),
         };
         if hit {
-            let entry = match cached { None => Good, Some(e) => e };
+            let entry = match cached {
+                None => Good,
+                Some(e) => e
+            };
             remembered.serve(Confirmed, known, entry)
         } else {
             let fetched = if stored {
-                Self { ..remembered, values: remembered.values.update(self.cur, Some(Good)) }
+                Self {
+                    ..remembered,
+                    values: remembered.values.update(self.cur, Some(Good)),
+                }
             } else {
                 remembered
             };

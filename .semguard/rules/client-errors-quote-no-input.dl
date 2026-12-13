@@ -2,54 +2,124 @@
 %
 % A request the client cannot build fails in `URL`, `Headers` or
 % `Request`, and their messages quote what they were given: the token
-% (`Bearer ...`), an idempotency key, a URL's password. The client once
-% copied that message into its `StrataError`, which callers log
-% (THREAT-MODEL.md, I12; found in review). So in client/src, a caught
-% error (a `catch` binding) is never read for its `.message` or
-% `.stack`, never turned into text (`String(e)`, `` `${e}` ``,
-% `e.toString()`), and never passed whole (nor as a field of an object, `{ cause: e }`) to a
-% constructor or call but
-% `transient`, `transportError`, `BodyFailure` (which map a transport
-% failure, whose message names no input the client was given), a
+% (`Bearer ...`), an idempotency key, a URL's password. A transport
+% failure can too: Deno's names the URL (a key), and a caller's own
+% `fetch` can say anything. The client once copied such a message into its
+% `StrataError`, which callers log (THREAT-MODEL.md, I12; found in
+% review). So in client/src, a caught error is never read for its
+% `.message` or `.stack` (by name or by a computed member), never turned
+% into text (`String(e)`, `` `${e}` ``, `"..." + e`, `e.toString()`,
+% `[e].join()`), never destructured (`const { message } = e`,
+% `catch ({ message })`), and never passed whole (nor as a field of an
+% object, `{ cause: e }`) to a constructor or call but `transient`,
+% `transportError`, `errorName`, `BodyFailure` (which map a transport
+% failure, or name it by its `name`), a
 % stream's `cancel` or a controller's `abort` (which hand it on as it
-% is), or a `throw`. Name the input that is wrong instead, without its value.
-% CONTRIBUTING.md, "Security rules".
+% is), or a `throw`. A caught error is a `catch` binding, the first
+% parameter of a `.catch(...)` callback (or of `.then(...)`'s second),
+% the parameters of those mappers themselves (so they cannot quote it
+% either), and what is set to one of those: a `const` alias, an `as` cast
+% or `!`, a conditional's branch, a `??` / `||` / `&&`, its `.cause`, or
+% an array holding it. Name the input that is wrong instead, without its
+% value, or a platform error by its `name`. CONTRIBUTING.md, "Security
+% rules".
 
-caught(X, File, Line) :-
-  ts:expr(X, _, name, _, File, Line),
+in_client(X) :- ts:expr(X, _, _, _, File, _), startsWith(File, "client/src/").
+
+% Bindings that hold a caught error.
+err_binding(B) :- ts:binding(B, _, "catch", _, File, _), startsWith(File, "client/src/").
+err_binding(B) :-
+  ts:expr(C, _, call, "catch", File, _),
   startsWith(File, "client/src/"),
+  ts:argument(C, 0, F),
+  ts:param(F, 0, B).
+err_binding(B) :-
+  ts:expr(C, _, call, "then", File, _),
+  startsWith(File, "client/src/"),
+  ts:argument(C, 1, F),
+  ts:param(F, 0, B).
+err_binding(B) :-
+  ts:binding(B, W, "param", _, File, _),
+  startsWith(File, "client/src/"),
+  matchesRegex(W, "#(transient|transportError|errorName|BodyFailure)(\.constructor)?$").
+
+% Expressions that carry one.
+tainted(X) :- in_client(X), ts:expr(X, _, name, _, _, _), ts:names(X, B), err_binding(B).
+tainted(X) :-
+  in_client(X),
+  ts:expr(X, _, name, _, _, _),
   ts:names(X, B),
-  ts:binding(B, _, "catch", _, _, _).
+  ts:binding(B, _, "const", _, _, _),
+  ts:binding_init(B, I),
+  tainted(I).
+tainted(X) :- ts:expr(X, _, as, _, _, _), ts:operand(X, 0, Y), tainted(Y).
+tainted(X) :- ts:expr(X, _, conditional, _, _, _), ts:operand(X, I, Y), I > 0, tainted(Y).
+tainted(X) :- ts:expr(X, _, logical, _, _, _), ts:operand(X, _, Y), tainted(Y).
+tainted(X) :- ts:expr(X, _, member, "cause", _, _), ts:operand(X, 0, Y), tainted(Y).
+tainted(X) :-
+  ts:expr(X, _, array, _, _, _),
+  ts:expr_node(X, XN),
+  ts:parent(YN, XN),
+  ts:expr_node(Y, YN),
+  tainted(Y).
+tainted(X) :-
+  ts:expr(X, _, array, _, _, _),
+  ts:expr_node(X, XN),
+  ts:parent(SN, XN),
+  ts:node(SN, "SpreadElement", _, _, _),
+  ts:parent(YN, SN),
+  ts:expr_node(Y, YN),
+  tainted(Y).
 
 found(File, Line, Member) :-
-  caught(X, File, Line),
-  ts:expr(M, _, member, Member, _, _),
-  matchesRegex(Member, "^(message|stack|toString)$"),
+  tainted(X),
+  ts:expr(M, _, member, Member, File, Line),
+  matchesRegex(Member, "^(message|stack|toString|toLocaleString|join|)$"),
   ts:operand(M, 0, X).
 found(File, Line, "String") :-
-  caught(X, File, Line),
-  ts:expr(C, _, call, "String", _, _),
+  tainted(X),
+  ts:expr(C, _, call, "String", File, Line),
   ts:argument(C, 0, X).
 found(File, Line, "template") :-
-  caught(X, File, Line),
-  ts:expr(T, _, template, _, _, _),
+  tainted(X),
+  ts:expr(T, _, template, _, File, Line),
   ts:operand(T, _, X).
+found(File, Line, "+") :-
+  tainted(X),
+  ts:expr(T, _, binary, "+", File, Line),
+  ts:operand(T, _, X).
+% Destructured: `const { message } = error`, `catch ({ message })`.
+found(File, Line, "destructured") :-
+  ts:destructures(B, I),
+  tainted(I),
+  ts:binding(B, _, _, _, File, Line).
+found(File, Line, "destructured catch") :-
+  ts:statement(S, _, "try", File, _),
+  startsWith(File, "client/src/"),
+  ts:statement_node(S, N),
+  ts:parent(CC, N),
+  ts:node(CC, "CatchClause", _, _, _),
+  ts:parent(CP, CC),
+  ts:node(CP, "CatchParameter", Line, _, _),
+  ts:parent(P, CP),
+  ts:node(P, Kind, _, _, _),
+  matchesRegex(Kind, "Pattern$").
 % Handed whole to anything but the transport's own mapping.
 mapper(C) :-
   ts:expr(C, _, Kind, Callee, _, _),
   matchesRegex(Kind, "^(call|new)$"),
-  matchesRegex(Callee, "^(transient|transportError|BodyFailure|cancel|abort)$").
+  matchesRegex(Callee, "^(transient|transportError|errorName|BodyFailure|cancel|abort)$").
 found(File, Line, Callee) :-
-  caught(X, File, Line),
-  ts:expr(C, _, Kind, Callee, _, _),
+  tainted(X),
+  ts:expr(C, _, Kind, Callee, File, Line),
   matchesRegex(Kind, "^(call|new)$"),
   ts:argument(C, _, X),
   !mapper(C).
 % Or as a field of an object handed to one (`{ cause: error }`).
 found(File, Line, Callee) :-
-  caught(X, File, Line),
+  tainted(X),
   ts:property(O, _, X),
-  ts:expr(C, _, Kind, Callee, _, _),
+  ts:expr(C, _, Kind, Callee, File, Line),
   matchesRegex(Kind, "^(call|new)$"),
   ts:argument(C, _, O),
   !mapper(C).

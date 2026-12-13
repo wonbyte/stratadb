@@ -153,20 +153,11 @@ function cacheable(body: string, ttlSeconds: number): Response {
 }
 
 /**
- * A Cache API read that failed, by the platform error's name alone: the
- * Cache API's messages quote the entry's URL, which holds a key, and the
- * request's failure is logged with its message [G1].
+ * `store.match`, with a failure counted as a miss: the shard is still
+ * asked, so a Cache API outage costs latency, not the read. Logged by the
+ * platform error's name alone: the Cache API's messages quote the entry's
+ * URL, which holds a key [G1].
  */
-export class CacheReadError extends Error {
-  override readonly name = "CacheReadError";
-  constructor(cause: unknown) {
-    super(
-      `cache read failed: ${cause instanceof Error ? cause.name : typeof cause}`,
-    );
-  }
-}
-
-/** `store.match`, failing with a {@link CacheReadError}. */
 async function matchEntry(
   deps: ReadDeps,
   url: string,
@@ -174,7 +165,8 @@ async function matchEntry(
   try {
     return await deps.store.match(url);
   } catch (error) {
-    throw new CacheReadError(error);
+    log("warn", "cache read failed; treated as a miss", errorNameFields(error));
+    return undefined;
   }
 }
 
@@ -217,8 +209,15 @@ async function readValue(
   }
   // Not response.text(): that drops a leading byte-order mark, which is
   // part of the stored value.
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await response.arrayBuffer();
+  } catch (error) {
+    log("warn", "cache read failed; treated as a miss", errorNameFields(error));
+    return null;
+  }
   return new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(
-    await response.arrayBuffer(),
+    bytes,
   );
 }
 

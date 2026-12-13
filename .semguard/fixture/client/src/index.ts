@@ -56,7 +56,9 @@ export async function badBodyStreams(response: Response) {
   }
   const piped = response.body!.pipeThrough(new TextDecoderStream());
   const text = await Response.prototype.text.call(response);
-  const fetched = await fetch("https://example.invalid/");
+  const fetched = await fetch("https://example.invalid/", {
+    redirect: "manual",
+  });
   const stream = fetched.body;
   return [piped, text, stream];
 }
@@ -78,6 +80,7 @@ export async function badBodyIndirect(r: Response, m: string) {
 // For .semguard/rules/client-errors-quote-no-input.dl: a caught error's
 // message (which quotes the token, a key) copied into the client's error.
 declare function transportError(error: unknown): Error;
+declare function errorName(error: unknown): string;
 export function badQuoted(token: string) {
   try {
     new Headers({ authorization: `Bearer ${token}` });
@@ -87,6 +90,34 @@ export function badQuoted(token: string) {
     return [reason, text, new Error("cannot build", { cause: error })];
   }
   return [];
+}
+// Ways around it (found in review): an alias, a cast or `!`, a `+`, a
+// computed member, an array joined, a destructured binding, a `.catch`
+// callback's parameter, and a mapper quoting what it was handed.
+export async function badQuotedIndirect(token: string, done: Promise<void>) {
+  try {
+    new Headers({ authorization: `Bearer ${token}` });
+  } catch (error) {
+    const alias = error;
+    const cast = (alias as Error)!.stack;
+    const plus = "cannot build: " + error;
+    const computed = (error as Record<string, unknown>)["message"];
+    const joined = [error].join();
+    const { message } = error as Error;
+    return [cast, plus, computed, joined, message];
+  }
+  try {
+    new Headers({ authorization: `Bearer ${token}` });
+  } catch ({ message }) {
+    return [message];
+  }
+  await done.catch((failure: unknown) => {
+    throw new Error(`failed: ${failure}`);
+  });
+  return [];
+}
+export function transient(error: unknown): string {
+  return error instanceof Error ? error.message : "";
 }
 export function goodQuoted(token: string) {
   try {
@@ -98,6 +129,11 @@ export function goodQuoted(token: string) {
   try {
     new Headers({ authorization: `Bearer ${token}` });
   } catch (error) {
+    return [new Error(`the token cannot be sent (${errorName(error)})`)];
+  }
+  try {
+    new Headers({ authorization: `Bearer ${token}` });
+  } catch (error) {
     throw transportError(error);
   }
   return [];
@@ -105,15 +141,32 @@ export function goodQuoted(token: string) {
 
 // For .semguard/rules/client-requests-no-redirect.dl: a request that
 // would follow a redirect, with the token, wherever it pointed.
+const REDIRECT = "manual";
 export async function badRedirects(url: string, headers: Headers) {
   const init = { method: "GET", headers };
-  await fetch(new Request(url, init));
-  await fetch(new Request(url, { ...init }));
-  await fetch(new Request(url));
-  await fetch(url, { headers, redirect: "manual" });
+  await fetch(new Request(url, init), { redirect: "manual" });
+  await fetch(new Request(url, { ...init }), { redirect: "manual" });
+  await fetch(new Request(url), { redirect: "manual" });
+  await fetch(url);
+}
+// Ways around it (found in review): another mode, a spread after the
+// mode (which overrides it), fetch without an init, Request or fetch
+// taken as a value or off the global object.
+export async function badRedirectsIndirect(url: string, other: RequestInit) {
+  const follow = { redirect: "follow" as const };
+  await fetch(url, { ...follow });
+  await fetch(url, { redirect: "manual", ...other });
+  await fetch(new Request(url, { redirect: REDIRECT }));
+  const R = Request;
+  const f = fetch;
+  await globalThis.fetch(url, { redirect: "manual" });
+  return [R, f];
 }
 export async function goodRedirects(url: string, headers: Headers) {
   const init: RequestInit = { method: "GET", headers, redirect: "manual" };
-  await fetch(new Request(url, { ...init, signal: null }));
-  await fetch(new Request(url, { method: "GET", redirect: "manual" }));
+  const request = new Request(url, { ...init, signal: null });
+  await fetch(request, { redirect: REDIRECT });
+  await fetch(new Request(url, { method: "GET", redirect: "manual" }), {
+    ...init,
+  });
 }

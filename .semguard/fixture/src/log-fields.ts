@@ -1,11 +1,11 @@
 // Examples for .semguard/rules/log-fields-flat.dl: a function named
 // bad... is caught, one named good... is not.
 
-import { log, logRef } from "./log";
+import { errorFields, errorNameFields, log, logRef } from "./log";
 import * as L from "./log";
+import { log as emit } from "./log";
 
-declare function errorFields(error: unknown): object;
-declare function errorNameFields(error: unknown): object;
+const SAFE_LABEL = "label";
 
 interface Move {
   slot: number;
@@ -129,12 +129,52 @@ export function goodFields(
     found: count > 0,
     outcome: count > 0 ? "some" : "none",
   });
-  log("warn", "failed", { requestId: "r", ...errorFields(error) });
-  log("warn", "failed", errorFields(error));
+  try {
+    log("info", "x");
+  } catch (caughtError) {
+    log("warn", "failed", { requestId: "r", ...errorFields(caughtError) });
+  }
+  void Promise.reject(error).catch((failure: unknown) =>
+    log("warn", "failed", errorFields(failure)),
+  );
 }
 export function goodException(report: { rows: number; lsn: number }) {
   log("info", "restored", {
     // semguard: -log-fields-flat -- a report of counts, as src/shard.ts logs one
     ...report,
+  });
+}
+
+interface TxnRecord {
+  state: TxnState;
+  requestId: string;
+  transfer: { fromAccount: string; transferId: string };
+}
+// Ways around it (found in review): log renamed on import, a record's
+// member that is not one of its identifiers, an UPPER_CASE name that is
+// not a module's literal, a flat type over `any`, a `let`, errorFields of
+// a parameter that was never caught.
+export function badBypasses(
+  v: string,
+  record: TxnRecord,
+  text: string,
+  error: unknown,
+) {
+  emit("info", "x", { data: v });
+  log("info", "x", { outcome: record.transfer });
+  const LOCAL_DATA = v;
+  log("info", "x", { data: LOCAL_DATA });
+  const parsed: number = JSON.parse(text);
+  log("info", "x", { parsed });
+  let later: number = 1;
+  later = parsed;
+  log("info", "x", { later });
+  log("warn", "x", errorFields(error));
+}
+export function goodBypasses(record: TxnRecord) {
+  log("info", "x", {
+    state: record.state,
+    requestId: record.requestId,
+    label: SAFE_LABEL,
   });
 }

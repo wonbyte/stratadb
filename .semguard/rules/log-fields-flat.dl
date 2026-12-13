@@ -11,41 +11,48 @@
 % or `errorNameFields(...)` (an error's name alone),
 % and in that literal:
 % - the only spread is `...errorFields(...)`;
-% - every field's value is a literal, an UPPER_CASE constant, a
+% - every field's value is a literal, an UPPER_CASE constant (a `const`
+%   of its module set to a literal, or one imported from src/), a
 %   `logRef(...)` / `logRefs(...)` call, a number or a boolean by its
 %   shape (a `.length` or `.size`, arithmetic other than `+`, a comparison,
 %   `!`, a name of a flat type)
-%   (a name declared `number`, `boolean`, a string literal type or a union
-%   of those, or one of the service's state types, but not one set by an
-%   `as` cast), or a conditional or `??` / `||` / `&&` of those;
+%   (a parameter or `const`, never a `let`, declared `number`, `boolean`,
+%   a string literal type or a union of those, or one of the service's
+%   state types, but not one set by an `as` cast or to an `any`:
+%   `JSON.parse(...)`, a `.json()`), or a conditional or `??` / `||` /
+%   `&&` of those;
 % - or the field has one of a short list of names whose values are, in
 %   this code, identifiers the service makes or counts: the request and
 %   trace ids, shard, copy and client names, the route, method and status,
 %   slots, states and decisions, attempts, versions, fences and move and
 %   promotion ids. A name on the list vouches only for a value that is
-%   flat, a member (never `.error`, `.cause`, `.message`, `.reason` or
-%   `.stack`) of a name declared one of the service's own record types
-%   (a slot `Move`, a `Promotion`, a transaction record, a request's
-%   context...), the shard's own name (`ctx.id.name`), a domain error's
-%   `.code`, a `const` set to one of those, or a string named as the field
-%   (`requestId`, `{ method }`), not destructured. `id`, `from`, `to` and
-%   `source`, which name anything, are not on it: a move's are logged as
-%   `moveId`, `fromShard`, `toShard`, a promotion's source as
+%   flat, a member of a name declared one of the service's own record
+%   types (a slot `Move`, a `Promotion`, a transaction record, a request's
+%   context...) that is on that record's list of identifiers (`safe_member`
+%   below: a move's `slot`, `state`, `fence`..., never a transaction
+%   record's `transfer`), the shard's own name (`ctx.id.name`), a domain
+%   error's `.code`, a `const` set to one of those, or a string named as
+%   the field (`requestId`, `{ method }`), not destructured. `id`, `from`,
+%   `to` and `source`, which name anything, are not on it: a move's are
+%   logged as `moveId`, `fromShard`, `toShard`, a promotion's source as
 %   `sourceShard`.
 % The message (the second argument) is a string literal or a template
 % whose substitutions are flat; `errorFields(...)` and
-% `errorNameFields(...)` take a caught error (a `catch` binding, a
-% parameter named `error`, `e` or `err`, or its `.cause`); no argument is
-% spread (`log(...args)`); and `log` is only ever called by its name:
-% taken as a value (aliased, `.call`, `Reflect.apply`, a namespace import's
-% `L.log`) the calls above would not see it.
+% `errorNameFields(...)` take a caught error (a `catch` binding, the
+% first parameter of a `.catch(...)` callback, or its `.cause`); no
+% argument is spread (`log(...args)`); and `log` is only ever called by
+% its name: taken as a value (aliased, `.call`, `Reflect.apply`, a
+% namespace import's `L.log`) the calls above would not see it. Calls are
+% found by what they name, and src/log.ts's functions are never imported
+% under another name (`log as emit`), through a re-export or as a
+% namespace.
 % Anything else (an object logged whole or spread, a renamed key, a
 % `String(error)`) needs an exception that says what it holds:
 % `// semguard: -log-fields-flat -- <reason>`. CONTRIBUTING.md, "Security
 % rules".
 
 log_call(Call, File, Line) :-
-  ts:expr(Call, _, call, log, File, Line),
+  ts:expr(Call, _, call, _, File, Line),
   startsWith(File, "src/"),
   ts:operand(Call, 0, Callee),
   ts:names(Callee, "src/log.ts#log").
@@ -53,8 +60,10 @@ log_call(Call, File, Line) :-
 fields_of(Call, A) :- log_call(Call, _, _), ts:argument(Call, 2, A).
 
 error_fields(X) :-
-  ts:expr(X, _, call, Callee, _, _),
-  matchesRegex(Callee, "^(errorFields|errorNameFields)$").
+  ts:expr(X, _, call, _, _, _),
+  ts:operand(X, 0, Callee),
+  ts:names(Callee, D),
+  matchesRegex(D, "^src/log\.ts#(errorFields|errorNameFields)$").
 
 % The fields are a literal or errorFields(...).
 found(File, Line, "fields not an object literal") :-
@@ -85,6 +94,22 @@ found(File, Line, "arguments spread into log") :-
 found(File, Line, "log not called directly") :-
   ref(_, "src/log.ts#log", "value", File, Line),
   startsWith(File, "src/").
+% src/log.ts's functions imported under another name (`log as emit`),
+% from anywhere but src/log.ts (a re-export), or as a namespace: every
+% rule that reads log lines finds them by these names.
+found(File, Line, "log function renamed on import") :-
+  ts:import(File, Local, From, Imported, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Imported, "^(log|errorFields|errorNameFields|logRef|logRefs)$"),
+  Local != Imported.
+found(File, Line, "log function renamed on import") :-
+  ts:import(File, Local, From, Imported, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Local, "^(log|errorFields|errorNameFields|logRef|logRefs)$"),
+  From != "src/log.ts".
+found(File, Line, "src/log.ts imported as a namespace") :-
+  ts:import(File, _, "src/log.ts", "*", Line),
+  startsWith(File, "src/").
 
 % errorFields(...) of what is not a caught error: a string, a new Error
 % with a message built from data.
@@ -93,10 +118,11 @@ caught(X) :-
   ts:names(X, B),
   ts:binding(B, _, "catch", _, _, _).
 caught(X) :-
-  ts:expr(X, _, name, N, _, _),
-  matchesRegex(N, "^(error|e|err)$"),
+  ts:expr(X, _, name, _, _, _),
   ts:names(X, B),
-  ts:binding(B, _, "param", _, _, _).
+  ts:expr(C, _, call, "catch", _, _),
+  ts:argument(C, 0, F),
+  ts:param(F, 0, B).
 caught(X) :- ts:expr(X, _, member, "cause", _, _), ts:operand(X, 0, Y), caught(Y).
 found(File, Line, "errorFields of what is not a caught error") :-
   error_fields(X),
@@ -137,19 +163,69 @@ cast_init(B) :- ts:binding_init(B, I), ts:expr(I, _, as, _, _, _).
 literal(V) :-
   ts:expr(V, _, Kind, _, _, _),
   matchesRegex(Kind, "^(string|number|boolean|null|undefined|bigint)$").
-literal(V) :- ts:expr(V, _, name, N, _, _), matchesRegex(N, "^([A-Z][A-Z0-9_]*|undefined)$").
-literal(V) :- ts:expr(V, _, call, Callee, _, _), matchesRegex(Callee, "^logRefs?$").
+literal(V) :- ts:expr(V, _, name, "undefined", _, _).
+% An UPPER_CASE name: a module's own `const` set to a literal.
+literal_kind(I) :-
+  ts:expr(I, _, Kind, _, _, _),
+  matchesRegex(Kind, "^(string|number|boolean|null|bigint)$").
+literal(V) :-
+  ts:expr(V, _, name, N, _, _),
+  matchesRegex(N, "^[A-Z][A-Z0-9_]*$"),
+  ts:names(V, B),
+  ts:binding(B, W, "const", _, W, _),
+  ts:binding_init(B, I),
+  literal_kind(I).
+% Or one imported from another module of src/, whose declaration a rule
+% cannot see from here (syntax is joined within one file).
+literal(V) :-
+  ts:expr(V, _, name, N, File, _),
+  matchesRegex(N, "^[A-Z][A-Z0-9_]*$"),
+  ts:import(File, N, From, _, _),
+  startsWith(From, "src/").
+literal(V) :-
+  ts:expr(V, _, call, _, _, _),
+  ts:operand(V, 0, Callee),
+  ts:names(Callee, D),
+  matchesRegex(D, "^src/log\.ts#logRefs?$").
 literal(V) :- ts:expr(V, _, member, N, _, _), matchesRegex(N, "^(length|size)$").
 literal(V) :-
   ts:expr(V, _, binary, Op, _, _),
   matchesRegex(Op, "^(-|\*|/|%|===|!==|==|!=|<|<=|>|>=|instanceof|in)$").
 literal(V) :- ts:expr(V, _, unary, Op, _, _), matchesRegex(Op, "^(!|-|typeof)$").
+% A name declared a flat type: a parameter, or a `const` (never a `let`,
+% which can be set to anything later). The type checker holds a typed
+% initializer to the declared type, but not one of type `any`, which
+% passes as anything: `JSON.parse(...)`, a body's `.json()`, a name
+% declared `any`, or a conditional or logical of one
+% (`const n: number = JSON.parse(text)` is whatever the text says).
+any_source(I) :-
+  ts:expr(I, _, call, "parse", _, _),
+  ts:operand(I, 0, M),
+  ts:operand(M, 0, J),
+  ts:expr(J, _, name, "JSON", _, _).
+any_source(I) :- ts:expr(I, _, call, "json", _, _).
+any_source(I) :-
+  ts:expr(I, _, name, _, _, _),
+  ts:names(I, B),
+  ts:binding_type(B, T),
+  ts:type(T, "any", _, _, _).
+any_source(I) :-
+  ts:expr(I, _, Kind, _, _, _),
+  matchesRegex(Kind, "^(await|conditional|logical)$"),
+  ts:operand(I, _, X),
+  any_source(X).
+flat_init(B) :- ts:binding(B, _, "param", _, _, _).
+flat_init(B) :-
+  ts:binding(B, _, "const", _, _, _),
+  !any_init(B).
+any_init(B) :- ts:binding_init(B, I), any_source(I).
 literal(V) :-
   ts:expr(V, _, name, _, _, _),
   ts:names(V, B),
   ts:binding_type(B, T),
   flat_type(T),
-  !cast_init(B).
+  !cast_init(B),
+  flat_init(B).
 
 % A conditional (its branches, not its test) or a logical of what is not
 % flat is not flat. No negation of a recursive relation: what is not flat
@@ -178,17 +254,38 @@ sourced(V) :-
   sourced(A),
   ts:operand(V, 1, C),
   sourced(C).
-service_record(R) :-
+service_record(R, N) :-
   ts:expr(R, _, name, _, _, _),
   ts:names(R, B),
   ts:binding_type(B, T),
-  ts:type(T, "reference", N, _, _),
-  matchesRegex(N, "^(Move|Promotion|PromotionPlan|PreparedPart|KvPartRef|TxnRecord|KvTxnRecord|RequestContext|Trace|TableRow|ClusterRestoreReport)$").
+  ts:type(T, "reference", N, _, _).
+% Each record's members that hold the service's own identifiers, states or
+% counts (never a transfer, a key, a cursor or a client's scope).
+safe_member("Move", "id"). safe_member("Move", "slot").
+safe_member("Move", "state"). safe_member("Move", "fence").
+safe_member("Move", "commitVersion"). safe_member("Move", "from").
+safe_member("Move", "to").
+safe_member("Promotion", "id"). safe_member("Promotion", "copy").
+safe_member("Promotion", "source"). safe_member("Promotion", "version").
+safe_member("Promotion", "state").
+safe_member("PromotionPlan", "promotionId").
+safe_member("PreparedPart", "slot"). safe_member("PreparedPart", "attempt").
+safe_member("KvPartRef", "slot"). safe_member("KvPartRef", "attempt").
+safe_member("TxnRecord", "requestId"). safe_member("TxnRecord", "state").
+safe_member("TxnRecord", "attempt").
+safe_member("KvTxnRecord", "requestId"). safe_member("KvTxnRecord", "state").
+safe_member("KvTxnRecord", "attempt").
+safe_member("RequestContext", "requestId"). safe_member("RequestContext", "client").
+safe_member("Trace", "traceId"). safe_member("Trace", "spanId").
+safe_member("TableRow", "table").
+safe_member("ClusterRestoreReport", "suffix"). safe_member("ClusterRestoreReport", "time").
+safe_member("ClusterRestoreReport", "consistent").
+safe_member("ClusterRestoreReport", "exactBalanceSum").
 sourced(V) :-
   ts:expr(V, _, member, P, _, _),
-  notMatchesRegex(P, "^(error|cause|message|reason|stack)$"),
   ts:operand(V, 0, R),
-  service_record(R).
+  service_record(R, N),
+  safe_member(N, P).
 % `this.ctx.id.name` (or a context's `ctx.id.name`): the shard's own name.
 sourced(V) :-
   ts:expr(V, _, member, "name", _, _),

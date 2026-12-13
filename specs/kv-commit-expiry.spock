@@ -426,7 +426,7 @@ model finishes {
     ..fixed;
     const ATTEMPTS = 1;
     properties = [State::commits_end];
-    fairness = [weakly_fair(|s: State| s.step())];
+    fairness = [weakly_fair(fn(s: State) { s.step() })];
 }
 
 // An expired record still counted until collected. Both parts commit and
@@ -521,7 +521,16 @@ struct Rw {
 impl Rw {
     action init() -> Rw {
         Rw {
-            side: {s -> Side { applied: false, record: false, part: None, adopted: None, done: {} } for s: Slot},
+            side:
+                {
+                    s -> Side {
+                        applied: false,
+                        record: false,
+                        part: None,
+                        adopted: None,
+                        done: {},
+                    } for s: Slot
+                },
             rec: None,
             last: 0,
             votes: {s -> None for s: Slot},
@@ -547,8 +556,17 @@ impl Rw {
         match self.rec {
             Some(r) => Self {
                 ..self,
-                rec: Some(Rec { ..r, phase: p }),
-                aborted: if LATE_ABORT && p == RAborting { self.aborted | {r.attempt} } else { self.aborted },
+                rec:
+                    Some(Rec {
+                        ..r,
+                        phase: p,
+                    }),
+                aborted:
+                    if LATE_ABORT && p == RAborting {
+                        self.aborted | {r.attempt}
+                    } else {
+                        self.aborted
+                    },
             },
             None => self,
         }
@@ -560,7 +578,17 @@ impl Rw {
         let d = self.side[s];
         Self {
             ..self,
-            side: self.side.update(s, Side { applied: true, record: true, part: None, adopted: None, done: d.done | {a} }),
+            side:
+                self.side.update(
+                    s,
+                    Side {
+                        applied: true,
+                        record: true,
+                        part: None,
+                        adopted: None,
+                        done: d.done | {a},
+                    }
+                ),
             again: self.again || a in d.done,
         }
     }
@@ -568,7 +596,15 @@ impl Rw {
     fn drop_part(self, s: Slot) -> Rw {
         Self {
             ..self,
-            side: self.side.update(s, Side { ..self.side[s], part: None, adopted: None }),
+            side:
+                self.side.update(
+                    s,
+                    Side {
+                        ..self.side[s],
+                        part: None,
+                        adopted: None,
+                    }
+                ),
         }
     }
 
@@ -584,7 +620,15 @@ impl Rw {
                 let back = if RESTORED_INQUIRY { Some(b) } else { None };
                 Self {
                     ..self,
-                    side: self.side.update(s, Side { ..d, part: Some(b), adopted: back }),
+                    side:
+                        self.side.update(
+                            s,
+                            Side {
+                                ..d,
+                                part: Some(b),
+                                adopted: back,
+                            }
+                        ),
                 }
             } else if !inquiry {
                 self
@@ -626,10 +670,16 @@ impl Rw {
         require r.phase == RPreparing;
         let d = self.side[s];
         if d.record {
-            Self { ..self, votes: self.votes.update(s, Some(RApplied)) }
+            Self {
+                ..self,
+                votes: self.votes.update(s, Some(RApplied)),
+            }
         } else if refuse {
             require d.part != Some(r.attempt);
-            Self { ..self, votes: self.votes.update(s, Some(RNo)) }
+            Self {
+                ..self,
+                votes: self.votes.update(s, Some(RNo)),
+            }
         } else {
             require match d.part {
                 Some(a) => a <= r.attempt,
@@ -650,7 +700,15 @@ impl Rw {
             };
             Self {
                 ..self,
-                side: self.side.update(s, Side { ..d, part: Some(r.attempt), adopted }),
+                side:
+                    self.side.update(
+                        s,
+                        Side {
+                            ..d,
+                            part: Some(r.attempt),
+                            adopted,
+                        }
+                    ),
                 votes: self.votes.update(s, Some(RYes)),
             }
         }
@@ -661,9 +719,13 @@ impl Rw {
         require all s: Slot {
             self.votes[s] != None
         };
-        if exists s: Slot { self.votes[s] == Some(RNo) } {
+        if exists s: Slot {
+            self.votes[s] == Some(RNo)
+        } {
             self.set_phase(RAborting)
-        } else if all s: Slot { self.votes[s] == Some(RApplied) } {
+        } else if all s: Slot {
+            self.votes[s] == Some(RApplied)
+        } {
             self.set_phase(RCommitted)
         } else {
             self.set_phase(RCommitting)
@@ -693,7 +755,10 @@ impl Rw {
                 None => self,
             }
         };
-        Self { ..t, acks: t.acks | {s} }
+        Self {
+            ..t,
+            acks: t.acks | {s},
+        }
     }
 
     // abortKvPart: a part this attempt adopted goes back to the attempt it
@@ -702,7 +767,10 @@ impl Rw {
         require let Some(r) = self.rec;
         require r.phase == RAborting;
         let t = if self.side[s].part == Some(r.attempt) { self.abort_part(s, false) } else { self };
-        Self { ..t, acks: t.acks | {s} }
+        Self {
+            ..t,
+            acks: t.acks | {s},
+        }
     }
 
     // An abort of attempt `a` arrives late at slot s (abortKvPart): a copy
@@ -729,7 +797,11 @@ impl Rw {
 
     // The coordinator loses its run's memory; the alarm starts over.
     action crash(self) -> Rw {
-        Self { ..self, votes: {s -> None for s: Slot}, acks: {} }
+        Self {
+            ..self,
+            votes: {s -> None for s: Slot},
+            acks: {},
+        }
     }
 
     // The record is purged a day after it finished; with TOMBSTONE a
@@ -748,8 +820,21 @@ impl Rw {
     // LATE_PREPARE, once the attempts applied there have aged.
     action expire(self, s: Slot) -> Rw {
         require self.side[s].record;
-        require !LATE_PREPARE || all a in self.side[s].done { a <= self.aged };
-        Self { ..self, side: self.side.update(s, Side { ..self.side[s], record: false }) }
+        require !LATE_PREPARE
+        || all a in self.side[s].done {
+            a <= self.aged
+        };
+        Self {
+            ..self,
+            side:
+                self.side.update(
+                    s,
+                    Side {
+                        ..self.side[s],
+                        record: false,
+                    }
+                ),
+        }
     }
 
     // What kv_committed says of a part of attempt `a`: one of the
@@ -765,9 +850,15 @@ impl Rw {
     action check(self, s: Slot) -> Rw {
         require let Some(a) = self.side[s].part;
         match self.rec {
-            None => if self.remembered(a) { self.apply_part(s, a) } else { self.abort_part(s, true) },
+            None => if self.remembered(a) {
+                self.apply_part(s, a)
+            } else {
+                self.abort_part(s, true)
+            },
             Some(r) => {
-                let going = r.phase == RPreparing || r.phase == RCommitting || r.phase == RCommitted;
+                let going = r.phase == RPreparing
+                || r.phase == RCommitting
+                || r.phase == RCommitted;
                 if a == r.attempt || (OLDER_PART && a < r.attempt && going) {
                     if r.phase == RPreparing {
                         self
@@ -794,7 +885,10 @@ impl Rw {
             Some(r) => !(r.attempt == n && r.phase == RPreparing),
             None => true,
         };
-        Self { ..self, aged: n }
+        Self {
+            ..self,
+            aged: n,
+        }
     }
 
     // A prepare of attempt `a` arrives late, its run long gone: what
@@ -812,11 +906,33 @@ impl Rw {
                         Some(b) => Some(b),
                         None => Some(p),
                     };
-                    Self { ..self, side: self.side.update(s, Side { ..d, part: Some(a), adopted }) }
+                    Self {
+                        ..self,
+                        side:
+                            self.side.update(
+                                s,
+                                Side {
+                                    ..d,
+                                    part: Some(a),
+                                    adopted,
+                                }
+                            ),
+                    }
                 } else {
                     self
                 },
-                None => Self { ..self, side: self.side.update(s, Side { ..d, part: Some(a), adopted: None }) },
+                None => Self {
+                    ..self,
+                    side:
+                        self.side.update(
+                            s,
+                            Side {
+                                ..d,
+                                part: Some(a),
+                                adopted: None,
+                            }
+                        ),
+                },
             }
         }
     }
@@ -840,7 +956,10 @@ impl Rw {
 
     action save(self, s: Slot) -> Rw {
         require !self.rewound;
-        Self { ..self, saved: self.saved.update(s, Some(self.side[s])) }
+        Self {
+            ..self,
+            saved: self.saved.update(s, Some(self.side[s])),
+        }
     }
 
     // A copy restored to that point is promoted: with RESTORED_INQUIRY it
@@ -849,7 +968,14 @@ impl Rw {
         require !self.rewound;
         require let Some(d) = self.saved[s];
         let marked = match (d.part, d.adopted) {
-            (Some(a), None) => if RESTORED_INQUIRY { Side { ..d, adopted: Some(a) } } else { d },
+            (Some(a), None) => if RESTORED_INQUIRY {
+                Side {
+                    ..d,
+                    adopted: Some(a),
+                }
+            } else {
+                d
+            },
             _ => d,
         };
         Self {
@@ -879,13 +1005,17 @@ impl Rw {
                 self.check(s),
                 self.reuse_prepare(s),
                 self.save(s),
-                self.rewind(s)
+                self.rewind(s),
             },
         }
     }
 
     fn quiet(self) -> Bool {
-        (all s: Slot { self.side[s].part == None })
+        (
+            all s: Slot {
+                self.side[s].part == None
+            }
+        )
         && match self.rec {
             Some(r) => r.phase == RCommitted || r.phase == RAborted,
             None => true,
@@ -899,7 +1029,11 @@ impl Rw {
     fn all_or_nothing(self) -> Bool {
         self.quiet()
         ==> (
-            (exists s in self.missing { !self.side[s].applied })
+            (
+                exists s in self.missing {
+                    !self.side[s].applied
+                }
+            )
             || all s: Slot {
                 all t: Slot {
                     self.side[s].applied == self.side[t].applied
@@ -958,7 +1092,10 @@ model late_prepare {
     ..rewound;
     const MAX_ATTEMPT = 2;
     const LATE_PREPARE = true;
-    invariants = [Rw::all_or_nothing, Rw::once];
+    invariants = [
+        Rw::all_or_nothing,
+        Rw::once,
+    ];
 }
 
 // Before the fix: the transaction commits in both slots; a day later one

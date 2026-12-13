@@ -759,7 +759,9 @@ impl State {
     action plan(self) -> State {
         require self.mv == None && self.run == None;
         require self.planned < MOVES;
-        require exists x: Shard { x != self.owner && self.down != Some(x) };
+        require exists x: Shard {
+            x != self.owner && self.down != Some(x)
+        };
         let id = self.planned + 1;
         let to = one_of({x for x: Shard if x != self.owner && self.down != Some(x)});
         Self {
@@ -996,14 +998,16 @@ impl State {
         let c = one_of(self.net);
         require c.msg.to == d && c.epoch == self.faults;
         let mv = match self.mv {
-            Some(m) => Some(if GIVE_UP && m.st == Aborting && is_abort_import(c.msg.call) {
-                Move {
-                    ..m,
-                    skip: true,
+            Some(m) => Some(
+                if GIVE_UP && m.st == Aborting && is_abort_import(c.msg.call) {
+                    Move {
+                        ..m,
+                        skip: true,
+                    }
+                } else {
+                    m
                 }
-            } else {
-                m
-            }),
+            ),
             None => None,
         };
         Self {
@@ -1071,7 +1075,8 @@ impl State {
             o.slot == Owned
             && o.val == self.last
             && all x: Shard {
-                x != self.owner && self.down != Some(x)
+                x != self.owner
+                && self.down != Some(x)
                 ==> {
                     let s = self.sh[x];
                     (s.slot == Unheld || s.slot == Released) && s.val == None
@@ -1155,8 +1160,14 @@ model fixed {
 model finishes {
     ..fixed;
     const WRITES = 2;
-    properties = [State::moves_end, State::aborted_slot_serves];
-    fairness = [weakly_fair(|s: State| s.step()), weakly_fair(|s: State| s.abandon())];
+    properties = [
+        State::moves_end,
+        State::aborted_slot_serves,
+    ];
+    fairness = [
+        weakly_fair(fn(s: State) { s.step() }),
+        weakly_fair(fn(s: State) { s.abandon() }),
+    ];
 }
 
 // Without the ownership check, a shard serves whatever a Worker's map sends

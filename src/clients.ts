@@ -11,7 +11,9 @@
  *
  * Revoking deletes the record. Workers KV is eventually consistent and
  * each Worker keeps what it read for a short while, so a revoked token can
- * keep working for up to about two minutes.
+ * keep working for up to about two minutes: a Worker's own copy (30
+ * seconds), KV's edge cache (60 seconds) and KV's propagation to every
+ * location (usually seconds, but Cloudflare promises no bound).
  *
  * `API_TOKEN` keeps working alongside these, as the client "default".
  *
@@ -22,8 +24,10 @@
  * may do that.
  *
  * Every lookup runs whether or not the presented token is well formed, and
- * the comparison is constant-time, so timing reveals nothing about which
- * clients exist.
+ * the comparison is constant-time, so timing says nothing about a token's
+ * secret part. It can say which client names exist: a name whose record
+ * (or miss) this Worker has cached answers without a KV read. Client names
+ * are not secrets (they appear in logs and metrics); the secret is.
  */
 
 import { DomainError } from "./errors";

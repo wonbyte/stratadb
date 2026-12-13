@@ -106,7 +106,14 @@ Two in a row, or 5xx, warrant a look at the logs.
 ## Logs
 
 Every log line is one JSON object (Workers Logs, or `npx wrangler tail
-stratadb`). Useful fields:
+stratadb`). Useful fields are below.
+
+`wrangler tail` is not filtered like Workers Logs: it streams each
+invocation's trace event to your terminal, with the request's URL (its
+path names keys, account ids, prefixes and cursors), and with
+`--format json` its headers. Keep its output out of shared terminals,
+tickets and chat, and filter it down to the `logs` you need before
+keeping any.
 
 | Field                                    | Meaning                                                                  |
 | ---------------------------------------- | ------------------------------------------------------------------------ |
@@ -144,8 +151,9 @@ reason (the text a client sees, which can name a key or an id): an error
 is logged by its `errorCode`. A failure of the Cache API (whose
 messages quote the entry's URL, a key) or of the rate limiter (whose may
 quote a client address) is logged by its `errorName` alone (`cache write
-failed`, `rate limiter unavailable; request allowed`; a failed cache read
-fails the request as `CacheReadError`). The platform's own per-request lines
+failed`, `cache read failed; treated as a miss`, `rate limiter
+unavailable; request allowed`); a failed cache read is answered by the
+shard, as a miss. The platform's own per-request lines
 (Workers Logs invocation logs, which record the URL and headers) and
 traces are turned off in `wrangler.jsonc` for the same reason, so every
 line in Workers Logs is one of the Worker's own.
@@ -454,8 +462,11 @@ changed at all.
 snapshot the shard deletes what only older restores would need: the
 snapshots before the newest one that is more than 30 days old, and the log
 before that snapshot's start (`old backup history deleted` in the log says
-how much). Because pruning follows snapshots, up to about 37 days are kept.
-A restore to an older point fails with `backup_incomplete`. Do not add an
+how much). Because pruning follows snapshots, up to about 37 days are kept,
+but only the last 30 days can be restored: a restore to a state that was
+replaced more than 30 days ago fails with `backup_incomplete`, whether or
+not its log is still there, because the R2 objects of the large values it
+held are deleted 32 days after they were replaced. Do not add an
 R2 lifecycle rule: it cannot tell which objects a restore still needs.
 Superseded values, including applications' sealed secrets, leave R2 with the
 history that holds them.

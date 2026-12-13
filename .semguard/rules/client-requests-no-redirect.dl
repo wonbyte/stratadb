@@ -6,38 +6,85 @@
 % (THREAT-MODEL.md, I12; found in review). Workers have no `redirect:
 % "error"`, so every request is made with `redirect: "manual"` and
 % `refuseRedirect` turns a redirect into an error. So in client/src, every
-% `new Request(...)` has an init object (its second argument) that sets
-% `redirect` itself or spreads a `const` set to an object literal that
-% does; and `fetch` is never given a URL and an init of its own (its one
-% argument is a Request built that way).
-% CONTRIBUTING.md, "Security rules".
+% `new Request(...)` and every call of the global `fetch` has an init
+% object (its second argument) that sets `redirect` to `"manual"` (a
+% literal, or the `REDIRECT` const set to it) after any spread, which
+% would otherwise override it, or spreads, last, a `const` set to an
+% object literal that does; `Request` and `fetch` are never taken as
+% values (`const R = Request`, `globalThis.fetch`), which would make
+% requests the rule cannot see. A caller's own `fetch` and a binding's
+% are handed a Request built this way. CONTRIBUTING.md, "Security rules".
 
-client_new_request(C, File, Line) :-
-  ts:expr(C, _, new, "Request", File, Line),
-  startsWith(File, "client/src/").
 
-sets_redirect(O) :- ts:property(O, "redirect", _).
-sets_redirect(O) :-
+% "manual", as a literal or the REDIRECT const, cast or not.
+manual(V) :- ts:expr(V, _, string, "manual", _, _).
+manual(V) :-
+  ts:expr(V, _, name, "REDIRECT", _, _),
+  ts:names(V, B),
+  ts:binding(B, _, "const", _, _, _),
+  ts:binding_init(B, I),
+  ts:expr(I, _, string, "manual", _, _).
+manual(V) :- ts:expr(V, _, as, _, _, _), ts:operand(V, 0, X), manual(X).
+
+starts(X, S) :- ts:source_span("ts:expr", X, S, _).
+
+% A spread in O after the expression V.
+spread_after(O, V) :-
   ts:spread(O, X),
+  starts(X, SX),
+  starts(V, SV),
+  SX > SV.
+% Its own `redirect: "manual"`, after every spread.
+direct_ok(O) :-
+  ts:property(O, "redirect", V),
+  manual(V),
+  !spread_after(O, V).
+has_redirect(O) :- ts:property(O, "redirect", _).
+% Or, last, a spread of a const whose literal does.
+spread_ok(O) :-
+  ts:spread(O, X),
+  !spread_after(O, X),
   ts:expr(X, _, name, _, _, _),
   ts:names(X, B),
   ts:binding(B, _, "const", _, _, _),
   ts:binding_init(B, I),
-  ts:property(I, "redirect", _).
+  ts:expr(I, _, object, _, _, _),
+  direct_ok(I).
 
 init_ok(C) :-
   ts:argument(C, 1, O),
   ts:expr(O, _, object, _, _, _),
-  sets_redirect(O).
+  direct_ok(O).
+init_ok(C) :-
+  ts:argument(C, 1, O),
+  ts:expr(O, _, object, _, _, _),
+  !has_redirect(O),
+  spread_ok(O).
 
-found(File, Line, "a Request without redirect") :-
-  client_new_request(C, File, Line),
+found(File, Line, "a Request without redirect: manual") :-
+  ts:expr(C, _, new, "Request", File, Line),
+  startsWith(File, "client/src/"),
   !init_ok(C).
 
-% `fetch(url, init)`: a request made without the checks above.
-found(File, Line, "fetch with an init") :-
-  ts:expr(C, _, call, fetch, File, Line),
+% The global fetch, called by its name.
+found(File, Line, "fetch without redirect: manual") :-
+  ts:expr(C, _, call, "fetch", File, Line),
   startsWith(File, "client/src/"),
-  ts:argument(C, 1, _).
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, name, "fetch", _, _),
+  !init_ok(C).
+
+% Taken as a value, or off the global object.
+found(File, Line, Name) :-
+  ref(_, Name, "value", File, Line),
+  startsWith(File, "client/src/"),
+  matchesRegex(Name, "^(fetch|Request)$").
+found(File, Line, "fetch") :-
+  ts:expr(M, _, member, P, File, Line),
+  startsWith(File, "client/src/"),
+  matchesRegex(P, "^(fetch|Request)$"),
+  ts:operand(M, 0, G),
+  ts:expr(G, _, name, N, _, _),
+  matchesRegex(N, "^(globalThis|self|window)$").
 
 found(File, Line, What)

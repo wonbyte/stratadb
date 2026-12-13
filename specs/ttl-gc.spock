@@ -48,7 +48,6 @@ type Value =
 // write.
 const GC_FROM_LATER: Bool;
 const CLAMP: Bool;
-
 // The retention, in ticks.
 const RETENTION: Int;
 
@@ -134,7 +133,10 @@ impl State {
             s -> match versions[s] {
                 None => None,
                 Some(v) => if s < seq && v.superseded == None {
-                    Some(Version { ..v, superseded: Some(self.now) })
+                    Some(Version {
+                        ..v,
+                        superseded: Some(self.now),
+                    })
                 } else {
                     Some(v)
                 },
@@ -159,12 +161,13 @@ impl State {
     action collect(self) -> State {
         Self {
             ..self,
-            stored: {
-                s -> match self.stored[s] {
-                    None => None,
-                    Some(v) => if self.collectable(v) { None } else { Some(v) },
-                } for s: Nth
-            },
+            stored:
+                {
+                    s -> match self.stored[s] {
+                        None => None,
+                        Some(v) => if self.collectable(v) { None } else { Some(v) },
+                    } for s: Nth
+                },
         }
     }
 
@@ -174,7 +177,9 @@ impl State {
             self.collect(),
             any value: Value {
                 self.write(value, None),
-                any e: Time { self.write(value, Some(e)) }
+                any e: Time {
+                    self.write(value, Some(e))
+                },
             },
         }
     }

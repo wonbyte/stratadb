@@ -42,7 +42,14 @@ export function badCorsBuilt(headers: Headers) {
   headers.set(`Access-Control-Allow-Origin`, "*");
   headers.set("Access-" + "Control-Allow-Origin", "*");
 }
+// Templates with substitutions (semguard 0.10 shows their literal parts).
+export function badCorsTemplate(headers: Headers, part: string) {
+  headers.set(`Access-${part}-Allow-Origin`, "*");
+  headers.set(`${part}Control-Allow-Origin`, "*");
+  headers.set(`x-${part}-Access-Control-Max-Age`, "1");
+}
 export function goodBuilt(headers: Headers, name: string) {
+  headers.set(`x-${name}-control`, "1");
   headers.set("x-" + name, "1");
 }
 // Found in review: the global object searched by a name the rule cannot

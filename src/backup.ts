@@ -50,6 +50,15 @@
  *  at or before the base's start LSN. Nothing is deleted while no snapshot
  *  is that old. A restore to a point before the base fails with
  *  `backup_incomplete`, naming the missing log.
+ *
+ *  Pruning follows snapshots, so the history in R2 can reach back further
+ *  than the window (up to the base's start). A restore is still refused
+ *  (`backup_incomplete`) when the state it would rebuild was replaced
+ *  more than BACKUP_RETENTION_MS ago: the R2 object of a large value is
+ *  deleted BLOB_GRACE_MS (src/kv.ts, a little longer than the window)
+ *  after the last version that referred to it was replaced, so such a
+ *  state could refer to objects already gone. A state that was never
+ *  replaced (the newest one) is current, and its objects are live.
  */
 
 import {
@@ -738,6 +747,7 @@ export async function restoreFromBackup(
   transaction: (apply: () => void) => void,
   target: RestoreTarget,
   resumeAfter?: number,
+  now: number = Date.now(),
 ): Promise<RestoreReport> {
   // Resuming: `sql` already holds the source as of `resumeAfter` (the end
   // of a transaction), so replay picks up right after it.
@@ -765,6 +775,9 @@ export async function restoreFromBackup(
   let pending: ChangeRecord[] = [];
   let replayedRecords = 0;
   let reachedTarget = false;
+  // When the state rebuilt was replaced: the time of the first record
+  // after `applied`, null while none has been read.
+  let replacedAt: number | null = null;
   for await (const segment of segmentsFrom(bucket, sourceShard, seen)) {
     if (reachedTarget) {
       break;
@@ -795,6 +808,7 @@ export async function restoreFromBackup(
         }
         if (isBeyond(record, target)) {
           // The transaction in `pending` does not end in time: drop it.
+          replacedAt = (pending[0] ?? record).at;
           reachedTarget = true;
           return;
         }
@@ -822,6 +836,16 @@ export async function restoreFromBackup(
     throw new DomainError(
       "backup_incomplete",
       `the change log of ${sourceShard} in R2 ends at LSN ${seen}, before the requested LSN ${target.lsn}`,
+    );
+  }
+  const unfinished = pending[0];
+  if (replacedAt === null && unfinished !== undefined) {
+    replacedAt = unfinished.at;
+  }
+  if (replacedAt !== null && replacedAt <= now - BACKUP_RETENTION_MS) {
+    throw new DomainError(
+      "backup_incomplete",
+      `the state of ${sourceShard} at LSN ${applied} was replaced more than ${BACKUP_RETENTION_MS / 86_400_000} days ago; history older than the retention window is not restorable`,
     );
   }
   return {

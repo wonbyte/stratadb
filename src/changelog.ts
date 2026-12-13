@@ -588,11 +588,14 @@ export interface TablePage {
  */
 export function dumpTablePage(
   sql: SqlStorage,
-  spec: TableSpec,
+  table: TableSpec,
   after: readonly ColumnValue[] | null,
   maxRows: number,
   maxBytes: number,
 ): TablePage {
+  // The module's own spec of that name, not whatever the caller built: its
+  // names become SQL text.
+  const spec = specOf(table.name);
   const key = spec.primaryKey.join(", ");
   const where =
     after === null

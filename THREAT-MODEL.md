@@ -66,6 +66,11 @@ and the docs site do not ship in the Worker.
 - N1 Denial of service by an authenticated client within its rate limit. Reason: accepted risk. Source:
   SECURITY.md.
 - N2 Anything that needs the Cloudflare account itself. Reason: trusted principal. Source: SECURITY.md.
+  That includes every Worker deployed on the same account: one can bind `SHARD`, `DIRECTORY` and
+  `COORDINATOR` by `script_name` (and the KV namespaces and R2 bucket by id) and call the Durable Objects'
+  RPC methods directly, operator actions included (restore, promotion, slot moves, purges), with no token
+  at all. Tokens and scopes isolate callers of the Worker's HTTP routes and service binding, not code on
+  the same account; deploy stratadb to an account whose every Worker is trusted as P5 is.
 - N3 Deleted values staying in R2 backup history for 30 to 37 days (and the bytes of a large write that
   never committed, until the orphan sweep and the trash delete them, 33 to 34 days). Reason: documented
   behaviour with an erasure procedure. Source: SECURITY.md, docs/runbook.md "Erasing data".
@@ -264,8 +269,9 @@ and the docs site do not ship in the Worker.
   - I11 Only `ADMIN_TOKEN` reaches these routes (I2), and no data route reaches an operator action (the
     admin route modules, restore, audit, client and config functions, the Directory's and shards' operator
     methods). Live shards refuse restore-delete. Enforced: `src/routes-backup.ts`, `Shard.discardCopy`; checked
-    by semguard `admin-token-routes`, and that `discardCopy` is the one caller of `storage.deleteAll` by
-    `storage-deleteAll-sanctioned`.
+    by semguard `admin-token-routes`, that `discardCopy` is the one caller of `storage.deleteAll` by
+    `storage-deleteAll-sanctioned`, and that the data routes call only the Shard's data RPCs and only
+    `run`/`runKv` on a coordinator by `data-routes-call-allowed-rpcs`.
   - I16 The orphan sweep never trashes an object that a version in a shard of the map refers to, that is
     in a shard's trash, or that is under a day old, and deletes nothing itself: what it trashes waits out
     the 32-day grace period like a collected value. POST /admin/orphan-sweep only runs it sooner; it takes
@@ -319,8 +325,9 @@ and the docs site do not ship in the Worker.
     error; checked by semguard `client-requests-no-redirect`), a plain `http:` URL is refused but to this
     machine, and a URL with a user name or password is refused. An error the client makes never quotes
     what a caught error says (the platform's `URL`, `Headers` and `Request` errors quote the token, a key, a
-    URL's password): it names the bad input without its value; checked by semguard
-    `client-errors-quote-no-input`. An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB).
+    URL's password; a transport failure's can quote the URL, and a caller's own `fetch` can say anything):
+    it names the bad input without its value, and a transport failure by its error's name; checked by
+    semguard `client-errors-quote-no-input`. An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB).
   - I13 Retries reuse one idempotency key per call, and `outcomeUnknown` is true after any answer (or none)
     that a write may have outlived: every 5xx but the four refusals that change nothing, no answer, and a
     success that is not JSON, and an answer whose body broke off or stalled past the attempt's time limit
@@ -365,9 +372,12 @@ and the docs site do not ship in the Worker.
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Nor does the platform log them: Workers Logs' invocation logs (on by default, one per
   request, with its URL and headers) and traces (which record URLs) are turned off in `wrangler.jsonc`
-  (`observability.logs.invocation_logs` and `observability.traces.enabled` false), checked by
-  `test/repo-config.test.ts`; a Worker deployed before that setting keeps writing them until it is
-  deployed again, and lines already written stay for Workers Logs' retention period (docs/deploying.md).
+  (`observability.logs.invocation_logs` and `observability.traces.enabled` false), as are real-time
+  Issues, query strings are redacted from any URL still recorded, and no Logpush job or Tail Worker
+  receives invocations (`logpush`, `tail_consumers`), checked by `test/repo-config.test.ts`; a Worker
+  deployed before that setting keeps writing them until it is deployed again, and lines already written
+  stay for Workers Logs' retention period (docs/deploying.md). `wrangler tail`, which an operator runs by
+  hand, does print each request's URL to the operator's terminal (docs/runbook.md, "Logs").
   Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
   `no-logged-secrets` (no path, prefix, `after` or `cursor`, nor a slot move's row key `pk`, is logged;
   the /admin audit line, which logs an operator's path, is its one marked exception) and
@@ -375,12 +385,14 @@ and the docs site do not ship in the Worker.
   rule of names, every log line is flat: its fields are an object literal with no spread but
   `...errorFields(...)`, each a literal, a constant, a `logRef`, a number or boolean by its shape, or under a
   short list of names of the service's own identifiers (request id, shard, slot, state, version, move and
-  promotion ids...), each of which vouches only for a flat value, a member of one of the service's own
-  records (never its `.error`), the shard's own name, a domain error's code, or a string named as the
+  promotion ids...), each of which vouches only for a flat value, one of a service record's own identifier
+  members (a move's slot or fence, never a transaction record's transfer), the shard's own name, a domain
+  error's code, or a string named as the
   field; a slot move is logged by those fields (`moveId`, `fromShard`, `toShard`), never with its copy
   cursor, and a client's scope by its ledger access and prefix counts, never its prefixes. A line's
   message is a literal or a template of flat values, `errorFields` takes only a caught error, and `log` is
-  only ever called by its name (never aliased, `.call`-ed, `Reflect.apply`-ed or given spread arguments).
+  only ever called by its name (never aliased, imported renamed, `.call`-ed, `Reflect.apply`-ed or given
+  spread arguments).
   Checked by semguard `log-fields-flat` (the few reports of counts spread whole carry marked exceptions).
   A platform failure whose message may name what it touched (the Cache API's quotes the entry's URL, a
   key; a rate limiter's its key, a client address) is logged by its name alone (`errorNameFields`). Account ids and transfer ids (the client's default transfer id is `<from>.<uuid>`, so it

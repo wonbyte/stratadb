@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/digest";
 import {
-  CacheReadError,
   POINTER_REFRESH_MS,
   readThroughCache,
   type CacheStore,
@@ -301,20 +300,25 @@ describe("cache failures", () => {
     }
   });
 
-  it("fails a cache read without the platform's message", async () => {
+  it("answers from the shard when a cache read fails, logging no URL", async () => {
     const { store, shard, deps } = setup();
     const key = `secret-key-${crypto.randomUUID()}`;
     store.match = (url) => Promise.reject(new TypeError(`cannot match ${url}`));
     shard.write("hello");
-    const failure = await readThroughCache(deps, key, stale(10_000)).then(
-      () => null,
-      (error: unknown) => error,
-    );
-    expect(failure).toBeInstanceOf(CacheReadError);
-    expect(String((failure as Error).message)).toBe(
-      "cache read failed: TypeError",
-    );
-    expect(String((failure as Error).stack)).not.toContain("secret-key");
+    const logged = vi
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+    try {
+      const read = await readThroughCache(deps, key, stale(10_000));
+      expect(read).toMatchObject({ item: { value: "hello" }, cache: "miss" });
+      const lines = logged.mock.calls.map((call) => String(call[0]));
+      expect(lines.some((line) => line.includes("cache read failed"))).toBe(
+        true,
+      );
+      expect(lines.join("\n")).not.toContain("secret-key");
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it("does not wait for cache writes before answering", async () => {

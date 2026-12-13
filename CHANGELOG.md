@@ -10,6 +10,52 @@ changes.
 
 ### Unreleased
 
+- Tools: semguard 0.10 and spock 0.17 (`scripts/tool.sh`). The specs
+  are migrated with `spock fmt`, and `npm run spock` now also fails on a
+  spec that `spock fmt --check` would change. semguard 0.10's rule packs
+  add warnings, taken into the baseline; they fail nothing.
+- Security rules: new `data-routes-call-allowed-rpcs` (the data routes
+  call only the Shard's data RPCs, and only `run`/`runKv` on a
+  coordinator). Closed bypasses found in review: `log-fields-flat` and
+  `no-logged-secrets` find log calls by what they name and forbid
+  importing src/log.ts's functions renamed; `log-fields-flat` takes a
+  service record's identifier members only, an UPPER_CASE name as a
+  constant only when it is one, no `let` or `any`-typed value, and
+  `errorFields` of caught errors only; `client-errors-quote-no-input`
+  follows aliases, casts, `+`, computed members, `join`, destructuring
+  and `.catch` callbacks; `client-requests-no-redirect` wants `redirect:
+"manual"` after any spread, an init on every global `fetch`, and no
+  `fetch`/`Request` alias; `sql-text-from-constants` checks every `.exec`
+  but a regular expression's, `.map` callbacks and `const` specs only;
+  `scope-prefixes-validated` follows a spread name to its initializer;
+  `no-cors-headers` reads a template's literal parts (semguard 0.10's
+  `ts:template_part`), lifting its documented limit.
+- API: a key listing (`GET /kv?prefix=`) looks at no more than 10,000
+  keys per page, deleted and expired ones included, and then ends the
+  page with a `next`: a prefix with many deleted keys no longer keeps one
+  request (and its shard) busy until they are all skipped. A page can
+  therefore hold fewer items than `limit`, or none, and still have a
+  `next`, which is then not always the last item's key; page until `next`
+  is null (the client's `listAll` does).
+- Logs: Workers Logs' real-time Issues are turned off
+  (`observability.issues.enabled: false`) and query strings are redacted
+  from any URL the platform still records
+  (`observability.redact_query_string`); docs/deploying.md asks the
+  operator to check one deployed line's metadata for the request's URL.
+  test/repo-config.test.ts also fails if `logpush` is turned on or a
+  `tail_consumers` entry is added.
+- Tests: test/repo-config.test.ts's JSONC reader no longer rewrites
+  commas inside strings, and its check of jobs that hold `id-token`
+  catches `permissions: write-all`, a quoted `"id-token"`, `npm
+clean-install` / `npm ic` / `npm rebuild` / `npm ci
+--ignore-scripts=false`, and `npx` / `npm exec` of anything but an
+  installed devDependency's bin, in `.yml` and `.yaml` workflows.
+- Restores: a restore to a state that was replaced more than the
+  retention window (30 days) ago fails with `backup_incomplete`, even
+  when its log is still in R2 (pruning follows snapshots, so up to about
+  37 days are kept). The R2 objects of the large values such a state held
+  are deleted 32 days after they were replaced, so the restore could
+  have referred to objects already gone.
 - Logs: Workers Logs' invocation logs and traces are turned off in
   `wrangler.jsonc` (`observability.logs.invocation_logs` and
   `observability.traces.enabled`, both `false`); the Worker's own log
@@ -22,10 +68,11 @@ changes.
 
 - Logs: a failed Cache API write (`cache write failed`) and an
   unreachable rate limiter are logged by the error's name alone
-  (`errorNameFields`, `src/log.ts`), and a failed Cache API read fails
-  the request as a `CacheReadError` that names only the platform error:
-  the Cache API's messages quote the entry's URL, which holds a key, and
-  a limiter's may quote its key, a client address.
+  (`errorNameFields`, `src/log.ts`), and so is a failed Cache API read
+  (`cache read failed; treated as a miss`), which no longer fails the
+  request: the read goes to the shard as on a miss. The Cache API's
+  messages quote the entry's URL, which holds a key, and a limiter's may
+  quote its key, a client address.
 - Logs: the slot-move lines name a move's id and shards `moveId`,
   `fromShard` and `toShard` (were `id`, `from`, `to`), a promotion's
   source is `sourceShard` (was `source`), and `restored copy advanced`
@@ -800,6 +847,20 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- **Breaking:** a `token` that is not printable ASCII without spaces
+  (one read from a file with its trailing newline, say) now throws a
+  `TypeError` when the client is made; trim it first. Before, the request
+  failed later, with the platform's error quoting the token.
+- **Breaking:** a plain `http:` `url` that does not name this machine is
+  refused (a `TypeError`) unless a `binding` carries the requests, and a
+  custom `fetch` counts as the network even with a `binding` (the client
+  sends through `fetch` when both are given); before, giving both skipped
+  the check.
+- A `network` or `timeout` StrataError, and an answer whose body broke
+  off, name the platform's error by its name (`the request failed
+(TypeError)`) instead of copying its message: Deno's quotes the URL,
+  which holds a key, and a custom `fetch` can say anything. A Worker out
+  of subrequests is named as such.
 - An error the client makes for a request it cannot build names the bad
   input without its value. Before, it copied the platform's message,
   which quotes the token, an idempotency key or the URL's password; the

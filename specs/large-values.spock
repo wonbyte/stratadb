@@ -264,7 +264,9 @@ impl State {
     }
 
     fn trash_unreferenced(self) -> Bool {
-        all r in self.trash { !(r in self.versions) }
+        all r in self.trash {
+            !(r in self.versions)
+        }
     }
 
     fn orphans_allowed(self) -> Bool {

@@ -288,7 +288,12 @@ async function liveKeys(
       }
       keys.push(item.key);
     }
-    if (page.next === null) {
+    // A page can be empty and still have a `next` (scanKeys stops after
+    // so many deleted keys); past `upTo` there is nothing more to collect.
+    if (
+      page.next === null ||
+      (upTo !== null && compareKeys(page.next, upTo) >= 0)
+    ) {
       return keys;
     }
     cursor = page.next;
