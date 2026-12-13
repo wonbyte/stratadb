@@ -765,7 +765,7 @@ describe("client: retries", () => {
     }
   });
 
-  it("refuses a key with a lone surrogate before sending anything", async () => {
+  it("refuses a key, prefix or value with a lone surrogate before sending anything", async () => {
     let calls = 0;
     const db = client({
       fetch: (request) => {
@@ -779,6 +779,21 @@ describe("client: retries", () => {
       () => db.kv.delete("a\ud800b"),
       () => db.kv.getMany(["ok", "a\ud800"]),
       () => db.ledger.account("a\ud800"),
+      () => db.kv.put("k", "x\ud800y"),
+      () => db.kv.list("{t}:\ud800"),
+      () => db.kv.list("{t}:", { after: "{t}:\udc00" }),
+      () => db.transactions.read(["{t}:\ud800"]),
+      () =>
+        db.transactions.commit({ writes: [{ key: "{t}:\ud800", value: "v" }] }),
+      () =>
+        db.transactions.commit({
+          writes: [{ key: "{t}:a", value: "x\ud800" }],
+        }),
+      () =>
+        db.transactions.commit({
+          reads: [{ key: "{t}:\ud800", version: null }],
+          writes: [{ key: "{t}:a", delete: true }],
+        }),
     ]) {
       const error = await call().catch((e: unknown) => e);
       expect(error).toBeInstanceOf(StrataError);

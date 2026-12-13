@@ -642,9 +642,14 @@ export class KvApi {
     value: string | Uint8Array | ArrayBuffer,
     options: PutOptions = {},
   ): Promise<PutResult> {
+    const path = keyPath(key);
+    if (typeof value === "string") {
+      // Sent as UTF-8, where a lone surrogate would become U+FFFD.
+      wellFormed(value, "value");
+    }
     const response = await this.client.send({
       method: "PUT",
-      path: keyPath(key),
+      path,
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
         "if-match":
@@ -705,6 +710,12 @@ export class KvApi {
    * a whole hash tag ("{user:42}:", not "user:").
    */
   async list(prefix: string, options: ListOptions = {}): Promise<ListPage> {
+    // A query string carries UTF-8, where a lone surrogate would become
+    // U+FFFD and list another prefix.
+    wellFormed(prefix, "prefix");
+    if (options.after !== undefined) {
+      wellFormed(options.after, "after");
+    }
     const response = await this.client.send({
       method: "GET",
       path: "/kv",
@@ -860,6 +871,9 @@ export class TransactionsApi {
     keys: readonly string[],
     options: { snapshot?: number } & CallOptions = {},
   ): Promise<TxnReadResult> {
+    for (const key of keys) {
+      wellFormed(key, "key");
+    }
     const response = await this.client.send({
       method: "POST",
       path: "/transactions/read",
@@ -881,6 +895,15 @@ export class TransactionsApi {
     commit: { reads?: readonly TxnRead[]; writes: readonly TxnWrite[] },
     options: { readonly idempotencyKey?: string } & CallOptions = {},
   ): Promise<CommitResult> {
+    for (const read of commit.reads ?? []) {
+      wellFormed(read.key, "key");
+    }
+    for (const write of commit.writes) {
+      wellFormed(write.key, "key");
+      if ("value" in write) {
+        wellFormed(write.value, "value");
+      }
+    }
     const response = await this.client.send({
       method: "POST",
       path: "/transactions/commit",
@@ -1156,8 +1179,9 @@ const LONE_SURROGATE = /\p{Cs}/u;
 
 /**
  * Refuses a string with a lone surrogate (half of a pair), which has no
- * UTF-8: encodeURIComponent would throw a URIError for it, and the
- * server refuses such a key.
+ * UTF-8: encodeURIComponent would throw a URIError for it, a body or a
+ * query string would carry U+FFFD in its place, and the server refuses
+ * such a key, prefix or value.
  * @throws StrataError `invalid_request` (status 0, nothing sent).
  */
 function wellFormed(value: string, label: string): void {

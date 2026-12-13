@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- Behaviour change: a value with a lone UTF-16 surrogate in
+  `/transactions/commit` (`"x\ud800y"` in the JSON) answers 400
+  `invalid_request`. It was stored as other bytes than it named and read
+  back changed. A listing prefix with one (`/admin/restore-keys`) is
+  refused the same way.
+
 - Security: a domain error is logged by its code (`errorCode`), never by
   its reason (`errorMessage`): the reason is the text a client sees, and
   names keys, transfer and transaction ids and account ids (`key ... is
@@ -616,6 +622,13 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- A lone UTF-16 surrogate in a `kv.list` prefix or `after`, a string
+  value of `kv.put`, or a key or value of `transactions.read` /
+  `transactions.commit` throws a `StrataError` (status 0,
+  `invalid_request`) before anything is sent: a query string or body
+  would have carried U+FFFD in its place, listing another prefix or
+  storing another value.
 
 - An answer whose body breaks off after its status (a dropped
   connection) is a `StrataError` with code `network` (or `timeout`), the
