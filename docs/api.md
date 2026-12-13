@@ -125,7 +125,10 @@ stored byte for byte, including a leading byte-order mark. A value that
 is valid UTF-8 is text, served as `text/plain; charset=utf-8`; any other
 bytes are kept as a binary value in R2 (as large values are, whatever
 its size) and served as `application/octet-stream`. Transactions take
-text values only.
+text values only, and like keys they must be well-formed Unicode: a
+value with a lone surrogate (`"\ud800"` in the JSON) answers 400
+`invalid_request`, since it has no UTF-8 to store. So does such a
+listing `prefix` (`/admin/restore-keys`).
 
 **Large values.** A value above 65,536 bytes (up to 25 MiB) is stored in
 R2 and read back through the same routes, with the same versions,

@@ -67,11 +67,25 @@ export function utf8ByteLength(text: string): number {
 }
 
 /**
+ * A lone UTF-16 surrogate: with the `u` flag a well-formed pair is one
+ * code point, which is not in the category, so only a half of one matches.
+ */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/**
  * Validates a listing's prefix: no longer than a key may be (a key that
- * starts with it is at least as long).
+ * starts with it is at least as long), and well-formed UTF-16 as a key
+ * is (no key starts with a lone surrogate, and its byte length would be
+ * measured on the U+FFFD that TextEncoder puts in its place).
  * @throws DomainError `invalid_request`.
  */
 export function validatePrefix(prefix: string): void {
+  if (LONE_SURROGATE.test(prefix)) {
+    throw new DomainError(
+      "invalid_request",
+      "prefix must be well-formed Unicode (no lone surrogate)",
+    );
+  }
   if (utf8ByteLength(prefix) > MAX_KEY_BYTES) {
     throw new DomainError(
       "invalid_request",
@@ -79,12 +93,6 @@ export function validatePrefix(prefix: string): void {
     );
   }
 }
-
-/**
- * A lone UTF-16 surrogate: with the `u` flag a well-formed pair is one
- * code point, which is not in the category, so only a half of one matches.
- */
-const LONE_SURROGATE = /\p{Cs}/u;
 
 /**
  * Checks a key-value key.
@@ -124,9 +132,18 @@ export function validateKey(key: string): void {
 
 /**
  * Checks a key-value value.
+ * @throws DomainError `invalid_request` when the value is not well-formed
+ *   UTF-16: a lone surrogate has no UTF-8, so it would be stored as other
+ *   bytes than it reads back as (a JSON body can name one, `"\ud800"`).
  * @throws DomainError `payload_too_large` when the value is too big.
  */
 export function validateValue(value: string): void {
+  if (LONE_SURROGATE.test(value)) {
+    throw new DomainError(
+      "invalid_request",
+      "value must be well-formed Unicode (no lone surrogate)",
+    );
+  }
   if (utf8ByteLength(value) > MAX_VALUE_BYTES) {
     throw new DomainError(
       "payload_too_large",

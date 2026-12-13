@@ -10,6 +10,7 @@ import {
   validateAmount,
   validateId,
   validateKey,
+  validatePrefix,
   validateValue,
 } from "../src/validation";
 
@@ -59,6 +60,14 @@ describe("validateKey", () => {
     expect(codeOf(() => validateKey(key))).toBe("invalid_request");
   });
 
+  it("rejects a prefix with a lone surrogate, and accepts a whole pair", () => {
+    for (const prefix of ["a\ud800", "\udc00"]) {
+      expect(codeOf(() => validatePrefix(prefix))).toBe("invalid_request");
+    }
+    expect(codeOf(() => validatePrefix("a\ud83d\ude00"))).toBe("no error");
+    expect(codeOf(() => validatePrefix(""))).toBe("no error");
+  });
+
   it("rejects a key with a lone surrogate, and accepts a whole pair", () => {
     for (const key of ["a\ud800", "\udc00b", "x\udc00\ud800y"]) {
       expect(codeOf(() => validateKey(key))).toBe("invalid_request");
@@ -68,6 +77,13 @@ describe("validateKey", () => {
 });
 
 describe("validateValue", () => {
+  it("rejects a value with a lone surrogate, and accepts a whole pair", () => {
+    for (const value of ["x\ud800y", "\udc00", "a\udc00\ud800"]) {
+      expect(codeOf(() => validateValue(value))).toBe("invalid_request");
+    }
+    expect(codeOf(() => validateValue("a\ud83d\ude00"))).toBe("no error");
+  });
+
   it("accepts an empty value and a value of the maximum size", () => {
     expect(codeOf(() => validateValue(""))).toBe("no error");
     expect(codeOf(() => validateValue("v".repeat(MAX_VALUE_BYTES)))).toBe(
