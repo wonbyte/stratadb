@@ -82,17 +82,20 @@ function secretFor(
  * Whether the data tokens and the admin tokens are all different. One
  * value set as both would open the admin routes to every application
  * holding the data token, so a deployment like that is refused outright.
- * Remembered per environment object: the secrets cannot change under it.
+ * Remembered per environment object once known: the secrets cannot change
+ * under it. Only the answer is shared, never the promise of one, so no
+ * request waits on a comparison that an ended request started (a promise
+ * left behind by a request that has ended can never settle); until one
+ * finishes, each request compares for itself.
  */
-const tokensChecked = new WeakMap<object, Promise<boolean>>();
+const tokensChecked = new WeakMap<object, boolean>();
 
-function tokensAreDistinct(env: Cloudflare.Env): Promise<boolean> {
-  let checked = tokensChecked.get(env);
-  if (checked === undefined) {
-    checked = compareTokens(env);
-    tokensChecked.set(env, checked);
-  }
-  return checked;
+async function tokensAreDistinct(env: Cloudflare.Env): Promise<boolean> {
+  const known = tokensChecked.get(env);
+  if (known !== undefined) return known;
+  const distinct = await compareTokens(env);
+  tokensChecked.set(env, distinct);
+  return distinct;
 }
 
 async function compareTokens(env: Cloudflare.Env): Promise<boolean> {

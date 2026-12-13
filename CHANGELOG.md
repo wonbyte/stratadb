@@ -10,6 +10,10 @@ changes.
 
 ### Unreleased
 
+- Auth: the check that data and admin tokens differ shares only its
+  answer between requests, never a promise of one, so a request cannot
+  hang on a comparison started by a request that was cancelled (raised
+  by the security audit).
 - Docs site: the build no longer rewrites links over the whole rendered
   body after sanitising, which could match `src=` inside an alt or title
   value and pull the text after a tag into it as attributes. `srcset` is
