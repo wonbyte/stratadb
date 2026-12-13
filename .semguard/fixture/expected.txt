@@ -67,6 +67,11 @@ src/logging.ts:39 no-logged-secrets
 src/logging.ts:41 no-logged-secrets
 src/logging.ts:43 no-logged-secrets
 src/logging.ts:44 no-logged-secrets
+src/logging.ts:57 no-logged-secrets
+src/logging.ts:58 no-logged-secrets
+src/logging.ts:59 no-logged-secrets
+src/logging.ts:60 no-logged-secrets
+src/logging.ts:61 no-logged-secrets
 src/orphan-sweep.ts:6 r2-writers
 src/orphan-sweep.ts:9 r2-writers
 src/outbound.ts:15 no-cors-headers

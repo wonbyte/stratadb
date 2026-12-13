@@ -10,6 +10,15 @@ changes.
 
 ### Unreleased
 
+- Security: the coordinator's log lines name a transfer by `transferRef`
+  (the first 16 hex digits of the SHA-256 of its id) instead of
+  `transferId`, and a lost leg's accounts (`lostLegs`) the same way:
+  transfer ids usually start with an account's id (the client's default
+  is `<from>.<uuid>`), and account ids were logged on every two-phase
+  commit. To follow a transfer, filter on
+  `printf %s "$ID" | sha256sum | cut -c1-16`, or on `requestId`. The
+  shards' lines still carry the raw `transferId`. docs/runbook.md, "Logs".
+
 - Behaviour change: a key-value key with a lone UTF-16 surrogate (half
   of a pair, which has no UTF-8) answers 400 `invalid_request` wherever a
   key is taken (`/batch/get`, `/transactions/*`, `/admin/restore-keys`).

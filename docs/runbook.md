@@ -113,16 +113,22 @@ stratadb`). Useful fields:
 | `level`                                  | `info`, `warn`, `error`. Start with `warn` and above |
 | `message`                                | what happened: `request`, `transfer decided`, ...    |
 | `requestId`                              | one HTTP request, across Worker and Durable Objects  |
-| `transferId`                             | one transfer, across coordinator and both shards     |
+| `transferRef`                            | one transfer, on the coordinator's lines (below)     |
+| `transferId`                             | one transfer, on the shards' lines                   |
 | `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line    |
 | `route`, `status`, `durationMs`, `cache` | on the `request` line                                |
 | `shard`                                  | which shard logged the line                          |
 
 To follow a request: filter on `requestId` (it is in every response as
-`x-request-id`). To follow a transfer: filter on `transferId` (the
-`Idempotency-Key` the client sent); a multi-slot key-value commit, on
-`txnId` (likewise). Paths are deliberately not logged,
-because they contain keys and account ids.
+`x-request-id`). To follow a transfer: filter on `requestId`, or on its
+id: the coordinator's lines name it by `transferRef`, the first 16 hex
+digits of the SHA-256 of the transfer id (the `Idempotency-Key` the
+client sent), because a transfer id usually starts with an account's id;
+compute it with `printf %s "$TRANSFER_ID" | sha256sum | cut -c1-16`. The
+shards' lines still carry the raw `transferId`. A lost leg's accounts
+(`lostLegs`) are logged the same way. A multi-slot key-value commit is
+followed on `txnId`. Paths are deliberately not logged, because they
+contain keys and account ids.
 
 Messages worth alerting on:
 

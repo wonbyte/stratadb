@@ -54,7 +54,7 @@ import type {
   TransferRequest,
   TransferTiming,
 } from "./ledger";
-import { errorFields, log } from "./log";
+import { errorFields, log, logRef, logRefs } from "./log";
 import {
   KV_COMMITTED_MIGRATION,
   KV_TXNS_MIGRATION,
@@ -486,7 +486,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     } catch (error) {
       log("warn", "transfer left to the recovery alarm", {
         requestId,
-        transferId: request.transferId,
+        transferRef: logRef(request.transferId),
         ...errorFields(error),
       });
       return {
@@ -749,7 +749,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     } catch (error) {
       const attempts = this.noteFailedRecovery(transferId);
       log("warn", "transfer recovery attempt failed", {
-        transferId,
+        transferRef: logRef(transferId),
         requestId: row.request_id,
         attempts,
         ...errorFields(error),
@@ -834,7 +834,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       // leg. Aborting would not undo the applied leg; committing records
       // the lost leg (finish) where an operator looks for it.
       log("warn", "transfer refused on one leg but applied on the other", {
-        transferId: record.transfer.transferId,
+        transferRef: logRef(record.transfer.transferId),
         requestId: record.requestId,
         failure: refusal.failure.code,
       });
@@ -914,7 +914,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     );
     if (rowsWritten > 0) {
       log("info", "transfer decided", {
-        transferId: record.transfer.transferId,
+        transferRef: logRef(record.transfer.transferId),
         requestId: record.requestId,
         decision: state,
         failure: failure?.code,
@@ -969,9 +969,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
           };
     if (lost.length > 0) {
       log("error", "transfer committed with a leg lost to a restore", {
-        transferId,
+        transferRef: logRef(transferId),
         requestId: record.requestId,
-        lostLegs: lost.map((leg) => leg.accountId),
+        lostLegs: logRefs(lost.map((leg) => leg.accountId)),
       });
     }
     this.sql.exec(
@@ -990,7 +990,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       record.attempt,
     );
     log("info", "transfer finished", {
-      transferId,
+      transferRef: logRef(transferId),
       requestId: record.requestId,
       state: terminal,
     });

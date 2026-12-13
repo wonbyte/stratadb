@@ -2,7 +2,7 @@
 // bad... is caught, one named good... is not. Every `console` call here
 // is caught by console-only-in-log, which allows it only in src/log.ts.
 
-import { log } from "./log";
+import { log, logRef, logRefs } from "./log";
 
 const BLOB_KEY_PREFIX = "blobs/";
 
@@ -48,4 +48,24 @@ export function goodCarried(url: URL, key: string) {
   log("info", "read", { requestId: ctx.requestId });
   const found = key.length > 0;
   log("info", "read", { found });
+}
+export function badAccountIds(
+  transfer: { transferId: string; fromAccount: string },
+  transferId: string,
+  lost: { accountId: string }[],
+) {
+  log("info", "transfer finished", { transferId });
+  log("info", "transfer decided", { transferId: transfer.transferId });
+  log("error", "leg lost", { lostLegs: lost.map((leg) => leg.accountId) });
+  log("info", "transfer", { id: transfer.fromAccount });
+  log("info", "transfer", { ids: [transferId] });
+}
+export function goodAccountIds(
+  transfer: { transferId: string },
+  lost: { accountId: string }[],
+) {
+  log("info", "transfer decided", {
+    transferRef: logRef(transfer.transferId),
+    lostLegs: logRefs(lost.map((leg) => leg.accountId)),
+  });
 }
