@@ -702,12 +702,37 @@ export function validateCommit(commit: KvCommit): void {
   validateId(commit.idempotencyKey, "Idempotency-Key");
 }
 
+/**
+ * Deletes the idempotency record of `key` in `slot` if it is past its
+ * expiry. An expired record means "forgotten" whether or not garbage
+ * collection, which only runs on a write to the slot, has reached it yet:
+ * the parts of one multi-slot transaction are recorded in different slots,
+ * and a retry after the coordinator forgot the transaction must find every
+ * part's record or none of them, not just those in quiet slots.
+ */
+export function dropExpiredRecord(
+  sql: SqlStorage,
+  slot: number,
+  key: string,
+  now: number,
+): void {
+  sql.exec(
+    `DELETE FROM kv_commits
+     WHERE slot = ? AND idempotency_key = ? AND expires_at < ?`,
+    slot,
+    key,
+    now,
+  );
+}
+
 /** Returns the stored result of an earlier commit with the same key. */
 function findReplay(
   sql: SqlStorage,
   slot: number,
   commit: KvCommit,
+  now: number,
 ): KvCommitOutcome | null {
+  dropExpiredRecord(sql, slot, commit.idempotencyKey, now);
   const row = sql
     .exec<{ fingerprint: string; seq: number; existed: number | null }>(
       "SELECT fingerprint, seq, existed FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
@@ -1019,7 +1044,7 @@ export function commitKeys(
   ]);
   requireOwned(sql, slot);
 
-  const replay = findReplay(sql, slot, commit);
+  const replay = findReplay(sql, slot, commit, now);
   if (replay !== null) {
     return replay;
   }

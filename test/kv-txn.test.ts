@@ -4,12 +4,15 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { coordinatorFor, type Coordinator } from "../src/coordinator";
 import type { ClusterRestoreReport } from "../src/cluster-restore";
 import type { KvTxnRequest } from "../src/kv-coordinator";
+import { CLIENT_KEY_RETENTION_MS, collectGarbage, readKeys } from "../src/kv";
+import { commitKvPart, prepareKvPart } from "../src/kv-txn";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
 import { directory, resetCluster, shardStub } from "./cluster";
 import {
   call,
   callJson,
+  freshShard,
   initialOwner,
   unique,
   type ErrorBody,
@@ -307,5 +310,115 @@ describe("multi-slot key-value transactions", () => {
     await promoted.body?.cancel();
     expect((await read(a)).value).toBe(`${txnId}:${a}`);
     expect((await read(b)).value).toBe(`${txnId}:${b}`);
+  });
+});
+
+describe("commit records that expire part by part", () => {
+  it("finishes a committing transaction whose committed part's record expired meanwhile", async () => {
+    const [a, b] = keysOnDistinctShards(2, "expired-part") as [string, string];
+    const txnId = unique("expired-part");
+    const request: KvTxnRequest = {
+      txnId,
+      fingerprint: `fp-${txnId}`,
+      parts: [a, b]
+        .map((key) => ({
+          slot: slotOf(key),
+          reads: [],
+          writes: [{ key, value: `v-${key}` }],
+        }))
+        .sort((x, y) => x.slot - y.slot),
+    };
+    const coordinator = coordinatorFor(env, txnId);
+    await coordinator.beginKv(request, "r");
+    expect(await coordinator.advanceKv(txnId)).toBe("committing");
+    const attempt = (await coordinator.kvStatus(txnId))?.attempt ?? 0;
+    // Part a commits (its shard asked, say); b's shard stays away for longer
+    // than a commit record is kept.
+    const shardA = shardStub(initialOwner(a));
+    const committed = await shardA.commitKvPart(
+      { txnId, attempt, slot: slotOf(a) },
+      "r",
+    );
+    expect(committed.ok).toBe(true);
+    await runInDurableObject(shardA, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_commits SET expires_at = 1 WHERE idempotency_key = ?",
+        txnId,
+      );
+    });
+    // The next write in a's slot collects the expired record.
+    await put(a.replace(":k", ":n"), "x");
+    // b is back: the coordinator finishes instead of failing for ever.
+    expect(await coordinator.advanceKv(txnId)).toBe("committed");
+    expect((await read(a)).value).toBe(`v-${a}`);
+    expect((await read(b)).value).toBe(`v-${b}`);
+  });
+
+  it("re-runs a forgotten transaction whole, not in the slots whose records were collected", async () => {
+    const shard = await freshShard();
+    const a = unique("{stale-a}k");
+    const b = unique("{stale-b}k");
+    expect(slotOf(a)).not.toBe(slotOf(b));
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      const sql = state.storage.sql;
+      const t0 = 1_000_000_000_000;
+      const part = (
+        txnId: string,
+        slot: number,
+        key: string,
+        value: string,
+        attempt: number,
+      ) => ({
+        txnId,
+        attempt,
+        slot,
+        reads: [],
+        writes: [{ key, value }],
+        fingerprint: `fp-${txnId}`,
+        peers: [slotOf(a), slotOf(b)],
+      });
+      const run = <T>(apply: () => T): T =>
+        state.storage.transactionSync(apply);
+      const both = (
+        txnId: string,
+        value: string,
+        attempt: number,
+        at: number,
+      ) => {
+        const votes = [a, b].map((key) =>
+          run(() =>
+            prepareKvPart(
+              sql,
+              part(txnId, slotOf(key), key, value, attempt),
+              at,
+              at,
+            ),
+          ),
+        );
+        for (const key of [a, b]) {
+          run(() =>
+            commitKvPart(sql, { txnId, attempt, slot: slotOf(key) }, at),
+          );
+        }
+        return votes;
+      };
+      const values = (at: number) =>
+        [a, b].map(
+          (key) =>
+            readKeys(sql, [key], null, { now: at, waitForCommits: true })
+              .items[0]?.value,
+        );
+      // Day 0: X commits in both slots, then Y overwrites both keys.
+      expect(both("X", "x", 1, t0)).toEqual(["prepared", "prepared"]);
+      both("Y", "y", 1, t0 + 60_000);
+      // A day later a write in a's slot collects X's record there; b's
+      // slot is quiet, so X's expired record is still stored.
+      const t1 = t0 + CLIENT_KEY_RETENTION_MS + 3_600_000;
+      run(() => collectGarbage(sql, slotOf(a), t1));
+      // The coordinator forgot X too; the client sends X again. Both parts
+      // are new, so X applies whole (or, within the retention, not at all).
+      expect(both("X", "x", 2, t1)).toEqual(["prepared", "prepared"]);
+      expect(values(t1)).toEqual(["x", "x"]);
+    });
   });
 });

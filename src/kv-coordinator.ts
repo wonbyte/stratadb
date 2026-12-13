@@ -21,6 +21,17 @@
  * The lasting record of a committed transaction is each part's commit
  * record (kv_commits) on its shard. This object's record is kept a day
  * and then deleted.
+ *
+ * Commit records expire one by one, each a day after its part committed,
+ * and a record past its expiry counts as absent on every shard whether or
+ * not it has been collected yet (kv.ts dropExpiredRecord). This record is
+ * stamped for deletion only once every part has committed, and is kept as
+ * long as a commit record, so it outlives all of them: a retry either
+ * finds it, or finds no part's record and runs the transaction afresh in
+ * every slot, never applied in some slots and "already applied" in others.
+ * A part whose record expired before the commit reached the other parts
+ * (a shard away for more than a day) is neither prepared nor recorded
+ * when committed again; finish takes that as done.
  */
 
 import { DomainError, type Failure, type Result } from "./errors";
@@ -519,15 +530,34 @@ export class KvTxnEngine {
     terminal: "committed" | "aborted",
   ): Promise<void> {
     const sequences: Record<number, number> = {};
+    const gone: number[] = [];
     await Promise.all(
       record.parts.map(async (part) => {
         const ref = this.refOf(record, part);
         if (terminal === "committed") {
-          sequences[part.slot] = await callOwner(
-            this.env,
-            [routingKey(part)],
-            (shard) => shard.commitKvPart(ref, record.requestId),
-          );
+          try {
+            sequences[part.slot] = await callOwner(
+              this.env,
+              [routingKey(part)],
+              (shard) => shard.commitKvPart(ref, record.requestId),
+            );
+          } catch (error) {
+            // Every part voted yes, so a part that is neither prepared nor
+            // recorded was committed already and its commit record has
+            // expired since (a shard of another part was away longer than
+            // the record is kept), or a restored copy put into service in
+            // place of its shard was restored to before its prepare. In
+            // neither case can repeating the commit change anything; its
+            // sequence is unknown.
+            if (
+              error instanceof DomainError &&
+              error.code === "transaction_not_prepared"
+            ) {
+              gone.push(part.slot);
+              return;
+            }
+            throw error;
+          }
         } else {
           await callOwner(this.env, [routingKey(part)], (shard) =>
             shard.abortKvPart(ref, record.requestId),
@@ -535,12 +565,29 @@ export class KvTxnEngine {
         }
       }),
     );
+    const failure: Failure | null =
+      gone.length === 0
+        ? record.failure
+        : {
+            code: "transaction_not_prepared",
+            reason: `committed; the part in slot ${gone.join(", ")} had no prepared part and no commit record left (committed earlier with its record expired since, or lost to a restore)`,
+          };
+    if (gone.length > 0) {
+      log("warn", "transaction finished without parts to commit", {
+        txnId: record.txnId,
+        requestId: record.requestId,
+        slots: gone,
+      });
+    }
     this.sql.exec(
-      `UPDATE kv_txns SET state = ?, sequences = ?, purge_at = ?
+      `UPDATE kv_txns SET state = ?, sequences = ?, purge_at = ?,
+                          failure_code = ?, failure_reason = ?
        WHERE txn_id = ? AND state = ? AND attempt = ?`,
       terminal,
       terminal === "committed" ? JSON.stringify(sequences) : null,
       Date.now() + this.config.retentionMs,
+      failure?.code ?? null,
+      failure?.reason ?? null,
       record.txnId,
       record.state,
       record.attempt,

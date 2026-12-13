@@ -10,6 +10,15 @@ changes.
 
 ### Unreleased
 
+- Fix: multi-slot transactions whose commit records expire part by part.
+  A transaction still committing when one part's record expired (a shard
+  of another part away for more than a day) was retried for ever; it now
+  finishes, answering `null` for that part's versions. And a commit record
+  past its expiry but not yet collected counted as present, so a retry
+  after the coordinator had forgotten the transaction applied it in busy
+  slots and answered "already applied" in quiet ones; expired records now
+  count as absent everywhere.
+
 - Fix: a key written with a time-to-live that committed after its own
   expiry (a multi-slot transaction applies its writes at commit, with the
   expiry worked out when the request was parsed) could bring back the
