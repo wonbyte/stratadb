@@ -116,7 +116,10 @@ with the version also in `ETag` and the slot snapshot in
 
 Keys are at most 512 bytes of UTF-8 and may contain slashes, but no
 segment between slashes may be `.` or `..` (URL normalization would fold
-it into another key's path). Encode the key as one URL path segment
+it into another key's path), and a key must be well-formed Unicode: one
+with a lone UTF-16 surrogate (half of a pair, which has no UTF-8) sent in
+a JSON body answers 400 `invalid_request`, since no path could name it.
+Encode the key as one URL path segment
 (`encodeURIComponent`, slashes included); the client does. Values are
 stored byte for byte, including a leading byte-order mark. A value that
 is valid UTF-8 is text, served as `text/plain; charset=utf-8`; any other
@@ -160,7 +163,8 @@ slot are read at one snapshot; the batch as a whole is not one snapshot
 across slots. Its body may be up to 131,072 bytes (128 KiB; 413
 `payload_too_large` beyond): enough for 100 keys of the longest length
 unless JSON escapes them (a control character takes six bytes). The
-client's `getMany` splits by both the key count and the body size.
+client's `getMany` splits by both the key count and the body size (and
+refuses, without sending it, a key no batch body could carry).
 
 **Reads wait for transactions in flight.** While a multi-slot transaction
 is applying its writes, reads of the keys it writes (and listings that

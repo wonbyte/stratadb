@@ -584,7 +584,15 @@ What to know before promoting:
   same transfer again (same id, accounts and amount) once its coordinator
   has forgotten it (more than a day after it finished; before that the
   resend is answered as a replay and does nothing): the applied leg answers "already applied", the missing
-  leg is prepared and committed, exactly once. Do not reverse the applied
+  leg is prepared and committed, exactly once. If the missing leg is the
+  debit and the account no longer holds the amount (or a credit would pass
+  its balance limit), that leg is refused; since the other leg is applied,
+  the coordinator commits anyway and records the leg as lost again
+  (logged as `transfer committed with a leg lost to a restore`): nothing
+  moves, and the transfer stays unpaired. So check the debited account's
+  balance first and, if it is short, fund it (a transfer in from a system
+  account, under a new id, booked as the correction it is) before
+  resending. Do not reverse the applied
   leg with a transfer under a new id: a later resend of the original id
   by its client would then apply the missing leg as well, moving the
   money twice. Transfers that were prepared before the restore

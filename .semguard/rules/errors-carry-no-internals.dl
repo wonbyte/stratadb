@@ -10,7 +10,7 @@
 % unless it is under an `if` that tested `<it> instanceof DomainError`
 % (then the reason is one of ours, passed on). Log the exception
 % (`errorFields`, src/log.ts) and give the client a fixed reason.
-% CONTRIBUTING.md, "Security rules".
+% (THREAT-MODEL.md, G8) CONTRIBUTING.md, "Security rules".
 
 caught(B) :- ts:binding(B, _, catch, _, File, _), startsWith(File, "src/").
 

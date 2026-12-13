@@ -6,7 +6,7 @@
 % (`createClient`, `deleteClient`) and src/config.ts (`saveConfig`) put or
 % delete in it, after validating what they write. SHARD_MAP holds the
 % routing hint, written only by the Directory (src/directory.ts), which
-% owns the shard map. CONTRIBUTING.md, "Security rules".
+% owns the shard map. (THREAT-MODEL.md, I4) CONTRIBUTING.md, "Security rules".
 
 writer("CONFIG", "src/clients.ts").
 writer("CONFIG", "src/config.ts").

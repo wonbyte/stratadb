@@ -123,7 +123,9 @@ and the docs site do not ship in the Worker.
     later replacing the earlier token; operators list the clients after creating one (docs/api.md). KV
     has no conditional write; an exact answer would need client records kept in a Durable Object's
     storage rather than KV. Enforced:
-    `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`.
+    `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`; that only `src/clients.ts` and
+    `src/config.ts` write the CONFIG namespace (token hashes, runtime config), and only the Directory the
+    SHARD_MAP hint, is checked by semguard `kv-writers`.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes
@@ -340,3 +342,18 @@ and the docs site do not ship in the Worker.
   answering a `Result` has no `throw` of its own but marked re-throws of infrastructure errors).
 - G5 No code is built from strings at run time (`eval`, `Function`), in the Worker or the client. Enforced:
   absence in `src/` and `client/src/`; checked by semguard `no-dynamic-code`.
+- G6 A request body is read only with a limit: its Content-Length is checked, its stream counted as it is
+  read and cancelled past the limit, so a caller cannot make the Worker hold more than a route takes.
+  Enforced: `src/http.ts` (`readBodyBytes`, `readBodyText`, `readJsonObject`); checked by semguard
+  `bounded-body-reads` (nothing else reads a request's body, and every read passes its limit).
+- G7 Ids and tokens (client tokens, large values' object names, snapshot ids, generated idempotency keys)
+  come from the platform's cryptographic random source, never `Math.random`. Enforced: `crypto.randomUUID`,
+  `crypto.getRandomValues`; checked by semguard `crypto-randomness` (`Math.random` only for backoff
+  jitter, in `src/retry.ts` and the client).
+- G8 An error a client sees carries a code and a reason written for it, never a caught exception's text
+  (table names, object names, stack frames). Enforced: `src/http.ts` `errorResponse`, `src/errors.ts`;
+  checked by semguard `errors-carry-no-internals`.
+- G9 The Worker's request path holds no storage: the modules that authenticate, parse and route a request
+  reach data only through a Durable Object's methods, so the Shard validates every write again. Enforced:
+  `src/index.ts`, `src/http.ts`, `src/auth.ts`, `src/scope.ts`, `src/routes-*.ts`; checked by semguard
+  `worker-holds-no-storage`.
