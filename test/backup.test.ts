@@ -1049,7 +1049,7 @@ describe("restore safety", () => {
       expect(() =>
         applyRow(state.storage.sql, {
           table: "holds",
-          row: ["alice", "t1", 3, "bob", -5, 0, 1, "extra"],
+          row: ["alice", "t1", 3, "bob", -5, 0, 1, null, "extra"],
         }),
       ).toThrow(/holds/);
     });

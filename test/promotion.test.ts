@@ -1,6 +1,10 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { Directory, Promotion } from "../src/directory";
+import {
+  isMissingMethod,
+  type Directory,
+  type Promotion,
+} from "../src/directory";
 import type { Result } from "../src/errors";
 import {
   directory,
@@ -552,6 +556,83 @@ describe("a cluster promotion whose later copy goes away", () => {
   });
 });
 
+describe("a cluster promotion one of whose copies takes over while it is being abandoned", () => {
+  it("carries on, and every copy takes over once the missing one is restored as planned", async () => {
+    for (const key of KEYS) {
+      await putKey(key, `${key}-first`);
+    }
+    const sources = ["shard-0", "shard-1", "shard-2", "shard-3"];
+    const copies = sources.map((source) => `${source}-race`);
+    const facts: unknown[] = [];
+    const lsns: number[] = [];
+    for (const [index, source] of sources.entries()) {
+      const { currentLsn } = await shardStub(source).flushLog();
+      lsns.push(currentLsn);
+      const copy = shardStub(copies[index] ?? "");
+      valueOf(await copy.restoreFrom(source, { lsn: currentLsn }));
+      facts.push({
+        copy: copies[index],
+        backup: await copy.backupStatus(),
+        records: await copy.listSlots(),
+        pendingHolds: 0,
+      });
+    }
+    valueOf(await shardStub(copies[3] ?? "").discardCopy());
+    await runInDurableObject(directory(), (instance: Directory, state) => {
+      const planCluster = Reflect.get(instance, "planClusterPromotion") as (
+        facts: unknown,
+      ) => unknown;
+      state.storage.transactionSync(() => planCluster.call(instance, facts));
+    });
+    await directory().stepMoves(); // fences every source
+    const promotion = (await status()).promotion;
+    if (promotion === null) {
+      throw new Error("the promotion is planned");
+    }
+    expect(promotion.state).toBe("activating");
+    // A run decides to abandon it (the last copy is gone and none took
+    // over), but a takeover of the first copy already in flight lands
+    // before that run tells the copies.
+    const first = promotion.copies[0];
+    if (first === undefined) throw new Error("no copies");
+    valueOf(
+      await shardStub(first.shard).promoteCopy({
+        promotionId: promotion.id,
+        slots: first.slots,
+        sequences: promotion.sequences ?? {},
+        mapVersion: promotion.version,
+        ...(first.restoredFrom === undefined
+          ? {}
+          : { restoredFrom: first.restoredFrom }),
+        ...(first.restoredLsn === undefined
+          ? {}
+          : { restoredLsn: first.restoredLsn }),
+      }),
+    );
+    await runInDurableObject(directory(), async (instance: Directory) => {
+      const abandon = Reflect.get(instance, "abandonPromotion") as (
+        promotion: Promotion,
+      ) => Promise<void>;
+      await abandon.call(instance, promotion);
+    });
+    expect((await status()).promotion?.abandoning).toBe(false);
+    // The operator restores the missing copy exactly as planned.
+    valueOf(
+      await shardStub(copies[3] ?? "").restoreFrom(sources[3] ?? "", {
+        lsn: lsns[3] ?? 0,
+      }),
+    );
+    for (let step = 0; step < 6 && (await status()).promotion; step++) {
+      await directory().stepMoves();
+    }
+    expect((await status()).promotion).toBeNull();
+    for (const copy of copies) {
+      expect(await shardStub(copy).hasPromotion(promotion.id)).toBe(true);
+    }
+    expect((await getKey(KEY)).value).toBe(`${KEY}-first`);
+  });
+});
+
 describe("a promoted copy's in-doubt holds", () => {
   let counter = 0;
   /** A fresh account id that the initial map places on `shard`. */
@@ -636,5 +717,23 @@ describe("a promoted copy's in-doubt holds", () => {
     // The transfer is on both legs, as it was before the restore.
     expect(await balance(alice)).toBe(60);
     expect(await balance(bob)).toBe(40);
+  });
+});
+
+describe("a promotion step during a rolling deploy", () => {
+  it("recognises a shard that does not have the step's method yet", async () => {
+    const stub = shardStub("shard-0");
+    const method: unknown = Reflect.get(stub, "notYetDeployed");
+    if (typeof method !== "function") {
+      throw new Error("a stub has every method name");
+    }
+    const error: unknown = await Promise.resolve()
+      .then(() => Reflect.apply(method, stub, []))
+      .then(
+        () => null,
+        (thrown: unknown) => thrown,
+      );
+    expect(isMissingMethod(error)).toBe(true);
+    expect(isMissingMethod(new Error("network connection lost"))).toBe(false);
   });
 });

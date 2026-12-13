@@ -136,6 +136,56 @@ client_exists`. Not always: two creations, even from one location, can
   that was never rewound such a hold is adopted by the next attempt's
   prepare, so nothing changes there.
 
+- Fix: a committed transfer sent again after its coordinator purged the
+  record could end on one leg only. On a promoted copy still holding the
+  first attempt's leg, the new attempt adopted that hold; if the new
+  attempt was given up (the other shard unreachable), its abort dropped
+  the hold although the other leg's money had moved. A hold now remembers
+  the attempt it was made for when adopted (shard migration 20), an abort
+  of the adopting attempt gives it back to that attempt, due for an
+  in-doubt check, and the coordinator answers `unknown` for an attempt
+  from before its record existed (coordinator migration 5 records the
+  first attempt a record knew), so the shard settles it from the other
+  leg's ledger.
+
+- Fix: a commit that reached a promoted copy holding an earlier attempt's
+  hold of the same leg recorded the leg as lost to a restore
+  (`transfer_not_prepared`), though the in-doubt check later committed
+  the hold anyway. The commit now applies such a hold as it would have
+  been adopted. A leg the coordinator did record as lost is never applied
+  later: an in-doubt hold of it (a late prepare) is told to abort. And a
+  transfer sent again whose one leg answers "already applied" while the
+  other refuses is committed, recording the lost leg, instead of aborted
+  with the refusal. The runbook says to put a lost leg right by sending
+  the same transfer again once its coordinator forgot it, not with a
+  reversing transfer under a new id.
+
+- Fix: a promoted copy holding a prepared part of a multi-slot
+  transaction aborted it when the part was of an earlier attempt of the
+  same transaction that then committed, or when the coordinator had
+  purged the committed transaction's record (a day after it finished):
+  the transaction stayed applied in the other slots only. The coordinator
+  now gives an earlier attempt's part with the same fingerprint the
+  current decision (and its commit applies such a part instead of
+  recording it gone), and remembers each committed transaction's id,
+  attempt, fingerprint and slots for a month after its purge
+  (coordinator migration 6), answering a part of it `commit`. A
+  transaction sent again adopts such a part when it prepares instead of
+  replacing it, and an abort of that attempt gives the part back to the
+  attempt it was prepared for (shard migration 21), as for a transfer's
+  hold.
+
+- Fix: a cluster promotion one of whose copies took over while the
+  Directory was abandoning it (a takeover already in flight) carried on,
+  but the other copies had recorded it as ended and refused to take over
+  for good: their slots answered 503 until an operator intervened. The
+  Directory now has those copies forget it again
+  (`Shard.reopenPromotion`) before carrying on. A promotion step that
+  reaches a shard still running code without the step's method (a
+  rolling deploy) is logged as
+  `promotion waits for shards not yet upgraded`; the runbook says not to
+  deploy or roll back while a promotion is in progress.
+
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`
   by prefix compared live keys with JavaScript's UTF-16 order, so with

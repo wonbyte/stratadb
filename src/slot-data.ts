@@ -77,6 +77,8 @@ export interface HoldRecord {
   readonly amount: number;
   readonly checkAt: number;
   readonly attempt: number;
+  /** See holds.ts Hold. Absent from a source that predates it: null. */
+  readonly adoptedFrom?: number | null;
 }
 
 /**
@@ -313,9 +315,11 @@ function exportHolds(
         amount: number;
         check_at: number;
         attempt: number;
+        adopted_from: number | null;
       }>(
-        `SELECT transfer_id, counterparty, amount, check_at, attempt FROM holds
-         WHERE account_id = ? ORDER BY transfer_id`,
+        `SELECT transfer_id, counterparty, amount, check_at, attempt,
+                adopted_from
+         FROM holds WHERE account_id = ? ORDER BY transfer_id`,
         accountId,
       )
       .toArray()
@@ -326,6 +330,7 @@ function exportHolds(
         amount: row.amount,
         checkAt: row.check_at,
         attempt: row.attempt,
+        adoptedFrom: row.adopted_from,
       })),
   );
   const last = accountIds.at(-1);
@@ -549,8 +554,9 @@ export function importSlotPage(
   for (const row of page.holds) {
     sql.exec(
       `INSERT OR REPLACE INTO holds
-         (account_id, transfer_id, slot, counterparty, amount, check_at, attempt)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (account_id, transfer_id, slot, counterparty, amount, check_at, attempt,
+          adopted_from)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       row.accountId,
       row.transferId,
       slot,
@@ -558,6 +564,7 @@ export function importSlotPage(
       row.amount,
       row.checkAt,
       row.attempt,
+      row.adoptedFrom ?? null,
     );
   }
 }

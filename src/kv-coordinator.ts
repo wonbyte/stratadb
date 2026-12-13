@@ -81,6 +81,11 @@ interface KvTxnRecord {
   readonly requestId: string;
   readonly recoveryAttempts: number;
   readonly attempt: number;
+  /**
+   * The first attempt this record knew (see TxnRecord.knownSince in
+   * coordinator.ts); 0 for a record from before it was kept.
+   */
+  readonly knownSince: number;
 }
 
 type Row = {
@@ -96,6 +101,7 @@ type Row = {
   recovery_attempts: number;
   purge_at: number | null;
   attempt: number;
+  known_since: number | null;
 };
 
 /** Schema, as a Coordinator migration. */
@@ -118,6 +124,34 @@ export const KV_TXNS_MIGRATION: Migration["statements"] = [
    )`,
   "CREATE INDEX kv_txns_by_due ON kv_txns (due_at) WHERE due_at IS NOT NULL",
 ];
+
+/**
+ * The first attempt a record knew, and what is left of a committed
+ * transaction once its record is purged: its id, attempt, fingerprint and
+ * slots, kept for KV_COMMITTED_RETENTION_MS (see resolve).
+ */
+export const KV_COMMITTED_MIGRATION: Migration["statements"] = [
+  "ALTER TABLE kv_txns ADD COLUMN known_since INTEGER",
+  `CREATE TABLE kv_committed (
+     txn_id TEXT PRIMARY KEY,
+     attempt INTEGER NOT NULL,
+     fingerprint TEXT NOT NULL,
+     slots TEXT NOT NULL,
+     forget_at INTEGER NOT NULL
+   )`,
+  "CREATE INDEX kv_committed_by_forget ON kv_committed (forget_at)",
+];
+
+/**
+ * How long a committed transaction is remembered after its record is
+ * purged: as long as a shard's backups are kept (backup.ts
+ * BACKUP_RETENTION_MS), so a promoted copy restored to any point it can be
+ * restored to still learns that a part it holds committed.
+ */
+export const KV_COMMITTED_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
+
+/** Expired tombstones one alarm run deletes, at most. */
+const FORGET_BATCH = 256;
 
 /** Refusals that are a definite "no" vote; anything else is retried. */
 const NO_VOTE_CODES: ReadonlySet<string> = new Set([
@@ -163,6 +197,7 @@ function toRecord(row: Row): KvTxnRecord {
     requestId: row.request_id,
     recoveryAttempts: row.recovery_attempts,
     attempt: row.attempt,
+    knownSince: row.known_since ?? 0,
   };
 }
 
@@ -269,22 +304,59 @@ export class KvTxnEngine {
 
   /**
    * Answers a shard that holds a prepared part and has not heard the
-   * decision. "unknown" when there is no record (see Shard.resolvePart).
+   * decision. Read-only.
+   *
+   * A part of the current attempt takes its decision. A part of an earlier
+   * attempt of the same transaction (same fingerprint, a slot of it) takes
+   * the current attempt's decision too unless that aborted: a shard that
+   * was never rewound holds one only until the current attempt's prepare
+   * replaces it, so it is a promoted copy restored to before that, and the
+   * part has the same writes. Committing it applies what the current
+   * attempt would have; aborting it would leave the transaction applied in
+   * the other slots only.
+   *
+   * No record, or a part of an attempt from before this record (its
+   * record purged): a committed transaction is remembered for a month
+   * after its purge (kv_committed), and a part of it is told to commit.
+   * Otherwise "unknown" without a record (see Shard.resolvePart), and
+   * abort with one.
    */
   resolve(ref: KvPartRef): "commit" | "abort" | "pending" | "unknown" {
     const record = this.read(ref.txnId);
-    if (record === null) {
-      return "unknown";
+    if (record !== null) {
+      const inParts = record.parts.some((part) => part.slot === ref.slot);
+      const aborted = record.state === "aborting" || record.state === "aborted";
+      const going = record.state === "preparing" ? "pending" : "commit";
+      if (record.attempt === ref.attempt) {
+        return !inParts || aborted ? "abort" : going;
+      }
+      if (ref.attempt > record.attempt) {
+        return "abort";
+      }
+      if (
+        inParts &&
+        !aborted &&
+        ref.fingerprint !== undefined &&
+        ref.fingerprint === record.fingerprint
+      ) {
+        return going;
+      }
+      if (ref.attempt >= record.knownSince) {
+        return "abort";
+      }
     }
+    const committed = this.readCommitted(ref.txnId);
     if (
-      record.attempt !== ref.attempt ||
-      !record.parts.some((part) => part.slot === ref.slot) ||
-      record.state === "aborting" ||
-      record.state === "aborted"
+      committed !== null &&
+      committed.slots.includes(ref.slot) &&
+      (committed.attempt === ref.attempt ||
+        (ref.attempt < committed.attempt &&
+          ref.fingerprint !== undefined &&
+          ref.fingerprint === committed.fingerprint))
     ) {
-      return "abort";
+      return "commit";
     }
-    return record.state === "preparing" ? "pending" : "commit";
+    return record === null ? "unknown" : "abort";
   }
 
   /** The stored state of a transaction, or null. For operators and tests. */
@@ -317,16 +389,19 @@ export class KvTxnEngine {
       }
       return existing;
     }
+    const attempt = this.config.nextAttempt(existing?.attempt ?? 0);
     this.sql.exec(
       `INSERT OR REPLACE INTO kv_txns
-         (txn_id, fingerprint, parts, state, request_id, attempt, due_at)
-       VALUES (?, ?, ?, 'preparing', ?, ?, ?)`,
+         (txn_id, fingerprint, parts, state, request_id, attempt, due_at,
+          known_since)
+       VALUES (?, ?, ?, 'preparing', ?, ?, ?, ?)`,
       request.txnId,
       request.fingerprint,
       JSON.stringify(request.parts),
       requestId,
-      this.config.nextAttempt(existing?.attempt ?? 0),
+      attempt,
       Date.now() + this.config.recoveryDelayMs,
+      existing === null ? attempt : existing.knownSince,
     );
     return this.require(request.txnId);
   }
@@ -379,11 +454,26 @@ export class KvTxnEngine {
     if (isTerminal(row.state)) {
       const purgeAt = row.purge_at ?? now + this.config.retentionMs;
       if (purgeAt <= now) {
-        this.sql.exec(
-          "DELETE FROM kv_txns WHERE txn_id = ? AND state = ?",
-          txnId,
-          row.state,
-        );
+        this.storage.transactionSync(() => {
+          if (row.state === "committed") {
+            const parts = toRecord(row).parts;
+            this.sql.exec(
+              `INSERT OR REPLACE INTO kv_committed
+                 (txn_id, attempt, fingerprint, slots, forget_at)
+               VALUES (?, ?, ?, ?, ?)`,
+              txnId,
+              row.attempt,
+              row.fingerprint,
+              JSON.stringify(parts.map((part) => part.slot)),
+              now + KV_COMMITTED_RETENTION_MS,
+            );
+          }
+          this.sql.exec(
+            "DELETE FROM kv_txns WHERE txn_id = ? AND state = ?",
+            txnId,
+            row.state,
+          );
+        });
       } else {
         this.setDue(txnId, purgeAt);
       }
@@ -539,7 +629,11 @@ export class KvTxnEngine {
             sequences[part.slot] = await callOwner(
               this.env,
               [routingKey(part)],
-              (shard) => shard.commitKvPart(ref, record.requestId),
+              (shard) =>
+                shard.commitKvPart(
+                  { ...ref, fingerprint: record.fingerprint },
+                  record.requestId,
+                ),
             );
           } catch (error) {
             // Every part voted yes, so a part that is neither prepared nor
@@ -623,6 +717,35 @@ export class KvTxnEngine {
     return record.recoveryAttempts;
   }
 
+  /** Deletes tombstones past their time (kv_committed), a batch at most. */
+  forgetCommitted(now: number): void {
+    this.sql.exec(
+      `DELETE FROM kv_committed WHERE txn_id IN
+         (SELECT txn_id FROM kv_committed WHERE forget_at <= ? LIMIT ?)`,
+      now,
+      FORGET_BATCH,
+    );
+  }
+
+  private readCommitted(
+    txnId: string,
+  ): { attempt: number; fingerprint: string; slots: number[] } | null {
+    const row = this.sql
+      .exec<{ attempt: number; fingerprint: string; slots: string }>(
+        "SELECT attempt, fingerprint, slots FROM kv_committed WHERE txn_id = ?",
+        txnId,
+      )
+      .toArray()[0];
+    if (row === undefined) {
+      return null;
+    }
+    const parsed: unknown = JSON.parse(row.slots);
+    const slots = Array.isArray(parsed)
+      ? parsed.filter((slot): slot is number => typeof slot === "number")
+      : [];
+    return { attempt: row.attempt, fingerprint: row.fingerprint, slots };
+  }
+
   private setDue(txnId: string, dueAt: number): void {
     this.sql.exec(
       "UPDATE kv_txns SET due_at = ? WHERE txn_id = ?",
@@ -637,7 +760,7 @@ export class KvTxnEngine {
         .exec<Row>(
           `SELECT txn_id, fingerprint, parts, state, failure_code,
                   failure_reason, replayed, sequences, request_id,
-                  recovery_attempts, purge_at, attempt
+                  recovery_attempts, purge_at, attempt, known_since
            FROM kv_txns WHERE txn_id = ?`,
           txnId,
         )

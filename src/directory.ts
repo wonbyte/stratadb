@@ -446,6 +446,17 @@ const MOVE_STATES: readonly MoveState[] = [
   "aborting",
 ];
 
+/**
+ * Whether a Durable Object call failed because the object runs code that
+ * lacks the method: an older version, during a rolling deploy.
+ */
+export function isMissingMethod(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /RPC receiver does not implement/.test(error.message)
+  );
+}
+
 /** A fence higher than every one handed out before. */
 function nextFence(sql: SqlStorage): number {
   return sql
@@ -1583,10 +1594,15 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     let tookOver = false;
     let unfit: string | null = null;
     for (const copy of promotion.copies) {
-      const [backup, done] = await Promise.all([
-        withRetry(() => this.shard(copy.shard).backupStatus()),
-        withRetry(() => this.shard(copy.shard).hasPromotion(promotion.id)),
-      ]);
+      const [backup, done] = await this.promotionStep(
+        promotion,
+        "hasPromotion",
+        () =>
+          Promise.all([
+            withRetry(() => this.shard(copy.shard).backupStatus()),
+            withRetry(() => this.shard(copy.shard).hasPromotion(promotion.id)),
+          ]),
+      );
       if (done) {
         tookOver = true;
       } else if (!matchesPlan(backup, copy)) {
@@ -1626,8 +1642,8 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     );
     let tookOver = false;
     for (const copy of promotion.copies) {
-      const took = await withRetry(() =>
-        this.shard(copy.shard).endPromotion(promotion.id),
+      const took = await this.promotionStep(promotion, "endPromotion", () =>
+        withRetry(() => this.shard(copy.shard).endPromotion(promotion.id)),
       );
       if (!this.isCurrent(promotion, "activating")) {
         return;
@@ -1635,7 +1651,19 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       tookOver ||= took;
     }
     if (tookOver) {
-      // It cannot be undone: carry on, and wait for the missing copy.
+      // It cannot be undone: carry on, and wait for the missing copy. The
+      // copies that recorded it as ended forget that first, or they would
+      // refuse to take over for good; only then may any be asked to (the
+      // row still says abandoning, so promotionOf refuses until then). A
+      // run stopped part way repeats all of this.
+      for (const copy of promotion.copies) {
+        await this.promotionStep(promotion, "reopenPromotion", () =>
+          withRetry(() => this.shard(copy.shard).reopenPromotion(promotion.id)),
+        );
+        if (!this.isCurrent(promotion, "activating")) {
+          return;
+        }
+      }
       this.sql.exec(
         `UPDATE promotion SET abandoning = 0
          WHERE promotion_id = ? AND state = 'activating'`,
@@ -1670,6 +1698,31 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       copy: promotion.copy,
       source: promotion.source,
     });
+  }
+
+  /**
+   * Runs one call of a promotion step on the shards. During a rolling
+   * deploy a shard may still run code without the method the step needs:
+   * that is logged as such, so the operator knows to finish the deploy
+   * (the alarm repeats the step), rather than as an unexplained failure.
+   */
+  private async promotionStep<T>(
+    promotion: Promotion,
+    method: string,
+    step: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await step();
+    } catch (error) {
+      if (isMissingMethod(error)) {
+        log("error", "promotion waits for shards not yet upgraded", {
+          promotionId: promotion.id,
+          method,
+          ...errorFields(error),
+        });
+      }
+      throw error;
+    }
   }
 
   private readPromotion(): Promotion | null {

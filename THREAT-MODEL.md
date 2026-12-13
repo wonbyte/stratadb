@@ -168,7 +168,9 @@ and the docs site do not ship in the Worker.
     `src/routes-transactions.ts`, `src/scope.ts`; checked by semguard `scoped-data-routes`.
   - I8 A commit applies all writes or none, only if every read is still at its version; a part's commit
     or abort that reaches a shard not owning its slot is refused with `stale_map` and routed again, never
-    taken as done. Enforced: `src/kv-txn.ts`, `src/coordinator.ts`, `src/kv-coordinator.ts`; modelled in
+    taken as done; a promoted copy's part of an earlier attempt of the transaction, or of a committed one
+    whose record was purged (remembered in `kv_committed`), commits with the rest, and a newer attempt
+    adopts it and gives it back if it aborts. Enforced: `src/kv-txn.ts`, `src/coordinator.ts`, `src/kv-coordinator.ts`; modelled in
     `specs/kv-commit-expiry.spock`; that a `transactionSync` callback never waits (no `await`, no
     call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
 - sinks: shard SQL across slots.
@@ -196,8 +198,10 @@ and the docs site do not ship in the Worker.
     `server-timing-api-token-only`.
   - I10 A user account never goes below zero; a transfer id moves money at most once; after a promotion
     rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
-    (unless that shard was restored to before it held the leg). Enforced: `src/ledger.ts`,
-    `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
+    (unless that shard was restored to before it held the leg), also when the transfer is sent again after
+    its record's purge and that attempt is given up (an adopted hold goes back to the attempt it was made
+    for); a leg the coordinator recorded as lost is never applied later. Enforced: `src/ledger.ts`,
+    `src/holds.ts` (`abortLeg`), `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
     `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.
@@ -248,8 +252,10 @@ and the docs site do not ship in the Worker.
     carry the promotion id, a source refuses a fence and ignores an unfence of a promotion that is over there
     (abandoned or purged), the Directory runs one step at a time and re-reads the promotion after every call,
     and a copy takes over only for the promotion in progress for it, only as the restore it was planned from,
-    and never once it has been told the promotion is abandoned. Enforced: `src/promotion.ts`,
-    `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `promoteCopy`,
+    and never once it has been told the promotion is abandoned; if one took over while the promotion was
+    being abandoned, the Directory has the others forget the abandonment (`reopenPromotion`) and carries
+    on. Enforced: `src/promotion.ts`,
+    `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `reopenPromotion`, `promoteCopy`,
     `src/directory.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
     `specs/promotion.spock`; checked by
     semguard `clock-orders-nothing` (no version from `Date.now()`).

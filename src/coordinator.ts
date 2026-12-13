@@ -56,6 +56,7 @@ import type {
 } from "./ledger";
 import { errorFields, log } from "./log";
 import {
+  KV_COMMITTED_MIGRATION,
   KV_TXNS_MIGRATION,
   KvTxnEngine,
   type KvTxnOutcome,
@@ -98,6 +99,20 @@ export interface TxnRecord {
    * driver, a late prepare, an old hold) can act on the current one.
    */
   readonly attempt: number;
+  /**
+   * The first attempt this record knew: the attempt it was created for.
+   * A record replaced by a new attempt (after an abort) keeps it, so every
+   * attempt from this one on was this record's. A hold of an earlier
+   * attempt is from before the record existed: an earlier use of the id
+   * whose record was purged, which may have committed (see resolve).
+   * Records from before it was kept count as knowing every attempt (0).
+   */
+  readonly knownSince: number;
+  /**
+   * The accounts whose legs the commit found lost to a restore (finish).
+   * Never applied later: an in-doubt hold of one is told to abort.
+   */
+  readonly lostAccounts: readonly string[];
 }
 
 /**
@@ -252,6 +267,21 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     name: "multi-slot key-value transactions",
     statements: KV_TXNS_MIGRATION,
   },
+  {
+    version: 5,
+    name: "the first attempt a record knew, and the legs lost to a restore",
+    statements: [
+      // NULL for a record from before: it counts as knowing every attempt.
+      "ALTER TABLE txns ADD COLUMN known_since INTEGER",
+      // A JSON array of account ids; NULL for none.
+      "ALTER TABLE txns ADD COLUMN lost_accounts TEXT",
+    ],
+  },
+  {
+    version: 6,
+    name: "committed key-value transactions remembered after their purge",
+    statements: KV_COMMITTED_MIGRATION,
+  },
 ];
 
 type TxnRow = {
@@ -267,6 +297,8 @@ type TxnRow = {
   recovery_attempts: number;
   purge_at: number | null;
   attempt: number;
+  known_since: number | null;
+  lost_accounts: string | null;
 };
 
 function toRecord(row: TxnRow): TxnRecord {
@@ -286,7 +318,17 @@ function toRecord(row: TxnRow): TxnRecord {
     requestId: row.request_id,
     recoveryAttempts: row.recovery_attempts,
     attempt: row.attempt,
+    knownSince: row.known_since ?? 0,
+    lostAccounts: row.lost_accounts === null ? [] : parseIds(row.lost_accounts),
   };
+}
+
+/** A JSON array of ids, as finish writes it. */
+function parseIds(json: string): string[] {
+  const parsed: unknown = JSON.parse(json);
+  return Array.isArray(parsed)
+    ? parsed.filter((id): id is string => typeof id === "string")
+    : [];
 }
 
 function isTerminal(state: TxnState): boolean {
@@ -497,6 +539,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * exactly is told to commit once the current attempt has decided to: it
    * is the same leg, on a promoted copy restored to before the current
    * attempt adopted it (see below), and waits while that attempt prepares.
+   * A leg the commit found lost to a restore is told to abort: a hold of it
+   * now is a late prepare, and the leg must not be applied after the
+   * transfer was recorded without it.
    *
    * "No record" is answered `unknown`: a record is always written before
    * the first prepare is sent, so a missing record means the transaction
@@ -504,37 +549,51 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * be a commit the asker missed, because a commit removes both holds
    * before the record is ever deleted; a promoted restored copy can hold
    * one, so the asker decides from the other leg's ledger (see
-   * Shard.decideForgotten).
+   * Shard.decideForgotten). The same goes for a hold of an attempt from
+   * before this record existed (older than `knownSince`): the id was used
+   * before, that record was purged, and nothing here says how its attempt
+   * ended. Its hold may have been adopted by an attempt of this record
+   * that then aborted (holds.ts abortLeg gives it back).
    */
   resolve(leg: TransferLeg): Decision | "unknown" {
     const record = this.read(leg.transferId);
     if (record === null) {
       return "unknown";
     }
-    if (record.state === "aborting" || record.state === "aborted") {
-      return "abort";
-    }
+    const going: Decision = record.state === "preparing" ? "pending" : "commit";
+    const aborted = record.state === "aborting" || record.state === "aborted";
     if (legsOf(record).some((known) => sameLeg(known, leg))) {
-      return record.state === "preparing" ? "pending" : "commit";
+      if (aborted || record.lostAccounts.includes(leg.accountId)) {
+        return "abort";
+      }
+      return going;
     }
-    if (
-      leg.attempt < record.attempt &&
-      legsOf(record).some((known) =>
+    if (leg.attempt < record.attempt) {
+      const sameTransferLeg = legsOf(record).some((known) =>
         sameLeg({ ...known, attempt: leg.attempt }, leg),
-      )
-    ) {
-      // The exact leg of the current transfer, held by an earlier attempt
-      // (an aborted one: only then is an id reused). A shard that was never
-      // rewound holds such a hold only before the current attempt's
-      // prepare reaches it, which adopts it (holds.ts prepareLeg); after
-      // the attempt decided, the leg is that attempt's hold or its entry,
-      // and a late prepare finds the entry and holds nothing. A promoted
-      // restored copy, restored to before the adoption, may hold it while
-      // lacking the leg. It is the same leg (one per account and transfer
-      // id), so it takes the current attempt's decision: committing the
-      // hold applies exactly the entry that attempt would have; aborting
-      // it would leave the other leg's money moved on one side only.
-      return record.state === "preparing" ? "pending" : "commit";
+      );
+      if (
+        sameTransferLeg &&
+        !aborted &&
+        !record.lostAccounts.includes(leg.accountId)
+      ) {
+        // The exact leg of the current transfer, held by an earlier attempt
+        // (an aborted one, or one of a purged record). A shard that was
+        // never rewound holds such a hold only before the current
+        // attempt's prepare reaches it, which adopts it (holds.ts
+        // prepareLeg); after the attempt decided, the leg is that attempt's
+        // hold or its entry, and a late prepare finds the entry and holds
+        // nothing. A promoted restored copy, restored to before the
+        // adoption, may hold it while lacking the leg. It is the same leg
+        // (one per account and transfer id), so it takes the current
+        // attempt's decision: committing the hold applies exactly the entry
+        // that attempt would have; aborting it would leave the other leg's
+        // money moved on one side only.
+        return going;
+      }
+      if (leg.attempt < record.knownSince) {
+        return "unknown";
+      }
     }
     return "abort";
   }
@@ -581,18 +640,20 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       }
       return existing;
     }
+    const attempt = nextAttempt(existing?.attempt ?? 0);
     this.sql.exec(
       `INSERT OR REPLACE INTO txns
          (transfer_id, from_account, to_account, amount, state, request_id,
-          attempt, due_at)
-       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?)`,
+          attempt, due_at, known_since)
+       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?, ?)`,
       request.transferId,
       request.fromAccount,
       request.toAccount,
       request.amount,
       requestId,
-      nextAttempt(existing?.attempt ?? 0),
+      attempt,
       Date.now() + RECOVERY_DELAY_MS,
+      existing === null ? attempt : existing.knownSince,
     );
     return this.require(request.transferId);
   }
@@ -654,6 +715,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         ALARM_BATCH,
       )
       .toArray();
+    this.kv.forgetCommitted(now);
     await Promise.all([
       ...due.map((row) => this.recover(row.transfer_id, now)),
       ...this.kv
@@ -760,8 +822,23 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       legs.map((leg) => this.vote(leg, record.requestId)),
     );
     const refusal = votes.find((vote) => !vote.yes);
-    if (refusal !== undefined && !refusal.yes) {
+    const appliedSomewhere = votes.some(
+      (vote) => vote.yes && vote.outcome === "applied",
+    );
+    if (refusal !== undefined && !refusal.yes && !appliedSomewhere) {
       this.decide("aborting", refusal.failure, false, record);
+    } else if (refusal !== undefined && !refusal.yes) {
+      // One leg is in its ledger already: this transfer committed before
+      // (an earlier attempt, whose record has been purged), and the other
+      // shard, refusing, is a promoted copy restored to before it held its
+      // leg. Aborting would not undo the applied leg; committing records
+      // the lost leg (finish) where an operator looks for it.
+      log("warn", "transfer refused on one leg but applied on the other", {
+        transferId: record.transfer.transferId,
+        requestId: record.requestId,
+        failure: refusal.failure.code,
+      });
+      this.decide("committing", null, false, record);
     } else {
       // Both legs already in the ledger: an earlier run (whose record has
       // since been purged) or the single-shard path committed this transfer.
@@ -899,12 +976,15 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
     this.sql.exec(
       `UPDATE txns SET state = ?, purge_at = ?, failure_code = ?,
-                       failure_reason = ?
+                       failure_reason = ?, lost_accounts = ?
        WHERE transfer_id = ? AND state = ? AND attempt = ?`,
       terminal,
       Date.now() + TXN_RETENTION_MS,
       failure?.code ?? null,
       failure?.reason ?? null,
+      lost.length === 0
+        ? null
+        : JSON.stringify(lost.map((leg) => leg.accountId)),
       transferId,
       record.state,
       record.attempt,
@@ -1009,7 +1089,8 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         .exec<TxnRow>(
           `SELECT transfer_id, from_account, to_account, amount, state,
                   failure_code, failure_reason, replayed, request_id,
-                  recovery_attempts, purge_at, attempt
+                  recovery_attempts, purge_at, attempt, known_since,
+                  lost_accounts
            FROM txns WHERE transfer_id = ?`,
           transferId,
         )

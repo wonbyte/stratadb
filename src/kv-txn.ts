@@ -72,6 +72,14 @@ export interface KvPartRef {
   readonly txnId: string;
   readonly attempt: number;
   readonly slot: number;
+  /**
+   * The transaction's fingerprint. When given, a commit also applies a
+   * part an earlier attempt of the same transaction prepared (see
+   * commitKvPart), and the coordinator can tell such a part from one of a
+   * different transaction under the same id (KvTxnEngine.resolve). Absent
+   * from older callers.
+   */
+  readonly fingerprint?: string;
 }
 
 /** A prepared part as stored: what an in-doubt check needs. */
@@ -109,11 +117,20 @@ export const KV_TXN_MIGRATION_STATEMENTS: Migration["statements"] = [
   "CREATE INDEX kv_locks_by_slot ON kv_locks (slot)",
 ];
 
+/**
+ * Adds the attempt a part was prepared for before a newer attempt of the
+ * same transaction adopted it (see prepareKvPart). NULL: not adopted.
+ */
+export const KV_PART_ADOPTED_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE kv_parts ADD COLUMN adopted_from INTEGER",
+];
+
 type PartRow = {
   txn_id: string;
   slot: number;
   attempt: number;
   check_at: number;
+  fingerprint?: string;
 };
 
 function toPart(row: PartRow): PreparedPart {
@@ -122,6 +139,7 @@ function toPart(row: PartRow): PreparedPart {
     slot: row.slot,
     attempt: row.attempt,
     checkAt: row.check_at,
+    ...(row.fingerprint === undefined ? {} : { fingerprint: row.fingerprint }),
   };
 }
 
@@ -129,18 +147,35 @@ function findPart(
   sql: SqlStorage,
   txnId: string,
   slot: number,
-): (PreparedPart & { fingerprint: string; peers: string | null }) | null {
+):
+  | (PreparedPart & {
+      fingerprint: string;
+      peers: string | null;
+      adoptedFrom: number | null;
+    })
+  | null {
   const row = sql
-    .exec<PartRow & { fingerprint: string; peers: string | null }>(
-      `SELECT txn_id, slot, attempt, check_at, fingerprint, peers FROM kv_parts
-       WHERE txn_id = ? AND slot = ?`,
+    .exec<
+      PartRow & {
+        fingerprint: string;
+        peers: string | null;
+        adopted_from: number | null;
+      }
+    >(
+      `SELECT txn_id, slot, attempt, check_at, fingerprint, peers, adopted_from
+       FROM kv_parts WHERE txn_id = ? AND slot = ?`,
       txnId,
       slot,
     )
     .toArray()[0];
   return row === undefined
     ? null
-    : { ...toPart(row), fingerprint: row.fingerprint, peers: row.peers };
+    : {
+        ...toPart(row),
+        fingerprint: row.fingerprint,
+        peers: row.peers,
+        adoptedFrom: row.adopted_from,
+      };
 }
 
 /**
@@ -219,7 +254,25 @@ export function prepareKvPart(
         `attempt ${part.attempt} of transaction ${part.txnId} is superseded`,
       );
     }
-    // Left by an earlier attempt, which was aborted: not this one's.
+    if (existing.fingerprint === part.fingerprint) {
+      // An earlier attempt of the same transaction: the same writes, its
+      // reads kept valid by its locks ever since. Adopted, remembering the
+      // attempt it was prepared for: that attempt may have committed (its
+      // record purged since, on a promoted copy restored to before the
+      // commit), so an abort of this attempt gives it back (abortKvPart).
+      sql.exec(
+        `UPDATE kv_parts SET attempt = ?,
+                             adopted_from = COALESCE(adopted_from, ?)
+         WHERE txn_id = ? AND slot = ?`,
+        part.attempt,
+        existing.attempt,
+        part.txnId,
+        part.slot,
+      );
+      return "prepared";
+    }
+    // Left by an earlier attempt of another transaction under the same
+    // id, which was aborted: not this one's.
     dropPart(sql, part.txnId, part.slot);
   }
   try {
@@ -284,9 +337,10 @@ export function prepareKvPart(
  * Phase two, commit: apply the part's writes as one commit of the slot.
  * Idempotent: a part already committed answers with its commit sequence.
  * @returns the slot sequence of the commit (the version of each key).
- * @throws DomainError `transaction_not_prepared` when this exact part is
- *   neither prepared nor committed (the coordinator only commits parts it
- *   saw prepared, so this is a bug, surfaced instead of ignored).
+ * @throws DomainError `transaction_not_prepared` when this part (of this
+ *   attempt, or of an earlier one with `ref.fingerprint`) is neither
+ *   prepared nor committed: its commit record expired, or a restored copy
+ *   put into service lost it (see kv-coordinator.ts finish).
  * @throws DomainError `stale_map` / `slot_migrating` when this shard does
  *   not own the slot, checked before anything else.
  */
@@ -314,7 +368,17 @@ export function commitKvPart(
     }
     return committed.seq;
   }
-  if (part === null || part.attempt !== ref.attempt) {
+  // The part of this attempt, or of an earlier attempt of the same
+  // transaction (same fingerprint): a promoted copy restored to before this
+  // attempt's prepare reached it holds that one, with the same writes, its
+  // reads kept valid by its locks ever since. Committing it applies what
+  // this attempt's part would have.
+  const earlierOfSame =
+    part !== null &&
+    ref.fingerprint !== undefined &&
+    part.attempt < ref.attempt &&
+    part.fingerprint === ref.fingerprint;
+  if (part === null || (part.attempt !== ref.attempt && !earlierOfSame)) {
     throw new DomainError(
       "transaction_not_prepared",
       `transaction ${ref.txnId} has no prepared part in slot ${ref.slot}`,
@@ -362,16 +426,41 @@ export function commitKvPart(
 /**
  * Phase two, abort: drop the part's locks, if it is this attempt's.
  * Idempotent; a no-op when there is no such part.
+ *
+ * A part this attempt adopted from an earlier one goes back to that
+ * attempt instead, due for an in-doubt check at `returnedCheckAt` (as a
+ * transfer's adopted hold does, holds.ts abortLeg); null drops it all the
+ * same, for a decision made from the whole restored cluster.
  * @throws DomainError `stale_map` / `slot_migrating` when this shard does
  *   not own the slot.
  */
-export function abortKvPart(sql: SqlStorage, ref: KvPartRef): void {
+export function abortKvPart(
+  sql: SqlStorage,
+  ref: KvPartRef,
+  returnedCheckAt: number | null,
+): void {
   // As in commitKvPart: an abort that reached a former owner is rerouted.
   requireOwned(sql, ref.slot);
   const part = findPart(sql, ref.txnId, ref.slot);
-  if (part !== null && part.attempt === ref.attempt) {
-    dropPart(sql, ref.txnId, ref.slot);
+  if (part === null || part.attempt !== ref.attempt) {
+    return;
   }
+  if (
+    returnedCheckAt !== null &&
+    part.adoptedFrom !== null &&
+    part.adoptedFrom < part.attempt
+  ) {
+    sql.exec(
+      `UPDATE kv_parts SET attempt = adopted_from, adopted_from = NULL,
+                           check_at = ?
+       WHERE txn_id = ? AND slot = ?`,
+      returnedCheckAt,
+      ref.txnId,
+      ref.slot,
+    );
+    return;
+  }
+  dropPart(sql, ref.txnId, ref.slot);
 }
 
 /** Every prepared part, oldest check first. For restored copies. */
@@ -392,7 +481,7 @@ export function dueParts(
 ): PreparedPart[] {
   return sql
     .exec<PartRow>(
-      `SELECT txn_id, slot, attempt, check_at FROM kv_parts
+      `SELECT txn_id, slot, attempt, check_at, fingerprint FROM kv_parts
        WHERE check_at <= ?
          AND slot IN (SELECT slot FROM slots WHERE state = 'owned')
        ORDER BY check_at LIMIT ?`,

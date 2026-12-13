@@ -1,4 +1,4 @@
-import { evictDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ErrorCode, Result } from "../src/errors";
 import type { TransferLeg } from "../src/holds";
@@ -246,21 +246,72 @@ describe("commit and abort", () => {
 });
 
 describe("attempts", () => {
-  it("only commits or aborts the hold of the same attempt", async () => {
+  it("only aborts the hold of the same attempt, and commits none of a newer one", async () => {
+    const shard = await openShard();
+    const later = { ...debit("x1", 70), attempt: 2 };
+    valueOf(await shard.prepareTransfer(later, REQUEST_ID));
+
+    // An abort or commit for another, earlier attempt does not touch it.
+    valueOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID));
+    expect((await shard.auditLedger()).pendingHolds).toBe(1);
+    expect(
+      codeOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID)),
+    ).toBe("transfer_not_prepared");
+    expect(await balanceOf(shard, "alice")).toBe(100);
+
+    valueOf(await shard.commitTransfer(later, REQUEST_ID));
+    expect(await balanceOf(shard, "alice")).toBe(30);
+  });
+
+  it("commits the same leg held by an earlier attempt, as prepare would have adopted it", async () => {
+    // A promoted copy restored to before attempt 2's prepare adopted the
+    // hold: attempt 2's commit applies exactly the entry it would have.
     const shard = await openShard();
     valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
     const later = { ...debit("x1", 70), attempt: 2 };
-
-    // An abort or commit for another attempt does not touch this hold.
     valueOf(await shard.abortTransfer(later, REQUEST_ID));
     expect((await shard.auditLedger()).pendingHolds).toBe(1);
-    expect(codeOf(await shard.commitTransfer(later, REQUEST_ID))).toBe(
-      "transfer_not_prepared",
-    );
-    expect(await balanceOf(shard, "alice")).toBe(100);
-
-    valueOf(await shard.commitTransfer(debit("x1", 70), REQUEST_ID));
+    valueOf(await shard.commitTransfer(later, REQUEST_ID));
     expect(await balanceOf(shard, "alice")).toBe(30);
+    expect((await shard.auditLedger()).pendingHolds).toBe(0);
+    // Not a different leg under an earlier attempt.
+    valueOf(await shard.prepareTransfer(debit("x2", 10), REQUEST_ID));
+    expect(
+      codeOf(
+        await shard.commitTransfer(
+          { ...debit("x2", 11), attempt: 2 },
+          REQUEST_ID,
+        ),
+      ),
+    ).toBe("transfer_not_prepared");
+  });
+
+  it("gives an adopted hold back to its own attempt when the adopting attempt aborts", async () => {
+    const shard = await openShard();
+    valueOf(await shard.prepareTransfer(debit("x1", 70), REQUEST_ID));
+    const second = { ...debit("x1", 70), attempt: 2 };
+    valueOf(await shard.prepareTransfer(second, REQUEST_ID));
+    // Attempt 2 aborts: the hold was attempt 1's, whose outcome this abort
+    // does not know. It stays, as attempt 1's, due for an in-doubt check.
+    valueOf(await shard.abortTransfer(second, REQUEST_ID));
+    const holds = await runInDurableObject(shard, (_instance, state) =>
+      state.storage.sql
+        .exec<{
+          attempt: number;
+          adopted_from: number | null;
+          check_at: number;
+        }>("SELECT attempt, adopted_from, check_at FROM holds")
+        .toArray(),
+    );
+    expect(holds).toHaveLength(1);
+    expect(holds[0]).toMatchObject({ attempt: 1, adopted_from: null });
+    expect(holds[0]?.check_at).toBeLessThanOrEqual(Date.now());
+    // A repeated abort of attempt 2 changes nothing; attempt 1's drops it.
+    valueOf(await shard.abortTransfer(second, REQUEST_ID));
+    expect((await shard.auditLedger()).pendingHolds).toBe(1);
+    valueOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID));
+    expect((await shard.auditLedger()).pendingHolds).toBe(0);
+    expect(await balanceOf(shard, "alice")).toBe(100);
   });
 
   it("lets a newer attempt adopt a hold, and an older one never take it back", async () => {
