@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- `POST /admin/clients` checks each key prefix of a scope as a request's
+  prefix is checked (`validatePrefix`): a prefix with a lone surrogate,
+  under which no key could be addressed, is refused with
+  `invalid_request`.
+
 - Logs: the slot-move lines (`slot move committed`, `slot move aborted`)
   no longer carry the move's copy cursor, whose key could be a key, an
   account id, an idempotency key or a transfer id; they log the move's
