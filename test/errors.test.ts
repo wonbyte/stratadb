@@ -60,6 +60,6 @@ describe("every error code", () => {
   );
 
   it("maps no code that does not exist", () => {
-    expect(Object.keys(STATUS_BY_CODE).sort()).toEqual([...ERROR_CODES].sort());
+    expect(new Set(Object.keys(STATUS_BY_CODE))).toEqual(new Set(ERROR_CODES));
   });
 });

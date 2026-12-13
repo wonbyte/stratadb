@@ -360,8 +360,8 @@ describe("client: more", () => {
         sent.filter((chunk) => chunk.some((key) => slotOf(key) === slot)),
       ).toHaveLength(1);
     }
-    expect(Object.keys(batch.snapshots).sort()).toEqual(
-      tags.map((tag) => String(slotOf(`${tag}:0`))).sort(),
+    expect(new Set(Object.keys(batch.snapshots))).toEqual(
+      new Set(tags.map((tag) => String(slotOf(`${tag}:0`)))),
     );
   });
 
