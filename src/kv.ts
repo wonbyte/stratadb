@@ -784,7 +784,13 @@ export function writeVersion(
     slot,
     write.value,
     now,
-    write.value === null ? null : (write.expiresAt ?? null),
+    // Never before the write itself (see collectGarbage): a value that
+    // commits after its expiry reads as absent all the same.
+    write.value === null ||
+      write.expiresAt === undefined ||
+      write.expiresAt === null
+      ? null
+      : Math.max(write.expiresAt, now),
     write.value === null ? null : (write.blob ?? null),
   );
 }
@@ -808,7 +814,12 @@ export function collectGarbage(
   const cutoff = now - VERSION_RETENTION_MS;
   // A current version past its time-to-live goes like a tombstone: it
   // reads as absent for every snapshot already, and the versions before it
-  // were superseded earlier still, so they are collected first.
+  // were superseded earlier still, so they are collected first. Its
+  // retention runs from the later of its expiry and its write: a write can
+  // commit after the expiry it was given (a multi-slot transaction applies
+  // its writes at commit, with the expiry worked out when the request was
+  // parsed), and the version it replaced is kept until VERSION_RETENTION_MS
+  // after that write. Collecting this one first would bring that one back.
   const expired = sql
     .exec<{
       key: string;
@@ -820,7 +831,8 @@ export function collectGarbage(
        WHERE slot = ? AND (
          (superseded_at IS NOT NULL AND superseded_at < ?) OR
          (superseded_seq IS NULL AND value IS NULL AND written_at < ?) OR
-         (superseded_seq IS NULL AND expires_at IS NOT NULL AND expires_at < ?)
+         (superseded_seq IS NULL AND expires_at IS NOT NULL
+          AND MAX(expires_at, written_at) < ?)
        )
        ORDER BY key, seq LIMIT ?`,
       slot,
@@ -911,7 +923,7 @@ export function slotsWithExpiredKeys(
       `SELECT DISTINCT v.slot FROM kv_versions AS v
        JOIN slots AS s ON s.slot = v.slot AND s.state = 'owned'
        WHERE v.expires_at IS NOT NULL AND v.superseded_seq IS NULL
-         AND v.expires_at < ?
+         AND MAX(v.expires_at, v.written_at) < ?
        LIMIT ?`,
       now - VERSION_RETENTION_MS,
       limit,
@@ -924,7 +936,7 @@ export function slotsWithExpiredKeys(
 export function nextExpirySweep(sql: SqlStorage): number | null {
   const row = sql
     .exec<{ at: number | null }>(
-      `SELECT MIN(expires_at) AS at FROM kv_versions
+      `SELECT MIN(MAX(expires_at, written_at)) AS at FROM kv_versions
        WHERE expires_at IS NOT NULL AND superseded_seq IS NULL`,
     )
     .one();

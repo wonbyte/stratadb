@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- Fix: a key written with a time-to-live that committed after its own
+  expiry (a multi-slot transaction applies its writes at commit, with the
+  expiry worked out when the request was parsed) could bring back the
+  value it had overwritten once garbage collection ran. A version's
+  retention now runs from the later of its expiry and its write, and a
+  write's stored expiry is never earlier than the write.
+
 - Development only: GitHub Actions now only runs checks. `ci.yml` runs
   `npm run check` on every pull request and push to `main`, on
   GitHub-hosted runners, and is the only workflow: the deploy, client
