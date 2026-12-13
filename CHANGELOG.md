@@ -119,7 +119,11 @@ changes.
   current decision (and its commit applies such a part instead of
   recording it gone), and remembers each committed transaction's id,
   attempt, fingerprint and slots for a month after its purge
-  (coordinator migration 6), answering a part of it `commit`.
+  (coordinator migration 6), answering a part of it `commit`. A
+  transaction sent again adopts such a part when it prepares instead of
+  replacing it, and an abort of that attempt gives the part back to the
+  attempt it was prepared for (shard migration 21), as for a transfer's
+  hold.
 
 - Fix: a cluster promotion one of whose copies took over while the
   Directory was abandoning it (a takeover already in flight) carried on,
@@ -128,9 +132,9 @@ changes.
   Directory now has those copies forget it again
   (`Shard.reopenPromotion`) before carrying on. A promotion step that
   reaches a shard still running code without the step's method (a
-  rolling deploy) is logged as `promotion waits for shards not yet
-  upgraded`; the runbook says not to deploy or roll back while a
-  promotion is in progress.
+  rolling deploy) is logged as
+  `promotion waits for shards not yet upgraded`; the runbook says not to
+  deploy or roll back while a promotion is in progress.
 
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`

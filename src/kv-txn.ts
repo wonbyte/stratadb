@@ -117,6 +117,14 @@ export const KV_TXN_MIGRATION_STATEMENTS: Migration["statements"] = [
   "CREATE INDEX kv_locks_by_slot ON kv_locks (slot)",
 ];
 
+/**
+ * Adds the attempt a part was prepared for before a newer attempt of the
+ * same transaction adopted it (see prepareKvPart). NULL: not adopted.
+ */
+export const KV_PART_ADOPTED_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE kv_parts ADD COLUMN adopted_from INTEGER",
+];
+
 type PartRow = {
   txn_id: string;
   slot: number;
@@ -139,18 +147,35 @@ function findPart(
   sql: SqlStorage,
   txnId: string,
   slot: number,
-): (PreparedPart & { fingerprint: string; peers: string | null }) | null {
+):
+  | (PreparedPart & {
+      fingerprint: string;
+      peers: string | null;
+      adoptedFrom: number | null;
+    })
+  | null {
   const row = sql
-    .exec<PartRow & { fingerprint: string; peers: string | null }>(
-      `SELECT txn_id, slot, attempt, check_at, fingerprint, peers FROM kv_parts
-       WHERE txn_id = ? AND slot = ?`,
+    .exec<
+      PartRow & {
+        fingerprint: string;
+        peers: string | null;
+        adopted_from: number | null;
+      }
+    >(
+      `SELECT txn_id, slot, attempt, check_at, fingerprint, peers, adopted_from
+       FROM kv_parts WHERE txn_id = ? AND slot = ?`,
       txnId,
       slot,
     )
     .toArray()[0];
   return row === undefined
     ? null
-    : { ...toPart(row), fingerprint: row.fingerprint, peers: row.peers };
+    : {
+        ...toPart(row),
+        fingerprint: row.fingerprint,
+        peers: row.peers,
+        adoptedFrom: row.adopted_from,
+      };
 }
 
 /**
@@ -229,7 +254,25 @@ export function prepareKvPart(
         `attempt ${part.attempt} of transaction ${part.txnId} is superseded`,
       );
     }
-    // Left by an earlier attempt, which was aborted: not this one's.
+    if (existing.fingerprint === part.fingerprint) {
+      // An earlier attempt of the same transaction: the same writes, its
+      // reads kept valid by its locks ever since. Adopted, remembering the
+      // attempt it was prepared for: that attempt may have committed (its
+      // record purged since, on a promoted copy restored to before the
+      // commit), so an abort of this attempt gives it back (abortKvPart).
+      sql.exec(
+        `UPDATE kv_parts SET attempt = ?,
+                             adopted_from = COALESCE(adopted_from, ?)
+         WHERE txn_id = ? AND slot = ?`,
+        part.attempt,
+        existing.attempt,
+        part.txnId,
+        part.slot,
+      );
+      return "prepared";
+    }
+    // Left by an earlier attempt of another transaction under the same
+    // id, which was aborted: not this one's.
     dropPart(sql, part.txnId, part.slot);
   }
   try {
@@ -383,16 +426,41 @@ export function commitKvPart(
 /**
  * Phase two, abort: drop the part's locks, if it is this attempt's.
  * Idempotent; a no-op when there is no such part.
+ *
+ * A part this attempt adopted from an earlier one goes back to that
+ * attempt instead, due for an in-doubt check at `returnedCheckAt` (as a
+ * transfer's adopted hold does, holds.ts abortLeg); null drops it all the
+ * same, for a decision made from the whole restored cluster.
  * @throws DomainError `stale_map` / `slot_migrating` when this shard does
  *   not own the slot.
  */
-export function abortKvPart(sql: SqlStorage, ref: KvPartRef): void {
+export function abortKvPart(
+  sql: SqlStorage,
+  ref: KvPartRef,
+  returnedCheckAt: number | null,
+): void {
   // As in commitKvPart: an abort that reached a former owner is rerouted.
   requireOwned(sql, ref.slot);
   const part = findPart(sql, ref.txnId, ref.slot);
-  if (part !== null && part.attempt === ref.attempt) {
-    dropPart(sql, ref.txnId, ref.slot);
+  if (part === null || part.attempt !== ref.attempt) {
+    return;
   }
+  if (
+    returnedCheckAt !== null &&
+    part.adoptedFrom !== null &&
+    part.adoptedFrom < part.attempt
+  ) {
+    sql.exec(
+      `UPDATE kv_parts SET attempt = adopted_from, adopted_from = NULL,
+                           check_at = ?
+       WHERE txn_id = ? AND slot = ?`,
+      returnedCheckAt,
+      ref.txnId,
+      ref.slot,
+    );
+    return;
+  }
+  dropPart(sql, ref.txnId, ref.slot);
 }
 
 /** Every prepared part, oldest check first. For restored copies. */

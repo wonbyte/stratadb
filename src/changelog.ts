@@ -126,7 +126,15 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
   },
   {
     name: "kv_parts",
-    columns: ["txn_id", "slot", "attempt", "fingerprint", "check_at", "peers"],
+    columns: [
+      "txn_id",
+      "slot",
+      "attempt",
+      "fingerprint",
+      "check_at",
+      "peers",
+      "adopted_from",
+    ],
     primaryKey: ["txn_id", "slot"],
   },
   {

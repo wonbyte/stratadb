@@ -569,6 +569,69 @@ describe("a promoted copy's prepared parts", () => {
     );
   });
 
+  it("keeps a committed transaction whole when it is sent again after a purge and that attempt is given up", async () => {
+    const [a, b] = keysOnDistinctShards(2, "resent-part") as [string, string];
+    const txnId = unique("resent-part");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    const attempt = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    // b commits; a's shard is a copy restored to before its part committed;
+    // the record is purged.
+    const shardB = shardStub(initialOwner(b));
+    expect(
+      (await shardB.commitKvPart({ txnId, attempt, slot: slotOf(b) }, "r")).ok,
+    ).toBe(true);
+    await runInDurableObject(stub, async (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        txnId,
+      );
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    expect(await stub.kvStatus(txnId)).toBeNull();
+    // The client sends it again. Its prepare adopts a's part...
+    await stub.beginKv(request(txnId, [a, b]), "r2");
+    const resent = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    expect(resent).toBeGreaterThan(attempt);
+    const owner = shardStub(initialOwner(a));
+    const part = {
+      txnId,
+      attempt: resent,
+      slot: slotOf(a),
+      fingerprint: `fp-${txnId}`,
+      reads: [],
+      writes: [{ key: a, value: `${txnId}:${a}` }],
+    };
+    expect(
+      await runInDurableObject(owner, (_instance: Shard, state) =>
+        prepareKvPart(state.storage.sql, part, Date.now() + 60_000, Date.now()),
+      ),
+    ).toBe("prepared");
+    // ...and the attempt is given up: its abort gives the part back to the
+    // attempt that committed, which the in-doubt check then commits.
+    await runInDurableObject(stub, (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET state = 'aborted' WHERE txn_id = ?",
+        txnId,
+      );
+    });
+    expect(
+      (
+        await owner.abortKvPart(
+          { txnId, attempt: resent, slot: slotOf(a) },
+          "r",
+        )
+      ).ok,
+    ).toBe(true);
+    expect(await partsOn(owner)).toBe(1);
+    await settleParts(owner);
+    expect(await partsOn(owner)).toBe(0);
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+  });
+
   it("never commits a forgotten transaction's part that the record did not commit", async () => {
     const [a, b] = keysOnDistinctShards(2, "purged-abort") as [string, string];
     const txnId = unique("purged-abort");
