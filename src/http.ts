@@ -273,20 +273,29 @@ export async function readBodyText(
 /**
  * Reads a request body as bytes, refusing more than `maxBytes` without
  * buffering the excess.
+ *
+ * Holds one copy of the body where it can: with a Content-Length, the
+ * bytes are written straight into a buffer of that size; a body that
+ * arrives in one chunk is returned as it is. Only a body of unknown
+ * length in several chunks is joined at the end.
+ *
  * @throws DomainError `payload_too_large`.
  */
 export async function readBodyBytes(
   request: Request,
   maxBytes: number,
 ): Promise<Uint8Array> {
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (declared > maxBytes) {
+  const header = request.headers.get("content-length");
+  const declared =
+    header !== null && /^\d{1,15}$/.test(header) ? Number(header) : null;
+  if (declared !== null && declared > maxBytes) {
     throw tooLarge(maxBytes);
   }
   if (request.body === null) {
     return new Uint8Array(0);
   }
 
+  let buffer = declared === null ? null : new Uint8Array(declared);
   const chunks: Uint8Array[] = [];
   let total = 0;
   const reader = request.body.getReader();
@@ -295,27 +304,40 @@ export async function readBodyBytes(
     if (done) {
       break;
     }
+    const start = total;
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel();
       throw tooLarge(maxBytes);
     }
+    if (buffer !== null && total <= buffer.byteLength) {
+      buffer.set(value, start);
+      continue;
+    }
+    if (buffer !== null) {
+      // More than the Content-Length said: carry on as for an unknown one.
+      chunks.push(buffer.subarray(0, start));
+      buffer = null;
+    }
     chunks.push(value);
   }
-
+  if (buffer !== null) {
+    return total === buffer.byteLength ? buffer : buffer.subarray(0, total);
+  }
+  if (chunks.length === 1 && chunks[0] !== undefined) {
+    return chunks[0];
+  }
   const bytes = new Uint8Array(total);
   let offset = 0;
-  for (const chunk of chunks) {
+  for (const [index, chunk] of chunks.entries()) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
+    // Each chunk can be collected once copied, not only at the end.
+    chunks[index] = EMPTY;
   }
   return bytes;
 }
 
-/**
- * Decodes UTF-8 exactly.
- * @throws DomainError `invalid_request` for bytes that are not UTF-8.
- */
 /** The bytes as text, or null when they are not valid UTF-8. */
 export function tryDecodeUtf8(bytes: Uint8Array): string | null {
   try {
@@ -327,6 +349,39 @@ export function tryDecodeUtf8(bytes: Uint8Array): string | null {
   }
 }
 
+const EMPTY = new Uint8Array(0);
+
+/** How much `isUtf8` decodes at a time. */
+const UTF8_CHECK_SLICE_BYTES = 64 * 1024;
+
+/**
+ * Whether the bytes are valid UTF-8, without holding them as a string:
+ * they are decoded a slice at a time and each slice's text is dropped.
+ */
+export function isUtf8(bytes: Uint8Array): boolean {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  try {
+    for (
+      let start = 0;
+      start < bytes.byteLength;
+      start += UTF8_CHECK_SLICE_BYTES
+    ) {
+      decoder.decode(bytes.subarray(start, start + UTF8_CHECK_SLICE_BYTES), {
+        stream: true,
+      });
+    }
+    // Ending the stream fails on a sequence cut off at the end.
+    decoder.decode();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decodes UTF-8 exactly.
+ * @throws DomainError `invalid_request` for bytes that are not UTF-8.
+ */
 export function decodeUtf8(bytes: Uint8Array): string {
   try {
     // `fatal` makes invalid UTF-8 an error instead of silently replacing

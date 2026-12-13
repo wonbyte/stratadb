@@ -209,6 +209,27 @@ describe("large values", () => {
     expect(await blobObjects()).toHaveLength(1);
   });
 
+  it("tells large text from large bytes by their content type", async () => {
+    const text = unique("large-text");
+    await (await put(text, big("é€x"))).body?.cancel();
+    const textRead = await read(text);
+    expect(textRead.headers.get("content-type")).toBe(
+      "text/plain; charset=utf-8",
+    );
+    await textRead.body?.cancel();
+
+    const binary = unique("large-binary");
+    const bytes = new TextEncoder().encode(big("abc"));
+    // One invalid byte deep inside, past the first slice that is checked.
+    bytes[MAX_VALUE_BYTES * 2] = 0xff;
+    const created = await call(`/kv/${binary}`, { method: "PUT", body: bytes });
+    expect(created.status).toBe(201);
+    await created.body?.cancel();
+    const got = await read(binary);
+    expect(got.headers.get("content-type")).toBe("application/octet-stream");
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(bytes);
+  });
+
   it("keeps one object per write: replays and failed conditions upload nothing lasting", async () => {
     const key = unique("large-once");
     const headers = { "idempotency-key": unique("idem") };

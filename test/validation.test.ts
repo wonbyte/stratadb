@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors";
+import { isUtf8, readBodyBytes } from "../src/http";
 import {
   MAX_ID_BYTES,
   MAX_KEY_BYTES,
@@ -114,5 +115,85 @@ describe("validateAmount", () => {
     ["null", null],
   ])("rejects %s", (_label, amount) => {
     expect(codeOf(() => validateAmount(amount))).toBe("invalid_request");
+  });
+});
+
+describe("reading a request body", () => {
+  function streamed(
+    chunks: readonly Uint8Array[],
+    headers: Record<string, string> = {},
+  ): Request {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    return new Request("https://stratadb.test/", {
+      method: "PUT",
+      body,
+      headers,
+      duplex: "half",
+    } as RequestInit);
+  }
+  const bytes = (...values: number[]) => new Uint8Array(values);
+
+  it("joins chunks of a body of unknown length", async () => {
+    const read = await readBodyBytes(
+      streamed([bytes(1, 2), bytes(3), bytes(4, 5)]),
+      10,
+    );
+    expect([...read]).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("returns a single chunk as it is", async () => {
+    const only = bytes(7, 8, 9);
+    expect([...(await readBodyBytes(streamed([only]), 10))]).toEqual([7, 8, 9]);
+  });
+
+  it("refuses a body over the limit while reading it", async () => {
+    await expect(
+      readBodyBytes(streamed([bytes(1, 2, 3), bytes(4, 5, 6)]), 4),
+    ).rejects.toMatchObject({ code: "payload_too_large" });
+  });
+
+  it("writes a body of known length into one buffer", async () => {
+    const read = await readBodyBytes(
+      streamed([bytes(1, 2), bytes(3, 4)], { "content-length": "4" }),
+      10,
+    );
+    expect([...read]).toEqual([1, 2, 3, 4]);
+  });
+
+  it("copes with a body that differs from its Content-Length", async () => {
+    const shorter = await readBodyBytes(
+      streamed([bytes(1, 2, 3)], { "content-length": "5" }),
+      10,
+    );
+    expect([...shorter]).toEqual([1, 2, 3]);
+    const longer = await readBodyBytes(
+      streamed([bytes(1, 2), bytes(3, 4)], { "content-length": "3" }),
+      10,
+    );
+    expect([...longer]).toEqual([1, 2, 3, 4]);
+  });
+});
+
+describe("checking UTF-8 without decoding to one string", () => {
+  const encoder = new TextEncoder();
+
+  it("accepts text, including characters split across slices", () => {
+    // 64 KiB slices: put a four-byte character across the boundary.
+    const text = `${"a".repeat(64 * 1024 - 2)}\u{1F600}${"b".repeat(10)}`;
+    expect(isUtf8(encoder.encode(text))).toBe(true);
+    expect(isUtf8(new Uint8Array(0))).toBe(true);
+  });
+
+  it("refuses invalid bytes and a sequence cut off at the end", () => {
+    expect(isUtf8(new Uint8Array([0x61, 0xff, 0x62]))).toBe(false);
+    const cut = encoder.encode("ok\u{1F600}").subarray(0, 4);
+    expect(isUtf8(cut)).toBe(false);
   });
 });

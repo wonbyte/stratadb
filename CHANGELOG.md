@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- A large `PUT` holds less memory. With a `Content-Length` the body is
+  written straight into one buffer (a body of unknown length is joined
+  once, freeing its chunks as they are copied), a value above the row
+  limit is checked for UTF-8 a slice at a time instead of being decoded
+  to a string as well, and the bytes go to R2 without another copy.
+
 - `CALLER_RATE_LIMITER` in `wrangler.jsonc` is the documented 6,000 calls
   a minute per caller name; it was 1,000,000 so that the test suite never
   tripped it. The tests now raise it in `vitest.config.ts` instead. The
