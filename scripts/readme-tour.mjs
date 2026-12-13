@@ -9,20 +9,13 @@
 //
 // The tour writes keys, accounts and money and rebalances the cluster, so
 // it is for a throwaway deployment or `wrangler dev` only. For any host but
-// localhost, TOUR_CONFIRM must repeat the host name, and the domain of
-// every deployment in deploy/*.json is refused outright.
+// localhost, TOUR_CONFIRM must repeat the host name, and this project's own
+// production address is refused outright.
 
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
-const REFUSED_HOSTS = readdirSync(new URL("../deploy/", import.meta.url))
-  .filter((file) => file.endsWith(".json"))
-  .map(
-    (file) =>
-      JSON.parse(readFileSync(new URL(`../deploy/${file}`, import.meta.url)))
-        .domain,
-  )
-  .filter((domain) => domain !== undefined);
+const REFUSED_HOSTS = ["db.wonbyte.dev"];
 
 const url = requireEnv("TOUR_URL").replace(/\/$/, "");
 const token = requireEnv("TOUR_TOKEN");
@@ -30,7 +23,7 @@ const admin = requireEnv("TOUR_ADMIN_TOKEN");
 const host = new URL(url).hostname;
 if (REFUSED_HOSTS.includes(host)) {
   fail(
-    `${host} is a deployment in deploy/; the tour writes data and rebalances`,
+    `${host} is a production deployment; the tour writes data and rebalances`,
   );
 }
 if (host !== "localhost" && process.env.TOUR_CONFIRM !== host) {

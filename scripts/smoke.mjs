@@ -6,8 +6,8 @@
 //
 // `--read-only` checks liveness, authentication (including that the data
 // token cannot open operator routes), the shard map and backup status,
-// without writing any test data or scanning whole shards: this is what the
-// deploy workflow runs against production. The full run also writes keys
+// without writing any test data or scanning whole shards: this is the only
+// run allowed against production, after every deploy. The full run also writes keys
 // (deleted again) and ledger accounts (permanent) and runs the cluster
 // audit, and is meant for local development or a deployment that holds no
 // real data yet.
@@ -37,8 +37,9 @@ const apiToken = requireEnv("SMOKE_API_TOKEN");
 const adminToken = requireEnv("SMOKE_ADMIN_TOKEN");
 const readOnly = process.argv.includes("--read-only");
 
-// Unique per workflow run and attempt, so runs never collide and a re-run
-// of the same attempt reuses (idempotently) the same names.
+// Unique per run (or per CI run and attempt, when GITHUB_RUN_ID is set), so
+// runs never collide and a re-run of the same attempt reuses
+// (idempotently) the same names.
 const runId = `${process.env.GITHUB_RUN_ID ?? Date.now()}-${process.env.GITHUB_RUN_ATTEMPT ?? 1}`;
 
 /** Reads a required environment variable or exits with a clear message. */

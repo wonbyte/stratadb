@@ -4,13 +4,17 @@
 # Workers runtime), on the Node.js of .nvmrc and on the oldest Node.js that
 # package.json's "engines" allows.
 #
-# Runs on every pull request, and is called by deploy.yml before a deploy.
+# Runs on every pull request and on every push to main. This is all GitHub
+# Actions does for stratadb: it builds and tests. Nothing here deploys or
+# talks to Cloudflare, and no workflow holds a secret (docs/deploying.md
+# says how to deploy by hand).
 
 name: CI
 
 on:
   pull_request:
-  workflow_call:
+  push:
+    branches: [main]
 
 # The job's GITHUB_TOKEN can only read the repository's code.
 permissions:
@@ -18,14 +22,10 @@ permissions:
 
 jobs:
   check:
-    # The repository variable RUNNER holds the label of self-hosted runners;
-    # when it is not set, jobs run on GitHub-hosted runners. Pull requests
-    # always run GitHub-hosted: their code is not reviewed yet, and
-    # self-hosted runners may also run the production deploy. This
-    # expression only chooses (a pull request can edit it); the control is
-    # on the runners' side (docs/deploying.md, "Self-hosted runners").
-    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
-    # Always bounded: a hung job on a self-hosted runner costs money.
+    # GitHub-hosted: pull request code is not reviewed yet, and a fresh
+    # GitHub-hosted machine keeps nothing from one run to the next.
+    runs-on: ubuntu-latest
+    # Always bounded, so a hung job cannot run for hours.
     timeout-minutes: 15
     steps:
       # Actions are pinned to a full commit SHA: a tag can be moved to
@@ -53,7 +53,7 @@ jobs:
   # "engines"), so that a lock file or a dependency that needs a newer npm
   # or Node.js is caught here and not by a newcomer's `npm ci`.
   oldest-node:
-    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

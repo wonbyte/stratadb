@@ -1,9 +1,0 @@
-{
-  "worker": "stratadb-loadtest",
-  "backupBucket": "stratadb-loadtest-backups",
-  "metricsDataset": "stratadb_requests_loadtest",
-  "rateLimits": {
-    "RATE_LIMITER": { "namespaceId": "1004", "limit": 1000000 },
-    "CALLER_RATE_LIMITER": { "namespaceId": "1005", "limit": 1000000 }
-  }
-}

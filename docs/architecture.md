@@ -474,9 +474,9 @@ move ends and an aborted slot serves. The models of the code before fences
 The load test writes accounts that can never be removed, so run it only
 against a deployment that holds no real data: `npm run dev` locally, or a
 separate test deployment. **Never against production**, which holds live
-data. The "Load test" workflow does the latter for you: it deploys a
-throwaway copy of the Worker with empty storage, runs the test, and deletes
-the copy and its data (see the runbook). For any host other than localhost
+data. The runbook ("Load testing") says how to deploy a throwaway copy of
+the Worker with empty storage by hand, and how to delete it and its data
+afterwards. For any host other than localhost
 the script refuses to start unless `LOAD_CONFIRM` is set to that host name.
 
 ```sh
@@ -534,7 +534,6 @@ requests failed.
 | `src/errors.ts`              | Error codes, `Result`, `DomainError`                |
 | `src/validation.ts`          | Limits and validators shared by Worker and shard    |
 | `src/log.ts`                 | Structured JSON logs                                |
-| `scripts/deploy.sh`          | Deploys one environment together with its secret    |
 | `scripts/restore-drill.mjs`  | Restores every shard from R2 and compares digests   |
 | `scripts/smoke.mjs`          | Smoke test against a deployed Worker                |
 
@@ -546,7 +545,7 @@ Built in eleven steps, each ending with the full gate passing:
 | ---- | ---------------------------------------------------------------- | ----- |
 | 1-2  | Worker, one SQLite shard, key-value API                          | done  |
 | 3    | Double-entry ledger, idempotency, migrations                     | done  |
-| 4    | CI/CD, authentication, production environment                    | done  |
+| 4    | CI, authentication, a production deployment                      | done  |
 | 5    | Sharding, shard map, rebalancing                                 | done  |
 | 6    | Cross-shard transactions (two-phase commit)                      | done  |
 | 7    | Versions, conditional writes, transactions, MVCC                 | done  |
