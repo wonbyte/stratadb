@@ -136,7 +136,9 @@ and the docs site do not ship in the Worker.
   - I5 Every key named by a request, and every listing prefix, is checked against the token's prefixes
     before any shard is called. Enforced: `src/scope.ts` `requireKeys`, `requirePrefix`; checked by semguard
     `scoped-data-routes` (a check runs before any shard, coordinator, read cache or R2 call on every path from
-    a data route handler; which keys it names is left to review and tests). Keys, prefixes and cursors are
+    a data route handler; which keys it names is left to review and tests), and `data-routes-reach-objects-via-router`
+    (the data routes name no Durable Object namespace, so the router's and `coordinatorFor`'s calls are the
+    only ways in that rule has to know). Keys, prefixes and cursors are
     ordered as the shard's SQLite orders them (UTF-8 bytes), never with JavaScript's `<`, which orders
     UTF-16 code units: `src/kv.ts` `compareKeys`; checked by semguard `keys-compared-in-sqlite-order` (also
     no comparator-less `.sort()` and no `localeCompare` in `src/`; sorts of ASCII shard names and account ids

@@ -156,3 +156,17 @@ export function badTimingTests(client: string, headers: Headers) {
 export function goodTimingConjunct(client: string, on: boolean) {
   return on && client === DEFAULT_CLIENT ? { [SERVER_TIMING_HEADER]: "x" } : {};
 }
+
+// Examples for .semguard/rules/data-routes-reach-objects-via-router.dl
+// (with handleBadStub and the transfers through env.COORDINATOR above).
+declare function coordinatorFor(
+  env: object,
+  id: string,
+): { run(id: string): Promise<object> };
+export function badNamespaces(ctx: { env: Record<string, object> }) {
+  const { DIRECTORY } = ctx.env;
+  return [DIRECTORY, ctx.env["SHARD"]];
+}
+export function goodHelper(ctx: { env: object }) {
+  return coordinatorFor(ctx.env, "from.5");
+}
