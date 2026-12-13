@@ -6,11 +6,13 @@ the ledger, with retries that never apply a write twice.
 - **One file, no dependencies.** Plain `fetch`, so it runs in Workers,
   Node 20+, Deno and Bun. Server-side only: a token in a browser is a
   token for everyone, and stratadb sends no CORS headers.
-- **Safe retries.** Every write carries an idempotency key (yours, or a
-  fresh one per call). After a `503`, a `429`, a dropped connection or an
-  attempt that took too long, the client waits (full-jitter backoff, at least the server's `Retry-After`)
-  and sends the same request again with the same key, so the write is
-  applied at most once and the retry reports what happened.
+- **Safe retries.** Every key-value write, commit and transfer carries an
+  idempotency key (yours, or a fresh one per call, made before the first
+  attempt); opening an account needs none, as opening it again returns
+  it. After a `503`, a `429`, a dropped connection or an attempt that took
+  too long, the client waits (full-jitter backoff, at least the server's
+  `Retry-After`) and sends the same request again with the same key, so
+  the write is applied at most once and the retry reports what happened.
 - **Typed errors.** Anything else throws a `StrataError` carrying the
   status, the machine-readable `code`, the `reason` and the `requestId`,
   including a request that got no answer (status 0, code `network` or
@@ -130,8 +132,8 @@ not JSON (`bad_response`), or a 5xx that outlasted the retries, unless it
 is one that changes nothing (`read_only`, `key_locked`, `stale_map`,
 `slot_migrating`). That includes `unavailable`, `transfer_in_progress`,
 `overloaded`, `internal` and a gateway's error without a code (a 502,
-504 or 524, or an HTML 500). Every 4xx means it was not applied. `code` is typed as
-`StrataErrorCode`; the full list is in
+504 or 524, or an HTML 500). Every 4xx means it was not applied. `code`
+is typed as `StrataErrorCode`; the full list is in
 [docs/api.md](../docs/api.md#errors). `LIMITS` exports the API's limits.
 
 ## Recipes

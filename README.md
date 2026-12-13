@@ -15,11 +15,11 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <img alt="TypeScript strict" src="https://img.shields.io/badge/TypeScript-strict-3178c6">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20dependencies-0-success">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-640%2B%20in%20workerd-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-700%2B%20in%20workerd-brightgreen">
 </p>
 
 <p align="center">
-  <a href="https://docs.wonbyte.dev">Docs</a> &middot;
+  <a href="#documentation">Docs</a> &middot;
   <a href="#quickstart">Quickstart</a> &middot;
   <a href="#a-tour-of-the-api">Tour</a> &middot;
   <a href="docs/api.md">API reference</a> &middot;
@@ -225,7 +225,7 @@ curl -X PUT "$URL/kv/session:abc" -H "Authorization: Bearer $TOKEN" \
   -H 'X-Stratadb-Ttl: 3600' -d '{"user": 42}'
 ```
 
-Values above 64 KB, up to 25 MB, work through the same routes: stratadb
+Values above 64 KiB, up to 25 MiB, work through the same routes: stratadb
 keeps them in R2 for you.
 
 ### Status codes at a glance
@@ -381,14 +381,16 @@ design trade-offs and how it is tested, is in
 ## Contributing
 
 ```bash
-npm run check   # types, formatting, all 640+ tests inside the real Workers runtime, and the spock models
+npm run check   # types, formatting, docs build, semguard rules, spock models, then all 700+ tests in workerd
 ```
 
 `npm run check` must pass before every commit. The tests run in `workerd`
 against real Durable Objects, KV, R2 and the Cache API, and include crash
 matrices, fault injection and a linearizability checker. See
-[CONTRIBUTING.md](CONTRIBUTING.md) for how to propose a change, and
-[docs/deploying.md](docs/deploying.md) for the details.
+[CONTRIBUTING.md](CONTRIBUTING.md) for how to propose a change,
+[docs/deploying.md](docs/deploying.md) for the details, and
+[AGENTS.md](AGENTS.md) for the commands, the repository map and the
+invariants in one page, written for coding agents and useful to anyone.
 
 ## License
 

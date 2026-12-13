@@ -9,7 +9,7 @@ Requires Node.js 22.12 or newer (CI uses the version in `.nvmrc`).
 
 ```sh
 npm ci
-npm run check                    # types, formatting and the full test suite
+npm run check                    # types, formatting, docs, semguard, spock, tests
 cp .dev.vars.example .dev.vars   # local API token, ignored by git
 npm run dev                      # local Worker on http://localhost:8787
 ```
@@ -22,8 +22,13 @@ Dependency install scripts are approved per package and version in
 `wrangler.jsonc`, run `npm run types` to regenerate
 `worker-configuration.d.ts` (never edit that file by hand).
 
-The check ends with `npm run spock`: [spock](https://spock.leostera.dev)
-explores every behavior of the models in `specs/` (see
+`npm run check` runs, in order: `wrangler types --check`, `tsc` (the
+Worker, the tests, the client), `prettier --check`, the docs build,
+`npm run semguard` (the security rules in `.semguard/rules`, see
+[CONTRIBUTING](../CONTRIBUTING.md#security-rules)), `npm run spock` and,
+last, the test suite inside workerd (`vitest run`).
+
+[spock](https://spock.leostera.dev) explores every behavior of the models in `specs/` (see
 [How it is verified](architecture.md#how-it-is-verified)) and compares each
 with what it expects, models of known bugs included. The binary is a pinned
 release that `scripts/tool.sh` fetches into `node_modules/.cache`. To check
@@ -168,10 +173,11 @@ After the first deploy:
    (the Worker `stratadb`, the dataset `stratadb_requests`) and `$URL` for
    your deployment's address; replace them if you changed them.
 
-There is no staging environment in this repository's own setup, so nothing
-exercises a new version on Cloudflare before production gets it: the gate
-runs the whole test suite inside the real Workers runtime, and whoever
-deploys is the last check.
+Nothing in this repository exercises a new version on Cloudflare before a
+deployment with real data gets it: the gate runs the whole test suite
+inside the real Workers runtime, and whoever deploys is the last check. A
+throwaway deployment (its own Worker name, bucket and namespaces) is the
+place for the full smoke test, the load test and the README tour.
 
 ### Tokens
 
@@ -200,7 +206,9 @@ npm run docs
 npx wrangler deploy -c wrangler.docs.jsonc
 ```
 
-For your own copy, change its `name` and `routes` first.
+It is served on its `workers.dev` address; change its `name` first if
+you like, and add a `routes` entry with `"custom_domain": true` for a host
+of your own.
 
 ### Rules
 
@@ -215,4 +223,4 @@ For your own copy, change its `name` and `routes` first.
 - A deploy to a deployment that holds real data ends with the read-only
   smoke test (`node scripts/smoke.mjs --read-only`) and nothing else. The
   full smoke test, the load test and the README tour write data: never run
-  them against production.
+  them against a deployment that holds real data.

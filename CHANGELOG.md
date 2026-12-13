@@ -58,11 +58,12 @@ changes.
   without asking a shard: give stratadb a zone of its own
   (`docs/deploying.md`, THREAT-MODEL N6).
 
-- Development only: GitHub Actions now only runs checks. `ci.yml` runs
-  `npm run check` on every pull request and push to `main`, on
-  GitHub-hosted runners, and is the only workflow: the deploy, client
-  publish, latency alert, restore drill, load test and deploy guide check
-  workflows are removed, so no workflow holds a secret or talks to
+- Development only: GitHub Actions only checks and publishes the client.
+  `ci.yml` runs `npm run check` on every pull request and push to `main`,
+  on GitHub-hosted runners; `client.yml` publishes the client after that
+  check, by npm trusted publishing from the `npm` environment. The deploy,
+  latency alert, restore drill, load test and deploy guide check workflows
+  are removed, so no workflow deploys, holds a secret or talks to
   Cloudflare. Deploys are manual: `wrangler.jsonc` is the one
   configuration, deployed with `npx wrangler deploy` (KV namespaces
   provisioned on the first deploy, the R2 bucket `stratadb-backups`
@@ -75,14 +76,12 @@ changes.
   to your own account".
 
 - Development only: stratadb is a standalone project on GitHub again.
-  CI, the production deploy, the client publish and the scheduled
-  monitors and drills run on GitHub Actions (`.github/workflows/`):
+  CI and the client publish run on GitHub Actions (`.github/workflows/`):
   every pull request runs `npm run check` on the Node.js of `.nvmrc` and
-  on Node.js 22.12; a push to `main` deploys `production` after approval
-  in the `production` environment and finishes with the read-only smoke
-  test; the client is published by trusted publishing from the `npm`
-  environment; Dependabot proposes dependency updates. The previous
-  pipeline file, its scripts and `scripts/deps-update.mjs` are removed,
+  on Node.js 22.12; the client is published by trusted publishing from
+  the `npm` environment; Dependabot proposes dependency updates. (The
+  deploy and scheduled workflows this first brought are removed again,
+  above.) The previous pipeline file, its scripts and `scripts/deps-update.mjs` are removed,
   and so is the release bundle that server tags built, which nothing
   released. `docs/deploying.md`, "Deploying".
 
@@ -122,15 +121,9 @@ changes.
   `specs/promotion.spock` (no version issued twice, one owner), each beside
   models of the bugs they rule out.
 
-- Deployments are described by settings files, `deploy/<name>.json`
-  (Worker name, optional custom domain, bucket and dataset names, optional
-  KV namespace ids, rate limits), instead of `env` entries in
-  `wrangler.jsonc`, which now holds no account's values.
-  `scripts/deploy.sh <name>` generates the Wrangler configuration from it
-  (`scripts/deploy-config.mjs`). Production and the load test deploy
-  exactly what they did before, which `npm run check` proves against the
-  old `env` block. `docs/deploying.md` has the steps for another account,
-  starting from `deploy/example.json`.
+- `wrangler.jsonc` holds no account's values: its `env` entries are
+  gone, and the one configuration deploys to any account
+  (`docs/deploying.md`, "Deploy to your own account").
 
 - Slot moves are fenced against late calls. A call that a crashed or
   evicted Directory step left in flight could land after the calls of the
@@ -233,12 +226,11 @@ changes.
 - A ledger `write` token can no longer transfer out of a system account.
   System accounts can go negative, so that created money, which needs
   ledger access `system` (found by a security audit).
-- Every pull request's checks run on GitHub-hosted runners, never on the
-  self-hosted runners that also deploy production; the client is
+- Every pull request's checks run on GitHub-hosted runners; the client is
   published from a GitHub-hosted runner in the `npm` environment.
 - Licensed under Apache-2.0 (server and client).
-- A documentation site, built from README.md and docs/ and published with
-  every deploy: https://docs.wonbyte.dev
+- A documentation site, built from README.md and docs/ (`npm run docs`)
+  and published by hand with `wrangler.docs.jsonc`.
 - The audit no longer reports false faults while slots move: copies a
   move leaves on a shard that is not authoritative for the slot are not
   counted (they made transfers look unpaired), and an audit that finds a

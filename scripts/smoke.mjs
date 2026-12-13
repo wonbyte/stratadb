@@ -7,10 +7,10 @@
 // `--read-only` checks liveness, authentication (including that the data
 // token cannot open operator routes), the shard map and backup status,
 // without writing any test data or scanning whole shards: this is the only
-// run allowed against production, after every deploy. The full run also writes keys
-// (deleted again) and ledger accounts (permanent) and runs the cluster
-// audit, and is meant for local development or a deployment that holds no
-// real data yet.
+// run allowed against a deployment with real data, after every deploy. The
+// full run also writes keys (deleted again) and ledger accounts
+// (permanent) and runs the cluster audit, and is meant for local
+// development or a deployment that holds no real data yet.
 //
 // Every write is idempotent, so re-running a failed job is always safe.
 // Exits with a non-zero status on the first failed check.
@@ -520,7 +520,7 @@ const steps = [
     : [
         // The audit scans every account and entry of every shard, blocking
         // each shard while it runs. Fine on a test deployment; too costly
-        // to run against production on every deploy.
+        // to run against a deployment with real data on every deploy.
         ["audit", checkAudit],
         ["key-value", checkKeyValue],
         ["read path", checkReadPath],

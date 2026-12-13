@@ -21,7 +21,9 @@ CORS headers.
 
 Every `GET` route also answers `HEAD`, with the same status and headers
 and no body. `GET /health` answers `{ "status": "ok", "version": "<id>" }`,
-the id of the Worker version that served it.
+the id of the Worker version that served it, or `null` where the runtime
+gives none (`wrangler dev`, or a Worker without the version metadata
+binding).
 
 Errors are listed, with whether to retry, under [Errors](#errors).
 
@@ -287,7 +289,8 @@ in front of `/admin` if you can: then a leaked admin token alone is not
 enough.
 
 The runtime configuration lives in Workers KV and can be changed without a
-deploy. Changes reach all locations within about a minute.
+deploy. Changes reach all locations within about 90 seconds (KV's edge
+cache of 60 seconds plus each isolate's copy of 30).
 
 | Field                | Default | Meaning                                              |
 | -------------------- | ------- | ---------------------------------------------------- |

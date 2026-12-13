@@ -18,21 +18,27 @@ You need Node.js 22.12 or newer (`.nvmrc`).
 ```sh
 npm ci
 cp .dev.vars.example .dev.vars
-npm run check   # types, formatting, the full suite inside workerd, security rules
+npm run check   # types, formatting, docs build, semguard, spock, then vitest
 npm run dev     # a local stratadb on http://localhost:8787
 ```
 
-`npm run check` must pass before every commit; CI (GitHub Actions,
+`npm run check` runs, in this order: `wrangler types --check` (the
+generated `worker-configuration.d.ts` matches `wrangler.jsonc`), `tsc`
+for the Worker, the tests and the client, `prettier --check`, the
+documentation build (`scripts/build-docs.mjs`, which writes `site/` and
+fails on a broken link; open `site/index.html` to read it as
+published), the semguard rules (`npm run semguard`), the spock models
+(`npm run spock`) and, last, the test suite inside workerd
+(`vitest run`). It must pass before every commit; CI (GitHub Actions,
 `.github/workflows/ci.yml`) runs the same command on every pull request
-and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.12;
-that is all CI does. It
-also builds the documentation site into `site/` (`npm run docs`) and fails
-on a broken link; open `site/index.html` to read it as published.
-After changing `wrangler.jsonc`, run `npm run types`.
+and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.12.
+After changing `wrangler.jsonc`, run `npm run types`. Working with a
+coding agent? [AGENTS.md](AGENTS.md) has the commands, a map of the
+repository and the invariants on one page.
 
 ### Security rules
 
-The last step of `npm run check` is `npm run semguard`
+After the docs build, `npm run check` runs `npm run semguard`
 (`scripts/semguard.sh check`): [semguard](https://github.com/leostera/semguard)
 checks the code against rules over its syntax, and a rule that denies
 fails the check. stratadb's own rules, one per security invariant, are

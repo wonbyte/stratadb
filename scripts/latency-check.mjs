@@ -154,7 +154,7 @@ if (process.env.GITHUB_STEP_SUMMARY) {
   const { appendFileSync } = await import("node:fs");
   appendFileSync(
     process.env.GITHUB_STEP_SUMMARY,
-    `## Production latency\n\`\`\`\n${lines.join("\n")}\n\`\`\`\n`,
+    `## Latency\n\`\`\`\n${lines.join("\n")}\n\`\`\`\n`,
   );
 }
 for (const breach of breaches) {
