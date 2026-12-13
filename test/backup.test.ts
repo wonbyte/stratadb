@@ -730,6 +730,57 @@ describe("snapshots", () => {
     expect(report.restoredLsn).toBe((await shard.backupStatus()).currentLsn);
     expect(await dump(copy)).toEqual(await dump(shard));
   });
+
+  it("refuses a state replaced longer ago than the retention window", async () => {
+    // Its large values' R2 objects are deleted BLOB_GRACE_MS after they
+    // were replaced, so a restore to it could miss them.
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    await shard.flushLog();
+    const point = (await shard.backupStatus()).currentLsn;
+    await writeMixedData(shard, "r2");
+    await shard.flushLog();
+    const name = await nameOf(shard);
+    const restore = (now: number) =>
+      runInDurableObject(unassignedShard(), (_instance: Shard, state) =>
+        restoreFromBackup(
+          env.BACKUPS,
+          name,
+          state.storage.sql,
+          (apply) => state.storage.transactionSync(apply),
+          { lsn: point },
+          undefined,
+          now,
+        ).then(
+          (report) => report.restoredLsn,
+          (error: unknown) => (error as { code?: string }).code,
+        ),
+      );
+    const replacedAt = Date.now();
+    // Inside the window (the state was replaced just now): restorable.
+    expect(await restore(replacedAt + BACKUP_RETENTION_MS - 60_000)).toBe(
+      point,
+    );
+    // Its log is all there, but the state was replaced too long ago.
+    expect(await restore(replacedAt + BACKUP_RETENTION_MS + 60_000)).toBe(
+      "backup_incomplete",
+    );
+    // The newest state was never replaced: always restorable.
+    const newest = await runInDurableObject(
+      unassignedShard(),
+      (_instance: Shard, state) =>
+        restoreFromBackup(
+          env.BACKUPS,
+          name,
+          state.storage.sql,
+          (apply) => state.storage.transactionSync(apply),
+          {},
+          undefined,
+          replacedAt + 10 * BACKUP_RETENTION_MS,
+        ),
+    );
+    expect(newest.restoredLsn).toBe((await shard.backupStatus()).currentLsn);
+  });
 });
 
 describe("a whole cluster", () => {

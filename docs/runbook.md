@@ -455,8 +455,11 @@ changed at all.
 snapshot the shard deletes what only older restores would need: the
 snapshots before the newest one that is more than 30 days old, and the log
 before that snapshot's start (`old backup history deleted` in the log says
-how much). Because pruning follows snapshots, up to about 37 days are kept.
-A restore to an older point fails with `backup_incomplete`. Do not add an
+how much). Because pruning follows snapshots, up to about 37 days are kept,
+but only the last 30 days can be restored: a restore to a state that was
+replaced more than 30 days ago fails with `backup_incomplete`, whether or
+not its log is still there, because the R2 objects of the large values it
+held are deleted 32 days after they were replaced. Do not add an
 R2 lifecycle rule: it cannot tell which objects a restore still needs.
 Superseded values, including applications' sealed secrets, leave R2 with the
 history that holds them.

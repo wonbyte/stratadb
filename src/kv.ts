@@ -259,8 +259,11 @@ export const KV_V15_MIGRATION_STATEMENTS: Migration["statements"] = [
 
 /**
  * How long the R2 object of a large value outlives the last version that
- * referred to it, in milliseconds: longer than backups reach back, so a
- * restore to any point they cover finds every large value it needs.
+ * referred to it, in milliseconds: longer than the backups' retention
+ * window (BACKUP_RETENTION_MS, src/backup.ts), so a restore to any point
+ * inside it finds every large value it needs. History in R2 can reach
+ * further back (pruning follows snapshots), but a restore to a state
+ * replaced more than the window ago is refused (`restoreFromBackup`).
  */
 export const BLOB_GRACE_MS = 32 * 24 * 60 * 60 * 1_000;
 

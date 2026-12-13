@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- Restores: a restore to a state that was replaced more than the
+  retention window (30 days) ago fails with `backup_incomplete`, even
+  when its log is still in R2 (pruning follows snapshots, so up to about
+  37 days are kept). The R2 objects of the large values such a state held
+  are deleted 32 days after they were replaced, so the restore could
+  have referred to objects already gone.
 - Logs: Workers Logs' invocation logs and traces are turned off in
   `wrangler.jsonc` (`observability.logs.invocation_logs` and
   `observability.traces.enabled`, both `false`); the Worker's own log
