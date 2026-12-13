@@ -549,8 +549,17 @@ export class KvTxnEngine {
 
   /**
    * Phase one: every vote, then the decision by compare-and-set. A run that
-   * loses the race to a decision other than commit aborts the parts it
-   * prepared itself, so their locks do not wait for the in-doubt check.
+   * loses the race and finds its own attempt aborting or aborted aborts the
+   * parts it prepared itself, so their locks do not wait for the in-doubt
+   * check. The abort only touches a part of exactly this attempt.
+   *
+   * A run that finds its attempt superseded by a newer one aborts nothing:
+   * the record no longer says how this attempt ended. It may have
+   * committed (the newer attempt being the transaction sent again after
+   * the record was purged), and a late abort of it reaching a promoted copy
+   * restored to when it held this attempt's part would leave the writes in
+   * the other slots only. A part it left is adopted by the newer attempt's
+   * prepare or settled by the in-doubt check.
    */
   private async prepare(record: KvTxnRecord): Promise<void> {
     const votes = await Promise.all(
@@ -566,10 +575,10 @@ export class KvTxnEngine {
       this.decide("committing", null, replayed, record);
     }
     const now = this.require(record.txnId);
-    const goingAhead =
+    const abortingThisAttempt =
       now.attempt === record.attempt &&
-      (now.state === "committing" || now.state === "committed");
-    if (!goingAhead && now.state !== "preparing") {
+      (now.state === "aborting" || now.state === "aborted");
+    if (abortingThisAttempt) {
       await Promise.all(
         record.parts
           .filter((_, index) => votes[index]?.yes === true)

@@ -784,6 +784,65 @@ describe("a promoted copy's prepared parts", () => {
     expect((await read(b)).value).toBe(`${txnId}:${b}`);
   });
 
+  it("never aborts, from a run of a superseded attempt, a part of that attempt", async () => {
+    const [a, b] = keysOnDistinctShards(2, "superseded-run") as [
+      string,
+      string,
+    ];
+    const txnId = unique("superseded-run");
+    const stub = coordinator(txnId);
+    type Engine = {
+      kv: {
+        require(txnId: string): unknown;
+        prepare(record: unknown): Promise<void>;
+      };
+    };
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    // The record as a run of attempt 1's prepare read it, still preparing.
+    const first = await runInDurableObject(stub, (instance: Coordinator) =>
+      (instance as unknown as Engine).kv.require(txnId),
+    );
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    const attempt = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    // Attempt 1 commits b; a's shard is a copy restored to when it held
+    // attempt 1's part. The record is purged.
+    const shardB = shardStub(initialOwner(b));
+    expect(
+      (await shardB.commitKvPart({ txnId, attempt, slot: slotOf(b) }, "r")).ok,
+    ).toBe(true);
+    await runInDurableObject(stub, async (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        txnId,
+      );
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    expect(await stub.kvStatus(txnId)).toBeNull();
+    // The client sends it again, and that attempt ends aborted before it
+    // prepared anything.
+    await stub.beginKv(request(txnId, [a, b]), "r2");
+    await runInDurableObject(stub, (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET state = 'aborted' WHERE txn_id = ?",
+        txnId,
+      );
+    });
+    // The late run of attempt 1's prepare finishes now: a votes
+    // "prepared", b "applied". Attempt 1 committed; the run, finding its
+    // attempt superseded, must not abort its parts.
+    await runInDurableObject(stub, async (instance: Coordinator) => {
+      await (instance as unknown as Engine).kv.prepare(first);
+    });
+    const owner = shardStub(initialOwner(a));
+    expect(await partsOn(owner)).toBe(1);
+    // a's in-doubt check is told attempt 1 committed, and applies it.
+    await settleParts(owner);
+    expect(await partsOn(owner)).toBe(0);
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+  });
+
   it("never commits a forgotten transaction's part that the record did not commit", async () => {
     const [a, b] = keysOnDistinctShards(2, "purged-abort") as [string, string];
     const txnId = unique("purged-abort");
