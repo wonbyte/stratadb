@@ -9,6 +9,18 @@ published when `client/package.json` changes.
 
 ### Unreleased
 
+- Development only: stratadb is a standalone project on GitHub again.
+  CI, the production deploy, the client publish and the scheduled
+  monitors and drills run on GitHub Actions (`.github/workflows/`):
+  every pull request runs `npm run check` on the Node.js of `.nvmrc` and
+  on Node.js 22.12; a push to `main` deploys `production` after approval
+  in the `production` environment and finishes with the read-only smoke
+  test; the client is published by trusted publishing from the `npm`
+  environment; Dependabot proposes dependency updates. The previous
+  pipeline file, its scripts and `scripts/deps-update.mjs` are removed,
+  and so is the release bundle that server tags built, which nothing
+  released. `docs/deploying.md`, "Deploying".
+
 - Development only: five more security rules in `.semguard/rules`.
   `scoped-data-routes`: no data route reaches a shard, a coordinator, the
   read cache or an R2 object before its token's scope is checked.
