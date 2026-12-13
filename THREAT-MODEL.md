@@ -136,7 +136,9 @@ and the docs site do not ship in the Worker.
   - I6 Reads at a snapshot, conditional writes and idempotent replays answer only for the same key and
     request. A token with key prefixes has idempotency keys of its own (stored as `@<client>:<key>`, or
     `@<client>.<digest>` when longer than an id may be), so another client cannot take one it will use or
-    learn that it used one. Enforced: `src/kv.ts`, `src/scope.ts` `storedIdempotencyKey`.
+    learn that it used one: other scoped clients' keys carry their own names, and a client-sent
+    `Idempotency-Key` starting with `@` is refused, so a token whose keys are stored as sent cannot name
+    one. Enforced: `src/kv.ts` `validateClientIdempotencyKey`, `src/scope.ts` `storedIdempotencyKey`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in

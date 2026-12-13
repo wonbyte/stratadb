@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Security, behaviour change: a key-value or transaction
+  `Idempotency-Key` that starts with `@` answers 400 `invalid_request`,
+  as one starting with `auto:` already did. `@<client>:<key>` is how a
+  key-scoped client's keys are stored (below), so `API_TOKEN` or an
+  unscoped client sending `@shop:order-1` would have met client `shop`'s
+  record of `order-1`. Anyone who sends such keys today must change
+  them; transfer ids (`POST /ledger/transfers`) are unaffected.
+
 - Security: idempotency keys and transfer ids are no longer one namespace
   for every client. A client whose scope has `accounts` must use transfer
   ids under one of its account prefixes (403 otherwise); account prefixes

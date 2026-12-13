@@ -273,6 +273,44 @@ describe("review fixes for /kv", () => {
     expect((await errorOf(response)).error).toBe("invalid_request");
   });
 
+  it("refuses a client Idempotency-Key with the reserved @ prefix", async () => {
+    // "@shop:order-1" is how scoped client shop's key "order-1" is stored:
+    // a token whose keys are stored as sent must not be able to name it.
+    for (const supplied of ["@shop:order-1", "@shop.abc", "@"]) {
+      const put = await call(kvPath(unique("at")), {
+        method: "PUT",
+        body: "v",
+        headers: { "idempotency-key": supplied },
+      });
+      expect(put.status, supplied).toBe(400);
+      expect((await errorOf(put)).error).toBe("invalid_request");
+      const del = await call(kvPath(unique("at")), {
+        method: "DELETE",
+        headers: { "idempotency-key": supplied },
+      });
+      expect(del.status, supplied).toBe(400);
+      await del.body?.cancel();
+      const commit = await call("/transactions/commit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": supplied,
+        },
+        body: JSON.stringify({ writes: [{ key: unique("at"), value: "x" }] }),
+      });
+      expect(commit.status, supplied).toBe(400);
+      expect((await errorOf(commit)).error).toBe("invalid_request");
+    }
+    // Elsewhere in a key, @ is still allowed.
+    const ok = await call(kvPath(unique("at")), {
+      method: "PUT",
+      body: "v",
+      headers: { "idempotency-key": unique("order@shop") },
+    });
+    expect(ok.status).toBe(201);
+    await ok.body?.cancel();
+  });
+
   it('refuses keys with a "." or ".." segment in a transaction', async () => {
     for (const key of ["..", ".", "users/../admin", "tmp/./x", "a/.."]) {
       const response = await call("/transactions/commit", {

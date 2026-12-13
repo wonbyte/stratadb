@@ -122,7 +122,13 @@ export function requireTransferId(
  * `@<client>:<key>`, or `@<client>.<SHA-256 of the key>` when that would
  * be longer than an id may be. Client names have neither `:` nor `.`, so
  * no two clients' keys meet. `API_TOKEN` and clients without key prefixes
- * may write every key anyway and keep the key as sent.
+ * may write every key anyway and keep the key as sent; a key sent with a
+ * leading `@` is refused (`validateClientIdempotencyKey`, kv.ts), so such
+ * a key can never be one stored for a scoped client.
+ *
+ * Which form a client's keys take follows its scope: a client deleted and
+ * created again with key prefixes added or removed looks for the other
+ * form, and a retry across that change does not find its first attempt.
  *
  * A retry that spans the deploy of this change (or a rollback of it) looks
  * for the other form and does not find the first attempt's record.

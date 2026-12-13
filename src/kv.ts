@@ -154,9 +154,20 @@ export const CLIENT_KEY_RETENTION_MS = 24 * 60 * 60 * 1_000;
 export const AUTO_KEY_PREFIX = "auto:";
 
 /**
- * Checks an Idempotency-Key sent by a client for a key-value write. The
- * `auto:` prefix is reserved for keys the Worker makes up itself, which are
- * kept only minutes: a client key with it would lose its day of protection.
+ * Prefix of the idempotency keys stored for a client with key prefixes:
+ * `@<client>:<key>` or `@<client>.<digest>` (`storedIdempotencyKey`,
+ * scope.ts).
+ */
+export const CLIENT_KEY_PREFIX = "@";
+
+/**
+ * Checks an Idempotency-Key sent by a client for a key-value write or a
+ * transaction. Two prefixes are reserved:
+ *  - `auto:` for keys the Worker makes up itself, which are kept only
+ *    minutes: a client key with it would lose its day of protection;
+ *  - `@` for the keys stored for clients with key prefixes: a key sent as
+ *    `@shop:order-1` by a token whose keys are stored as sent would be the
+ *    very record client `shop` keeps for its `order-1`.
  *
  * @throws DomainError `invalid_request`.
  */
@@ -164,11 +175,13 @@ export function validateClientIdempotencyKey(
   key: unknown,
 ): asserts key is string {
   validateId(key, "Idempotency-Key");
-  if (key.startsWith(AUTO_KEY_PREFIX)) {
-    throw new DomainError(
-      "invalid_request",
-      `Idempotency-Key must not start with "${AUTO_KEY_PREFIX}"; that prefix is reserved`,
-    );
+  for (const reserved of [AUTO_KEY_PREFIX, CLIENT_KEY_PREFIX]) {
+    if (key.startsWith(reserved)) {
+      throw new DomainError(
+        "invalid_request",
+        `Idempotency-Key must not start with "${reserved}"; that prefix is reserved`,
+      );
+    }
   }
 }
 
