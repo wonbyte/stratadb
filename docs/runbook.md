@@ -487,6 +487,7 @@ curl -s -X POST -H "$AUTH" "$URL/admin/shards/shard-0/snapshot"
 ```
 
 Only one snapshot of a shard runs at a time; a second request answers 409.
+A restored copy that has not been promoted is not backed up, and answers 400.
 
 **Rebuild a shard from R2** into a new, empty shard name. The source is
 not touched:
@@ -565,7 +566,12 @@ What to know before promoting:
   another shard. The deep audit lists such transfers (`unpairedTransfers`,
   and `balanceSum` is off by their amounts). Put them right with
   compensating transfers. Transfers that were prepared before the restore
-  point and decided after it are settled by the copy itself.
+  point and decided after it are settled by the copy itself: it asks their
+  coordinator, or, once the coordinator has forgotten the transfer (a day
+  after it finished), looks for the other leg in its account's ledger and
+  commits only if that leg committed. A transfer decided after the restore
+  point whose leg on the source was prepared after it too is committed
+  without that leg; it shows in `unpairedTransfers`.
 - Promotion is refused while slots are being moved, and a rebalance is
   refused while a promotion runs. It is also refused when a slot the
   source owns now moved onto it after the restore point: the copy has no
@@ -579,7 +585,10 @@ What to know before promoting:
   slots back onto `shard-<n>` names like any other slot move.
 - If the request fails part way, send it again: it resumes. The Directory's
   alarm also carries it on by itself. `GET /admin/shard-map` shows a
-  promotion in progress under `promotion`.
+  promotion in progress under `promotion`. The copy cannot be discarded
+  while it is in progress (400). Should the copy be gone anyway before it
+  took over, the promotion is abandoned (409 `promotion_refused`) and the
+  source serves its slots again.
 
 ### Putting back a few keys
 

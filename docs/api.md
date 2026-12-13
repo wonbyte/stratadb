@@ -216,7 +216,9 @@ on a write. A commit's body may be up to 8 MiB, a read's up to 64 KiB.
 
 A commit that touches one slot answers `{ "snapshot", "snapshots":
 { "<slot>": n }, "versions": { "<key>": n } }`; a multi-slot commit the
-same without `snapshot`.
+same without `snapshot`. A multi-slot commit that took more than a day to
+reach one of its shards may answer `null` for the versions of a slot whose
+part was applied long before (its record of the sequence is gone).
 
 All keys of one **read** must share a **slot**. Put a hash tag in the key
 to guarantee that: keys with the same `{tag}`, such as `{order:42}:header`

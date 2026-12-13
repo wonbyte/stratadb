@@ -58,6 +58,57 @@ changes.
   without asking a shard: give stratadb a zone of its own
   (`docs/deploying.md`, THREAT-MODEL N6).
 
+- Development only: new spock models `specs/ttl-gc.spock` (collecting
+  versions of expiring keys, a write committed after its own expiry
+  included) and `specs/kv-commit-expiry.spock` (multi-slot transactions
+  across commit-record expiry and coordinator purge), and
+  `specs/promotion.spock` now covers a copy discarded mid-promotion, each
+  with models of the bugs fixed above expected to fail.
+
+- Fix: discarding a restored copy while its promotion was in progress
+  left the source's slots fenced for ever, answering 503. A copy now
+  refuses to be discarded while a promotion names it, and a promotion
+  whose copy is gone before it took over is abandoned: the source serves
+  its slots again and the request answers `409 promotion_refused`.
+
+- Fix: the audit's cluster-wide balance sum (`GET /admin/audit` and a
+  cluster restore's report) added each shard's sum as a JavaScript number,
+  exact only up to 2^53, so a small amount of money created or lost could
+  read as a sum of zero. The sums are now added exactly, consistency is
+  judged on the exact total, and the reports gain `exactBalanceSum` (a
+  decimal string; each shard's ledger audit gains
+  `exactAuthoritativeBalanceSum`). `balanceSum` stays a number.
+
+- Fix: `POST /admin/shards/<copy>/snapshot` on a restored copy that had
+  not been promoted never answered, and kept the copy busy: the snapshot
+  waited for change records the copy does not keep. It now answers `400`,
+  and a snapshot whose log cannot reach its end fails instead of waiting.
+
+- Fix: a promoted restored copy aborted a hold it had restored once the
+  transfer's coordinator had forgotten it (a day after it finished), even
+  when the transfer had committed and the other leg's money had moved: the
+  ledger no longer balanced. A shard now settles a hold no coordinator
+  knows from the other leg's ledger, committing it when that leg
+  committed. And a coordinator committing a transfer whose leg a restore
+  had dropped retried for ever; it now commits the other leg, records
+  `transfer_not_prepared` on the transfer and logs an error.
+
+- Fix: multi-slot transactions whose commit records expire part by part.
+  A transaction still committing when one part's record expired (a shard
+  of another part away for more than a day) was retried for ever; it now
+  finishes, answering `null` for that part's versions. And a commit record
+  past its expiry but not yet collected counted as present, so a retry
+  after the coordinator had forgotten the transaction applied it in busy
+  slots and answered "already applied" in quiet ones; expired records now
+  count as absent everywhere.
+
+- Fix: a key written with a time-to-live that committed after its own
+  expiry (a multi-slot transaction applies its writes at commit, with the
+  expiry worked out when the request was parsed) could bring back the
+  value it had overwritten once garbage collection ran. A version's
+  retention now runs from the later of its expiry and its write, and a
+  write's stored expiry is never earlier than the write.
+
 - Development only: GitHub Actions only checks and publishes the client.
   `ci.yml` runs `npm run check` on every pull request and push to `main`,
   on GitHub-hosted runners; `client.yml` publishes the client after that

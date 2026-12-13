@@ -1070,6 +1070,71 @@ describe("restore safety", () => {
   });
 });
 
+describe("a restored copy", () => {
+  /** A copy of a shard with a few writes, restored to its end. */
+  async function restoredCopy(): Promise<ShardStub> {
+    const shard = await freshShard();
+    for (let index = 0; index < 3; index++) {
+      valueOf(
+        await shard.putValue(unique("k"), "v", { kind: "any" }, autoKey()),
+      );
+    }
+    await shard.flushLog();
+    const copy = unassignedShard();
+    valueOf(await copy.restoreFrom(await nameOf(shard), {}));
+    return copy;
+  }
+
+  it("refuses a snapshot instead of waiting for a log it does not keep", async () => {
+    const copy = await restoredCopy();
+    const result = await copy.takeSnapshot();
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.error.code).toBe("invalid_request");
+    const response = await call(
+      `/admin/shards/${await nameOf(copy)}/snapshot`,
+      {
+        method: "POST",
+      },
+    );
+    expect(response.status).toBe(400);
+    await response.body?.cancel();
+  });
+
+  it("stops a snapshot whose log cannot reach its end", async () => {
+    const copy = await restoredCopy();
+    const outcome = await runInDurableObject(copy, async (_instance, state) => {
+      let reads = 0;
+      const real = state.storage.sql;
+      // Counts the reads of the unshipped log, and stops a run that spins.
+      const sql = new Proxy(real, {
+        get(target, property) {
+          if (property === "exec") {
+            return (query: string, ...bindings: SqlStorageValue[]) => {
+              if (query.includes("FROM changelog ORDER BY lsn")) {
+                reads += 1;
+                if (reads > 1_000) {
+                  throw new Error("spinning");
+                }
+              }
+              return target.exec(query, ...bindings);
+            };
+          }
+          const value: unknown = Reflect.get(target, property);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      try {
+        await writeSnapshot(env.BACKUPS, unique("copy"), sql);
+        return { reads, error: "" };
+      } catch (error) {
+        return { reads, error: String(error) };
+      }
+    });
+    expect(outcome.error).toContain("change log");
+    expect(outcome.reads).toBeLessThan(10);
+  });
+});
+
 describe("retention", () => {
   /** Every key under one shard's backup prefix. */
   async function keysOf(name: string): Promise<string[]> {

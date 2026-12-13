@@ -1,0 +1,224 @@
+// Garbage collection of a key's versions when values expire
+// (src/kv.ts writeVersion and collectGarbage; slotsWithExpiredKeys and
+// nextExpirySweep pick when the alarm collects).
+//
+// Every write of a key adds a version and marks the one before it
+// superseded at the write's time. A reader sees the newest version, or
+// nothing if that one has expired. Collection deletes what no reader can
+// need any more: a superseded version once VERSION_RETENTION_MS has passed
+// since it was superseded, and the current version once it has expired
+// and the retention has passed. A write's expiry is worked out when its
+// request is parsed, but the write can commit later: a multi-slot
+// transaction stores its writes at prepare and applies them at commit. So
+// a version can be written already past its expiry, its expiry earlier
+// than its write.
+//
+// What must hold: collection never changes what a reader sees. The newest
+// version left is the newest version written, or a reader of it sees
+// nothing either way; in particular a value that was overwritten never
+// comes back.
+//
+// The fix: an expired current version is kept until the retention has
+// passed since the later of its expiry and its write (the version before
+// it was superseded at that write, and is kept that long), and a write
+// stores an expiry no earlier than itself. Rows stored before the second
+// half may still have an expiry before their write, so the first half
+// must hold on its own.
+//
+// Abstracted away: other keys and slots (collection is per key), deletes
+// and their tombstones (collected like an expired version, at their write
+// plus the retention, already in that order), snapshot reads and the
+// snapshot floor (a read at the latest snapshot is what can go wrong), the
+// batch limit of one collection (oldest first within a key), the alarm's
+// sweep timing (when collection runs, not what it deletes), and wall
+// clocks (one clock, in ticks of the retention time).
+
+const WRITES: Int;
+const MAX_T: Int;
+
+type Nth = 1..=WRITES;
+
+type Time = 0..=MAX_T;
+
+type Value =
+    | A
+    | B
+
+// The fix: retention from the later of expiry and write; the clamp at
+// write.
+const GC_FROM_LATER: Bool;
+const CLAMP: Bool;
+
+// The retention, in ticks.
+const RETENTION: Int;
+
+struct Version {
+    value: Value,
+    written: Time,
+    expires: Option<Time>,
+    superseded: Option<Time>,
+}
+
+struct State {
+    now: Time,
+    writes: Int,
+    // The versions stored, and every version ever written (never
+    // collected), by sequence.
+    stored: Map<Nth, Option<Version>>,
+    history: Map<Nth, Option<Version>>,
+}
+
+fn later(a: Int, b: Int) -> Int {
+    if a < b { b } else { a }
+}
+
+// What a reader sees at `now` in `versions`: the newest one, unless it
+// has expired.
+fn visible(versions: Map<Nth, Option<Version>>, top: Int, now: Int) -> Option<Value> {
+    if top <= 0 {
+        None
+    } else {
+        match versions[top] {
+            None => visible(versions, top - 1, now),
+            Some(v) => match v.expires {
+                None => Some(v.value),
+                Some(e) => if e > now { Some(v.value) } else { None },
+            },
+        }
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            writes: 0,
+            stored: {s -> None for s: Nth},
+            history: {s -> None for s: Nth},
+        }
+    }
+
+    action tick(self) -> State {
+        require self.now < MAX_T;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // A write of `value`, with no expiry or with one worked out at parse
+    // time: any time up to a tick ahead, so possibly already past.
+    action write(self, value: Value, ttl: Option<Time>) -> State {
+        require self.writes < WRITES;
+        let ttl_ok = match ttl {
+            None => true,
+            Some(e) => e <= self.now + 1,
+        };
+        require ttl_ok;
+        let expires = match ttl {
+            None => None,
+            Some(e) => if CLAMP { Some(later(e, self.now)) } else { Some(e) },
+        };
+        let seq = self.writes + 1;
+        let v = Version { value, written: self.now, expires, superseded: None };
+        Self {
+            ..self,
+            writes: seq,
+            stored: self.supersede(self.stored, seq).update(seq, Some(v)),
+            history: self.supersede(self.history, seq).update(seq, Some(v)),
+        }
+    }
+
+    fn supersede(self, versions: Map<Nth, Option<Version>>, seq: Int) -> Map<Nth, Option<Version>> {
+        {
+            s -> match versions[s] {
+                None => None,
+                Some(v) => if s < seq && v.superseded == None {
+                    Some(Version { ..v, superseded: Some(self.now) })
+                } else {
+                    Some(v)
+                },
+            } for s: Nth
+        }
+    }
+
+    // Whether collection at `now` deletes `v`.
+    fn collectable(self, v: Version) -> Bool {
+        match v.superseded {
+            Some(at) => at + RETENTION < self.now,
+            None => match v.expires {
+                None => false,
+                Some(e) => {
+                    let from = if GC_FROM_LATER { later(e, v.written) } else { e };
+                    from + RETENTION < self.now
+                },
+            },
+        }
+    }
+
+    action collect(self) -> State {
+        Self {
+            ..self,
+            stored: {
+                s -> match self.stored[s] {
+                    None => None,
+                    Some(v) => if self.collectable(v) { None } else { Some(v) },
+                } for s: Nth
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.collect(),
+            any value: Value {
+                self.write(value, None),
+                any e: Time { self.write(value, Some(e)) }
+            },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn reads_unchanged(self) -> Bool {
+        visible(self.stored, self.writes, self.now) == visible(self.history, self.writes, self.now)
+    }
+}
+
+model fixed {
+    const WRITES = 2;
+    const MAX_T = 5;
+    const RETENTION = 1;
+    const GC_FROM_LATER = true;
+    const CLAMP = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::reads_unchanged];
+    deadlock = false;
+}
+
+// The code as it is: both halves of the fix.
+model fixed_with_clamp {
+    ..fixed;
+    const CLAMP = true;
+}
+
+// The clamp alone keeps new rows right: their expiry is never before
+// their write, so the old rule collects them in order.
+model clamp_only {
+    ..fixed;
+    const GC_FROM_LATER = false;
+    const CLAMP = true;
+}
+
+// Before the fix. "A" is written; "B" is written a tick later with an
+// expiry its request worked out a tick before, so already past. Once the
+// retention has passed since that expiry, but not since "B" was written,
+// collection deletes "B" and keeps "A" (superseded too recently), and the
+// reader sees "A" again.
+model before_fix {
+    ..fixed;
+    const GC_FROM_LATER = false;
+    expect = invariant(State::reads_unchanged);
+}

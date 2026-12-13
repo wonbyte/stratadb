@@ -18,7 +18,12 @@
  */
 
 import { DIRECTORY_NAME, type DirectoryStatus } from "./directory";
-import type { EntryLeg, EntryLegPage, LedgerAudit } from "./ledger";
+import {
+  sumAuthoritativeBalances,
+  type EntryLeg,
+  type EntryLegPage,
+  type LedgerAudit,
+} from "./ledger";
 import { SLOT_COUNT } from "./partition";
 import { withRetry } from "./retry";
 import { slotsByShard } from "./shard-map";
@@ -39,9 +44,12 @@ export interface ClusterAudit {
   readonly shards: readonly ShardAudit[];
   /**
    * Sum of all balances, each slot counted once on the shard that is
-   * authoritative for it. Zero when money is conserved.
+   * authoritative for it. Zero when money is conserved. Only exact up to
+   * 2^53 in magnitude; `exactBalanceSum` always is.
    */
   readonly balanceSum: number;
+  /** `balanceSum` exactly, as a decimal string. */
+  readonly exactBalanceSum: string;
   /** Prepared transfer legs awaiting a decision, cluster-wide. */
   readonly pendingHolds: number;
   /** Slots that two or more shards claim to own. Must always be empty. */
@@ -215,9 +223,8 @@ async function auditOnce(
 
   // Each slot's rows are counted once, on the shard that is authoritative
   // for it, so a slot being copied is not counted twice.
-  const balanceSum = shards.reduce(
-    (sum, shard) => sum + shard.ledger.authoritativeBalanceSum,
-    0,
+  const balanceSum = sumAuthoritativeBalances(
+    shards.map((shard) => shard.ledger),
   );
   const pendingHolds = shards.reduce(
     (sum, shard) => sum + shard.ledger.pendingHolds,
@@ -227,7 +234,7 @@ async function auditOnce(
 
   const consistent =
     shards.every((shard) => shard.ledger.consistent) &&
-    balanceSum === 0 &&
+    balanceSum === 0n &&
     doublyOwnedSlots.length === 0 &&
     misplacedSlots.length === 0 &&
     (pairing === null || (!pairing.truncated && pairing.unpaired.length === 0));
@@ -236,7 +243,8 @@ async function auditOnce(
     mapVersion: map.version,
     movesInProgress: moves.length,
     shards,
-    balanceSum,
+    balanceSum: Number(balanceSum),
+    exactBalanceSum: balanceSum.toString(),
     pendingHolds,
     doublyOwnedSlots,
     misplacedSlots,

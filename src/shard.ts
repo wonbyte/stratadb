@@ -79,6 +79,7 @@ import {
   LEDGER_MIGRATION_STATEMENTS,
   listEntries,
   listEntryLegs,
+  ownedAccountSlot,
   type Account,
   type AccountKind,
   type CreateAccountOutcome,
@@ -140,9 +141,12 @@ import {
   purgeFencedSlot,
   slotSequences,
   trimCopy,
+  unfenceSlots,
   type PromotionPlan,
 } from "./promotion";
 import { withRetry } from "./retry";
+import { callOwner } from "./router";
+import { DIRECTORY_NAME } from "./directory";
 import {
   beginTracking,
   claimForExport,
@@ -693,6 +697,26 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * The leg a transfer left in an account's ledger, or null when it left
+   * none. Asked by the holder of the transfer's other leg once no
+   * coordinator remembers the transfer (see resolveHold).
+   * @returns `stale_map` or `slot_migrating` if this shard does not serve
+   *   the account.
+   */
+  committedLeg(
+    accountId: string,
+    transferId: string,
+  ): Result<{ counterparty: string; amount: number } | null> {
+    return capture(() => {
+      ownedAccountSlot(this.sql, accountId);
+      const entry = findEntry(this.sql, accountId, transferId);
+      return entry === null
+        ? null
+        : { counterparty: entry.counterparty, amount: entry.amount };
+    });
+  }
+
+  /**
    * Moves money between two accounts of this shard, exactly once per
    * transfer id. See {@link applyTransfer}.
    *
@@ -894,9 +918,21 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /**
    * Writes a complete snapshot of this shard to R2 now.
-   * @returns `snapshot_in_progress` when one is already running.
+   * @returns `snapshot_in_progress` when one is already running, and
+   *   `invalid_request` for a restored copy that has not been promoted.
    */
   async takeSnapshot(): Promise<Result<SnapshotManifest>> {
+    if (readBackupState(this.sql).restoredFrom !== null) {
+      // An inert copy keeps no log of its own, so no snapshot of it could
+      // ever be completed; once promoted it takes one by itself.
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          reason: `${this.shardName()} is a restored copy, which is not backed up until it is promoted`,
+        },
+      };
+    }
     if (this.snapshotRunning) {
       return {
         ok: false,
@@ -1078,14 +1114,32 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * and untouched again. Refused for a live shard and while a restore runs.
    */
   async discardCopy(): Promise<Result<void>> {
+    const refused = (reason: string): Result<void> => ({
+      ok: false,
+      error: { code: "invalid_request", reason },
+    });
     if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
-      return {
-        ok: false,
-        error: {
-          code: "invalid_request",
-          reason: `shard ${this.shardName()} is not a finished or failed restored copy; only those can be discarded`,
-        },
-      };
+      return refused(
+        `shard ${this.shardName()} is not a finished or failed restored copy; only those can be discarded`,
+      );
+    }
+    // The old shard's slots are fenced for the copy from the first step of
+    // a promotion: without the copy they would stay unserved.
+    const promotion = await withRetry(() =>
+      this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
+        this.shardName(),
+      ),
+    );
+    // Re-read: the await let other calls in.
+    if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
+      return refused(
+        `shard ${this.shardName()} is no longer a restored copy; only those can be discarded`,
+      );
+    }
+    if (promotion !== null) {
+      return refused(
+        `shard ${this.shardName()} is being promoted (promotion ${promotion}); it can be discarded once that is over`,
+      );
     }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
@@ -1182,6 +1236,26 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       .exec<{ shard: string }>("SELECT shard FROM blob_heirs")
       .toArray()
       .map((row) => row.shard);
+  }
+
+  /**
+   * Old shard, when a promotion is abandoned before any copy took over:
+   * serve the slots it fenced again (see promotion.ts unfenceSlots), and
+   * forget the copies as heirs of its large values.
+   */
+  unfenceAfterPromotion(
+    slots: readonly number[],
+    mapVersion: number,
+    copies: readonly string[],
+  ): Result<void> {
+    return capture(() =>
+      this.write(() => {
+        unfenceSlots(this.sql, slots, mapVersion);
+        for (const copy of copies) {
+          this.sql.exec("DELETE FROM blob_heirs WHERE shard = ?", copy);
+        }
+      }),
+    );
   }
 
   /** Old shard, once the copy serves: delete the rows of a slot it gave up. */
@@ -1819,8 +1893,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           this.env.COORDINATOR.getByName(hold.transferId).resolve(leg),
         );
       }
-      // Known to neither: over and forgotten, never a missed commit.
-      const decision: Decision = answer === "unknown" ? "abort" : answer;
+      const decision: Decision =
+        answer === "unknown" ? await this.decideForgotten(hold) : answer;
       const applied = capture(() =>
         this.write(() => this.applyDecision(hold, decision)),
       );
@@ -1839,6 +1913,29 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ...errorFields(error),
       });
     }
+  }
+
+  /**
+   * The decision for a hold no coordinator remembers. On a shard that was
+   * never rewound that is a transfer over and forgotten: a commit removes
+   * both holds before the record is deleted, so it was aborted. But a
+   * restored copy put into service (a promotion) can hold a leg its
+   * coordinator committed after the restore point and has since
+   * forgotten: aborting it would keep the other leg's money moved on one
+   * side only. The other leg's ledger, on its live owner, still says what
+   * happened: an entry for this transfer that pairs with this hold means
+   * it committed. Its absence means it did not: the other side then
+   * holds its leg or nothing, and decides abort by this same rule.
+   */
+  private async decideForgotten(hold: Hold): Promise<Decision> {
+    const other = await callOwner(this.env, [hold.counterparty], (shard) =>
+      shard.committedLeg(hold.counterparty, hold.transferId),
+    );
+    return other !== null &&
+      other.counterparty === hold.accountId &&
+      other.amount === -hold.amount
+      ? "commit"
+      : "abort";
   }
 
   /** Asks the coordinator of one prepared part for its decision. */

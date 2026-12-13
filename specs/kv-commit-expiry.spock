@@ -1,0 +1,329 @@
+// Multi-slot key-value transactions across the expiry of their commit
+// records and the purge of their coordinator record (src/kv-txn.ts
+// prepareKvPart, commitKvPart and findCommitted; src/kv.ts
+// dropExpiredRecord and collectGarbage; src/kv-coordinator.ts finish and
+// recover).
+//
+// Each part of a committed transaction leaves a commit record in its slot
+// (kv_commits), which expires a day after that part committed; garbage
+// collection deletes an expired record only when its slot is next
+// written. The coordinator's record is stamped for deletion a day after
+// it finished, which is after every part committed, so it outlives every
+// part's record. Once it is gone the client may send the transaction
+// again: a new attempt, whose parts each answer "applied" if their slot
+// still has the record, or prepare again. The coordinator repeats commits
+// whose replies it lost, possibly after a part's record has expired (the
+// shard of another part was away for more than a day).
+//
+// What must hold:
+// - a transaction the coordinator reports committed applied its writes
+//   the same number of times in every slot: never applied in one slot and
+//   taken as "already applied" in another;
+// - (liveness, in `finishes`) a transaction that is committing ends
+//   committed while the coordinator keeps working.
+//
+// The fixes: a record past its expiry counts as absent whether collected
+// or not; finish takes a part that is neither prepared nor recorded as
+// committed already.
+//
+// Abstracted away: values and reads (a part's writes land or not; read
+// validation and locks only refuse, kv-idempotency.spock), aborts and
+// stale attempts (transfer.spock covers attempts), the in-doubt checks of
+// the shards (they commit or abort a part like the coordinator's calls),
+// restores (a part dropped by a restore looks the same to finish as one
+// whose record expired), wall clocks (the order of expiries is what
+// matters; a record expires at any time after its part committed, and the
+// coordinator record is purged only once no part's record is live), and
+// clock skew between objects.
+
+type Slot;
+
+const ATTEMPTS: Int;
+const FAULTS: Int;
+
+const EXPIRED_IS_ABSENT: Bool;
+const FINISH_TOLERATES_GONE: Bool;
+
+type Record =
+    | NoRecord
+    | Live
+    | Expired
+
+type Phase =
+    | Idle
+    | Preparing
+    | Committing
+    | Committed
+
+type Vote =
+    | Yes
+    | Applied
+
+struct State {
+    // Per slot: the commit record, a prepared part, and how many times the
+    // transaction's writes were applied there.
+    record: Map<Slot, Record>,
+    part: Map<Slot, Bool>,
+    applied: Map<Slot, Int>,
+    phase: Phase,
+    attempts: Int,
+    votes: Map<Slot, Option<Vote>>,
+    acks: Set<Slot>,
+    faults: Int,
+    // Whether the last finished attempt applied anything (not a replay).
+    replayed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            record: {s -> NoRecord for s: Slot},
+            part: {s -> false for s: Slot},
+            applied: {s -> 0 for s: Slot},
+            phase: Idle,
+            attempts: 0,
+            votes: {s -> None for s: Slot},
+            acks: {},
+            faults: 0,
+            replayed: false,
+        }
+    }
+
+    // The record as findCommitted sees it: an expired one is deleted
+    // first, with the fix.
+    fn found(self, s: Slot) -> Record {
+        if EXPIRED_IS_ABSENT && self.record[s] == Expired { NoRecord } else { self.record[s] }
+    }
+
+    fn cleaned(self, s: Slot) -> Map<Slot, Record> {
+        if EXPIRED_IS_ABSENT && self.record[s] == Expired {
+            self.record.update(s, NoRecord)
+        } else {
+            self.record
+        }
+    }
+
+    // ---- The client and the coordinator -------------------------------------
+
+    // The transaction, sent first or again after its coordinator record
+    // was purged.
+    action begin(self) -> State {
+        require self.phase == Idle && self.attempts < ATTEMPTS;
+        Self {
+            ..self,
+            phase: Preparing,
+            attempts: self.attempts + 1,
+            votes: {s -> None for s: Slot},
+            acks: {},
+        }
+    }
+
+    // prepareKvPart. Its reply may be lost.
+    action prepare(self, s: Slot, lost: Bool) -> State {
+        require self.phase == Preparing;
+        require !lost || self.faults < FAULTS;
+        let record = self.cleaned(s);
+        let (part, vote) = if self.found(s) == NoRecord { (true, Yes) } else { (self.part[s], Applied) };
+        Self {
+            ..self,
+            record,
+            part: self.part.update(s, part),
+            votes: if lost { self.votes } else { self.votes.update(s, Some(vote)) },
+            faults: if lost { self.faults + 1 } else { self.faults },
+        }
+    }
+
+    action decide(self) -> State {
+        require self.phase == Preparing;
+        require all s: Slot {
+            self.votes[s] != None
+        };
+        let replay = all s: Slot {
+            self.votes[s] == Some(Applied)
+        };
+        Self {
+            ..self,
+            phase: if replay { Committed } else { Committing },
+            replayed: replay,
+        }
+    }
+
+    // commitKvPart, then what finish makes of its answer. None when the
+    // answer is an error finish repeats.
+    fn commit_part(self, s: Slot) -> Option<State> {
+        if self.found(s) != NoRecord {
+            // A record: done (its own commit, earlier).
+            Some(self)
+        } else if self.part[s] {
+            Some(Self {
+                ..self,
+                record: self.record.update(s, Live),
+                part: self.part.update(s, false),
+                applied: self.applied.update(s, self.applied[s] + 1),
+            })
+        } else if FINISH_TOLERATES_GONE {
+            // transaction_not_prepared, taken as committed long ago.
+            Some(Self { ..self, record: self.cleaned(s) })
+        } else {
+            None
+        }
+    }
+
+    action commit(self, s: Slot, lost: Bool) -> State {
+        require self.phase == Committing;
+        require !lost || self.faults < FAULTS;
+        require let Some(t) = self.commit_part(s);
+        Self {
+            ..t,
+            acks: if lost { t.acks } else { t.acks | {s} },
+            faults: if lost { t.faults + 1 } else { t.faults },
+        }
+    }
+
+    action finish(self) -> State {
+        require self.phase == Committing;
+        require all s: Slot {
+            s in self.acks
+        };
+        Self {
+            ..self,
+            phase: Committed,
+        }
+    }
+
+    // The coordinator's run loses what it held in memory; the alarm
+    // starts the phase again.
+    action crash(self) -> State {
+        require self.faults < FAULTS && (self.phase == Preparing || self.phase == Committing);
+        Self {
+            ..self,
+            votes: {s -> None for s: Slot},
+            acks: {},
+            faults: self.faults + 1,
+        }
+    }
+
+    // The coordinator's record is deleted, a day after it finished: by
+    // then no part's record is live.
+    action purge(self) -> State {
+        require self.phase == Committed;
+        require all s: Slot {
+            self.record[s] != Live
+        };
+        Self {
+            ..self,
+            phase: Idle,
+        }
+    }
+
+    // ---- Time and the slots -------------------------------------------------
+
+    // A day after its part committed, a record expires.
+    action expire(self, s: Slot) -> State {
+        require self.record[s] == Live;
+        Self {
+            ..self,
+            record: self.record.update(s, Expired),
+        }
+    }
+
+    // A write in the slot collects its expired records.
+    action collect(self, s: Slot) -> State {
+        require self.record[s] == Expired;
+        Self {
+            ..self,
+            record: self.record.update(s, NoRecord),
+        }
+    }
+
+    action step(self) -> State {
+        any {
+            self.begin(),
+            self.decide(),
+            self.finish(),
+            any s: Slot { self.prepare(s, false), self.commit(s, false) },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.step(),
+            self.crash(),
+            self.purge(),
+            any s: Slot {
+                self.prepare(s, true),
+                self.commit(s, true),
+                self.expire(s),
+                self.collect(s),
+            },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn whole(self) -> Bool {
+        self.phase == Committed
+        ==> all s: Slot {
+            all t: Slot {
+                self.applied[s] == self.applied[t]
+            }
+        }
+    }
+
+    fn committing(self) -> Bool {
+        self.phase == Committing
+    }
+
+    fn committed(self) -> Bool {
+        self.phase == Committed
+    }
+
+    fn commits_end() -> Temporal {
+        leads_to(State::committing, State::committed)
+    }
+}
+
+// Two slots, the transaction sent twice (the second time after its
+// coordinator record was purged), with up to two lost replies or crashes.
+model fixed {
+    type Slot = {s1, s2};
+    const ATTEMPTS = 2;
+    const FAULTS = 2;
+    const EXPIRED_IS_ABSENT = true;
+    const FINISH_TOLERATES_GONE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::whole];
+    deadlock = false;
+}
+
+// A committing transaction ends committed while the coordinator keeps
+// going (faults are bounded), even when a part's record expires before
+// the coordinator hears that part committed.
+model finishes {
+    ..fixed;
+    const ATTEMPTS = 1;
+    properties = [State::commits_end];
+    fairness = [weakly_fair(|s: State| s.step())];
+}
+
+// An expired record still counted until collected. Both parts commit and
+// both records expire; a write in s1 collects its record there, s2's
+// stays. The coordinator record is purged and the transaction sent again:
+// s1 prepares and applies it a second time, s2 answers "applied".
+model expired_counts {
+    ..fixed;
+    const EXPIRED_IS_ABSENT = false;
+    expect = invariant(State::whole);
+}
+
+// finish repeating transaction_not_prepared. Part s2 commits but the
+// reply is lost; its record expires before the coordinator asks again
+// (it counts as absent from then on, collected or not), and every commit
+// of s2 fails: the transaction stays committing for ever. Before the
+// first fix the same happened once the record was collected.
+model stuck_committing {
+    ..finishes;
+    const FINISH_TOLERATES_GONE = false;
+    expect = property(State::commits_end);
+}
