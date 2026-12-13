@@ -25,8 +25,14 @@ npm install @wonbyte/stratadb-client
 
 Or copy `src/index.ts` into your app: it has no dependencies.
 
-To release a new version, bump `version` in `package.json` and push to
-main; the Client workflow publishes it to npm, with provenance.
+To release a new version, bump `version` in `package.json`, merge it to
+main, and publish it by hand from an up-to-date main; no workflow
+publishes it:
+
+```bash
+npm ci && npx tsc -p client   # from the repository root: builds client/dist
+cd client && npm publish
+```
 
 ## Use
 
@@ -136,7 +142,7 @@ Worker's `wrangler.jsonc`:
 
 ```jsonc
 {
-  "services": [{ "binding": "STRATADB", "service": "stratadb-production" }],
+  "services": [{ "binding": "STRATADB", "service": "stratadb" }],
 }
 ```
 
