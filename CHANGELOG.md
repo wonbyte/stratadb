@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- Development only: new spock models `specs/ttl-gc.spock` (collecting
+  versions of expiring keys, a write committed after its own expiry
+  included) and `specs/kv-commit-expiry.spock` (multi-slot transactions
+  across commit-record expiry and coordinator purge), and
+  `specs/promotion.spock` now covers a copy discarded mid-promotion, each
+  with models of the bugs fixed above expected to fail.
+
 - Fix: discarding a restored copy while its promotion was in progress
   left the source's slots fenced for ever, answering 503. A copy now
   refuses to be discarded while a promotion names it, and a promotion
