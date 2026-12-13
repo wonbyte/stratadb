@@ -95,6 +95,7 @@ function quotas(
   const byCurrentSize = [...targets].sort(
     (a, b) =>
       (owned.get(b)?.length ?? 0) - (owned.get(a)?.length ?? 0) ||
+      // semguard: -keys-compared-in-sqlite-order -- a tie-break of ASCII shard names; plans must not change
       a.localeCompare(b),
   );
   return new Map(
@@ -121,6 +122,7 @@ export function planRebalance(
   // for a shard that is being removed).
   const surplus: { slot: number; from: string }[] = [];
   for (const [shard, slots] of [...owned].sort(([a], [b]) =>
+    // semguard: -keys-compared-in-sqlite-order -- a tie-break of ASCII shard names; plans must not change
     a.localeCompare(b),
   )) {
     for (const slot of slots.slice(quota.get(shard) ?? 0)) {

@@ -154,6 +154,7 @@ async function plan(
       "slots are being moved or promoted; try again once that is done",
     );
   }
+  // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII: UTF-16 order is SQLite's
   return [...slotsByShard(status.map).keys()].sort().map((source) => ({
     source,
     copy: `${source}-${suffix}`,

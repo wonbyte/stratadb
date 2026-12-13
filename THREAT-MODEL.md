@@ -138,7 +138,9 @@ and the docs site do not ship in the Worker.
     `scoped-data-routes` (a check runs before any shard, coordinator, read cache or R2 call on every path from
     a data route handler; which keys it names is left to review and tests). Keys, prefixes and cursors are
     ordered as the shard's SQLite orders them (UTF-8 bytes), never with JavaScript's `<`, which orders
-    UTF-16 code units: `src/kv.ts` `compareKeys`; checked by semguard `keys-compared-in-sqlite-order`.
+    UTF-16 code units: `src/kv.ts` `compareKeys`; checked by semguard `keys-compared-in-sqlite-order` (also
+    no comparator-less `.sort()` and no `localeCompare` in `src/`; sorts of ASCII shard names and account ids
+    carry exceptions).
   - I6 Reads at a snapshot, conditional writes and idempotent replays answer only for the same key and
     request. A token with key prefixes has idempotency keys of its own (stored as `@<client>:<key>`, or
     `@<client>.<digest>` when longer than an id may be), so another client cannot take one it will use or

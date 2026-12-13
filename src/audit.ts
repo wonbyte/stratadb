@@ -102,6 +102,7 @@ const PAIR_SEPARATOR = " ";
  * unrelated accounts; grouping by id alone would report both as broken.
  */
 function pairKey(leg: EntryLeg): string {
+  // semguard: -keys-compared-in-sqlite-order -- account ids are ASCII, and the order only pairs two legs
   const [first, second] = [leg.accountId, leg.counterparty].sort();
   return [leg.transferId, first, second].join(PAIR_SEPARATOR);
 }
@@ -187,6 +188,7 @@ async function auditOnce(
   );
   const { map, moves } = directory;
   // Shards in the map, plus both ends of every move in progress.
+  // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII: UTF-16 order is SQLite's
   const shardNames = [
     ...new Set([
       ...slotsByShard(map).keys(),

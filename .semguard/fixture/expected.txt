@@ -108,6 +108,10 @@ src/read-cache.ts:22 cache-namespace
 src/retries.ts:25 idempotent-retries
 src/retries.ts:26 idempotent-retries
 src/router.ts:21 keys-compared-in-sqlite-order
+src/router.ts:29 keys-compared-in-sqlite-order
+src/router.ts:30 keys-compared-in-sqlite-order
+src/router.ts:31 keys-compared-in-sqlite-order
+src/router.ts:32 keys-compared-in-sqlite-order
 src/routes-kv.ts:31 validated-path-params
 src/routes-kv.ts:35 validated-path-params
 src/routes-kv.ts:40 worker-holds-no-storage

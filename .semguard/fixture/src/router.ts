@@ -23,3 +23,18 @@ export function badOrder(key: string, after: string, upTo: string) {
 export function goodOrder(key: string, after: number, limit: number) {
   return compareKeys(key, "b") > 0 && after < 0 && after <= limit;
 }
+// Found in review: other orders of strings.
+export function badOtherOrders(scan: { after: string; prefix: string }) {
+  return [
+    String(scan.after) >= String(scan.prefix),
+    scan.after.localeCompare(scan.prefix) >= 0,
+    [scan.prefix, scan.after].sort()[0] === scan.prefix,
+    [scan.prefix, scan.after].toSorted(),
+  ];
+}
+export function goodOtherOrders(keys: string[], shards: string[]) {
+  const sorted = [...keys].sort(compareKeys);
+  // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII
+  const names = [...shards].sort();
+  return [sorted, names];
+}

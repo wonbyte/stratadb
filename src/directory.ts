@@ -1144,9 +1144,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     copies: readonly string[],
   ): Promise<Result<PromotionReport>> {
     await this.getMap();
+    // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII, and only compared for equality
     const wanted = [...new Set(copies)].sort();
     let promotion = this.readPromotion();
     if (promotion !== null) {
+      // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII, and only compared for equality
       const current = promotion.copies.map((part) => part.shard).sort();
       if (JSON.stringify(current) !== JSON.stringify(wanted)) {
         return {

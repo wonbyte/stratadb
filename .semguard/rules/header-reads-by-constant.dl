@@ -38,9 +38,10 @@ found(File, Line, "header name") :-
   header_read(E, File, Line),
   ts:argument(E, 0, A),
   !constant_name(A).
+has_argument(E) :- ts:argument(E, 0, _).
 found(File, Line, "header name") :-
   header_read(E, File, Line),
-  !ts:argument(E, 0, _).
+  !has_argument(E).
 
 found(File, Line, Name) :-
   ts:binding(B, _, "const", Name, File, Line),
