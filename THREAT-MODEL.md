@@ -182,8 +182,13 @@ and the docs site do not ship in the Worker.
     taken as done; a promoted copy's part of an earlier attempt of the transaction, or of a committed one
     whose record was purged (remembered in `kv_committed`), commits with the rest, and a newer attempt
     adopts it and gives it back if it aborts; a prepare of an attempt that began more than a day ago (a
-    commit record's life) is refused, so a stale one never applies a committed attempt again. Enforced: `src/kv-txn.ts`, `src/coordinator.ts`, `src/kv-coordinator.ts`; modelled in
-    `specs/kv-commit-expiry.spock`; that a `transactionSync` callback never waits (no `await`, no
+    commit record's life) is refused, so a stale one never applies a committed attempt again; a very late
+    abort never drops a part whose writes a later attempt committed elsewhere: a coordinator run that lost
+    the race to decide aborts its parts only while the record says its own attempt is aborting or aborted,
+    and an abort message leaves a part a promotion restored, or an abort gave back, to the in-doubt check
+    (`adopted_from` equal to its attempt; `markRestoredKvParts`). Enforced: `src/kv-txn.ts`
+    (`abortKvPart`), `src/coordinator.ts`, `src/kv-coordinator.ts` (`prepare`), `Shard.promoteCopy`;
+    modelled in `specs/kv-commit-expiry.spock` (late aborts, `late_abort`); that a `transactionSync` callback never waits (no `await`, no
     call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
 - sinks: shard SQL across slots.
 

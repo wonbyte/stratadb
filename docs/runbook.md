@@ -918,7 +918,9 @@ the README, not the tour.
   that committed elsewhere commits it when it asks the coordinator, for
   as long as the coordinator remembers the transaction (a month after its
   record is purged, as long as backups are kept); a copy restored to a
-  point older than that aborts it. The deep audit does not see key-value
+  point older than that aborts it. As with holds, the copy never drops a
+  part it restored on an abort message alone: the in-doubt check settles
+  it. The deep audit does not see key-value
   data; compare the copy's keys with the source's backup after a
   promotion. Remembering them costs storage on the coordinators: one row
   (`kv_committed`: the transaction id, its fingerprint and its slots,

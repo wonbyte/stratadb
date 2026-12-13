@@ -280,6 +280,23 @@ client_exists`. Not always: two creations, even from one location, can
   adopted. `specs/transfer.spock` checks a rewound shard with three
   messages in flight and two attempts.
 
+- Fix: the same two very late aborts could leave a multi-slot key-value
+  transaction applied in some slots only, once a promotion rewound a
+  shard. A coordinator run that lost the race to decide now aborts the
+  parts it prepared only when the record says its own attempt is aborting
+  or aborted, not when a newer attempt superseded it (its attempt may
+  have committed). And a promotion now marks the prepared parts it
+  restored, as does an abort that gives an adopted part back
+  (`kv_parts.adopted_from` equal to `attempt`): an abort message only
+  makes such a part due for an in-doubt check, which asks the coordinator
+  about the transaction as it is, so a late abort of a given-up attempt no
+  longer drops a restored part whose writes a later attempt committed in
+  the other slots. No migration; older code treats a marked part as not
+  adopted. `specs/kv-commit-expiry.spock` models late aborts
+  (`late_abort`). Also: a coordinator's error for a transfer it has no
+  record of names the transfer only as `logRef(id)`, as for key-value
+  transactions.
+
 - Fix: a slot move between a shard on older code and one on newer code,
   during a deploy, stalled: the target refused every changed row whose
   column count was not exactly its own (shard migration 20 added a column
