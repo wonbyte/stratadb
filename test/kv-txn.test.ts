@@ -424,16 +424,74 @@ describe("commit records that expire part by part", () => {
               .items[0]?.value,
         );
       // Day 0: X commits in both slots, then Y overwrites both keys.
-      expect(both("X", "x", 1, t0)).toEqual(["prepared", "prepared"]);
-      both("Y", "y", 1, t0 + 60_000);
+      // (An attempt's number is the time it began: nextAttempt.)
+      expect(both("X", "x", t0, t0)).toEqual(["prepared", "prepared"]);
+      both("Y", "y", t0 + 60_000, t0 + 60_000);
       // A day later a write in a's slot collects X's record there; b's
       // slot is quiet, so X's expired record is still stored.
       const t1 = t0 + CLIENT_KEY_RETENTION_MS + 3_600_000;
       run(() => collectGarbage(sql, slotOf(a), t1));
       // The coordinator forgot X too; the client sends X again. Both parts
       // are new, so X applies whole (or, within the retention, not at all).
-      expect(both("X", "x", 2, t1)).toEqual(["prepared", "prepared"]);
+      expect(both("X", "x", t1, t1)).toEqual(["prepared", "prepared"]);
       expect(values(t1)).toEqual(["x", "x"]);
+    });
+  });
+});
+
+describe("a prepare that arrives late", () => {
+  it("is refused once its attempt is older than a commit record lives", async () => {
+    const shard = await freshShard();
+    const key = unique("{late-prepare}k");
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      const sql = state.storage.sql;
+      const t0 = 1_000_000_000_000;
+      const run = <T>(apply: () => T): T =>
+        state.storage.transactionSync(apply);
+      const part = {
+        txnId: "late-prepare",
+        attempt: t0,
+        slot: slotOf(key),
+        reads: [],
+        writes: [{ key, value: "v1" }],
+        fingerprint: "fp-late-prepare",
+      };
+      run(() => prepareKvPart(sql, part, t0, t0));
+      run(() =>
+        commitKvPart(
+          sql,
+          { txnId: part.txnId, attempt: t0, slot: part.slot },
+          t0,
+        ),
+      );
+      // Overwritten later; then the commit record expires and is
+      // collected by a later write's garbage collection.
+      const t1 = t0 + CLIENT_KEY_RETENTION_MS + 3_600_000;
+      run(() => collectGarbage(sql, slotOf(key), t1));
+      // A copy of the attempt's prepare, delayed all this time, must not
+      // make a fresh part: its in-doubt check would be told the attempt
+      // committed and apply it again.
+      expect(() => run(() => prepareKvPart(sql, part, t1, t1))).toThrow(
+        "too old to prepare",
+      );
+      expect(
+        sql
+          .exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM kv_parts WHERE txn_id = 'late-prepare'",
+          )
+          .one().n,
+      ).toBe(0);
+      // Within the horizon, and with its record live, it answers as before.
+      expect(
+        run(() =>
+          prepareKvPart(
+            sql,
+            { ...part, txnId: "late-prepare-2", attempt: t1 - 60_000 },
+            t1,
+            t1,
+          ),
+        ),
+      ).toBe("prepared");
     });
   });
 });
@@ -456,13 +514,14 @@ describe("an adopted part", () => {
       });
       const run = <T>(apply: () => T): T =>
         state.storage.transactionSync(apply);
-      run(() => prepareKvPart(sql, part(1, t0), t0, t0));
-      // Attempt 1 was aborted, its abort not delivered here yet; the
+      // An attempt's number is the time it began (nextAttempt).
+      run(() => prepareKvPart(sql, part(t0, t0), t0, t0));
+      // That attempt was aborted, its abort not delivered here yet; the
       // client sent the transaction again an hour later.
       const later = t0 + 3_600_000;
-      expect(run(() => prepareKvPart(sql, part(2, later), later, later))).toBe(
-        "prepared",
-      );
+      expect(
+        run(() => prepareKvPart(sql, part(later, later), later, later)),
+      ).toBe("prepared");
       expect(
         sql
           .exec<{ expires_at: number | null }>(
@@ -473,7 +532,7 @@ describe("an adopted part", () => {
       run(() =>
         commitKvPart(
           sql,
-          { txnId: "adopt-ttl", attempt: 2, slot: slotOf(key) },
+          { txnId: "adopt-ttl", attempt: later, slot: slotOf(key) },
           later,
         ),
       );

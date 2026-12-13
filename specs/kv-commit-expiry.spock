@@ -61,6 +61,17 @@
 // commit (TOMBSTONE); a newer attempt's prepare adopts an earlier
 // attempt's part and its abort gives it back (ADOPT_PART). Values and
 // lost replies are left out there.
+//
+// With LATE_PREPARE, a prepare of any attempt so far may also arrive at
+// any later time (a stale message), and time passes: an attempt ages (a
+// day after it began, once it is no longer preparing, which takes minutes
+// at most), and a commit record expires only once the attempts that
+// committed there have aged. What must hold then too (`once`): no slot
+// applies the same attempt twice. The fix: a prepare of an attempt older
+// than a commit record lives is refused (AGE_GUARD, PREPARE_HORIZON_MS
+// in kv-txn.ts); without it, a late prepare of a committed attempt whose
+// record expired makes a fresh part, and its in-doubt check, told the
+// attempt committed, applies it again.
 
 type Slot;
 
@@ -74,6 +85,8 @@ const MAX_ATTEMPT: Int;
 const OLDER_PART: Bool;
 const TOMBSTONE: Bool;
 const ADOPT_PART: Bool;
+const LATE_PREPARE: Bool;
+const AGE_GUARD: Bool;
 
 type Record =
     | NoRecord
@@ -355,6 +368,8 @@ model fixed {
     const OLDER_PART = true;
     const TOMBSTONE = true;
     const ADOPT_PART = true;
+    const LATE_PREPARE = false;
+    const AGE_GUARD = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -437,6 +452,8 @@ struct Side {
     record: Bool,
     part: Option<Att>,
     adopted: Option<Att>,
+    // Not in the code: the attempts applied here.
+    done: Set<Att>,
 }
 
 struct Rw {
@@ -451,12 +468,16 @@ struct Rw {
     rewound: Bool,
     // Not in the code: slots rewound to holding nothing of the transaction.
     missing: Set<Slot>,
+    // The attempts that began more than a day ago: 1 to `aged`.
+    aged: 0..=MAX_ATTEMPT,
+    // Not in the code: whether a slot applied an attempt twice.
+    again: Bool,
 }
 
 impl Rw {
     action init() -> Rw {
         Rw {
-            side: {s -> Side { applied: false, record: false, part: None, adopted: None } for s: Slot},
+            side: {s -> Side { applied: false, record: false, part: None, adopted: None, done: {} } for s: Slot},
             rec: None,
             last: 0,
             votes: {s -> None for s: Slot},
@@ -465,6 +486,8 @@ impl Rw {
             saved: {s -> None for s: Slot},
             rewound: false,
             missing: {},
+            aged: 0,
+            again: false,
         }
     }
 
@@ -486,10 +509,13 @@ impl Rw {
     }
 
     // A part committed: its writes applied, its commit record written.
-    fn apply_part(self, s: Slot) -> Rw {
+    // Applies the part, of attempt `a`.
+    fn apply_part(self, s: Slot, a: Att) -> Rw {
+        let d = self.side[s];
         Self {
             ..self,
-            side: self.side.update(s, Side { applied: true, record: true, part: None, adopted: None }),
+            side: self.side.update(s, Side { applied: true, record: true, part: None, adopted: None, done: d.done | {a} }),
+            again: self.again || a in d.done,
         }
     }
 
@@ -604,7 +630,7 @@ impl Rw {
         } else {
             match d.part {
                 Some(a) => if a == r.attempt || (OLDER_PART && a < r.attempt) {
-                    self.apply_part(s)
+                    self.apply_part(s, a)
                 } else {
                     self
                 },
@@ -652,9 +678,11 @@ impl Rw {
         }
     }
 
-    // A commit record expires (a day after its part committed).
+    // A commit record expires (a day after its part committed): with
+    // LATE_PREPARE, once the attempts applied there have aged.
     action expire(self, s: Slot) -> Rw {
         require self.side[s].record;
+        require !LATE_PREPARE || all a in self.side[s].done { a <= self.aged };
         Self { ..self, side: self.side.update(s, Side { ..self.side[s], record: false }) }
     }
 
@@ -671,23 +699,59 @@ impl Rw {
     action check(self, s: Slot) -> Rw {
         require let Some(a) = self.side[s].part;
         match self.rec {
-            None => if self.remembered(a) { self.apply_part(s) } else { self.abort_part(s) },
+            None => if self.remembered(a) { self.apply_part(s, a) } else { self.abort_part(s) },
             Some(r) => {
                 let going = r.phase == RPreparing || r.phase == RCommitting || r.phase == RCommitted;
                 if a == r.attempt || (OLDER_PART && a < r.attempt && going) {
                     if r.phase == RPreparing {
                         self
                     } else if going {
-                        self.apply_part(s)
+                        self.apply_part(s, a)
                     } else {
                         self.abort_part(s)
                     }
                 } else if TOMBSTONE && a < r.known_since && self.remembered(a) {
-                    self.apply_part(s)
+                    self.apply_part(s, a)
                 } else {
                     self.abort_part(s)
                 }
             },
+        }
+    }
+
+    // An attempt ages: a day has passed since it began. One still
+    // preparing has not (a prepare takes minutes at most).
+    action age(self) -> Rw {
+        require LATE_PREPARE && self.aged < self.last;
+        let n = self.aged + 1;
+        require match self.rec {
+            Some(r) => !(r.attempt == n && r.phase == RPreparing),
+            None => true,
+        };
+        Self { ..self, aged: n }
+    }
+
+    // A prepare of attempt `a` arrives late, its run long gone: what
+    // prepareKvPart does, with no vote counted. With AGE_GUARD it is
+    // refused once the attempt has aged.
+    action late_prepare(self, s: Slot, a: Att) -> Rw {
+        require LATE_PREPARE && a <= self.last;
+        let d = self.side[s];
+        if d.record || (AGE_GUARD && a <= self.aged) {
+            self
+        } else {
+            match d.part {
+                Some(p) => if p < a && ADOPT_PART {
+                    let adopted = match d.adopted {
+                        Some(b) => Some(b),
+                        None => Some(p),
+                    };
+                    Self { ..self, side: self.side.update(s, Side { ..d, part: Some(a), adopted }) }
+                } else {
+                    self
+                },
+                None => Self { ..self, side: self.side.update(s, Side { ..d, part: Some(a), adopted: None }) },
+            }
         }
     }
 
@@ -715,7 +779,9 @@ impl Rw {
             self.finish(),
             self.crash(),
             self.purge(),
+            self.age(),
             any s: Slot {
+                any a: Att { self.late_prepare(s, a) },
                 self.prepare(s, false),
                 self.prepare(s, true),
                 self.commit(s),
@@ -734,6 +800,10 @@ impl Rw {
             Some(r) => r.phase == RCommitted || r.phase == RAborted,
             None => true,
         }
+    }
+
+    fn once(self) -> Bool {
+        !self.again
     }
 
     fn all_or_nothing(self) -> Bool {
@@ -790,4 +860,24 @@ model rewound_resent_part_dropped {
     ..rewound;
     const ADOPT_PART = false;
     expect = invariant(Rw::all_or_nothing);
+}
+
+// Two attempts, prepares that arrive late, and time passing: no slot
+// applies an attempt twice, and the transaction is still all or nothing.
+model late_prepare {
+    ..rewound;
+    const MAX_ATTEMPT = 2;
+    const LATE_PREPARE = true;
+    invariants = [Rw::all_or_nothing, Rw::once];
+}
+
+// Before the fix: the transaction commits in both slots; a day later one
+// slot's commit record expires, and a copy of the attempt's prepare,
+// delayed all that time, makes a fresh part there. Its in-doubt check is
+// told the attempt committed, and applies it a second time.
+model late_prepare_unguarded {
+    ..late_prepare;
+    const AGE_GUARD = false;
+    invariants = [Rw::once];
+    expect = invariant(Rw::once);
 }

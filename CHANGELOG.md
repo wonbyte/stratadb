@@ -228,6 +228,15 @@ client_exists`. Not always: two creations, even from one location, can
   from the earlier request, while its other parts used the new one's. The
   adopted part's writes now take the new attempt's values and expiry.
 
+- Fix: a prepare of a multi-slot transaction's part that arrived more
+  than a day late, after that attempt committed and its commit record in
+  the slot expired, made a fresh part, which the in-doubt check (told the
+  attempt committed, which the coordinator remembers for a month) applied
+  a second time over later writes. A shard now refuses
+  (`transaction_conflict`) a prepare of an attempt that began more than a
+  day ago: an attempt's number is when it began, and it prepares for
+  minutes at most. `specs/kv-commit-expiry.spock` models late prepares.
+
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`
   by prefix compared live keys with JavaScript's UTF-16 order, so with

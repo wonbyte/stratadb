@@ -210,11 +210,26 @@ function dropPart(sql: SqlStorage, txnId: string, slot: number): void {
 }
 
 /**
+ * How long after an attempt began its prepare is still taken, in
+ * milliseconds: as long as a commit record lives (CLIENT_KEY_RETENTION_MS).
+ * An attempt's number is the time it began, or a little later
+ * (coordinator.ts nextAttempt), and an attempt prepares for minutes at
+ * most before it is decided or given up. A prepare arriving later is a
+ * stale message of an attempt decided long ago: if that attempt committed
+ * here and its commit record has expired since, preparing it again would
+ * make a fresh part that the in-doubt check, told the attempt committed
+ * (the coordinator remembers that for a month, kv_committed), would apply
+ * a second time over later writes.
+ */
+export const PREPARE_HORIZON_MS = CLIENT_KEY_RETENTION_MS;
+
+/**
  * Phase one: validate and lock. Idempotent.
  * @throws DomainError `invalid_request` (keys outside the part's slot),
  *   `stale_map` / `slot_migrating` (not this shard's slot),
- *   `idempotency_conflict`, `transaction_conflict` (a read is outdated, or
- *   a key is locked by another transaction).
+ *   `idempotency_conflict`, `transaction_conflict` (a read is outdated, a
+ *   key is locked by another transaction, or the attempt began more than
+ *   PREPARE_HORIZON_MS ago).
  */
 export function prepareKvPart(
   sql: SqlStorage,
@@ -242,6 +257,13 @@ export function prepareKvPart(
       );
     }
     return "applied";
+  }
+  // semguard: -clock-orders-nothing -- an expiry: the attempt number is when the attempt began, and a prepare is taken only for a day after that (PREPARE_HORIZON_MS)
+  if (part.attempt + PREPARE_HORIZON_MS <= now) {
+    throw new DomainError(
+      "transaction_conflict",
+      `attempt ${part.attempt} of transaction ${part.txnId} is too old to prepare`,
+    );
   }
   const existing = findPart(sql, part.txnId, part.slot);
   if (existing !== null) {
