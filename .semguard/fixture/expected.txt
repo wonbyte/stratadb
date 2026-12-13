@@ -93,6 +93,9 @@ src/outbound.ts:34 no-outbound-requests
 src/outbound.ts:42 no-cors-headers
 src/outbound.ts:43 no-cors-headers
 src/outbound.ts:5 no-outbound-requests
+src/outbound.ts:51 no-outbound-requests
+src/outbound.ts:52 no-outbound-requests
+src/outbound.ts:53 no-outbound-requests
 src/outbound.ts:8 no-outbound-requests
 src/query.ts:28 validated-query-params
 src/query.ts:30 validated-query-params

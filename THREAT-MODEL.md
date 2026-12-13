@@ -325,7 +325,8 @@ and the docs site do not ship in the Worker.
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard
-  `no-outbound-requests`.
+  `no-outbound-requests` (also no `globalThis[...]`/`self[...]` by a computed name and no `Reflect.*` on
+  them, which could reach `fetch` by a name built at run time).
 - G4 Domain failures cross Durable Object RPC as a `Result`, never thrown, so the Worker never takes one
   for an infrastructure failure to retry. Enforced: `src/errors.ts` (`capture`, `unwrap`), the Shard,
   Coordinator and Directory methods; checked by semguard `domain-errors-not-thrown-over-rpc` (a method

@@ -11,7 +11,10 @@
 % handed on, `const f = fetch`, `Reflect.apply(fetch, ...)`, a member
 % `x.fetch` or `x["fetch"]`) is, since a reference is all a call needs.
 % Defining a `fetch` handler (`export default { fetch(...) {...} }`) is
-% not a reference. CONTRIBUTING.md, "Security rules".
+% not a reference. Nor is the global object searched by a name the rule
+% cannot read: no `globalThis[...]` or `self[...]` by a computed name
+% (`globalThis["fe" + "tch"]`), and no `Reflect.*` call on either
+% (`Reflect.get(globalThis, name)`). CONTRIBUTING.md, "Security rules".
 
 found(File, Line, "fetch") :-
   ts:expr(_, _, call, fetch, File, Line),
@@ -29,5 +32,24 @@ found(File, Line, Module) :-
   ts:import(File, _, Module, _, Line),
   startsWith(File, "src/"),
   matchesRegex(Module, "^(cloudflare:sockets|node:(http|https|net|tls|dgram))$").
+
+global_object(X) :-
+  ts:expr(X, _, name, N, _, _),
+  matchesRegex(N, "^(globalThis|self)$").
+global_object(X) :- ts:expr(X, _, as, _, _, _), ts:operand(X, 0, Y), global_object(Y).
+found(File, Line, "globalThis[...]") :-
+  ts:expr(M, _, member, "", File, Line),
+  startsWith(File, "src/"),
+  ts:operand(M, 0, O),
+  global_object(O).
+found(File, Line, "Reflect") :-
+  ts:expr(C, _, call, _, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, _, _, _),
+  ts:operand(Callee, 0, R),
+  ts:expr(R, _, name, "Reflect", _, _),
+  ts:argument(C, 0, A),
+  global_object(A).
 
 found(File, Line, What)
