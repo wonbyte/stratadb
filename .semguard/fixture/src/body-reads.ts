@@ -15,3 +15,14 @@ export async function badBody(ctx: { request: Request }, incoming: Request) {
   ctx.request.body?.getReader();
   await readBodyBytes(ctx.request);
 }
+export async function badBodyAround(ctx: { request: Request }, method: string) {
+  await ctx.request.clone().text();
+  await (ctx.request as Request)["json"]();
+  await (ctx.request as unknown as Record<string, () => unknown>)[method]?.();
+  const { body } = ctx.request;
+  return body;
+}
+export async function goodClone(response: Response) {
+  const { status } = response.clone();
+  return [status, await response.clone().text()];
+}

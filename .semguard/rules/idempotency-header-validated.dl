@@ -6,14 +6,43 @@
 % `validateClientIdempotencyKey`, which also refuses the Worker's own
 % `auto:` prefix) bounds its length and alphabet, so that a caller cannot
 % store an unbounded string or one that collides with the Worker's own
-% keys (THREAT-MODEL.md, I23). In src/, the header (`IDEMPOTENCY_KEY_HEADER`
-% or "idempotency-key") is read only into a local name, that name is
-% passed to a `validate*` call, and before that call it is handed to no
-% other call. Comparing it (`=== null`) is fine. CONTRIBUTING.md,
-% "Security rules".
+% keys (THREAT-MODEL.md, I23). In src/, the header (`IDEMPOTENCY_KEY_HEADER`,
+% "idempotency-key", or a constant of the file set to that string) is read
+% only into a local name, that name is passed to a `validate*` call, and
+% before that call it is handed to no other call. Comparing it (`=== null`)
+% is fine. And a request's headers are read one at a time (`get`, `has`):
+% never handed whole to a call (`Object.fromEntries(request.headers)`) or
+% iterated, which would carry the header past its check. A request is as
+% in bounded-body-reads. CONTRIBUTING.md, "Security rules".
 
 header_name(H) :- ts:expr(H, _, name, "IDEMPOTENCY_KEY_HEADER", _, _).
 header_name(H) :- ts:expr(H, _, string, N, _, _), matchesRegex(N, "(?i)^idempotency-key$").
+header_name(H) :-
+  ts:expr(H, _, name, _, _, _),
+  ts:names(H, B),
+  ts:binding_init(B, I),
+  ts:expr(I, _, string, N, _, _),
+  matchesRegex(N, "(?i)^idempotency-key$").
+
+request(E) :- ts:expr(E, _, name, request, _, _).
+request(E) :- ts:expr(E, _, member, request, _, _).
+request(E) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_type(B, T),
+  ts:type_names(T, "Request").
+request(E) :- ts:expr(E, _, as, _, _, _), ts:operand(E, 0, X), request(X).
+
+one_at_a_time(H) :-
+  ts:operand(M, 0, H),
+  ts:expr(M, _, member, N, _, _),
+  matchesRegex(N, "^(get|has)$").
+found(File, Line, "headers") :-
+  ts:expr(H, _, member, headers, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(H, 0, R),
+  request(R),
+  !one_at_a_time(H).
 
 header_read(E, File, Line) :-
   ts:expr(E, _, call, get, File, Line),

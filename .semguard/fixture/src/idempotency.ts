@@ -21,3 +21,14 @@ export async function badKeys(request: Request) {
   validateId(late, "Idempotency-Key");
   await send(request.headers.get(IDEMPOTENCY_KEY_HEADER) ?? "");
 }
+const IDEMPOTENCY = "idempotency-key";
+export async function badKeysAround(request: Request) {
+  const renamed = request.headers.get(IDEMPOTENCY);
+  await send(renamed ?? "");
+  await send(Object.fromEntries(request.headers)["idempotency-key"] ?? "");
+}
+export async function goodRenamed(request: Request) {
+  const key = request.headers.get(IDEMPOTENCY);
+  validateId(key, "Idempotency-Key");
+  return [key, request.headers.has("if-match")];
+}

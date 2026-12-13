@@ -7,10 +7,20 @@
 % make the service send requests where a caller says (server-side request
 % forgery) or carry data out of it, so there is none. If one is ever
 % needed, it goes to a fixed host from configuration, and this rule says
-% which. CONTRIBUTING.md, "Security rules".
+% which. Not only calls are caught: any reference to `fetch` (the global
+% handed on, `const f = fetch`, `Reflect.apply(fetch, ...)`, a member
+% `x.fetch` or `x["fetch"]`) is, since a reference is all a call needs.
+% Defining a `fetch` handler (`export default { fetch(...) {...} }`) is
+% not a reference. CONTRIBUTING.md, "Security rules".
 
 found(File, Line, "fetch") :-
   ts:expr(_, _, call, fetch, File, Line),
+  startsWith(File, "src/").
+found(File, Line, "fetch") :-
+  ts:expr(_, _, name, fetch, File, Line),
+  startsWith(File, "src/").
+found(File, Line, "fetch") :-
+  ts:expr(_, _, member, fetch, File, Line),
   startsWith(File, "src/").
 found(File, Line, "WebSocket") :-
   ts:expr(_, _, new, "WebSocket", File, Line),

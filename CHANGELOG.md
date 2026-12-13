@@ -74,6 +74,20 @@ client_exists`. Not always: two creations, even from one location, can
   and its read-back; list the clients after creating one (`docs/api.md`,
   "Operations").
 
+- Development only: semguard rules closed against ways around them
+  found in review, each now a caught fixture example:
+  `secrets-only-in-secretFor` (destructuring, `env[name]`),
+  `no-outbound-requests` (any reference to `fetch`), `no-cors-headers`
+  (templates, `+`), `no-dynamic-code` (any reference to `Function`,
+  indirect `eval`), `no-logged-secrets` (local names set to a path, key
+  or object holding one; header names in constants),
+  `bounded-body-reads` (`clone()`, brackets, a destructured `body`),
+  `validated-query-params` (a destructured `searchParams`,
+  `URLSearchParams`, `getAll`, the parameters handed whole to a call;
+  checkers by name, not any `validate*`) and
+  `idempotency-header-validated` (the header name in another constant,
+  a request's headers handed whole to a call).
+
 - Development only: new semguard rules `ledger-account-scope`,
   `error-codes-complete`, `no-await-in-transactionSync`,
   `idempotency-header-validated`, `secrets-only-in-secretFor`,

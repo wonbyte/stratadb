@@ -23,3 +23,25 @@ export function goodHeaders() {
     headers: { "x-content-type-options": "nosniff" },
   });
 }
+export async function badFetchAlias(url: string) {
+  const send = fetch;
+  return send(url);
+}
+export async function badFetchReflect(url: string) {
+  return Reflect.apply(fetch, null, [url]);
+}
+export async function badFetchMember(url: string) {
+  return (globalThis as { fetch: typeof fetch })["fetch"](url);
+}
+export default {
+  async fetch(request: Request): Promise<Response> {
+    return goodHeaders();
+  },
+};
+export function badCorsBuilt(headers: Headers) {
+  headers.set(`Access-Control-Allow-Origin`, "*");
+  headers.set("Access-" + "Control-Allow-Origin", "*");
+}
+export function goodBuilt(headers: Headers, name: string) {
+  headers.set("x-" + name, "1");
+}
