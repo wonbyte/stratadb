@@ -20,8 +20,8 @@ changes.
 - Tests: test/repo-config.test.ts's JSONC reader no longer rewrites
   commas inside strings, and its check of jobs that hold `id-token`
   catches `permissions: write-all`, a quoted `"id-token"`, `npm
-  clean-install` / `npm ic` / `npm rebuild` / `npm ci
-  --ignore-scripts=false`, and `npx` / `npm exec` of anything but an
+clean-install` / `npm ic` / `npm rebuild` / `npm ci
+--ignore-scripts=false`, and `npx` / `npm exec` of anything but an
   installed devDependency's bin, in `.yml` and `.yaml` workflows.
 - Restores: a restore to a state that was replaced more than the
   retention window (30 days) ago fails with `backup_incomplete`, even
@@ -820,6 +820,20 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- **Breaking:** a `token` that is not printable ASCII without spaces
+  (one read from a file with its trailing newline, say) now throws a
+  `TypeError` when the client is made; trim it first. Before, the request
+  failed later, with the platform's error quoting the token.
+- **Breaking:** a plain `http:` `url` that does not name this machine is
+  refused (a `TypeError`) unless a `binding` carries the requests, and a
+  custom `fetch` counts as the network even with a `binding` (the client
+  sends through `fetch` when both are given); before, giving both skipped
+  the check.
+- A `network` or `timeout` StrataError, and an answer whose body broke
+  off, name the platform's error by its name (`the request failed
+(TypeError)`) instead of copying its message: Deno's quotes the URL,
+  which holds a key, and a custom `fetch` can say anything. A Worker out
+  of subrequests is named as such.
 - An error the client makes for a request it cannot build names the bad
   input without its value. Before, it copied the platform's message,
   which quotes the token, an idempotency key or the URL's password; the

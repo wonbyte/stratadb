@@ -78,6 +78,7 @@ export async function badBodyIndirect(r: Response, m: string) {
 // For .semguard/rules/client-errors-quote-no-input.dl: a caught error's
 // message (which quotes the token, a key) copied into the client's error.
 declare function transportError(error: unknown): Error;
+declare function errorName(error: unknown): string;
 export function badQuoted(token: string) {
   try {
     new Headers({ authorization: `Bearer ${token}` });
@@ -88,12 +89,45 @@ export function badQuoted(token: string) {
   }
   return [];
 }
+// Ways around it (found in review): an alias, a cast or `!`, a `+`, a
+// computed member, an array joined, a destructured binding, a `.catch`
+// callback's parameter, and a mapper quoting what it was handed.
+export async function badQuotedIndirect(token: string, done: Promise<void>) {
+  try {
+    new Headers({ authorization: `Bearer ${token}` });
+  } catch (error) {
+    const alias = error;
+    const cast = (alias as Error)!.stack;
+    const plus = "cannot build: " + error;
+    const computed = (error as Record<string, unknown>)["message"];
+    const joined = [error].join();
+    const { message } = error as Error;
+    return [cast, plus, computed, joined, message];
+  }
+  try {
+    new Headers({ authorization: `Bearer ${token}` });
+  } catch ({ message }) {
+    return [message];
+  }
+  await done.catch((failure: unknown) => {
+    throw new Error(`failed: ${failure}`);
+  });
+  return [];
+}
+export function transient(error: unknown): string {
+  return error instanceof Error ? error.message : "";
+}
 export function goodQuoted(token: string) {
   try {
     new Headers({ authorization: `Bearer ${token}` });
   } catch (error) {
     const name = error instanceof Error ? error.name : typeof error;
     return [new Error(`the token cannot be sent (${name})`)];
+  }
+  try {
+    new Headers({ authorization: `Bearer ${token}` });
+  } catch (error) {
+    return [new Error(`the token cannot be sent (${errorName(error)})`)];
   }
   try {
     new Headers({ authorization: `Bearer ${token}` });

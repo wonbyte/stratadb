@@ -606,7 +606,9 @@ describe("client: retries", () => {
         return Promise.reject(new TypeError("network down"));
       },
     });
-    await expect(db.kv.get("anything")).rejects.toThrow("network down");
+    await expect(db.kv.get("anything")).rejects.toThrow(
+      "the request failed (TypeError)",
+    );
     expect(calls).toBe(3);
   });
 
@@ -657,7 +659,7 @@ describe("client: retries", () => {
         return Promise.reject(new Error("Too many subrequests."));
       },
     });
-    await expect(spent.kv.get("k")).rejects.toThrow("Too many subrequests");
+    await expect(spent.kv.get("k")).rejects.toThrow("too many subrequests");
     expect(calls).toBe(1);
   });
 
@@ -894,6 +896,40 @@ describe("client: what it refuses", () => {
           binding: { fetch: worker },
         }),
     ).not.toThrow();
+    // A fetch given as well sends the requests itself, binding or not.
+    expect(
+      thrown(
+        () =>
+          new Strata({
+            url: "http://stratadb.test",
+            token: "t",
+            binding: { fetch: worker },
+            fetch: worker,
+          }),
+      ),
+    ).toBeInstanceOf(TypeError);
+  });
+
+  it("names a transport failure without quoting its message", async () => {
+    for (const fetch of [
+      () => Promise.reject(new TypeError(`cannot reach /kv/${secret}`)),
+      () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              pull: (controller) =>
+                controller.error(new TypeError(`broke off ${secret}`)),
+            }),
+          ),
+        ),
+    ]) {
+      const db = client({ retries: 0, fetch });
+      const error = await db.kv.get("k").catch((e: unknown) => e);
+      expect(error).toMatchObject({ code: "network" });
+      expect(String((error as Error).message)).toContain("TypeError");
+      expect(String((error as Error).message)).not.toContain(secret);
+      expect(String((error as Error).stack)).not.toContain(secret);
+    }
   });
 
   it("names a bad header value without quoting it", async () => {

@@ -319,8 +319,9 @@ and the docs site do not ship in the Worker.
     error; checked by semguard `client-requests-no-redirect`), a plain `http:` URL is refused but to this
     machine, and a URL with a user name or password is refused. An error the client makes never quotes
     what a caught error says (the platform's `URL`, `Headers` and `Request` errors quote the token, a key, a
-    URL's password): it names the bad input without its value; checked by semguard
-    `client-errors-quote-no-input`. An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB).
+    URL's password; a transport failure's can quote the URL, and a caller's own `fetch` can say anything):
+    it names the bad input without its value, and a transport failure by its error's name; checked by
+    semguard `client-errors-quote-no-input`. An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB).
   - I13 Retries reuse one idempotency key per call, and `outcomeUnknown` is true after any answer (or none)
     that a write may have outlived: every 5xx but the four refusals that change nothing, no answer, and a
     success that is not JSON, and an answer whose body broke off or stalled past the attempt's time limit

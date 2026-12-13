@@ -23,8 +23,10 @@ the ledger, with retries that never apply a write twice.
   header value with a newline or a key, prefix or string value with a
   lone UTF-16 surrogate
   (status 0, code `invalid_request`, never sent). Such an error names the
-  input it refuses, never its value: no token, idempotency key or URL
-  password ends up in your logs through one.
+  input it refuses, never its value, and a `network` error names the
+  platform's error by its name alone (its message can quote the URL, a
+  key): no token, key, idempotency key or URL password ends up in your
+  logs through one.
 - **Never redirected.** A redirect is not followed (it would take the
   token and a write's body elsewhere): it is a `bad_response` error.
 - **Cancellable.** Every key-value, transaction and ledger call takes a
@@ -322,8 +324,9 @@ async function handle(db: Strata, key: string): Promise<Response> {
 must be printable ASCII without spaces, and `url` an `https:` URL with no
 user name or password. Plain `http:` is refused (the token would cross
 the network in the clear) except to this machine (`localhost`,
-`127.0.0.1`, `[::1]`, for `npm run dev`) or with a `binding`, where the
-URL only names the requests.
+`127.0.0.1`, `[::1]`, for `npm run dev`) or with a `binding` (and no
+`fetch`, which would send the requests itself), where the URL only names
+the requests.
 
 An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB, above the largest
 stratadb sends: a 25 MiB value, or a batch read of 100 inline values
