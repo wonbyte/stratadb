@@ -653,6 +653,46 @@ describe("attempts of a reused transfer id", () => {
     await fireCoordinatorAlarm(transfer.transferId);
   });
 
+  it("gives a hold of an earlier attempt of the same transfer the current decision", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("pay"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    await recordOnly(transfer);
+    const earlier = legsOf(transfer).debit;
+    // Attempt 1 aborted; the client sends the same transfer again.
+    await runInDurableObject(
+      coordinatorStub(transfer.transferId),
+      (_instance: Coordinator, state) => {
+        state.storage.sql.exec(
+          "UPDATE txns SET state = 'aborted' WHERE transfer_id = ?",
+          transfer.transferId,
+        );
+      },
+    );
+    await recordOnly(transfer);
+    expect(legsOf(transfer).debit.attempt).toBeGreaterThan(earlier.attempt);
+    const coordinator = coordinatorStub(transfer.transferId);
+    // Only a promoted copy restored to before attempt 2 adopted the hold
+    // can still hold attempt 1's leg: it waits for, then takes, the
+    // current decision.
+    expect(await coordinator.resolve(earlier)).toBe("pending");
+    expect(await decide(transfer)).toBe("committing");
+    expect(await coordinator.resolve(earlier)).toBe("commit");
+    for (const stranger of [
+      { ...earlier, amount: -41 },
+      { ...earlier, counterparty: "someone-else" },
+    ]) {
+      expect(await coordinator.resolve(stranger)).toBe("abort");
+    }
+    await fireCoordinatorAlarm(transfer.transferId);
+    expect(await coordinator.resolve(earlier)).toBe("commit");
+    expect(await balanceOf(alice)).toBe(FUNDING - 40);
+  });
+
   it("cleans up a hold that a run prepared after its attempt was aborted", async () => {
     const { alice } = await openAccounts();
     const ghost = uniqueOnShard("ghost", "shard-1");

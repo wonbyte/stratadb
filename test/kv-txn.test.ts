@@ -313,6 +313,21 @@ describe("multi-slot key-value transactions", () => {
   });
 });
 
+describe("a decision routed to a shard that does not own the slot", () => {
+  it("answers stale_map, so the coordinator reroutes instead of calling the part gone", async () => {
+    const key = unique("{not-owner}k");
+    const owner = initialOwner(key);
+    const other = ["shard-1", "shard-2", "shard-3"].find((s) => s !== owner);
+    const ref = { txnId: unique("not-owner"), attempt: 1, slot: slotOf(key) };
+    const committed = await shardStub(other ?? "").commitKvPart(ref, "r");
+    expect(committed.ok).toBe(false);
+    if (!committed.ok) expect(committed.error.code).toBe("stale_map");
+    const aborted = await shardStub(other ?? "").abortKvPart(ref, "r");
+    expect(aborted.ok).toBe(false);
+    if (!aborted.ok) expect(aborted.error.code).toBe("stale_map");
+  });
+});
+
 describe("commit records that expire part by part", () => {
   it("finishes a committing transaction whose committed part's record expired meanwhile", async () => {
     const [a = "", b = ""] = keysOnDistinctShards(2, "expired-part");

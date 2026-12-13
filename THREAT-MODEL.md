@@ -156,8 +156,10 @@ and the docs site do not ship in the Worker.
 - invariants:
   - I7 Every key in `reads` and `writes` is checked against the token's prefixes. Enforced:
     `src/routes-transactions.ts`, `src/scope.ts`; checked by semguard `scoped-data-routes`.
-  - I8 A commit applies all writes or none, only if every read is still at its version. Enforced:
-    `src/kv-txn.ts`, `src/coordinator.ts`; that a `transactionSync` callback never waits (no `await`, no
+  - I8 A commit applies all writes or none, only if every read is still at its version; a part's commit
+    or abort that reaches a shard not owning its slot is refused with `stale_map` and routed again, never
+    taken as done. Enforced: `src/kv-txn.ts`, `src/coordinator.ts`, `src/kv-coordinator.ts`; modelled in
+    `specs/kv-commit-expiry.spock`; that a `transactionSync` callback never waits (no `await`, no
     call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
 - sinks: shard SQL across slots.
 
@@ -179,8 +181,10 @@ and the docs site do not ship in the Worker.
     separator. Enforced: `src/scope.ts` `requireAccounts`, `requireTransferId`, `src/clients.ts`
     `validateScope`, `src/routes-ledger.ts`; checked by semguard `ledger-account-scope` (`requireAccounts`
     runs before any shard or coordinator on every path from the ledger handler).
-  - I10 A user account never goes below zero; a transfer id moves money at most once. Enforced:
-    `src/ledger.ts`, `src/coordinator.ts`; that the Worker and the Durable Objects retry only methods on an
+  - I10 A user account never goes below zero; a transfer id moves money at most once; after a promotion
+    rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
+    (unless that shard was restored to before it held the leg). Enforced: `src/ledger.ts`,
+    `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
     `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.
@@ -226,8 +230,15 @@ and the docs site do not ship in the Worker.
     `specs/cluster-restore.spock`.
   - I20 Promoting a restored copy never issues a version twice for different values (the copy's commit
     sequences jump past what the fenced source reported in the fence's transaction) and never leaves two
-    shards owning a slot (the source is fenced first). Enforced: `src/promotion.ts`, `Shard.fenceForPromotion`,
-    `promoteCopy`, `src/directory.ts` (`advancePromotion`); modelled in `specs/promotion.spock`; checked by
+    shards owning a slot (the source is fenced first). Once no promotion is stored, every slot is owned by the
+    shard the map names, whatever order late or repeated fence, unfence and promote calls arrive in: fences
+    carry the promotion id, a source refuses a fence and ignores an unfence of a promotion that is over there
+    (abandoned or purged), the Directory runs one step at a time and re-reads the promotion after every call,
+    and a copy takes over only for the promotion in progress for it, only as the restore it was planned from,
+    and never once it has been told the promotion is abandoned. Enforced: `src/promotion.ts`,
+    `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `promoteCopy`,
+    `src/directory.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
+    `specs/promotion.spock`; checked by
     semguard `clock-orders-nothing` (no version from `Date.now()`).
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
 

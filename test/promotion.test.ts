@@ -1,6 +1,6 @@
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { Directory } from "../src/directory";
+import type { Directory, Promotion } from "../src/directory";
 import type { Result } from "../src/errors";
 import {
   directory,
@@ -323,5 +323,318 @@ describe("a promotion whose copy goes away", () => {
     expect(body.error).toBe("promotion_refused");
     expect((await status()).promotion).toBeNull();
     expect((await getKey(KEY)).status).toBe(200);
+  });
+});
+
+describe("late and repeated steps of an abandoned promotion", () => {
+  /** Plans the promotion of COPY from these facts, without running it. */
+  async function plan(backup: unknown, records: unknown): Promise<Promotion> {
+    return runInDurableObject(directory(), (instance: Directory, state) => {
+      // Private: called as the Directory's promote does, with these facts.
+      const planPromotion = Reflect.get(instance, "planPromotion") as (
+        ...args: unknown[]
+      ) => Promotion;
+      return state.storage.transactionSync(() =>
+        planPromotion.call(instance, COPY, backup, records),
+      );
+    });
+  }
+
+  /** Runs one step of `promotion` as a Directory run that read it holds it. */
+  async function staleStep(promotion: Promotion): Promise<void> {
+    await runInDurableObject(directory(), async (instance: Directory) => {
+      const advance = Reflect.get(instance, "advancePromotion") as (
+        promotion: Promotion,
+      ) => Promise<void>;
+      await advance.call(instance, promotion);
+    });
+  }
+
+  /** Restores COPY, plans its promotion, discards COPY, abandons. */
+  async function abandoned(): Promise<Promotion> {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const backup = await copy.backupStatus();
+    const records = await copy.listSlots();
+    valueOf(await copy.discardCopy());
+    const promotion = await plan(backup, records);
+    await directory().stepMoves(); // fences the source
+    await directory().stepMoves(); // the copy is gone: abandoned
+    expect((await status()).promotion).toBeNull();
+    expect((await getKey(KEY)).status).toBe(200);
+    return promotion;
+  }
+
+  it("ignores a run that read the promotion before it was abandoned", async () => {
+    const stale = await abandoned();
+    // That run still holds the promotion in state `fencing`.
+    await staleStep(stale);
+    expect((await status()).promotion).toBeNull();
+    expect(await directory().stepMoves()).toBe("idle");
+    expect((await getKey(KEY)).status).toBe(200);
+  });
+
+  it("refuses a fence of it that arrives after the abandonment", async () => {
+    const stale = await abandoned();
+    const source = stale.sources[0];
+    expect(source).toBeDefined();
+    // The fence message of a retry, delayed in the network, lands now.
+    const late = await shardStub(SOURCE).fenceForPromotion(
+      source?.slots ?? [],
+      stale.version,
+      [COPY],
+      stale.id,
+    );
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.error.code).toBe("promotion_refused");
+    expect((await getKey(KEY)).status).toBe(200);
+    expect(
+      (await shardStub(SOURCE).listSlots()).filter(
+        (record) => record.state === "released",
+      ),
+    ).toEqual([]);
+  });
+
+  it("does nothing for a repeated unfence of it once a later promotion took the slots", async () => {
+    const stale = await abandoned();
+    const source = stale.sources[0];
+    // Promote a fresh copy for real.
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const promoted = await promote(COPY);
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    // The abandoned promotion's unfence, repeated by a retry, lands now.
+    valueOf(
+      await shardStub(SOURCE).unfenceAfterPromotion(
+        source?.slots ?? [],
+        stale.version,
+        [COPY],
+        stale.id,
+      ),
+    );
+    expect(
+      (await shardStub(SOURCE).listSlots()).filter(
+        (record) => record.state === "owned",
+      ),
+    ).toEqual([]);
+    expect((await getKey(KEY)).value).toBe(`${KEY}-again`);
+  });
+
+  it("refuses a fence of a finished promotion", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const promotion = await plan(
+      await copy.backupStatus(),
+      await copy.listSlots(),
+    );
+    const done = await promote(COPY);
+    expect(done.status).toBe(200);
+    await done.body?.cancel();
+    const late = await shardStub(SOURCE).fenceForPromotion(
+      promotion.slots,
+      promotion.version,
+      [COPY],
+      promotion.id,
+    );
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.error.code).toBe("promotion_refused");
+  });
+
+  it("keeps a copy from taking over once the promotion is being abandoned", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const promotion = await plan(
+      await copy.backupStatus(),
+      await copy.listSlots(),
+    );
+    await directory().stepMoves(); // fences the source
+    // The Directory starts abandoning it (marks it, then tells the copy),
+    // while a takeover that asked earlier is still on its way.
+    await runInDurableObject(directory(), (_instance: Directory, state) => {
+      state.storage.sql.exec("UPDATE promotion SET abandoning = 1");
+    });
+    expect(await copy.endPromotion(promotion.id)).toBe(false);
+    const late = await copy.promoteCopy({
+      promotionId: promotion.id,
+      slots: promotion.slots,
+      sequences: {},
+      mapVersion: promotion.version,
+    });
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.error.code).toBe("promotion_refused");
+    expect(await copy.hasPromotion(promotion.id)).toBe(false);
+    // The Directory finishes abandoning it.
+    await directory().stepMoves();
+    expect((await status()).promotion).toBeNull();
+    expect((await getKey(KEY)).value).toBe(`${KEY}-again`);
+  });
+
+  it("is abandoned when its copy was restored again from another point", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const backup = await copy.backupStatus();
+    const records = await copy.listSlots();
+    // Discarded and restored again, to the latest point, between the
+    // Directory reading the facts and storing the plan.
+    valueOf(await copy.discardCopy());
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    expect(currentLsn).not.toBe(backup.restoredLsn);
+    valueOf(await copy.restoreFrom(SOURCE, { lsn: currentLsn }));
+    await plan(backup, records);
+    await directory().stepMoves(); // fences the source
+    await directory().stepMoves(); // the copy is not the planned restore
+    expect((await status()).promotion).toBeNull();
+    expect((await status()).map.version).toBe(1);
+    expect((await getKey(KEY)).value).toBe(`${KEY}-again`);
+    // The copy did not take over.
+    expect((await copy.backupStatus()).restoredFrom).toBe(SOURCE);
+  });
+
+  it("does not let a late promoteCopy of it take over a copy restored again", async () => {
+    const stale = await abandoned();
+    const copy = shardStub(COPY);
+    const lsn = (await copy.backupStatus()).restoredLsn;
+    expect(lsn).toBeNull(); // discarded
+    // Restored again, as an operator would before trying once more.
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    valueOf(await copy.restoreFrom(SOURCE, { lsn: currentLsn }));
+    const late = await copy.promoteCopy({
+      promotionId: stale.id,
+      slots: stale.slots,
+      sequences: {},
+      mapVersion: stale.version,
+      restoredFrom: SOURCE,
+      restoredLsn: currentLsn,
+    });
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.error.code).toBe("promotion_refused");
+    expect((await copy.backupStatus()).restoredFrom).toBe(SOURCE);
+    expect(await copy.hasPromotion(stale.id)).toBe(false);
+  });
+});
+
+describe("a cluster promotion whose later copy goes away", () => {
+  it("is abandoned before any copy takes over", async () => {
+    for (const key of KEYS) {
+      await putKey(key, `${key}-first`);
+    }
+    const sources = ["shard-0", "shard-1", "shard-2", "shard-3"];
+    const copies = sources.map((source) => `${source}-cluster`);
+    const facts: unknown[] = [];
+    for (const [index, source] of sources.entries()) {
+      const { currentLsn } = await shardStub(source).flushLog();
+      const copy = shardStub(copies[index] ?? "");
+      valueOf(await copy.restoreFrom(source, { lsn: currentLsn }));
+      facts.push({
+        copy: copies[index],
+        backup: await copy.backupStatus(),
+        records: await copy.listSlots(),
+        pendingHolds: 0,
+      });
+    }
+    // The last copy is discarded before the plan is stored.
+    valueOf(await shardStub(copies[3] ?? "").discardCopy());
+    await runInDurableObject(directory(), (instance: Directory, state) => {
+      const planCluster = Reflect.get(instance, "planClusterPromotion") as (
+        facts: unknown,
+      ) => unknown;
+      state.storage.transactionSync(() => planCluster.call(instance, facts));
+    });
+    await directory().stepMoves(); // fences every source
+    await directory().stepMoves(); // a copy is gone: abandoned
+    expect((await status()).promotion).toBeNull();
+    expect((await status()).map.version).toBe(1);
+    expect(await shardStub(copies[0] ?? "").backupStatus()).toMatchObject({
+      restoredFrom: "shard-0",
+    });
+    expect((await getKey(KEY)).value).toBe(`${KEY}-first`);
+  });
+});
+
+describe("a promoted copy's in-doubt holds", () => {
+  let counter = 0;
+  /** A fresh account id that the initial map places on `shard`. */
+  function accountOn(prefix: string, shard: string): string {
+    for (;;) {
+      const id = `${prefix}-${Date.now()}-${++counter}`;
+      if (initialOwner(id) === shard) return id;
+    }
+  }
+
+  async function open(id: string, kind = "user"): Promise<void> {
+    const response = await callJson("PUT", `/ledger/accounts/${id}`, { kind });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    await response.body?.cancel();
+  }
+
+  async function transfer(
+    transferId: string,
+    fromAccount: string,
+    toAccount: string,
+    amount: number,
+  ): Promise<void> {
+    const response = await callJson(
+      "POST",
+      "/ledger/transfers",
+      { fromAccount, toAccount, amount },
+      { "idempotency-key": transferId },
+    );
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    await response.body?.cancel();
+  }
+
+  async function balance(id: string): Promise<number> {
+    const response = await call(`/ledger/accounts/${id}`);
+    return (await response.json<{ balance: number }>()).balance;
+  }
+
+  it("commits a hold of an earlier attempt whose transfer then committed", async () => {
+    const bank = accountOn("bank", "shard-3");
+    const alice = accountOn("alice", SOURCE);
+    const bob = accountOn("bob", "shard-2");
+    await open(bank, "system");
+    await open(alice);
+    await open(bob);
+    await transfer(accountOn("fund", "shard-3"), bank, alice, 100);
+    const transferId = accountOn("t", "shard-3");
+    // Attempt 1 prepares alice's debit; the restore point is taken; then
+    // attempt 1 is aborted.
+    const earlier = {
+      transferId,
+      accountId: alice,
+      counterparty: bob,
+      amount: -40,
+      attempt: 1,
+    };
+    valueOf(await shardStub(SOURCE).prepareTransfer(earlier, "r"));
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(SOURCE).abortTransfer(earlier, "r"));
+    // The client sends the transfer again: a new attempt commits it.
+    await transfer(transferId, alice, bob, 40);
+    expect(await balance(alice)).toBe(60);
+    expect(await balance(bob)).toBe(40);
+    await shardStub(SOURCE).flushLog();
+    // alice's shard is restored to the restore point and promoted: it
+    // holds attempt 1's debit, and not the committed entry.
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const promoted = await promote(COPY);
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    await runInDurableObject(shardStub(COPY), (_instance, state) => {
+      state.storage.sql.exec("UPDATE holds SET check_at = 0");
+    });
+    await runDurableObjectAlarm(shardStub(COPY));
+    const holds = await runInDurableObject(
+      shardStub(COPY),
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM holds")
+          .one().n,
+    );
+    expect(holds).toBe(0);
+    // The transfer is on both legs, as it was before the restore.
+    expect(await balance(alice)).toBe(60);
+    expect(await balance(bob)).toBe(40);
   });
 });

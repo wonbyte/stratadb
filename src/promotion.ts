@@ -16,10 +16,15 @@
  * writable on two shards, the same rule a slot move follows (slots.ts).
  *
  * A copy cannot be discarded while a promotion names it. Should one be
- * gone all the same before it took over (the first copy refuses step 2 and
- * is no longer a restored copy), the Directory abandons the promotion:
- * each old shard serves its fenced slots again (unfenceSlots), with every
- * row still there, and the map never changes.
+ * gone all the same before any copy took over (no longer a restored copy,
+ * or restored again from another source or point than the plan says), the
+ * Directory abandons the promotion: each old shard serves its fenced
+ * slots again (unfenceSlots), with every row still there, and the map
+ * never changes. Every copy is checked before the first takes over, and
+ * a copy takes over only for the promotion the Directory has in progress
+ * for it, only as the restore it was planned from, and not once the
+ * promotion is abandoned. Late calls of a promotion change nothing (see
+ * ended_promotions below).
  *
  * Why the commit sequences jump. A key's version is the slot's commit
  * sequence at the time of the write, and a version must never name two
@@ -53,6 +58,83 @@ export const PROMOTION_MIGRATION_STATEMENTS: readonly string[] = [
      promoted_at INTEGER NOT NULL
    )`,
 ];
+
+/**
+ * Which promotions are over for this shard. Calls of a promotion may arrive late: delayed in the network,
+ * repeated by a retry whose first attempt also landed, or sent by a run
+ * of the Directory that read the promotion before it moved on. Slot moves
+ * order such calls with fences (slot-moves.ts); a promotion's calls carry
+ * its id instead:
+ *
+ * - an old shard records the id as ended when it unfences (the promotion
+ *   was abandoned) or purges (it finished), and refuses a fence of an
+ *   ended promotion, which would otherwise fence its slots again with
+ *   nothing left to unfence them;
+ * - an old shard does nothing for an unfence of an ended promotion: the
+ *   first one did it all, and a late one must not hand back a slot that a
+ *   later promotion fenced and gave to its copy (nor forget that copy as
+ *   an heir of its large values);
+ * - a copy records the id as ended when the Directory abandons the
+ *   promotion (Shard.endPromotion), and refuses to take over in it.
+ *
+ * Not logged or backed up, like `promotions`: they only have to outlive
+ * the calls of a promotion.
+ */
+export const PROMOTION_END_MIGRATION_STATEMENTS: readonly string[] = [
+  `CREATE TABLE ended_promotions (
+     promotion_id TEXT PRIMARY KEY,
+     ended_at INTEGER NOT NULL
+   )`,
+];
+
+/**
+ * How long an ended promotion's id is remembered: far longer than any
+ * call of it can be delayed.
+ */
+export const ENDED_PROMOTION_RETENTION_MS = 30 * 24 * 3_600_000;
+
+/** Records that `promotionId` is over here, and forgets very old ones. */
+export function recordEnded(
+  sql: SqlStorage,
+  promotionId: string,
+  now: number,
+): void {
+  sql.exec(
+    "DELETE FROM ended_promotions WHERE ended_at < ?",
+    now - ENDED_PROMOTION_RETENTION_MS,
+  );
+  sql.exec(
+    `INSERT INTO ended_promotions (promotion_id, ended_at)
+     VALUES (?, ?) ON CONFLICT DO NOTHING`,
+    promotionId,
+    now,
+  );
+}
+
+/** Whether `promotionId` is over here. */
+export function hasEnded(sql: SqlStorage, promotionId: string): boolean {
+  return (
+    sql
+      .exec(
+        "SELECT 1 FROM ended_promotions WHERE promotion_id = ?",
+        promotionId,
+      )
+      .toArray().length > 0
+  );
+}
+
+/**
+ * @throws DomainError `promotion_refused` when `promotionId` is over here:
+ *   a late call of it must change nothing.
+ */
+export function requireNotEnded(sql: SqlStorage, promotionId: string): void {
+  if (hasEnded(sql, promotionId)) {
+    throw new DomainError(
+      "promotion_refused",
+      `promotion ${promotionId} is over; its late call is refused`,
+    );
+  }
+}
 
 function conflict(slot: number, action: string, record: SlotRecord | null) {
   return new DomainError(
@@ -152,6 +234,31 @@ export interface PromotionPlan {
   readonly sequences: SlotSequences;
   /** The map version that hands the slots to the copy. */
   readonly mapVersion: number;
+  /**
+   * The restore the plan was made from: the copy refuses unless it is
+   * still that restore (it may have been discarded and restored again,
+   * from another source or point, since). Absent from a plan made before
+   * this check existed.
+   */
+  readonly restoredFrom?: string;
+  readonly restoredLsn?: number;
+}
+
+/**
+ * Whether a restored copy is the restore a plan was made from. A plan
+ * without the facts (made before they were recorded) matches any.
+ */
+export function matchesPlan(
+  state: { restoredFrom: string | null; restoredLsn: number | null },
+  plan: { restoredFrom?: string; restoredLsn?: number },
+): boolean {
+  return (
+    state.restoredFrom !== null &&
+    state.restoredLsn !== null &&
+    (plan.restoredFrom === undefined ||
+      plan.restoredFrom === state.restoredFrom) &&
+    (plan.restoredLsn === undefined || plan.restoredLsn === state.restoredLsn)
+  );
 }
 
 /**

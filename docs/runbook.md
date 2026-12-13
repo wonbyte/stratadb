@@ -569,7 +569,9 @@ What to know before promoting:
   point and decided after it are settled by the copy itself: it asks their
   coordinator, or, once the coordinator has forgotten the transfer (a day
   after it finished), looks for the other leg in its account's ledger and
-  commits only if that leg committed. A transfer decided after the restore
+  commits only if that leg committed. A hold on the copy from an earlier,
+  aborted attempt of a transfer whose id was then sent again with the same
+  parameters takes the decision of the attempt that followed. A transfer decided after the restore
   point whose leg on the source was prepared after it too is committed
   without that leg; it shows in `unpairedTransfers`.
 - Promotion is refused while slots are being moved, and a rebalance is
@@ -587,8 +589,11 @@ What to know before promoting:
   alarm also carries it on by itself. `GET /admin/shard-map` shows a
   promotion in progress under `promotion`. The copy cannot be discarded
   while it is in progress (400). Should the copy be gone anyway before it
-  took over, the promotion is abandoned (409 `promotion_refused`) and the
-  source serves its slots again.
+  took over, or restored again from another point, the promotion is
+  abandoned (409 `promotion_refused`) and the source serves its slots
+  again. For a cluster promotion every copy is checked before the first
+  takes over; a copy lost after that leaves the promotion waiting (logged
+  as `promotion stuck`) until that copy is restored again as planned.
 
 ### Putting back a few keys
 

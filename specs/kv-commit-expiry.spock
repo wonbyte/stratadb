@@ -15,16 +15,24 @@
 // whose replies it lost, possibly after a part's record has expired (the
 // shard of another part was away for more than a day).
 //
+// A commit may also reach a shard that does not own the part's slot (the
+// coordinator routed it with an outdated map: the slot moved, and the
+// former owner holds none of its rows). commitKvPart checks ownership
+// first and answers stale_map, so the call is routed again to the owner.
+//
 // What must hold:
 // - a transaction the coordinator reports committed applied its writes
 //   the same number of times in every slot: never applied in one slot and
 //   taken as "already applied" in another;
+// - the coordinator reports committed only once every part was applied
+//   (now, or by an earlier attempt whose record has expired since);
 // - (liveness, in `finishes`) a transaction that is committing ends
 //   committed while the coordinator keeps working.
 //
 // The fixes: a record past its expiry counts as absent whether collected
 // or not; finish takes a part that is neither prepared nor recorded as
-// committed already.
+// committed already; a shard that does not own the slot answers stale_map
+// before looking for the part (OWNER_FIRST).
 //
 // Abstracted away: values and reads (a part's writes land or not; read
 // validation and locks only refuse, kv-idempotency.spock), aborts and
@@ -40,9 +48,9 @@ type Slot;
 
 const ATTEMPTS: Int;
 const FAULTS: Int;
-
 const EXPIRED_IS_ABSENT: Bool;
 const FINISH_TOLERATES_GONE: Bool;
+const OWNER_FIRST: Bool;
 
 type Record =
     | NoRecord
@@ -123,7 +131,11 @@ impl State {
         require self.phase == Preparing;
         require !lost || self.faults < FAULTS;
         let record = self.cleaned(s);
-        let (part, vote) = if self.found(s) == NoRecord { (true, Yes) } else { (self.part[s], Applied) };
+        let (part, vote) = if self.found(s) == NoRecord {
+            (true, Yes)
+        } else {
+            (self.part[s], Applied)
+        };
         Self {
             ..self,
             record,
@@ -163,7 +175,10 @@ impl State {
             })
         } else if FINISH_TOLERATES_GONE {
             // transaction_not_prepared, taken as committed long ago.
-            Some(Self { ..self, record: self.cleaned(s) })
+            Some(Self {
+                ..self,
+                record: self.cleaned(s),
+            })
         } else {
             None
         }
@@ -177,6 +192,19 @@ impl State {
             ..t,
             acks: if lost { t.acks } else { t.acks | {s} },
             faults: if lost { t.faults + 1 } else { t.faults },
+        }
+    }
+
+    // The commit reaches a former owner of the slot, which holds nothing of
+    // it. With OWNER_FIRST it answers stale_map and the coordinator calls
+    // the owner instead (commit, above); before, it answered
+    // transaction_not_prepared, which finish takes as committed long ago.
+    action commit_elsewhere(self, s: Slot) -> State {
+        require self.phase == Committing && !OWNER_FIRST;
+        require FINISH_TOLERATES_GONE;
+        Self {
+            ..self,
+            acks: self.acks | {s},
         }
     }
 
@@ -255,6 +283,7 @@ impl State {
                 self.commit(s, true),
                 self.expire(s),
                 self.collect(s),
+                self.commit_elsewhere(s),
             },
         }
     }
@@ -267,6 +296,13 @@ impl State {
             all t: Slot {
                 self.applied[s] == self.applied[t]
             }
+        }
+    }
+
+    fn parts_applied(self) -> Bool {
+        self.phase == Committed
+        ==> all s: Slot {
+            self.applied[s] > 0
         }
     }
 
@@ -291,9 +327,13 @@ model fixed {
     const FAULTS = 2;
     const EXPIRED_IS_ABSENT = true;
     const FINISH_TOLERATES_GONE = true;
+    const OWNER_FIRST = true;
     init = State::init;
     next = State::next;
-    invariants = [State::whole];
+    invariants = [
+        State::whole,
+        State::parts_applied,
+    ];
     deadlock = false;
 }
 
@@ -326,4 +366,15 @@ model stuck_committing {
     ..finishes;
     const FINISH_TOLERATES_GONE = false;
     expect = property(State::commits_end);
+}
+
+// commitKvPart looking for the part before checking ownership: a commit
+// routed to the slot's former owner finds neither part nor record, answers
+// transaction_not_prepared, and the coordinator finishes "committed" with
+// that part never applied.
+model stale_route {
+    ..fixed;
+    const OWNER_FIRST = false;
+    invariants = [State::parts_applied];
+    expect = invariant(State::parts_applied);
 }

@@ -29,6 +29,7 @@ idempotent(resolveKv). idempotent(restoredEntries). idempotent(restoredHolds).
 idempotent(restoredItems). idempotent(restoredKvCommits).
 idempotent(restoredKvParts). idempotent(restoredScan). idempotent(scanKeys).
 idempotent(status). idempotent(promotionOf). idempotent(committedLeg).
+idempotent(hasPromotion). idempotent(endPromotion).
 % Writes keyed by an idempotency key or a transfer or transaction id.
 idempotent(commitKeys). idempotent(createAccount). idempotent(deleteValue).
 idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).

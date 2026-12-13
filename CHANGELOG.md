@@ -63,6 +63,43 @@ changes.
   `minSnapshot` check and a pointer stamped when its put lands, each
   expected to fail.
 
+- Promotion: a late fence of an abandoned promotion (a delayed retry, or a
+  second Directory run that read it before it was abandoned) no longer
+  fences the old shard's slots again for good. Fences and unfences carry
+  the promotion id; the old shard remembers a promotion that is over
+  (abandoned or purged), refuses its fence and ignores a repeated
+  unfence of it, which could otherwise hand back a slot a later promotion
+  had given to its copy; the Directory runs one promotion step at a time
+  and re-reads the promotion after every call before acting. A copy
+  takes over only for the promotion in progress for it, only if it is
+  still the restore the plan was made from (source and point), and not
+  once the Directory has started abandoning the promotion (it tells each
+  copy before any source serves again). Before any copy takes over every
+  copy is checked, so a cluster promotion whose later copy is gone is
+  abandoned instead of stuck.
+
+- A promoted copy no longer aborts a hold of an earlier, aborted attempt
+  of a transfer that the client then sent again and that committed: the
+  coordinator answers such a hold (the same leg, an older attempt) with
+  the current attempt's decision, waiting while it prepares. Aborting it
+  left the transfer on the other leg only, creating money. On a shard
+  that was never rewound such a hold is adopted by the next attempt's
+  prepare, so nothing changes there.
+
+- Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
+  or a shard compares them in JavaScript. A paged `/admin/restore-keys`
+  by prefix compared live keys with JavaScript's UTF-16 order, so with
+  keys holding characters above U+FFFF it could stop a page early and
+  leave live keys the copy lacks undeleted; a prefix scan whose `after`
+  lay beyond the prefix's range could start again from its first key.
+
+- A multi-slot key-value commit or abort that reaches a shard which no
+  longer owns the part's slot (routed with an outdated map) answers
+  `stale_map` and is rerouted to the owner. It answered
+  `transaction_not_prepared`, which the coordinator took for a part
+  committed earlier whose record had expired, so the transaction could
+  be reported committed with that part never applied.
+
 - A restore that cannot apply a row image answers `backup_incomplete`
   without SQLite's message, which named tables and columns; the message
   is logged instead.
