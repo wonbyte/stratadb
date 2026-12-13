@@ -65,3 +65,12 @@ export async function goodBodyCancel(response: Response) {
   const answer = { body: new Uint8Array(0) };
   return answer.body;
 }
+// More ways around it (found in review): a method taken without a call,
+// through Reflect.apply or by a computed name, and a body destructured.
+export async function badBodyIndirect(r: Response, m: string) {
+  const text = r.text.bind(r);
+  const viaReflect = Reflect.apply(Response.prototype.json, r, []);
+  const computed = (r as unknown as Record<string, () => unknown>)[m];
+  const { body } = r;
+  return [await text(), viaReflect, computed, body];
+}

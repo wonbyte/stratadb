@@ -3,6 +3,7 @@ import { sha256Hex } from "../src/digest";
 import { DomainError } from "../src/errors";
 import { toErrorResponse } from "../src/http";
 import { errorFields, logRef, logRefs } from "../src/log";
+import { callJson, freshShard, unique } from "./helpers";
 
 describe("logRef", () => {
   it("is the first 16 hex digits of the SHA-256 of the id", async () => {
@@ -78,6 +79,20 @@ describe("errorFields", () => {
     expect(String(fields["errorStack"])).toContain("boom");
     expect(errorFields("plain")).toEqual({ errorMessage: "plain" });
   });
+
+  it("logs a SyntaxError by its name alone: JSON.parse quotes its input", () => {
+    const stored = '{"key":"users/alice@example.com",';
+    let thrown: unknown;
+    try {
+      JSON.parse(stored);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(SyntaxError);
+    const fields = errorFields(thrown);
+    expect(fields).toEqual({ errorName: "SyntaxError" });
+    expect(JSON.stringify(fields)).not.toContain("alice");
+  });
 });
 
 describe("toErrorResponse", () => {
@@ -98,5 +113,49 @@ describe("toErrorResponse", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe("log lines of data operations", () => {
+  function captured(run: () => Promise<void>): Promise<string> {
+    const spy = vi.spyOn(console, "log");
+    return run()
+      .then(() => spy.mock.calls.map((call) => String(call[0])).join("\n"))
+      .finally(() => spy.mockRestore());
+  }
+
+  it("names a key-value commit's idempotency key only by logRef", async () => {
+    const shard = await freshShard();
+    const idempotencyKey = unique("secret-txn");
+    const text = await captured(async () => {
+      const result = await shard.commitKeys(
+        {
+          reads: [],
+          writes: [{ key: unique("k"), value: "v" }],
+          idempotencyKey,
+          fingerprint: "f",
+        },
+        "req-log",
+      );
+      expect(result.ok).toBe(true);
+    });
+    expect(text).toContain('"kv commit"');
+    expect(text).toContain(logRef(idempotencyKey));
+    expect(text).not.toContain(idempotencyKey);
+  });
+
+  it("logs a new client's scope without its prefixes", async () => {
+    const prefix = unique("secret-prefix");
+    const text = await captured(async () => {
+      const response = await callJson("POST", "/admin/clients", {
+        name: unique("logged"),
+        scope: { keys: [`${prefix}/`], ledger: "none", accounts: null },
+      });
+      expect(response.status).toBe(201);
+      await response.body?.cancel();
+    });
+    expect(text).toContain('"api client created"');
+    expect(text).toContain('"keyPrefixes":1');
+    expect(text).not.toContain(prefix);
   });
 });

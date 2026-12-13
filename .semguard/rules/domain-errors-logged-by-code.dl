@@ -8,9 +8,15 @@
 % `errorMessage` field, as `errorFields` in src/log.ts does) tests
 % `<it> instanceof DomainError` on a line before every such field, and
 % logs a domain error's code there instead; and no log line (`log`, or
-% `console.*`) reads a `.message` or `.reason` member, or has a `reason`
-% field that is not a string literal: an error goes to the log through
-% `errorFields`. CONTRIBUTING.md, "Security rules".
+% `console.*`) reads a `.message`, `.reason` or `.stack` member (the
+% stack repeats the message), calls `String(...)` or `.toString()`, puts
+% an error in a template (`${error}`, which is its message), or names a
+% local set to such a member or destructured from an error
+% (`const why = error.message`, `const { message } = error`), or has a
+% `reason` field that is not a string literal: an error goes to the log
+% through `errorFields`. An error is a `catch` binding, a name declared
+% `unknown` or of a type named `...Error`, or a name `e`, `err` or
+% `error`. CONTRIBUTING.md, "Security rules".
 
 log_call(Call, File, Line) :-
   ts:expr(Call, _, call, log, File, Line),
@@ -32,7 +38,43 @@ inside(Call, X) :- inside_node(Call, Id), ts:expr_node(X, Id).
 found(File, Line, Member) :-
   log_call(Call, File, Line), inside(Call, X),
   ts:expr(X, _, member, Member, _, _),
-  matchesRegex(Member, "^(message|reason)$").
+  matchesRegex(Member, "^(message|reason|stack)$").
+found(File, Line, Callee) :-
+  log_call(Call, File, Line), inside(Call, X),
+  ts:expr(X, _, call, Callee, _, _),
+  matchesRegex(Callee, "^(String|toString)$").
+
+% What holds an error.
+error_binding(B) :- ts:binding(B, _, "catch", _, _, _).
+error_binding(B) :- ts:binding(B, _, _, N, _, _), matchesRegex(N, "^(e|err|error)$").
+error_binding(B) :- ts:binding_type(B, T), ts:type(T, "unknown", _, _, _).
+error_binding(B) :-
+  ts:binding_type(B, T),
+  ts:type(T, "reference", N, _, _),
+  matchesRegex(N, "Error$").
+error_value(X) :- ts:expr(X, _, name, _, _, _), ts:names(X, B), error_binding(B).
+
+found(File, Line, "error in a template") :-
+  log_call(Call, File, Line), inside(Call, X),
+  ts:expr(X, _, template, _, _, _),
+  ts:operand(X, _, Y),
+  error_value(Y).
+
+% A local that carries an error's text.
+carries_text(B) :-
+  ts:binding_init(B, I),
+  ts:expr(I, _, member, M, _, _),
+  matchesRegex(M, "^(message|reason|stack)$").
+carries_text(B) :- ts:destructures(B, E), error_value(E).
+carries_text(B) :-
+  ts:destructures(B, _),
+  ts:binding(B, _, _, N, _, _),
+  matchesRegex(N, "^(message|reason|stack)$").
+found(File, Line, Name) :-
+  log_call(Call, File, Line), inside(Call, X),
+  ts:expr(X, _, name, Name, _, _),
+  ts:names(X, B),
+  carries_text(B).
 found(File, Line, "reason") :-
   log_call(Call, File, Line), inside(Call, Obj),
   ts:property(Obj, "reason", V),

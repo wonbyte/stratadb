@@ -76,3 +76,17 @@ export function badTxnIds(part: { txnId: string }, txnId: string) {
 export function goodTxnIds(part: { txnId: string }) {
   log("info", "transaction part prepared", { txnRef: logRef(part.txnId) });
 }
+// Found in review: a move's cursor, a slot-move row key and an
+// idempotency key, logged raw.
+export function badCursors(
+  move: { cursor: string; pk: string },
+  commit: { idempotencyKey: string },
+  transactionId: string,
+) {
+  log("info", "move", { at: move.cursor, row: move.pk });
+  log("info", "kv commit", { transactionId });
+  log("info", "kv commit", { idempotencyKey: commit.idempotencyKey });
+}
+export function goodIdempotencyKeys(commit: { idempotencyKey: string }) {
+  log("info", "kv commit", { txnRef: logRef(commit.idempotencyKey) });
+}

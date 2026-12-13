@@ -32,6 +32,7 @@ import {
   MAX_KEY_BYTES,
   maxJsonArray,
   maxJsonString,
+  validatePrefix,
 } from "./validation";
 
 /** Allowed client names: the same shape as caller names (see http.ts). */
@@ -111,6 +112,7 @@ export const MAX_CREATE_CLIENT_BODY_BYTES =
 /** A stored scope as it is enforced: what an older record lacks is "all". */
 function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {
   return {
+    // semguard: -scope-prefixes-validated -- a stored record's, checked by validateScope when it was written
     keys: scope?.keys ?? UNSCOPED_CLIENT.keys,
     ledger: scope?.ledger ?? UNSCOPED_CLIENT.ledger,
     accounts: scope?.accounts ?? null,
@@ -388,17 +390,20 @@ function validateScope(raw: unknown): ClientScope {
     (!Array.isArray(keys) ||
       keys.length === 0 ||
       keys.length > MAX_SCOPE_PREFIXES ||
-      !keys.every(
-        (prefix) =>
-          typeof prefix === "string" &&
-          prefix.length > 0 &&
-          encoder.encode(prefix).byteLength <= MAX_KEY_BYTES,
-      ))
+      !keys.every((prefix) => typeof prefix === "string" && prefix.length > 0))
   ) {
     throw new DomainError(
       "invalid_request",
       `scope.keys must be null or 1 to ${MAX_SCOPE_PREFIXES} non-empty key prefixes`,
     );
+  }
+  if (Array.isArray(keys)) {
+    // As a request's prefix is checked: well-formed Unicode (a lone
+    // surrogate has no UTF-8, so no key could be addressed under it) and
+    // at most a key's length.
+    for (const prefix of keys) {
+      validatePrefix(String(prefix));
+    }
   }
   const access = ledger ?? UNSCOPED_CLIENT.ledger;
   if (!LEDGER_ACCESS.some((level) => level === access)) {

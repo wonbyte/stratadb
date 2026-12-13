@@ -321,13 +321,16 @@ export async function restoreCluster(
     kvParts,
     ...audit,
   };
+  const holdsCommitted: number = report.holds.committed;
+  const holdsAborted: number = report.holds.aborted;
   log(report.consistent ? "info" : "error", "cluster restored", {
     suffix,
     time,
     copies: pairs.length,
     copiesAdvanced: advanced.length,
-    holdsCommitted: report.holds.committed,
-    holdsAborted: report.holds.aborted,
+    holdsCommitted,
+    holdsAborted,
+    // semguard: -log-fields-flat -- the exact sum of the restored balances, a decimal string
     balanceSum: report.exactBalanceSum,
     unpairedTransfers: report.unpairedTransfers.length,
     consistent: report.consistent,

@@ -232,8 +232,9 @@ export const PREPARE_HORIZON_MS = CLIENT_KEY_RETENTION_MS;
  * @throws DomainError `invalid_request` (keys outside the part's slot),
  *   `stale_map` / `slot_migrating` (not this shard's slot),
  *   `idempotency_conflict`, `transaction_conflict` (a read is outdated, a
- *   key is locked by another transaction, or the attempt began more than
- *   PREPARE_HORIZON_MS ago).
+ *   key is locked by another transaction, the attempt began more than
+ *   PREPARE_HORIZON_MS ago, or the slot holds a restored or given-back part
+ *   of an earlier attempt with another fingerprint).
  */
 export function prepareKvPart(
   sql: SqlStorage,
@@ -314,6 +315,20 @@ export function prepareKvPart(
         );
       }
       return "prepared";
+    }
+    if (existing.adoptedFrom !== null) {
+      // Restored by a promotion, or given back by an abort (abortKvPart):
+      // the slot may be behind, and the part's attempt, of another
+      // transaction under the same id, may have committed in the other
+      // slots (its record purged since, kv_committed). Dropping it here
+      // would leave that transaction applied there only. Left to the
+      // in-doubt check, which asks the coordinator about it; refused
+      // until then, as a transfer's leg refuses an older hold with other
+      // parameters (holds.ts prepareLeg).
+      throw new DomainError(
+        "transaction_conflict",
+        `slot ${part.slot} holds an undecided part of an earlier transaction under id ${part.txnId}`,
+      );
     }
     // Left by an earlier attempt of another transaction under the same
     // id, which was aborted: not this one's.

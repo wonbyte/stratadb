@@ -45,3 +45,23 @@ export function goodIndirect(ctx: Ctx) {
   log("info", "request", { outer: { id } });
   return JSON.stringify([id, { at: 1 }]);
 }
+// Ways around the names (found in review): any name declared an Env, a
+// Request or Headers, and enumerated with for...in or for...of.
+export function badTyped(environment: Env, r: Request) {
+  const all = JSON.stringify(environment);
+  const fromHeaders = Object.fromEntries(r.headers);
+  const names: string[] = [];
+  for (const name in environment) {
+    names.push(name);
+  }
+  for (const [name] of r.headers) {
+    names.push(name);
+  }
+  return [all, fromHeaders, names];
+}
+export function goodTyped(environment: Env, r: Request) {
+  return [environment.REGION, r.headers.get("if-match"), r.method];
+}
+interface Env {
+  REGION: string;
+}

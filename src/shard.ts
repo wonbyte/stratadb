@@ -742,7 +742,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     );
     log("info", "kv commit", {
       requestId,
-      transactionId: commit.idempotencyKey,
+      txnRef: logRef(commit.idempotencyKey),
       shard: this.ctx.id.name,
       outcome: !result.ok
         ? result.error.code
@@ -989,7 +989,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ...errorFields(error),
       });
     }
-    const backlog = unshippedCount(this.sql);
+    const backlog: number = unshippedCount(this.sql);
     if (backlog >= BACKUP_BACKLOG_ALERT_RECORDS) {
       log("error", "backup backlog: change records are not reaching R2", {
         shard: this.shardName(),
@@ -1102,6 +1102,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       if (report.deletedSnapshots > 0 || report.deletedLogSegments > 0) {
         log("info", "old backup history deleted", {
           shard: this.shardName(),
+          // semguard: -log-fields-flat -- a PruneReport: two LSN counts, a start LSN and a flag
           ...report,
         });
       }
@@ -1201,6 +1202,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       log("info", "shard restored from backup", {
         shard: this.shardName(),
         sourceShard,
+        // semguard: -log-fields-flat -- a RestoreReport: LSNs and row counts
         ...report,
       });
       return { ok: true, value: report };
@@ -2282,10 +2284,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       const doomed = due.filter((blob) => !kept.has(blob));
       if (doomed.length > 0) {
         await this.env.BACKUPS.delete(doomed.map(blobObjectKey));
+        const bytes: number = doomed.reduce(
+          (sum, ref) => sum + blobSize(ref),
+          0,
+        );
         log("info", "large values deleted from the trash", {
           shard: this.shardName(),
           objects: doomed.length,
-          bytes: doomed.reduce((sum, ref) => sum + blobSize(ref), 0),
+          bytes,
         });
       }
       for (const blob of due) {

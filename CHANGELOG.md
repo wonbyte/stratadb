@@ -10,6 +10,65 @@ changes.
 
 ### Unreleased
 
+- Transfers: a cross-shard transfer committed with a leg lost to a
+  restore is put right when it is sent again after a rebalance has put
+  both accounts on one shard. The one-shard path answered
+  `idempotency_conflict` for ever on finding one leg's entry without the
+  other; it now applies the missing leg alone (if the account can take
+  it), so the transfer ends whole and its id still moves money once.
+  Modelled in `specs/transfer-paths.spock`.
+
+- Development only: new semguard rules `log-fields-flat` (every log
+  line's fields are flat: literals, constants, `logRef`s, numbers and
+  booleans by their shape, or a short list of identifier names; no
+  object spread or logged whole) and `scope-prefixes-validated` (a
+  client scope's key prefixes go through `validatePrefix`). Rules closed
+  against ways around them found in review, each now a caught fixture
+  example: `no-logged-secrets` (`cursor`, `pk`, and `transactionId` /
+  `idempotencyKey` but through `logRef`), `domain-errors-logged-by-code`
+  (`.stack`, `String(e)`, `` `${e}` ``, `toString`, a local set to the
+  message, a destructured message), `env-never-whole` (any name declared
+  `Cloudflare.Env`, `Request`, `RequestContext` or `Headers`; `for ... in`
+  / `for ... of`), `header-reads-by-constant` (headers aliased, declared
+  `Headers` or copied into `new Headers`), `data-routes-reach-objects-via-router`
+  (`env` destructured in a data route, `Reflect.get` of `env` through a
+  local), `client-bodies-typed` (a body method bound or reached through
+  `Reflect.apply` or a computed name, a response destructured) and
+  `sql-text-from-constants` (an UPPER_CASE parameter or local set from
+  data, a `spec` built from a caller's values, a receiver declared
+  `SqlStorage` or aliased, `exec` taken off its receiver).
+
+- `POST /admin/clients` checks each key prefix of a scope as a request's
+  prefix is checked (`validatePrefix`): a prefix with a lone surrogate,
+  under which no key could be addressed, is refused with
+  `invalid_request`.
+
+- Logs: the slot-move lines (`slot move committed`, `slot move aborted`)
+  no longer carry the move's copy cursor, whose key could be a key, an
+  account id, an idempotency key or a transfer id; they log the move's
+  slot, id, shards, state, fence and versions. The single-shard `kv
+commit` line names its idempotency key by `txnRef` (its `logRef`),
+  not as `transactionId`. `api client created` logs the scope's ledger
+  access and how many key and account prefixes it has (0 for every key
+  or account), not the prefixes.
+  A `SyntaxError` (JSON.parse of stored data quotes what it read) is
+  logged by its name alone.
+
+- Slot moves during a deploy: a changed row from a source on older code
+  (fewer columns) keeps the target's values of the missing columns only
+  when it is still the same row (a hold's or transaction part's attempt,
+  a commit record's sequence number). A hold, part or commit record the
+  source made afresh under the same key took the replaced row's
+  `adopted_from` or `peers` before; it now gets the schema defaults.
+
+- Multi-slot key-value transactions: a transaction under a reused
+  idempotency key no longer drops a promoted copy's restored (or given
+  back) part of an earlier transaction under that key. If that earlier
+  transaction had committed in the other slots and its record was purged,
+  dropping the part left it applied there only. The prepare is refused
+  with `transaction_conflict` until the shard's in-doubt check settles
+  the part. Modelled in `specs/kv-commit-expiry.spock` (`reused_key`).
+
 - Development only: new semguard rule `sql-text-from-constants` (the SQL
   text of every `sql.exec` is built from the code's own constants and
   table specs; values go as bound parameters). Rules closed against ways

@@ -1,0 +1,97 @@
+% Every field of a log line is flat and safe by its shape or its name.
+%
+% no-logged-secrets forbids fields by name (`key`, `prefix`, `transferId`
+% ...), so a field of another name, or an object logged whole or spread
+% into the line, slips past it: `{ ...move }` logged a slot move's copy
+% cursor (a key, an account id, an idempotency key or a transfer id),
+% `transactionId: commit.idempotencyKey` a client's idempotency key, and
+% `scope: created.scope` a client's key prefixes (THREAT-MODEL.md, G1).
+% So in src/, the fields of a `log(...)` call (src/log.ts) are an object
+% literal, or `errorFields(...)` (which logs a domain error by its code),
+% and in that literal:
+% - the only spread is `...errorFields(...)`;
+% - every field's value is a literal, an UPPER_CASE constant, a
+%   `logRef(...)` / `logRefs(...)` call, a number or a boolean by its
+%   shape (a `.length` or `.size`, arithmetic other than `+`, a comparison,
+%   `!`, a name declared `number` or `boolean`), or a conditional or
+%   `??` / `||` / `&&` of those;
+% - or the field has one of a short list of names whose values are, in
+%   this code, identifiers the service makes or counts: the request and
+%   trace ids, shard, copy and client names, the route, method and status,
+%   slots, states and decisions, attempts, versions, fences and move and
+%   promotion ids.
+% Anything else (an object logged whole or spread, a renamed key, a
+% `String(error)`) needs an exception that says what it holds:
+% `// semguard: -log-fields-flat -- <reason>`. CONTRIBUTING.md, "Security
+% rules".
+
+log_call(Call, File, Line) :-
+  ts:expr(Call, _, call, log, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(Call, 0, Callee),
+  ts:names(Callee, "src/log.ts#log").
+
+fields_of(Call, A) :- log_call(Call, _, _), ts:argument(Call, 2, A).
+
+error_fields(X) :- ts:expr(X, _, call, errorFields, _, _).
+
+% The fields are a literal or errorFields(...).
+found(File, Line, "fields not an object literal") :-
+  fields_of(_, A),
+  ts:expr(A, _, Kind, _, File, Line),
+  Kind != "object",
+  !error_fields(A).
+
+% A spread in the literal, but of errorFields(...).
+found(File, Line, "spread into a log line") :-
+  fields_of(_, A),
+  ts:expr(A, _, object, _, _, _),
+  ts:expr_node(A, AN),
+  ts:parent(S, AN),
+  ts:node(S, "SpreadElement", _, _, _),
+  ts:parent(XN, S),
+  ts:expr_node(X, XN),
+  !error_fields(X),
+  ts:expr(X, _, _, _, File, Line).
+
+% Names whose values are the service's own identifiers or counts.
+safe_name(F) :-
+  ts:property(_, F, _),
+  matchesRegex(F, "^(requestId|clientRequestId|traceId|spanId|shard|sourceShard|source|copy|from|to|client|route|method|status|cache|slot|slots|state|decision|outcome|failure|side|table|attempt|attempts|replayed|existed|consistent|version|mapVersion|commitVersion|fence|id|promotionId|suffix|time|ledger)$").
+
+literal(V) :-
+  ts:expr(V, _, Kind, _, _, _),
+  matchesRegex(Kind, "^(string|number|boolean|null|undefined|bigint)$").
+literal(V) :- ts:expr(V, _, name, N, _, _), matchesRegex(N, "^([A-Z][A-Z0-9_]*|undefined)$").
+literal(V) :- ts:expr(V, _, call, Callee, _, _), matchesRegex(Callee, "^logRefs?$").
+literal(V) :- ts:expr(V, _, member, N, _, _), matchesRegex(N, "^(length|size)$").
+literal(V) :-
+  ts:expr(V, _, binary, Op, _, _),
+  matchesRegex(Op, "^(-|\*|/|%|===|!==|==|!=|<|<=|>|>=|instanceof|in)$").
+literal(V) :- ts:expr(V, _, unary, Op, _, _), matchesRegex(Op, "^(!|-|typeof)$").
+literal(V) :-
+  ts:expr(V, _, name, _, _, _),
+  ts:names(V, B),
+  ts:binding_type(B, T),
+  ts:type(T, Kind, _, _, _),
+  matchesRegex(Kind, "^(number|boolean)$").
+
+% A conditional (its branches, not its test) or a logical of what is not
+% flat is not flat. No negation of a recursive relation: what is not flat
+% is followed down instead.
+unsafe(V) :-
+  ts:expr(V, _, Kind, _, _, _),
+  notMatchesRegex(Kind, "^(conditional|logical)$"),
+  !literal(V).
+unsafe(V) :- ts:expr(V, _, conditional, _, _, _), ts:operand(V, I, X), I > 0, unsafe(X).
+unsafe(V) :- ts:expr(V, _, logical, _, _, _), ts:operand(V, _, X), unsafe(X).
+
+found(File, Line, Field) :-
+  fields_of(_, A),
+  ts:expr(A, _, object, _, _, _),
+  ts:property(A, Field, V),
+  !safe_name(Field),
+  unsafe(V),
+  ts:expr(V, _, _, _, File, Line).
+
+found(File, Line, What)

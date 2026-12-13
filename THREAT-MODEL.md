@@ -142,7 +142,9 @@ and the docs site do not ship in the Worker.
     (the data routes name no Durable Object namespace, take no stub and read no `env` binding by a computed
     name, so the router's and `coordinatorFor`'s calls are the only ways in that rule has to know). A key,
     prefix or cursor reaches SQLite only as a bound parameter, never as SQL text: checked by semguard
-    `sql-text-from-constants`. Keys, prefixes and cursors are
+    `sql-text-from-constants`. A token's own key prefixes are checked as a request's prefix is
+    (`validatePrefix`: well-formed Unicode, no longer than a key) when its client is created: `src/clients.ts`
+    `validateScope`; checked by semguard `scope-prefixes-validated`. Keys, prefixes and cursors are
     ordered as the shard's SQLite orders them (UTF-8 bytes), never with JavaScript's `<`, which orders
     UTF-16 code units: `src/kv.ts` `compareKeys`; checked by semguard `keys-compared-in-sqlite-order` (also
     no comparator-less `.sort()` and no `localeCompare` in `src/`; sorts of ASCII shard names and account ids
@@ -156,6 +158,12 @@ and the docs site do not ship in the Worker.
     checked by semguard `idempotency-keys-client-scoped` (in the key-value and transaction routes the
     header's value goes to `storedIdempotencyKey` and to nothing else but a validator or a comparison; the
     header's name is followed through aliases, and every header there is read by a literal or a constant).
+    An idempotency key shared by a single-slot write and a multi-slot transaction answers each for its own
+    commit: a slot's record under the key is the record of the commit that wrote there, and a key is never
+    taken from a prepared part (`src/kv.ts` `commitKeys`, `src/kv-txn.ts`); modelled in
+    `specs/kv-idempotency.spock`. Collecting expired and superseded versions never changes what a reader
+    sees, so an overwritten value never comes back (`src/kv.ts` `writeVersion`, `collectGarbage`);
+    modelled in `specs/ttl-gc.spock`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
@@ -186,9 +194,11 @@ and the docs site do not ship in the Worker.
     abort never drops a part whose writes a later attempt committed elsewhere: a coordinator run that lost
     the race to decide aborts its parts only while the record says its own attempt is aborting or aborted,
     and an abort message leaves a part a promotion restored, or an abort gave back, to the in-doubt check
-    (`adopted_from` equal to its attempt; `markRestoredKvParts`). Enforced: `src/kv-txn.ts`
-    (`abortKvPart`), `src/coordinator.ts`, `src/kv-coordinator.ts` (`prepare`), `Shard.promoteCopy`;
-    modelled in `specs/kv-commit-expiry.spock` (late aborts, `late_abort`); that a `transactionSync` callback never waits (no `await`, no
+    (`adopted_from` equal to its attempt; `markRestoredKvParts`); a prepare of another transaction under
+    a reused idempotency key never drops such a part (it is refused with `transaction_conflict` until the
+    in-doubt check settles the part). Enforced: `src/kv-txn.ts` (`abortKvPart`, `prepareKvPart`),
+    `src/coordinator.ts`, `src/kv-coordinator.ts` (`prepare`), `Shard.promoteCopy`; modelled in
+    `specs/kv-commit-expiry.spock` (late aborts, `late_abort`; a reused key, `reused_key`); that a `transactionSync` callback never waits (no `await`, no
     call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
 - sinks: shard SQL across slots.
 
@@ -203,7 +213,11 @@ and the docs site do not ship in the Worker.
     `src/routes-ledger.ts` `putAccount`, `requireSystemToDebitSystem`; checked by semguard `scoped-data-routes`
     (that a check runs first, not which level it asks for).
   - I21 Opening or reading an account, its entries, and the debited account of a transfer must be under
-    the token's account prefixes (when it has any); the credited account need not be. Such a token's
+    the token's account prefixes (when it has any); the credited account need not be. Accepted: a
+    transfer tells such a token whether the credited account exists (`account_not_found`, whichever leg
+    fails first), as paying it would; reordering the checks so an unfunded debit answers first would
+    only make the probe cost one unit of a funded account, and would not hold on the coordinator path,
+    where the two legs are refused on different shards. Account ids are not secret (see G1). Such a token's
     transfer ids are under its account prefixes too, so tenants cannot take each other's transfer ids or
     learn which were used. Account prefixes end in a separator (`:` `.` `@` `_` `-`), so `shop:` never covers
     `shopify:`; key prefixes are matched as given (`shop` covers `shopify`), so operators end them in a
@@ -220,13 +234,18 @@ and the docs site do not ship in the Worker.
     its record's purge and that attempt is given up (an adopted hold goes back to the attempt it was made
     for); a leg the coordinator recorded as lost is never applied later by that attempt (its commit leaves a
     tombstone that refuses a late prepare, `lost_legs`, which moves with its slot), only by the transfer
-    sent again; a very late abort never drops money a later attempt moved: a coordinator run that lost the
+    sent again: through the coordinator once it has forgotten the transfer (a new attempt), or, once a
+    rebalance put both accounts on one shard, through the one-shard path, which applies the missing leg
+    alone (one matching entry, no hold left on either account; funds checked as for any debit), so the
+    transfer ends whole and its id still moves money once; a very late abort never drops money a later attempt moved: a coordinator run that lost the
     race to decide aborts its legs only while the record says its own attempt is aborting or aborted, and
     an abort message leaves a hold a promotion restored, or an abort gave back, to the in-doubt check
     (`adopted_from` equal to its attempt; `markRestoredHolds`). Enforced: `src/ledger.ts`,
     `src/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator.ts` (`resolve`, `prepare`),
     `Shard.decideForgotten`, `Shard.promoteCopy`; modelled in `specs/transfer.spock` (a rewound shard
-    with three messages in flight and two attempts, `rewound_wide`); that the Worker and the Durable Objects retry only methods on an
+    with three messages in flight and two attempts, `rewound_wide`) and `specs/transfer-paths.spock` (both
+    paths for one transfer id across a rebalance: at most once, and a lost leg put right, `heals`); that
+    the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
     `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.
@@ -335,20 +354,30 @@ and the docs site do not ship in the Worker.
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
-  `no-logged-secrets` (no path, prefix or `after` cursor is logged; the /admin audit line, which logs an
-  operator's path, is its one marked exception) and `console-only-in-log` (every line goes through
-  `src/log.ts`). Account ids and transfer ids (the client's default transfer id is `<from>.<uuid>`, so it
+  `no-logged-secrets` (no path, prefix, `after` or `cursor`, nor a slot move's row key `pk`, is logged;
+  the /admin audit line, which logs an operator's path, is its one marked exception) and
+  `console-only-in-log` (every line goes through `src/log.ts`). Since a field named otherwise slips past a
+  rule of names, every log line is flat: its fields are an object literal with no spread but
+  `...errorFields(...)`, each a literal, a constant, a `logRef`, a number or boolean by its shape, or under a
+  short list of names of the service's own identifiers (request id, shard, slot, state, version, move and
+  promotion ids...); a slot move is logged by those fields, never with its copy cursor, and a client's
+  scope by its ledger access and prefix counts, never its prefixes. Checked by semguard
+  `log-fields-flat` (the few reports of counts spread whole carry marked exceptions). Account ids and transfer ids (the client's default transfer id is `<from>.<uuid>`, so it
   starts with an account's id) are logged by the Coordinator and the Shard only as `logRef` (`src/log.ts`: the first 16 hex
   digits of their SHA-256, which an operator can compute from an id; account ids are guessable, so this keeps
   them out of the logs' text, not secret from someone with a candidate id); checked by the same rule (no
-  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). So is a multi-slot
-  key-value commit's `txnId` (the client's `Idempotency-Key`), as `txnRef`. A domain error's reason, the
+  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). So is a key-value commit's
+  `txnId` or idempotency key (the client's `Idempotency-Key`), as `txnRef`, single-slot or multi-slot
+  (no field named `transactionId` or `idempotencyKey` but through `logRef`). A domain error's reason, the
   text a client sees, can name a key, an account or an id: errors are logged by `errorFields`
   (`src/log.ts`), which logs a `DomainError` by its code alone; checked by semguard
-  `domain-errors-logged-by-code` (no log line reads a `.message` or `.reason`). The environment (every binding and token), a
+  `domain-errors-logged-by-code` (no log line reads a `.message`, `.reason` or `.stack`, calls `String` or
+  `toString`, puts an error in a template, or names a local holding an error's message). A `SyntaxError`,
+  whose message quotes what `JSON.parse` read (stored data), is logged by its name alone. The environment (every binding and token), a
   request (its `Authorization` header) and a request's context are never handled whole: checked by semguard
-  `env-never-whole` (none is logged, serialized, cloned, enumerated with `Object.*` or `Reflect.ownKeys` or
-  spread, nor a local set to one or a literal holding one).
+  `env-never-whole` (none is logged, serialized, cloned, enumerated with `Object.*`, `Reflect.ownKeys`,
+  `for ... in` or `for ... of`, or spread, nor a local set to one or a literal holding one; known by name
+  or by its declared type, `Cloudflare.Env`, `Request`, `RequestContext` or `Headers`).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard

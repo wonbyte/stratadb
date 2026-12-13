@@ -1,0 +1,57 @@
+% Every key prefix put in a client's scope is checked as a request's is.
+%
+% A token's key prefixes bound what it may read and write (THREAT-MODEL.md,
+% I5). A prefix with a lone surrogate has no UTF-8, so no key could ever
+% be addressed under it, and its length would be measured on the U+FFFD
+% put in its place; `validatePrefix` (src/validation.ts) refuses one, and
+% one longer than a key, for a request's prefix. A scope's prefixes were
+% once measured by hand and took a lone surrogate (found in review). So in
+% src/, a scope built in code (an object literal with `keys`, `ledger` and
+% `accounts`) whose `keys` is not a literal (`null`, an array of string
+% literals) or
+% an UPPER_CASE constant's member is built in a function that calls
+% `validatePrefix`. A scope read back from storage, checked when it was
+% written, carries an exception that says so:
+% `// semguard: -scope-prefixes-validated -- <reason>`. CONTRIBUTING.md,
+% "Security rules".
+
+scope_literal(O, F, V) :-
+  ts:expr(O, F, object, _, File, _),
+  startsWith(File, "src/"),
+  ts:property(O, "keys", V),
+  ts:property(O, "ledger", _),
+  ts:property(O, "accounts", _).
+
+fixed(V) :- ts:expr(V, _, null, _, _, _).
+fixed(V) :-
+  ts:expr(V, _, array, _, _, _),
+  ts:expr_node(V, N),
+  !non_literal_element(N).
+non_literal_element(N) :-
+  ts:parent(XN, N),
+  ts:expr_node(X, XN),
+  ts:expr(X, _, Kind, _, _, _),
+  Kind != "string".
+% A spread (`[...keys]`) is an element that is no literal.
+non_literal_element(N) :- ts:parent(S, N), ts:node(S, "SpreadElement", _, _, _).
+fixed(V) :-
+  ts:expr(V, _, member, _, _, _),
+  ts:operand(V, 0, C),
+  ts:expr(C, _, name, N, _, _),
+  matchesRegex(N, "^[A-Z][A-Z0-9_]*$").
+
+enclosing(W, W) :- ts:function(W, _, _, _, _).
+enclosing(W, F) :- ts:function(W, P, _, _, _), enclosing(P, F).
+validates(F) :-
+  ts:expr(C, W, call, validatePrefix, _, _),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/validation.ts#validatePrefix"),
+  enclosing(W, F).
+
+found(File, Line, "scope keys") :-
+  scope_literal(_, F, V),
+  !fixed(V),
+  !validates(F),
+  ts:expr(V, _, _, _, File, Line).
+
+found(File, Line, What)

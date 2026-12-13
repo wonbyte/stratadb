@@ -5,14 +5,17 @@
 % text put together at run time is the way around that: a table name, a
 % column list or a `WHERE` clause spliced into a template from what a
 % caller passed would be an injection (THREAT-MODEL.md, I5, I8). So in
-% src/, the first argument of `sql.exec` (on a `sql` or `.sql`) is a
-% string literal, an UPPER_CASE constant, a `const` set to SQL text, or a
+% src/, the first argument of `sql.exec` (on a `sql` or `.sql`, a name
+% declared `SqlStorage`, or a local set to one; `exec` is never taken off
+% it, as by `.bind`) is a string literal, an UPPER_CASE `const` set to SQL
+% text (not a parameter or `let`), a `const` set to SQL text, or a
 % template whose every substitution is SQL text: a string literal, an
 % UPPER_CASE constant (`HOLD_COLUMNS`), a `const` set to SQL text (`where`,
 % `columns`), a conditional or `??` / `||` of SQL text, `placeholders(n)`,
 % or a table spec's `.name`, `.columns` or `.primaryKey` (a name `spec`,
 % which by convention holds one of the module's table specs:
-% `LOGGED_TABLES`, `specOf`, `trackedSpec`), optionally `.slice(...)`,
+% `LOGGED_TABLES`, `specOf`, `trackedSpec`; one set to an object literal
+% holds only string literals and arrays of them), optionally `.slice(...)`,
 % `.map(...)`-ed and `.join(...)`-ed. What a `.map` callback returns is not
 % followed (it formats a column name). A statement handed in by a caller
 % (a migration's, a literal query) carries an exception that says where it
@@ -20,6 +23,18 @@
 
 sql_receiver(R) :- ts:expr(R, _, name, sql, _, _).
 sql_receiver(R) :- ts:expr(R, _, member, sql, _, _).
+% However it is spelled: a name declared `SqlStorage`, or a local set to
+% a receiver (`const s = db.sql`).
+sql_receiver(R) :-
+  ts:expr(R, _, name, _, _, _),
+  ts:names(R, B),
+  ts:binding_type(B, T),
+  ts:type(T, "reference", "SqlStorage", _, _).
+sql_receiver(R) :-
+  ts:expr(R, _, name, _, _, _),
+  ts:names(R, B),
+  ts:binding_init(B, I),
+  sql_receiver(I).
 
 sql_exec(C, File, Line) :-
   ts:expr(C, _, call, exec, File, Line),
@@ -53,12 +68,40 @@ bad(X) :-
   ts:expr(X, _, Kind, _, _, _),
   notMatchesRegex(Kind, "^(string|name|template|logical|conditional|call|member)$").
 bad(X) :- ts:expr(X, _, name, _, _, _), !upper(X), !has_const_init(X).
+% An UPPER_CASE name is a constant only if it is one: not a parameter or a
+% `let`, and a `const` set to SQL text.
+not_const(X) :-
+  ts:names(X, B),
+  ts:binding(B, _, Kind, _, _, _),
+  Kind != "const",
+  Kind != "import".
+bad(X) :- ts:expr(X, _, name, _, _, _), upper(X), not_const(X).
+bad(X) :- ts:expr(X, _, name, _, _, _), upper(X), const_init(X, I), bad(I).
 bad(X) :- ts:expr(X, _, name, _, _, _), !upper(X), const_init(X, I), bad(I).
 bad(X) :- ts:expr(X, _, template, _, _, _), ts:operand(X, _, S), bad(S).
 bad(X) :- ts:expr(X, _, logical, _, _, _), ts:operand(X, _, Y), bad(Y).
 % A conditional's test (operand 0) is not part of the text.
 bad(X) :- ts:expr(X, _, conditional, _, _, _), ts:operand(X, I, Y), I > 0, bad(Y).
 bad(X) :- ts:expr(X, _, member, _, _, _), !spec_member(X).
+% A `spec` made on the spot from what a caller passed is no table spec:
+% one set to an object literal holds string literals and arrays of them.
+literal_part(V) :- ts:expr(V, _, string, _, _, _).
+literal_part(V) :-
+  ts:expr(V, _, array, _, _, _),
+  ts:expr_node(V, N),
+  !non_string_element(N).
+non_string_element(N) :-
+  ts:parent(XN, N),
+  ts:expr_node(X, XN),
+  ts:expr(X, _, Kind, _, _, _),
+  Kind != "string".
+bad(X) :-
+  spec_member(X),
+  ts:operand(X, 0, S),
+  const_init(S, I),
+  ts:expr(I, _, object, _, _, _),
+  ts:property(I, _, V),
+  !literal_part(V).
 bad(X) :-
   ts:expr(X, _, call, Method, _, _),
   notMatchesRegex(Method, "^(placeholders|slice|map|join)$").
@@ -76,5 +119,15 @@ found(File, Line, "sql text") :-
   sql_exec(C, File, Line),
   ts:argument(C, 0, A),
   bad(A).
+
+% `exec` taken off its receiver (`const exec = sql.exec.bind(sql)`), where
+% the calls above would not see it.
+called(M) :- ts:expr(C, _, call, exec, _, _), ts:operand(C, 0, M).
+found(File, Line, "exec taken off its receiver") :-
+  ts:expr(M, _, member, exec, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(M, 0, R),
+  sql_receiver(R),
+  !called(M).
 
 found(File, Line, What)

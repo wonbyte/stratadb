@@ -897,6 +897,10 @@ describe("client scopes", () => {
       "all",
       { keys: [] },
       { keys: [""] },
+      // A lone surrogate (no key could be addressed under it), or longer
+      // than a key.
+      { keys: ["{a}:\ud800"] },
+      { keys: ["k".repeat(1025)] },
       { ledger: "everything" },
       { keys: null, extra: true },
       { accounts: [] },

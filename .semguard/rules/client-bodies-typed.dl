@@ -14,7 +14,10 @@
 % (`Response.prototype.text.call(r)`), no `.pipeThrough()`, `.pipeTo()`
 % or `.tee()`, and no `.body` of a response (a name declared a
 % `Response`, or set to an awaited `fetch` / `#fetch`), which
-% `for await` or a stream method would read, but to `.cancel()` it.
+% `for await` or a stream method would read, but to `.cancel()` it; nor
+% a body method of a response taken without a call (`.bind`,
+% `Reflect.apply(Response.prototype.text, ...)`), a response's member
+% read by a computed name, or a response destructured.
 % (An `Answer`'s `.body` is bytes readBody already read.)
 % CONTRIBUTING.md, "Security rules".
 
@@ -53,7 +56,8 @@ found(File, Line, Method) :-
 
 response_binding(B) :-
   ts:binding_type(B, T),
-  ts:type(T, reference, "Response", _, _).
+  ts:type(T, reference, N, _, _),
+  matchesRegex(N, "^(globalThis\.)?Response$").
 response_binding(B) :-
   ts:binding_init(B, I),
   ts:expr(I, _, await, _, _, _),
@@ -70,6 +74,39 @@ found(File, Line, "body") :-
   ts:names(X, B),
   response_binding(B),
   !cancelled(Body),
+  !in_reader(W).
+
+% Ways around a call the clauses above see (found in review): a body
+% method taken off a response without calling it (`r.text.bind(r)`,
+% `Reflect.apply(Response.prototype.text, r, [])`), a response's member
+% read by a computed name (`r[m]`), or a response destructured
+% (`const { body } = r`).
+response_value(R) :- ts:expr(R, _, name, _, _, _), ts:names(R, B), response_binding(B).
+response_value(R) :-
+  ts:expr(R, _, member, prototype, _, _),
+  ts:operand(R, 0, G),
+  ts:expr(G, _, name, "Response", _, _).
+response_value(R) :- ts:expr(R, _, as, _, _, _), ts:operand(R, 0, X), response_value(X).
+callee(M) :- ts:expr(C, _, call, _, _, _), ts:operand(C, 0, M).
+found(File, Line, Method) :-
+  ts:expr(M, W, member, Method, File, Line),
+  startsWith(File, "client/src/"),
+  matchesRegex(Method, "^(text|json|arrayBuffer|blob|formData|bytes|getReader)$"),
+  ts:operand(M, 0, R),
+  response_value(R),
+  !callee(M),
+  !in_reader(W).
+found(File, Line, "computed member of a response") :-
+  ts:expr(M, W, member, "", File, Line),
+  startsWith(File, "client/src/"),
+  ts:operand(M, 0, R),
+  response_value(R),
+  !in_reader(W).
+found(File, Line, Name) :-
+  ts:destructures(B, E),
+  response_value(E),
+  ts:binding(B, W, _, Name, File, Line),
+  startsWith(File, "client/src/"),
   !in_reader(W).
 
 found(File, Line, What)

@@ -984,7 +984,18 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         nextFence(this.sql),
         move.slot,
       );
-      log("info", "slot move committed", { ...move, version });
+      // Never the move's cursor: a key, an account id, an idempotency key
+      // or a transfer id (THREAT-MODEL.md G1).
+      log("info", "slot move committed", {
+        slot: move.slot,
+        id: move.id,
+        from: move.from,
+        to: move.to,
+        state: move.state,
+        fence: move.fence,
+        commitVersion: move.commitVersion,
+        version,
+      });
     });
   }
 
@@ -1057,7 +1068,15 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         move.to,
       );
     } else {
-      log("warn", "slot move aborted without its target", { ...move });
+      log("warn", "slot move aborted without its target", {
+        slot: move.slot,
+        id: move.id,
+        from: move.from,
+        to: move.to,
+        state: move.state,
+        fence: move.fence,
+        commitVersion: move.commitVersion,
+      });
     }
     await this.callShard(move.from, (shard) =>
       shard.abortSlotExport(move.slot, move.id, move.fence),
@@ -1066,7 +1085,15 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       "DELETE FROM moves WHERE slot = ? AND state = 'aborting'",
       move.slot,
     );
-    log("info", "slot move aborted", { ...move });
+    log("info", "slot move aborted", {
+      slot: move.slot,
+      id: move.id,
+      from: move.from,
+      to: move.to,
+      state: move.state,
+      fence: move.fence,
+      commitVersion: move.commitVersion,
+    });
   }
 
   private requireCommitVersion(move: Move): number {

@@ -38,3 +38,25 @@ export function badLogged(error: DomainError, failure: { reason: string }) {
 export function goodLogged(error: DomainError) {
   log("error", "request failed", { code: error.code, reason: "aborted" });
 }
+// Ways around it (found in review): the stack, String(), a template, a
+// local set to the message, a destructured message.
+export function badTextOfErrors(error: Error) {
+  log("warn", "a", { detail: error.stack });
+  log("warn", "b", { detail: String(error) });
+  log("warn", "c", { detail: `${error}` });
+  log("warn", "d", { detail: error.toString() });
+  const why = error.message;
+  log("warn", "e", { why });
+  const { message } = error;
+  log("warn", "f", { text: message });
+}
+export function badCaught() {
+  try {
+    JSON.parse("x");
+  } catch (caught) {
+    log("warn", "g", { detail: `parse: ${caught}` });
+  }
+}
+export function goodTemplates(error: DomainError, count: number) {
+  log("warn", "h", { code: error.code, outcome: `${count} rows` });
+}

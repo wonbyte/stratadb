@@ -18,8 +18,10 @@
 % or run operator flows: router, coordinator, directory, shard, the
 % scheduled sweep in index, and the /admin modules (routes-admin,
 % routes-backup, audit, cluster-restore, restore-keys); a new one is added
-% here, where a reviewer sees it. And nothing in src/ reads `env` by a
-% computed name (`env[name]`), which could name any binding.
+% here, where a reviewer sees it. A data route destructures nothing out
+% of `env`. And nothing in src/ reads `env` (or a name declared `Env`, or
+% a local set to it) by a computed name (`env[name]`) or `Reflect.get`,
+% which could name any binding.
 % CONTRIBUTING.md, "Security rules".
 
 data_route(File) :-
@@ -52,6 +54,35 @@ found(File, Line, Method) :-
 env_ref(E) :- ts:expr(E, _, name, env, _, _).
 env_ref(E) :- ts:expr(E, _, member, env, _, _).
 env_ref(E) :- ts:expr(E, _, Kind, _, _, _), matchesRegex(Kind, "^(as|satisfies|non_null|paren)$"), ts:operand(E, 0, X), env_ref(X).
+% However it is spelled: a name declared `Cloudflare.Env` or `Env`, or a
+% local set to `env` (`const e = ctx.env`).
+env_ref(E) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_type(B, T),
+  ts:type(T, "reference", N, _, _),
+  matchesRegex(N, "^(Cloudflare\.)?Env$").
+env_ref(E) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_init(B, I),
+  env_ref(I).
+found(File, Line, "Reflect.get of env") :-
+  ts:expr(C, _, call, get, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, get, _, _),
+  ts:operand(Callee, 0, G),
+  ts:expr(G, _, name, "Reflect", _, _),
+  ts:argument(C, 0, X),
+  env_ref(X).
+% A data route takes nothing out of `env` by destructuring
+% (`const { SHARD: s } = ctx.env`, whatever the local is called).
+found(File, Line, Name) :-
+  ts:destructures(B, E),
+  env_ref(E),
+  ts:binding(B, _, _, Name, File, Line),
+  data_route(File).
 found(File, Line, "env[...]") :-
   ts:expr(M, _, member, "", File, Line),
   startsWith(File, "src/"),
