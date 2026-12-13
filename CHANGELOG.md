@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Fix: the audit's cluster-wide balance sum (`GET /admin/audit` and a
+  cluster restore's report) added each shard's sum as a JavaScript number,
+  exact only up to 2^53, so a small amount of money created or lost could
+  read as a sum of zero. The sums are now added exactly, consistency is
+  judged on the exact total, and the reports gain `exactBalanceSum` (a
+  decimal string; each shard's ledger audit gains
+  `exactAuthoritativeBalanceSum`). `balanceSum` stays a number.
+
 - Fix: `POST /admin/shards/<copy>/snapshot` on a restored copy that had
   not been promoted never answered, and kept the copy busy: the snapshot
   waited for change records the copy does not keep. It now answers `400`,
