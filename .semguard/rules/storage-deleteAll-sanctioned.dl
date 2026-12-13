@@ -1,0 +1,15 @@
+% Only discarding a restored copy wipes a Durable Object's storage.
+%
+% `storage.deleteAll()` erases a Durable Object: on a live shard that is
+% every key, account and change record it owns, with nothing left to
+% restore from but the backups (THREAT-MODEL.md, I11, A4). The one call is
+% in `Shard.discardCopy` (src/shard.ts), which refuses unless the shard is
+% a finished or failed restored copy that no promotion names. No other
+% function in src/ calls `deleteAll`. CONTRIBUTING.md, "Security rules".
+
+found(File, Line, "deleteAll") :-
+  ts:expr(_, W, call, deleteAll, File, Line),
+  startsWith(File, "src/"),
+  W != "src/shard.ts#Shard.discardCopy".
+
+found(File, Line, What)

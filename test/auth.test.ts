@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { requireBearerToken } from "../src/auth";
+import { createClient as createStoredClient } from "../src/clients";
 import { sha256Hex } from "../src/digest";
 import { DomainError } from "../src/errors";
 import {
@@ -311,6 +312,30 @@ describe("per-client tokens", () => {
     }
   });
 
+  it("answers client_exists to a creation that lost a race for its name", async () => {
+    // Two creations of one name could both pass the existence check; the
+    // one written first then handed out a token that no longer worked.
+    const config = env.CONFIG;
+    const name = unique("race").toLowerCase().slice(0, 32);
+    const racing = {
+      CONFIG: {
+        get: config.get.bind(config),
+        async put(key: string, value: string, options?: KVNamespacePutOptions) {
+          await config.put(key, value, options);
+          // The other creation's write lands just after this one's.
+          await config.put(
+            key,
+            JSON.stringify({ hash: "0".repeat(64), createdAt: 1 }),
+          );
+        },
+      },
+    } as unknown as Cloudflare.Env;
+    await expect(createStoredClient(racing, name)).rejects.toMatchObject({
+      code: "client_exists",
+    });
+    await config.delete(`client:${name}`);
+  });
+
   it("stops accepting a revoked token", async () => {
     const name = unique("gone").toLowerCase().slice(0, 32);
     const { token } = await createClient(name);
@@ -574,7 +599,8 @@ describe("client scopes", () => {
     ) => {
       const init = {
         method: "POST",
-        headers: { "idempotency-key": unique("t") },
+        // A client with account prefixes names its transfers under them.
+        headers: { "idempotency-key": unique("shop:t") },
         body: JSON.stringify({ fromAccount: from, toAccount: to, amount }),
       };
       return token === null
@@ -608,6 +634,143 @@ describe("client scopes", () => {
     expect(await status(transfer(shop, mine, theirs))).toBe(201);
     const paid = await call(`/ledger/accounts/${theirs}`);
     expect((await paid.json<{ balance: number }>()).balance).toBe(100);
+  });
+
+  it("keeps a client with account prefixes to transfer ids under them", async () => {
+    // Transfer ids are one namespace: before, a tenant could take an id
+    // another would use, answering it 409, and learn that it was used
+    // (found in review).
+    const a = await scoped({ ledger: "write", accounts: ["ta:"] });
+    const b = await scoped({ ledger: "write", accounts: ["tb:"] });
+    const bank = unique("bank");
+    const [a1, b1, b2] = [unique("ta:x"), unique("tb:x"), unique("tb:y")];
+    expect(
+      await status(
+        call(`/ledger/accounts/${bank}`, {
+          method: "PUT",
+          body: '{"kind":"system"}',
+        }),
+      ),
+    ).toBe(201);
+    for (const [id, token] of [
+      [a1, a],
+      [b1, b],
+      [b2, b],
+    ] as const) {
+      expect(
+        await status(
+          as(token, `/ledger/accounts/${id}`, { method: "PUT", body: "{}" }),
+        ),
+      ).toBe(201);
+      expect(
+        await status(
+          call("/ledger/transfers", {
+            method: "POST",
+            headers: { "idempotency-key": unique("dep") },
+            body: JSON.stringify({
+              fromAccount: bank,
+              toAccount: id,
+              amount: 100,
+            }),
+          }),
+        ),
+      ).toBe(201);
+    }
+    const transfer = (token: string, id: string, from: string, to: string) =>
+      as(token, "/ledger/transfers", {
+        method: "POST",
+        headers: { "idempotency-key": id },
+        body: JSON.stringify({ fromAccount: from, toAccount: to, amount: 5 }),
+      });
+    const theirs = unique("tb:order");
+    const squat = await transfer(a, theirs, a1, b1);
+    expect(squat.status).toBe(403);
+    expect((await squat.json<ErrorBody>()).error).toBe("forbidden");
+    expect(await status(transfer(a, unique("order"), a1, b1))).toBe(403);
+    expect(await status(transfer(b, theirs, b1, b2))).toBe(201);
+    expect(await status(transfer(a, unique("ta:order"), a1, b1))).toBe(201);
+  });
+
+  it("gives clients with key prefixes idempotency keys of their own", async () => {
+    // Idempotency records are kept per slot: before, two tenants writing
+    // keys of one slot shared them (found in review).
+    const a = await scoped({ keys: ["a/"] });
+    const b = await scoped({ keys: ["b/"] });
+    const tag = unique("tag");
+    const [ka, kb] = [`a/{${tag}}k`, `b/{${tag}}k`];
+    const put = (token: string, key: string, body: string, idem: string) =>
+      as(token, `/kv/${encodeURIComponent(key)}`, {
+        method: "PUT",
+        body,
+        headers: { "idempotency-key": idem, "content-type": "text/plain" },
+      });
+    const shared = unique("write");
+    expect(await status(put(a, ka, "x", shared))).toBe(201);
+    expect(await status(put(b, kb, "y", shared))).toBe(201);
+    // A retry finds its own record.
+    const again = await put(a, ka, "x", shared);
+    expect(again.status).toBe(200);
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    await again.body?.cancel();
+    // So does one with a key as long as an id may be, stored by digest.
+    const long = "k".repeat(120) + unique("").slice(0, 8);
+    expect(await status(put(a, `${ka}2`, "z", long))).toBe(201);
+    const longAgain = await put(a, `${ka}2`, "z", long);
+    expect(longAgain.status).toBe(200);
+    await longAgain.body?.cancel();
+    // And transactions across slots.
+    const commit = (token: string, key: string, idem: string) =>
+      as(token, "/transactions/commit", {
+        method: "POST",
+        headers: { "idempotency-key": idem },
+        body: JSON.stringify({
+          writes: [
+            { key, value: "1" },
+            { key: `${key.slice(0, 2)}{${unique("other")}}k`, value: "2" },
+          ],
+        }),
+      });
+    const txn = unique("txn");
+    expect(await status(commit(a, ka, txn))).toBe(200);
+    expect(await status(commit(b, kb, txn))).toBe(200);
+  });
+
+  it("refuses account prefixes that do not end in a separator", async () => {
+    for (const accounts of [["shop"], ["a:", "b"]]) {
+      const response = await callJson("POST", "/admin/clients", {
+        name: unique("sep").toLowerCase().slice(0, 32),
+        scope: { ledger: "write", accounts },
+      });
+      expect(response.status, JSON.stringify(accounts)).toBe(400);
+      await response.body?.cancel();
+    }
+  });
+
+  it("creates and lists a client whose scope is too long for KV metadata", async () => {
+    // KV metadata holds at most 1024 bytes: a long but valid scope made
+    // creating the client answer 500 (found in review).
+    const keys = Array.from(
+      { length: 20 },
+      (_, i) => `tenant-prefix-number-${i}-abcdefghijklmnopqrstuvwxyz/`,
+    );
+    const name = unique("long").toLowerCase().slice(0, 32);
+    const created = await callJson("POST", "/admin/clients", {
+      name,
+      scope: { keys, ledger: "read" },
+    });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const { token } = await created.json<{ token: string }>();
+    expect(
+      await status(as(token, `/kv/${encodeURIComponent(keys[3] + "x")}`)),
+    ).toBe(404);
+    const listed = await (
+      await call("/admin/clients")
+    ).json<{ clients: { name: string; scope: unknown }[] }>();
+    expect(listed.clients.find((c) => c.name === name)?.scope).toEqual({
+      keys,
+      ledger: "read",
+      accounts: null,
+    });
   });
 
   it("treats a record from before account scopes as every account", async () => {

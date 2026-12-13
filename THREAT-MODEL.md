@@ -72,9 +72,12 @@ and the docs site do not ship in the Worker.
 - N4 A revoked or replaced client token working for up to about two minutes. Reason: per-isolate cache
   of client records over eventually consistent KV; rotate by creating the new client first. Source:
   `src/clients.ts` header, docs/api.md, docs/runbook.md.
-- N5 Keys shared between clients: two clients that use the same key, or the same idempotency key, see
-  each other's writes. Reason: scopes limit what a token may touch; they are not namespaces. Source:
-  docs/api.md "Per-client tokens and scopes".
+- N5 Keys shared between clients: two clients that use the same key see each other's writes, and clients
+  without key prefixes (and `API_TOKEN`) share key-value idempotency keys, as clients without account
+  prefixes share transfer ids. Reason: scopes limit what a token may touch; they are not namespaces, and
+  such clients may touch every key or account anyway. A client with key prefixes has idempotency keys of
+  its own (I6) and one with account prefixes its own transfer ids (I21); overlapping prefixes given to two
+  clients overlap in both. Source: docs/api.md "Per-client tokens and scopes".
 
 - N6 A `max-stale` read serving a value or pointer that another Worker on the same zone planted in the
   Cache API (`caches.default` is shared by every Worker on a zone, and a stale read trusts its entries
@@ -108,11 +111,15 @@ and the docs site do not ship in the Worker.
     token; neither opens the other, and a data token equal to an admin token refuses every request (503).
     Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
     `route`; checked by semguard `admin-token-routes` (the token is chosen by `ADMIN_PREFIX`, only that branch
-    reaches the admin routes, each secret and the client-token lookup sit in their own scope's branch).
+    reaches the admin routes, each secret and the client-token lookup sit in their own scope's branch) and
+    `secrets-only-in-secretFor` (the secrets are read nowhere but `secretFor`).
   - I3 Token comparison is constant time over SHA-256 digests. Enforced: `src/auth.ts`; checked by semguard
     `constant-time-secret-compare`.
   - I4 Client tokens are stored only as hashes; a revoked client is refused once cached records expire
-    (N4). Enforced: `src/clients.ts` `clientOfToken`, `deleteClient`.
+    (N4). A creation that loses a race for its name (seen by reading the record back) answers
+    `client_exists` rather than a token that no longer works; two creations in different locations within
+    KV's propagation delay can still both succeed, the later replacing the earlier token. Enforced:
+    `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes
@@ -127,11 +134,18 @@ and the docs site do not ship in the Worker.
     `scoped-data-routes` (a check runs before any shard, coordinator, read cache or R2 call on every path from
     a data route handler; which keys it names is left to review and tests).
   - I6 Reads at a snapshot, conditional writes and idempotent replays answer only for the same key and
-    request. Enforced: `src/kv.ts`.
+    request. A token with key prefixes has idempotency keys of its own (stored as `@<client>:<key>`, or
+    `@<client>.<digest>` when longer than an id may be), so another client cannot take one it will use or
+    learn that it used one. Enforced: `src/kv.ts`, `src/scope.ts` `storedIdempotencyKey`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
-    `readLatest`. That only `src/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
+    `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
+    `specs/read-cache.spock`. That only `src/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
     `cacheOrigin` and never the request's URL or Host, is checked by semguard `cache-namespace`.
+  - I23 Every value a request names is validated before it is used: path values, query parameters
+    (`prefix` and `after` no longer than a key, numbers as numbers) and the `Idempotency-Key` (an id's length
+    and alphabet). Enforced: `src/validation.ts`, the route modules; checked by semguard
+    `validated-path-params`, `validated-query-params` and `idempotency-header-validated`.
 - sinks: shard SQL, R2 large-value objects, Cache API entries.
 
 ### S3 Transactions
@@ -142,8 +156,11 @@ and the docs site do not ship in the Worker.
 - invariants:
   - I7 Every key in `reads` and `writes` is checked against the token's prefixes. Enforced:
     `src/routes-transactions.ts`, `src/scope.ts`; checked by semguard `scoped-data-routes`.
-  - I8 A commit applies all writes or none, only if every read is still at its version. Enforced:
-    `src/kv-txn.ts`, `src/coordinator.ts`.
+  - I8 A commit applies all writes or none, only if every read is still at its version; a part's commit
+    or abort that reaches a shard not owning its slot is refused with `stale_map` and routed again, never
+    taken as done. Enforced: `src/kv-txn.ts`, `src/coordinator.ts`, `src/kv-coordinator.ts`; modelled in
+    `specs/kv-commit-expiry.spock`; that a `transactionSync` callback never waits (no `await`, no
+    call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
 - sinks: shard SQL across slots.
 
 ### S4 Ledger
@@ -156,13 +173,20 @@ and the docs site do not ship in the Worker.
     money); other transfers need `write`; reads need `read`. Enforced: `src/scope.ts` `requireLedger`,
     `src/routes-ledger.ts` `putAccount`, `requireSystemToDebitSystem`; checked by semguard `scoped-data-routes`
     (that a check runs first, not which level it asks for).
-  - Opening or reading an account, its entries, and the debited account of a transfer must be under the
-    token's account prefixes (when it has any); the credited account need not be. Enforced: `src/scope.ts`
-    `requireAccounts`, `src/routes-ledger.ts`.
-  - I10 A user account never goes below zero; a transfer id moves money at most once. Enforced:
-    `src/ledger.ts`, `src/coordinator.ts`; that the Worker and the Durable Objects retry only methods on an
+  - I21 Opening or reading an account, its entries, and the debited account of a transfer must be under
+    the token's account prefixes (when it has any); the credited account need not be. Such a token's
+    transfer ids are under its account prefixes too, so tenants cannot take each other's transfer ids or
+    learn which were used. Account prefixes end in a separator (`:` `.` `@` `_` `-`), so `shop:` never covers
+    `shopify:`; key prefixes are matched as given (`shop` covers `shopify`), so operators end them in a
+    separator. Enforced: `src/scope.ts` `requireAccounts`, `requireTransferId`, `src/clients.ts`
+    `validateScope`, `src/routes-ledger.ts`; checked by semguard `ledger-account-scope` (`requireAccounts`
+    runs before any shard or coordinator on every path from the ledger handler).
+  - I10 A user account never goes below zero; a transfer id moves money at most once; after a promotion
+    rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
+    (unless that shard was restored to before it held the leg). Enforced: `src/ledger.ts`,
+    `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
-    `idempotent-retries`.
+    `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.
 
 ### S5 Operator routes, backup and restore, slot moves
@@ -177,14 +201,15 @@ and the docs site do not ship in the Worker.
   - I11 Only `ADMIN_TOKEN` reaches these routes (I2), and no data route reaches an operator action (the
     admin route modules, restore, audit, client and config functions, the Directory's and shards' operator
     methods). Live shards refuse restore-delete. Enforced: `src/routes-backup.ts`, `Shard.discardCopy`; checked
-    by semguard `admin-token-routes`.
+    by semguard `admin-token-routes`, and that `discardCopy` is the one caller of `storage.deleteAll` by
+    `storage-deleteAll-sanctioned`.
   - I16 The orphan sweep never trashes an object that a version in a shard of the map refers to, that is
     in a shard's trash, or that is under a day old, and deletes nothing itself: what it trashes waits out
     the 32-day grace period like a collected value. POST /admin/orphan-sweep only runs it sooner; it takes
     no input. Enforced: `src/orphan-sweep.ts`, `src/kv.ts` `blobIdInUse`, `trashOrphans`; modelled in
     `specs/large-values.spock` and `specs/orphan-sweep.spock`; that the sweep deletes nothing itself, and
-    that only `src/backup.ts`, `src/large-values.ts` and `src/shard.ts` put or delete R2 objects at all, is
-    checked by semguard `r2-writers`.
+    that only `src/backup.ts` and `src/large-values.ts` put R2 objects, and only `pruneBackups`,
+    `discardBlob` and `Shard.sweepExpired` (the trash) delete them, is checked by semguard `r2-writers`.
   - I17 During and after a slot move, at most one shard accepts writes for the slot, only the shard the
     Directory's map names does, and no acknowledged write is lost, whatever order the Directory's calls
     arrive in: every slot call carries the move's id and a fence, and a shard refuses one older than the
@@ -192,7 +217,8 @@ and the docs site do not ship in the Worker.
     reopen, overwrite or activate anything once a later step or the abort reached the shard. An aborted
     move's source serves again even when its target is gone for good. Enforced: `src/slots.ts`
     `requireOwned`, `src/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard.ts` (the slot
-    calls), `src/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`.
+    calls), `src/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`; that no
+    fence, version or sequence number is taken from the clock is checked by semguard `clock-orders-nothing`.
   - I18 A restore from R2 that succeeds gives exactly the source's state at the LSN it reports, never a
     state with a missing log taken as nothing to replay, and every point inside the retention window stays
     restorable: a snapshot is complete only once the log to its end is in R2, a restore replays from the
@@ -204,8 +230,16 @@ and the docs site do not ship in the Worker.
     `specs/cluster-restore.spock`.
   - I20 Promoting a restored copy never issues a version twice for different values (the copy's commit
     sequences jump past what the fenced source reported in the fence's transaction) and never leaves two
-    shards owning a slot (the source is fenced first). Enforced: `src/promotion.ts`, `Shard.fenceForPromotion`,
-    `promoteCopy`, `src/directory.ts` (`advancePromotion`); modelled in `specs/promotion.spock`.
+    shards owning a slot (the source is fenced first). Once no promotion is stored, every slot is owned by the
+    shard the map names, whatever order late or repeated fence, unfence and promote calls arrive in: fences
+    carry the promotion id, a source refuses a fence and ignores an unfence of a promotion that is over there
+    (abandoned or purged), the Directory runs one step at a time and re-reads the promotion after every call,
+    and a copy takes over only for the promotion in progress for it, only as the restore it was planned from,
+    and never once it has been told the promotion is abandoned. Enforced: `src/promotion.ts`,
+    `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `promoteCopy`,
+    `src/directory.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
+    `specs/promotion.spock`; checked by
+    semguard `clock-orders-nothing` (no version from `Date.now()`).
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
 
 ### S6 TypeScript client
@@ -220,7 +254,9 @@ and the docs site do not ship in the Worker.
     that a write may have outlived: every 5xx but the four refusals that change nothing, no answer, and a
     success that is not JSON. A request the client cannot build is never sent. Enforced:
     `client/src/index.ts`; that every retried write (a key's PUT or DELETE, a commit, a transfer) sends an
-    `idempotency-key` is checked by semguard `client-encodes-paths`.
+    `idempotency-key` is checked by semguard `client-encodes-paths`, and that `StrataErrorCode` names every
+    server error code by `error-codes-complete`. The client never writes to the application's console
+    (semguard `console-only-in-log`).
 - sinks: the HTTP request to stratadb.
 
 ### S7 CI
@@ -253,8 +289,15 @@ and the docs site do not ship in the Worker.
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
   `no-logged-secrets` (no path, prefix or `after` cursor is logged; the /admin audit line, which logs an
-  operator's path, is its one marked exception).
+  operator's path, is its one marked exception) and `console-only-in-log` (every line goes through
+  `src/log.ts`).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard
   `no-outbound-requests`.
+- G4 Domain failures cross Durable Object RPC as a `Result`, never thrown, so the Worker never takes one
+  for an infrastructure failure to retry. Enforced: `src/errors.ts` (`capture`, `unwrap`), the Shard,
+  Coordinator and Directory methods; checked by semguard `domain-errors-not-thrown-over-rpc` (a method
+  answering a `Result` has no `throw` of its own but marked re-throws of infrastructure errors).
+- G5 No code is built from strings at run time (`eval`, `Function`), in the Worker or the client. Enforced:
+  absence in `src/` and `client/src/`; checked by semguard `no-dynamic-code`.

@@ -287,12 +287,19 @@ export function prepareKvPart(
  * @throws DomainError `transaction_not_prepared` when this exact part is
  *   neither prepared nor committed (the coordinator only commits parts it
  *   saw prepared, so this is a bug, surfaced instead of ignored).
+ * @throws DomainError `stale_map` / `slot_migrating` when this shard does
+ *   not own the slot, checked before anything else.
  */
 export function commitKvPart(
   sql: SqlStorage,
   ref: KvPartRef,
   now: number,
 ): number {
+  // Ownership first: a shard that no longer owns the slot (a commit routed
+  // with an outdated map) must answer `stale_map` so the coordinator
+  // reroutes, never `transaction_not_prepared`, which it would record as a
+  // part already committed and forgotten.
+  requireOwned(sql, ref.slot);
   const committed = findCommitted(sql, ref.txnId, ref.slot, now);
   const part = findPart(sql, ref.txnId, ref.slot);
   if (committed !== null) {
@@ -313,7 +320,6 @@ export function commitKvPart(
       `transaction ${ref.txnId} has no prepared part in slot ${ref.slot}`,
     );
   }
-  requireOwned(sql, ref.slot);
   const writes = sql
     .exec<{ key: string; value: string | null; expires_at: number | null }>(
       `SELECT key, value, expires_at FROM kv_locks
@@ -356,8 +362,12 @@ export function commitKvPart(
 /**
  * Phase two, abort: drop the part's locks, if it is this attempt's.
  * Idempotent; a no-op when there is no such part.
+ * @throws DomainError `stale_map` / `slot_migrating` when this shard does
+ *   not own the slot.
  */
 export function abortKvPart(sql: SqlStorage, ref: KvPartRef): void {
+  // As in commitKvPart: an abort that reached a former owner is rerouted.
+  requireOwned(sql, ref.slot);
   const part = findPart(sql, ref.txnId, ref.slot);
   if (part !== null && part.attempt === ref.attempt) {
     dropPart(sql, ref.txnId, ref.slot);

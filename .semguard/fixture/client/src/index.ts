@@ -24,3 +24,12 @@ export async function badRequests(key: string, id: string) {
   await send({ method: "DELETE", path: keyPath(key) });
   await send({ method: "POST", path: "/transactions/commit", headers: {} });
 }
+
+// For .semguard/rules/error-codes-complete.dl: a union missing codes of
+// the rule's list is caught on its declaration's line.
+export type StrataErrorCode = "invalid_request" | "network" | (string & {});
+
+// For .semguard/rules/console-only-in-log.dl: the client never logs.
+export function badLogging(error: unknown) {
+  console.warn("request failed", error);
+}

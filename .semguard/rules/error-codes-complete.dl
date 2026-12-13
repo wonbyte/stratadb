@@ -1,0 +1,78 @@
+% Every error code is known to the rules, and the client names each one.
+%
+% A domain error crosses the API as its code (src/errors.ts, `ERROR_CODES`;
+% docs/api.md, "Errors"), and applications branch on it through the
+% client's `StrataErrorCode` (client/src/index.ts), which decides, with
+% `outcomeUnknown`, whether a write may be retried with a new key: a code
+% the client does not name is easy to mishandle as an unknown failure
+% (THREAT-MODEL.md, I13). The codes are listed below. Every string in
+% `ERROR_CODES` is on the list, every code on the list is in
+% `ERROR_CODES`, and every code on the list is a member of the client's
+% `StrataErrorCode` union. A new code is added here, in `ERROR_CODES`, in
+% `STATUS_BY_CODE` (src/http.ts, which the compiler checks), in the
+% docs/api.md "Errors" section and in `StrataErrorCode` (the tests check the
+% docs). semguard reads one file at a time, so the list here is what ties
+% the server's codes to the client's. CONTRIBUTING.md, "Security rules".
+
+code("invalid_request", "\"invalid_request\"").
+code("unauthorized", "\"unauthorized\"").
+code("forbidden", "\"forbidden\"").
+code("not_found", "\"not_found\"").
+code("method_not_allowed", "\"method_not_allowed\"").
+code("payload_too_large", "\"payload_too_large\"").
+code("account_not_found", "\"account_not_found\"").
+code("account_conflict", "\"account_conflict\"").
+code("insufficient_funds", "\"insufficient_funds\"").
+code("balance_limit_exceeded", "\"balance_limit_exceeded\"").
+code("idempotency_conflict", "\"idempotency_conflict\"").
+code("precondition_failed", "\"precondition_failed\"").
+code("transaction_conflict", "\"transaction_conflict\"").
+code("key_locked", "\"key_locked\"").
+code("transaction_not_prepared", "\"transaction_not_prepared\"").
+code("keys_not_colocated", "\"keys_not_colocated\"").
+code("snapshot_expired", "\"snapshot_expired\"").
+code("transfer_in_progress", "\"transfer_in_progress\"").
+code("transfer_not_prepared", "\"transfer_not_prepared\"").
+code("rebalance_in_progress", "\"rebalance_in_progress\"").
+code("stale_map", "\"stale_map\"").
+code("slot_migrating", "\"slot_migrating\"").
+code("slot_state_conflict", "\"slot_state_conflict\"").
+code("rate_limited", "\"rate_limited\"").
+code("read_only", "\"read_only\"").
+code("backup_incomplete", "\"backup_incomplete\"").
+code("snapshot_in_progress", "\"snapshot_in_progress\"").
+code("restore_target_not_empty", "\"restore_target_not_empty\"").
+code("client_exists", "\"client_exists\"").
+code("promotion_refused", "\"promotion_refused\"").
+code("overloaded", "\"overloaded\"").
+code("unavailable", "\"unavailable\"").
+code("internal", "\"internal\"").
+
+% The strings of the `ERROR_CODES` array.
+error_code(C, File, Line) :-
+  ts:binding_init("src/errors.ts#ERROR_CODES", A),
+  ts:operand(A, 0, Arr),
+  ts:expr_node(Arr, P),
+  ts:parent(Id, P),
+  ts:expr_node(E, Id),
+  ts:expr(E, _, string, C, File, Line).
+in_errors(C) :- error_code(C, _, _).
+listed(C) :- code(C, _).
+
+found(File, Line, C) :- error_code(C, File, Line), !listed(C).
+found(File, Line, C) :-
+  ts:binding("src/errors.ts#ERROR_CODES", _, _, _, File, Line),
+  code(C, _),
+  !in_errors(C).
+
+% The literal members of the client's `StrataErrorCode` union.
+in_client(L) :-
+  ts:alias("client/src/index.ts#StrataErrorCode", U),
+  ts:type_part(U, _, P),
+  ts:type(P, literal, L, _, _).
+found(File, Line, C) :-
+  ts:binding("client/src/index.ts#StrataErrorCode", _, type, _, File, Line),
+  code(C, L),
+  !in_client(L).
+
+found(File, Line, What)

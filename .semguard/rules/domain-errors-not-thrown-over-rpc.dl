@@ -1,0 +1,38 @@
+% A Durable Object method that answers a Result throws nothing itself.
+%
+% A domain failure crosses Durable Object RPC as a `Result` (src/errors.ts):
+% an exception thrown out of a stub loses its class and code, so the
+% Worker would take "insufficient funds" for an infrastructure failure,
+% retry it and answer 503 or 500 (THREAT-MODEL.md, G4; AGENTS.md, "And in
+% the code"). So a method of the Shard, the Coordinator or the Directory
+% (src/shard.ts, coordinator.ts, directory.ts) declared to return a
+% `Result` or a `Promise<Result>` has no `throw` statement of its own: it
+% returns `{ ok: false, error }`, or runs the work in `capture(...)`.
+% Throws in functions it calls or closures it writes are theirs (`capture`
+% turns a DomainError into a Result). A deliberate re-throw of an
+% infrastructure error, or of a broken invariant, carries an exception
+% comment saying so. CONTRIBUTING.md, "Security rules".
+
+result_type(T) :- ts:type(T, reference, "Result", _, _).
+result_type(T) :-
+  ts:type(T, reference, "Promise", _, _),
+  ts:type_part(T, 0, P),
+  ts:type(P, reference, "Result", _, _).
+
+rpc_method(M) :-
+  ts:binding(M, _, method, _, File, _),
+  matchesRegex(File, "^src/(shard|coordinator|directory)\.ts$"),
+  matchesRegex(M, "#(Shard|Coordinator|Directory)\.\w+$"),
+  ts:returns(M, T),
+  result_type(T).
+
+% A `throw` statement and the function its thrown value is written in.
+found(File, Line, "throw") :-
+  ts:statement(S, _, "throw", File, Line),
+  ts:statement_node(S, Sid),
+  ts:parent(Eid, Sid),
+  ts:expr_node(E, Eid),
+  ts:expr(E, M, _, _, _, _),
+  rpc_method(M).
+
+found(File, Line, What)

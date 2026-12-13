@@ -86,11 +86,22 @@ export type StrataErrorCode =
   | "precondition_failed"
   | "transaction_conflict"
   | "key_locked"
+  | "transaction_not_prepared"
   | "keys_not_colocated"
   | "snapshot_expired"
   | "transfer_in_progress"
+  | "transfer_not_prepared"
+  | "rebalance_in_progress"
+  | "stale_map"
+  | "slot_migrating"
+  | "slot_state_conflict"
   | "rate_limited"
   | "read_only"
+  | "backup_incomplete"
+  | "snapshot_in_progress"
+  | "restore_target_not_empty"
+  | "client_exists"
+  | "promotion_refused"
   | "overloaded"
   | "unavailable"
   | "internal"
@@ -315,8 +326,11 @@ export interface TransferRequest {
   /** Positive, in minor units. */
   readonly amount: number;
   /**
-   * The transfer id. Defaults to a fresh UUID; pass your own (an order id,
-   * say) so that a retry from a later process cannot move money twice.
+   * The transfer id. Defaults to `<from>.<fresh UUID>` (a bare UUID when
+   * `from` is too long for that), so that it starts with the debited
+   * account's id: a token with account prefixes may only use transfer ids
+   * under them. Pass your own (an order id, say, under such a prefix) so
+   * that a retry from a later process cannot move money twice.
    */
   readonly id?: string;
 }
@@ -687,40 +701,86 @@ export class KvApi {
   /**
    * Reads many keys, from any slots, one snapshot per slot. More than
    * LIMITS.batchKeys keys are split into several requests, at most
-   * GET_MANY_CONCURRENCY of them in flight at once.
+   * GET_MANY_CONCURRENCY of them in flight at once, keeping each slot's
+   * keys in one request so that they are read at one snapshot. A slot
+   * with more than LIMITS.batchKeys keys cannot be: its keys are read at
+   * more than one snapshot, and `snapshots` gives the earliest of them.
+   * The first request that fails stops the others, and its error is
+   * thrown.
    */
   async getMany(
     keys: readonly string[],
     options: CallOptions = {},
   ): Promise<BatchResult> {
-    const chunks: (readonly string[])[] = [];
-    for (let start = 0; start < keys.length; start += LIMITS.batchKeys) {
-      chunks.push(keys.slice(start, start + LIMITS.batchKeys));
+    const chunks = batchChunks(keys);
+    const stop = new AbortController();
+    const caller = options.signal;
+    let signal = stop.signal;
+    let detach: (() => void) | undefined;
+    if (caller !== undefined) {
+      if (typeof AbortSignal.any === "function") {
+        signal = AbortSignal.any([caller, stop.signal]);
+      } else if (caller.aborted) {
+        stop.abort(caller.reason);
+      } else {
+        const onAbort = () => stop.abort(caller.reason);
+        caller.addEventListener("abort", onAbort, { once: true });
+        detach = () => caller.removeEventListener("abort", onAbort);
+      }
     }
     const results: BatchResult[] = new Array(chunks.length);
     let next = 0;
+    let failure: { readonly error: unknown } | undefined;
     const worker = async (): Promise<void> => {
-      while (next < chunks.length) {
-        const index = next++;
-        results[index] = await json<BatchResult>(
-          await this.client.send({
-            method: "POST",
-            path: "/batch/get",
-            json: { keys: chunks[index] },
-            signal: options.signal,
-          }),
-        );
+      try {
+        while (failure === undefined && next < chunks.length) {
+          const index = next++;
+          results[index] = await json<BatchResult>(
+            await this.client.send({
+              method: "POST",
+              path: "/batch/get",
+              json: { keys: chunks[index] },
+              signal,
+            }),
+          );
+        }
+      } catch (error) {
+        if (failure === undefined) {
+          failure = { error };
+          stop.abort(error);
+        }
       }
     };
-    await Promise.all(
-      Array.from(
-        { length: Math.min(GET_MANY_CONCURRENCY, chunks.length) },
-        worker,
-      ),
-    );
+    try {
+      await Promise.all(
+        Array.from(
+          { length: Math.min(GET_MANY_CONCURRENCY, chunks.length) },
+          worker,
+        ),
+      );
+    } finally {
+      detach?.();
+    }
+    if (failure !== undefined) {
+      throw failure.error;
+    }
+    const found = new Map<string, KvItem>();
+    const snapshots: Record<string, number> = {};
+    for (const result of results) {
+      for (const item of result.items) {
+        found.set(item.key, item);
+      }
+      for (const [slot, snapshot] of Object.entries(result.snapshots)) {
+        const earlier = snapshots[slot];
+        snapshots[slot] =
+          earlier === undefined ? snapshot : Math.min(earlier, snapshot);
+      }
+    }
     return {
-      items: results.flatMap((result) => result.items),
-      snapshots: Object.assign({}, ...results.map((r) => r.snapshots)),
+      items: keys.map(
+        (key) => found.get(key) ?? { key, value: null, version: null },
+      ),
+      snapshots,
     };
   }
 
@@ -906,7 +966,7 @@ export class LedgerApi {
     const response = await this.client.send({
       method: "POST",
       path: "/ledger/transfers",
-      headers: { "idempotency-key": request.id ?? crypto.randomUUID() },
+      headers: { "idempotency-key": request.id ?? defaultTransferId(request) },
       json: {
         fromAccount: request.from,
         toAccount: request.to,
@@ -920,6 +980,67 @@ export class LedgerApi {
       replayed: response.headers.get("idempotent-replayed") === "true",
     };
   }
+}
+
+/** Longest transfer id the server accepts. */
+const MAX_TRANSFER_ID_LENGTH = 128;
+
+/** `<from>.<uuid>`, or a bare UUID when that would be too long. */
+function defaultTransferId(request: TransferRequest): string {
+  const uuid = crypto.randomUUID();
+  const scoped = `${request.from}.${uuid}`;
+  return scoped.length <= MAX_TRANSFER_ID_LENGTH ? scoped : uuid;
+}
+
+/**
+ * The slot of a key: the server's `slotOf` (src/partition.ts), which never
+ * changes. FNV-1a over the UTF-8 bytes of the key's hash tag (the text
+ * between its first "{" and the next "}", when not empty) or of the key.
+ */
+function slotOf(key: string): number {
+  const open = key.indexOf("{");
+  const close = open === -1 ? -1 : key.indexOf("}", open + 1);
+  const routing = close > open + 1 ? key.slice(open + 1, close) : key;
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(routing)) {
+    hash ^= byte;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return ((hash ^ (hash >>> 16)) >>> 0) % 256;
+}
+
+/**
+ * Splits keys into batch requests of at most LIMITS.batchKeys, keeping
+ * each slot's keys in one request (first fit, in the order slots first
+ * appear). Only a slot with more keys than one request takes is split.
+ */
+function batchChunks(keys: readonly string[]): string[][] {
+  const bySlot = new Map<number, string[]>();
+  for (const key of new Set(keys)) {
+    const slot = slotOf(key);
+    const group = bySlot.get(slot);
+    if (group === undefined) {
+      bySlot.set(slot, [key]);
+    } else {
+      group.push(key);
+    }
+  }
+  const chunks: string[][] = [];
+  for (let group of bySlot.values()) {
+    while (group.length > LIMITS.batchKeys) {
+      chunks.push(group.slice(0, LIMITS.batchKeys));
+      group = group.slice(LIMITS.batchKeys);
+    }
+    const room = chunks.find(
+      (chunk) => chunk.length + group.length <= LIMITS.batchKeys,
+    );
+    if (room === undefined) {
+      chunks.push(group);
+    } else {
+      room.push(...group);
+    }
+  }
+  return chunks;
 }
 
 function keyPath(key: string): string {

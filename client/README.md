@@ -69,7 +69,10 @@ await db.kv.delete("cart:42");
 for await (const item of db.kv.listAll("{user:42}:")) console.log(item.key);
 
 // Keys from anywhere: 100 a request, larger lists split for you (four
-// requests in flight at a time).
+// requests in flight at a time), each slot's keys in one request so they
+// are read at one snapshot (a slot with more than 100 keys cannot be:
+// its entry in `snapshots` is then the earliest). The first request that
+// fails stops the rest, and its error is thrown.
 const { items } = await db.kv.getMany(["a", "b", "c"]);
 
 // Give up on a slow call.
@@ -102,6 +105,8 @@ await db.transactions.commit({
 await db.ledger.openAccount("bank", "system");
 await db.ledger.openAccount("alice");
 // Pass your own id (an order id, say): a retry from anywhere then moves the money once.
+// Without one the id is `<from>.<uuid>`. A token with account prefixes must
+// use ids under them (`shop:order-1001` for a token limited to `shop:`).
 await db.ledger.transfer({
   from: "bank",
   to: "alice",

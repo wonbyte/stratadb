@@ -34,9 +34,37 @@
 // floor (raised with the sequence, so a read as of an old version is
 // refused), prepared transactions (fenceForPromotion refuses a slot with
 // a prepared part, requireNoParts), large values kept for the heirs,
-// retries of each step (each is idempotent), many slots, and a cluster
-// promotion's several copies (the first copy refusing is the only case
-// abandoned).
+// retries of each step (each is idempotent), and many slots. Late,
+// repeated and concurrent steps, and several copies, are the second part.
+//
+// The second part (struct Steps, the models from `steps` on) leaves out
+// versions and models what orders a promotion's calls: up to two
+// promotions one after the other; up to two runs of the Directory at once
+// (a caller's runPromotion and the alarm's stepMoves), each acting on the
+// promotion row as it read it; every fence, unfence, promote and purge
+// call may be delayed, and (LATE) may land again at any later time (a
+// retry whose first attempt also landed); a run may crash at any point,
+// leaving its calls in flight; a copy may be discarded and restored again
+// from another point; and a cluster promotion's several copies, each
+// taking the slot of its own source. A takeover (promoteCopy) asks the
+// Directory, awaits the answer, then adopts in a later step.
+//
+// What must hold there:
+// - at most one shard owns each slot;
+// - once no promotion is stored, every slot is owned by the shard the map
+//   names, and not by the other (`settled`);
+// - a copy takes over only as the restore its promotion was planned from;
+// - (liveness, in `steps_end`) every promotion ends: committed, or
+//   abandoned.
+//
+// The fixes, each turned off by a bug model: calls carry the promotion id
+// and an old shard ignores a fence or unfence of a promotion that is over
+// there (IDS); one Directory run at a time, re-reading the row before
+// acting, its updates naming the promotion (SERIAL); a copy takes over
+// only as the planned restore and only for the promotion the Directory has
+// in progress and not abandoning (PLAN_CHECK); every copy checked before
+// the first takes over (CHECK_ALL); abandoning marks the row and tells
+// every copy before any old shard serves again (MARK_FIRST).
 
 const MAX: Int;
 
@@ -53,6 +81,18 @@ const FENCE_FIRST: Bool;
 // is gone before it took over, unfencing the old shard.
 const DISCARD_CHECKS: Bool;
 const ABANDON: Bool;
+// The second part (see the header).
+const COPIES: Int;
+const PROMOS: Int;
+const RUNS: Int;
+const GENS: Int;
+const FAULTS: Int;
+const LATE: Bool;
+const IDS: Bool;
+const SERIAL: Bool;
+const PLAN_CHECK: Bool;
+const CHECK_ALL: Bool;
+const MARK_FIRST: Bool;
 
 type Shard =
     | Old
@@ -266,6 +306,619 @@ impl State {
     }
 }
 
+// ---- Second part: late, repeated and concurrent steps ------------------------
+
+// A copy, and the slot of the source it replaces.
+type K = 0..COPIES;
+
+type Pid = 1..=PROMOS;
+
+// A restore of a copy: 0 for none (never restored, or discarded).
+type Gen = 0..=GENS;
+
+type RunId = 0..RUNS;
+
+type OldSt =
+    | SOwned
+    | SReleased
+    | SPurged
+
+type Phase =
+    | PFence
+    | PActivate
+    | PCommit
+    | PPurge
+
+// The Directory's promotion row.
+struct Row {
+    id: Pid,
+    phase: Phase,
+    // The restore of each copy the plan was made from.
+    gens: Map<K, Gen>,
+    abandoning: Bool,
+}
+
+type Call =
+    | Fence(K, Pid)
+    | Unfence(K, Pid)
+    | Promote(K, Pid, Gen)
+    | Purge(K, Pid)
+
+struct OldSh {
+    st: OldSt,
+    // Promotions over here (ended_promotions).
+    ended: Set<Pid>,
+}
+
+struct CopySh {
+    gen: Gen,
+    // The promotion it took over in: from then on it owns the slot.
+    took: Option<Pid>,
+    // Whether it took over as the restore that promotion planned.
+    ok: Bool,
+    // A takeover past the Directory's answer, not yet adopted.
+    asked: Option<Pid>,
+    ended: Set<Pid>,
+}
+
+// A Directory run: the row as it read it, and whether it sent its calls.
+struct Run {
+    row: Row,
+    sent: Bool,
+}
+
+struct Steps {
+    old: Map<K, OldSh>,
+    cp: Map<K, CopySh>,
+    // Where the map points: true for the copy.
+    map: Map<K, Bool>,
+    row: Option<Row>,
+    started: 0..=PROMOS,
+    plans: Map<Pid, Map<K, Gen>>,
+    runs: Map<RunId, Option<Run>>,
+    net: Set<Call>,
+    restores: Map<K, Gen>,
+    faults: 0..=FAULTS,
+}
+
+fn fresh_copy() -> CopySh {
+    CopySh { gen: 0, took: None, ok: true, asked: None, ended: {} }
+}
+
+impl Steps {
+    action init() -> Steps {
+        Steps {
+            old: {k -> OldSh { st: SOwned, ended: {} } for k: K},
+            cp: {k -> fresh_copy() for k: K},
+            map: {k -> false for k: K},
+            row: None,
+            started: 0,
+            plans: {p -> {k -> 0 for k: K} for p: Pid},
+            runs: {r -> None for r: RunId},
+            net: {},
+            restores: {k -> 0 for k: K},
+            faults: 0,
+        }
+    }
+
+    // ---- The operator -------------------------------------------------------
+
+    action restore(self, k: K) -> Steps {
+        let c = self.cp[k];
+        require c.gen == 0 && c.took == None && self.restores[k] < GENS;
+        let g = self.restores[k] + 1;
+        Self {
+            ..self,
+            cp:
+                self.cp.update(
+                    k,
+                    CopySh {
+                        ..c,
+                        gen: g,
+                    }
+                ),
+            restores: self.restores.update(k, g),
+        }
+    }
+
+    // discardCopy: refused for a live shard and while a promotion names
+    // the copy (every copy is named by the one promotion). It deletes
+    // everything, ended_promotions included.
+    action discard(self, k: K) -> Steps {
+        let c = self.cp[k];
+        require c.gen != 0 && c.took == None && c.asked == None;
+        require self.row == None;
+        Self {
+            ..self,
+            cp: self.cp.update(k, fresh_copy()),
+        }
+    }
+
+    // promote / promoteCluster: plans from facts read a moment earlier,
+    // so from any restore each copy has had (it may have been discarded or
+    // restored again since).
+    action plan(self) -> Steps {
+        require self.row == None && self.started < PROMOS;
+        require all k: K {
+            !self.map[k] && self.cp[k].took == None
+        };
+        let gens = one_of(maps(0..COPIES, 1..=GENS));
+        require all k: K {
+            gens[k] <= self.restores[k]
+        };
+        let id = self.started + 1;
+        Self {
+            ..self,
+            row: Some(Row { id, phase: PFence, gens, abandoning: false }),
+            started: id,
+            plans: self.plans.update(id, gens),
+        }
+    }
+
+    // ---- The Directory --------------------------------------------------------
+
+    fn idle(self) -> Bool {
+        all r: RunId {
+            self.runs[r] == None
+        }
+    }
+
+    action start(self, r: RunId) -> Steps {
+        require self.runs[r] == None;
+        require let Some(row) = self.row;
+        require !SERIAL || self.idle();
+        Self {
+            ..self,
+            runs: self.runs.update(r, Some(Run { row, sent: false })),
+        }
+    }
+
+    // A run crashes (an eviction, a failed call): its calls stay in flight.
+    action crash(self, r: RunId) -> Steps {
+        require self.runs[r] != None && self.faults < FAULTS;
+        Self {
+            ..self,
+            runs: self.runs.update(r, None),
+            faults: self.faults + 1,
+        }
+    }
+
+    // The row changed under a run: with SERIAL it reads that and stops.
+    action retire(self, r: RunId) -> Steps {
+        require SERIAL;
+        require let Some(run) = self.runs[r];
+        require self.row != Some(run.row);
+        Self {
+            ..self,
+            runs: self.runs.update(r, None),
+        }
+    }
+
+    // The run may act: on the row as it read it, which with SERIAL is
+    // checked to be the row as it is.
+    fn may_act(self, run: Run) -> Bool {
+        !SERIAL || self.row == Some(run.row)
+    }
+
+    // A copy no longer fit to take over in the run's promotion.
+    fn unfit(self, row: Row, k: K) -> Bool {
+        let c = self.cp[k];
+        c.took != Some(row.id) && (c.gen == 0 || (PLAN_CHECK && c.gen != row.gens[k]))
+    }
+
+    fn took_any(self, id: Pid) -> Bool {
+        exists k: K {
+            self.cp[k].took == Some(id)
+        }
+    }
+
+    // Whether the activating step abandons instead of promoting.
+    fn abandons(self, row: Row) -> Bool {
+        row.abandoning
+        || (
+            !self.took_any(row.id)
+            && (
+                if CHECK_ALL {
+                    exists k: K {
+                        self.unfit(row, k)
+                    }
+                } else {
+                    self.unfit(row, 0)
+                }
+            )
+        )
+    }
+
+    fn calls(self, row: Row) -> Set<Call> {
+        match row.phase {
+            PFence => ({Fence(k, row.id) for k: K}),
+            PActivate => if self.abandons(row) {
+                {Unfence(k, row.id) for k: K}
+            } else {
+                {Promote(k, row.id, row.gens[k]) for k: K}
+            },
+            PCommit => ({}),
+            PPurge => ({Purge(k, row.id) for k: K}),
+        }
+    }
+
+    // Writes the row: with SERIAL only if it is still the run's (the
+    // updates name the promotion); before, only by the state it was in.
+    fn write_row(self, run: Run, next: Option<Row>) -> Option<Row> {
+        match self.row {
+            None => None,
+            Some(cur) => if (SERIAL && cur == run.row)
+            || (!SERIAL && cur.phase == run.row.phase && (cur.id == run.row.id || next != None)) {
+                match next {
+                    Some(n) => Some(Row {
+                        ..n,
+                        id: cur.id,
+                        gens: cur.gens,
+                    }),
+                    None => None,
+                }
+            } else {
+                Some(cur)
+            },
+        }
+    }
+
+    action send(self, r: RunId) -> Steps {
+        require let Some(run) = self.runs[r];
+        require !run.sent && self.may_act(run);
+        // MARK_FIRST: the unfences go out once the row is marked and every
+        // copy has recorded the promotion as ended.
+        require !(
+            run.row.phase == PActivate && self.abandons(run.row) && MARK_FIRST
+            && (
+                !run.row.abandoning
+                || exists k: K {
+                    !(run.row.id in self.cp[k].ended)
+                }
+            )
+        );
+        Self {
+            ..self,
+            net: self.net | self.calls(run.row),
+            runs:
+                self.runs.update(
+                    r,
+                    Some(Run {
+                        ..run,
+                        sent: true,
+                    })
+                ),
+        }
+    }
+
+    // MARK_FIRST: abandoning starts by marking the row.
+    action mark(self, r: RunId) -> Steps {
+        require MARK_FIRST;
+        require let Some(run) = self.runs[r];
+        require run.row.phase == PActivate && !run.row.abandoning;
+        require self.may_act(run) && self.abandons(run.row);
+        let marked = Row {
+            ..run.row,
+            abandoning: true,
+        };
+        Self {
+            ..self,
+            row: self.write_row(run, Some(marked)),
+            runs:
+                self.runs.update(
+                    r,
+                    if self.row == Some(run.row) {
+                        Some(Run { row: marked, sent: false })
+                    } else {
+                        None
+                    }
+                ),
+        }
+    }
+
+    // MARK_FIRST: Shard.endPromotion, one copy at a time.
+    action end_copy(self, r: RunId, k: K) -> Steps {
+        require MARK_FIRST;
+        require let Some(run) = self.runs[r];
+        require run.row.abandoning && !run.sent && self.may_act(run);
+        let c = self.cp[k];
+        require c.took != Some(run.row.id) && !(run.row.id in c.ended);
+        Self {
+            ..self,
+            cp:
+                self.cp.update(
+                    k,
+                    CopySh {
+                        ..c,
+                        ended: c.ended | {run.row.id},
+                    }
+                ),
+        }
+    }
+
+    // MARK_FIRST: a copy took over all the same: unmark, and go on.
+    action unmark(self, r: RunId) -> Steps {
+        require MARK_FIRST;
+        require let Some(run) = self.runs[r];
+        require run.row.abandoning && !run.sent && self.may_act(run);
+        require self.took_any(run.row.id);
+        require all k: K {
+            self.cp[k].took == Some(run.row.id) || run.row.id in self.cp[k].ended
+        };
+        Self {
+            ..self,
+            row:
+                self.write_row(
+                    run,
+                    Some(Row {
+                        ..run.row,
+                        abandoning: false,
+                    })
+                ),
+            runs: self.runs.update(r, None),
+        }
+    }
+
+    // The run's calls have answered: it moves the row on and ends.
+    action advance(self, r: RunId) -> Steps {
+        require let Some(run) = self.runs[r];
+        require self.may_act(run);
+        let row = run.row;
+        let ready = match row.phase {
+            PFence => run.sent
+            && all k: K {
+                self.old[k].st != SOwned
+            },
+            PActivate => if self.abandons(row) {
+                run.sent
+                && (
+                    !MARK_FIRST
+                    || all k: K {
+                        row.id in self.cp[k].ended
+                    }
+                )
+                && all k: K {
+                    self.old[k].st == SOwned
+                }
+            } else {
+                run.sent
+                && all k: K {
+                    self.cp[k].took == Some(row.id)
+                }
+            },
+            PCommit => true,
+            PPurge => run.sent
+            && all k: K {
+                self.old[k].st == SPurged
+            },
+        };
+        require ready;
+        let next = match row.phase {
+            PFence => Some(Row {
+                ..row,
+                phase: PActivate,
+            }),
+            PActivate => if self.abandons(row) {
+                None
+            } else {
+                Some(Row {
+                    ..row,
+                    phase: PCommit,
+                })
+            },
+            PCommit => Some(Row {
+                ..row,
+                phase: PPurge,
+            }),
+            PPurge => None,
+        };
+        // Deletions name the promotion, before the fixes too.
+        let row2 = if next == None {
+            match self.row {
+                Some(cur) => if cur.id == row.id { None } else { Some(cur) },
+                None => None,
+            }
+        } else {
+            self.write_row(run, next)
+        };
+        let committed = row.phase == PCommit && self.row != row2;
+        Self {
+            ..self,
+            row: row2,
+            map: if committed { {k -> true for k: K} } else { self.map },
+            runs: self.runs.update(r, None),
+        }
+    }
+
+    action dir(self) -> Steps {
+        any r: RunId {
+            self.start(r),
+            self.retire(r),
+            self.send(r),
+            self.mark(r),
+            self.unmark(r),
+            self.advance(r),
+            any k: K {
+                self.end_copy(r, k)
+            },
+        }
+    }
+
+    // ---- The shards -------------------------------------------------------------
+
+    fn ended_at(self, k: K, id: Pid) -> Bool {
+        IDS && id in self.old[k].ended
+    }
+
+    action deliver(self, c: Call) -> Steps {
+        require c in self.net;
+        let s = Self {
+            ..self,
+            net: if LATE { self.net } else { self.net - {c} },
+        };
+        match c {
+            Fence(k, id) => {
+                let o = s.old[k];
+                let st = if s.ended_at(k, id) || o.st != SOwned { o.st } else { SReleased };
+                Self {
+                    ..s,
+                    old:
+                        s.old.update(
+                            k,
+                            OldSh {
+                                ..o,
+                                st,
+                            }
+                        ),
+                }
+            },
+            Unfence(k, id) => {
+                let o = s.old[k];
+                if s.ended_at(k, id) {
+                    s
+                } else {
+                    Self {
+                        ..s,
+                        old:
+                            s.old.update(
+                                k,
+                                OldSh {
+                                    st: SOwned,
+                                    ended: if IDS { o.ended | {id} } else { o.ended },
+                                }
+                            ),
+                    }
+                }
+            },
+            Purge(k, id) => {
+                let o = s.old[k];
+                Self {
+                    ..s,
+                    old:
+                        s.old.update(
+                            k,
+                            OldSh {
+                                st: if o.st == SOwned { SOwned } else { SPurged },
+                                ended: if IDS { o.ended | {id} } else { o.ended },
+                            }
+                        ),
+                }
+            },
+            Promote(k, id, g) => {
+                let cs = s.cp[k];
+                let current = match s.row {
+                    Some(row) => row.id == id && !(MARK_FIRST && row.abandoning),
+                    None => false,
+                };
+                let asks = cs.took == None
+                && cs.asked == None
+                && cs.gen != 0
+                && !(id in cs.ended)
+                && (!PLAN_CHECK || (current && cs.gen == g));
+                if asks {
+                    Self {
+                        ..s,
+                        cp:
+                            s.cp.update(
+                                k,
+                                CopySh {
+                                    ..cs,
+                                    asked: Some(id),
+                                }
+                            ),
+                    }
+                } else {
+                    s
+                }
+            },
+        }
+    }
+
+    // promoteCopy after its await: adopts, re-reading what it checked.
+    action adopt(self, k: K) -> Steps {
+        let c = self.cp[k];
+        require let Some(id) = c.asked;
+        let refused = c.took != None || c.gen == 0 || id in c.ended;
+        let next = if refused {
+            CopySh {
+                ..c,
+                asked: None,
+            }
+        } else {
+            CopySh {
+                ..c,
+                asked: None,
+                took: Some(id),
+                ok: c.gen == self.plans[id][k],
+            }
+        };
+        Self {
+            ..self,
+            cp: self.cp.update(k, next),
+        }
+    }
+
+    action shards(self) -> Steps {
+        any {
+            any c in self.net {
+                self.deliver(c)
+            },
+            any k: K {
+                self.adopt(k)
+            },
+        }
+    }
+
+    action next(self) -> Steps {
+        any {
+            self.dir(),
+            self.shards(),
+            self.plan(),
+            any r: RunId {
+                self.crash(r)
+            },
+            any k: K { self.restore(k), self.discard(k) },
+        }
+    }
+
+    // ---- What must hold ---------------------------------------------------------
+
+    fn one_owner(self) -> Bool {
+        all k: K {
+            !(self.old[k].st == SOwned && self.cp[k].took != None)
+        }
+    }
+
+    fn settled(self) -> Bool {
+        self.row == None
+        ==> all k: K {
+            if self.map[k] {
+                self.cp[k].took != None && self.old[k].st != SOwned
+            } else {
+                self.old[k].st == SOwned && self.cp[k].took == None
+            }
+        }
+    }
+
+    fn planned(self) -> Bool {
+        all k: K {
+            self.cp[k].took != None ==> self.cp[k].ok
+        }
+    }
+
+    fn promoting(self) -> Bool {
+        self.row != None
+    }
+
+    fn not_promoting(self) -> Bool {
+        self.row == None
+    }
+
+    fn ends() -> Temporal {
+        leads_to(Steps::promoting, Steps::not_promoting)
+    }
+}
+
 model fixed {
     const MAX = 4;
     const JUMP = true;
@@ -273,6 +926,17 @@ model fixed {
     const FENCE_FIRST = true;
     const DISCARD_CHECKS = true;
     const ABANDON = true;
+    const COPIES = 1;
+    const PROMOS = 2;
+    const RUNS = 2;
+    const GENS = 2;
+    const FAULTS = 1;
+    const LATE = true;
+    const IDS = true;
+    const SERIAL = true;
+    const PLAN_CHECK = true;
+    const CHECK_ALL = true;
+    const MARK_FIRST = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -336,4 +1000,120 @@ model discard_check_only {
     ..served;
     const ABANDON = false;
     expect = property(State::served_again);
+}
+
+// ---- Second part ------------------------------------------------------------
+
+// Late, repeated calls, crashed runs, two promotions, a copy discarded and
+// restored again: with the fixes, nothing a late call does changes a slot's
+// owner once its promotion is over.
+model steps {
+    ..fixed;
+    init = Steps::init;
+    next = Steps::next;
+    invariants = [
+        Steps::one_owner,
+        Steps::settled,
+        Steps::planned,
+    ];
+}
+
+// Two copies of a cluster promotion, one of them discarded or restored
+// again before the plan: every promotion ends.
+model steps_end {
+    ..fixed;
+    const COPIES = 2;
+    const PROMOS = 1;
+    const RUNS = 1;
+    const LATE = false;
+    const FAULTS = 0;
+    init = Steps::init;
+    next = Steps::next;
+    invariants = [
+        Steps::one_owner,
+        Steps::settled,
+        Steps::planned,
+    ];
+    properties = [Steps::ends];
+    fairness = [
+        weakly_fair(|s: Steps| s.dir()),
+        weakly_fair(|s: Steps| s.shards()),
+    ];
+}
+
+// Before the fixes: two runs at once, the second acting on the row as it
+// read it (fencing) after the first abandoned the promotion; its fence
+// lands and the old shard stays fenced with no promotion left.
+model stale_run {
+    ..steps;
+    const LATE = false;
+    const FAULTS = 0;
+    const SERIAL = false;
+    const IDS = false;
+    const MARK_FIRST = false;
+    invariants = [Steps::settled];
+    expect = invariant(Steps::settled);
+}
+
+// One run at a time, but calls without the promotion id: a fence repeated
+// by a retry lands after the abandonment.
+model late_fence {
+    ..steps;
+    const IDS = false;
+    invariants = [Steps::settled];
+    expect = invariant(Steps::settled);
+}
+
+// A repeated unfence of an abandoned promotion lands after the next
+// promotion gave the slot to its copy: both own it.
+model late_unfence {
+    ..steps;
+    const IDS = false;
+    invariants = [Steps::one_owner];
+    expect = invariant(Steps::one_owner);
+}
+
+// A copy that does not check the plan: discarded and restored from
+// another point between the Directory reading its facts and planning,
+// it takes over with data the operator never checked.
+model no_plan_check {
+    ..steps;
+    const PLAN_CHECK = false;
+    invariants = [Steps::planned];
+    expect = invariant(Steps::planned);
+}
+
+// The same, owners only: with the copies told first, still one owner.
+model no_plan_check_one_owner {
+    ..steps;
+    const COPIES = 2;
+    const PROMOS = 1;
+    const PLAN_CHECK = false;
+    invariants = [
+        Steps::one_owner,
+        Steps::settled,
+    ];
+}
+
+// A copy that asks nothing of the Directory and checks no plan, with the
+// abandonment telling no copy first: a takeover of the abandoned
+// promotion adopts after the old shard serves again, and both own the
+// slot. Telling the copies first (MARK_FIRST) is enough to rule that
+// out by itself: `no_plan_check` breaks only `planned`.
+model unmarked_abandon {
+    ..steps;
+    const COPIES = 2;
+    const PROMOS = 1;
+    const PLAN_CHECK = false;
+    const MARK_FIRST = false;
+    invariants = [Steps::one_owner];
+    expect = invariant(Steps::one_owner);
+}
+
+// Only the first copy checked (the code before): the second copy is gone,
+// the first takes over, and the promotion waits for ever.
+model first_copy_only {
+    ..steps_end;
+    const CHECK_ALL = false;
+    expect = property(Steps::ends);
 }

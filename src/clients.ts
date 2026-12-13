@@ -35,8 +35,14 @@ export const CLIENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** The client name of the shared `API_TOKEN`. Not available for clients. */
 export const DEFAULT_CLIENT = "default";
 
-/** The characters of an account id (validation.ts), for its prefixes. */
-const ACCOUNT_PREFIX_PATTERN = /^[A-Za-z0-9_.:@-]+$/;
+/**
+ * An account id prefix: the characters of an account id (validation.ts),
+ * ending in a separator (`:` `.` `@` `_` `-`), so that it names whole
+ * segments: "shop:" covers "shop:till-1" but not "shopify:till-1", which a
+ * bare "shop" would. Required since account prefixes were introduced, so
+ * no client was ever given another kind.
+ */
+const ACCOUNT_PREFIX_PATTERN = /^[A-Za-z0-9_.:@-]*[_.:@-]$/;
 
 const TOKEN_PATTERN = /^sdb_([a-z0-9][a-z0-9-]{0,31})_([A-Za-z0-9_-]{43})$/;
 const KV_PREFIX = "client:";
@@ -240,9 +246,39 @@ function validateName(name: unknown): string {
 }
 
 /**
+ * Workers KV's limit on a key's metadata, in bytes of its JSON. A record
+ * keeps its scope in the metadata too (so a listing needs no reads) when
+ * it fits; a longer scope is only in the record (see listClients).
+ */
+const MAX_METADATA_BYTES = 1024;
+
+/** What a client record's key carries for listings. */
+interface ClientMetadata {
+  readonly createdAt: number;
+  /** Absent when it did not fit, and in records from before scopes. */
+  readonly scope?: Partial<ClientScope>;
+}
+
+function metadataOf(createdAt: number, scope: ClientScope): ClientMetadata {
+  const full: ClientMetadata = { createdAt, scope };
+  return encoder.encode(JSON.stringify(full)).byteLength <= MAX_METADATA_BYTES
+    ? full
+    : { createdAt };
+}
+
+/**
  * Creates a client and returns its token, which is not stored and cannot
  * be shown again.
- * @throws DomainError `conflict` when the name is taken.
+ *
+ * Workers KV has no "put if absent", so two operators creating the same
+ * name at once could both pass the check for an existing record. The
+ * record is read back after it is written: one whose hash is not this
+ * token's means another creation won, and this one answers
+ * `client_exists` instead of handing out a token that no longer works.
+ * KV is eventually consistent across locations, so two creations far
+ * apart within moments can still both succeed, the later write replacing
+ * the earlier token; listing the clients afterwards shows one record.
+ * @throws DomainError `client_exists` when the name is taken.
  */
 export async function createClient(
   env: Cloudflare.Env,
@@ -255,11 +291,13 @@ export async function createClient(
 }> {
   const name = validateName(rawName);
   const scope = validateScope(rawScope);
-  if ((await env.CONFIG.get(`${KV_PREFIX}${name}`)) !== null) {
-    throw new DomainError(
+  const taken = () =>
+    new DomainError(
       "client_exists",
       `client ${name} exists; delete it first to issue a new token`,
     );
+  if ((await env.CONFIG.get(`${KV_PREFIX}${name}`)) !== null) {
+    throw taken();
   }
   const token = `sdb_${name}_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
   const createdAt = Date.now();
@@ -269,10 +307,24 @@ export async function createClient(
     scope,
   };
   await env.CONFIG.put(`${KV_PREFIX}${name}`, JSON.stringify(record), {
-    metadata: { createdAt, scope },
+    metadata: metadataOf(createdAt, scope),
   });
   cache.delete(name);
   misses.delete(name);
+  const stored = await env.CONFIG.get<ClientRecord>(`${KV_PREFIX}${name}`, {
+    type: "json",
+  });
+  // Both are hashes of 64 hex digits, compared in constant time.
+  const [mine, theirs] = [
+    encoder.encode(record.hash),
+    encoder.encode(stored?.hash ?? ""),
+  ];
+  if (
+    mine.byteLength !== theirs.byteLength ||
+    !crypto.subtle.timingSafeEqual(mine, theirs)
+  ) {
+    throw taken();
+  }
   return { name, token, scope };
 }
 
@@ -306,7 +358,7 @@ function validateScope(raw: unknown): ClientScope {
   ) {
     throw new DomainError(
       "invalid_request",
-      `scope.accounts must be null or 1 to ${MAX_SCOPE_PREFIXES} non-empty account id prefixes`,
+      `scope.accounts must be null or 1 to ${MAX_SCOPE_PREFIXES} account id prefixes, each ending in one of : . @ _ -`,
     );
   }
   if (
@@ -358,23 +410,31 @@ export async function deleteClient(
   cache.delete(name);
 }
 
-/** Lists every client, by name. */
+/**
+ * Lists every client, by name. A scope is read from the record's metadata;
+ * a record whose metadata has none (a scope too long for it, or a record
+ * from before scopes, which reads as unscoped either way) is read itself.
+ */
 export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
   const clients: ClientInfo[] = [];
   let cursor: string | undefined;
   do {
-    const page = await env.CONFIG.list<{
-      createdAt: number;
-      scope?: Partial<ClientScope>;
-    }>({
+    const page = await env.CONFIG.list<ClientMetadata>({
       prefix: KV_PREFIX,
       ...(cursor === undefined ? {} : { cursor }),
     });
     for (const key of page.keys) {
+      let scope = key.metadata?.scope;
+      if (scope === undefined) {
+        const record = await env.CONFIG.get<ClientRecord>(key.name, {
+          type: "json",
+        });
+        scope = record?.scope;
+      }
       clients.push({
         name: key.name.slice(KV_PREFIX.length),
         createdAt: key.metadata?.createdAt ?? 0,
-        scope: storedScope(key.metadata?.scope),
+        scope: storedScope(scope),
       });
     }
     cursor = page.list_complete ? undefined : page.cursor;

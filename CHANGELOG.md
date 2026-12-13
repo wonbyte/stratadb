@@ -10,6 +10,96 @@ changes.
 
 ### Unreleased
 
+- Security: idempotency keys and transfer ids are no longer one namespace
+  for every client. A client whose scope has `accounts` must use transfer
+  ids under one of its account prefixes (403 otherwise); account prefixes
+  are new in this release, so no existing client is affected. A client
+  whose scope has `keys` gets key-value and transaction idempotency keys
+  of its own (stored as `@<client>:<key>`, or by digest when that is too
+  long). Before, a scoped client could take an id another tenant would use,
+  answering it `idempotency_conflict` or `transfer_in_progress`, and learn
+  from the answer that it had been used. A key-scoped client's retry that
+  spans this deploy (or a rollback of it) does not find its first
+  attempt's record; `API_TOKEN` and unscoped clients are unchanged.
+  `docs/api.md`, "Per-client tokens and scopes".
+
+- Security: account prefixes in a client's scope must end in a separator
+  (`:` `.` `@` `_` `-`), so that `shop:` cannot also cover `shopify:`. Key
+  prefixes are matched as given; the docs say to end them in one.
+
+- Security: a request body's buffer grows as bytes arrive, starting at no
+  more than 1 MiB, instead of being allocated at its declared
+  Content-Length: a client that declared 25 MiB and trickled bytes held
+  25 MiB per request. A short body no longer pins a larger buffer.
+
+- `GET /kv?prefix=` answers 400 for a prefix longer than a key, or an
+  `after` cursor that is not a valid key; both went to the shard
+  unchecked.
+
+- Fix: `POST /admin/clients` with a long but valid scope answered 500
+  (KV metadata holds at most 1024 bytes). Such a scope is now kept in the
+  record only, and `GET /admin/clients` reads it from there.
+
+- Fix: two creations of one client name at once could both answer 201,
+  the first handing out a token that no longer worked. The record is read
+  back after it is written, and the loser answers `409 client_exists`
+  (two creations in different locations within KV's propagation delay
+  still can both succeed; `docs/api.md`).
+
+- Development only: new semguard rules `ledger-account-scope`,
+  `error-codes-complete`, `no-await-in-transactionSync`,
+  `idempotency-header-validated`, `secrets-only-in-secretFor`,
+  `console-only-in-log`, `storage-deleteAll-sanctioned`,
+  `domain-errors-not-thrown-over-rpc`, `no-dynamic-code`,
+  `validated-query-params` and `clock-orders-nothing`; `r2-writers` now
+  allows deletes only in `pruneBackups`, `discardBlob` and the shard's
+  trash sweep. Tests check that every error code is documented and that
+  every documented route has a fixed metrics name.
+
+- Development only: a spock model of the read cache,
+  `specs/read-cache.spock` (pointer and value entries, slow and lost
+  puts, planted entries, the digest check, `max-stale` and
+  `minSnapshot`), with models of a missing digest check, a missing
+  `minSnapshot` check and a pointer stamped when its put lands, each
+  expected to fail.
+
+- Promotion: a late fence of an abandoned promotion (a delayed retry, or a
+  second Directory run that read it before it was abandoned) no longer
+  fences the old shard's slots again for good. Fences and unfences carry
+  the promotion id; the old shard remembers a promotion that is over
+  (abandoned or purged), refuses its fence and ignores a repeated
+  unfence of it, which could otherwise hand back a slot a later promotion
+  had given to its copy; the Directory runs one promotion step at a time
+  and re-reads the promotion after every call before acting. A copy
+  takes over only for the promotion in progress for it, only if it is
+  still the restore the plan was made from (source and point), and not
+  once the Directory has started abandoning the promotion (it tells each
+  copy before any source serves again). Before any copy takes over every
+  copy is checked, so a cluster promotion whose later copy is gone is
+  abandoned instead of stuck.
+
+- A promoted copy no longer aborts a hold of an earlier, aborted attempt
+  of a transfer that the client then sent again and that committed: the
+  coordinator answers such a hold (the same leg, an older attempt) with
+  the current attempt's decision, waiting while it prepares. Aborting it
+  left the transfer on the other leg only, creating money. On a shard
+  that was never rewound such a hold is adopted by the next attempt's
+  prepare, so nothing changes there.
+
+- Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
+  or a shard compares them in JavaScript. A paged `/admin/restore-keys`
+  by prefix compared live keys with JavaScript's UTF-16 order, so with
+  keys holding characters above U+FFFF it could stop a page early and
+  leave live keys the copy lacks undeleted; a prefix scan whose `after`
+  lay beyond the prefix's range could start again from its first key.
+
+- A multi-slot key-value commit or abort that reaches a shard which no
+  longer owns the part's slot (routed with an outdated map) answers
+  `stale_map` and is rerouted to the owner. It answered
+  `transaction_not_prepared`, which the coordinator took for a part
+  committed earlier whose record had expired, so the transaction could
+  be reported committed with that part never applied.
+
 - A restore that cannot apply a row image answers `backup_incomplete`
   without SQLite's message, which named tables and columns; the message
   is logged instead.
@@ -322,6 +412,20 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `StrataErrorCode` names every code the server answers with: it lacked
+  `transaction_not_prepared`, `transfer_not_prepared`,
+  `rebalance_in_progress`, `stale_map`, `slot_migrating`,
+  `slot_state_conflict`, `backup_incomplete`, `snapshot_in_progress`,
+  `restore_target_not_empty`, `client_exists` and `promotion_refused`.
+- `kv.getMany` keeps each slot's keys in one batch request where they
+  fit, so they are read at one snapshot (before, keys were split at every
+  100th, and one slot's keys could be read at two); a slot with more than
+  100 keys reports its earliest snapshot. After one request fails, the
+  others are cancelled and no more are sent; that first error is thrown.
+- `ledger.transfer` without an `id` uses `<from>.<uuid>` (a bare UUID
+  when `from` is too long), which a token with account prefixes may use;
+  a bare UUID would be refused.
 
 - `outcomeUnknown` no longer misreports writes that may have been
   applied: it is true for `transfer_in_progress`, `overloaded`,

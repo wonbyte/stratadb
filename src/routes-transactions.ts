@@ -16,7 +16,7 @@
  * than a commit within one slot but just as atomic and serializable.
  */
 
-import { requireKeys } from "./scope";
+import { requireKeys, storedIdempotencyKey } from "./scope";
 import { coordinatorFor } from "./coordinator";
 import { sha256Hex } from "./digest";
 import { DomainError, unwrap, type Result } from "./errors";
@@ -170,13 +170,14 @@ async function postRead(ctx: RequestContext): Promise<Response> {
   });
 }
 
-async function parseCommit(request: Request): Promise<KvCommit> {
-  const idempotencyKey = request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (idempotencyKey === null) {
+async function parseCommit(ctx: RequestContext): Promise<KvCommit> {
+  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) {
     throw invalid("the Idempotency-Key header is required");
   }
-  validateClientIdempotencyKey(idempotencyKey);
-  const body = await readJsonObject(request, MAX_COMMIT_BODY_BYTES);
+  validateClientIdempotencyKey(supplied);
+  const idempotencyKey = await storedIdempotencyKey(ctx, supplied);
+  const body = await readJsonObject(ctx.request, MAX_COMMIT_BODY_BYTES);
   const reads = arrayField(body, "reads").map(parseRead);
   const now = Date.now();
   const parsed = arrayField(body, "writes").map((item) =>
@@ -206,7 +207,7 @@ async function parseCommit(request: Request): Promise<KvCommit> {
  * even though by then the versions it read are no longer current.
  */
 async function postCommit(ctx: RequestContext): Promise<Response> {
-  const commit = await parseCommit(ctx.request);
+  const commit = await parseCommit(ctx);
   const keys = [
     ...commit.writes.map((write) => write.key),
     ...commit.reads.map((read) => read.key),

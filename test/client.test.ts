@@ -5,7 +5,8 @@ import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { Strata, StrataError } from "../client/src/index";
 import { resetCluster } from "./cluster";
-import { unique, uniqueOnShard } from "./helpers";
+import { callJson, unique, uniqueOnShard } from "./helpers";
+import { slotOf } from "../src/partition";
 
 function worker(request: Request): Promise<Response> {
   return exports.default.fetch(request);
@@ -321,6 +322,99 @@ describe("client: more", () => {
     expect(batch.items[999]).toMatchObject({ value: "last" });
     expect(batch.items[0]).toMatchObject({ key: keys[0] });
     expect(most).toBe(4);
+  });
+
+  it("keeps each slot's keys in one batch request", async () => {
+    // Splitting at every 100th key read one slot's keys at two snapshots
+    // (found in review).
+    const sent: string[][] = [];
+    const db = client({
+      fetch: async (request) => {
+        if (new URL(request.url).pathname === "/batch/get") {
+          sent.push((await request.clone().json<{ keys: string[] }>()).keys);
+        }
+        return worker(request);
+      },
+    });
+    const tags: string[] = [];
+    while (tags.length < 3) {
+      const tag = `{${unique("client-slot")}}`;
+      if (!tags.some((other) => slotOf(other) === slotOf(tag))) {
+        tags.push(tag);
+      }
+    }
+    // 60 keys of each tag, interleaved: the first 100 keys hold some of
+    // every tag.
+    const keys = Array.from(
+      { length: 180 },
+      (_, i) => `${tags[i % 3]}:${Math.floor(i / 3)}`,
+    );
+    await db.kv.put(keys[100] as string, "there");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items.map((item) => item.key)).toEqual(keys);
+    expect(batch.items[100]).toMatchObject({ value: "there" });
+    expect(sent.length).toBe(3);
+    for (const tag of tags) {
+      const slot = slotOf(`${tag}:0`);
+      expect(
+        sent.filter((chunk) => chunk.some((key) => slotOf(key) === slot)),
+      ).toHaveLength(1);
+    }
+    expect(new Set(Object.keys(batch.snapshots))).toEqual(
+      new Set(tags.map((tag) => String(slotOf(`${tag}:0`)))),
+    );
+  });
+
+  it("stops a batch read's other requests after one fails", async () => {
+    let calls = 0;
+    let aborted = 0;
+    const db = client({
+      fetch: async (request) => {
+        calls += 1;
+        if (calls === 1) {
+          return Response.json(
+            { error: "forbidden", reason: "no", requestId: "r" },
+            { status: 403 },
+          );
+        }
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(worker(request)), 50);
+          request.signal.addEventListener("abort", () => {
+            aborted += 1;
+            clearTimeout(timer);
+            reject(request.signal.reason);
+          });
+        });
+      },
+    });
+    const keys = Array.from(
+      { length: 1_000 },
+      (_, i) => `{${unique("client-stop")}}:${i}`,
+    );
+    const failed = await db.kv.getMany(keys).catch((error: unknown) => error);
+    expect(failed).toMatchObject({ status: 403, code: "forbidden" });
+    expect(calls).toBe(4);
+    expect(aborted).toBe(3);
+  });
+
+  it("names a default transfer id under the debited account", async () => {
+    const created = await callJson("POST", "/admin/clients", {
+      name: unique("client-tenant").toLowerCase().slice(0, 32),
+      scope: { ledger: "write", accounts: ["tenant:"] },
+    });
+    expect(created.status).toBe(201);
+    const { token } = await created.json<{ token: string }>();
+    const operator = client();
+    const tenant = client({ token });
+    const bank = unique("client-bank");
+    const from = unique("tenant:from");
+    const to = unique("other:to");
+    await operator.ledger.openAccount(bank, "system");
+    await tenant.ledger.openAccount(from);
+    await operator.ledger.openAccount(to);
+    await operator.ledger.transfer({ from: bank, to: from, amount: 10 });
+    const sent = await tenant.ledger.transfer({ from, to, amount: 3 });
+    expect(sent.transferId.startsWith(`${from}.`)).toBe(true);
   });
 
   it("passes a signal through transactions and the ledger", async () => {

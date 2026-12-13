@@ -142,6 +142,45 @@ describe("restoring keys into the live cluster", () => {
     expect(await read(`${tag}:9`)).toBeNull();
   });
 
+  it("pages a tag in SQLite's key order, with characters above U+FFFF", async () => {
+    const tag = `{${uniqueOnShard("rk-astral", SOURCE)}}`;
+    // SQLite orders by UTF-8 bytes: U+FFFF before U+10000. UTF-16 code
+    // units (JavaScript's <) put U+10000 first.
+    const one = `${tag}:\u{10000}`;
+    const two = `${tag}:\u{10001}`;
+    await put(one, "one");
+    await put(two, "two");
+    await copyOfNow("shard-1-rk-astral");
+    const stray = `${tag}:\uffff`; // created after the restore point
+    await put(stray, "should be removed");
+
+    const deleted: string[] = [];
+    let after: string | null = null;
+    for (let pages = 0; pages < 5; pages++) {
+      const page = await restoreKeys({
+        from: "shard-1-rk-astral",
+        prefix: `${tag}:`,
+        limit: 1,
+        ...(after === null ? {} : { after }),
+      });
+      expect(page.status, JSON.stringify(page.body)).toBe(200);
+      deleted.push(
+        ...page.body.results
+          .filter((result) => result.action === "delete")
+          .map((result) => result.key),
+      );
+      after = page.body.next;
+      if (after === null) {
+        break;
+      }
+    }
+    expect(after).toBeNull();
+    expect(deleted).toEqual([stray]);
+    expect(await read(one)).toBe("one");
+    expect(await read(two)).toBe("two");
+    expect(await read(stray)).toBeNull();
+  });
+
   it("skips keys whose slot the copy does not hold, and refuses a live shard", async () => {
     const elsewhere = uniqueOnShard("rk-elsewhere", "shard-2");
     await put(elsewhere, "live");

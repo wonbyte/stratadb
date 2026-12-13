@@ -52,6 +52,20 @@ export function utf8ByteLength(text: string): number {
 }
 
 /**
+ * Validates a listing's prefix: no longer than a key may be (a key that
+ * starts with it is at least as long).
+ * @throws DomainError `invalid_request`.
+ */
+export function validatePrefix(prefix: string): void {
+  if (utf8ByteLength(prefix) > MAX_KEY_BYTES) {
+    throw new DomainError(
+      "invalid_request",
+      `prefix exceeds ${MAX_KEY_BYTES} bytes`,
+    );
+  }
+}
+
+/**
  * Checks a key-value key.
  * @throws DomainError `invalid_request` when the key is empty or too long.
  */

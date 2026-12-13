@@ -7,7 +7,7 @@
  *   POST /ledger/transfers               move money (Idempotency-Key header)
  */
 
-import { requireAccounts, requireLedger } from "./scope";
+import { requireAccounts, requireLedger, requireTransferId } from "./scope";
 import { DEFAULT_CLIENT } from "./clients";
 import { coordinatorFor } from "./coordinator";
 import { DomainError, unwrap, type Result } from "./errors";
@@ -213,6 +213,7 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
   // any account, as a payment to another application's customer would be;
   // reading that account still needs it in scope.
   requireAccounts(ctx, [transfer.fromAccount]);
+  requireTransferId(ctx, transfer.transferId);
   await requireSystemToDebitSystem(ctx, transfer.fromAccount);
   const startedAt = Date.now();
   const local = await transferOnOneShard(ctx, transfer);

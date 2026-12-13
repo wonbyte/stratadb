@@ -51,25 +51,48 @@ A client can be limited with a **scope**:
 - `keys`: the key prefixes the client may read, write, list and use in
   transactions and batch reads (1 to 20 prefixes), or `null` for every
   key. A request that touches any key outside them is refused whole. A
-  listing's `prefix` must start with one of them.
+  listing's `prefix` must start with one of them. A prefix is matched as
+  written: `shop` also covers `shopify/...`, so end each one in a
+  separator (`shop/`, `{shop:`).
 - `ledger`: `"none"`, `"read"` (accounts and their entries), `"write"`
   (also create user accounts and transfer out of them) or `"system"`
   (also create system accounts and transfer out of them: they can go
   negative, so both mint money).
 - `accounts`: the ledger account id prefixes the client may open, read
   (the account and its entries) and transfer out of (1 to 20 prefixes),
-  or `null` (the default) for every account. A transfer's `toAccount`
-  need not be in them: a client may pay into any account, but cannot read
-  it. Such a transfer does tell the client whether the account exists
-  (404 `account_not_found` otherwise).
+  or `null` (the default) for every account. Each ends in a separator
+  (`:` `.` `@` `_` `-`), so that `shop:` cannot also cover `shopify:`. A
+  transfer's `toAccount` need not be in them: a client may pay into any
+  account, but cannot read it. Such a transfer does tell the client
+  whether the account exists (404 `account_not_found` otherwise). The
+  client's transfer ids (its `Idempotency-Key`s on `POST
+/ledger/transfers`) must start with one of them too (403 otherwise):
+  transfer ids are one namespace for the deployment, and this keeps one
+  tenant from taking an id another will use, or learning that it was
+  used.
 
 Without a scope a client may use every key and every account, and has
 ledger `"write"`.
 `API_TOKEN` has every key and ledger `"system"`. Scopes isolate what a
-token may touch; they are not separate namespaces. Two clients that use
-the same key see the same value, and **idempotency keys are not
-separated by client**: give each application's idempotency keys and key
-names a prefix of their own (`shop:` say) so they never collide.
+token may touch; they are not separate namespaces: two clients that use
+the same key see the same value. Idempotency keys are separated where a
+scope allows it:
+
+- A client with `keys` has key-value and transaction idempotency keys of
+  its own: stratadb stores each under the client's name
+  (`@<client>:<key>`, or `@<client>.<SHA-256 of the key>` when that would
+  pass 128 characters, which an `idempotency_conflict` reason may show),
+  so no other client can collide with it. A retry that spans the deploy
+  that introduced this (or a rollback of it) does not find the first
+  attempt's record and is applied as a new write: a plain `PUT` or
+  `DELETE` writes the same thing again, and a commit with `reads` meets
+  the version its first attempt wrote and answers
+  `transaction_conflict`. Avoid retrying across that deploy.
+- A client with `accounts` names its transfers under them (above).
+- `API_TOKEN` and clients without `keys` (or without `accounts`, for
+  transfers) share one namespace, as they share every key and account:
+  give each application's idempotency keys a prefix of its own (`shop:`
+  say) so they never collide.
 
 ### Key-value
 
@@ -120,7 +143,8 @@ most `limit` items (default 100, at most 1,000; a page also ends after
 about 1 MiB of values). When `next` is not null, ask again with
 `after=<next>&snapshot=<snapshot>` for the following page: every page
 then shows the same moment (for five minutes). `values=false` lists keys
-and versions only.
+and versions only. A `prefix` longer than a key may be, or an `after`
+that is not a valid key, answers 400.
 
 **Batch reads.** `POST /batch/get` with `{ "keys": [...] }` reads up to 100
 keys in one request, from any slots, asking each shard once, in parallel.
@@ -246,6 +270,8 @@ is therefore always zero.
 
 `POST /ledger/transfers` requires an `Idempotency-Key` header, which becomes
 the transfer id, and a JSON body `{ "fromAccount", "toAccount", "amount" }`.
+A client with account prefixes uses transfer ids under one of them
+(`shop:order-42`).
 Repeating a request with the same key returns the stored transfer with
 `Idempotent-Replayed: true` and moves no money. Reusing a key with different
 parameters is a 409. A transfer id is unique per account: the record of a
@@ -285,7 +311,12 @@ lowercase letters, digits and `-`, not `default` or `admin`, which name
 the deployment's own tokens; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
 `{ "name", "token", "scope" }`. `GET /admin/clients` lists
-names, creation times and scopes. Put [Cloudflare
+names, creation times and scopes. KV has no "create if absent": two
+creations of one name at the same moment from the same location answer
+one token and one `409 client_exists`, but two from different locations
+within KV's propagation delay (about a minute) can both answer 201, the
+later replacing the earlier's token. List the clients after creating one
+from two places at once. Put [Cloudflare
 Access](https://developers.cloudflare.com/cloudflare-one/applications/)
 in front of `/admin` if you can: then a leaked admin token alone is not
 enough.

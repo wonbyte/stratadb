@@ -2,9 +2,13 @@
 // handleBad... reaches a shard without a scope check, one named
 // handleGood... does not (unchecked is caught once, through
 // handleBadLedger; handleGoodKv checks before it hands it on).
+// And for ledger-account-scope: readAccount checks the ledger level but not
+// the account prefixes (caught); postTransfer checks both before
+// moveMoney reaches a shard (allowed). The examples without any check are
+// caught by both rules.
 
 import { callOwner } from "./router";
-import { requireKeys, requireLedger } from "./scope";
+import { requireAccounts, requireKeys, requireLedger } from "./scope";
 
 declare function dispatch(ctx: object, h: object): Response;
 declare function validateId(id: string): void;
@@ -16,6 +20,7 @@ async function readAccount(ctx: object, id: string) {
 }
 async function postTransfer(ctx: object) {
   requireLedger(ctx, "write");
+  requireAccounts(ctx, ["from"]);
   return moveMoney(ctx, "from");
 }
 async function moveMoney(ctx: object, from: string) {

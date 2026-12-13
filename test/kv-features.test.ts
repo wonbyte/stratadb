@@ -467,6 +467,19 @@ describe("prefix scans", () => {
     await missing.body?.cancel();
   });
 
+  it("refuses a prefix or a cursor longer than a key", async () => {
+    // Both went to the shard's SQL unchecked (found by a semguard rule).
+    const tag = `{${unique("long")}}`;
+    for (const query of [
+      `prefix=${encodeURIComponent(tag + "p".repeat(600))}`,
+      `prefix=${encodeURIComponent(tag)}&after=${encodeURIComponent(tag + "a".repeat(600))}`,
+    ]) {
+      const response = await call(`/kv?${query}`);
+      expect(response.status, query.slice(0, 40)).toBe(400);
+      await response.body?.cancel();
+    }
+  });
+
   it("computes the end of a prefix range for any text", () => {
     expect(prefixUpperBound("{a}:b")).toBe("{a}:c");
     expect(prefixUpperBound("a퟿")).toBe("a");

@@ -28,6 +28,18 @@
 //   ever made from a hold that was promised to (prepared for) the attempt
 //   that committed it.
 //
+// A shard may also be rewound (REWIND): a restored copy of it, as of an
+// earlier restore point, is promoted in its place (promotion.spock), while
+// the other shard and the coordinator went on. The copy then settles its
+// restored holds by asking the coordinator (resolve) or, once the
+// coordinator has forgotten the transfer, the other leg's ledger
+// (Shard.decideForgotten). What must hold then, at quiescence (no message
+// in flight, no hold, the record finished or purged), is that the transfer
+// is on both legs or on neither (`whole`), except where the copy was
+// restored to before it held anything of the transfer and the coordinator
+// then committed it: that leg is lost to the restore, and the runbook says
+// how to put it right.
+//
 // Abstracted away: amounts (every transfer moves 1), the balance cap,
 // several transfer ids (holds are per account and id, and ids do not
 // interact except through funds), the single-shard path (applyTransfer,
@@ -50,6 +62,15 @@ const TOTAL: Int;
 // Messages in flight beyond which a state is checked but not explored
 // further (small_net).
 const NET: Int;
+// Whether a shard may be rewound once (see the header).
+const REWIND: Bool;
+// The fixes for a rewound shard. A hold no coordinator remembers is
+// settled from the other leg's ledger (decideForgotten): committed if the
+// other leg's entry pairs with it, else aborted. A hold of an earlier
+// attempt that is exactly a leg of the current attempt's transfer takes
+// the current attempt's decision (resolve in coordinator.ts).
+const FORGOTTEN_LEDGER: Bool;
+const EARLIER_ATTEMPT: Bool;
 
 type Attempt = 1..=MAX_ATTEMPT;
 
@@ -123,6 +144,13 @@ struct Asking {
     about: Option<Attempt>,
 }
 
+// One account's shard as a restore point keeps it.
+struct Side {
+    balance: Balance,
+    entry: Option<Entry>,
+    hold: Option<Hold>,
+}
+
 struct State {
     balance: Map<Account, Balance>,
     entry: Map<Account, Option<Entry>>,
@@ -138,6 +166,13 @@ struct State {
     acks: Set<Account>,
     // Not in the code: the attempts that decided to commit.
     decided: Set<Attempt>,
+    // The restore point of each shard, if one was taken, and whether a
+    // shard was rewound to one.
+    saved: Map<Account, Option<Side>>,
+    rewound: Bool,
+    // Not in the code: the shards rewound to a point where they held
+    // nothing of the transfer.
+    missing: Set<Account>,
 }
 
 fn legs_of(from: Account, to: Account, n: Attempt) -> Set<Leg> {
@@ -185,6 +220,9 @@ impl State {
             votes: {x -> None for x: Account},
             acks: {},
             decided: {},
+            saved: {x -> None for x: Account},
+            rewound: false,
+            missing: {},
         }
     }
 
@@ -214,6 +252,9 @@ impl State {
     // begin: a new attempt, when there is no record or the last one aborted.
     action begin(self) -> State {
         require self.last < MAX_ATTEMPT;
+        // With a rewind, an id that committed is not sent again once its
+        // record is purged (a day later; see `rewound`).
+        require !(REWIND && self.decided.len() > 0 && self.rec == None);
         require match self.rec {
             None => true,
             Some(r) => r.phase == Aborted,
@@ -329,17 +370,38 @@ impl State {
         }
     }
 
-    // resolve: what the coordinator tells a shard about a hold.
+    // resolve: what the coordinator tells a shard about a hold, and the
+    // attempt it answered about. With no record, the shard decides from
+    // the other leg's ledger (decideForgotten), answering about the attempt
+    // that made that entry.
     fn resolve(self, l: Leg) -> (Decision, Option<Attempt>) {
         match self.rec {
-            None => (Abort, None),
+            None => if FORGOTTEN_LEDGER {
+                match self.entry[l.cp] {
+                    Some(e) => if e.cp == l.account && e.amount == -l.amount {
+                        (Commit, Some(e.by))
+                    } else {
+                        (Abort, None)
+                    },
+                    None => (Abort, None),
+                }
+            } else {
+                (Abort, None)
+            },
             Some(r) => {
-                let known = exists k in legs_of(r.from, r.to, r.attempt) {
+                let legs = legs_of(r.from, r.to, r.attempt);
+                let known = exists k in legs {
                     k.account == l.account
                     && same_leg(k.cp, k.amount, l)
                     && same_attempt(k.attempt, l.attempt)
                 };
-                if !known || r.phase == Aborting || r.phase == Aborted {
+                let earlier = EARLIER_ATTEMPT
+                && ATTEMPTS
+                && l.attempt < r.attempt
+                && exists k in legs {
+                    k.account == l.account && same_leg(k.cp, k.amount, l)
+                };
+                if r.phase == Aborting || r.phase == Aborted || !(known || earlier) {
                     (Abort, Some(r.attempt))
                 } else if r.phase == Preparing {
                     (Pending, Some(r.attempt))
@@ -347,6 +409,37 @@ impl State {
                     (Commit, Some(r.attempt))
                 }
             },
+        }
+    }
+
+    // A restore point of one shard is taken (its log is shipped).
+    action save(self, x: Account) -> State {
+        require REWIND && !self.rewound;
+        let side = Side { balance: self.balance[x], entry: self.entry[x], hold: self.hold[x] };
+        Self {
+            ..self,
+            saved: self.saved.update(x, Some(side)),
+        }
+    }
+
+    // A copy restored to that point is promoted in the shard's place: the
+    // shard is back where it was, with an in-doubt check due for any hold.
+    action rewind(self, x: Account) -> State {
+        require REWIND && !self.rewound;
+        require let Some(side) = self.saved[x];
+        Self {
+            ..self,
+            balance: self.balance.update(x, side.balance),
+            entry: self.entry.update(x, side.entry),
+            hold: self.hold.update(x, side.hold),
+            asking: self.asking.update(x, None),
+            rewound: true,
+            missing:
+                if side.hold == None && side.entry == None {
+                    self.missing | {x}
+                } else {
+                    self.missing
+                },
         }
     }
 
@@ -493,7 +586,10 @@ impl State {
             Prepare(l) => self.prepare_leg(l),
             Commit(l) => match self.commit_leg(l, l.attempt) {
                 Some(t) => t.reply(Acked(l, true)),
-                None => self,
+                // transfer_not_prepared: after a rewind the coordinator
+                // records the leg as lost and finishes (finish in
+                // coordinator.ts). Unreachable otherwise.
+                None => if self.rewound { self.reply(Acked(l, true)) } else { self },
             },
             Abort(l) => self.abort_leg(l).reply(Acked(l, false)),
         }
@@ -575,7 +671,7 @@ impl State {
             self.deliver(),
             self.lose(),
             self.crash(),
-            any x: Account { self.ask(x), self.apply(x) },
+            any x: Account { self.ask(x), self.apply(x), self.save(x), self.rewind(x) },
         }
     }
 
@@ -632,6 +728,46 @@ impl State {
         }
     }
 
+    // Nothing in flight, nothing held, the record finished or gone.
+    fn quiet(self) -> Bool {
+        self.net.len() == 0
+        && all x: Account {
+            self.hold[x] == None && self.asking[x] == None
+        }
+        && match self.rec {
+            Some(r) => r.phase == Committed || r.phase == Aborted,
+            None => true,
+        }
+    }
+
+    // At quiescence the transfer is on both legs or on neither, unless a
+    // leg was lost to a rewind to before it was held: the shard rewound to
+    // holding nothing of it lacks its entry.
+    fn whole(self) -> Bool {
+        let lost = exists x in self.missing {
+            self.entry[x] == None
+        };
+        self.quiet()
+        ==> (
+            lost
+            || all x: Account {
+                all y: Account {
+                    (self.entry[x] == None) == (self.entry[y] == None)
+                }
+            }
+        )
+    }
+
+    // Every entry comes from an attempt that decided to commit.
+    fn decided_only(self) -> Bool {
+        all x: Account {
+            match self.entry[x] {
+                Some(e) => e.by in self.decided,
+                None => true,
+            }
+        }
+    }
+
     fn promised_holds_only(self) -> Bool {
         all x: Account {
             match self.entry[x] {
@@ -653,6 +789,9 @@ model fixed {
     const FUNDS = {a -> 1, b -> 0};
     const TOTAL = 1;
     const NET = 3;
+    const REWIND = false;
+    const FORGOTTEN_LEDGER = true;
+    const EARLIER_ATTEMPT = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -704,4 +843,52 @@ model no_attempts_commits_stale_hold {
     const ATTEMPTS = false;
     invariants = [State::promised_holds_only];
     expect = invariant(State::promised_holds_only);
+}
+
+// A shard rewound by a promotion, at any point of two attempts: the holds
+// it restored are settled so that the transfer ends on both legs or on
+// neither (or with a leg lost to a restore from before it was held), and
+// every entry comes from an attempt that decided to commit. The rewound
+// shard's balance and entries go back, so money is not conserved across
+// the rewind itself; a hold restored from one attempt may be committed by
+// a later attempt's decision (or, forgotten, by the attempt of the other
+// leg's entry), so the legs' entries may name two attempts of the one
+// transfer, and that hold was promised to the later attempt only on the
+// shard as it was before the rewind.
+//
+// Left out (begin): the client sending a committed id again after the
+// coordinator purged its record. A new attempt then adopts the copy's
+// restored hold, and if that attempt is given up its abort drops the hold
+// of a transfer that committed: the deep audit lists it as unpaired.
+// That needs a promotion, a retry more than a day after the commit, and
+// the retry given up, at once.
+model rewound {
+    ..fixed;
+    const REWIND = true;
+    const NET = 2;
+    invariants = [
+        State::whole,
+        State::decided_only,
+        State::never_overdrawn,
+    ];
+}
+
+// Without decideForgotten: the copy aborts a hold whose transfer committed
+// and was forgotten, leaving the other leg alone.
+model rewound_forgotten_aborted {
+    ..rewound;
+    const FORGOTTEN_LEDGER = false;
+    invariants = [State::whole];
+    expect = invariant(State::whole);
+}
+
+// Before the fix: attempt 1 prepares the debit, the restore point is
+// taken, attempt 1 aborts, and attempt 2 of the same transfer commits on
+// both legs. The copy restored to the point holds attempt 1's debit; the
+// coordinator, still remembering attempt 2, tells it to abort.
+model rewound_earlier_attempt_aborted {
+    ..rewound;
+    const EARLIER_ATTEMPT = false;
+    invariants = [State::whole];
+    expect = invariant(State::whole);
 }
