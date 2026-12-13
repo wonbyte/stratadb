@@ -548,6 +548,34 @@ export function prefixUpperBound(prefix: string): string | null {
 }
 
 /**
+ * Compares two keys in the order SQLite stores them: by UTF-8 bytes, which
+ * is code point order. JavaScript's `<` compares UTF-16 code units and puts
+ * a key with a character above U+FFFF (a surrogate pair) before one with a
+ * character in U+E000..U+FFFF; SQLite puts it after. Any JavaScript
+ * comparison of keys against SQLite-ordered data must use this.
+ * @returns negative, zero or positive, like a sort comparator.
+ */
+export function compareKeys(a: string, b: string): number {
+  const length = Math.min(a.length, b.length);
+  for (let index = 0; index < length; index++) {
+    const x = a.charCodeAt(index);
+    const y = b.charCodeAt(index);
+    if (x !== y) {
+      return codeUnitRank(x) - codeUnitRank(y);
+    }
+  }
+  return a.length - b.length;
+}
+
+/** Moves surrogates (U+D800..U+DFFF) above U+E000..U+FFFF. */
+function codeUnitRank(unit: number): number {
+  if (unit >= 0xe000) {
+    return unit - 0x800;
+  }
+  return unit >= 0xd800 ? unit + 0x2000 : unit;
+}
+
+/**
  * The slot every key starting with `prefix` lives in: the prefix must
  * contain a whole hash tag, `{...}`, so that all such keys share it.
  * @throws DomainError `invalid_request` otherwise.
@@ -598,7 +626,9 @@ export function scanKeys(
   requireOwned(sql, slot);
   const upper = prefixUpperBound(scan.prefix);
   const from =
-    scan.after !== null && scan.after >= scan.prefix ? scan.after : null;
+    scan.after !== null && compareKeys(scan.after, scan.prefix) >= 0
+      ? scan.after
+      : null;
   if (options.waitForCommits && scan.snapshot === null) {
     const locked = sql
       .exec(

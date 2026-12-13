@@ -27,7 +27,7 @@
 
 import { DomainError } from "./errors";
 import { readJsonObject, type RequestContext } from "./http";
-import type { KvItem, KvScanPage } from "./kv";
+import { compareKeys, type KvItem, type KvScanPage } from "./kv";
 import {
   BINARY_TYPE,
   blobSize,
@@ -250,7 +250,9 @@ async function liveKeys(
       throw new Error("a prefix lives in one slot");
     }
     for (const item of page.items) {
-      if (upTo !== null && item.key > upTo) {
+      // In SQLite's order (UTF-8 bytes), which the pages come in; `>` on
+      // strings would stop early, or late, at characters above U+FFFF.
+      if (upTo !== null && compareKeys(item.key, upTo) > 0) {
         return keys;
       }
       keys.push(item.key);

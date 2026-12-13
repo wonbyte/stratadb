@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
+  or a shard compares them in JavaScript. A paged `/admin/restore-keys`
+  by prefix compared live keys with JavaScript's UTF-16 order, so with
+  keys holding characters above U+FFFF it could stop a page early and
+  leave live keys the copy lacks undeleted; a prefix scan whose `after`
+  lay beyond the prefix's range could start again from its first key.
+
 - A multi-slot key-value commit or abort that reaches a shard which no
   longer owns the part's slot (routed with an outdated map) answers
   `stale_map` and is rerouted to the owner. It answered
