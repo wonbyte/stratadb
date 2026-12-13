@@ -8,6 +8,7 @@
 import type { LedgerAccess } from "./clients";
 import { DomainError } from "./errors";
 import type { RequestContext } from "./http";
+import { MAX_ID_BYTES } from "./validation";
 
 const LEDGER_RANK: Readonly<Record<LedgerAccess, number>> = {
   none: 0,
@@ -84,4 +85,65 @@ export function requireAccounts(
       );
     }
   }
+}
+
+/**
+ * A transfer id is the idempotency key of a transfer, and transfer ids are
+ * one namespace for the whole deployment. A client with account prefixes
+ * names its transfers under one of them too, so that it can neither take
+ * an id another tenant will use (answering it `idempotency_conflict` or
+ * `transfer_in_progress`) nor learn, from such an answer, that another
+ * tenant used one.
+ * @throws DomainError `forbidden` when the id is outside them.
+ */
+export function requireTransferId(
+  ctx: RequestContext,
+  transferId: string,
+): void {
+  const prefixes = ctx.scope.accounts;
+  if (prefixes === null) {
+    return;
+  }
+  if (!prefixes.some((prefix) => transferId.startsWith(prefix))) {
+    throw new DomainError(
+      "forbidden",
+      "this token's transfer ids (Idempotency-Key) must start with one of its account prefixes",
+    );
+  }
+}
+
+/**
+ * The idempotency key a key-value write or transaction is stored under.
+ *
+ * Idempotency records are kept per slot, keyed by the key alone, so two
+ * clients writing keys of one slot would share them: one could answer the
+ * other `idempotency_conflict`, or learn that it used a key. A client with
+ * key prefixes, which may touch only its own keys, gets keys of its own:
+ * `@<client>:<key>`, or `@<client>.<SHA-256 of the key>` when that would
+ * be longer than an id may be. Client names have neither `:` nor `.`, so
+ * no two clients' keys meet. `API_TOKEN` and clients without key prefixes
+ * may write every key anyway and keep the key as sent.
+ *
+ * A retry that spans the deploy of this change (or a rollback of it) looks
+ * for the other form and does not find the first attempt's record.
+ */
+export async function storedIdempotencyKey(
+  ctx: RequestContext,
+  key: string,
+): Promise<string> {
+  if (ctx.scope.keys === null) {
+    return key;
+  }
+  const plain = `@${ctx.client}:${key}`;
+  if (plain.length <= MAX_ID_BYTES) {
+    return plain;
+  }
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)),
+  );
+  const encoded = btoa(String.fromCharCode(...digest))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+  return `@${ctx.client}.${encoded}`;
 }

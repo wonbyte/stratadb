@@ -17,7 +17,7 @@
  * see its own write.
  */
 
-import { requireKeys, requirePrefix } from "./scope";
+import { requireKeys, requirePrefix, storedIdempotencyKey } from "./scope";
 import { loadConfig } from "./config";
 import { DomainError } from "./errors";
 import {
@@ -295,13 +295,13 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
  * itself makes after a transient failure, so that one HTTP request is never
  * applied twice.
  */
-function writeIdempotencyKey(request: Request): string {
-  const supplied = request.headers.get(IDEMPOTENCY_KEY_HEADER);
+async function writeIdempotencyKey(ctx: RequestContext): Promise<string> {
+  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
   if (supplied === null) {
     return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
   }
   validateClientIdempotencyKey(supplied);
-  return supplied;
+  return storedIdempotencyKey(ctx, supplied);
 }
 
 /**
@@ -310,7 +310,7 @@ function writeIdempotencyKey(request: Request): string {
  */
 async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
-  const idempotencyKey = writeIdempotencyKey(ctx.request);
+  const idempotencyKey = await writeIdempotencyKey(ctx);
   const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
   const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
   // A value too large for a shard row goes to R2 first (large-values.ts),
@@ -457,7 +457,7 @@ async function deleteValue(
   key: string,
 ): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
-  const idempotencyKey = writeIdempotencyKey(ctx.request);
+  const idempotencyKey = await writeIdempotencyKey(ctx);
   const result = await callOwner(ctx.env, [key], (shard) =>
     shard.deleteValue(key, condition, idempotencyKey),
   );
