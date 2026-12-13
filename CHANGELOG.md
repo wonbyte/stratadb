@@ -10,6 +10,18 @@ changes.
 
 ### Unreleased
 
+- Security: a domain error is logged by its code (`errorCode`), never by
+  its reason (`errorMessage`): the reason is the text a client sees, and
+  names keys, transfer and transaction ids and account ids (`key ... is
+being written`, `transfer ... has a newer attempt in progress`). The
+  `request failed` line of a 500 no longer carries `reason` either (a
+  lost leg's reason names its accounts). Multi-slot key-value commits are
+  logged by `txnRef` (the first 16 hex digits of the SHA-256 of the
+  transaction id) instead of `txnId`, on the coordinator's and the
+  shards' lines. docs/runbook.md, "Logs". New semguard rule
+  `domain-errors-logged-by-code`; `no-logged-secrets` also catches a raw
+  `txnId`.
+
 - Development only: new semguard rules `header-reads-by-constant` (every
   `headers.get`/`has` names a literal or a constant), `env-never-whole`
   (`env`, a request and its context are never logged, serialized,
@@ -37,8 +49,8 @@ changes.
   transfer ids usually start with an account's id (the client's default
   is `<from>.<uuid>`), and account ids were logged on every two-phase
   commit. To follow a transfer, filter on
-  `printf %s "$ID" | sha256sum | cut -c1-16`, or on `requestId`. The
-  shards' lines still carry the raw `transferId`. docs/runbook.md, "Logs".
+  `printf %s "$ID" | sha256sum | cut -c1-16`, or on `requestId`; the
+  shards' lines name it the same way. docs/runbook.md, "Logs".
 
 - Behaviour change: a key-value key with a lone UTF-16 surrogate (half
   of a pair, which has no UTF-8) answers 400 `invalid_request` wherever a

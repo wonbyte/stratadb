@@ -50,6 +50,12 @@ src/env.ts:19 idempotency-header-validated
 src/env.ts:20 env-never-whole
 src/env.ts:20 idempotency-header-validated
 src/env.ts:21 env-never-whole
+src/errors-logged.ts:22 domain-errors-logged-by-code
+src/errors-logged.ts:24 domain-errors-logged-by-code
+src/errors-logged.ts:27 domain-errors-logged-by-code
+src/errors-logged.ts:34 domain-errors-logged-by-code
+src/errors-logged.ts:35 domain-errors-logged-by-code
+src/errors-logged.ts:36 domain-errors-logged-by-code
 src/errors.ts:27 errors-carry-no-internals
 src/errors.ts:29 errors-carry-no-internals
 src/errors.ts:34 errors-carry-no-internals
@@ -97,6 +103,8 @@ src/logging.ts:58 no-logged-secrets
 src/logging.ts:59 no-logged-secrets
 src/logging.ts:60 no-logged-secrets
 src/logging.ts:61 no-logged-secrets
+src/logging.ts:73 no-logged-secrets
+src/logging.ts:74 no-logged-secrets
 src/orphan-sweep.ts:6 r2-writers
 src/orphan-sweep.ts:9 r2-writers
 src/outbound.ts:15 no-cors-headers

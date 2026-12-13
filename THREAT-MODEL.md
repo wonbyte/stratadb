@@ -329,8 +329,11 @@ and the docs site do not ship in the Worker.
   starts with an account's id) are logged by the Coordinator and the Shard only as `logRef` (`src/log.ts`: the first 16 hex
   digits of their SHA-256, which an operator can compute from an id; account ids are guessable, so this keeps
   them out of the logs' text, not secret from someone with a candidate id); checked by the same rule (no
-  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). Remaining: multi-slot
-  key-value commits log their `txnId` (the client's `Idempotency-Key`). The environment (every binding and token), a
+  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). So is a multi-slot
+  key-value commit's `txnId` (the client's `Idempotency-Key`), as `txnRef`. A domain error's reason, the
+  text a client sees, can name a key, an account or an id: errors are logged by `errorFields`
+  (`src/log.ts`), which logs a `DomainError` by its code alone; checked by semguard
+  `domain-errors-logged-by-code` (no log line reads a `.message` or `.reason`). The environment (every binding and token), a
   request (its `Authorization` header) and a request's context are never handled whole: checked by semguard
   `env-never-whole` (none is logged, serialized, enumerated with `Object.*` or spread).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.

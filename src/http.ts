@@ -170,13 +170,11 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
   const retryAfter = { "retry-after": String(RETRY_AFTER_SECONDS) };
   if (error instanceof DomainError) {
     // A client's mistake is its own to see; a 500 is ours, and logged (a
-    // 503 is an expected "try again", counted in the metrics instead).
+    // 503 is an expected "try again", counted in the metrics instead), by
+    // its code: the reason names what the client named (a transfer's
+    // account ids, a transaction id), which no log line carries.
     if (STATUS_BY_CODE[error.code] === 500) {
-      log("error", "request failed", {
-        requestId,
-        code: error.code,
-        reason: error.message,
-      });
+      log("error", "request failed", { requestId, ...errorFields(error) });
     }
     return errorResponse(
       error.code,

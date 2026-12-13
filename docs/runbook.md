@@ -113,22 +113,26 @@ stratadb`). Useful fields:
 | `level`                                  | `info`, `warn`, `error`. Start with `warn` and above |
 | `message`                                | what happened: `request`, `transfer decided`, ...    |
 | `requestId`                              | one HTTP request, across Worker and Durable Objects  |
-| `transferRef`                            | one transfer, on the coordinator's lines (below)     |
-| `transferId`                             | one transfer, on the shards' lines                   |
+| `transferRef`                            | one transfer, on the coordinator's and shards' lines |
+| `txnRef`                                 | one multi-slot key-value commit (below)              |
+| `errorName`, `errorCode`, `errorMessage` | what failed; a domain error has a code, no message   |
 | `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line    |
 | `route`, `status`, `durationMs`, `cache` | on the `request` line                                |
 | `shard`                                  | which shard logged the line                          |
 
 To follow a request: filter on `requestId` (it is in every response as
 `x-request-id`). To follow a transfer: filter on `requestId`, or on its
-id: the coordinator's lines name it by `transferRef`, the first 16 hex
-digits of the SHA-256 of the transfer id (the `Idempotency-Key` the
-client sent), because a transfer id usually starts with an account's id;
-compute it with `printf %s "$TRANSFER_ID" | sha256sum | cut -c1-16`. The
-shards' lines still carry the raw `transferId`. A lost leg's accounts
-(`lostLegs`) are logged the same way. A multi-slot key-value commit is
-followed on `txnId`. Paths are deliberately not logged, because they
-contain keys and account ids.
+id: the coordinator's and the shards' lines name it by `transferRef`,
+the first 16 hex digits of the SHA-256 of the transfer id (the
+`Idempotency-Key` the client sent), because a transfer id usually starts
+with an account's id; compute it with
+`printf %s "$TRANSFER_ID" | sha256sum | cut -c1-16`. A lost leg's
+accounts (`lostLegs`) are logged the same way. A multi-slot key-value
+commit is followed on `txnRef`, computed the same way from its
+`Idempotency-Key`. Paths are deliberately not logged, because they
+contain keys and account ids; nor is a domain error's reason (the text
+a client sees, which can name a key or an id): an error is logged by
+its `errorCode`.
 
 Messages worth alerting on:
 
@@ -138,7 +142,7 @@ Messages worth alerting on:
 | `rebalance step failed`                              | a slot move is retrying                                           |
 | `slot move aborted without its target`               | an abort gave up on an unreachable target; is that shard gone?    |
 | `transfer recovery attempt failed`                   | a coordinator cannot reach a shard                                |
-| `transaction recovery attempt failed`                | the same, for a multi-slot key-value commit (`txnId`)             |
+| `transaction recovery attempt failed`                | the same, for a multi-slot key-value commit (`txnRef`)            |
 | `backup to R2 failed`                                | log shipping or a snapshot failed                                 |
 | `backup backlog: change records are not reaching R2` | over 10,000 unshipped records; the shard's storage is filling     |
 | `in-doubt resolution failed`                         | a shard could not settle its holds                                |

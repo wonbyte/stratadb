@@ -69,3 +69,10 @@ export function goodAccountIds(
     lostLegs: logRefs(lost.map((leg) => leg.accountId)),
   });
 }
+export function badTxnIds(part: { txnId: string }, txnId: string) {
+  log("info", "transaction part prepared", { txnId: part.txnId });
+  log("warn", "transaction recovery attempt failed", { txnId });
+}
+export function goodTxnIds(part: { txnId: string }) {
+  log("info", "transaction part prepared", { txnRef: logRef(part.txnId) });
+}

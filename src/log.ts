@@ -4,6 +4,8 @@
  * searching free text.
  */
 
+import { DomainError } from "./errors";
+
 /** Severity of a log line. */
 export type LogLevel = "info" | "warn" | "error";
 
@@ -35,8 +37,16 @@ export function log(
  * Reduces an unknown thrown value to loggable fields. The stack is logged
  * (server side only) because it is the fastest way to find a bug; it is
  * never sent to clients.
+ *
+ * A {@link DomainError} is logged by its code alone: its message is the
+ * reason told to the client, and names what the client named (a key, a
+ * transfer or transaction id), which no log line may carry [G1]. Its
+ * stack, which repeats the message, is left out with it.
  */
 export function errorFields(error: unknown): LogFields {
+  if (error instanceof DomainError) {
+    return { errorName: error.name, errorCode: error.code };
+  }
   if (error instanceof Error) {
     return {
       errorName: error.name,
