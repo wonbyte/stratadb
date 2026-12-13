@@ -642,14 +642,13 @@ export class KvApi {
     value: string | Uint8Array | ArrayBuffer,
     options: PutOptions = {},
   ): Promise<PutResult> {
-    const path = keyPath(key);
     if (typeof value === "string") {
       // Sent as UTF-8, where a lone surrogate would become U+FFFD.
       wellFormed(value, "value");
     }
     const response = await this.client.send({
       method: "PUT",
-      path,
+      path: keyPath(key),
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
         "if-match":
