@@ -113,9 +113,21 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
   [I17]. Restores are exact; promotions never reuse a version [I18-I20].
 - The orphan sweep deletes nothing itself [I16].
 - The client percent-encodes keys and ids into paths, and retries a write
-  only with the same idempotency key [I12, I13].
-- No path, key, prefix, cursor, token or client address is logged [G1];
-  no CORS headers [G2]; no outbound network requests from `src/` [G3].
+  only with the same idempotency key [I12, I13]. It reads an answer's body
+  only in `readBody`, under the attempt's time limit, so a body that breaks
+  off or stalls is a `StrataError` (`network`/`timeout`, outcome unknown),
+  never a raw `TypeError` (semguard `client-bodies-typed`).
+- No path, key, prefix, cursor, token or client address is logged, and
+  account and transfer ids only as `logRef(id)` (`src/log.ts`) [G1];
+  `env`, a request and its context are never logged, serialized or spread
+  whole; no CORS headers [G2]; no outbound network requests from `src/`
+  [G3].
+- Headers are read by a literal or a constant name, never one built at run
+  time (semguard `header-reads-by-constant`). The data routes reach the
+  Durable Objects only through `callOwner` / `callSharedOwner` and
+  `coordinatorFor`, never a namespace of their own
+  (`data-routes-reach-objects-via-router`).
+- Keys are well-formed Unicode: `validateKey` refuses a lone surrogate.
 
 And in the code:
 
@@ -141,7 +153,9 @@ And in the code:
   (semguard `clock-orders-nothing`, which marks it).
 - Keys, prefixes and cursors are ordered with `compareKeys`
   (`src/kv.ts`), as SQLite orders them, never with `<` on strings, which
-  orders UTF-16 code units (semguard `keys-compared-in-sqlite-order`).
+  orders UTF-16 code units, nor `.sort()` without a comparator or
+  `localeCompare`; a sort of ASCII names carries an exception (semguard
+  `keys-compared-in-sqlite-order`).
 - A key-value or transaction `Idempotency-Key` reaches a shard only
   through `storedIdempotencyKey` (`src/scope.ts`), which gives key-scoped
   clients keys of their own; clients may not send keys starting with

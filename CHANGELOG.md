@@ -10,6 +10,27 @@ changes.
 
 ### Unreleased
 
+- Development only: new semguard rules `header-reads-by-constant` (every
+  `headers.get`/`has` names a literal or a constant), `env-never-whole`
+  (`env`, a request and its context are never logged, serialized,
+  enumerated or spread), `data-routes-reach-objects-via-router` (the data
+  routes name no Durable Object namespace) and `client-bodies-typed` (the
+  client reads a body only in `readBody`). Rules closed against ways
+  around them found in review, each now a caught fixture example:
+  `idempotency-keys-client-scoped` and `idempotency-header-validated`
+  (an alias of the header's name, a name built at run time),
+  `transfer-id-scoped` (a stub's `transfer`/`run` called directly),
+  `keys-compared-in-sqlite-order` (`String(key)`, comparator-less
+  `.sort()`, `localeCompare`), `server-timing-api-token-only` (a test that
+  only contains the comparison), `no-outbound-requests` (`Reflect.*` on
+  `globalThis`, computed members of it) and `no-logged-secrets` (account
+  and transfer ids only through `logRef`).
+
+- Docs site: mermaid is loaded with subresource integrity (an import map
+  of the SHA-384 of every file it can load), links with a scheme other
+  than http(s) or mailto render as `#`, and raw HTML in the Markdown keeps
+  only a short list of tags and attributes.
+
 - Security: the coordinator's log lines name a transfer by `transferRef`
   (the first 16 hex digits of the SHA-256 of its id) instead of
   `transferId`, and a lost leg's accounts (`lostLegs`) the same way:
