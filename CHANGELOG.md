@@ -10,6 +10,55 @@ changes.
 
 ### Unreleased
 
+- Development only: new semguard rule `sql-text-from-constants` (the SQL
+  text of every `sql.exec` is built from the code's own constants and
+  table specs; values go as bound parameters). Rules closed against ways
+  around them found in review, each now a caught fixture example:
+  `client-bodies-typed` (a body iterated with `for await`, piped, or read
+  through `Response.prototype.text.call`), `data-routes-reach-objects-via-router`
+  (every data route module, not four named ones; stubs taken only in the
+  modules that own the objects or run operator flows; `env[name]`),
+  `env-never-whole` (an alias, a literal holding `env`, `structuredClone`,
+  `Reflect.ownKeys`, `Object.getOwnPropertyNames`) and
+  `header-reads-by-constant` (an UPPER_CASE parameter or `let` is no
+  constant).
+
+- Docs site: raw HTML in the Markdown is read tag by tag, and every `<`
+  that does not start a whole allowed tag is escaped. An unterminated tag
+  at the end of an HTML block (`<div` then `onmouseover="..."` on the
+  next line, then a blank line) passed through before, and the browser
+  finished it with the next block's markup, handler included. Every page
+  now also carries a Content-Security-Policy that runs only its own
+  inline scripts (by hash) and mermaid from jsDelivr; a browser without
+  import map integrity loads mermaid's files unchecked.
+  `scripts/build-docs.mjs` checks its sanitiser on known attacks before
+  it builds.
+
+- Fix: during a slot move whose source runs older code than the target
+  (a rollback in the middle of a move), a changed row from the source,
+  which lacks the newer trailing columns, no longer resets them on a row
+  the target already holds (a hold's `adopted_from`, the attempt an
+  adopted hold goes back to on an abort): it updates only the columns it
+  has.
+
+- Behaviour change: a value with a lone UTF-16 surrogate in
+  `/transactions/commit` (`"x\ud800y"` in the JSON) answers 400
+  `invalid_request`. It was stored as other bytes than it named and read
+  back changed. A listing prefix with one (`/admin/restore-keys`) is
+  refused the same way.
+
+- Security: a domain error is logged by its code (`errorCode`), never by
+  its reason (`errorMessage`): the reason is the text a client sees, and
+  names keys, transfer and transaction ids and account ids (`key ... is
+being written`, `transfer ... has a newer attempt in progress`). The
+  `request failed` line of a 500 no longer carries `reason` either (a
+  lost leg's reason names its accounts). Multi-slot key-value commits are
+  logged by `txnRef` (the first 16 hex digits of the SHA-256 of the
+  transaction id) instead of `txnId`, on the coordinator's and the
+  shards' lines. docs/runbook.md, "Logs". New semguard rule
+  `domain-errors-logged-by-code`; `no-logged-secrets` also catches a raw
+  `txnId`.
+
 - Development only: new semguard rules `header-reads-by-constant` (every
   `headers.get`/`has` names a literal or a constant), `env-never-whole`
   (`env`, a request and its context are never logged, serialized,
@@ -37,8 +86,8 @@ changes.
   transfer ids usually start with an account's id (the client's default
   is `<from>.<uuid>`), and account ids were logged on every two-phase
   commit. To follow a transfer, filter on
-  `printf %s "$ID" | sha256sum | cut -c1-16`, or on `requestId`. The
-  shards' lines still carry the raw `transferId`. docs/runbook.md, "Logs".
+  `printf %s "$ID" | sha256sum | cut -c1-16`, or on `requestId`; the
+  shards' lines name it the same way. docs/runbook.md, "Logs".
 
 - Behaviour change: a key-value key with a lone UTF-16 surrogate (half
   of a pair, which has no UTF-8) answers 400 `invalid_request` wherever a
@@ -622,6 +671,13 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- A lone UTF-16 surrogate in a `kv.list` prefix or `after`, a string
+  value of `kv.put`, or a key or value of `transactions.read` /
+  `transactions.commit` throws a `StrataError` (status 0,
+  `invalid_request`) before anything is sent: a query string or body
+  would have carried U+FFFD in its place, listing another prefix or
+  storing another value.
 
 - An answer whose body breaks off after its status (a dropped
   connection) is a `StrataError` with code `network` (or `timeout`), the

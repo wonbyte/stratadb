@@ -48,3 +48,20 @@ export async function badBodies(response: Response) {
   const bytes = new Uint8Array(await response.arrayBuffer());
   return [text, parsed, bytes];
 }
+// Ways around a method call (found in review): a body iterated or piped,
+// a body method called through call/apply.
+export async function badBodyStreams(response: Response) {
+  for await (const chunk of response.body!) {
+    void chunk;
+  }
+  const piped = response.body!.pipeThrough(new TextDecoderStream());
+  const text = await Response.prototype.text.call(response);
+  const fetched = await fetch("https://example.invalid/");
+  const stream = fetched.body;
+  return [piped, text, stream];
+}
+export async function goodBodyCancel(response: Response) {
+  await response.body?.cancel();
+  const answer = { body: new Uint8Array(0) };
+  return answer.body;
+}

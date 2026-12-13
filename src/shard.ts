@@ -2173,7 +2173,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         }),
       );
       log("info", "in-doubt transaction part resolved", {
-        txnId: part.txnId,
+        txnRef: logRef(part.txnId),
         slot: part.slot,
         shard: this.ctx.id.name,
         decision,
@@ -2181,7 +2181,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       });
     } catch (error) {
       log("warn", "in-doubt inquiry failed", {
-        txnId: part.txnId,
+        txnRef: logRef(part.txnId),
         ...errorFields(error),
       });
     }
@@ -2341,7 +2341,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): void {
     log("info", `transaction part ${phase}`, {
       requestId,
-      txnId: part.txnId,
+      txnRef: logRef(part.txnId),
       slot: part.slot,
       attempt: part.attempt,
       shard: this.ctx.id.name,

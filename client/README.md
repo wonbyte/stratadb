@@ -19,7 +19,8 @@ the ledger, with retries that never apply a write twice.
   `timeout`), an answer whose body broke off or stalled (its status, code
   `network` or `timeout`), a success whose body is not JSON (code
   `bad_response`) and a request the client could not build, such as a
-  header value with a newline or a key with a lone UTF-16 surrogate
+  header value with a newline or a key, prefix or string value with a
+  lone UTF-16 surrogate
   (status 0, code `invalid_request`, never sent).
 - **Cancellable.** Every key-value, transaction and ledger call takes a
   `signal`.

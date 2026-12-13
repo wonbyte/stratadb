@@ -4,6 +4,8 @@
  * searching free text.
  */
 
+import { DomainError } from "./errors";
+
 /** Severity of a log line. */
 export type LogLevel = "info" | "warn" | "error";
 
@@ -35,8 +37,16 @@ export function log(
  * Reduces an unknown thrown value to loggable fields. The stack is logged
  * (server side only) because it is the fastest way to find a bug; it is
  * never sent to clients.
+ *
+ * A {@link DomainError} is logged by its code alone: its message is the
+ * reason told to the client, and names what the client named (a key, a
+ * transfer or transaction id), which no log line may carry [G1]. Its
+ * stack, which repeats the message, is left out with it.
  */
 export function errorFields(error: unknown): LogFields {
+  if (error instanceof DomainError) {
+    return { errorName: error.name, errorCode: error.code };
+  }
   if (error instanceof Error) {
     return {
       errorName: error.name,
@@ -95,40 +105,69 @@ function sha256(message: Uint8Array): string {
   const view = new DataView(padded.buffer);
   view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));
   view.setUint32(padded.length - 4, (length * 8) >>> 0);
-  const h = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-    0x1f83d9ab, 0x5be0cd19,
-  ]);
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  // Uint32Array stores each word modulo 2^32.
   const w = new Uint32Array(64);
-  const word = (array: Uint32Array, i: number): number => array[i] ?? 0;
-  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
   for (let block = 0; block < blocks; block++) {
     for (let i = 0; i < 16; i++) {
       w[i] = view.getUint32(block * 64 + i * 4);
     }
     for (let i = 16; i < 64; i++) {
-      const x = word(w, i - 15);
-      const y = word(w, i - 2);
-      const s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
-      const s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
-      w[i] = word(w, i - 16) + s0 + word(w, i - 7) + s1;
+      const x = w[i - 15] ?? 0;
+      const y = w[i - 2] ?? 0;
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 =
+        ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[i] = (w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1;
     }
-    const v = Uint32Array.from(h);
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let hh = h7;
     for (let i = 0; i < 64; i++) {
-      const [a, b, c, d, e, f, g, hh] = [0, 1, 2, 3, 4, 5, 6, 7].map((j) =>
-        word(v, j),
-      ) as [number, number, number, number, number, number, number, number];
-      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const s1 =
+        ((e >>> 6) | (e << 26)) ^
+        ((e >>> 11) | (e << 21)) ^
+        ((e >>> 25) | (e << 7));
       const choice = (e & f) ^ (~e & g);
-      const t1 = hh + s1 + choice + word(SHA256_K, i) + word(w, i);
-      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const t1 = (hh + s1 + choice + (SHA256_K[i] ?? 0) + (w[i] ?? 0)) | 0;
+      const s0 =
+        ((a >>> 2) | (a << 30)) ^
+        ((a >>> 13) | (a << 19)) ^
+        ((a >>> 22) | (a << 10));
       const majority = (a & b) ^ (a & c) ^ (b & c);
-      // Uint32Array stores each modulo 2^32.
-      v.set([t1 + s0 + majority, a, b, c, d + t1, e, f, g]);
+      hh = g;
+      g = f;
+      f = e;
+      e = (d + t1) | 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + s0 + majority) | 0;
     }
-    for (let j = 0; j < 8; j++) {
-      h[j] = word(h, j) + word(v, j);
-    }
+    h0 = (h0 + a) | 0;
+    h1 = (h1 + b) | 0;
+    h2 = (h2 + c) | 0;
+    h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0;
+    h5 = (h5 + f) | 0;
+    h6 = (h6 + g) | 0;
+    h7 = (h7 + hh) | 0;
   }
-  return [...h].map((word) => word.toString(16).padStart(8, "0")).join("");
+  let hex = "";
+  for (const word of [h0, h1, h2, h3, h4, h5, h6, h7]) {
+    hex += (word >>> 0).toString(16).padStart(8, "0");
+  }
+  return hex;
 }

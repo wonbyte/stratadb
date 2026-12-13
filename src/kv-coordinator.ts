@@ -37,7 +37,7 @@
 import { DomainError, type Failure, type Result } from "./errors";
 import type { KvRead, KvWrite } from "./kv";
 import type { KvPartRef, KvPrepareOutcome } from "./kv-txn";
-import { errorFields, log } from "./log";
+import { errorFields, log, logRef } from "./log";
 import type { Migration } from "./migrations";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "./retry";
 import { callOwner } from "./router";
@@ -284,7 +284,7 @@ export class KvTxnEngine {
     } catch (error) {
       log("warn", "transaction left to the recovery alarm", {
         requestId,
-        txnId: request.txnId,
+        txnRef: logRef(request.txnId),
         ...errorFields(error),
       });
       return {
@@ -506,7 +506,7 @@ export class KvTxnEngine {
     } catch (error) {
       const attempts = this.noteFailedRecovery(txnId);
       log("warn", "transaction recovery attempt failed", {
-        txnId,
+        txnRef: logRef(txnId),
         requestId: row.request_id,
         attempts,
         ...errorFields(error),
@@ -627,7 +627,7 @@ export class KvTxnEngine {
     );
     if (rowsWritten > 0) {
       log("info", "transaction decided", {
-        txnId: record.txnId,
+        txnRef: logRef(record.txnId),
         requestId: record.requestId,
         decision: state,
         failure: failure?.code,
@@ -690,7 +690,7 @@ export class KvTxnEngine {
           };
     if (gone.length > 0) {
       log("warn", "transaction finished without parts to commit", {
-        txnId: record.txnId,
+        txnRef: logRef(record.txnId),
         requestId: record.requestId,
         slots: gone,
       });
@@ -709,7 +709,7 @@ export class KvTxnEngine {
       record.attempt,
     );
     log("info", "transaction finished", {
-      txnId: record.txnId,
+      txnRef: logRef(record.txnId),
       requestId: record.requestId,
       state: terminal,
     });
@@ -811,7 +811,9 @@ export class KvTxnEngine {
   private require(txnId: string): KvTxnRecord {
     const record = this.read(txnId);
     if (record === null) {
-      throw new Error(`no transaction ${txnId} is recorded here`);
+      throw new Error(
+        `no transaction ${logRef(txnId)} (logRef) is recorded here`,
+      );
     }
     return record;
   }

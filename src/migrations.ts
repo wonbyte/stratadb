@@ -82,6 +82,7 @@ export function runMigrations(
     }
     storage.transactionSync(() => {
       for (const statement of migration.statements) {
+        // semguard: -sql-text-from-constants -- a migration's statements are module constants
         sql.exec(statement);
       }
       sql.exec(

@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/digest";
-import { logRef, logRefs } from "../src/log";
+import { DomainError } from "../src/errors";
+import { toErrorResponse } from "../src/http";
+import { errorFields, logRef, logRefs } from "../src/log";
 
 describe("logRef", () => {
   it("is the first 16 hex digits of the SHA-256 of the id", async () => {
@@ -23,5 +25,78 @@ describe("logRef", () => {
     // FIPS 180-4's own example.
     expect(logRef("abc")).toBe("ba7816bf8f01cfea");
     expect(logRefs(["a", "abc"])).toEqual([logRef("a"), logRef("abc")]);
+  });
+
+  it("matches crypto.subtle on random ids of every length up to 300", async () => {
+    // A fixed seed, so a failure repeats.
+    let seed = 0x2545f491;
+    const next = (): number => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return seed >>> 0;
+    };
+    for (let length = 0; length <= 300; length++) {
+      let id = "";
+      for (let i = 0; i < length; i++) {
+        // Mostly ASCII, some of two, three and four UTF-8 bytes.
+        const pick = next() % 8;
+        const point =
+          pick < 5
+            ? 0x20 + (next() % 0x5f)
+            : pick === 5
+              ? 0x80 + (next() % 0x700)
+              : pick === 6
+                ? 0x800 + (next() % 0xd000)
+                : 0x10000 + (next() % 0xfffff);
+        id += String.fromCodePoint(point);
+      }
+      expect(logRef(id), `length ${length}`).toBe(
+        (await sha256Hex(id)).slice(0, 16),
+      );
+    }
+  });
+});
+
+describe("errorFields", () => {
+  it("logs a domain error by its code, never its client-facing message", () => {
+    const key = "users/alice@example.com";
+    const fields = errorFields(
+      new DomainError("key_locked", `key ${key} is being written`),
+    );
+    expect(fields).toEqual({
+      errorName: "DomainError",
+      errorCode: "key_locked",
+    });
+    expect(JSON.stringify(fields)).not.toContain(key);
+  });
+
+  it("keeps the message and stack of any other error", () => {
+    const fields = errorFields(new TypeError("boom"));
+    expect(fields["errorName"]).toBe("TypeError");
+    expect(fields["errorMessage"]).toBe("boom");
+    expect(String(fields["errorStack"])).toContain("boom");
+    expect(errorFields("plain")).toEqual({ errorMessage: "plain" });
+  });
+});
+
+describe("toErrorResponse", () => {
+  it("logs a 500 domain error without its reason", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const reason = "committed, but the leg on acct-secret-7 was lost";
+      const response = toErrorResponse(
+        new DomainError("transfer_not_prepared", reason),
+        "req-1",
+      );
+      expect(response.status).toBe(500);
+      const lines = spy.mock.calls.map((call) => String(call[0]));
+      expect(lines.some((line) => line.includes("transfer_not_prepared"))).toBe(
+        true,
+      );
+      expect(lines.join("\n")).not.toContain("acct-secret-7");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

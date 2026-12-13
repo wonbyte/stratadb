@@ -210,6 +210,13 @@ It is served on its `workers.dev` address; change its `name` first if
 you like, and add a `routes` entry with `"custom_domain": true` for a host
 of your own.
 
+Its pages keep only a short list of whole HTML tags from the Markdown,
+and each carries a Content-Security-Policy that runs only the site's own
+inline scripts (by hash) and mermaid from jsDelivr. Mermaid's files are
+pinned by subresource integrity in an import map; a browser that does not
+support import map integrity loads them unchecked (still only from
+jsDelivr).
+
 ### Rules
 
 - Always deploy with `wrangler deploy`. The configuration

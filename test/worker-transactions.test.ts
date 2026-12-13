@@ -230,6 +230,20 @@ describe("POST /transactions/read and /transactions/commit", () => {
     }
   });
 
+  it("refuses a value with a lone surrogate, which would read back changed", async () => {
+    const key = `${tag()}:v`;
+    const response = await callJson(
+      "POST",
+      "/transactions/commit",
+      { reads: [], writes: [{ key, value: "x\ud800y" }] },
+      { "idempotency-key": unique("ik") },
+    );
+    expect(response.status).toBe(400);
+    expect((await response.json<ErrorBody>()).error).toBe("invalid_request");
+    const view = await readKeys([key]);
+    expect(view.items[0]?.version).toBeNull();
+  });
+
   it("commits several keys atomically and reads them back at one snapshot", async () => {
     const t = tag();
     const response = await commit({

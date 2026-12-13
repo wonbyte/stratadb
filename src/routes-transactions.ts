@@ -38,10 +38,9 @@ import type { KvTxnOutcome, KvTxnPart } from "./kv-coordinator";
 import { slotOf } from "./partition";
 import { callOwner } from "./router";
 import { withRetry } from "./retry";
-import { validateKey } from "./validation";
+import { validateKey, validateValue } from "./validation";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import { itemJson, ttlMsOf } from "./routes-kv";
-import { MAX_VALUE_BYTES } from "./validation";
 
 /**
  * Largest commit body accepted, in bytes: room for the maximum number of
@@ -185,12 +184,9 @@ async function parseCommit(ctx: RequestContext): Promise<KvCommit> {
   );
   const writes = parsed.map(({ write }) => write);
   for (const write of writes) {
-    // Cheap early check; the shard enforces the exact byte limit.
-    if (write.value !== null && write.value.length > MAX_VALUE_BYTES) {
-      throw new DomainError(
-        "payload_too_large",
-        `value exceeds ${MAX_VALUE_BYTES} bytes`,
-      );
+    // Checked before any coordinator call; the shard checks again.
+    if (write.value !== null) {
+      validateValue(write.value);
     }
   }
   return {

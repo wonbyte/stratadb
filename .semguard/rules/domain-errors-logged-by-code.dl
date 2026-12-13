@@ -1,0 +1,56 @@
+% A domain error is logged by its code, never by its reason.
+%
+% A `DomainError`'s message is the reason told to the client
+% (src/errors.ts), and it names what the client named: a key, a transfer
+% or transaction id, an account (`key ${key} is being written`). No log
+% line may carry those (THREAT-MODEL.md, G1). So a function that builds
+% log fields from an error (one that returns an object with an
+% `errorMessage` field, as `errorFields` in src/log.ts does) tests
+% `<it> instanceof DomainError` on a line before every such field, and
+% logs a domain error's code there instead; and no log line (`log`, or
+% `console.*`) reads a `.message` or `.reason` member, or has a `reason`
+% field that is not a string literal: an error goes to the log through
+% `errorFields`. CONTRIBUTING.md, "Security rules".
+
+log_call(Call, File, Line) :-
+  ts:expr(Call, _, call, log, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(Call, 0, Callee),
+  ts:names(Callee, "src/log.ts#log").
+log_call(Call, File, Line) :-
+  ts:expr(Call, _, call, Method, File, Line),
+  matchesRegex(Method, "^(log|info|warn|error|debug)$"),
+  startsWith(File, "src/"),
+  ts:operand(Call, 0, Member),
+  ts:operand(Member, 0, Target),
+  ts:expr(Target, _, name, console, _, _).
+
+inside_node(Call, Id) :- log_call(Call, _, _), ts:argument(Call, _, A), ts:expr_node(A, Id).
+inside_node(Call, Id) :- inside_node(Call, P), ts:parent(Id, P).
+inside(Call, X) :- inside_node(Call, Id), ts:expr_node(X, Id).
+
+found(File, Line, Member) :-
+  log_call(Call, File, Line), inside(Call, X),
+  ts:expr(X, _, member, Member, _, _),
+  matchesRegex(Member, "^(message|reason)$").
+found(File, Line, "reason") :-
+  log_call(Call, File, Line), inside(Call, Obj),
+  ts:property(Obj, "reason", V),
+  !ts:expr(V, _, string, _, _, _).
+
+% A log-field builder, and where it tests for a domain error.
+error_message_field(F, File, Line) :-
+  ts:property(Obj, "errorMessage", _),
+  ts:expr(Obj, F, object, _, File, Line),
+  startsWith(File, "src/").
+domain_test(F, Line) :-
+  ts:expr(E, F, binary, instanceof, _, Line),
+  ts:operand(E, 1, C),
+  ts:expr(C, _, name, "DomainError", _, _).
+tested_before(F, Line) :-
+  error_message_field(F, _, Line), domain_test(F, At), At < Line.
+found(File, Line, "errorMessage") :-
+  error_message_field(F, File, Line),
+  !tested_before(F, Line).
+
+found(File, Line, What)
