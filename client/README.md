@@ -105,7 +105,7 @@ await db.transactions.commit({
 await db.ledger.openAccount("bank", "system");
 await db.ledger.openAccount("alice");
 // Pass your own id (an order id, say): a retry from anywhere then moves the money once.
-// Without one the id is `<from>.<uuid>`. A token with account prefixes must
+// Without one the id is `<from>.<uuid>` (`from` cut to 91 characters). A token with account prefixes must
 // use ids under them (`shop:order-1001` for a token limited to `shop:`).
 await db.ledger.transfer({
   from: "bank",

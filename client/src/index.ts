@@ -326,10 +326,10 @@ export interface TransferRequest {
   /** Positive, in minor units. */
   readonly amount: number;
   /**
-   * The transfer id. Defaults to `<from>.<fresh UUID>` (a bare UUID when
-   * `from` is too long for that), so that it starts with the debited
-   * account's id: a token with account prefixes may only use transfer ids
-   * under them. Pass your own (an order id, say, under such a prefix) so
+   * The transfer id. Defaults to `<from>.<fresh UUID>` (with `from` cut
+   * to its first 91 characters when longer, to fit 128), so that it
+   * starts with the debited account's id: a token with account prefixes
+   * may only use transfer ids under them. Pass your own (an order id, say, under such a prefix) so
    * that a retry from a later process cannot move money twice.
    */
   readonly id?: string;
@@ -985,11 +985,16 @@ export class LedgerApi {
 /** Longest transfer id the server accepts. */
 const MAX_TRANSFER_ID_LENGTH = 128;
 
-/** `<from>.<uuid>`, or a bare UUID when that would be too long. */
+/**
+ * `<from>.<uuid>`, with `from` cut short when that would be too long: a
+ * token with account prefixes needs the id to start with one, so the id
+ * keeps as much of the debited account's id as fits (a UUID is 36
+ * characters, so 91 of it). Account ids are ASCII.
+ */
 function defaultTransferId(request: TransferRequest): string {
   const uuid = crypto.randomUUID();
-  const scoped = `${request.from}.${uuid}`;
-  return scoped.length <= MAX_TRANSFER_ID_LENGTH ? scoped : uuid;
+  const room = MAX_TRANSFER_ID_LENGTH - uuid.length - 1;
+  return `${request.from.slice(0, room)}.${uuid}`;
 }
 
 /**

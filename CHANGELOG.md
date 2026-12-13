@@ -444,9 +444,10 @@ structured logs, tracing and metrics. See the git history for details.
   100th, and one slot's keys could be read at two); a slot with more than
   100 keys reports its earliest snapshot. After one request fails, the
   others are cancelled and no more are sent; that first error is thrown.
-- `ledger.transfer` without an `id` uses `<from>.<uuid>` (a bare UUID
-  when `from` is too long), which a token with account prefixes may use;
-  a bare UUID would be refused.
+- `ledger.transfer` without an `id` uses `<from>.<uuid>`, which a token
+  with account prefixes may use; a bare UUID would be refused. A `from`
+  longer than 91 characters is cut to its first 91, so the id still fits
+  128 characters and still starts with the account's prefix.
 
 - `outcomeUnknown` no longer misreports writes that may have been
   applied: it is true for `transfer_in_progress`, `overloaded`,

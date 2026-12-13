@@ -415,6 +415,19 @@ describe("client: more", () => {
     await operator.ledger.transfer({ from: bank, to: from, amount: 10 });
     const sent = await tenant.ledger.transfer({ from, to, amount: 3 });
     expect(sent.transferId.startsWith(`${from}.`)).toBe(true);
+    // An account id too long for `<from>.<uuid>` keeps as much of itself
+    // as fits, which still starts with the prefix; a bare UUID, which it
+    // fell back to, was refused 403 (found in review).
+    const long = `tenant:${unique("long")}`.padEnd(128, "x");
+    await tenant.ledger.openAccount(long);
+    await operator.ledger.transfer({ from: bank, to: long, amount: 5 });
+    const fromLong = await tenant.ledger.transfer({
+      from: long,
+      to,
+      amount: 2,
+    });
+    expect(fromLong.transferId).toHaveLength(128);
+    expect(fromLong.transferId.startsWith(`${long.slice(0, 91)}.`)).toBe(true);
   });
 
   it("passes a signal through transactions and the ledger", async () => {
