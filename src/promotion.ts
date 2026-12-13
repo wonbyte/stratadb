@@ -16,10 +16,15 @@
  * writable on two shards, the same rule a slot move follows (slots.ts).
  *
  * A copy cannot be discarded while a promotion names it. Should one be
- * gone all the same before it took over (the first copy refuses step 2 and
- * is no longer a restored copy), the Directory abandons the promotion:
- * each old shard serves its fenced slots again (unfenceSlots), with every
- * row still there, and the map never changes.
+ * gone all the same before any copy took over (no longer a restored copy,
+ * or restored again from another source or point than the plan says), the
+ * Directory abandons the promotion: each old shard serves its fenced
+ * slots again (unfenceSlots), with every row still there, and the map
+ * never changes. Every copy is checked before the first takes over. The
+ * old shard remembers the abandoned promotion's id and refuses a fence of
+ * it that arrives later; a copy takes over only for the promotion the
+ * Directory has in progress for it, and only as the restore it was
+ * planned from.
  *
  * Why the commit sequences jump. A key's version is the slot's commit
  * sequence at the time of the write, and a version must never name two
@@ -53,6 +58,67 @@ export const PROMOTION_MIGRATION_STATEMENTS: readonly string[] = [
      promoted_at INTEGER NOT NULL
    )`,
 ];
+
+/**
+ * The promotions this shard, as an old shard, saw abandoned. A fence of an
+ * abandoned promotion that arrives after its unfence (delayed in the
+ * network, or sent by a run of the Directory that read the promotion
+ * before it was abandoned) would fence the slots again with nothing left
+ * to unfence them; it is refused instead, as slot moves refuse a fenced
+ * move id (slot-moves.ts). Not logged or backed up, like `promotions`.
+ */
+export const PROMOTION_TOMBSTONE_MIGRATION_STATEMENTS: readonly string[] = [
+  `CREATE TABLE abandoned_promotions (
+     promotion_id TEXT PRIMARY KEY,
+     abandoned_at INTEGER NOT NULL
+   )`,
+];
+
+/**
+ * How long an abandoned promotion's id is remembered: far longer than any
+ * message of it can be delayed.
+ */
+export const ABANDONED_PROMOTION_RETENTION_MS = 30 * 24 * 3_600_000;
+
+/** Records that `promotionId` was abandoned, and forgets very old ones. */
+export function recordAbandoned(
+  sql: SqlStorage,
+  promotionId: string,
+  now: number,
+): void {
+  sql.exec(
+    "DELETE FROM abandoned_promotions WHERE abandoned_at < ?",
+    now - ABANDONED_PROMOTION_RETENTION_MS,
+  );
+  sql.exec(
+    `INSERT INTO abandoned_promotions (promotion_id, abandoned_at)
+     VALUES (?, ?) ON CONFLICT DO NOTHING`,
+    promotionId,
+    now,
+  );
+}
+
+/**
+ * @throws DomainError `promotion_refused` when `promotionId` was abandoned
+ *   here: a late fence of it must change nothing.
+ */
+export function requireNotAbandoned(
+  sql: SqlStorage,
+  promotionId: string,
+): void {
+  const found = sql
+    .exec(
+      "SELECT 1 FROM abandoned_promotions WHERE promotion_id = ?",
+      promotionId,
+    )
+    .toArray().length;
+  if (found > 0) {
+    throw new DomainError(
+      "promotion_refused",
+      `promotion ${promotionId} was abandoned; its fence is refused`,
+    );
+  }
+}
 
 function conflict(slot: number, action: string, record: SlotRecord | null) {
   return new DomainError(
@@ -152,6 +218,31 @@ export interface PromotionPlan {
   readonly sequences: SlotSequences;
   /** The map version that hands the slots to the copy. */
   readonly mapVersion: number;
+  /**
+   * The restore the plan was made from: the copy refuses unless it is
+   * still that restore (it may have been discarded and restored again,
+   * from another source or point, since). Absent from a plan made before
+   * this check existed.
+   */
+  readonly restoredFrom?: string;
+  readonly restoredLsn?: number;
+}
+
+/**
+ * Whether a restored copy is the restore a plan was made from. A plan
+ * without the facts (made before they were recorded) matches any.
+ */
+export function matchesPlan(
+  state: { restoredFrom: string | null; restoredLsn: number | null },
+  plan: { restoredFrom?: string; restoredLsn?: number },
+): boolean {
+  return (
+    state.restoredFrom !== null &&
+    state.restoredLsn !== null &&
+    (plan.restoredFrom === undefined ||
+      plan.restoredFrom === state.restoredFrom) &&
+    (plan.restoredLsn === undefined || plan.restoredLsn === state.restoredLsn)
+  );
 }
 
 /**

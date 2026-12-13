@@ -589,8 +589,11 @@ What to know before promoting:
   alarm also carries it on by itself. `GET /admin/shard-map` shows a
   promotion in progress under `promotion`. The copy cannot be discarded
   while it is in progress (400). Should the copy be gone anyway before it
-  took over, the promotion is abandoned (409 `promotion_refused`) and the
-  source serves its slots again.
+  took over, or restored again from another point, the promotion is
+  abandoned (409 `promotion_refused`) and the source serves its slots
+  again. For a cluster promotion every copy is checked before the first
+  takes over; a copy lost after that leaves the promotion waiting (logged
+  as `promotion stuck`) until that copy is restored again as planned.
 
 ### Putting back a few keys
 

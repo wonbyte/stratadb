@@ -204,8 +204,13 @@ and the docs site do not ship in the Worker.
     `specs/cluster-restore.spock`.
   - I20 Promoting a restored copy never issues a version twice for different values (the copy's commit
     sequences jump past what the fenced source reported in the fence's transaction) and never leaves two
-    shards owning a slot (the source is fenced first). Enforced: `src/promotion.ts`, `Shard.fenceForPromotion`,
-    `promoteCopy`, `src/directory.ts` (`advancePromotion`); modelled in `specs/promotion.spock`.
+    shards owning a slot (the source is fenced first). Once no promotion is stored, every slot is owned by the
+    shard the map names, whatever order late or repeated fence, unfence and promote calls arrive in: fences
+    carry the promotion id and a source refuses one it saw abandoned, the Directory runs one step at a time
+    and re-reads the promotion after every call, and a copy takes over only for the promotion in progress for
+    it and only as the restore it was planned from. Enforced: `src/promotion.ts`, `Shard.fenceForPromotion`,
+    `unfenceAfterPromotion`, `promoteCopy`, `src/directory.ts` (`advancePromotion`, `checkCopies`); modelled
+    in `specs/promotion.spock`.
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
 
 ### S6 TypeScript client

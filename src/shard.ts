@@ -137,8 +137,12 @@ import { slotOf } from "./partition";
 import {
   adoptSlots,
   fenceSlots,
+  matchesPlan,
   PROMOTION_MIGRATION_STATEMENTS,
+  PROMOTION_TOMBSTONE_MIGRATION_STATEMENTS,
   purgeFencedSlot,
+  recordAbandoned,
+  requireNotAbandoned,
   slotSequences,
   trimCopy,
   unfenceSlots,
@@ -321,6 +325,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "fences of slot moves",
     statements: SLOT_MOVE_FENCE_MIGRATION_STATEMENTS,
   },
+  {
+    version: 19,
+    name: "abandoned promotions",
+    statements: PROMOTION_TOMBSTONE_MIGRATION_STATEMENTS,
+  },
 ];
 
 /**
@@ -448,6 +457,11 @@ export type WriteCondition =
   | { readonly kind: "any" }
   | { readonly kind: "absent" }
   | { readonly kind: "version"; readonly version: number };
+
+/** A promotion step this copy refuses. */
+function refuse(reason: string): Result<void> {
+  return { ok: false, error: { code: "promotion_refused", reason } };
+}
 
 /** A SQLite-backed shard. See the module comment for its concurrency rules. */
 export class Shard extends DurableObject<Cloudflare.Env> {
@@ -1157,14 +1171,21 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /**
    * Old shard: stop serving `slots`, keeping their rows, and report every
    * slot's commit sequence as it stands once nothing more can be written.
+   * Refused (`promotion_refused`) for a promotion this shard saw abandoned
+   * (see promotion.ts abandoned_promotions); a caller that names none (one
+   * deployed before the id was sent) is not checked.
    */
   fenceForPromotion(
     slots: readonly number[],
     mapVersion: number,
     heirs: readonly string[] = [],
+    promotionId?: string,
   ): Result<Record<number, number>> {
     return capture(() =>
       this.write(() => {
+        if (promotionId !== undefined) {
+          requireNotAbandoned(this.sql, promotionId);
+        }
         for (const slot of slots) {
           requireNoParts(this.sql, slot);
         }
@@ -1241,15 +1262,21 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /**
    * Old shard, when a promotion is abandoned before any copy took over:
    * serve the slots it fenced again (see promotion.ts unfenceSlots), and
-   * forget the copies as heirs of its large values.
+   * forget the copies as heirs of its large values. Remembers the
+   * promotion as abandoned, so that a fence of it arriving later is
+   * refused instead of fencing the slots again for good.
    */
   unfenceAfterPromotion(
     slots: readonly number[],
     mapVersion: number,
     copies: readonly string[],
+    promotionId?: string,
   ): Result<void> {
     return capture(() =>
       this.write(() => {
+        if (promotionId !== undefined) {
+          recordAbandoned(this.sql, promotionId, Date.now());
+        }
         unfenceSlots(this.sql, slots, mapVersion);
         for (const copy of copies) {
           this.sql.exec("DELETE FROM blob_heirs WHERE shard = ?", copy);
@@ -1263,6 +1290,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return capture(() => this.write(() => purgeFencedSlot(this.sql, slot)));
   }
 
+  /** Whether this shard took over in the promotion `promotionId`. */
+  hasPromotion(promotionId: string): boolean {
+    return (
+      this.sql
+        .exec("SELECT 1 FROM promotions WHERE promotion_id = ?", promotionId)
+        .toArray().length > 0
+    );
+  }
+
   /**
    * Restored copy: take over `plan.slots` and become a live shard. From
    * here on it logs its changes and backs up to R2 under its own name, so
@@ -1271,28 +1307,51 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * settling the holds it restored, by asking their coordinators.
    */
   async promoteCopy(plan: PromotionPlan): Promise<Result<void>> {
-    const done = this.sql
-      .exec("SELECT 1 FROM promotions WHERE promotion_id = ?", plan.promotionId)
-      .toArray().length;
-    if (done === 0) {
+    const isDone = (): boolean => this.hasPromotion(plan.promotionId);
+    const refusal = (): Result<void> | null => {
       const state = readBackupState(this.sql);
       if (state.restoredFrom === null || state.restoredLsn === null) {
-        return {
-          ok: false,
-          error: {
-            code: "promotion_refused",
-            reason: `shard ${this.shardName()} is not a finished restored copy`,
-          },
-        };
+        return refuse(
+          `shard ${this.shardName()} is not a finished restored copy`,
+        );
       }
       if (this.restoring) {
-        return {
-          ok: false,
-          error: {
-            code: "promotion_refused",
-            reason: `shard ${this.shardName()} is being restored`,
-          },
-        };
+        return refuse(`shard ${this.shardName()} is being restored`);
+      }
+      if (!matchesPlan(state, plan)) {
+        // Discarded and restored again since the plan was made: not the
+        // copy the operator checked and asked to promote.
+        return refuse(
+          `shard ${this.shardName()} is no longer the restored copy the promotion was planned for`,
+        );
+      }
+      return null;
+    };
+    if (!isDone()) {
+      const early = refusal();
+      if (early !== null) {
+        return early;
+      }
+      // Only for the promotion the Directory has in progress for this
+      // copy: a late call of an abandoned one (delayed, or from a run
+      // that read the promotion before it was abandoned) must not take
+      // over a copy that was restored again meanwhile.
+      const current = await withRetry(() =>
+        this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
+          this.shardName(),
+        ),
+      );
+      if (current !== plan.promotionId) {
+        return refuse(
+          `promotion ${plan.promotionId} is not the one in progress for shard ${this.shardName()}`,
+        );
+      }
+    }
+    // Re-read: the await let other calls in.
+    if (!isDone()) {
+      const late = refusal();
+      if (late !== null) {
+        return late;
       }
       const adopted = capture(() =>
         this.ctx.storage.transactionSync(() => {

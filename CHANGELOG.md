@@ -10,6 +10,17 @@ changes.
 
 ### Unreleased
 
+- Promotion: a late fence of an abandoned promotion (a delayed retry, or a
+  second Directory run that read it before it was abandoned) no longer
+  fences the old shard's slots again for good. Fences and unfences carry
+  the promotion id, the old shard remembers an abandoned id and refuses
+  its fence, the Directory runs one promotion step at a time and re-reads
+  the promotion after every call before acting. A copy takes over only
+  for the promotion in progress for it and only if it is still the
+  restore the plan was made from (source and point); before any copy
+  takes over every copy is checked, so a cluster promotion whose later
+  copy is gone is abandoned instead of stuck.
+
 - A promoted copy no longer aborts a hold of an earlier, aborted attempt
   of a transfer that the client then sent again and that committed: the
   coordinator answers such a hold (the same leg, an older attempt) with
