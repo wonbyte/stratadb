@@ -269,6 +269,24 @@ export function prepareKvPart(
         part.txnId,
         part.slot,
       );
+      // The same writes (the fingerprint covers each key, value and
+      // time-to-live), but an expiry is absolute: the earlier attempt's
+      // was counted from its own request, this one's from now. Without
+      // this, the adopted part would apply the earlier, sooner expiry
+      // while the transaction's other parts apply this attempt's. (Given
+      // back by an abort, the part keeps this one's: a little later than
+      // its own attempt asked.)
+      for (const write of part.writes) {
+        sql.exec(
+          `UPDATE kv_locks SET value = ?, expires_at = ?
+           WHERE key = ? AND txn_id = ? AND slot = ? AND mode = 'write'`,
+          write.value,
+          write.expiresAt ?? null,
+          write.key,
+          part.txnId,
+          part.slot,
+        );
+      }
       return "prepared";
     }
     // Left by an earlier attempt of another transaction under the same

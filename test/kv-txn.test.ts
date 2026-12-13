@@ -438,6 +438,58 @@ describe("commit records that expire part by part", () => {
   });
 });
 
+describe("an adopted part", () => {
+  it("takes the adopting attempt's expiry, counted from its own request", async () => {
+    const shard = await freshShard();
+    const key = unique("{adopt-ttl}k");
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      const sql = state.storage.sql;
+      const t0 = 1_000_000_000_000;
+      const ttl = 60_000;
+      const part = (attempt: number, requestedAt: number) => ({
+        txnId: "adopt-ttl",
+        attempt,
+        slot: slotOf(key),
+        reads: [],
+        writes: [{ key, value: "v", expiresAt: requestedAt + ttl }],
+        fingerprint: "fp-adopt-ttl",
+      });
+      const run = <T>(apply: () => T): T =>
+        state.storage.transactionSync(apply);
+      run(() => prepareKvPart(sql, part(1, t0), t0, t0));
+      // Attempt 1 was aborted, its abort not delivered here yet; the
+      // client sent the transaction again an hour later.
+      const later = t0 + 3_600_000;
+      expect(run(() => prepareKvPart(sql, part(2, later), later, later))).toBe(
+        "prepared",
+      );
+      expect(
+        sql
+          .exec<{ expires_at: number | null }>(
+            "SELECT expires_at FROM kv_locks WHERE txn_id = 'adopt-ttl'",
+          )
+          .one().expires_at,
+      ).toBe(later + ttl);
+      run(() =>
+        commitKvPart(
+          sql,
+          { txnId: "adopt-ttl", attempt: 2, slot: slotOf(key) },
+          later,
+        ),
+      );
+      // The key expires when this attempt's time-to-live says.
+      expect(
+        sql
+          .exec<{ expires_at: number | null }>(
+            "SELECT expires_at FROM kv_versions WHERE key = ?",
+            key,
+          )
+          .one().expires_at,
+      ).toBe(later + ttl);
+    });
+  });
+});
+
 describe("a promoted copy's prepared parts", () => {
   /** Runs `owner`'s in-doubt check now. */
   async function settleParts(owner: DurableObjectStub<Shard>): Promise<void> {

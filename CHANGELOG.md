@@ -222,6 +222,12 @@ client_exists`. Not always: two creations, even from one location, can
   without a rowid (coordinator migration 7), one b-tree instead of two;
   the runbook gives its size.
 
+- Fix: a multi-slot transaction sent again, whose new attempt adopted a
+  part an earlier attempt had prepared (its abort not yet delivered),
+  applied that part's writes with the earlier attempt's expiry, counted
+  from the earlier request, while its other parts used the new one's. The
+  adopted part's writes now take the new attempt's values and expiry.
+
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`
   by prefix compared live keys with JavaScript's UTF-16 order, so with
