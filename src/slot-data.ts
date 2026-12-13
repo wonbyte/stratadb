@@ -81,17 +81,35 @@ export interface HoldRecord {
   readonly adoptedFrom?: number | null;
 }
 
+/** A tombstone of a lost transfer leg in transit (see holds.ts). */
+export interface LostLegRecord {
+  readonly accountId: string;
+  readonly transferId: string;
+  readonly attempt: number;
+  readonly expiresAt: number;
+}
+
 /**
  * Where an export stands. Tables are exported one after another (`phase`);
  * within a table, rows after (`key`, `version`) in primary-key order.
  */
 export interface SlotCursor {
   readonly phase:
-    "meta" | "kv" | "accounts" | "entries" | "holds" | "commits" | "delta";
+    | "meta"
+    | "kv"
+    | "accounts"
+    | "entries"
+    | "holds"
+    | "commits"
+    | "lost_legs"
+    | "delta";
   /** For `delta`: the table of the last changed row sent. */
   readonly key: string;
   readonly version: number;
-  /** For `delta`: the primary key (JSON) of the last changed row sent. */
+  /**
+   * For `delta`: the primary key (JSON) of the last changed row sent. For
+   * `lost_legs`: the transfer id of the last tombstone sent.
+   */
   readonly pk?: string;
 }
 
@@ -102,6 +120,8 @@ export interface SlotPage {
   readonly entries: readonly EntryRecord[];
   readonly holds: readonly HoldRecord[];
   readonly commits: readonly KvCommitRecord[];
+  /** Absent from a source that predates tombstones of lost legs. */
+  readonly lostLegs?: readonly LostLegRecord[];
   /** Changed-row images, on pages of the frozen pass only. */
   readonly changes?: readonly RowChange[];
   /**
@@ -380,11 +400,66 @@ function exportCommits(
       peers: row.peers,
     }));
   const last = commits.at(-1);
+  // Most slots have no lost legs: they then end here, without a page more.
   const next: SlotCursor | null =
     commits.length < EXPORT_PAGE_ROWS || last === undefined
-      ? null
+      ? hasLostLegs(sql, slot)
+        ? { phase: "lost_legs", key: "", version: 0 }
+        : null
       : { phase: "commits", key: last.idempotencyKey, version: 0 };
   return { ...EMPTY_PAGE, commits, next };
+}
+
+function hasLostLegs(sql: SqlStorage, slot: number): boolean {
+  return (
+    sql.exec("SELECT 1 FROM lost_legs WHERE slot = ? LIMIT 1", slot).toArray()
+      .length > 0
+  );
+}
+
+/**
+ * Tombstones of lost legs travel with their slot, like holds: a late
+ * prepare must be refused on the slot's new owner too (see holds.ts).
+ * Paged by (account, transfer id): the cursor's `key` and `pk`.
+ */
+function exportLostLegs(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const lostLegs = sql
+    .exec<{
+      account_id: string;
+      transfer_id: string;
+      attempt: number;
+      expires_at: number;
+    }>(
+      `SELECT account_id, transfer_id, attempt, expires_at FROM lost_legs
+       WHERE slot = ? AND (account_id, transfer_id) > (?, ?)
+       ORDER BY account_id, transfer_id LIMIT ?`,
+      slot,
+      cursor.key,
+      cursor.pk ?? "",
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray()
+    .map((row): LostLegRecord => ({
+      accountId: row.account_id,
+      transferId: row.transfer_id,
+      attempt: row.attempt,
+      expiresAt: row.expires_at,
+    }));
+  const last = lostLegs.at(-1);
+  const next: SlotCursor | null =
+    lostLegs.length < EXPORT_PAGE_ROWS || last === undefined
+      ? null
+      : {
+          phase: "lost_legs",
+          key: last.accountId,
+          version: 0,
+          pk: last.transferId,
+        };
+  return { ...EMPTY_PAGE, lostLegs, next };
 }
 
 /** Reads one page of one table. */
@@ -406,6 +481,8 @@ function exportPhase(
       return exportHolds(sql, slot, cursor);
     case "commits":
       return exportCommits(sql, slot, cursor);
+    case "lost_legs":
+      return exportLostLegs(sql, slot, cursor);
     case "delta":
       // Reached only through exportDeltaPage, which checks the slot state.
       throw new Error("the frozen pass is read with exportDeltaPage");
@@ -418,7 +495,8 @@ function hasRows(page: SlotPage): boolean {
     page.accounts.length > 0 ||
     page.entries.length > 0 ||
     page.holds.length > 0 ||
-    page.commits.length > 0
+    page.commits.length > 0 ||
+    (page.lostLegs?.length ?? 0) > 0
   );
 }
 
@@ -567,6 +645,18 @@ export function importSlotPage(
       row.adoptedFrom ?? null,
     );
   }
+  for (const row of page.lostLegs ?? []) {
+    sql.exec(
+      `INSERT OR REPLACE INTO lost_legs
+         (account_id, transfer_id, slot, attempt, expires_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      row.accountId,
+      row.transferId,
+      slot,
+      row.attempt,
+      row.expiresAt,
+    );
+  }
 }
 
 /**
@@ -580,6 +670,7 @@ export function purgeSlot(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM kv_commits WHERE slot = ?", slot);
   sql.exec("DELETE FROM entries WHERE slot = ?", slot);
   sql.exec("DELETE FROM holds WHERE slot = ?", slot);
+  sql.exec("DELETE FROM lost_legs WHERE slot = ?", slot);
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_locks WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_parts WHERE slot = ?", slot);

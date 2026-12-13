@@ -143,6 +143,28 @@ export const KV_COMMITTED_MIGRATION: Migration["statements"] = [
 ];
 
 /**
+ * kv_committed again, WITHOUT ROWID: one b-tree keyed by the transaction
+ * id instead of a rowid table plus an index of its primary key. A row is
+ * small (an id, a fingerprint, a few slots); there is one per committed
+ * multi-slot transaction of the last KV_COMMITTED_RETENTION_MS on this
+ * coordinator. Same name and columns, so older code reads it as before.
+ */
+export const KV_COMMITTED_WITHOUT_ROWID_MIGRATION: Migration["statements"] = [
+  `CREATE TABLE kv_committed_lean (
+     txn_id TEXT PRIMARY KEY,
+     attempt INTEGER NOT NULL,
+     fingerprint TEXT NOT NULL,
+     slots TEXT NOT NULL,
+     forget_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `INSERT INTO kv_committed_lean (txn_id, attempt, fingerprint, slots, forget_at)
+   SELECT txn_id, attempt, fingerprint, slots, forget_at FROM kv_committed`,
+  "DROP TABLE kv_committed",
+  "ALTER TABLE kv_committed_lean RENAME TO kv_committed",
+  "CREATE INDEX kv_committed_by_forget ON kv_committed (forget_at)",
+];
+
+/**
  * How long a committed transaction is remembered after its record is
  * purged: as long as a shard's backups are kept (backup.ts
  * BACKUP_RETENTION_MS), so a promoted copy restored to any point it can be
@@ -715,6 +737,19 @@ export class KvTxnEngine {
       );
     }
     return record.recoveryAttempts;
+  }
+
+  /**
+   * When the next tombstone (kv_committed) is to be forgotten, or null.
+   * The alarm is set for it too, so that a coordinator with no
+   * transaction left still forgets them.
+   */
+  nextForget(): number | null {
+    return this.sql
+      .exec<{
+        next: number | null;
+      }>("SELECT MIN(forget_at) AS next FROM kv_committed")
+      .one().next;
   }
 
   /** Deletes tombstones past their time (kv_committed), a batch at most. */

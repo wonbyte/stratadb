@@ -296,9 +296,11 @@ describe("cluster-wide consistent restore", () => {
     const left = uniqueOnShard("left", "shard-0");
     const right = uniqueOnShard("right", "shard-1");
     const txnId = "kv-ahead";
+    // An attempt's number is the time it began (coordinator.ts nextAttempt).
+    const attempt = Date.now();
     const part = (key: string, peers: number[]) => ({
       txnId,
-      attempt: 1,
+      attempt,
       slot: slotOfKey(key),
       reads: [],
       writes: [{ key, value: `${key}-v` }],
@@ -310,7 +312,7 @@ describe("cluster-wide consistent restore", () => {
     valueOf(await shardStub("shard-1").prepareKvPart(rightPart, "t"));
     valueOf(
       await shardStub("shard-1").commitKvPart(
-        { txnId, attempt: 1, slot: rightPart.slot },
+        { txnId, attempt, slot: rightPart.slot },
         "t",
       ),
     );
@@ -319,7 +321,7 @@ describe("cluster-wide consistent restore", () => {
     valueOf(await shardStub("shard-0").prepareKvPart(leftPart, "t"));
     valueOf(
       await shardStub("shard-0").commitKvPart(
-        { txnId, attempt: 1, slot: leftPart.slot },
+        { txnId, attempt, slot: leftPart.slot },
         "t",
       ),
     );

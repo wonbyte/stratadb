@@ -198,6 +198,29 @@ client_exists`. Not always: two creations, even from one location, can
   the same transfer again once its coordinator forgot it, not with a
   reversing transfer under a new id.
 
+- Fix: a leg the coordinator recorded as lost could still be applied by
+  a late copy of its attempt's prepare (which made a fresh hold) followed
+  by a late copy of the commit, so `lost_accounts` named a leg that was in
+  the ledger and the runbook's repair would have moved the money twice. A
+  commit that finds its leg neither held nor applied now leaves a
+  tombstone of the attempt (shard migration 22, table `lost_legs`: logged,
+  backed up, restored and moved with its slot, deleted after a week), and
+  a prepare of that attempt or an earlier one is refused
+  (`transfer_in_progress`). The transfer sent again, a later attempt, is
+  not refused. `specs/transfer.spock` checks that a leg recorded lost is
+  not in the ledger, with three messages in flight. Code older than this
+  release cannot restore a backup that holds such a tombstone
+  (`backup_incomplete`): after a rollback, restore such a shard with this
+  release or a later one.
+
+- Fix: a slot move between a shard on older code and one on newer code,
+  during a deploy, stalled: the target refused every changed row whose
+  column count was not exactly its own (shard migration 20 added a column
+  to `holds`). A row from older code, with fewer columns, is now accepted,
+  the missing columns getting their defaults. The other way cannot be
+  fixed in the older code: the runbook says not to rebalance during a
+  deploy.
+
 - Fix: a promoted copy holding a prepared part of a multi-slot
   transaction aborted it when the part was of an earlier attempt of the
   same transaction that then committed, or when the coordinator had
@@ -223,6 +246,37 @@ client_exists`. Not always: two creations, even from one location, can
   rolling deploy) is logged as
   `promotion waits for shards not yet upgraded`; the runbook says not to
   deploy or roll back while a promotion is in progress.
+
+- Fix: a retry of the Directory's `endPromotion` that landed on a copy
+  after the abandonment was called off (`reopenPromotion`) recorded the
+  promotion as ended there again, and that copy refused to take over for
+  good. Each abandonment of a promotion is now a numbered round
+  (Directory migration 10); the copy remembers the round it reopened
+  (shard migration 23) and ignores an end of that round or an earlier
+  one, and a shard that is no restored copy (one discarded) records no
+  end at all. `specs/promotion.spock` models the late end.
+
+- Fix: a coordinator with no transaction left never forgot the records
+  of committed multi-slot transactions it keeps for a month after their
+  purge (`kv_committed`): only another transaction's alarm swept them.
+  Its alarm is now set for the next one to expire. The table is rebuilt
+  without a rowid (coordinator migration 7), one b-tree instead of two;
+  the runbook gives its size.
+
+- Fix: a multi-slot transaction sent again, whose new attempt adopted a
+  part an earlier attempt had prepared (its abort not yet delivered),
+  applied that part's writes with the earlier attempt's expiry, counted
+  from the earlier request, while its other parts used the new one's. The
+  adopted part's writes now take the new attempt's values and expiry.
+
+- Fix: a prepare of a multi-slot transaction's part that arrived more
+  than a day late, after that attempt committed and its commit record in
+  the slot expired, made a fresh part, which the in-doubt check (told the
+  attempt committed, which the coordinator remembers for a month) applied
+  a second time over later writes. A shard now refuses
+  (`transaction_conflict`) a prepare of an attempt that began more than a
+  day ago: an attempt's number is when it began, and it prepares for
+  minutes at most. `specs/kv-commit-expiry.spock` models late prepares.
 
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`

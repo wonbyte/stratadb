@@ -414,6 +414,16 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE promotion ADD COLUMN abandoning INTEGER NOT NULL DEFAULT 0",
     ],
   },
+  {
+    version: 10,
+    name: "rounds of abandoning a promotion",
+    statements: [
+      // Raised each time abandoning goes from 0 to 1. The copies' ends and
+      // reopens carry it, so a late end of a round that was called off is
+      // ignored (see abandonPromotion).
+      "ALTER TABLE promotion ADD COLUMN abandon_round INTEGER NOT NULL DEFAULT 0",
+    ],
+  },
 ];
 
 type MapRow = {
@@ -1637,15 +1647,23 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * instead.
    */
   private async abandonPromotion(promotion: Promotion): Promise<void> {
+    // A new round, unless a run stopped part way through this one. The
+    // ends and reopens carry it: endPromotion is retried, and a retry
+    // whose first attempt also landed may arrive after the reopen below;
+    // the copy ignores an end of a round no later than one it reopened.
     this.sql.exec(
-      `UPDATE promotion SET abandoning = 1
+      `UPDATE promotion
+       SET abandon_round = abandon_round + 1 - abandoning, abandoning = 1
        WHERE promotion_id = ? AND state = 'activating'`,
       promotion.id,
     );
+    const round = this.abandonRound(promotion.id);
     let tookOver = false;
     for (const copy of promotion.copies) {
       const took = await this.promotionStep(promotion, "endPromotion", () =>
-        withRetry(() => this.shard(copy.shard).endPromotion(promotion.id)),
+        withRetry(() =>
+          this.shard(copy.shard).endPromotion(promotion.id, round),
+        ),
       );
       if (!this.isCurrent(promotion, "activating")) {
         return;
@@ -1660,7 +1678,9 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       // run stopped part way repeats all of this.
       for (const copy of promotion.copies) {
         await this.promotionStep(promotion, "reopenPromotion", () =>
-          withRetry(() => this.shard(copy.shard).reopenPromotion(promotion.id)),
+          withRetry(() =>
+            this.shard(copy.shard).reopenPromotion(promotion.id, round),
+          ),
         );
         if (!this.isCurrent(promotion, "activating")) {
           return;
@@ -1725,6 +1745,18 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       }
       throw error;
     }
+  }
+
+  /** The abandonment round of the stored promotion (0 when none). */
+  private abandonRound(promotionId: string): number {
+    return (
+      this.sql
+        .exec<{ abandon_round: number }>(
+          "SELECT abandon_round FROM promotion WHERE promotion_id = ?",
+          promotionId,
+        )
+        .toArray()[0]?.abandon_round ?? 0
+    );
   }
 
   private readPromotion(): Promotion | null {

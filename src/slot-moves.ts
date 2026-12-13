@@ -98,10 +98,20 @@ const TRACKED_AT_MIGRATION_11: readonly {
   { name: "holds", primaryKey: ["account_id", "transfer_id"] },
 ];
 
+/** Tracked tables created after migration 11, by the migration named. */
+const TRACKED_AFTER_MIGRATION_11: readonly {
+  readonly name: string;
+  readonly primaryKey: readonly string[];
+}[] = [
+  // Shard migration 22.
+  { name: "lost_legs", primaryKey: ["account_id", "transfer_id"] },
+];
+
 /** The names of the tracked tables. */
-export const TRACKED_TABLES: readonly string[] = TRACKED_AT_MIGRATION_11.map(
-  (table) => table.name,
-);
+export const TRACKED_TABLES: readonly string[] = [
+  ...TRACKED_AT_MIGRATION_11,
+  ...TRACKED_AFTER_MIGRATION_11,
+].map((table) => table.name);
 
 function trackingTriggers(table: {
   readonly name: string;
@@ -137,6 +147,20 @@ export const SLOT_MOVES_MIGRATION_STATEMENTS: Migration["statements"] = [
    ) WITHOUT ROWID`,
   ...TRACKED_AT_MIGRATION_11.flatMap(trackingTriggers),
 ];
+
+/**
+ * The tracking triggers of a table created after migration 11, for the
+ * migration that creates it.
+ */
+export function trackingStatements(table: string): string[] {
+  const spec = TRACKED_AFTER_MIGRATION_11.find(
+    (candidate) => candidate.name === table,
+  );
+  if (spec === undefined) {
+    throw new Error(`table ${table} is not tracked`);
+  }
+  return trackingTriggers(spec);
+}
 
 /** The fence of each slot's moves. See the module comment. */
 export const SLOT_MOVE_FENCE_MIGRATION_STATEMENTS: Migration["statements"] = [
@@ -496,8 +520,16 @@ export function readDelta(
  * Applies changed-row images to the target. Each image must belong to
  * `slot`; deletes are confined to it. Idempotent. Must run inside the
  * transaction that checked the slot is importing.
- * @throws DomainError `invalid_request` for an image of another slot or of
- *   a table that does not travel with slots.
+ *
+ * An image from a source running older code, from before a column was
+ * added (during a deploy), has fewer values: the missing trailing columns
+ * get their schema defaults, as the migration that added them gave them
+ * to the rows that existed then (as applyRow does for a restore). An image
+ * from newer code, with more columns than this code knows, is refused;
+ * the runbook says not to rebalance during a deploy.
+ * @throws DomainError `invalid_request` for an image of another slot, one
+ *   with more values than the table has columns or without its key and
+ *   slot, or of a table that does not travel with slots.
  */
 export function applyDelta(
   sql: SqlStorage,
@@ -508,8 +540,13 @@ export function applyDelta(
     const spec = trackedSpec(change.table);
     if (change.op === "put") {
       const slotIndex = spec.columns.indexOf("slot");
+      const needed = Math.max(
+        slotIndex,
+        ...spec.primaryKey.map((column) => spec.columns.indexOf(column)),
+      );
       if (
-        change.row.length !== spec.columns.length ||
+        change.row.length > spec.columns.length ||
+        change.row.length <= needed ||
         change.row[slotIndex] !== slot
       ) {
         throw new DomainError(
@@ -517,9 +554,10 @@ export function applyDelta(
           `a row image for ${change.table} does not belong to slot ${slot}`,
         );
       }
+      const columns = spec.columns.slice(0, change.row.length);
       sql.exec(
-        `INSERT OR REPLACE INTO ${spec.name} (${spec.columns.join(", ")})
-         VALUES (${spec.columns.map(() => "?").join(", ")})`,
+        `INSERT OR REPLACE INTO ${spec.name} (${columns.join(", ")})
+         VALUES (${columns.map(() => "?").join(", ")})`,
         ...change.row,
       );
       continue;

@@ -241,6 +241,13 @@ last check.
   on the other version can find the method it needs missing: the
   Directory logs `promotion waits for shards not yet upgraded` and retries
   until every shard runs the new code, while the source's slots answer 503. Let the promotion finish (or be abandoned) first.
+- **Never rebalance during a deploy or a rollback**, and wait for one in
+  progress (`GET /admin/shard-map` shows its moves) to finish first. A
+  slot copied from a shard on older code to one on newer code is
+  accepted (a column the older code lacks gets its default), but one
+  copied the other way carries columns or tables the older code does not
+  know: it refuses the rows, and the move stalls until it is aborted or
+  both shards run the same code. That cannot be fixed in the older code.
 - **Rolling back code** that did not change `exports`: revert the change
   on `main` and deploy the revert by hand, or `npx wrangler rollback`. Data written by the newer code stays; that is what
   expand-then-contract is for.
@@ -610,7 +617,10 @@ What to know before promoting:
   prepared after it too is committed without that leg (logged as
   `transfer committed with a leg lost to a restore`, the record's
   `failure` is `transfer_not_prepared`); it shows in `unpairedTransfers`,
-  and that leg is never applied later by the in-doubt check.
+  and that leg is never applied later by that attempt: neither by the
+  in-doubt check nor by a late copy of its prepare and commit (the commit
+  leaves a tombstone on the shard, kept for a week, that refuses the
+  prepare). Sending the transfer again, as above, applies it.
 - Promotion is refused while slots are being moved, and a rebalance is
   refused while a promotion runs. It is also refused when a slot the
   source owns now moved onto it after the restore point: the copy has no
@@ -903,4 +913,10 @@ the README, not the tour.
   record is purged, as long as backups are kept); a copy restored to a
   point older than that aborts it. The deep audit does not see key-value
   data; compare the copy's keys with the source's backup after a
-  promotion.
+  promotion. Remembering them costs storage on the coordinators: one row
+  (`kv_committed`: the transaction id, its fingerprint and its slots,
+  about 150 bytes) per multi-slot commit of the last 30 days, spread over
+  the coordinator pool. At 100 multi-slot commits a second that is about
+  260 million rows, some 40 GB in all; size the pool, or keep multi-slot
+  commits rarer, accordingly. Each coordinator's alarm forgets them as
+  they expire, also when it has no transaction left.
