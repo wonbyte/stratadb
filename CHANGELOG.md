@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Security: a cached key-value read is checked against the shard. With
+  "unchanged" the shard now sends the SHA-256 of the current value, and
+  the Worker serves its cached copy only if it matches; anything else
+  (an entry planted in the zone's Cache API by another Worker, say) is a
+  miss and is overwritten. `max-stale` reads still trust the cache
+  without asking a shard: give stratadb a zone of its own
+  (`docs/deploying.md`, THREAT-MODEL N6).
+
 - Development only: GitHub Actions now only runs checks. `ci.yml` runs
   `npm run check` on every pull request and push to `main`, on
   GitHub-hosted runners, and is the only workflow: the deploy, client

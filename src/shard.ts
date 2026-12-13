@@ -496,18 +496,33 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * (`unchanged: true`): the round trip confirms freshness without moving
    * the data. This is the same idea as an HTTP conditional GET.
    */
-  readLatest(key: string, knownVersion: number | null): Result<LatestRead> {
-    return capture(() => {
+  async readLatest(
+    key: string,
+    knownVersion: number | null,
+  ): Promise<Result<LatestRead>> {
+    const read = capture(() => {
       const view = readKeys(this.sql, [key], null, this.reading());
       // readKeys returns exactly one item per requested key.
-      const item = view.items[0] as KvItem;
-      const unchanged = item.version !== null && item.version === knownVersion;
-      return {
-        item: unchanged ? { ...item, value: null } : item,
-        snapshot: view.snapshot,
-        unchanged,
-      };
+      return { item: view.items[0] as KvItem, snapshot: view.snapshot };
     });
+    if (!read.ok) {
+      return read;
+    }
+    const { item, snapshot } = read.value;
+    if (item.version === null || item.version !== knownVersion) {
+      return { ok: true, value: { item, snapshot, unchanged: false } };
+    }
+    // The Worker checks its cached copy against this digest (read-cache.ts).
+    const digest = await sha256Hex(item.value ?? "");
+    return {
+      ok: true,
+      value: {
+        item: { ...item, value: null },
+        snapshot,
+        unchanged: true,
+        digest,
+      },
+    };
   }
 
   /**

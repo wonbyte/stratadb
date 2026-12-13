@@ -7,6 +7,7 @@ import {
   type RuntimeConfig,
 } from "../src/config";
 import type { Account } from "../src/ledger";
+import { cacheOrigin } from "../src/routes-kv";
 import {
   call,
   callJson,
@@ -148,6 +149,34 @@ describe("cached key-value reads", () => {
     expect(response.status).toBe(404);
     expect(response.headers.get("x-stratadb-cache")).toBe("miss");
     expect((await response.json<ErrorBody>()).error).toBe("not_found");
+  });
+});
+
+describe("cache entries planted by another Worker on the zone", () => {
+  async function plant(key: string, version: number): Promise<void> {
+    const origin = cacheOrigin(env);
+    const encoded = encodeURIComponent(key);
+    await caches.default.put(
+      `${origin}/__cache/v1/value/${encoded}?version=${version}`,
+      new Response("FORGED", { headers: { "cache-control": "max-age=3600" } }),
+    );
+    await caches.default.put(
+      `${origin}/__cache/v1/pointer/${encoded}`,
+      new Response(
+        JSON.stringify({ version, snapshot: version, storedAt: Date.now() }),
+        { headers: { "cache-control": "max-age=60" } },
+      ),
+    );
+  }
+
+  it("are checked against the shard's digest and never served", async () => {
+    const key = unique("planted");
+    const version = await put(key, "genuine");
+    await plant(key, version);
+    const read = await get(key);
+    expect(read).toMatchObject({ status: 200, body: "genuine", cache: "miss" });
+    // The genuine value replaced the planted entry.
+    expect(await get(key)).toMatchObject({ body: "genuine", cache: "hit" });
   });
 });
 

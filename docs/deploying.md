@@ -102,6 +102,12 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
      and `"custom_domain": true`, and set `"workers_dev": false`. On
      `workers.dev` everything works but the read cache: the Cache API
      stores nothing there, so every read goes to a shard.
+   - Give stratadb a zone of its own. The Cache API is shared by every
+     Worker on a zone, so another Worker there could write entries into
+     stratadb's read cache. A default read checks every cached value
+     against the shard and ignores one that does not match, but a read
+     that sends `Cache-Control: max-stale` trusts the cache without asking
+     a shard, and could be served such an entry.
 
    Run `npm run check` after editing the file, and `npm run types` if the
    bindings changed.

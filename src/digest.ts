@@ -19,3 +19,16 @@ export async function sha256Hex(text: string | Uint8Array): Promise<string> {
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 }
+
+/**
+ * Whether two hex digests are equal, compared in constant time (a digest
+ * can stand for a secret's, so its comparison never leaks a prefix).
+ */
+export function digestsEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const [left, right] = [encoder.encode(a), encoder.encode(b)];
+  return (
+    left.byteLength === right.byteLength &&
+    crypto.subtle.timingSafeEqual(left, right)
+  );
+}

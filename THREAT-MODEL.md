@@ -51,7 +51,9 @@ and the docs site do not ship in the Worker.
   by a token below ledger level `system`. Where: S4. Source: README "Guarantees", docs/api.md "Ledger".
 - W5 Data served from the wrong place: a read cache entry, snapshot, replayed idempotent result or
   restored copy that shows one application's or one version's data where another's is expected, or a
-  read cache answer that is staler than docs/api.md allows. Where: S2, S3, S5.
+  read cache answer that is staler than docs/api.md allows, or a confirmed (default) read that serves
+  a Cache API entry planted by another Worker on the same zone. Assumes stratadb has a zone of its own
+  for `max-stale` reads (N6). Where: S2, S3, S5.
 - W6 Client library: a P4 string (key, account id) changes the method, path or route of the request the
   client sends, or a client retry applies a write twice. Where: S6.
 - W7 CI: a PR (P6) gets a secret, write access to the repository or a way to reach Cloudflare through
@@ -71,6 +73,12 @@ and the docs site do not ship in the Worker.
 - N5 Keys shared between clients: two clients that use the same key, or the same idempotency key, see
   each other's writes. Reason: scopes limit what a token may touch; they are not namespaces. Source:
   docs/api.md "Per-client tokens and scopes".
+
+- N6 A `max-stale` read serving a value or pointer that another Worker on the same zone planted in the
+  Cache API (`caches.default` is shared by every Worker on a zone, and a stale read trusts its entries
+  without asking a shard). Reason: deployment assumption; a confirmed read checks every cached value
+  against the shard's digest. Source: docs/deploying.md "give stratadb a zone of its own",
+  `src/read-cache.ts` header.
 
 ## Validation
 
@@ -114,6 +122,9 @@ and the docs site do not ship in the Worker.
     a data route handler; which keys it names is left to review and tests).
   - I6 Reads at a snapshot, conditional writes and idempotent replays answer only for the same key and
     request. Enforced: `src/kv.ts`.
+  - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
+    "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
+    `readLatest`.
 - sinks: shard SQL, R2 large-value objects, Cache API entries.
 
 ### S3 Transactions

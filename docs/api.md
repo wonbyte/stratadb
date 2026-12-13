@@ -165,6 +165,11 @@ nothing changed. A client that prefers speed may send
 without asking the shard, at most that many seconds out of date (capped by
 the operator).
 
+A confirmed read checks the cached value against a SHA-256 digest the
+shard sends, and treats a mismatch as a miss. A `max-stale` read trusts
+the cache without asking the shard, which assumes no other Worker on the
+zone writes into its Cache API ([Deploying](deploying.md)).
+
 **Read-your-writes.** Every read and write returns the slot snapshot it was
 served at in `x-stratadb-snapshot`. Send that number back as
 `x-stratadb-min-snapshot` on a stale-tolerant read and the answer is

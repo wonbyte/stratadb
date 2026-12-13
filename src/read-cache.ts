@@ -13,20 +13,25 @@
  *    changes, so such an entry can never be wrong, only absent.
  *  - POINTER entries say "key K was at version V as of snapshot S". They
  *    can be out of date, so by default they are only a hint: the shard is
- *    asked "is K still at V?" in one small round trip. If yes, the value
- *    comes from the cache and never has to leave the Durable Object. The
- *    answer is exactly as fresh as an uncached read.
+ *    asked "is K still at V?" in one small round trip. If yes, it answers
+ *    with the SHA-256 of the value, the cached copy is checked against it,
+ *    and the value never has to leave the Durable Object. The answer is
+ *    exactly as fresh as an uncached read, and a cached entry that does
+ *    not match (planted by another Worker on the zone, say) is ignored.
  *
  * A client may opt in to skipping even that round trip by sending
  * `Cache-Control: max-stale=<seconds>`: it then accepts a pointer up to
  * that old. Read-your-writes still holds if it also sends the snapshot
  * number its own last write returned: a pointer older than that snapshot
- * is not used.
+ * is not used. Such a read trusts the cache entries without the shard's
+ * digest, so it relies on no other Worker on the zone writing to this
+ * deployment's cache namespace (THREAT-MODEL.md, W5).
  *
  * Ledger balances never go through this module. They are always read from
  * the shard that owns the account.
  */
 
+import { digestsEqual, sha256Hex } from "./digest";
 import type { KvItem } from "./kv";
 import { errorFields, log } from "./log";
 
@@ -46,6 +51,13 @@ export interface LatestRead {
    * value is then omitted (null) to save sending it.
    */
   readonly unchanged: boolean;
+  /**
+   * With `unchanged`: the SHA-256 (hex) of the current value, which the
+   * Worker checks its cached copy against before serving it. The Cache API
+   * is shared by every Worker on the zone, so a cached entry is only
+   * trusted once it matches what the shard holds.
+   */
+  readonly digest?: string | null;
 }
 
 /** How a read was served. Logged and returned in `x-stratadb-cache`. */
@@ -305,17 +317,29 @@ export async function readThroughCache(
   const knownVersion = pointer?.version ?? null;
   const knownValue =
     knownVersion === null ? null : await readValue(deps, key, knownVersion);
-  const latest = await deps.loadLatest(
-    knownValue === null ? null : knownVersion,
-  );
-  remember(deps, key, latest, pointer, options);
-
-  if (latest.unchanged) {
-    return {
-      item: { ...latest.item, value: knownValue },
-      snapshot: latest.snapshot,
-      cache: "hit",
-    };
+  let latest = await deps.loadLatest(knownValue === null ? null : knownVersion);
+  if (latest.unchanged && knownValue !== null) {
+    if (await matchesDigest(knownValue, latest.digest ?? null)) {
+      remember(deps, key, latest, pointer, options);
+      return {
+        item: { ...latest.item, value: knownValue },
+        snapshot: latest.snapshot,
+        cache: "hit",
+      };
+    }
+    // The cached copy is not what the shard holds: never serve it. Ask
+    // again for the value itself, and overwrite the bad entry with it.
+    log("warn", "cache entry does not match the shard; ignored", {});
+    latest = await deps.loadLatest(null);
   }
+  remember(deps, key, latest, pointer, options);
   return { item: latest.item, snapshot: latest.snapshot, cache: "miss" };
+}
+
+/** Whether a cached value is the one whose digest the shard reported. */
+async function matchesDigest(
+  cached: string,
+  digest: string | null,
+): Promise<boolean> {
+  return digest !== null && digestsEqual(await sha256Hex(cached), digest);
 }
