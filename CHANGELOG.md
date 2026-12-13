@@ -215,6 +215,13 @@ client_exists`. Not always: two creations, even from one location, can
   one, and a shard that is no restored copy (one discarded) records no
   end at all. `specs/promotion.spock` models the late end.
 
+- Fix: a coordinator with no transaction left never forgot the records
+  of committed multi-slot transactions it keeps for a month after their
+  purge (`kv_committed`): only another transaction's alarm swept them.
+  Its alarm is now set for the next one to expire. The table is rebuilt
+  without a rowid (coordinator migration 7), one b-tree instead of two;
+  the runbook gives its size.
+
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`
   by prefix compared live keys with JavaScript's UTF-16 order, so with

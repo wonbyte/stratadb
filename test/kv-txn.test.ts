@@ -569,6 +569,47 @@ describe("a promoted copy's prepared parts", () => {
     );
   });
 
+  it("sets its alarm to forget a committed transaction's tombstone when nothing else is left", async () => {
+    // A coordinator of its own: its only row is one tombstone.
+    const stub = env.COORDINATOR.getByName(unique("idle-coordinator"));
+    const forgetAt = Date.now() + 60_000;
+    const alarm = await runInDurableObject(
+      stub,
+      async (instance: Coordinator, state) => {
+        expect(instance.kvStatus("none")).toBeNull(); // creates the schema
+        state.storage.sql.exec(
+          `INSERT INTO kv_committed (txn_id, attempt, fingerprint, slots, forget_at)
+           VALUES ('t', 1, 'f', '[1]', ?)`,
+          forgetAt,
+        );
+        await state.storage.deleteAlarm();
+        await instance.alarm();
+        return state.storage.getAlarm();
+      },
+    );
+    expect(alarm).toBe(forgetAt);
+    // Due, the alarm forgets it and has nothing left to wake up for.
+    const after = await runInDurableObject(
+      stub,
+      async (instance: Coordinator, state) => {
+        state.storage.sql.exec("UPDATE kv_committed SET forget_at = 1");
+        await instance.alarm();
+        return {
+          rows: state.storage.sql
+            .exec<{ n: number }>("SELECT COUNT(*) AS n FROM kv_committed")
+            .one().n,
+          lean: state.storage.sql
+            .exec<{ sql: string }>(
+              "SELECT sql FROM sqlite_master WHERE name = 'kv_committed'",
+            )
+            .one()
+            .sql.includes("WITHOUT ROWID"),
+        };
+      },
+    );
+    expect(after).toEqual({ rows: 0, lean: true });
+  });
+
   it("keeps a committed transaction whole when it is sent again after a purge and that attempt is given up", async () => {
     const [a, b] = keysOnDistinctShards(2, "resent-part") as [string, string];
     const txnId = unique("resent-part");

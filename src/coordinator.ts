@@ -57,6 +57,7 @@ import type {
 import { errorFields, log } from "./log";
 import {
   KV_COMMITTED_MIGRATION,
+  KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
   KV_TXNS_MIGRATION,
   KvTxnEngine,
   type KvTxnOutcome,
@@ -281,6 +282,11 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     version: 6,
     name: "committed key-value transactions remembered after their purge",
     statements: KV_COMMITTED_MIGRATION,
+  },
+  {
+    version: 7,
+    name: "remembered key-value transactions without a rowid",
+    statements: KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
   },
 ];
 
@@ -1067,13 +1073,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const transfers = this.sql
       .exec<{ next: number | null }>("SELECT MIN(due_at) AS next FROM txns")
       .one().next;
-    const kv = this.kv.nextDue();
-    const next =
-      transfers === null
-        ? kv
-        : kv === null
-          ? transfers
-          : Math.min(transfers, kv);
+    // Tombstones of committed key-value transactions are forgotten by the
+    // alarm too, also once no transaction is left to wake it.
+    const due = [transfers, this.kv.nextDue(), this.kv.nextForget()].filter(
+      (at): at is number => at !== null,
+    );
+    const next = due.length === 0 ? null : Math.min(...due);
     // semguard: -keys-compared-in-sqlite-order -- next is an alarm time in milliseconds, not a key
     if (next === null || (this.alarmAt !== null && this.alarmAt <= next)) {
       return;

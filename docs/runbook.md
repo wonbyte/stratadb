@@ -899,4 +899,10 @@ the README, not the tour.
   record is purged, as long as backups are kept); a copy restored to a
   point older than that aborts it. The deep audit does not see key-value
   data; compare the copy's keys with the source's backup after a
-  promotion.
+  promotion. Remembering them costs storage on the coordinators: one row
+  (`kv_committed`: the transaction id, its fingerprint and its slots,
+  about 150 bytes) per multi-slot commit of the last 30 days, spread over
+  the coordinator pool. At 100 multi-slot commits a second that is about
+  260 million rows, some 40 GB in all; size the pool, or keep multi-slot
+  commits rarer, accordingly. Each coordinator's alarm forgets them as
+  they expire, also when it has no transaction left.
