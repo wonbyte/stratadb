@@ -58,6 +58,13 @@ describe("validateKey", () => {
     expect(key.length).toBeLessThan(MAX_KEY_BYTES);
     expect(codeOf(() => validateKey(key))).toBe("invalid_request");
   });
+
+  it("rejects a key with a lone surrogate, and accepts a whole pair", () => {
+    for (const key of ["a\ud800", "\udc00b", "x\udc00\ud800y"]) {
+      expect(codeOf(() => validateKey(key))).toBe("invalid_request");
+    }
+    expect(codeOf(() => validateKey("a\ud83d\ude00"))).toBe("no error");
+  });
 });
 
 describe("validateValue", () => {

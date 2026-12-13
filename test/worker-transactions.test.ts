@@ -211,6 +211,25 @@ describe("GET ?snapshot", () => {
 });
 
 describe("POST /transactions/read and /transactions/commit", () => {
+  it("refuses a key with a lone surrogate, which no /kv path could address", async () => {
+    const t = tag();
+    const lone = `${t}:\ud800`;
+    for (const [path, body] of [
+      [
+        "/transactions/commit",
+        { reads: [], writes: [{ key: lone, value: "A" }] },
+      ],
+      ["/transactions/read", { keys: [lone] }],
+      ["/batch/get", { keys: [`${t}:ok`, lone] }],
+    ] as const) {
+      const response = await callJson("POST", path, body, {
+        "idempotency-key": unique("ik"),
+      });
+      expect(response.status, path).toBe(400);
+      expect((await response.json<ErrorBody>()).error).toBe("invalid_request");
+    }
+  });
+
   it("commits several keys atomically and reads them back at one snapshot", async () => {
     const t = tag();
     const response = await commit({

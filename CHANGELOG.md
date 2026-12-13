@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Behaviour change: a key-value key with a lone UTF-16 surrogate (half
+  of a pair, which has no UTF-8) answers 400 `invalid_request` wherever a
+  key is taken (`/batch/get`, `/transactions/*`, `/admin/restore-keys`).
+  Such a key could be written through a JSON body but never read,
+  written or deleted as `/kv/<key>`, since no path decodes to it. A key
+  already stored that way still shows in `GET /kv?prefix=` listings but
+  can no longer be named by any route.
+
 - Security, behaviour change: a key-value or transaction
   `Idempotency-Key` that starts with `@` answers 400 `invalid_request`,
   as one starting with `auto:` already did. `@<client>:<key>` is how a
