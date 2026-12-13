@@ -1162,7 +1162,8 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         ok: false,
         error: {
           code: "unavailable",
-          reason: `the promotion is under way but a step failed (${error instanceof Error ? error.message : String(error)}); the Directory keeps trying, and sending the request again resumes it`,
+          reason:
+            "the promotion is under way but a step failed (logged); the Directory keeps trying, and sending the request again resumes it",
         },
       };
     }

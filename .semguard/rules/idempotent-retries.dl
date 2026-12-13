@@ -28,7 +28,7 @@ idempotent(readLatest). idempotent(readSlots). idempotent(resolve).
 idempotent(resolveKv). idempotent(restoredEntries). idempotent(restoredHolds).
 idempotent(restoredItems). idempotent(restoredKvCommits).
 idempotent(restoredKvParts). idempotent(restoredScan). idempotent(scanKeys).
-idempotent(status).
+idempotent(status). idempotent(promotionOf). idempotent(committedLeg).
 % Writes keyed by an idempotency key or a transfer or transaction id.
 idempotent(commitKeys). idempotent(createAccount). idempotent(deleteValue).
 idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).
@@ -43,7 +43,7 @@ idempotent(rebalance). idempotent(abortMoves). idempotent(trashOrphans).
 idempotent(promote). idempotent(promoteCluster). idempotent(promoteCopy).
 idempotent(fenceForPromotion). idempotent(purgeAfterPromotion).
 idempotent(trimRestoredCopy). idempotent(settleRestoredHolds).
-idempotent(settleRestoredKvParts).
+idempotent(settleRestoredKvParts). idempotent(unfenceAfterPromotion).
 
 % A function handed to a retrying helper, and the closures written in it.
 retried(F) :-
