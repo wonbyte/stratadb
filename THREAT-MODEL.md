@@ -156,6 +156,12 @@ and the docs site do not ship in the Worker.
     checked by semguard `idempotency-keys-client-scoped` (in the key-value and transaction routes the
     header's value goes to `storedIdempotencyKey` and to nothing else but a validator or a comparison; the
     header's name is followed through aliases, and every header there is read by a literal or a constant).
+    An idempotency key shared by a single-slot write and a multi-slot transaction answers each for its own
+    commit: a slot's record under the key is the record of the commit that wrote there, and a key is never
+    taken from a prepared part (`src/kv.ts` `commitKeys`, `src/kv-txn.ts`); modelled in
+    `specs/kv-idempotency.spock`. Collecting expired and superseded versions never changes what a reader
+    sees, so an overwritten value never comes back (`src/kv.ts` `writeVersion`, `collectGarbage`);
+    modelled in `specs/ttl-gc.spock`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
@@ -205,7 +211,11 @@ and the docs site do not ship in the Worker.
     `src/routes-ledger.ts` `putAccount`, `requireSystemToDebitSystem`; checked by semguard `scoped-data-routes`
     (that a check runs first, not which level it asks for).
   - I21 Opening or reading an account, its entries, and the debited account of a transfer must be under
-    the token's account prefixes (when it has any); the credited account need not be. Such a token's
+    the token's account prefixes (when it has any); the credited account need not be. Accepted: a
+    transfer tells such a token whether the credited account exists (`account_not_found`, whichever leg
+    fails first), as paying it would; reordering the checks so an unfunded debit answers first would
+    only make the probe cost one unit of a funded account, and would not hold on the coordinator path,
+    where the two legs are refused on different shards. Account ids are not secret (see G1). Such a token's
     transfer ids are under its account prefixes too, so tenants cannot take each other's transfer ids or
     learn which were used. Account prefixes end in a separator (`:` `.` `@` `_` `-`), so `shop:` never covers
     `shopify:`; key prefixes are matched as given (`shop` covers `shopify`), so operators end them in a
