@@ -213,6 +213,24 @@ client_exists`. Not always: two creations, even from one location, can
   (`backup_incomplete`): after a rollback, restore such a shard with this
   release or a later one.
 
+- Fix: two very late abort messages could undo money a later attempt of
+  the transfer had moved, once a promotion rewound a shard. A coordinator
+  run that lost the race to decide aborted the legs it had prepared also
+  when a newer attempt had replaced its record, though its own attempt
+  might have committed (the id sent again after the record's purge); it
+  now aborts them only when the record says its own attempt is aborting
+  or aborted, and leaves the rest to the next attempt's prepare or the
+  in-doubt check. And a late abort of an aborted attempt reaching a
+  promoted copy restored to when it held that attempt's leg (a leg a
+  later attempt then committed on the shard as it was) dropped the hold,
+  leaving the other leg's entry unpaired. A promotion now marks the
+  holds it restored, as does an abort that gives an adopted hold back
+  (`adopted_from` equal to `attempt`); an abort message only makes such a
+  hold due for an in-doubt check, which asks the coordinator about the
+  transfer as it is. No migration; older code treats a marked hold as not
+  adopted. `specs/transfer.spock` checks a rewound shard with three
+  messages in flight and two attempts.
+
 - Fix: a slot move between a shard on older code and one on newer code,
   during a deploy, stalled: the target refused every changed row whose
   column count was not exactly its own (shard migration 20 added a column

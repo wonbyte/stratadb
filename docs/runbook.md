@@ -613,6 +613,9 @@ What to know before promoting:
   after its coordinator forgot it adopts such a hold; if that attempt is
   aborted (given up while the other shard is unreachable), the hold goes
   back to the earlier attempt and is settled from the other leg's ledger.
+  The copy never drops a hold it restored on an abort message alone (a
+  late one may be about an attempt that a later one superseded): the
+  hold is settled by the in-doubt check, which asks the coordinator.
   A transfer decided after the restore point whose leg on the source was
   prepared after it too is committed without that leg (logged as
   `transfer committed with a leg lost to a restore`, the record's
