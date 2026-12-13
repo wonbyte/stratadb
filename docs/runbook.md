@@ -235,6 +235,13 @@ last check.
   on the other version can find the method it needs missing: the
   Directory logs `promotion waits for shards not yet upgraded` and retries
   until every shard runs the new code, while the source's slots answer 503. Let the promotion finish (or be abandoned) first.
+- **Never rebalance during a deploy or a rollback**, and wait for one in
+  progress (`GET /admin/shard-map` shows its moves) to finish first. A
+  slot copied from a shard on older code to one on newer code is
+  accepted (a column the older code lacks gets its default), but one
+  copied the other way carries columns or tables the older code does not
+  know: it refuses the rows, and the move stalls until it is aborted or
+  both shards run the same code. That cannot be fixed in the older code.
 - **Rolling back code** that did not change `exports`: revert the change
   on `main` and deploy the revert by hand, or `npx wrangler rollback`. Data written by the newer code stays; that is what
   expand-then-contract is for.

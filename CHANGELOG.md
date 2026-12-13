@@ -172,6 +172,14 @@ client_exists`. Not always: two creations, even from one location, can
   not refused. `specs/transfer.spock` checks that a leg recorded lost is
   not in the ledger, with three messages in flight.
 
+- Fix: a slot move between a shard on older code and one on newer code,
+  during a deploy, stalled: the target refused every changed row whose
+  column count was not exactly its own (shard migration 20 added a column
+  to `holds`). A row from older code, with fewer columns, is now accepted,
+  the missing columns getting their defaults. The other way cannot be
+  fixed in the older code: the runbook says not to rebalance during a
+  deploy.
+
 - Fix: a promoted copy holding a prepared part of a multi-slot
   transaction aborted it when the part was of an earlier attempt of the
   same transaction that then committed, or when the coordinator had

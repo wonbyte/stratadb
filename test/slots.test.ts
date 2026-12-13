@@ -4,6 +4,7 @@ import type { ErrorCode, Result } from "../src/errors";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
 import { EXPORT_PAGE_ROWS, FIRST_SLOT_CURSOR } from "../src/slot-data";
+import type { RowChange } from "../src/slot-moves";
 import {
   ALL_SLOTS,
   copySlot,
@@ -624,6 +625,62 @@ describe("copying while serving", () => {
           .one().n,
       ).toBe(0);
     });
+  });
+
+  it("takes changed rows from a source of an older version, with fewer columns", async () => {
+    const target = unassignedShard();
+    valueOf(await target.beginSlotImport(SLOT, TEST_MOVE));
+    const [alice] = keysInSlot(SLOT, 1, "acct") as [string];
+    const page = (changes: RowChange[]) => ({
+      kv: [],
+      accounts: [],
+      entries: [],
+      holds: [],
+      commits: [],
+      meta: null,
+      next: null,
+      changes,
+    });
+    // A hold as code from before adopted_from (shard migration 20) sends
+    // it during a deploy: seven values. The column gets its default.
+    valueOf(
+      await target.importSlotPage(
+        SLOT,
+        page([
+          {
+            table: "holds",
+            op: "put",
+            row: [alice, "x1", SLOT, "elsewhere", -5, 123, 2],
+          },
+        ]),
+        TEST_MOVE,
+      ),
+    );
+    const rows = await runInDurableObject(target, (_instance: Shard, state) =>
+      state.storage.sql
+        .exec(
+          "SELECT attempt, adopted_from FROM holds WHERE account_id = ?",
+          alice,
+        )
+        .toArray(),
+    );
+    expect(rows).toEqual([{ attempt: 2, adopted_from: null }]);
+    // More values than this code knows (newer code), or too few to name
+    // the row and its slot, are refused.
+    for (const row of [
+      [alice, "x2", SLOT, "elsewhere", -5, 123, 2, null, 0],
+      [alice, "x2"],
+    ]) {
+      expect(
+        codeOf(
+          await target.importSlotPage(
+            SLOT,
+            page([{ table: "holds", op: "put", row }]),
+            TEST_MOVE,
+          ),
+        ),
+      ).toBe("invalid_request");
+    }
   });
 
   it("sends only what changed while the slot is frozen", async () => {

@@ -520,8 +520,16 @@ export function readDelta(
  * Applies changed-row images to the target. Each image must belong to
  * `slot`; deletes are confined to it. Idempotent. Must run inside the
  * transaction that checked the slot is importing.
- * @throws DomainError `invalid_request` for an image of another slot or of
- *   a table that does not travel with slots.
+ *
+ * An image from a source running older code, from before a column was
+ * added (during a deploy), has fewer values: the missing trailing columns
+ * get their schema defaults, as the migration that added them gave them
+ * to the rows that existed then (as applyRow does for a restore). An image
+ * from newer code, with more columns than this code knows, is refused;
+ * the runbook says not to rebalance during a deploy.
+ * @throws DomainError `invalid_request` for an image of another slot, one
+ *   with more values than the table has columns or without its key and
+ *   slot, or of a table that does not travel with slots.
  */
 export function applyDelta(
   sql: SqlStorage,
@@ -532,8 +540,13 @@ export function applyDelta(
     const spec = trackedSpec(change.table);
     if (change.op === "put") {
       const slotIndex = spec.columns.indexOf("slot");
+      const needed = Math.max(
+        slotIndex,
+        ...spec.primaryKey.map((column) => spec.columns.indexOf(column)),
+      );
       if (
-        change.row.length !== spec.columns.length ||
+        change.row.length > spec.columns.length ||
+        change.row.length <= needed ||
         change.row[slotIndex] !== slot
       ) {
         throw new DomainError(
@@ -541,9 +554,10 @@ export function applyDelta(
           `a row image for ${change.table} does not belong to slot ${slot}`,
         );
       }
+      const columns = spec.columns.slice(0, change.row.length);
       sql.exec(
-        `INSERT OR REPLACE INTO ${spec.name} (${spec.columns.join(", ")})
-         VALUES (${spec.columns.map(() => "?").join(", ")})`,
+        `INSERT OR REPLACE INTO ${spec.name} (${columns.join(", ")})
+         VALUES (${columns.map(() => "?").join(", ")})`,
         ...change.row,
       );
       continue;
