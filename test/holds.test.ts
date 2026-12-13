@@ -1,4 +1,8 @@
-import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import {
+  evictDurableObject,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { ErrorCode, Result } from "../src/errors";
 import type { TransferLeg } from "../src/holds";
@@ -304,12 +308,20 @@ describe("attempts", () => {
         .toArray(),
     );
     expect(holds).toHaveLength(1);
-    expect(holds[0]).toMatchObject({ attempt: 1, adopted_from: null });
+    // Marked as given back (adopted_from its own attempt).
+    expect(holds[0]).toMatchObject({ attempt: 1, adopted_from: 1 });
     expect(holds[0]?.check_at).toBeLessThanOrEqual(Date.now());
-    // A repeated abort of attempt 2 changes nothing; attempt 1's drops it.
+    // A repeated abort of attempt 2 changes nothing. Nor does an abort
+    // message of attempt 1: on a promoted copy behind the coordinator, a
+    // later attempt may have committed the hold, so only the in-doubt
+    // check, which asks about the transfer as it is, drops it.
     valueOf(await shard.abortTransfer(second, REQUEST_ID));
-    expect((await shard.auditLedger()).pendingHolds).toBe(1);
     valueOf(await shard.abortTransfer(debit("x1", 70), REQUEST_ID));
+    expect((await shard.auditLedger()).pendingHolds).toBe(1);
+    await runInDurableObject(shard, (_instance, state) => {
+      state.storage.sql.exec("UPDATE holds SET check_at = 0");
+    });
+    await runDurableObjectAlarm(shard);
     expect((await shard.auditLedger()).pendingHolds).toBe(0);
     expect(await balanceOf(shard, "alice")).toBe(100);
   });

@@ -1474,6 +1474,66 @@ describe("a leg rewound by a restore", () => {
     expect(await coordinator.resolve(earlier)).toBe("unknown");
   });
 
+  it("never aborts, from a run of a superseded attempt, a leg of that attempt", async () => {
+    const { alice, bob } = await openAccounts();
+    const transfer = {
+      transferId: unique("superseded"),
+      fromAccount: alice,
+      toAccount: bob,
+      amount: 40,
+    };
+    // Attempt 1 commits; bob's credit is applied, and alice's shard is a
+    // promoted copy restored to when it held attempt 1's debit.
+    await recordOnly(transfer);
+    const first = await txnOf(transfer.transferId);
+    if (first === null) throw new Error("no record");
+    expect(await decide(transfer)).toBe("committing");
+    const { credit } = legsOf(transfer);
+    expect((await ownerStub(bob).commitTransfer(credit, REQUEST_ID)).ok).toBe(
+      true,
+    );
+    // The record is purged; the id is sent again, and that attempt ends
+    // aborted before it prepared anything.
+    await runInDurableObject(
+      coordinatorStub(transfer.transferId),
+      (_instance: Coordinator, state) => {
+        state.storage.sql.exec(
+          "DELETE FROM txns WHERE transfer_id = ?",
+          transfer.transferId,
+        );
+      },
+    );
+    await recordOnly(transfer);
+    await runInDurableObject(
+      coordinatorStub(transfer.transferId),
+      (_instance: Coordinator, state) => {
+        state.storage.sql.exec(
+          "UPDATE txns SET state = 'aborted' WHERE transfer_id = ?",
+          transfer.transferId,
+        );
+      },
+    );
+    // A late run of attempt 1's prepare (one that read the record while
+    // attempt 1 was preparing) finishes now: alice votes "prepared", bob
+    // "applied". Attempt 1 committed; the run must not abort its legs.
+    await runInDurableObject(
+      coordinatorStub(transfer.transferId),
+      async (instance: Coordinator) => {
+        const run = instance as unknown as {
+          prepare(record: TxnRecord): Promise<void>;
+        };
+        await run.prepare(first);
+      },
+    );
+    expect(await pendingHolds()).toBe(1);
+    // alice's in-doubt check settles the hold from bob's ledger.
+    await makeHoldsDue(ownerStub(alice));
+    await runDurableObjectAlarm(ownerStub(alice));
+    expect(await balanceOf(alice)).toBe(FUNDING - 40);
+    expect(await balanceOf(bob)).toBe(40);
+    await expectQuiescentAndBalanced();
+  });
+
   it("commits a committing transfer's leg held by an earlier attempt, recording nothing lost", async () => {
     const { alice, bob } = await openAccounts();
     const transfer = {

@@ -10,7 +10,13 @@
 % StrataError ("network" or "timeout"): no `.text()`, `.json()`,
 % `.arrayBuffer()`, `.blob()`, `.formData()`, `.bytes()` or
 % `.getReader()` call anywhere else (in a callback inside `readBody`
-% too is fine). CONTRIBUTING.md, "Security rules".
+% too is fine), nor such a method called through `.call` / `.apply`
+% (`Response.prototype.text.call(r)`), no `.pipeThrough()`, `.pipeTo()`
+% or `.tee()`, and no `.body` of a response (a name declared a
+% `Response`, or set to an awaited `fetch` / `#fetch`), which
+% `for await` or a stream method would read, but to `.cancel()` it.
+% (An `Answer`'s `.body` is bytes readBody already read.)
+% CONTRIBUTING.md, "Security rules".
 
 reader("client/src/index.ts#readBody").
 
@@ -24,6 +30,46 @@ found(File, Line, Method) :-
   matchesRegex(Method, "^(text|json|arrayBuffer|blob|formData|bytes|getReader)$"),
   ts:operand(C, 0, Callee),
   ts:expr(Callee, _, member, Method, _, _),
+  !in_reader(W).
+
+found(File, Line, Method) :-
+  ts:expr(C, W, call, Via, File, Line),
+  startsWith(File, "client/src/"),
+  matchesRegex(Via, "^(call|apply)$"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, Via, _, _),
+  ts:operand(Callee, 0, Target),
+  ts:expr(Target, _, member, Method, _, _),
+  matchesRegex(Method, "^(text|json|arrayBuffer|blob|formData|bytes|getReader)$"),
+  !in_reader(W).
+
+found(File, Line, Method) :-
+  ts:expr(C, W, call, Method, File, Line),
+  startsWith(File, "client/src/"),
+  matchesRegex(Method, "^(pipeThrough|pipeTo|tee)$"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, Method, _, _),
+  !in_reader(W).
+
+response_binding(B) :-
+  ts:binding_type(B, T),
+  ts:type(T, reference, "Response", _, _).
+response_binding(B) :-
+  ts:binding_init(B, I),
+  ts:expr(I, _, await, _, _, _),
+  ts:operand(I, 0, C),
+  ts:expr(C, _, call, N, _, _),
+  matchesRegex(N, "^#?fetch$").
+cancelled(Body) :-
+  ts:operand(M, 0, Body),
+  ts:expr(M, _, member, cancel, _, _).
+found(File, Line, "body") :-
+  ts:expr(Body, W, member, body, File, Line),
+  startsWith(File, "client/src/"),
+  ts:operand(Body, 0, X),
+  ts:names(X, B),
+  response_binding(B),
+  !cancelled(Body),
   !in_reader(W).
 
 found(File, Line, What)

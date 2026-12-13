@@ -1,0 +1,80 @@
+% SQL text is built from the code's own constants, never from data.
+%
+% Values reach SQLite as bound parameters (`sql.exec("... = ?", value)`),
+% so a key, an account id or a cursor a client sent is never SQL. SQL
+% text put together at run time is the way around that: a table name, a
+% column list or a `WHERE` clause spliced into a template from what a
+% caller passed would be an injection (THREAT-MODEL.md, I5, I8). So in
+% src/, the first argument of `sql.exec` (on a `sql` or `.sql`) is a
+% string literal, an UPPER_CASE constant, a `const` set to SQL text, or a
+% template whose every substitution is SQL text: a string literal, an
+% UPPER_CASE constant (`HOLD_COLUMNS`), a `const` set to SQL text (`where`,
+% `columns`), a conditional or `??` / `||` of SQL text, `placeholders(n)`,
+% or a table spec's `.name`, `.columns` or `.primaryKey` (a name `spec`,
+% which by convention holds one of the module's table specs:
+% `LOGGED_TABLES`, `specOf`, `trackedSpec`), optionally `.slice(...)`,
+% `.map(...)`-ed and `.join(...)`-ed. What a `.map` callback returns is not
+% followed (it formats a column name). A statement handed in by a caller
+% (a migration's, a literal query) carries an exception that says where it
+% comes from. CONTRIBUTING.md, "Security rules".
+
+sql_receiver(R) :- ts:expr(R, _, name, sql, _, _).
+sql_receiver(R) :- ts:expr(R, _, member, sql, _, _).
+
+sql_exec(C, File, Line) :-
+  ts:expr(C, _, call, exec, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(C, 0, M),
+  ts:expr(M, _, member, exec, _, _),
+  ts:operand(M, 0, R),
+  sql_receiver(R).
+
+% What is not SQL text, followed down the expression (no negation of a
+% recursive relation, so that the rule stratifies).
+upper(X) :- ts:expr(X, _, name, N, _, _), matchesRegex(N, "^[A-Z][A-Z0-9_]*$").
+const_init(X, I) :-
+  ts:names(X, B),
+  ts:binding(B, _, "const", _, _, _),
+  ts:binding_init(B, I).
+has_const_init(X) :- const_init(X, _).
+spec_member(X) :-
+  ts:expr(X, _, member, N, _, _),
+  matchesRegex(N, "^(name|columns|primaryKey)$"),
+  ts:operand(X, 0, S),
+  ts:expr(S, _, name, spec, _, _).
+receiver(X, Y) :-
+  ts:expr(X, _, call, Method, _, _),
+  ts:operand(X, 0, M),
+  ts:expr(M, _, member, Method, _, _),
+  ts:operand(M, 0, Y).
+has_receiver(X) :- receiver(X, _).
+
+bad(X) :-
+  ts:expr(X, _, Kind, _, _, _),
+  notMatchesRegex(Kind, "^(string|name|template|logical|conditional|call|member)$").
+bad(X) :- ts:expr(X, _, name, _, _, _), !upper(X), !has_const_init(X).
+bad(X) :- ts:expr(X, _, name, _, _, _), !upper(X), const_init(X, I), bad(I).
+bad(X) :- ts:expr(X, _, template, _, _, _), ts:operand(X, _, S), bad(S).
+bad(X) :- ts:expr(X, _, logical, _, _, _), ts:operand(X, _, Y), bad(Y).
+% A conditional's test (operand 0) is not part of the text.
+bad(X) :- ts:expr(X, _, conditional, _, _, _), ts:operand(X, I, Y), I > 0, bad(Y).
+bad(X) :- ts:expr(X, _, member, _, _, _), !spec_member(X).
+bad(X) :-
+  ts:expr(X, _, call, Method, _, _),
+  notMatchesRegex(Method, "^(placeholders|slice|map|join)$").
+bad(X) :-
+  ts:expr(X, _, call, Method, _, _),
+  matchesRegex(Method, "^(slice|map|join)$"),
+  !has_receiver(X).
+bad(X) :-
+  ts:expr(X, _, call, Method, _, _),
+  matchesRegex(Method, "^(slice|map|join)$"),
+  receiver(X, Y),
+  bad(Y).
+
+found(File, Line, "sql text") :-
+  sql_exec(C, File, Line),
+  ts:argument(C, 0, A),
+  bad(A).
+
+found(File, Line, What)

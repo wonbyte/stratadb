@@ -28,3 +28,20 @@ export function goodFields(ctx: Ctx) {
     ctx.request.headers.get("if-match"),
   ];
 }
+// Ways around it (found in review): an alias, a literal holding it, and
+// other ways to enumerate or copy it.
+export function badIndirect(env: Record<string, string>, ctx: Ctx) {
+  const e = env;
+  log("info", "env", { e });
+  const serialized = JSON.stringify([ctx.env]);
+  log("info", "nested", { outer: { inner: { env } } });
+  const names = Reflect.ownKeys(env);
+  const clone = structuredClone(ctx.env);
+  const own = Object.getOwnPropertyNames(e);
+  return [serialized, names, clone, own];
+}
+export function goodIndirect(ctx: Ctx) {
+  const id = ctx.requestId;
+  log("info", "request", { outer: { id } });
+  return JSON.stringify([id, { at: 1 }]);
+}

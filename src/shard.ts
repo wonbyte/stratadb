@@ -63,6 +63,7 @@ import {
   deferHold,
   dueHolds,
   listHolds,
+  markRestoredHolds,
   HOLD_ADOPTED_MIGRATION_STATEMENTS,
   HOLD_ATTEMPT_MIGRATION_STATEMENTS,
   HOLDS_MIGRATION_STATEMENTS,
@@ -128,6 +129,7 @@ import {
   KV_TXN_MIGRATION_STATEMENTS,
   KV_PART_ADOPTED_MIGRATION_STATEMENTS,
   listParts,
+  markRestoredKvParts,
   nextPartCheck,
   prepareKvPart,
   requireNoParts,
@@ -865,11 +867,14 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /**
    * Phase two: drop the hold for exactly this leg (and attempt). Idempotent;
-   * a hold of another attempt is left alone.
+   * a hold of another attempt is left alone, and a hold a promotion
+   * restored is left to the in-doubt check (holds.ts abortLeg).
    */
   abortTransfer(leg: TransferLeg, requestId: string): Result<void> {
     const result = capture(() =>
-      this.write(() => abortLeg(this.sql, leg, Date.now())),
+      this.write(() =>
+        abortLeg(this.sql, leg, { by: "message", now: Date.now() }),
+      ),
     );
     this.logLeg("abort", leg, requestId, result);
     return result;
@@ -907,10 +912,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return result;
   }
 
-  /** Phase two: drop the part's locks. Idempotent. */
+  /**
+   * Phase two: drop the part's locks. Idempotent; a part a promotion
+   * restored is left to the in-doubt check (kv-txn.ts abortKvPart).
+   */
   abortKvPart(ref: KvPartRef, requestId: string): Result<void> {
     const result = capture(() =>
-      this.write(() => abortKvPart(this.sql, ref, Date.now())),
+      this.write(() =>
+        abortKvPart(this.sql, ref, { by: "message", now: Date.now() }),
+      ),
     );
     this.logPart("abort", ref, requestId, result);
     return result;
@@ -1499,6 +1509,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           // Abandoned meanwhile: endPromotion reached this copy first.
           requireNotEnded(this.sql, plan.promotionId);
           adoptSlots(this.sql, plan);
+          // A late abort message must not drop a hold it restored: on the
+          // shard as it was, a later attempt may have committed its leg.
+          // The in-doubt check settles those (holds.ts abortLeg).
+          markRestoredHolds(this.sql);
+          // The same for prepared key-value parts: a later attempt may have
+          // committed there (kv-txn.ts abortKvPart).
+          markRestoredKvParts(this.sql);
           // Its own history starts here; the snapshot below covers all of
           // it, so the records of this very transaction need not ship.
           this.sql.exec("DELETE FROM changelog");
@@ -2157,7 +2174,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           if (decision === "commit") {
             commitKvPart(this.sql, part, Date.now());
           } else if (decision === "abort") {
-            abortKvPart(this.sql, part, Date.now());
+            abortKvPart(this.sql, part, { by: "inquiry", now: Date.now() });
           } else {
             requireOwned(this.sql, part.slot);
             deferPart(this.sql, part, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
@@ -2165,7 +2182,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         }),
       );
       log("info", "in-doubt transaction part resolved", {
-        txnId: part.txnId,
+        txnRef: logRef(part.txnId),
         slot: part.slot,
         shard: this.ctx.id.name,
         decision,
@@ -2173,7 +2190,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       });
     } catch (error) {
       log("warn", "in-doubt inquiry failed", {
-        txnId: part.txnId,
+        txnRef: logRef(part.txnId),
         ...errorFields(error),
       });
     }
@@ -2183,7 +2200,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     if (decision === "commit") {
       commitLeg(this.sql, holdLeg(hold));
     } else if (decision === "abort") {
-      abortLeg(this.sql, holdLeg(hold), Date.now());
+      abortLeg(this.sql, holdLeg(hold), { by: "inquiry", now: Date.now() });
     } else {
       // Still undecided: look again later, and let other holds go first.
       requireOwned(this.sql, slotOf(hold.accountId));
@@ -2333,7 +2350,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): void {
     log("info", `transaction part ${phase}`, {
       requestId,
-      txnId: part.txnId,
+      txnRef: logRef(part.txnId),
       slot: part.slot,
       attempt: part.attempt,
       shard: this.ctx.id.name,

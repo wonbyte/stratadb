@@ -72,6 +72,22 @@
 // in kv-txn.ts); without it, a late prepare of a committed attempt whose
 // record expired makes a fresh part, and its in-doubt check, told the
 // attempt committed, applies it again.
+//
+// With LATE_ABORT, an abort may be very late too, and reach a slot rewound
+// to before what came after it. So a coordinator run that lost the race to
+// decide aborts its parts only when the record says its own attempt is
+// aborting or aborted, never when a newer attempt superseded it
+// (OWN_ABORTS, prepare in kv-coordinator.ts): its attempt may have
+// committed (the newer one being the transaction sent again after a
+// purge). And a promotion marks the parts it restored (adopted_from =
+// attempt, also kept by a part an abort gave back): an abort message only
+// makes such a part due for an in-doubt check, whose own abort drops it
+// (RESTORED_INQUIRY, abortKvPart and Shard.promoteCopy). Without it, a
+// late abort of an attempt that was given up reaches a slot rewound to
+// when it held that attempt's part, while a later attempt committed there
+// (adopting the part, or preparing afresh after it was dropped): the late
+// abort drops the part, the later attempt's commit finds none and takes it
+// as done long ago, and the writes are in the other slot only.
 
 type Slot;
 
@@ -87,6 +103,9 @@ const TOMBSTONE: Bool;
 const ADOPT_PART: Bool;
 const LATE_PREPARE: Bool;
 const AGE_GUARD: Bool;
+const LATE_ABORT: Bool;
+const OWN_ABORTS: Bool;
+const RESTORED_INQUIRY: Bool;
 
 type Record =
     | NoRecord
@@ -370,6 +389,9 @@ model fixed {
     const ADOPT_PART = true;
     const LATE_PREPARE = false;
     const AGE_GUARD = true;
+    const LATE_ABORT = false;
+    const OWN_ABORTS = true;
+    const RESTORED_INQUIRY = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -446,7 +468,8 @@ struct Rec {
 // One slot's side, as a restore point keeps it: whether the transaction's
 // writes are applied, its commit record live, the attempt of a prepared
 // part, and the attempt it was prepared for before a newer one adopted it
-// (adopted_from).
+// (adopted_from; with RESTORED_INQUIRY, its own attempt for a part a
+// promotion restored or an abort gave back).
 struct Side {
     applied: Bool,
     record: Bool,
@@ -472,6 +495,9 @@ struct Rw {
     aged: 0..=MAX_ATTEMPT,
     // Not in the code: whether a slot applied an attempt twice.
     again: Bool,
+    // Not in the code: the attempts that went aborting, whose abort
+    // messages may still arrive (LATE_ABORT).
+    aborted: Set<Att>,
 }
 
 impl Rw {
@@ -488,6 +514,7 @@ impl Rw {
             missing: {},
             aged: 0,
             again: false,
+            aborted: {},
         }
     }
 
@@ -503,6 +530,7 @@ impl Rw {
             Some(r) => Self {
                 ..self,
                 rec: Some(Rec { ..r, phase: p }),
+                aborted: if LATE_ABORT && p == RAborting { self.aborted | {r.attempt} } else { self.aborted },
             },
             None => self,
         }
@@ -526,16 +554,26 @@ impl Rw {
         }
     }
 
-    // abortKvPart with a time for the in-doubt check: an adopted part goes
-    // back to the attempt it was prepared for.
-    fn abort_part(self, s: Slot) -> Rw {
+    // abortKvPart, for an abort message or (inquiry) an in-doubt check's
+    // answer: an adopted part goes back to the attempt it was prepared for
+    // (with RESTORED_INQUIRY still marked as given back). With
+    // RESTORED_INQUIRY an abort message leaves a marked part to the
+    // in-doubt check (which may run at any time here).
+    fn abort_part(self, s: Slot, inquiry: Bool) -> Rw {
         let d = self.side[s];
-        match d.adopted {
-            Some(b) => Self {
-                ..self,
-                side: self.side.update(s, Side { ..d, part: Some(b), adopted: None }),
+        match (d.part, d.adopted) {
+            (Some(a), Some(b)) => if b < a {
+                let back = if RESTORED_INQUIRY { Some(b) } else { None };
+                Self {
+                    ..self,
+                    side: self.side.update(s, Side { ..d, part: Some(b), adopted: back }),
+                }
+            } else if !inquiry {
+                self
+            } else {
+                self.drop_part(s)
             },
-            None => self.drop_part(s),
+            _ => self.drop_part(s),
         }
     }
 
@@ -645,8 +683,18 @@ impl Rw {
     action abort(self, s: Slot) -> Rw {
         require let Some(r) = self.rec;
         require r.phase == RAborting;
-        let t = if self.side[s].part == Some(r.attempt) { self.abort_part(s) } else { self };
+        let t = if self.side[s].part == Some(r.attempt) { self.abort_part(s, false) } else { self };
         Self { ..t, acks: t.acks | {s} }
+    }
+
+    // An abort of attempt `a` arrives late at slot s (abortKvPart): a copy
+    // of one sent while it was aborting, or, without OWN_ABORTS, sent by a
+    // run of `a` that lost the race to decide and found a newer attempt
+    // (any attempt before the last: `a` may have committed).
+    action late_abort(self, s: Slot, a: Att) -> Rw {
+        require LATE_ABORT;
+        require a in self.aborted || (!OWN_ABORTS && a < self.last);
+        if self.side[s].part == Some(a) { self.abort_part(s, false) } else { self }
     }
 
     action finish(self) -> Rw {
@@ -699,7 +747,7 @@ impl Rw {
     action check(self, s: Slot) -> Rw {
         require let Some(a) = self.side[s].part;
         match self.rec {
-            None => if self.remembered(a) { self.apply_part(s, a) } else { self.abort_part(s) },
+            None => if self.remembered(a) { self.apply_part(s, a) } else { self.abort_part(s, true) },
             Some(r) => {
                 let going = r.phase == RPreparing || r.phase == RCommitting || r.phase == RCommitted;
                 if a == r.attempt || (OLDER_PART && a < r.attempt && going) {
@@ -708,12 +756,12 @@ impl Rw {
                     } else if going {
                         self.apply_part(s, a)
                     } else {
-                        self.abort_part(s)
+                        self.abort_part(s, true)
                     }
                 } else if TOMBSTONE && a < r.known_since && self.remembered(a) {
                     self.apply_part(s, a)
                 } else {
-                    self.abort_part(s)
+                    self.abort_part(s, true)
                 }
             },
         }
@@ -760,12 +808,18 @@ impl Rw {
         Self { ..self, saved: self.saved.update(s, Some(self.side[s])) }
     }
 
+    // A copy restored to that point is promoted: with RESTORED_INQUIRY it
+    // marks the parts it restored (markRestoredKvParts).
     action rewind(self, s: Slot) -> Rw {
         require !self.rewound;
         require let Some(d) = self.saved[s];
+        let marked = match (d.part, d.adopted) {
+            (Some(a), None) => if RESTORED_INQUIRY { Side { ..d, adopted: Some(a) } } else { d },
+            _ => d,
+        };
         Self {
             ..self,
-            side: self.side.update(s, d),
+            side: self.side.update(s, marked),
             rewound: true,
             missing: if d.part == None && !d.applied { self.missing | {s} } else { self.missing },
         }
@@ -781,7 +835,7 @@ impl Rw {
             self.purge(),
             self.age(),
             any s: Slot {
-                any a: Att { self.late_prepare(s, a) },
+                any a: Att { self.late_prepare(s, a), self.late_abort(s, a) },
                 self.prepare(s, false),
                 self.prepare(s, true),
                 self.commit(s),
@@ -880,4 +934,37 @@ model late_prepare_unguarded {
     const AGE_GUARD = false;
     invariants = [Rw::once];
     expect = invariant(Rw::once);
+}
+
+// As `rewound`, with aborts that arrive late: a copy of one sent while
+// its attempt was aborting, delayed past later attempts, may reach the
+// rewound slot.
+model late_abort {
+    ..rewound;
+    const LATE_ABORT = true;
+}
+
+// Before both fixes: attempt 1 commits in both slots and its record is
+// purged; the transaction is sent again and attempt 2 finds both applied.
+// A late run of attempt 1's prepare, which lost the race to decide, finds
+// a newer attempt and aborts its parts. One slot is rewound to when it held
+// attempt 1's part, and the abort drops it: the writes are in the other
+// slot only.
+model late_abort_superseded_run {
+    ..late_abort;
+    const OWN_ABORTS = false;
+    const RESTORED_INQUIRY = false;
+    expect = invariant(Rw::all_or_nothing);
+}
+
+// With the first fix only: attempt 1 is given up and its abort to s1 is
+// delayed. Attempt 2 prepares both slots and commits s2. s1 is rewound to
+// when it held attempt 1's part (which stands for attempt 2's: its commit
+// applies it), and the late abort of attempt 1 drops it. Attempt 2's
+// commit finds no part in s1, takes it as done long ago, and finishes:
+// the writes are in s2 only.
+model late_abort_drops_restored_part {
+    ..late_abort;
+    const RESTORED_INQUIRY = false;
+    expect = invariant(Rw::all_or_nothing);
 }

@@ -139,8 +139,10 @@ and the docs site do not ship in the Worker.
     before any shard is called. Enforced: `src/scope.ts` `requireKeys`, `requirePrefix`; checked by semguard
     `scoped-data-routes` (a check runs before any shard, coordinator, read cache or R2 call on every path from
     a data route handler; which keys it names is left to review and tests), and `data-routes-reach-objects-via-router`
-    (the data routes name no Durable Object namespace, so the router's and `coordinatorFor`'s calls are the
-    only ways in that rule has to know). Keys, prefixes and cursors are
+    (the data routes name no Durable Object namespace, take no stub and read no `env` binding by a computed
+    name, so the router's and `coordinatorFor`'s calls are the only ways in that rule has to know). A key,
+    prefix or cursor reaches SQLite only as a bound parameter, never as SQL text: checked by semguard
+    `sql-text-from-constants`. Keys, prefixes and cursors are
     ordered as the shard's SQLite orders them (UTF-8 bytes), never with JavaScript's `<`, which orders
     UTF-16 code units: `src/kv.ts` `compareKeys`; checked by semguard `keys-compared-in-sqlite-order` (also
     no comparator-less `.sort()` and no `localeCompare` in `src/`; sorts of ASCII shard names and account ids
@@ -180,8 +182,13 @@ and the docs site do not ship in the Worker.
     taken as done; a promoted copy's part of an earlier attempt of the transaction, or of a committed one
     whose record was purged (remembered in `kv_committed`), commits with the rest, and a newer attempt
     adopts it and gives it back if it aborts; a prepare of an attempt that began more than a day ago (a
-    commit record's life) is refused, so a stale one never applies a committed attempt again. Enforced: `src/kv-txn.ts`, `src/coordinator.ts`, `src/kv-coordinator.ts`; modelled in
-    `specs/kv-commit-expiry.spock`; that a `transactionSync` callback never waits (no `await`, no
+    commit record's life) is refused, so a stale one never applies a committed attempt again; a very late
+    abort never drops a part whose writes a later attempt committed elsewhere: a coordinator run that lost
+    the race to decide aborts its parts only while the record says its own attempt is aborting or aborted,
+    and an abort message leaves a part a promotion restored, or an abort gave back, to the in-doubt check
+    (`adopted_from` equal to its attempt; `markRestoredKvParts`). Enforced: `src/kv-txn.ts`
+    (`abortKvPart`), `src/coordinator.ts`, `src/kv-coordinator.ts` (`prepare`), `Shard.promoteCopy`;
+    modelled in `specs/kv-commit-expiry.spock` (late aborts, `late_abort`); that a `transactionSync` callback never waits (no `await`, no
     call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
 - sinks: shard SQL across slots.
 
@@ -213,8 +220,13 @@ and the docs site do not ship in the Worker.
     its record's purge and that attempt is given up (an adopted hold goes back to the attempt it was made
     for); a leg the coordinator recorded as lost is never applied later by that attempt (its commit leaves a
     tombstone that refuses a late prepare, `lost_legs`, which moves with its slot), only by the transfer
-    sent again. Enforced: `src/ledger.ts`,
-    `src/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
+    sent again; a very late abort never drops money a later attempt moved: a coordinator run that lost the
+    race to decide aborts its legs only while the record says its own attempt is aborting or aborted, and
+    an abort message leaves a hold a promotion restored, or an abort gave back, to the in-doubt check
+    (`adopted_from` equal to its attempt; `markRestoredHolds`). Enforced: `src/ledger.ts`,
+    `src/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator.ts` (`resolve`, `prepare`),
+    `Shard.decideForgotten`, `Shard.promoteCopy`; modelled in `specs/transfer.spock` (a rewound shard
+    with three messages in flight and two attempts, `rewound_wide`); that the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
     `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.
@@ -290,7 +302,7 @@ and the docs site do not ship in the Worker.
     `client/src/index.ts`; that every retried write (a key's PUT or DELETE, a commit, a transfer) sends an
     `idempotency-key` is checked by semguard `client-encodes-paths`, and that `StrataErrorCode` names every
     server error code by `error-codes-complete`, and that a body is read only in `readBody`, under the time
-    limit and with its failures mapped, by `client-bodies-typed`. The client never writes to the application's console
+    limit and with its failures mapped, by `client-bodies-typed` (also a body iterated, piped or read through `.call`). The client never writes to the application's console
     (semguard `console-only-in-log`).
 - sinks: the HTTP request to stratadb.
 
@@ -329,10 +341,14 @@ and the docs site do not ship in the Worker.
   starts with an account's id) are logged by the Coordinator and the Shard only as `logRef` (`src/log.ts`: the first 16 hex
   digits of their SHA-256, which an operator can compute from an id; account ids are guessable, so this keeps
   them out of the logs' text, not secret from someone with a candidate id); checked by the same rule (no
-  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). Remaining: multi-slot
-  key-value commits log their `txnId` (the client's `Idempotency-Key`). The environment (every binding and token), a
+  field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). So is a multi-slot
+  key-value commit's `txnId` (the client's `Idempotency-Key`), as `txnRef`. A domain error's reason, the
+  text a client sees, can name a key, an account or an id: errors are logged by `errorFields`
+  (`src/log.ts`), which logs a `DomainError` by its code alone; checked by semguard
+  `domain-errors-logged-by-code` (no log line reads a `.message` or `.reason`). The environment (every binding and token), a
   request (its `Authorization` header) and a request's context are never handled whole: checked by semguard
-  `env-never-whole` (none is logged, serialized, enumerated with `Object.*` or spread).
+  `env-never-whole` (none is logged, serialized, cloned, enumerated with `Object.*` or `Reflect.ownKeys` or
+  spread, nor a local set to one or a literal holding one).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard

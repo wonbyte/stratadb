@@ -72,7 +72,11 @@
 // than the one called off (a retry of endPromotion that lands after the
 // reopen, STALE_ENDS) is ignored, as is any end reaching a shard that is
 // not a restored copy (one discarded, which forgets what it reopened)
-// (ROUNDS).
+// (ROUNDS). Reopens may land late too (LATE_REOPENS): a reopen of round r
+// deletes the end whatever round recorded it, which is safe because no
+// round after r ever begins once a copy took over (checkCopies abandons
+// only while none has), so the only end a late reopen can meet is of
+// round r itself (`no_round_after_reopen`, model `late_reopen`).
 //
 // discardCopy asks the Directory whether a promotion names the copy, then
 // deletes it after the await: a plan stored in between still names it, so
@@ -112,6 +116,7 @@ const MARK_FIRST: Bool;
 const REOPEN: Bool;
 const ROUNDS: Bool;
 const STALE_ENDS: Bool;
+const LATE_REOPENS: Bool;
 
 type Shard =
     | Old
@@ -368,6 +373,8 @@ type Call =
     | Purge(K, Pid)
     // Shard.endPromotion, as a retry that may land late.
     | End(K, Pid, Round)
+    // Shard.reopenPromotion, likewise.
+    | Reopen(K, Pid, Round)
 
 struct OldSh {
     st: OldSt,
@@ -758,6 +765,12 @@ impl Steps {
         let id = run.row.id;
         Self {
             ..self,
+            net:
+                if REOPEN && LATE_REOPENS {
+                    self.net | {Reopen(k, id, run.row.round) for k: K}
+                } else {
+                    self.net
+                },
             cp:
                 if REOPEN {
                     {
@@ -974,6 +987,30 @@ impl Steps {
                     }
                 }
             },
+            Reopen(k, id, round) => {
+                let cs = s.cp[k];
+                if cs.took == Some(id) {
+                    s
+                } else {
+                    Self {
+                        ..s,
+                        cp:
+                            s.cp.update(
+                                k,
+                                CopySh {
+                                    ..cs,
+                                    ended: cs.ended - {id},
+                                    reopened:
+                                        if ROUNDS && cs.reopened[id] < round {
+                                            cs.reopened.update(id, round)
+                                        } else {
+                                            cs.reopened
+                                        },
+                                }
+                            ),
+                    }
+                }
+            },
             Promote(k, id, g) => {
                 let cs = s.cp[k];
                 let current = match s.row {
@@ -1064,6 +1101,22 @@ impl Steps {
         }
     }
 
+    // A reopen calls off the last round of its promotion: once one is
+    // sent (and may land late), no later round of that promotion begins,
+    // for a copy took over and no copy is ever found unfit again. So a
+    // late reopen never erases a later round's end.
+    fn no_round_after_reopen(self) -> Bool {
+        all c in self.net {
+            match c {
+                Reopen(_k, id, round) => match self.row {
+                    Some(row) => row.id != id || row.round == round,
+                    None => true,
+                },
+                _ => true,
+            }
+        }
+    }
+
     fn settled(self) -> Bool {
         self.row == None
         ==> all k: K {
@@ -1141,6 +1194,7 @@ model fixed {
     const REOPEN = true;
     const ROUNDS = true;
     const STALE_ENDS = false;
+    const LATE_REOPENS = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -1219,6 +1273,7 @@ model steps {
         Steps::one_owner,
         Steps::settled,
         Steps::planned,
+        Steps::no_round_after_reopen,
     ];
 }
 
@@ -1239,6 +1294,7 @@ model steps_end {
         Steps::one_owner,
         Steps::settled,
         Steps::planned,
+        Steps::no_round_after_reopen,
     ];
     properties = [Steps::ends];
     fairness = [
@@ -1246,6 +1302,16 @@ model steps_end {
         weakly_fair(|s: Steps| s.shards()),
         weakly_fair(|s: Steps| s.operator()),
     ];
+}
+
+// Two copies, every call late or repeated, crashed runs: a promotion
+// abandoned, called off because a copy took over, and its reopens landing
+// late. No later round begins after a reopen, so a late reopen finds
+// nothing it should not forget (`no_round_after_reopen`).
+model late_reopen {
+    ..steps;
+    const COPIES = 2;
+    const PROMOS = 1;
 }
 
 // Before the fixes: two runs at once, the second acting on the row as it
@@ -1350,6 +1416,7 @@ model carried_on {
         Steps::one_owner,
         Steps::settled,
         Steps::planned,
+        Steps::no_round_after_reopen,
     ];
     properties = [Steps::carried_on];
     fairness = [

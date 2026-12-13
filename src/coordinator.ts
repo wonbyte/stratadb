@@ -818,9 +818,17 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * A run that loses that race may have prepared a leg AFTER the winner
    * already delivered an abort (its prepare was slower). That hold would
    * otherwise sit, blocking the account's funds, until the shard's in-doubt
-   * check. So a losing run that finds this attempt aborting or aborted, or
-   * superseded by a newer attempt, aborts the legs it prepared itself. The
-   * abort only removes a hold of exactly this leg and attempt.
+   * check. So a losing run that finds this attempt aborting or aborted
+   * aborts the legs it prepared itself. The abort only removes a hold of
+   * exactly this leg and attempt.
+   *
+   * A run that finds its attempt superseded by a newer one aborts nothing:
+   * the record no longer says how this attempt ended. It may have
+   * committed (the newer attempt being the id sent again after the record
+   * was purged), and a late abort of it reaching a promoted copy restored
+   * to when it held this attempt's leg would drop money the other leg has
+   * moved. A hold it left is adopted by the newer attempt's prepare or
+   * settled by the in-doubt check.
    */
   private async prepare(record: TxnRecord): Promise<void> {
     const legs = legsOf(record);
@@ -860,11 +868,10 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
 
     const now = this.require(record.transfer.transferId);
-    const stillThisAttempt = now.attempt === record.attempt;
-    const goingAhead =
-      stillThisAttempt &&
-      (now.state === "committing" || now.state === "committed");
-    if (!goingAhead && now.state !== "preparing") {
+    const abortingThisAttempt =
+      now.attempt === record.attempt &&
+      (now.state === "aborting" || now.state === "aborted");
+    if (abortingThisAttempt) {
       await Promise.all(
         legs
           .filter((_, index) => votes[index]?.yes === true)
@@ -1111,7 +1118,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   private require(transferId: string): TxnRecord {
     const record = this.read(transferId);
     if (record === null) {
-      throw new Error(`no transaction ${transferId} is recorded here`);
+      throw new Error(
+        `no transaction ${logRef(transferId)} (logRef) is recorded here`,
+      );
     }
     return record;
   }

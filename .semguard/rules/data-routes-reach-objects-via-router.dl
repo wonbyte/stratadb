@@ -9,15 +9,23 @@
 % in. A stub taken in the route itself (`ctx.env.SHARD.getByName(...)`,
 % `env.COORDINATOR.getByName("pool#1").run(...)`) would bypass the map,
 % the retry list and the coordinator's naming, and be one more way in for
-% those rules to know (THREAT-MODEL.md, I5, I7, I21). So
-% src/routes-kv.ts, routes-batch.ts, routes-transactions.ts and
-% routes-ledger.ts never name the SHARD, COORDINATOR or DIRECTORY
+% those rules to know (THREAT-MODEL.md, I5, I7, I21). So the data
+% routes (every src/routes-*.ts but routes-admin.ts and routes-backup.ts,
+% the /admin ones) never name the SHARD, COORDINATOR or DIRECTORY
 % namespace: as a member (`env.SHARD`, `env["SHARD"]`) or a destructured
-% or local name. CONTRIBUTING.md, "Security rules".
+% or local name. A stub is taken (`getByName`, `idFromName`,
+% `idFromString`, `newUniqueId`) only in the modules that own the objects
+% or run operator flows: router, coordinator, directory, shard, the
+% scheduled sweep in index, and the /admin modules (routes-admin,
+% routes-backup, audit, cluster-restore, restore-keys); a new one is added
+% here, where a reviewer sees it. And nothing in src/ reads `env` by a
+% computed name (`env[name]`), which could name any binding.
+% CONTRIBUTING.md, "Security rules".
 
 data_route(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes-(kv|batch|transactions|ledger)\.ts$").
+  startsWith(File, "src/routes-"),
+  notMatchesRegex(File, "^src/routes-(admin|backup)\.ts$").
 
 found(File, Line, N) :-
   ts:expr(_, _, Kind, N, File, Line),
@@ -28,5 +36,26 @@ found(File, Line, N) :-
   ts:binding(_, _, _, N, File, Line),
   data_route(File),
   matchesRegex(N, "^(SHARD|COORDINATOR|DIRECTORY)$").
+
+stub_maker(File) :-
+  ts:file(File),
+  matchesRegex(File, "^src/(router|coordinator|directory|shard|index|routes-admin|routes-backup|audit|cluster-restore|restore-keys)\.ts$").
+found(File, Line, Method) :-
+  ts:expr(C, _, call, Method, File, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Method, "^(getByName|idFromName|idFromString|newUniqueId)$"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, Method, _, _),
+  !stub_maker(File).
+
+% `env`, or a cast of it, read by a computed name.
+env_ref(E) :- ts:expr(E, _, name, env, _, _).
+env_ref(E) :- ts:expr(E, _, member, env, _, _).
+env_ref(E) :- ts:expr(E, _, Kind, _, _, _), matchesRegex(Kind, "^(as|satisfies|non_null|paren)$"), ts:operand(E, 0, X), env_ref(X).
+found(File, Line, "env[...]") :-
+  ts:expr(M, _, member, "", File, Line),
+  startsWith(File, "src/"),
+  ts:operand(M, 0, X),
+  env_ref(X).
 
 found(File, Line, What)

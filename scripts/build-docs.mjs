@@ -9,8 +9,11 @@
 // anything else in the repository (source files, LICENSE) go to GitHub.
 // A link to anything but http(s), mailto, an anchor or a relative path
 // (`javascript:`, `data:`) is rendered as a dead "#" link, and raw HTML
-// in the Markdown keeps only a few tags and attributes (the README's logo
-// and badges), so a page cannot carry script.
+// in the Markdown keeps only whole tags from a short list, with a few
+// attributes (the README's logo and badges); anything else is text. A
+// Content-Security-Policy on every page runs only the site's own inline
+// scripts (by hash) and mermaid from jsDelivr, should markup get past
+// that.
 
 import {
   cpSync,
@@ -20,6 +23,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join, normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Marked } from "marked";
@@ -57,6 +61,54 @@ const MERMAID_IMPORT_MAP = JSON.stringify({
     ]),
   ),
 });
+
+/** The pages' inline scripts: the menu button, and mermaid's loader. */
+const MENU_SCRIPT = `
+  const button = document.querySelector(".menu");
+  button.addEventListener("click", () => {
+    const open = document.body.classList.toggle("nav-open");
+    button.setAttribute("aria-expanded", String(open));
+  });
+`;
+const MERMAID_SCRIPT = `
+  import mermaid from "${MERMAID}";
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  mermaid.initialize({ startOnLoad: true, theme: dark ? "dark" : "neutral", securityLevel: "strict" });
+`;
+const scriptHash = (text) =>
+  `'sha256-${createHash("sha256").update(text).digest("base64")}'`;
+
+/**
+ * Each page's Content-Security-Policy: scripts only from the site, from
+ * jsDelivr (mermaid) and the inline scripts above by their hashes, so a
+ * script that got into a page's markup does not run. Styles may be
+ * inline: mermaid writes its diagrams' styles into the page. Images from
+ * anywhere over https (the README's badges). A browser without import
+ * map integrity loads mermaid's files unchecked, but still only from
+ * jsDelivr.
+ */
+function csp(diagrams) {
+  const scripts = [
+    "'self'",
+    scriptHash(MENU_SCRIPT),
+    ...(diagrams
+      ? [
+          "https://cdn.jsdelivr.net",
+          scriptHash(MERMAID_IMPORT_MAP),
+          scriptHash(MERMAID_SCRIPT),
+        ]
+      : []),
+  ];
+  return [
+    "default-src 'self'",
+    `script-src ${scripts.join(" ")}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' https: data:",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ");
+}
 
 /** Every page: its source, its file, and its place in the navigation. */
 const PAGES = [
@@ -197,42 +249,133 @@ const HTML_ATTRIBUTES = new Set([
   "width",
 ]);
 
+/** One whole tag at a position: name, attributes (quoted values may hold `>`), end. */
+const TAG =
+  /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:\s+[^\s"'<>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(\/?)>/y;
+const COMMENT = /<!--[\s\S]*?-->/y;
+
+/** One allowed tag rebuilt from its parts, or null for any other. */
+function allowedTag(close, name, rest, selfClosing, source) {
+  const lower = name.toLowerCase();
+  if (!HTML_TAGS.has(lower)) return null;
+  if (close) return `</${lower}>`;
+  const attributes = [];
+  for (const [, attribute, a, b, c] of rest.matchAll(
+    /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g,
+  )) {
+    const key = attribute.toLowerCase();
+    if (!HTML_ATTRIBUTES.has(key)) continue;
+    let value = a ?? b ?? c ?? "";
+    if (key === "href" || key === "src") value = rewriteLink(value, source);
+    if (
+      key === "srcset" &&
+      /[a-z][a-z0-9+.-]*:/i.test(value) &&
+      !/^https?:/i.test(value)
+    )
+      continue;
+    attributes.push(` ${key}="${escapeHtml(value)}"`);
+  }
+  return `<${lower}${attributes.join("")}${selfClosing ? " /" : ""}>`;
+}
+
 /**
- * Raw HTML with only allowed tags and attributes: any other tag is shown
- * as text, any other attribute (an `on*` handler, `style`) dropped, and a
- * URL by `rewriteLink`'s rules. Comments are dropped.
+ * Raw HTML with only allowed tags and attributes, read left to right: a
+ * whole allowed tag is rebuilt from its parts (any other attribute, an
+ * `on*` handler or `style`, dropped; a URL by `rewriteLink`'s rules), a
+ * comment is dropped, and every other `<` is escaped, so that whatever
+ * is not a whole allowed tag (another tag, an unterminated one such as
+ * `<div` at the end of a block, which the browser would finish with the
+ * next block's markup) reaches the page as text.
  */
 function sanitizeHtml(html, source) {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(
-      /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g,
-      (tag, close, name, rest) => {
-        const lower = name.toLowerCase();
-        if (!HTML_TAGS.has(lower)) return escapeHtml(tag);
-        if (close) return `</${lower}>`;
-        const attributes = [];
-        for (const [, attribute, a, b, c] of rest.matchAll(
-          /([a-zA-Z_:][a-zA-Z0-9_:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g,
-        )) {
-          const key = attribute.toLowerCase();
-          if (!HTML_ATTRIBUTES.has(key)) continue;
-          let value = a ?? b ?? c ?? "";
-          if (key === "href" || key === "src")
-            value = rewriteLink(value, source);
-          if (
-            key === "srcset" &&
-            /[a-z][a-z0-9+.-]*:/i.test(value) &&
-            !/^https?:/i.test(value)
-          )
-            continue;
-          attributes.push(` ${key}="${escapeHtml(value)}"`);
-        }
-        const selfClosing = /\/\s*$/.test(rest) ? " /" : "";
-        return `<${lower}${attributes.join("")}${selfClosing}>`;
-      },
+  let out = "";
+  let at = 0;
+  while (at < html.length) {
+    const open = html.indexOf("<", at);
+    if (open === -1) {
+      out += html.slice(at);
+      break;
+    }
+    out += html.slice(at, open);
+    COMMENT.lastIndex = open;
+    if (COMMENT.test(html)) {
+      at = COMMENT.lastIndex;
+      continue;
+    }
+    TAG.lastIndex = open;
+    const tag = TAG.exec(html);
+    const kept =
+      tag === null
+        ? null
+        : allowedTag(tag[1], tag[2], tag[3], tag[4] === "/", source);
+    if (kept === null) {
+      out += "&lt;";
+      at = open + 1;
+    } else {
+      out += kept;
+      at = TAG.lastIndex;
+    }
+  }
+  return out;
+}
+
+// The sanitiser, checked on what it must stop before any page is built:
+// in its output, every `<` starts a whole allowed tag with no handler, no
+// style and no script URL.
+function unsafeMarkup(clean) {
+  for (
+    let at = clean.indexOf("<");
+    at !== -1;
+    at = clean.indexOf("<", at + 1)
+  ) {
+    TAG.lastIndex = at;
+    const tag = TAG.exec(clean);
+    if (
+      tag === null ||
+      !HTML_TAGS.has(tag[2].toLowerCase()) ||
+      /\bon[a-z]*\s*=|\bstyle\s*=|javascript:/i.test(tag[3])
     )
-    .replace(/<(?![a-zA-Z/])/g, "&lt;");
+      return true;
+  }
+  return false;
+}
+for (const html of [
+  '<div\nonmouseover="alert(1)"\n\n',
+  "<script>alert(1)</script>",
+  '<img src=x onerror="alert(1)">',
+  '<a href="javascript:alert(1)">x</a>',
+  '<img src="x" alt="a>b" onerror=alert(1)>',
+  "<div <script>alert(1)</script>",
+  "<!-- <script>alert(1)</script>",
+  '<p title="x"onclick="alert(1)">',
+  '<svg onload="alert(1)">',
+  '<p style="background:url(x)">',
+  "<div\n",
+]) {
+  const clean = sanitizeHtml(html, "README.md");
+  if (unsafeMarkup(clean)) {
+    throw new Error(
+      `docs: the sanitiser let through ${JSON.stringify(html)}: ${JSON.stringify(clean)}`,
+    );
+  }
+}
+for (const [html, kept] of [
+  [
+    '<p align="center"><img src="https://x.example/l.svg" alt="l" width="9"></p>',
+    '<p align="center"><img src="https://x.example/l.svg" alt="l" width="9"></p>',
+  ],
+  ["<br/>", "<br />"],
+  [
+    "<details><summary>a</summary>b</details>",
+    "<details><summary>a</summary>b</details>",
+  ],
+]) {
+  const clean = sanitizeHtml(html, "README.md");
+  if (clean !== kept) {
+    throw new Error(
+      `docs: the sanitiser changed ${JSON.stringify(html)} to ${JSON.stringify(clean)}`,
+    );
+  }
 }
 
 function render(page) {
@@ -308,10 +451,12 @@ function layout(page, { body, toc, title }) {
           .join("")}</ul></nav>`
       : "";
   const source = `${REPO}/blob/main/${page.source}`;
+  const diagrams = body.includes('class="mermaid"');
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${csp(diagrams)}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(page.source === "README.md" ? "stratadb" : `${title} · stratadb`)}</title>
 <meta name="description" content="stratadb: key-value storage, ACID transactions and a money-safe ledger on Cloudflare.">
@@ -334,21 +479,11 @@ ${body}
 ${contents}
 </main>
 </div>
-<script>
-  const button = document.querySelector(".menu");
-  button.addEventListener("click", () => {
-    const open = document.body.classList.toggle("nav-open");
-    button.setAttribute("aria-expanded", String(open));
-  });
-</script>
+<script>${MENU_SCRIPT}</script>
 ${
-  body.includes('class="mermaid"')
+  diagrams
     ? `<script type="importmap">${MERMAID_IMPORT_MAP}</script>
-<script type="module">
-  import mermaid from "${MERMAID}";
-  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-  mermaid.initialize({ startOnLoad: true, theme: dark ? "dark" : "neutral", securityLevel: "strict" });
-</script>`
+<script type="module">${MERMAID_SCRIPT}</script>`
     : ""
 }
 </body>

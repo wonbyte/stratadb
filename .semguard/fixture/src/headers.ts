@@ -29,3 +29,9 @@ export function badHeaderNames(request: Request, name: string) {
     request.headers.get(BUILT_HEADER),
   ];
 }
+// Found in review: an UPPER_CASE parameter or `let` is no constant.
+export function badUpperNames(request: Request, HEADER_NAME: string) {
+  let LATER_HEADER = "if-match";
+  LATER_HEADER = HEADER_NAME;
+  return [request.headers.get(HEADER_NAME), request.headers.get(LATER_HEADER)];
+}

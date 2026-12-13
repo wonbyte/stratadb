@@ -522,9 +522,11 @@ export function readDelta(
  * transaction that checked the slot is importing.
  *
  * An image from a source running older code, from before a column was
- * added (during a deploy), has fewer values: the missing trailing columns
- * get their schema defaults, as the migration that added them gave them
- * to the rows that existed then (as applyRow does for a restore). An image
+ * added (during a deploy, or after a rollback), has fewer values: a row
+ * the target already holds keeps its own values of the missing trailing
+ * columns, and a new row gets their schema defaults, as the migration
+ * that added them gave them to the rows that existed then (as applyRow
+ * does for a restore). An image
  * from newer code, with more columns than this code knows, is refused;
  * the runbook says not to rebalance during a deploy.
  * @throws DomainError `invalid_request` for an image of another slot, one
@@ -555,6 +557,31 @@ export function applyDelta(
         );
       }
       const columns = spec.columns.slice(0, change.row.length);
+      if (columns.length < spec.columns.length) {
+        // A short image updates only the columns it has: a row the target
+        // already holds keeps its own trailing values (copied in full
+        // before the source was rolled back to code without them).
+        const key = spec.primaryKey.map(
+          (column) => change.row[spec.columns.indexOf(column)] ?? null,
+        );
+        const where = spec.primaryKey
+          .map((column) => `${column} = ?`)
+          .join(" AND ");
+        const held =
+          sql
+            .exec(`SELECT 1 FROM ${spec.name} WHERE ${where}`, ...key)
+            .toArray().length > 0;
+        if (held) {
+          sql.exec(
+            `UPDATE OR REPLACE ${spec.name}
+             SET ${columns.map((column) => `${column} = ?`).join(", ")}
+             WHERE ${where}`,
+            ...change.row,
+            ...key,
+          );
+          continue;
+        }
+      }
       sql.exec(
         `INSERT OR REPLACE INTO ${spec.name} (${columns.join(", ")})
          VALUES (${columns.map(() => "?").join(", ")})`,

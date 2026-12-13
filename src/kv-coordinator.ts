@@ -37,7 +37,7 @@
 import { DomainError, type Failure, type Result } from "./errors";
 import type { KvRead, KvWrite } from "./kv";
 import type { KvPartRef, KvPrepareOutcome } from "./kv-txn";
-import { errorFields, log } from "./log";
+import { errorFields, log, logRef } from "./log";
 import type { Migration } from "./migrations";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "./retry";
 import { callOwner } from "./router";
@@ -284,7 +284,7 @@ export class KvTxnEngine {
     } catch (error) {
       log("warn", "transaction left to the recovery alarm", {
         requestId,
-        txnId: request.txnId,
+        txnRef: logRef(request.txnId),
         ...errorFields(error),
       });
       return {
@@ -506,7 +506,7 @@ export class KvTxnEngine {
     } catch (error) {
       const attempts = this.noteFailedRecovery(txnId);
       log("warn", "transaction recovery attempt failed", {
-        txnId,
+        txnRef: logRef(txnId),
         requestId: row.request_id,
         attempts,
         ...errorFields(error),
@@ -549,8 +549,17 @@ export class KvTxnEngine {
 
   /**
    * Phase one: every vote, then the decision by compare-and-set. A run that
-   * loses the race to a decision other than commit aborts the parts it
-   * prepared itself, so their locks do not wait for the in-doubt check.
+   * loses the race and finds its own attempt aborting or aborted aborts the
+   * parts it prepared itself, so their locks do not wait for the in-doubt
+   * check. The abort only touches a part of exactly this attempt.
+   *
+   * A run that finds its attempt superseded by a newer one aborts nothing:
+   * the record no longer says how this attempt ended. It may have
+   * committed (the newer attempt being the transaction sent again after
+   * the record was purged), and a late abort of it reaching a promoted copy
+   * restored to when it held this attempt's part would leave the writes in
+   * the other slots only. A part it left is adopted by the newer attempt's
+   * prepare or settled by the in-doubt check.
    */
   private async prepare(record: KvTxnRecord): Promise<void> {
     const votes = await Promise.all(
@@ -566,10 +575,10 @@ export class KvTxnEngine {
       this.decide("committing", null, replayed, record);
     }
     const now = this.require(record.txnId);
-    const goingAhead =
+    const abortingThisAttempt =
       now.attempt === record.attempt &&
-      (now.state === "committing" || now.state === "committed");
-    if (!goingAhead && now.state !== "preparing") {
+      (now.state === "aborting" || now.state === "aborted");
+    if (abortingThisAttempt) {
       await Promise.all(
         record.parts
           .filter((_, index) => votes[index]?.yes === true)
@@ -627,7 +636,7 @@ export class KvTxnEngine {
     );
     if (rowsWritten > 0) {
       log("info", "transaction decided", {
-        txnId: record.txnId,
+        txnRef: logRef(record.txnId),
         requestId: record.requestId,
         decision: state,
         failure: failure?.code,
@@ -690,7 +699,7 @@ export class KvTxnEngine {
           };
     if (gone.length > 0) {
       log("warn", "transaction finished without parts to commit", {
-        txnId: record.txnId,
+        txnRef: logRef(record.txnId),
         requestId: record.requestId,
         slots: gone,
       });
@@ -709,7 +718,7 @@ export class KvTxnEngine {
       record.attempt,
     );
     log("info", "transaction finished", {
-      txnId: record.txnId,
+      txnRef: logRef(record.txnId),
       requestId: record.requestId,
       state: terminal,
     });
@@ -811,7 +820,9 @@ export class KvTxnEngine {
   private require(txnId: string): KvTxnRecord {
     const record = this.read(txnId);
     if (record === null) {
-      throw new Error(`no transaction ${txnId} is recorded here`);
+      throw new Error(
+        `no transaction ${logRef(txnId)} (logRef) is recorded here`,
+      );
     }
     return record;
   }
