@@ -1,0 +1,67 @@
+% The environment, a request and its context are never handled whole.
+%
+% `env` holds every binding and secret of the deployment (API_TOKEN,
+% ADMIN_TOKEN and their _NEXT), a request carries the caller's
+% `Authorization` header, and a request's context (`ctx`) holds both.
+% Each is read one named field at a time: secrets only in `secretFor`
+% (secrets-only-in-secretFor), headers by name (header-reads-by-constant).
+% Handled whole, they would carry those along unseen: a log line with
+% `{ env }` or `JSON.stringify(ctx)` writes the tokens to the logs, and
+% `Object.values(env)` or `{ ...request.headers }` hands them to whatever
+% comes next (THREAT-MODEL.md, G1, I2). So in src/, `env`, `ctx` and
+% `request` (a name so called, or a member `.env` or `.request`), and a
+% request's `.headers`, are never an argument of `JSON.stringify`,
+% `Object.values`, `entries`, `keys`, `assign` or `fromEntries`, nor of a
+% log call (`log`, `console.*`) or a field of an object handed to one, nor
+% spread (`...env`). CONTRIBUTING.md, "Security rules".
+
+whole(X) :- ts:expr(X, _, name, N, _, _), matchesRegex(N, "^(env|ctx|request)$").
+whole(X) :- ts:expr(X, _, member, N, _, _), matchesRegex(N, "^(env|request)$").
+whole(X) :-
+  ts:expr(X, _, member, headers, _, _),
+  ts:operand(X, 0, R),
+  ts:expr(R, _, _, request, _, _).
+whole(X) :- ts:expr(X, _, as, _, _, _), ts:operand(X, 0, Y), whole(Y).
+
+% `Global.method(...)`.
+global_call(C, Global, Method, File, Line) :-
+  ts:expr(C, _, call, Method, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, Method, _, _),
+  ts:operand(Callee, 0, G),
+  ts:expr(G, _, name, Global, _, _).
+
+sink(C, File, Line) :- global_call(C, "JSON", "stringify", File, Line).
+sink(C, File, Line) :-
+  global_call(C, "Object", Method, File, Line),
+  matchesRegex(Method, "^(values|entries|keys|assign|fromEntries)$").
+sink(C, File, Line) :-
+  ts:expr(C, _, call, log, File, Line),
+  startsWith(File, "src/").
+sink(C, File, Line) :-
+  ts:expr(C, _, call, Method, File, Line),
+  matchesRegex(Method, "^(log|info|warn|error|debug)$"),
+  startsWith(File, "src/"),
+  ts:operand(C, 0, Member),
+  ts:operand(Member, 0, Target),
+  ts:expr(Target, _, name, console, _, _).
+
+found(File, Line, Name) :-
+  sink(C, File, Line),
+  ts:argument(C, _, X),
+  whole(X),
+  ts:expr(X, _, _, Name, _, _).
+found(File, Line, Name) :-
+  sink(C, File, Line),
+  ts:argument(C, _, Obj),
+  ts:property(Obj, _, X),
+  whole(X),
+  ts:expr(X, _, _, Name, _, _).
+found(File, Line, Name) :-
+  ts:spread(_, X),
+  whole(X),
+  ts:expr(X, _, _, Name, File, Line),
+  startsWith(File, "src/").
+
+found(File, Line, What)

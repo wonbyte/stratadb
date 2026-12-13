@@ -37,6 +37,16 @@ src/dynamic.ts:22 no-dynamic-code
 src/dynamic.ts:5 no-dynamic-code
 src/dynamic.ts:8 no-dynamic-code
 src/dynamic.ts:9 no-dynamic-code
+src/env.ts:14 env-never-whole
+src/env.ts:15 env-never-whole
+src/env.ts:16 env-never-whole
+src/env.ts:17 env-never-whole
+src/env.ts:18 env-never-whole
+src/env.ts:19 env-never-whole
+src/env.ts:19 idempotency-header-validated
+src/env.ts:20 env-never-whole
+src/env.ts:20 idempotency-header-validated
+src/env.ts:21 env-never-whole
 src/errors.ts:27 errors-carry-no-internals
 src/errors.ts:29 errors-carry-no-internals
 src/errors.ts:34 errors-carry-no-internals
@@ -53,6 +63,7 @@ src/idempotency.ts:17 idempotency-header-validated
 src/idempotency.ts:20 idempotency-header-validated
 src/idempotency.ts:22 idempotency-header-validated
 src/idempotency.ts:26 idempotency-header-validated
+src/idempotency.ts:28 env-never-whole
 src/idempotency.ts:28 idempotency-header-validated
 src/idempotency.ts:38 idempotency-header-validated
 src/idempotency.ts:41 idempotency-header-validated

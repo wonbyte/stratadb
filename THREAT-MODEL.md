@@ -321,7 +321,9 @@ and the docs site do not ship in the Worker.
   them out of the logs' text, not secret from someone with a candidate id); checked by the same rule (no
   field named `transferId`, `accountId`, `lostLegs`... but through `logRef`). Remaining: `src/shard.ts` still
   logs a leg's or a hold's raw `transferId` (the rule names it as the file still to change), and multi-slot
-  key-value commits log their `txnId` (the client's `Idempotency-Key`).
+  key-value commits log their `txnId` (the client's `Idempotency-Key`). The environment (every binding and token), a
+  request (its `Authorization` header) and a request's context are never handled whole: checked by semguard
+  `env-never-whole` (none is logged, serialized, enumerated with `Object.*` or spread).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard
