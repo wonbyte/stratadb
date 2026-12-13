@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- Fix: `POST /admin/shards/<copy>/snapshot` on a restored copy that had
+  not been promoted never answered, and kept the copy busy: the snapshot
+  waited for change records the copy does not keep. It now answers `400`,
+  and a snapshot whose log cannot reach its end fails instead of waiting.
+
 - Fix: a promoted restored copy aborted a hold it had restored once the
   transfer's coordinator had forgotten it (a day after it finished), even
   when the transfer had committed and the other leg's money had moved: the

@@ -488,6 +488,7 @@ curl -s -X POST -H "$AUTH" "$URL/admin/shards/shard-0/snapshot"
 ```
 
 Only one snapshot of a shard runs at a time; a second request answers 409.
+A restored copy that has not been promoted is not backed up, and answers 400.
 
 **Rebuild a shard from R2** into a new, empty shard name. The source is
 not touched:

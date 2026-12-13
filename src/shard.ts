@@ -901,9 +901,21 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /**
    * Writes a complete snapshot of this shard to R2 now.
-   * @returns `snapshot_in_progress` when one is already running.
+   * @returns `snapshot_in_progress` when one is already running, and
+   *   `invalid_request` for a restored copy that has not been promoted.
    */
   async takeSnapshot(): Promise<Result<SnapshotManifest>> {
+    if (readBackupState(this.sql).restoredFrom !== null) {
+      // An inert copy keeps no log of its own, so no snapshot of it could
+      // ever be completed; once promoted it takes one by itself.
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          reason: `${this.shardName()} is a restored copy, which is not backed up until it is promoted`,
+        },
+      };
+    }
     if (this.snapshotRunning) {
       return {
         ok: false,
