@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- A promoted copy no longer aborts a hold of an earlier, aborted attempt
+  of a transfer that the client then sent again and that committed: the
+  coordinator answers such a hold (the same leg, an older attempt) with
+  the current attempt's decision, waiting while it prepares. Aborting it
+  left the transfer on the other leg only, creating money. On a shard
+  that was never rewound such a hold is adopted by the next attempt's
+  prepare, so nothing changes there.
+
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`
   by prefix compared live keys with JavaScript's UTF-16 order, so with

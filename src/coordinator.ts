@@ -489,10 +489,13 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * decision. Read-only.
    *
    * The asker names the exact leg it holds, attempt included, and is told
-   * "commit" only if that leg belongs to the CURRENT attempt and that
-   * attempt has decided to commit. A hold from a superseded attempt, or one
-   * that does not match the stored transfer, is told to abort: committing it
-   * would apply a transfer nobody decided.
+   * "commit" only if that leg is a leg of the CURRENT attempt's transfer
+   * and that attempt has decided to commit. A hold that does not match the stored
+   * transfer is told to abort: committing it would apply a transfer nobody
+   * decided. A hold of an earlier attempt that matches the stored transfer
+   * exactly is told to commit once the current attempt has decided to: it
+   * is the same leg, on a promoted copy restored to before the current
+   * attempt adopted it (see below), and waits while that attempt prepares.
    *
    * "No record" is answered `unknown`: a record is always written before
    * the first prepare is sent, so a missing record means the transaction
@@ -507,14 +510,33 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     if (record === null) {
       return "unknown";
     }
-    if (
-      !legsOf(record).some((known) => sameLeg(known, leg)) ||
-      record.state === "aborting" ||
-      record.state === "aborted"
-    ) {
+    if (record.state === "aborting" || record.state === "aborted") {
       return "abort";
     }
-    return record.state === "preparing" ? "pending" : "commit";
+    if (legsOf(record).some((known) => sameLeg(known, leg))) {
+      return record.state === "preparing" ? "pending" : "commit";
+    }
+    if (
+      leg.attempt < record.attempt &&
+      legsOf(record).some((known) =>
+        sameLeg({ ...known, attempt: leg.attempt }, leg),
+      )
+    ) {
+      // The exact leg of the current transfer, held by an earlier attempt
+      // (aborted, or the id would not have been reused). On a shard never
+      // rewound the current attempt's prepare adopts such a hold (holds.ts
+      // prepareLeg), so it is asked about only until that prepare lands,
+      // and once the attempt has decided no earlier hold of the leg is
+      // left: the attempt holds it, or its entry is in the ledger and a
+      // late prepare creates no hold. A promoted restored copy can still
+      // hold it, restored to before the current attempt adopted it, and
+      // lacking the leg. It is the same leg (one per account and transfer
+      // id), so it takes the current attempt's decision: committing the
+      // hold applies exactly the entry that attempt would have; aborting
+      // it would leave the other leg's money moved on one side only.
+      return record.state === "preparing" ? "pending" : "commit";
+    }
+    return "abort";
   }
 
   /** Returns the stored transaction, or null. For operators and tests. */

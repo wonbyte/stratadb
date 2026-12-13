@@ -1,4 +1,4 @@
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Directory } from "../src/directory";
 import type { Result } from "../src/errors";
@@ -323,5 +323,92 @@ describe("a promotion whose copy goes away", () => {
     expect(body.error).toBe("promotion_refused");
     expect((await status()).promotion).toBeNull();
     expect((await getKey(KEY)).status).toBe(200);
+  });
+});
+
+describe("a promoted copy's in-doubt holds", () => {
+  let counter = 0;
+  /** A fresh account id that the initial map places on `shard`. */
+  function accountOn(prefix: string, shard: string): string {
+    for (;;) {
+      const id = `${prefix}-${Date.now()}-${++counter}`;
+      if (initialOwner(id) === shard) return id;
+    }
+  }
+
+  async function open(id: string, kind = "user"): Promise<void> {
+    const response = await callJson("PUT", `/ledger/accounts/${id}`, { kind });
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    await response.body?.cancel();
+  }
+
+  async function transfer(
+    transferId: string,
+    fromAccount: string,
+    toAccount: string,
+    amount: number,
+  ): Promise<void> {
+    const response = await callJson(
+      "POST",
+      "/ledger/transfers",
+      { fromAccount, toAccount, amount },
+      { "idempotency-key": transferId },
+    );
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    await response.body?.cancel();
+  }
+
+  async function balance(id: string): Promise<number> {
+    const response = await call(`/ledger/accounts/${id}`);
+    return (await response.json<{ balance: number }>()).balance;
+  }
+
+  it("commits a hold of an earlier attempt whose transfer then committed", async () => {
+    const bank = accountOn("bank", "shard-3");
+    const alice = accountOn("alice", SOURCE);
+    const bob = accountOn("bob", "shard-2");
+    await open(bank, "system");
+    await open(alice);
+    await open(bob);
+    await transfer(accountOn("fund", "shard-3"), bank, alice, 100);
+    const transferId = accountOn("t", "shard-3");
+    // Attempt 1 prepares alice's debit; the restore point is taken; then
+    // attempt 1 is aborted.
+    const earlier = {
+      transferId,
+      accountId: alice,
+      counterparty: bob,
+      amount: -40,
+      attempt: 1,
+    };
+    valueOf(await shardStub(SOURCE).prepareTransfer(earlier, "r"));
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(SOURCE).abortTransfer(earlier, "r"));
+    // The client sends the transfer again: a new attempt commits it.
+    await transfer(transferId, alice, bob, 40);
+    expect(await balance(alice)).toBe(60);
+    expect(await balance(bob)).toBe(40);
+    await shardStub(SOURCE).flushLog();
+    // alice's shard is restored to the restore point and promoted: it
+    // holds attempt 1's debit, and not the committed entry.
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const promoted = await promote(COPY);
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    await runInDurableObject(shardStub(COPY), (_instance, state) => {
+      state.storage.sql.exec("UPDATE holds SET check_at = 0");
+    });
+    await runDurableObjectAlarm(shardStub(COPY));
+    const holds = await runInDurableObject(
+      shardStub(COPY),
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM holds")
+          .one().n,
+    );
+    expect(holds).toBe(0);
+    // The transfer is on both legs, as it was before the restore.
+    expect(await balance(alice)).toBe(60);
+    expect(await balance(bob)).toBe(40);
   });
 });
