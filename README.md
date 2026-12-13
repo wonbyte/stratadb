@@ -11,6 +11,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml"><img alt="Deploy" src="https://github.com/wonbyte/stratadb/actions/workflows/deploy.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <img alt="TypeScript strict" src="https://img.shields.io/badge/TypeScript-strict-3178c6">
   <img alt="Runtime dependencies" src="https://img.shields.io/badge/runtime%20dependencies-0-success">

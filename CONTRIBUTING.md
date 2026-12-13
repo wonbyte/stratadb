@@ -22,7 +22,9 @@ npm run check   # types, formatting, the full suite inside workerd, security rul
 npm run dev     # a local stratadb on http://localhost:8787
 ```
 
-`npm run check` must pass before every commit; CI runs the same command. It
+`npm run check` must pass before every commit; CI (GitHub Actions,
+`.github/workflows/ci.yml`) runs the same command on every pull request,
+on the Node.js of `.nvmrc` and on Node.js 22.12. It
 also builds the documentation site into `site/` (`npm run docs`) and fails
 on a broken link; open `site/index.html` to read it as published.
 After changing `wrangler.jsonc`, run `npm run types`.
@@ -70,6 +72,12 @@ checksummed release); other arguments go to semguard:
 `scripts/semguard.sh facts --file <path>` shows what rules see.
 
 ## Pull requests
+
+Open pull requests against `main` on
+[GitHub](https://github.com/wonbyte/stratadb); the template lists what a
+reviewer checks. A pull request merges once CI passes and it is reviewed;
+merging deploys it to production after the maintainer's approval
+([deploying](docs/deploying.md#deploying)).
 
 - One change per pull request, with tests. A bug fix comes with a test
   that fails without it.
