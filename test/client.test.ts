@@ -3,7 +3,12 @@
  */
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { LIMITS, Strata, StrataError } from "../client/src/index";
+import {
+  LIMITS,
+  MAX_RESPONSE_BYTES,
+  Strata,
+  StrataError,
+} from "../client/src/index";
 import { resetCluster } from "./cluster";
 import { callJson, unique, uniqueOnShard } from "./helpers";
 import { slotOf } from "../src/partition";
@@ -835,5 +840,149 @@ describe("client: retries", () => {
     await db.kv.get(unique("k"));
     expect(callers).toEqual(["client-test", "client-test"]);
     expect(() => new Strata({ token: "t" })).toThrow(TypeError);
+  });
+});
+
+describe("client: what it refuses", () => {
+  // Built at run time, so that no literal here looks like a credential.
+  const secret = ["not", "a", "real", "secret", crypto.randomUUID()].join("-");
+
+  function thrown(make: () => unknown): unknown {
+    try {
+      make();
+    } catch (error) {
+      return error;
+    }
+    return null;
+  }
+
+  it("names a bad token, caller or url without quoting it", () => {
+    for (const options of [
+      { url: "https://stratadb.test", token: `${secret}\n` },
+      { url: "https://stratadb.test", token: `${secret} x` },
+      { url: "https://stratadb.test", token: "t", caller: `${secret}\r\n` },
+      { url: `https://user:${secret}@stratadb.test`, token: "t" },
+      { url: `https://${secret}@stratadb.test`, token: "t" },
+      { url: `not a url ${secret}`, token: "t" },
+      { url: `ftp://stratadb.test/${secret}`, token: "t" },
+    ]) {
+      const error = thrown(() => new Strata(options));
+      expect(error, JSON.stringify(options)).toBeInstanceOf(TypeError);
+      expect(String((error as Error).message)).not.toContain(secret);
+    }
+  });
+
+  it("refuses plain http but to this machine", () => {
+    const error = thrown(
+      () => new Strata({ url: "http://stratadb.test", token: "t" }),
+    );
+    expect(error).toBeInstanceOf(TypeError);
+    for (const url of [
+      "http://localhost:8787",
+      "http://127.0.0.1:8787/",
+      "http://[::1]:8787",
+      "https://stratadb.test",
+    ]) {
+      expect(() => new Strata({ url, token: "t" }), url).not.toThrow();
+    }
+    // Through a binding, the URL only fills in request URLs.
+    expect(
+      () =>
+        new Strata({
+          url: "http://stratadb",
+          token: "t",
+          binding: { fetch: worker },
+        }),
+    ).not.toThrow();
+  });
+
+  it("names a bad header value without quoting it", async () => {
+    const db = client({ fetch: () => Promise.resolve(Response.json({})) });
+    const error = await db.kv
+      .put("k", "v", { idempotencyKey: `${secret}\n` })
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+    expect(String((error as Error).message)).toContain("idempotency-key");
+    expect(String((error as Error).message)).not.toContain(secret);
+  });
+
+  it("follows no redirect and does not retry one", async () => {
+    const modes: string[] = [];
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        modes.push(request.redirect);
+        return Promise.resolve(
+          new Response(null, {
+            status: 307,
+            headers: { location: "https://elsewhere.test/kv/k" },
+          }),
+        );
+      },
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 307, code: "bad_response" });
+    expect((error as StrataError).outcomeUnknown).toBe(true);
+    expect(calls).toBe(1);
+    expect(modes).toEqual(["manual"]);
+    // A 304 is no redirect.
+    expect(
+      await client({
+        fetch: () => Promise.resolve(new Response(null, { status: 304 })),
+      }).health(),
+    ).toBe(false);
+  });
+
+  it("reads no answer larger than MAX_RESPONSE_BYTES", async () => {
+    expect(MAX_RESPONSE_BYTES).toBeGreaterThan(LIMITS.valueBytes);
+    const chunk = new Uint8Array(1024 * 1024);
+    let calls = 0;
+    const db = client({
+      fetch: () => {
+        calls += 1;
+        let sent = 0;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            sent += chunk.byteLength;
+            controller.enqueue(chunk);
+            if (sent > MAX_RESPONSE_BYTES + chunk.byteLength) {
+              controller.close();
+            }
+          },
+        });
+        return Promise.resolve(new Response(body, { status: 200 }));
+      },
+    });
+    const error = await db.kv.getBytes("k").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 200, code: "bad_response" });
+    expect(String((error as Error).message)).toContain("larger than");
+    expect(calls).toBe(1);
+  });
+
+  it("reads no answer that says it is larger", async () => {
+    let pulled = 0;
+    const db = client({
+      fetch: () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            controller.enqueue(new Uint8Array(16));
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(body, {
+            headers: { "content-length": String(MAX_RESPONSE_BYTES + 1) },
+          }),
+        );
+      },
+    });
+    const error = await db.kv.getBytes("k").catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: "bad_response" });
+    expect(String((error as Error).message)).toContain("larger than");
+    expect(pulled).toBeLessThanOrEqual(1);
   });
 });

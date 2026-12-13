@@ -764,6 +764,23 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- An error the client makes for a request it cannot build names the bad
+  input without its value. Before, it copied the platform's message,
+  which quotes the token, an idempotency key or the URL's password; the
+  token, `caller` and `url` are now checked when the client is made (a
+  `TypeError`), and header values before each request.
+- Redirects are no longer followed (requests are sent with
+  `redirect: "manual"`): a redirect is a `bad_response` StrataError
+  (outcome unknown), never retried. Following one sent the token, and a
+  write's body, wherever it pointed.
+- A `url` of plain `http:` is refused unless it names this machine
+  (`localhost`, `127.0.0.1`, `[::1]`) or a `binding` carries the
+  requests: the token would cross the network in the clear. A `url` with
+  a user name or password is refused.
+- An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB, exported); a
+  larger one, or one whose `Content-Length` says so, is a `bad_response`
+  StrataError, never retried, instead of being read into memory whole.
+
 - A lone UTF-16 surrogate in a `kv.list` prefix or `after`, a string
   value of `kv.put`, or a key or value of `transactions.read` /
   `transactions.commit` throws a `StrataError` (status 0,

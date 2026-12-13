@@ -49,6 +49,15 @@ export interface StrataOptions {
   readonly maxRetryAfterMs?: number;
 }
 
+/**
+ * The largest answer the client reads, in bytes: 64 MiB, above the largest
+ * stratadb sends (a 25 MiB value read with `getBytes`, or a batch read of
+ * 100 inline values whose every character JSON escapes, about 39 MiB). A
+ * larger answer, or one whose `Content-Length` says it is larger, is not
+ * read: a `bad_response` StrataError, never retried.
+ */
+export const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
 /** stratadb's limits, as its API enforces them. */
 export const LIMITS = {
   /** Bytes of UTF-8 in a key. */
@@ -408,6 +417,22 @@ export class Strata {
     if (options.url === undefined && options.binding === undefined) {
       throw new TypeError("stratadb: pass a url or a binding");
     }
+    // Checked here, and named without their values: an error that quoted
+    // one would carry the token, or the password in a URL, into whatever
+    // logs it.
+    if (typeof options.token !== "string" || !TOKEN.test(options.token)) {
+      throw new TypeError(
+        "stratadb: the token must be printable ASCII without spaces",
+      );
+    }
+    if (options.caller !== undefined && !HEADER_VALUE.test(options.caller)) {
+      throw new TypeError(
+        "stratadb: the caller has characters a header cannot carry",
+      );
+    }
+    if (options.url !== undefined) {
+      checkUrl(options.url, options.binding === undefined);
+    }
     this.#options = options;
     this.#origin = (options.url ?? DEFAULT_ORIGIN).replace(/\/+$/, "");
     this.kv = new KvApi(this);
@@ -449,6 +474,11 @@ export class Strata {
       } catch (error) {
         if (request.signal?.aborted) {
           throw request.signal.reason;
+        }
+        // An answer the client refuses (a redirect, one too large): the
+        // same every time, so never retried.
+        if (error instanceof StrataError) {
+          throw error;
         }
         if (attempt >= retries || !transient(error)) {
           throw transportError(error);
@@ -511,6 +541,7 @@ export class Strata {
     }
     try {
       const response = await this.#fetch(prepared.request(signal));
+      refuseRedirect(response);
       return {
         status: response.status,
         statusText: response.statusText,
@@ -533,6 +564,19 @@ export class Strata {
    *   they cannot be built.
    */
   #prepare(request: Send): Prepared {
+    // Header values are checked by name before Headers sees them: its
+    // errors quote the value (an idempotency key, the token).
+    for (const [name, value] of Object.entries(request.headers ?? {})) {
+      if (value !== undefined && !HEADER_VALUE.test(value)) {
+        throw new StrataError(
+          0,
+          "invalid_request",
+          `stratadb: the request cannot be built: the ${name} header has characters a header cannot carry`,
+          null,
+          null,
+        );
+      }
+    }
     try {
       const url = new URL(`${this.#origin}${request.path}`);
       for (const [name, value] of Object.entries(request.query ?? {})) {
@@ -556,19 +600,29 @@ export class Strata {
         headers.set("content-type", "application/json");
         body = JSON.stringify(request.json);
       }
-      const init = { method: request.method, headers, body };
+      // A redirect is never followed: it would carry the token, and a
+      // write's body, to wherever it points. "manual" hands it back
+      // (refuseRedirect turns it into an error); Workers have no "error".
+      const init: RequestInit = {
+        method: request.method,
+        headers,
+        body,
+        redirect: REDIRECT,
+      };
       // Fails now, not on the first attempt, if they do not make a request.
-      new Request(url, { method: init.method, headers });
+      new Request(url, { method: request.method, headers, redirect: REDIRECT });
       return {
         request: (signal) => new Request(url, { ...init, signal }),
       };
     } catch (error) {
+      // Not the error's message: the URL's, the Headers' and the
+      // Request's quote what they were given (the token, a key).
       throw new StrataError(
         0,
         "invalid_request",
-        `stratadb: the request cannot be built: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
+        `stratadb: the request cannot be built (${
+          error instanceof Error ? error.name : typeof error
+        })`,
         null,
         null,
       );
@@ -1286,6 +1340,11 @@ async function readBody(
   if (stream === null) {
     return new Uint8Array(0);
   }
+  const declared = Number(response.headers.get("content-length") ?? 0);
+  if (declared > MAX_RESPONSE_BYTES) {
+    void stream.cancel().catch(() => {});
+    throw tooLarge(response);
+  }
   const reader = stream.getReader();
   // A cancel resolves a pending read as done; the check after it throws.
   const onAbort = () => void reader.cancel(signal.reason).catch(() => {});
@@ -1299,8 +1358,11 @@ async function readBody(
       if (done) {
         break;
       }
-      chunks.push(value);
       size += value.byteLength;
+      if (size > MAX_RESPONSE_BYTES) {
+        throw tooLarge(response);
+      }
+      chunks.push(value);
     }
     signal.throwIfAborted();
     const bytes = new Uint8Array(size);
@@ -1312,9 +1374,89 @@ async function readBody(
     return bytes;
   } catch (error) {
     void reader.cancel(error).catch(() => {});
+    if (error instanceof StrataError) {
+      throw error;
+    }
     throw new BodyFailure(response.status, error);
   } finally {
     signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** An answer larger than {@link MAX_RESPONSE_BYTES}: not read. */
+function tooLarge(response: Response): StrataError {
+  return new StrataError(
+    response.status,
+    "bad_response",
+    `stratadb: the answer is larger than ${MAX_RESPONSE_BYTES} bytes, which the client does not read`,
+    response.headers.get("x-request-id"),
+    null,
+  );
+}
+
+/** How every request treats a redirect: handed back, never followed. */
+const REDIRECT = "manual";
+
+/** A token: printable ASCII, no spaces (it follows "Bearer "). */
+const TOKEN = /^[\x21-\x7e]+$/;
+
+/** What a header value may hold: Latin-1 without control characters. */
+const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+/** Hosts a plain-http URL may name: this machine only. */
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Checks the deployment's URL without quoting it (it may carry a
+ * password): an http(s) URL with no user name or password, and https
+ * unless it names this machine (or a binding carries the requests).
+ * @throws TypeError when it is not.
+ */
+function checkUrl(url: string, overNetwork: boolean): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new TypeError("stratadb: the url is not a valid URL");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new TypeError(
+      "stratadb: the url must not carry a user name or password",
+    );
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new TypeError("stratadb: the url must be https");
+  }
+  if (
+    overNetwork &&
+    parsed.protocol === "http:" &&
+    !LOCAL_HOSTS.has(parsed.hostname)
+  ) {
+    throw new TypeError(
+      "stratadb: the url must be https (http only for localhost, 127.0.0.1 or [::1]): the token would cross the network in the clear",
+    );
+  }
+}
+
+/**
+ * Refuses a redirect (requests are sent with `redirect: "manual"`): a
+ * 3xx other than 304, or the opaque answer a browser gives for one.
+ * @throws StrataError `bad_response` (outcome unknown): something in front
+ *   of stratadb answered, and a write may or may not have reached it.
+ */
+function refuseRedirect(response: Response): void {
+  if (
+    String(response.type) === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400 && response.status !== 304)
+  ) {
+    void response.body?.cancel().catch(() => {});
+    throw new StrataError(
+      response.status,
+      "bad_response",
+      "stratadb: the answer is a redirect, which the client does not follow",
+      response.headers.get("x-request-id"),
+      null,
+    );
   }
 }
 
