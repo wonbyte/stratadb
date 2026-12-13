@@ -44,6 +44,11 @@ changes.
   `after` cursor that is not a valid key; both went to the shard
   unchecked.
 
+- Fix: `POST /admin/clients` read its body with the 4 KiB limit of other
+  JSON bodies, so a valid scope with long key prefixes answered 413. It
+  now reads up to 77,410 bytes, the largest valid scope's JSON with
+  every string escaped at its longest.
+
 - Fix: `POST /admin/clients` with a long but valid scope answered 500
   (KV metadata holds at most 1024 bytes). Such a scope is now kept in the
   record only, and `GET /admin/clients` reads it from there.

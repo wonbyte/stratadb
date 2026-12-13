@@ -318,7 +318,9 @@ the retry reports what happened.
 lowercase letters, digits and `-`, not `default` or `admin`, which name
 the deployment's own tokens; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
-`{ "name", "token", "scope" }`. `GET /admin/clients` lists
+`{ "name", "token", "scope" }`. Its body may be up to 77,410 bytes, room
+for the largest valid scope however its strings are escaped.
+`GET /admin/clients` lists
 names, creation times and scopes. KV has no "create if absent": creating
 a name is checked, written and then read back, and of two creations of
 one name at once the one whose write lost usually answers `409

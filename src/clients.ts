@@ -27,7 +27,7 @@
  */
 
 import { DomainError } from "./errors";
-import { MAX_ID_BYTES } from "./validation";
+import { MAX_ID_BYTES, MAX_KEY_BYTES } from "./validation";
 
 /** Allowed client names: the same shape as caller names (see http.ts). */
 export const CLIENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -89,6 +89,33 @@ export const UNSCOPED_CLIENT: ClientScope = {
 
 /** Most key prefixes, or account id prefixes, one client may be given. */
 export const MAX_SCOPE_PREFIXES = 20;
+
+/**
+ * The longest JSON a string of `bytes` UTF-8 bytes can take, quotes
+ * included, written without whitespace: every byte as `\u00XX` at worst
+ * (a control character, which JSON.stringify writes so).
+ */
+function maxJsonString(bytes: number): number {
+  return 6 * bytes + 2;
+}
+
+/** The same for an array of `count` such strings. */
+function maxJsonArray(count: number, itemBytes: number): number {
+  return 2 + count * maxJsonString(itemBytes) + (count - 1);
+}
+
+/**
+ * The largest body POST /admin/clients reads: `{ "name", "scope" }` with
+ * the longest name and scope validateScope accepts, every string at its
+ * longest JSON, plus room for the field names and punctuation. A body
+ * with whitespace on top may pass it (413).
+ */
+export const MAX_CREATE_CLIENT_BODY_BYTES =
+  256 +
+  maxJsonString(32) +
+  maxJsonArray(MAX_SCOPE_PREFIXES, MAX_KEY_BYTES) +
+  maxJsonString("system".length) +
+  maxJsonArray(MAX_SCOPE_PREFIXES, MAX_ID_BYTES);
 
 /** A stored scope as it is enforced: what an older record lacks is "all". */
 function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {
@@ -374,7 +401,7 @@ function validateScope(raw: unknown): ClientScope {
         (prefix) =>
           typeof prefix === "string" &&
           prefix.length > 0 &&
-          encoder.encode(prefix).byteLength <= 512,
+          encoder.encode(prefix).byteLength <= MAX_KEY_BYTES,
       ))
   ) {
     throw new DomainError(

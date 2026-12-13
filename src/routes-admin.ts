@@ -44,7 +44,12 @@ import {
   readJsonObject,
   type RequestContext,
 } from "./http";
-import { createClient, deleteClient, listClients } from "./clients";
+import {
+  createClient,
+  deleteClient,
+  listClients,
+  MAX_CREATE_CLIENT_BODY_BYTES,
+} from "./clients";
 import { loadConfig, saveConfig, validateConfig } from "./config";
 import { log } from "./log";
 import type { OrphanSweepStatus } from "./orphan-sweep";
@@ -174,7 +179,7 @@ async function getClients(ctx: RequestContext): Promise<Response> {
 
 /** The token is in this response only; it is not stored and not logged. */
 async function postClient(ctx: RequestContext): Promise<Response> {
-  const body = await readJsonObject(ctx.request);
+  const body = await readJsonObject(ctx.request, MAX_CREATE_CLIENT_BODY_BYTES);
   const created = await createClient(ctx.env, body["name"], body["scope"]);
   log("info", "api client created", {
     requestId: ctx.requestId,

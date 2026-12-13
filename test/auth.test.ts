@@ -1,9 +1,14 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { requireBearerToken } from "../src/auth";
-import { createClient as createStoredClient } from "../src/clients";
+import {
+  createClient as createStoredClient,
+  MAX_CREATE_CLIENT_BODY_BYTES,
+  MAX_SCOPE_PREFIXES,
+} from "../src/clients";
 import { sha256Hex } from "../src/digest";
 import { DomainError } from "../src/errors";
+import { MAX_ID_BYTES, MAX_KEY_BYTES } from "../src/validation";
 import {
   call,
   callAnonymous,
@@ -771,6 +776,49 @@ describe("client scopes", () => {
       ledger: "read",
       accounts: null,
     });
+  });
+
+  it("creates and lists a client with the largest scope there is", async () => {
+    // POST /admin/clients read its body with the default limit of 4 KiB,
+    // far below the largest scope validateScope accepts (found in review).
+    // Control characters are what JSON.stringify writes longest (\u0001).
+    const keys = Array.from(
+      { length: MAX_SCOPE_PREFIXES },
+      (_, i) => String.fromCharCode(1 + i) + "\u0001".repeat(MAX_KEY_BYTES - 1),
+    );
+    const accounts = Array.from(
+      { length: MAX_SCOPE_PREFIXES },
+      (_, i) => `${String(i).padStart(2, "0")}${"a".repeat(MAX_ID_BYTES - 3)}:`,
+    );
+    const name = `max-${unique("scope").toLowerCase()}`.slice(0, 32);
+    const body = JSON.stringify({
+      name,
+      scope: { keys, ledger: "system", accounts },
+    });
+    expect(body.length).toBeGreaterThan(60_000);
+    expect(body.length).toBeLessThanOrEqual(MAX_CREATE_CLIENT_BODY_BYTES);
+    const created = await call("/admin/clients", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    expect(created.status, await created.clone().text()).toBe(201);
+    await created.body?.cancel();
+    const listed = await (
+      await call("/admin/clients")
+    ).json<{ clients: { name: string; scope: unknown }[] }>();
+    expect(listed.clients.find((c) => c.name === name)?.scope).toEqual({
+      keys,
+      ledger: "system",
+      accounts,
+    });
+    // One byte more of scope is refused as invalid, not as too large.
+    const tooLong = await callJson("POST", "/admin/clients", {
+      name: `max-${unique("over").toLowerCase()}`.slice(0, 32),
+      scope: { keys: [...keys.slice(1), `${keys[0]}\u0001`] },
+    });
+    expect(tooLong.status).toBe(400);
+    await tooLong.body?.cancel();
   });
 
   it("treats a record from before account scopes as every account", async () => {
