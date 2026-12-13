@@ -10,7 +10,7 @@ stratadb is a key-value store with multi-key transactions and a double-entry led
 Worker (`src/index.ts`) over SQLite Durable Objects (shards), with KV (shard map, runtime config), R2
 (backups, large values) and the Cache API (read cache). Each deployment is one Worker, deployed by hand
 with Wrangler from `wrangler.jsonc`, with a single operator, used by server-side applications. The
-TypeScript client (`client/`) is published on npm by hand. Tests (`test/`), `scripts/` (operator tools)
+TypeScript client (`client/`) is published on npm from GitHub Actions (`client.yml`). Tests (`test/`), `scripts/` (operator tools)
 and the docs site do not ship in the Worker.
 
 ## Principals
@@ -197,17 +197,22 @@ and the docs site do not ship in the Worker.
 
 ### S7 CI
 
-- paths: `.github/workflows/ci.yml`, `.github/dependabot.yml`
+- paths: `.github/workflows/ci.yml`, `.github/workflows/client.yml`, `.github/dependabot.yml`
 - reached by: P6
 - input: PR code, including changes to the workflow file itself
 - invariants:
-  - I14 GitHub Actions only checks: its one workflow, `ci.yml`, runs `npm run check` on pull requests and
-    pushes to `main` on GitHub-hosted runners, with a `contents: read` `GITHUB_TOKEN` and checkouts that
-    keep no credentials. No workflow deploys, publishes or talks to Cloudflare, and the repository holds
-    no Actions secrets or environments, so a pull request (forks, branches of this repository and
-    Dependabot alike) has nothing to steal. Enforced: `.github/workflows/ci.yml` (`permissions`,
+  - I14 GitHub Actions checks and publishes the client, nothing else: `ci.yml` runs `npm run check` on pull
+    requests and pushes to `main` on GitHub-hosted runners, with a `contents: read` `GITHUB_TOKEN` and
+    checkouts that keep no credentials. No workflow deploys or talks to Cloudflare, and the repository
+    holds no Actions secrets, so a pull request (forks, branches of this repository and Dependabot alike)
+    has nothing to steal. Enforced: `.github/workflows/ci.yml` (`permissions`,
     `persist-credentials: false`, no `secrets.` reference), approval for fork pull requests,
     docs/deploying.md "Continuous integration".
+  - I15 Only `main` can publish the client: `client.yml`'s publish job runs in the `npm` environment,
+    whose deployment-branch rule admits only `main`, and npm's trusted publisher accepts only that
+    repository, workflow and environment. It holds no npm token (OIDC, `id-token: write` on that job
+    only) and publishes only after the check passes. Enforced: `.github/workflows/client.yml`, the
+    `npm` environment's settings, the package's trusted-publisher settings on npmjs.com.
   - I22 A deploy by hand to a deployment that holds real data ends with the read-only smoke test only:
     the full smoke test, the load test and the README tour, which write data, run only against
     `wrangler dev` or a throwaway deployment. Enforced: docs/deploying.md "Rules", docs/runbook.md

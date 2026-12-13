@@ -3,7 +3,8 @@
 Notable changes to the stratadb server and to the TypeScript client
 (`@wonbyte/stratadb-client`). The server is deployed by hand from `main`;
 the client is versioned with [Semantic Versioning](https://semver.org) and
-published by hand when `client/package.json` changes.
+published to npm by GitHub Actions when its version in `client/package.json`
+changes.
 
 ## Server
 
@@ -215,9 +216,9 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
-- Published by hand (`npm publish` from `client/`), not by a workflow.
-  `publishConfig` no longer asks for provenance, which npm can only
-  generate in CI. No code changes.
+- Published to npm by the Client workflow (`.github/workflows/client.yml`)
+  when `version` changes on `main`, with provenance, by npm trusted
+  publishing from the `npm` environment. No code changes.
 
 ### 0.3.5
 

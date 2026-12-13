@@ -36,13 +36,25 @@ scripts/spock.sh check specs/transfer.spock --model no_attempts --ignore-expect
 
 ## Continuous integration
 
-GitHub Actions only builds and tests. Its one workflow,
-`.github/workflows/ci.yml`, runs on every pull request and every push to
-`main`: **check** (`npm run check`, on the Node.js of `.nvmrc`) and
-**oldest-node** (the same check on Node.js 22.12, the oldest that
-`package.json` allows). Both run on GitHub-hosted runners with a read-only
-`GITHUB_TOKEN`. No workflow holds a secret, talks to Cloudflare, deploys or
-publishes anything.
+GitHub Actions builds and tests stratadb and publishes the client; it
+never deploys. `.github/workflows/ci.yml` runs on every pull request and
+every push to `main`: **check** (`npm run check`, on the Node.js of
+`.nvmrc`) and **oldest-node** (the same check on Node.js 22.12, the oldest
+that `package.json` allows). Both run on GitHub-hosted runners with a
+read-only `GITHUB_TOKEN`.
+
+`.github/workflows/client.yml` publishes the TypeScript client
+(`@wonbyte/stratadb-client`) when a push to `main` changes `client/` and its
+version is not on npm yet: the check first, then `npm publish` with
+provenance from the `npm` environment. npm authenticates the job by trusted
+publishing (OIDC), so no npm token is stored anywhere. One-time setup:
+
+- a repository environment named `npm`, with its deployment branches limited
+  to `main`, so no other branch can enter it;
+- on npmjs.com, the package's trusted publisher set to this repository,
+  workflow `client.yml`, environment `npm`.
+
+No workflow holds a secret, talks to Cloudflare or deploys.
 
 Dependabot (`.github/dependabot.yml`) opens weekly pull requests for newer
 npm packages and GitHub Actions. Protect `main` with a branch rule that
