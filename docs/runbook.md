@@ -275,7 +275,10 @@ token belongs to (`client` in the `request` line, `blob8` in the dataset;
 `default` is `API_TOKEN`). A revoked token can keep working for up to about
 two minutes while Workers' cached copies expire. To rotate a client's
 token, create a second client (say `myapp-2`), move the application to it,
-then delete the first.
+then delete the first. Two creations of one name at once usually answer
+one token and one `409 client_exists`, but can both answer 201, leaving
+only the later token working: list the clients after creating one and
+check its `createdAt`.
 
 ## Runtime switches
 

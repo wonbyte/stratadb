@@ -275,9 +275,12 @@ function metadataOf(createdAt: number, scope: ClientScope): ClientMetadata {
  * record is read back after it is written: one whose hash is not this
  * token's means another creation won, and this one answers
  * `client_exists` instead of handing out a token that no longer works.
- * KV is eventually consistent across locations, so two creations far
- * apart within moments can still both succeed, the later write replacing
- * the earlier token; listing the clients afterwards shows one record.
+ * That catches only a write that lands between this one's write and its
+ * read-back: two creations whose writes both precede both reads (even in
+ * one location; more often across locations, KV being eventually
+ * consistent) both succeed, the later write replacing the earlier token.
+ * So this usually, not always, answers one token; listing the clients
+ * afterwards shows the record that stands (docs/api.md).
  * @throws DomainError `client_exists` when the name is taken.
  */
 export async function createClient(

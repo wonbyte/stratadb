@@ -319,12 +319,18 @@ lowercase letters, digits and `-`, not `default` or `admin`, which name
 the deployment's own tokens; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
 `{ "name", "token", "scope" }`. `GET /admin/clients` lists
-names, creation times and scopes. KV has no "create if absent": two
-creations of one name at the same moment from the same location answer
-one token and one `409 client_exists`, but two from different locations
-within KV's propagation delay (about a minute) can both answer 201, the
-later replacing the earlier's token. List the clients after creating one
-from two places at once. Put [Cloudflare
+names, creation times and scopes. KV has no "create if absent": creating
+a name is checked, written and then read back, and of two creations of
+one name at once the one whose write lost usually answers `409
+client_exists`. Not always: the read-back catches only a write that
+landed between the other's write and its read, so two creations even
+from the same location can both answer 201 (and two from different
+locations, within KV's propagation delay of about a minute, more often
+do), the later replacing the earlier's token, which then no longer
+works. After creating a client, list the clients and check that its
+`createdAt` is the one you were answered, or make a request with the new
+token; if creations may have overlapped, delete the client and create it
+again. Put [Cloudflare
 Access](https://developers.cloudflare.com/cloudflare-one/applications/)
 in front of `/admin` if you can: then a leaked admin token alone is not
 enough.

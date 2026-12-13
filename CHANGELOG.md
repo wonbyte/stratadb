@@ -50,9 +50,11 @@ changes.
 
 - Fix: two creations of one client name at once could both answer 201,
   the first handing out a token that no longer worked. The record is read
-  back after it is written, and the loser answers `409 client_exists`
-  (two creations in different locations within KV's propagation delay
-  still can both succeed; `docs/api.md`).
+  back after it is written, and the loser usually answers `409
+client_exists`. Not always: two creations, even from one location, can
+  still both succeed when neither write lands between the other's write
+  and its read-back; list the clients after creating one (`docs/api.md`,
+  "Operations").
 
 - Development only: new semguard rules `ledger-account-scope`,
   `error-codes-complete`, `no-await-in-transactionSync`,

@@ -116,9 +116,13 @@ and the docs site do not ship in the Worker.
   - I3 Token comparison is constant time over SHA-256 digests. Enforced: `src/auth.ts`; checked by semguard
     `constant-time-secret-compare`.
   - I4 Client tokens are stored only as hashes; a revoked client is refused once cached records expire
-    (N4). A creation that loses a race for its name (seen by reading the record back) answers
-    `client_exists` rather than a token that no longer works; two creations in different locations within
-    KV's propagation delay can still both succeed, the later replacing the earlier token. Enforced:
+    (N4). A creation that loses a race for its name usually answers `client_exists` rather than a token
+    that no longer works (the record is read back after it is written), but not always: the read-back
+    catches only a write landing between this one's write and its read, so two creations of one name,
+    even from one location (more often from two, within KV's propagation delay), can both succeed, the
+    later replacing the earlier token; operators list the clients after creating one (docs/api.md). KV
+    has no conditional write; an exact answer would need client records kept in a Durable Object's
+    storage rather than KV. Enforced:
     `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`.
 - sinks: every handler.
 
