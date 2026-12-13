@@ -184,11 +184,21 @@ place for the full smoke test, the load test and the README tour.
 `wrangler.jsonc` keeps the Worker's own log lines (its structured JSON
 logs) in Workers Logs and turns the platform's invocation logs and traces
 off (`observability.logs.invocation_logs` and
-`observability.traces.enabled`, both `false`). Invocation logs are on by
-default, and each records the request's URL (a path names a key, an
-account id, a prefix or a cursor) and its headers; traces record URLs
-too. Neither may reach the logs (THREAT-MODEL.md, G1), and a test fails
-if the setting is removed.
+`observability.traces.enabled`, both `false`), as well as real-time
+Issues (`observability.issues.enabled: false`), and redacts query strings
+from any URL still recorded (`observability.redact_query_string`).
+Invocation logs are on by default, and each records the request's URL (a
+path names a key, an account id, a prefix or a cursor) and its headers;
+traces record URLs too, and an issue the context of the invocation that
+raised it. None may reach the logs (THREAT-MODEL.md, G1), and a test
+fails if a setting is removed.
+
+The platform decides what metadata it attaches to a console line, and
+that can change without a change here. After deploying, open one of the
+Worker's own lines (a `request` line, say) in the dashboard's Workers
+Logs, expand its metadata and check that no field holds the request's
+URL, path or headers. If one does, turn the Worker's logs off
+(`observability.logs.enabled: false`) until it is understood.
 
 A Worker deployed before this setting still writes invocation logs: an
 operator who deployed one should deploy again (`npx wrangler deploy`).

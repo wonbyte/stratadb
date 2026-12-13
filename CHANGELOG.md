@@ -10,6 +10,19 @@ changes.
 
 ### Unreleased
 
+- Logs: Workers Logs' real-time Issues are turned off
+  (`observability.issues.enabled: false`) and query strings are redacted
+  from any URL the platform still records
+  (`observability.redact_query_string`); docs/deploying.md asks the
+  operator to check one deployed line's metadata for the request's URL.
+  test/repo-config.test.ts also fails if `logpush` is turned on or a
+  `tail_consumers` entry is added.
+- Tests: test/repo-config.test.ts's JSONC reader no longer rewrites
+  commas inside strings, and its check of jobs that hold `id-token`
+  catches `permissions: write-all`, a quoted `"id-token"`, `npm
+  clean-install` / `npm ic` / `npm rebuild` / `npm ci
+  --ignore-scripts=false`, and `npx` / `npm exec` of anything but an
+  installed devDependency's bin, in `.yml` and `.yaml` workflows.
 - Restores: a restore to a state that was replaced more than the
   retention window (30 days) ago fails with `backup_incomplete`, even
   when its log is still in R2 (pruning follows snapshots, so up to about
