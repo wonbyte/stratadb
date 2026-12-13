@@ -1118,7 +1118,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   private require(transferId: string): TxnRecord {
     const record = this.read(transferId);
     if (record === null) {
-      throw new Error(`no transaction ${transferId} is recorded here`);
+      throw new Error(
+        `no transaction ${logRef(transferId)} (logRef) is recorded here`,
+      );
     }
     return record;
   }
