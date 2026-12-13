@@ -585,7 +585,10 @@ describe("a cluster promotion one of whose copies takes over while it is being a
       state.storage.transactionSync(() => planCluster.call(instance, facts));
     });
     await directory().stepMoves(); // fences every source
-    const promotion = (await status()).promotion as Promotion;
+    const promotion = (await status()).promotion;
+    if (promotion === null) {
+      throw new Error("the promotion is planned");
+    }
     expect(promotion.state).toBe("activating");
     // A run decides to abandon it (the last copy is gone and none took
     // over), but a takeover of the first copy already in flight lands
@@ -719,13 +722,17 @@ describe("a promoted copy's in-doubt holds", () => {
 
 describe("a promotion step during a rolling deploy", () => {
   it("recognises a shard that does not have the step's method yet", async () => {
-    const stub = shardStub("shard-0") as unknown as {
-      notYetDeployed(): Promise<void>;
-    };
-    const error: unknown = await stub.notYetDeployed().then(
-      () => null,
-      (thrown: unknown) => thrown,
-    );
+    const stub = shardStub("shard-0");
+    const method: unknown = Reflect.get(stub, "notYetDeployed");
+    if (typeof method !== "function") {
+      throw new Error("a stub has every method name");
+    }
+    const error: unknown = await Promise.resolve()
+      .then(() => Reflect.apply(method, stub, []))
+      .then(
+        () => null,
+        (thrown: unknown) => thrown,
+      );
     expect(isMissingMethod(error)).toBe(true);
     expect(isMissingMethod(new Error("network connection lost"))).toBe(false);
   });
