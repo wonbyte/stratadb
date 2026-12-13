@@ -74,6 +74,14 @@ client_exists`. Not always: two creations, even from one location, can
   and its read-back; list the clients after creating one (`docs/api.md`,
   "Operations").
 
+- Development only: new semguard rules `idempotency-keys-client-scoped`
+  (the key-value and transaction routes store an `Idempotency-Key` only
+  through `storedIdempotencyKey`), `transfer-id-scoped`
+  (`requireTransferId` before any transfer reaches a shard or
+  coordinator), `keys-compared-in-sqlite-order` (no `<` on keys, cursors
+  or prefixes outside `compareKeys`) and `server-timing-api-token-only`
+  (the transfer `Server-Timing` header only for `API_TOKEN`).
+
 - Development only: semguard rules closed against ways around them
   found in review, each now a caught fixture example:
   `secrets-only-in-secretFor` (destructuring, `env[name]`),

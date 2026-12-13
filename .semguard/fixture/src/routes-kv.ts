@@ -39,3 +39,28 @@ export function handleBadLedger(ctx: object, segments: readonly string[]) {
 export function badStorage(ctx: { storage: { sql: object } }) {
   return ctx.storage.sql;
 }
+
+// Examples for .semguard/rules/idempotency-keys-client-scoped.dl.
+declare const IDEMPOTENCY_KEY_HEADER: string;
+declare function validateClientIdempotencyKey(key: unknown): void;
+declare function storedIdempotencyKey(ctx: object, key: string): string;
+declare function commit(key: string): Response;
+export function goodStoredKey(ctx: object, request: Request) {
+  const supplied = request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) return null;
+  validateClientIdempotencyKey(supplied);
+  return commit(storedIdempotencyKey(ctx, supplied));
+}
+export function badRawKey(ctx: object, request: Request) {
+  const supplied = request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) return null;
+  validateClientIdempotencyKey(supplied);
+  storedIdempotencyKey(ctx, supplied);
+  return commit(supplied);
+}
+export function badNeverStored(request: Request) {
+  const sent = request.headers.get("Idempotency-Key");
+  validateClientIdempotencyKey(sent);
+  const alias = sent as string;
+  return alias;
+}

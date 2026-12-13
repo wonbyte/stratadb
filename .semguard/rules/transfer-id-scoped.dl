@@ -1,0 +1,51 @@
+% A transfer checks the token's hold on its transfer id before it runs.
+%
+% A transfer id names the coordinator that runs a transfer and is
+% remembered in the accounts' histories: a client could take an id
+% another tenant will use (answering it `idempotency_conflict` or
+% `transfer_in_progress`) or learn that one was used. A client with
+% account prefixes therefore names its transfers under one of them, and
+% `requireTransferId` (src/scope.ts) refuses any other id
+% (THREAT-MODEL.md, I21). In src/routes-ledger.ts, followed from each
+% route handler (`handle*`) through the module's functions as in
+% ledger-account-scope, a call to `callSharedOwner` (the one-shard
+% transfer) or `coordinatorFor` (the two-phase one) is covered by an
+% earlier `requireTransferId` in a function on the way. CONTRIBUTING.md,
+% "Security rules".
+
+ledger_file("src/routes-ledger.ts").
+
+sink("src/router.ts#callSharedOwner").
+sink("src/coordinator.ts#coordinatorFor").
+
+% The first line of a function that checks the transfer id.
+checked_at(F, min(Line)) :-
+  ref(F, "src/scope.ts#requireTransferId", call, File, Line),
+  ledger_file(File).
+covered(F, Line) :-
+  ref(F, _, _, _, Line), checked_at(F, At), At < Line.
+
+route_function(F) :-
+  symbol(F, function, _),
+  defined_at(F, File, _),
+  ledger_file(File).
+
+reaches(F, G, Line) :-
+  route_function(F),
+  ref(F, G, Kind, _, Line),
+  matchesRegex(Kind, "^(call|value)$"),
+  route_function(G).
+
+exposed(F) :-
+  route_function(F),
+  ts:binding(F, _, function, Name, _, _),
+  matchesRegex(Name, "^handle[A-Z]\w*$").
+exposed(G) :- exposed(F), reaches(F, G, Line), !covered(F, Line).
+
+found(File, Line, Sink) :-
+  exposed(F),
+  ref(F, Sink, call, File, Line),
+  sink(Sink),
+  !covered(F, Line).
+
+found(File, Line, What)

@@ -136,13 +136,17 @@ and the docs site do not ship in the Worker.
   - I5 Every key named by a request, and every listing prefix, is checked against the token's prefixes
     before any shard is called. Enforced: `src/scope.ts` `requireKeys`, `requirePrefix`; checked by semguard
     `scoped-data-routes` (a check runs before any shard, coordinator, read cache or R2 call on every path from
-    a data route handler; which keys it names is left to review and tests).
+    a data route handler; which keys it names is left to review and tests). Keys, prefixes and cursors are
+    ordered as the shard's SQLite orders them (UTF-8 bytes), never with JavaScript's `<`, which orders
+    UTF-16 code units: `src/kv.ts` `compareKeys`; checked by semguard `keys-compared-in-sqlite-order`.
   - I6 Reads at a snapshot, conditional writes and idempotent replays answer only for the same key and
     request. A token with key prefixes has idempotency keys of its own (stored as `@<client>:<key>`, or
     `@<client>.<digest>` when longer than an id may be), so another client cannot take one it will use or
     learn that it used one: other scoped clients' keys carry their own names, and a client-sent
     `Idempotency-Key` starting with `@` is refused, so a token whose keys are stored as sent cannot name
-    one. Enforced: `src/kv.ts` `validateClientIdempotencyKey`, `src/scope.ts` `storedIdempotencyKey`.
+    one. Enforced: `src/kv.ts` `validateClientIdempotencyKey`, `src/scope.ts` `storedIdempotencyKey`;
+    checked by semguard `idempotency-keys-client-scoped` (in the key-value and transaction routes the
+    header's value goes to `storedIdempotencyKey` and to nothing else but a validator or a comparison).
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
@@ -186,7 +190,10 @@ and the docs site do not ship in the Worker.
     `shopify:`; key prefixes are matched as given (`shop` covers `shopify`), so operators end them in a
     separator. Enforced: `src/scope.ts` `requireAccounts`, `requireTransferId`, `src/clients.ts`
     `validateScope`, `src/routes-ledger.ts`; checked by semguard `ledger-account-scope` (`requireAccounts`
-    runs before any shard or coordinator on every path from the ledger handler).
+    runs before any shard or coordinator on every path from the ledger handler) and `transfer-id-scoped`
+    (`requireTransferId` runs before the one-shard transfer and the coordinator). Only `API_TOKEN` gets a
+    transfer's `Server-Timing` header, which says whether two accounts share a shard: checked by semguard
+    `server-timing-api-token-only`.
   - I10 A user account never goes below zero; a transfer id moves money at most once; after a promotion
     rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
     (unless that shard was restored to before it held the leg). Enforced: `src/ledger.ts`,

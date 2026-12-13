@@ -1,0 +1,71 @@
+% Only the deployment's own token is told how a transfer ran.
+%
+% A transfer's Server-Timing header says whether its two accounts share a
+% shard ("local" or "2pc") and how long the coordinator's phases took: it
+% describes the cluster's layout and load, which a tenant need not learn
+% about other tenants' accounts. `postTransfer` (src/routes-ledger.ts)
+% sets it only for `API_TOKEN` (the client `DEFAULT_CLIENT`: the load
+% test, an operator) (THREAT-MODEL.md, I21). In src/, the header's name
+% (a "server-timing" string, in any case, or a constant of the file set
+% to one) is used only in the branch taken when a comparison
+% `... === DEFAULT_CLIENT` holds: the consequent of a conditional
+% expression or an `if` whose test makes it; its own constant's
+% declaration aside. CONTRIBUTING.md, "Security rules".
+
+timing_string(E) :-
+  ts:expr(E, _, string, S, File, _),
+  startsWith(File, "src/"),
+  matchesRegex(S, "(?i)^server-timing$").
+declaration(E) :- ts:binding_init(_, E).
+
+use(E) :- timing_string(E), !declaration(E).
+use(E) :-
+  ts:expr(E, _, name, _, File, _),
+  startsWith(File, "src/"),
+  ts:names(E, B),
+  ts:binding_init(B, I),
+  timing_string(I).
+
+% The syntax tree above a use.
+above(Id, P) :- use(E), ts:expr_node(E, Id), ts:parent(Id, P).
+above(Id, P) :- above(Id, Q), ts:parent(Q, P).
+
+% A conditional expression or an if, its test (the first child) and its
+% consequent (the second).
+branching(A) :- ts:node(A, "ConditionalExpression", _, _, _).
+branching(A) :- ts:node(A, "IfStatement", _, _, _).
+child_at(A, C, S) :- branching(A), ts:parent(C, A), ts:node_span(C, S, _).
+test_start(A, min(S)) :- child_at(A, _, S).
+then_start(A, min(S)) :- child_at(A, _, S), test_start(A, T), S > T.
+test_child(A, C) :- test_start(A, S), child_at(A, C, S).
+then_child(A, C) :- then_start(A, S), child_at(A, C, S).
+
+% A node that holds `... === DEFAULT_CLIENT`.
+default_comparison(Id) :-
+  ts:expr(C, _, binary, "===", _, _),
+  ts:operand(C, _, X),
+  ts:expr(X, _, name, "DEFAULT_CLIENT", _, _),
+  ts:expr_node(C, Id).
+holds_default(Id) :- default_comparison(Id).
+holds_default(P) :- holds_default(Id), ts:parent(Id, P).
+
+guarded(Id) :-
+  above(Id, A),
+  test_child(A, T),
+  holds_default(T),
+  then_child(A, Then),
+  Then = Id.
+guarded(Id) :-
+  above(Id, A),
+  test_child(A, T),
+  holds_default(T),
+  then_child(A, Then),
+  above(Id, Then).
+
+found(File, Line, "server-timing") :-
+  use(E),
+  ts:expr(E, _, _, _, File, Line),
+  ts:expr_node(E, Id),
+  !guarded(Id).
+
+found(File, Line, What)

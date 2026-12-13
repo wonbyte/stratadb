@@ -994,6 +994,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         : kv === null
           ? transfers
           : Math.min(transfers, kv);
+    // semguard: -keys-compared-in-sqlite-order -- next is an alarm time in milliseconds, not a key
     if (next === null || (this.alarmAt !== null && this.alarmAt <= next)) {
       return;
     }

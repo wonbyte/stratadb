@@ -74,6 +74,10 @@ in `.semguard/rules`:
 | `no-dynamic-code`                   | Neither `src/` nor `client/src/` names `eval` or `Function`, called or not                                                                                                                                                                       |
 | `validated-query-params`            | A `searchParams` value is compared, handed to a named checker, or bound to a name checked before any other call gets it; the parameters are read only with `get`/`has`                                                                           |
 | `clock-orders-nothing`              | No binding, property, assignment or function named seq, version, lsn, fence or attempt takes `Date.now()` (`nextAttempt` is the marked exception)                                                                                                |
+| `idempotency-keys-client-scoped`    | In `routes-kv.ts` and `routes-transactions.ts`, the `Idempotency-Key` header's value goes to `storedIdempotencyKey`, and otherwise only to a validator or a comparison                                                                           |
+| `transfer-id-scoped`                | From the ledger route handler, neither `callSharedOwner` nor `coordinatorFor` is reached before `requireTransferId`                                                                                                                              |
+| `keys-compared-in-sqlite-order`     | No `<`, `<=`, `>` or `>=` in `src/` compares a key, `after`, `prefix`, `upTo`, `cursor` or `next` (outside `compareKeys`; numbers aside)                                                                                                         |
+| `server-timing-api-token-only`      | The `server-timing` header is named only in the branch where `... === DEFAULT_CLIENT` holds                                                                                                                                                      |
 
 Each rule's comment says what it accepts. A justified exception is
 written where it is made, with its reason:
