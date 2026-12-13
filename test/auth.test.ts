@@ -797,6 +797,7 @@ describe("client scopes", () => {
     });
     expect(body.length).toBeGreaterThan(60_000);
     expect(body.length).toBeLessThanOrEqual(MAX_CREATE_CLIENT_BODY_BYTES);
+    expect(MAX_CREATE_CLIENT_BODY_BYTES, "as docs/api.md says").toBe(77_410);
     const created = await call("/admin/clients", {
       method: "POST",
       headers: { "content-type": "application/json" },

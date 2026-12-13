@@ -39,10 +39,30 @@ import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { withRetry } from "./retry";
 import type { Result } from "./errors";
 import { unwrap } from "./errors";
-import { validateId, validateKey } from "./validation";
+import {
+  MAX_ID_BYTES,
+  MAX_KEY_BYTES,
+  maxJsonArray,
+  maxJsonString,
+  validateId,
+  validateKey,
+  validatePrefix,
+} from "./validation";
 
 /** Most keys one request restores. */
 export const MAX_RESTORE_KEYS = 100;
+
+/**
+ * The largest body POST /admin/restore-keys reads: the longest `from`,
+ * `keys`, `prefix` and `after`, every string at its longest JSON, plus
+ * room for the field names, `limit` and `dryRun`. (The default 4 KiB
+ * would refuse 100 keys of more than about 40 bytes.)
+ */
+export const MAX_RESTORE_KEYS_BODY_BYTES =
+  256 +
+  maxJsonString(MAX_ID_BYTES) +
+  maxJsonArray(MAX_RESTORE_KEYS, MAX_KEY_BYTES) +
+  2 * maxJsonString(MAX_KEY_BYTES);
 
 /** What happened, or would happen, to one key. */
 export interface KeyRestore {
@@ -95,11 +115,20 @@ function parse(body: Record<string, unknown>): Request {
     }
     keys.forEach((key: string) => validateKey(key));
   }
-  if (prefix !== undefined && typeof prefix !== "string") {
-    throw new DomainError("invalid_request", "prefix must be a string");
+  if (prefix !== undefined) {
+    if (typeof prefix !== "string") {
+      throw new DomainError("invalid_request", "prefix must be a string");
+    }
+    validatePrefix(prefix);
   }
-  if (after !== undefined && typeof after !== "string") {
-    throw new DomainError("invalid_request", "after must be a string");
+  // As GET /kv's: a cursor is a key, or empty for the start.
+  if (after !== undefined && after !== null) {
+    if (typeof after !== "string") {
+      throw new DomainError("invalid_request", "after must be a string");
+    }
+    if (after !== "") {
+      validateKey(after);
+    }
   }
   const pageSize = limit ?? MAX_RESTORE_KEYS;
   if (
@@ -120,7 +149,7 @@ function parse(body: Record<string, unknown>): Request {
     from,
     keys: keys === undefined ? null : [...new Set(keys as string[])],
     prefix: prefix === undefined ? null : prefix,
-    after: after === undefined ? null : after,
+    after: after === undefined || after === null || after === "" ? null : after,
     limit: pageSize,
     dryRun: dryRun === true,
   };
@@ -130,7 +159,9 @@ function parse(body: Record<string, unknown>): Request {
 export async function restoreKeys(
   ctx: RequestContext,
 ): Promise<RestoreKeysReport> {
-  const request = parse(await readJsonObject(ctx.request));
+  const request = parse(
+    await readJsonObject(ctx.request, MAX_RESTORE_KEYS_BODY_BYTES),
+  );
   const copy = ctx.env.SHARD.getByName(request.from);
   const now = Date.now();
 

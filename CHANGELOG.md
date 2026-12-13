@@ -40,6 +40,12 @@ changes.
   Content-Length: a client that declared 25 MiB and trickled bytes held
   25 MiB per request. A short body no longer pins a larger buffer.
 
+- `POST /admin/restore-keys` checks `prefix` and `after` as `GET /kv`
+  does (400 for a prefix longer than a key, or an `after` that is not a
+  valid key; an empty or null `after` is the start), and reads a body
+  large enough for 100 keys of the longest length: the default 4 KiB
+  limit refused 100 keys of more than about 40 bytes.
+
 - `GET /kv?prefix=` answers 400 for a prefix longer than a key, or an
   `after` cursor that is not a valid key; both went to the shard
   unchecked.

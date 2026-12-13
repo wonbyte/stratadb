@@ -26,6 +26,21 @@ export const MAX_VALUE_BYTES = 65_536;
 export const MAX_ID_BYTES = 128;
 
 /**
+ * The longest JSON a string of `bytes` UTF-8 bytes can take, quotes
+ * included, written without whitespace: every byte as `\u00XX` at worst
+ * (a control character, which JSON.stringify writes so). For sizing the
+ * body limit of a request whose fields have known bounds.
+ */
+export function maxJsonString(bytes: number): number {
+  return 6 * bytes + 2;
+}
+
+/** The same for an array of `count` such strings. */
+export function maxJsonArray(count: number, itemBytes: number): number {
+  return 2 + count * maxJsonString(itemBytes) + (count - 1);
+}
+
+/**
  * Largest amount one transfer may move, in minor units (for example cents).
  * 10^12 minor units is ten billion major units of a two-decimal currency.
  */

@@ -632,7 +632,10 @@ prefix, live keys in the same range that the copy lacks are deleted
 too, so the tag ends up exactly as the copy has it. A key whose slot the
 copy does not hold is skipped and listed as such: restore the shard that
 owned it at that time. A large value older than the grace period (32
-days) has no bytes left and is skipped too.
+days) has no bytes left and is skipped too. A `prefix` and an `after`
+are checked as `GET /kv` checks them (no longer than a key; `after` a
+valid key or empty), and the body may carry 100 keys of the longest
+length.
 
 ### Restoring the whole cluster to one point in time
 
