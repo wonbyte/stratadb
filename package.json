@@ -14,8 +14,7 @@
     "docs": "node scripts/build-docs.mjs",
     "format": "prettier --write .",
     "test": "vitest run",
-    "test:deploy": "node --test scripts/deploy-config.test.mjs",
-    "check": "wrangler types --check && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && node scripts/build-docs.mjs && npm run semguard && npm run spock && npm run test:deploy && vitest run",
+    "check": "wrangler types --check && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && node scripts/build-docs.mjs && npm run semguard && npm run spock && vitest run",
     "semguard": "scripts/semguard.sh check",
     "spock": "scripts/spock.sh"
   },

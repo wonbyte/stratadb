@@ -2,24 +2,22 @@
 //
 //   node scripts/latency-check.mjs [--window=60] [--min-requests=50]
 //     [--budget=/kv:p99:1500,/ledger/transfers:p99:2000] [--max-5xx=1]
-//     [--deployment=production | --dataset=<name>]
+//     [--dataset=stratadb_requests]
 //
 // Reads the request metrics the Worker writes (src/observability.ts) for
 // the last --window minutes and fails when a route that served at least
 // --min-requests requests broke its latency budget, or when more than
 // --max-5xx percent of all requests answered 5xx. Routes with fewer
 // requests are listed but not judged: one cold start decides the p99 of a
-// quiet hour. The dataset is the metricsDataset of deploy/<deployment>.json
-// (production by default), or --dataset.
+// quiet hour. The dataset is the one in wrangler.jsonc
+// (analytics_engine_datasets), stratadb_requests unless you renamed it.
 //
 // Needs CLOUDFLARE_ACCOUNT_ID and ANALYTICS_API_TOKEN, a token with only
-// "Account Analytics: Read". Without the token it warns and exits 0, so an
-// unconfigured schedule does not fail every hour.
+// "Account Analytics: Read". Without the token it warns and exits 0, so a
+// scheduled run that is not configured yet does not fail every time.
 //
 // Exit status: 0 when within budget, 1 when not, 2 on bad usage or when
 // the query fails.
-
-import { readFileSync } from "node:fs";
 
 const DEFAULT_BUDGETS =
   "/kv:p99:1500,/kv/list:p99:1500,/batch/get:p99:2000,/transactions/commit:p99:1500,/ledger/transfers:p99:2000";
@@ -50,15 +48,7 @@ function number(name, fallback) {
 const WINDOW_MINUTES = number("window", 60);
 const MIN_REQUESTS = number("min-requests", 50);
 const MAX_5XX_PERCENT = number("max-5xx", 1);
-const DEPLOYMENT = args["deployment"] ?? "production";
-if (!/^[a-z0-9-]+$/.test(DEPLOYMENT)) {
-  fail("--deployment must name a file in deploy/");
-}
-const DATASET =
-  args["dataset"] ??
-  JSON.parse(
-    readFileSync(new URL(`../deploy/${DEPLOYMENT}.json`, import.meta.url)),
-  ).metricsDataset;
+const DATASET = args["dataset"] ?? "stratadb_requests";
 if (!/^[A-Za-z0-9_]+$/.test(DATASET)) {
   fail("--dataset must be a plain dataset name");
 }
