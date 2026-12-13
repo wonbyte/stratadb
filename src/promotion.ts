@@ -75,7 +75,13 @@ export const PROMOTION_MIGRATION_STATEMENTS: readonly string[] = [
  *   later promotion fenced and gave to its copy (nor forget that copy as
  *   an heir of its large values);
  * - a copy records the id as ended when the Directory abandons the
- *   promotion (Shard.endPromotion), and refuses to take over in it.
+ *   promotion (Shard.endPromotion), and refuses to take over in it;
+ * - if a copy took over all the same (its takeover was already past the
+ *   Directory's question), the abandonment is called off and every copy
+ *   forgets the id again (Shard.reopenPromotion) before any copy is asked
+ *   to take over: otherwise the copies that recorded it would refuse for
+ *   good a promotion that can no longer be undone;
+ * - a restore starts a new copy, which has no ended promotions.
  *
  * Not logged or backed up, like `promotions`: they only have to outlive
  * the calls of a promotion.
@@ -109,6 +115,15 @@ export function recordEnded(
     promotionId,
     now,
   );
+}
+
+/**
+ * Forgets that `promotionId` is over here: the Directory abandoned it, but
+ * another copy took over first, so the promotion carries on after all
+ * (see Shard.reopenPromotion).
+ */
+export function forgetEnded(sql: SqlStorage, promotionId: string): void {
+  sql.exec("DELETE FROM ended_promotions WHERE promotion_id = ?", promotionId);
 }
 
 /** Whether `promotionId` is over here. */

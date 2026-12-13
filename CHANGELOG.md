@@ -86,6 +86,17 @@ changes.
   that was never rewound such a hold is adopted by the next attempt's
   prepare, so nothing changes there.
 
+- Fix: a cluster promotion one of whose copies took over while the
+  Directory was abandoning it (a takeover already in flight) carried on,
+  but the other copies had recorded it as ended and refused to take over
+  for good: their slots answered 503 until an operator intervened. The
+  Directory now has those copies forget it again
+  (`Shard.reopenPromotion`) before carrying on, and a restore starts a
+  copy with no ended promotions. A promotion step that reaches a shard
+  still running code without the step's method (a rolling deploy) is
+  logged as `promotion waits for shards not yet upgraded`; the runbook
+  says not to deploy or roll back while a promotion is in progress.
+
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`
   by prefix compared live keys with JavaScript's UTF-16 order, so with

@@ -229,6 +229,12 @@ last check.
   against the new schema and the new code against the old, because a
   rollback (and the moment of a deploy) mixes versions. Never edit a
   migration that has been deployed; add a new one.
+- **Never deploy or roll back while a promotion is in progress**
+  (`GET /admin/shard-map` shows one under `promotion`). A deploy mixes
+  versions for a moment, and a promotion step that reaches a shard still
+  on the other version can find the method it needs missing: the
+  Directory logs `promotion waits for shards not yet upgraded` and retries
+  until every shard runs the new code, while the source's slots answer 503. Let the promotion finish (or be abandoned) first.
 - **Rolling back code** that did not change `exports`: revert the change
   on `main` and deploy the revert by hand, or `npx wrangler rollback`. Data written by the newer code stays; that is what
   expand-then-contract is for.
@@ -593,7 +599,11 @@ What to know before promoting:
   abandoned (409 `promotion_refused`) and the source serves its slots
   again. For a cluster promotion every copy is checked before the first
   takes over; a copy lost after that leaves the promotion waiting (logged
-  as `promotion stuck`) until that copy is restored again as planned.
+  as `promotion stuck`) until that copy is restored again as planned. The
+  same goes for a copy that took over while the Directory was abandoning
+  the promotion (logged as `promotion not abandoned: a copy took over
+meanwhile`): the promotion carries on, and the other copies take over
+  as well once the missing one is restored as planned.
 
 ### Putting back a few keys
 

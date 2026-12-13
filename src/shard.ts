@@ -139,6 +139,7 @@ import {
   fenceSlots,
   matchesPlan,
   PROMOTION_MIGRATION_STATEMENTS,
+  forgetEnded,
   hasEnded,
   PROMOTION_END_MIGRATION_STATEMENTS,
   purgeFencedSlot,
@@ -1083,6 +1084,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           this.sql.exec(`DELETE FROM ${spec.name}`);
         }
         this.sql.exec("DELETE FROM changelog");
+        // A new copy: no promotion it was refused before is over for it
+        // (see promotion.ts ended_promotions).
+        this.sql.exec("DELETE FROM ended_promotions");
         this.sql.exec(
           `UPDATE backup_state
            SET restored_from = ?, restored_lsn = NULL, restore_done = 0`,
@@ -1320,6 +1324,20 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       }
       recordEnded(this.sql, promotionId, Date.now());
       return false;
+    });
+  }
+
+  /**
+   * Copy, when the Directory calls off abandoning a promotion because
+   * another copy took over first: undo {@link endPromotion}, so that this
+   * copy can take over too. Idempotent; does nothing on a copy that took
+   * over (endPromotion recorded nothing there).
+   */
+  reopenPromotion(promotionId: string): void {
+    this.ctx.storage.transactionSync(() => {
+      if (!this.hasPromotion(promotionId)) {
+        forgetEnded(this.sql, promotionId);
+      }
     });
   }
 
