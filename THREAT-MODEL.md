@@ -9,7 +9,7 @@ current" in that skill, and change it like code. -->
 stratadb is a key-value store with multi-key transactions and a double-entry ledger, run as a Cloudflare
 Worker (`src/index.ts`) over SQLite Durable Objects (shards), with KV (shard map, runtime config), R2
 (backups, large values) and the Cache API (read cache). It is one deployment (`db.wonbyte.dev`), single
-operator, used by server-side applications such as ore. The TypeScript client (`client/`) is published
+operator, used by server-side applications. The TypeScript client (`client/`) is published
 on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do not ship in the Worker.
 
 ## Principals
@@ -27,7 +27,7 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
   the deployment, including restore, rebalance, config and client management.
 - P6 Repository contributor: opens pull requests, possibly from a fork. Controls: code and the pipeline
   file of the PR. Trusted for: nothing until merged.
-- P7 Cloudflare account and the repository's CI secrets on ore: trusted (out of scope).
+- P7 Cloudflare account, the GitHub repository's admins and its environment secrets: trusted (out of scope).
 
 ## Assets
 
@@ -196,28 +196,30 @@ on npm. Tests (`test/`), `scripts/` (operator and CI tools) and the docs site do
 
 ### S7 CI and release
 
-- paths: `.ore/ci.json`, `scripts/**`, `wrangler*.jsonc`
+- paths: `.github/workflows/**`, `.github/dependabot.yml`, `scripts/**`, `deploy/*.json`, `wrangler*.jsonc`
 - reached by: P6, P5
-- input: PR code, inputs of a CI run started by hand
+- input: PR code, workflow dispatch inputs (load test durations, budgets)
 - invariants:
-  - I14 Only runs for `main` receive secrets: ore hands repository CI secrets only to runs for refs that a
-    rule restricts to admins, and `main` is the only such branch (release tags, under their admin tag rule,
-    run no step that names a secret: `scripts/release-bundle.test.mjs`). Every pull request, merge queue test
-    and run of another branch gets none, and ore refuses to start one whose steps name a secret. A merge
-    queue run also leaves out every step that names a secret. Enforced: ore (src/ci/secrets.ts), the `main`
-    branch rule (required role admin), docs/deploying.md "One-time setup".
-  - I15 Scheduled steps (`latency`, `restore-drill`, `load-test`, `deploy-guide`) run the head of `main`
-    only, so they hold its secrets under I14 and nothing else. Only an admin may set inputs for a run
-    whose steps use secrets. Enforced: ore (src/ci/schedule.ts, src/ci/trigger.ts).
-  - I21 A release bundle is built from the tag's sources alone and holds no account's values and no secret
-    values: the `bundles` step has no secrets and deploys nothing, the build is `wrangler deploy --dry-run`
-    against sentinel names, and every per-install value is a placeholder (a sentinel left over stops the
-    build). Its integrity for an installer comes from checksums: the SHA-256 of every file in
-    `manifest.json`, checked before any write, and the archive's SHA-256, which ore's installer pins. The
-    build is reproducible, so anyone can rebuild a tag and compare the manifest. Release tags are created
-    only by admins and never moved (the tag rule). Enforced: `scripts/release-bundle.mjs`,
-    `scripts/release-bundle.test.mjs`, ore (cli/src/bundle.mjs), docs/deploying.md "One-time setup".
-- sinks: Cloudflare deploys, npm publish, release files (the bundle).
+  - I14 Pull request code never runs with secrets or on a runner that deploys: every pull request (forks,
+    branches of this repository and Dependabot alike) runs the gate on a GitHub-hosted runner with a
+    read-only `GITHUB_TOKEN` and no environment, and the self-hosted runners chosen by `RUNNER`, when set,
+    take jobs only from workflows on `main`. Enforced: the runner group's workflow restriction (or, while
+    `RUNNER` is unset, no runner access at all), approval for fork pull requests, docs/deploying.md
+    "Self-hosted runners"; the `runs-on` expressions in `.github/workflows/` only choose, since a pull
+    request can edit them.
+  - I15 Secrets live in GitHub environments (`production`, `monitoring`), never as repository secrets, and
+    every environment admits only `main` (deployment-branch rule). `production` (the deploy, the restore
+    drill, the load test and the deploy guide check) waits for a required reviewer; the client is
+    published only from the `npm` environment, which npm's trusted publisher requires, so no npm token
+    exists. Every workflow's `GITHUB_TOKEN` is `contents: read` (plus `id-token: write` for the client
+    publish), and checkouts keep no credentials. Enforced: `environment` in `.github/workflows/*.yml`,
+    the repository's environment settings, docs/deploying.md "One-time setup".
+  - I22 The production deploy finishes with the read-only smoke test only: nothing a workflow runs writes
+    test data to production, and the load test and the deploy guide check deploy their own throwaway
+    Workers (`stratadb-loadtest`, `stratadb-guide`), which `scripts/teardown.mjs` deletes by those names
+    only. Enforced: `.github/workflows/deploy.yml`, `scripts/smoke.mjs --read-only`,
+    `scripts/teardown.mjs`.
+- sinks: Cloudflare deploys, npm publish.
 
 ## Global invariants
 

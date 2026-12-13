@@ -23,16 +23,16 @@ can NOT be reproduced locally. There is no staging environment, so they
 are first exercised on production: watch the first deploy closely, before
 real data depends on it.
 
-| Area                                     | Why it could not be verified locally              |
-| ---------------------------------------- | ------------------------------------------------- |
-| The deploy pipeline itself               | needs the Cloudflare account and ore's CI secrets |
-| Automatic creation of KV and R2          | happens on the first real `wrangler deploy`       |
-| KV propagation delay (shard map, config) | local KV is instantly consistent                  |
-| Cache API across locations and its TTLs  | one local cache; simulator ignores fake timers    |
-| Analytics Engine data and queries        | local binding accepts writes but stores nothing   |
-| Rate limiting across locations           | one local counter                                 |
-| Behaviour during a Worker deploy         | version skew between Worker and objects           |
-| Real latency and throughput              | `scripts/load.mjs` has only been run locally      |
+| Area                                     | Why it could not be verified locally            |
+| ---------------------------------------- | ----------------------------------------------- |
+| The deploy pipeline itself               | needs the Cloudflare account and the CI secrets |
+| Automatic creation of KV and R2          | happens on the first real `wrangler deploy`     |
+| KV propagation delay (shard map, config) | local KV is instantly consistent                |
+| Cache API across locations and its TTLs  | one local cache; simulator ignores fake timers  |
+| Analytics Engine data and queries        | local binding accepts writes but stores nothing |
+| Rate limiting across locations           | one local counter                               |
+| Behaviour during a Worker deploy         | version skew between Worker and objects         |
+| Real latency and throughput              | `scripts/load.mjs` has only been run locally    |
 
 ## Daily checks
 
@@ -56,12 +56,12 @@ does not run it.
 
 Set up in the Cloudflare dashboard (Notifications), not in this repository:
 
-| Alert                                         | Fires when                                                                                   |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `stratadb: /health failing`                   | the health check on `db.wonbyte.dev/health` fails twice in a row, and again when it recovers |
-| `Workers: new error detected (stratadb, ore)` | Workers Observability finds a new kind of error in any Worker                                |
+| Alert                         | Fires when                                                                                   |
+| ----------------------------- | -------------------------------------------------------------------------------------------- |
+| `stratadb: /health failing`   | the health check on `db.wonbyte.dev/health` fails twice in a row, and again when it recovers |
+| `Workers: new error detected` | Workers Observability finds a new kind of error in any Worker of the account                 |
 
-And one in this repository, the `latency` CI step (below).
+And one in this repository, the Latency alert workflow (below).
 
 Both send email to the account's address. The health check
 (`stratadb-production-health`, under the zone's Health Checks) probes once
@@ -72,8 +72,8 @@ audit only shows in the logs and the daily checks above.
 
 ### Latency alert
 
-The `latency` step of `.ore/ci.json` runs every hour at :41 (UTC), on its
-own schedule. It reads the last hour of request metrics from Analytics
+The Latency alert workflow (`.github/workflows/latency-alert.yml`) runs
+every hour at :41 (UTC). It reads the last hour of request metrics from Analytics
 Engine (`scripts/latency-check.mjs`) and fails when:
 
 - a route that served at least 50 requests in the hour is over its budget:
@@ -84,20 +84,21 @@ Engine (`scripts/latency-check.mjs`) and fails when:
 The budgets sit well above normal. In early December 2026, hourly `/kv`
 p99 ran 200 to 500 ms until 2026-12-04 19:00 UTC, then 700 to 1,200 ms
 with no deploy in between. The rise was in cache misses, and since callers
-are recorded the slowest misses come from ore's `cron` caller. Override
-the budgets with `--budget` (same format as the script's) in the step's
-command in `.ore/ci.json`. A failed run shows in the repository's CI runs
-on ore.
+are recorded the slowest misses come from one application's `cron`
+caller. Override the budgets with the repository variable
+`LATENCY_BUDGETS` (the format of the script's `--budget`). A failed
+scheduled run is GitHub's notification (to whoever last changed the
+schedule) and shows in the repository's Actions tab.
 
 Setup, once:
 
 1. Create a Cloudflare API token with only **Account > Account Analytics
    > Read**, for this one account.
-2. On ore, add it as the CI secret `ANALYTICS_API_TOKEN` of the repository
-   (`CLOUDFLARE_ACCOUNT_ID` is set already for the deploy).
+2. Add it as the secret `ANALYTICS_API_TOKEN` of the repository's
+   `monitoring` environment, next to `CLOUDFLARE_ACCOUNT_ID`.
 
-Until the secret exists, the hourly run does not start and says which
-secret is missing. To look by hand:
+Until the token exists, the hourly run passes with a warning. To look by
+hand:
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=... ANALYTICS_API_TOKEN=... \
@@ -208,11 +209,11 @@ GROUP BY outcome, failure
 
 ## Deploying
 
-Merging to `main` (through ore's merge queue, which tests the change on
-top of `main` first) runs the gate, deploys production and runs a
-read-only smoke test (`.ore/ci.json`). There is no staging environment:
-review the change and the gate result before merging, because the merge
-is the last check.
+Merging to `main` runs the gate, waits for approval in the `production`
+environment, deploys production and runs a read-only smoke test
+(`.github/workflows/deploy.yml`). There is no staging environment:
+review the change and the gate result before approving, because the
+approval is the last check.
 
 - **Always `wrangler deploy`.** The configuration declares Durable Object
   classes in `exports`; `wrangler versions upload` and gradual rollouts are
@@ -224,15 +225,15 @@ is the last check.
   against the new schema and the new code against the old, because a
   rollback (and the moment of a deploy) mixes versions. Never edit a
   migration that has been deployed; add a new one.
-- **Rolling back code** that did not change `exports`: start a CI run
-  of the previous commit on `main`, or `npx wrangler rollback --name
+- **Rolling back code** that did not change `exports`: revert the change
+  on `main` (the Deploy workflow deploys the revert), or `npx wrangler rollback --name
 stratadb-production`. Data written by the newer code stays; that is what
   expand-then-contract is for.
 
 ### Tokens
 
-There are two, both CI secrets of the repository on ore that every deploy
-uploads with the code:
+There are two, both secrets of the repository's `production` environment
+that every deploy uploads with the code:
 
 - `API_TOKEN` for applications: key-value, transactions and the ledger.
 - `ADMIN_TOKEN` for operators: everything below `/admin` (rebalancing,
@@ -241,9 +242,9 @@ uploads with the code:
 They must differ; the deploy refuses identical values. To rotate one
 without cutting clients off, first add the new value as `API_TOKEN_NEXT`
 (or `ADMIN_TOKEN_NEXT`) with `wrangler secret put ... --name stratadb-production`, so
-that both are accepted; move every client (ore's `STRATADB_TOKEN`) to it;
-then change the CI secret, start a new CI run of `main`, and
-delete the `_NEXT` secret.
+that both are accepted; move every client to it; then change the
+environment secret, re-run the Deploy workflow, and delete the `_NEXT`
+secret.
 
 **Protect `/admin`.** If the deployment has a custom domain, put a
 Cloudflare Access application on `<host>/admin*` (service token for
@@ -256,9 +257,9 @@ own, created and revoked without a deploy:
 
 ```sh
 curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
-  "$URL/admin/clients" -d '{"name":"ore"}'      # answers the token, once
+  "$URL/admin/clients" -d '{"name":"myapp"}'    # answers the token, once
 curl -s -H "$AUTH" "$URL/admin/clients"           # names and creation times
-curl -s -X DELETE -H "$AUTH" "$URL/admin/clients/ore"
+curl -s -X DELETE -H "$AUTH" "$URL/admin/clients/myapp"
 ```
 
 The token (`sdb_<name>_...`) is shown only in the response that creates
@@ -270,7 +271,7 @@ ledger, except creating system accounts. Logs and metrics name the client the
 token belongs to (`client` in the `request` line, `blob8` in the dataset;
 `default` is `API_TOKEN`). A revoked token can keep working for up to about
 two minutes while Workers' cached copies expire. To rotate a client's
-token, create a second client (say `ore-2`), move the application to it,
+token, create a second client (say `myapp-2`), move the application to it,
 then delete the first.
 
 ## Runtime switches
@@ -297,11 +298,12 @@ guarantee: do not rely on `readOnly` to mean "no write is in flight".
 The rate limits themselves are in `wrangler.jsonc` and change with a
 deploy: 600 requests per minute per client, the same number of failed
 authentications per client address, and 6,000 per minute
-per caller name for calls over a service binding (ore's `web`, `queue` and
-`cron`). The second one is sized at about three times ore's busiest minute
-so far (a bulk sync). If ore is refused with `rate_limited`, the log line
-`rate limited` names the caller: a caller stuck in a loop is a bug in ore;
-a legitimate burst that big means the limit should go up.
+per caller name for calls over a service binding (an application's
+`web`, `queue` and `cron` Workers, say). The second one is sized at about
+three times the busiest caller's busiest minute so far (a bulk sync). If
+a caller is refused with `rate_limited`, the log line `rate limited`
+names it: a caller stuck in a loop is a bug in that application; a
+legitimate burst that big means the limit should go up.
 
 ## Rebalancing
 
@@ -409,7 +411,7 @@ before that snapshot's start (`old backup history deleted` in the log says
 how much). Because pruning follows snapshots, up to about 37 days are kept.
 A restore to an older point fails with `backup_incomplete`. Do not add an
 R2 lifecycle rule: it cannot tell which objects a restore still needs.
-Superseded values, including ore's sealed CI secrets, leave R2 with the
+Superseded values, including applications' sealed secrets, leave R2 with the
 history that holds them.
 
 **Do not touch the bucket by hand.** Besides backups it holds live
@@ -688,8 +690,10 @@ What to know:
 - Refused while slots are moving or another promotion runs.
 
 **Run a restore drill regularly.** A backup that has never been restored is
-a hope, not a backup. The `restore-drill` CI step does it for every shard
-on the 3rd of each month at 04:17 UTC, a quiet time. By hand:
+a hope, not a backup. The Restore drill workflow does it for every shard
+on the 3rd of each month at 04:17 UTC, a quiet time; like the load test
+and the deploy guide check, each run waits for approval in the
+`production` environment, so approve it when traffic is low. By hand:
 
 ```sh
 DRILL_URL=$URL DRILL_ADMIN_TOKEN=... node scripts/restore-drill.mjs
@@ -731,17 +735,17 @@ version numbers. That tool does not exist yet.
 
 ## Load testing
 
-**Production is live (it holds ore's catalog): never load-test it.** The
+**Production is live (it holds applications' data): never load-test it.** The
 load test writes accounts that can never be removed.
 
-The `load-test` CI step (`scripts/ore/load-test.sh`) measures a real
+The Load test workflow (`.github/workflows/load-test.yml`) measures a real
 deployment without touching production: it deploys the current code as a
 separate Worker, `stratadb-loadtest`, with its own empty Durable Objects,
 KV namespaces and R2 bucket, runs `scripts/load.mjs` against it, and then
 deletes all of it (`scripts/teardown.mjs`), whether the test
-passed or not. The report is in the step's log. `DURATION`,
-`CONCURRENCY`, `ACCOUNTS` and `BUDGET` change its defaults when it is run
-by hand.
+passed or not. The report is in the run's summary. Its inputs (duration,
+concurrency, accounts, budget) change the defaults when it is run by
+hand.
 
 It also runs every Monday at 05:23 UTC as a **performance regression
 gate**: the run fails when a latency budget is broken. The default budgets
@@ -758,7 +762,7 @@ were pooled:
 Pooling cut `transfer-2pc` from p50 307 ms / p99 456 ms, with
 `transfer-2pc` throughput up from 60 to 77 per second. When a change
 legitimately moves a number, change the default in
-`scripts/ore/load-test.sh` in the same commit, and say why.
+`.github/workflows/load-test.yml` in the same commit, and say why.
 
 Its numbers err on the slow side: the deployment is on workers.dev, where
 the read cache stores nothing, so every read goes to a shard. Its rate
@@ -789,8 +793,9 @@ on afterwards.
 
 ## Deploy guide check
 
-The `deploy-guide` CI step (on the 14th of each month) follows
-"Deploy your own" in `docs/deploying.md` (`scripts/ore/deploy-guide.sh`): it deploys the
+The Deploy guide check workflow (`.github/workflows/deploy-guide.yml`, on
+the 14th of each month) follows "Try it on workers.dev" in
+`docs/deploying.md`: it deploys the
 top level of `wrangler.jsonc` as `stratadb-guide` on workers.dev, runs
 every README tour and operator command against it
 (`scripts/readme-tour.mjs`, which checks each answer), then deletes the

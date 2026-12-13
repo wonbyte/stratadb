@@ -116,7 +116,7 @@ The settings file is plain JSON, so its fields are described here:
 | `backupBucket`                   | yes      | the R2 bucket for change logs, snapshots and large values. Created by the first deploy                                                                                                                          |
 | `metricsDataset`                 | yes      | the Analytics Engine dataset for request metrics (letters, digits, `_`). Created on the first write                                                                                                             |
 | `rateLimits.RATE_LIMITER`        | yes      | `namespaceId`, `limit`: requests per minute per client address                                                                                                                                                  |
-| `rateLimits.CALLER_RATE_LIMITER` | yes      | `namespaceId`, `limit`: service-binding calls per minute per caller name (ore's web, queue and cron). Size it at a few times your busiest minute                                                                |
+| `rateLimits.CALLER_RATE_LIMITER` | yes      | `namespaceId`, `limit`: service-binding calls per minute per caller name (such as an application's web, queue and cron Workers). Size it at a few times your busiest minute                                     |
 
 A rate limit's `namespaceId` is a positive integer of your choosing that
 no other Worker on the account uses: two Workers with the same id share
@@ -127,7 +127,7 @@ settings file.
 
 Without a `domain`, everything works but the read cache: the Cache API
 stores nothing on workers.dev, so every read goes to a shard. Whether a
-service-binding caller such as ore gets cache hits on a deployment without
+service-binding caller gets cache hits on a deployment without
 a custom domain has not been checked.
 
 After the first deploy:
@@ -143,56 +143,6 @@ After the first deploy:
    (`node scripts/latency-check.mjs --deployment=mydb` reads it from your
    settings).
 
-### From a release bundle
-
-Every server release (a tag `vX.Y.Z`) carries
-`stratadb-bundles-<tag>.tar.gz`: the Worker built and ready to upload
-through the Cloudflare API, for installers that run neither git, npm nor
-Wrangler. ore installs stratadb from it: its install site and `ore-cli`'s
-API runner (wonbyte/ore, `cli/src/api-install.mjs`) download the
-archive, check it, create the KV namespaces and bucket, and upload the
-Worker with its secrets, its cron and its custom domain. Installing by
-hand with Wrangler, as above, needs none of this.
-
-The archive holds `manifest.json` in ore's format, `ore-bundles/1`
-(wonbyte/ore, `cli/src/bundle.mjs`), the Worker's modules under
-`stratadb/`, and `SHA256SUMS`:
-
-| Field          | What                                                                                                                                                                                      |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `modules`      | each module's name, content type, file, size and SHA-256                                                                                                                                  |
-| `metadata`     | Wrangler's upload metadata: the bindings, the compatibility date, the Durable Object classes (`exports`), observability                                                                   |
-| `placeholders` | the values each install fills in: `stratadbWorker`, `backupBucket`, `metricsDataset`, `kv.SHARD_MAP`, `kv.CONFIG`, `rateLimit.RATE_LIMITER`, `rateLimit.CALLER_RATE_LIMITER` (`{{name}}`) |
-| `secrets`      | `API_TOKEN` and `ADMIN_TOKEN`, by name only: the installer adds their values to the upload, so the Worker is never live without them                                                      |
-| `crons`        | the Cron Trigger of `wrangler.jsonc`                                                                                                                                                      |
-
-The rate limits are 600 requests a minute per address and 6000 calls a
-minute per caller, as in `deploy/example.json`. A route is not in the
-bundle: the installer attaches the custom domain itself, or serves on
-workers.dev without one.
-
-An installer checks every file against the manifest before it changes
-anything, and should pin the archive's own SHA-256 (ore's install site
-takes it in its deploy settings): the manifest's checksums catch a
-damaged download, the pinned one a replaced archive. `SHA256SUMS` lists
-the same checksums for people.
-
-To build one yourself, from a checkout of the tag:
-
-```sh
-node scripts/release-bundle.mjs --version v1.2.3 --out dist/bundles --archive stratadb-bundles-v1.2.3.tar.gz
-```
-
-It renders `wrangler.jsonc` for a made-up deployment whose every name is
-a sentinel, has `wrangler deploy --dry-run --outfile` write what it would
-upload (nothing is sent, no account or token is used), and turns each
-sentinel into its placeholder; a sentinel left anywhere else stops it.
-The output depends only on the sources, so building the same tag again
-gives the same files and the same archive. ore's own builder
-(`scripts/release-bundles.mjs --stratadb <checkout>` in ore) makes the
-same bundle, which `scripts/release-bundle.test.mjs` checks against a
-fixture it made.
-
 ## Deploying
 
 The rest of this page describes the repository's own deployment.
@@ -206,95 +156,113 @@ top level of `wrangler.jsonc` is only for local development and tests;
 `wrangler.jsonc` deployed before the settings files replaced it
 (`scripts/deploy-config.test.mjs`).
 
-The repository lives on ore (<https://git.wonbyte.dev/wonbyte/stratadb>),
-and its pipeline is `.ore/ci.json`. Every push runs:
+The repository is <https://github.com/wonbyte/stratadb>, and its pipeline
+is GitHub Actions (`.github/workflows/`). Every pull request runs the gate,
+`ci.yml`: **check** (`npm run check`, on the Node.js of `.nvmrc`) and
+**oldest-node** (the same check on Node.js 22.12, the oldest that
+`package.json` allows). Pull requests always run on GitHub-hosted runners.
 
-1. **install** (`npm ci`, cached on `package-lock.json`), then **check**
-   (`npm run check`) and **oldest-node** (the same check on the step
-   image's Node.js 22, from a fresh checkout).
+Every push to `main` runs `deploy.yml`:
 
-A push to `main`, which lands through ore's merge queue, also runs:
+1. **check**: the gate (`ci.yml`).
+2. **production**: waits for approval in the `production` environment,
+   deploys (`scripts/deploy.sh production`), runs a read-only smoke test
+   (`scripts/smoke.mjs --read-only`) against the `domain` of
+   `deploy/production.json`, `https://db.wonbyte.dev`, and publishes the
+   docs site (`wrangler.docs.jsonc`).
 
-2. **deploy**: deploys `production`, then a read-only smoke test
-   (`scripts/smoke.mjs --read-only`) against `https://db.wonbyte.dev`.
-3. **docs**: builds and deploys the docs site.
-4. **client**: publishes `@wonbyte/stratadb-client` unless its version is
-   out already (`scripts/ore/publish-client.sh`).
+A push to `main` that changes `client/` also runs `client.yml`: the gate,
+then it publishes `@wonbyte/stratadb-client` from the `npm` environment by
+trusted publishing, unless its version is out already.
 
-A server release tag (`vX.Y.Z`, on a commit of `main`) runs install,
-check and oldest-node, then:
+The monitors and drills have schedules of their own (UTC), and each can
+also be started by hand ("Run workflow"):
 
-5. **bundles**: `node scripts/release-bundle.mjs --out dist/bundles`
-   builds the release bundle (above). It is a release step with no
-   secrets, and deploys nothing: when the run passes, ore attaches its
-   outputs to the tag's release as `stratadb-bundles-<tag>.tar.gz`
-   (making the release if there is none). The pipeline runs for every tag
-   (ore's tag patterns are a name, a `prefix/*` or `*`, so `v*` cannot be
-   written); a tag that is not a server release tag fails the step instead
-   of publishing a bundle under the wrong name. The client is not tagged:
-   it is published from `main` by its version.
+| Workflow            | When            | What                                                                      |
+| ------------------- | --------------- | ------------------------------------------------------------------------- |
+| `latency-alert.yml` | hourly at :41   | `scripts/latency-check.mjs` (runbook), `monitoring` environment           |
+| `restore-drill.yml` | the 3rd, 04:17  | `scripts/restore-drill.mjs` against production, after approval            |
+| `load-test.yml`     | Mondays, 05:23  | a throwaway Worker (`deploy/loadtest.json`), after approval               |
+| `deploy-guide.yml`  | the 14th, 06:37 | this guide's "Try it on workers.dev", as `stratadb-guide`, after approval |
 
-The monitors and drills are steps with schedules of their own (UTC), so
-they run on the head of `main` with the secrets they need:
-
-| Step            | When            | What                                                            |
-| --------------- | --------------- | --------------------------------------------------------------- |
-| `latency`       | hourly at :41   | `scripts/latency-check.mjs` (runbook)                           |
-| `restore-drill` | the 3rd, 04:17  | `scripts/restore-drill.mjs` against production                  |
-| `load-test`     | Mondays, 05:23  | `scripts/ore/load-test.sh`, a throwaway Worker                  |
-| `deploy-guide`  | the 14th, 06:37 | `scripts/ore/deploy-guide.sh`, this guide's steps               |
-| `deps`          | Mondays, 07:29  | `scripts/deps-update.mjs`, a pull request of newer npm releases |
+Dependabot (`.github/dependabot.yml`) opens weekly pull requests for newer
+npm packages and GitHub Actions.
 
 There is no staging environment, so nothing exercises a new version on
 Cloudflare before production gets it. The gate runs the whole test suite
-inside the real Workers runtime, and the merge queue tests each pull
-request on top of `main` before it lands.
+inside the real Workers runtime, and the approval step is the last check.
 
 ### One-time setup
 
-On ore, in the repository's **Settings**:
+In the repository's **Settings**:
 
-- A branch rule for `main` with required role **admin**. ore hands
-  repository secrets only to runs for refs a rule restricts to admins, so
-  a branch anyone else can push to never sees them.
-- These CI secrets:
+| Where                            | Name                    | Value                                               |
+| -------------------------------- | ----------------------- | --------------------------------------------------- |
+| Environment `production`, secret | `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template   |
+| Environment `production`, secret | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                           |
+| Environment `production`, secret | `API_TOKEN`             | `openssl rand -hex 32` (for applications)           |
+| Environment `production`, secret | `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators)  |
+| Environment `monitoring`, secret | `ANALYTICS_API_TOKEN`   | token with only "Account Analytics: Read"           |
+| Environment `monitoring`, secret | `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id                           |
+| Actions variables                | `RUNNER`                | a self-hosted runner label (omit for GitHub-hosted) |
+| Actions variables                | `LATENCY_BUDGETS`       | optional, overrides the latency alert's budgets     |
 
-| Name                    | Value                                                   |
-| ----------------------- | ------------------------------------------------------- |
-| `CLOUDFLARE_API_TOKEN`  | token from the "Edit Cloudflare Workers" template       |
-| `CLOUDFLARE_ACCOUNT_ID` | the Cloudflare account id (not a secret)                |
-| `API_TOKEN`             | `openssl rand -hex 32` (for applications)               |
-| `ADMIN_TOKEN`           | a different `openssl rand -hex 32` (for operators)      |
-| `ANALYTICS_API_TOKEN`   | token with only "Account Analytics: Read"               |
-| `NPM_TOKEN`             | npm token that may publish `@wonbyte/stratadb-client`   |
-| `DEPS_TOKEN`            | ore personal access token with write on this repository |
-
-A run whose steps name a secret that is not set does not start, and says
-which one is missing.
-
-- A tag rule for `*` with required role **admin**, moves and deletes not
-  allowed. Only admins then create release tags, and a tag, once its
-  bundle is published, keeps naming the commit it was built from. Tag
-  runs are eligible for secrets under that rule, but no step that runs for
-  a tag names one (`scripts/release-bundle.test.mjs` checks the pipeline).
+The deploy refuses to run if `API_TOKEN` or `ADMIN_TOKEN` is missing or if
+they are the same.
 
 Production is served on a custom domain, `db.wonbyte.dev`, because the
 Cache API is a no-op on `workers.dev` addresses: the read cache would never
 hit there. Creating the domain on deploy needs a token that may also edit
 Workers Routes and DNS on the `wonbyte.dev` zone.
 
-The deploy uploads both tokens to the Worker, so the ore CI secrets are
-the single source of truth. Changing one cuts off every client
-that still uses the old value, so rotate without downtime:
+Add yourself as a **required reviewer** on the `production` environment to
+get the approval step, and limit its **deployment branches** to `main`.
+Keep the Cloudflare credentials as secrets of that environment, not of the
+repository: repository secrets are readable by any workflow on any branch,
+which could then deploy without the approval step.
+
+Limit the **deployment branches** of every other environment to `main`
+too, or a workflow on any branch can enter it and read its secrets:
+
+- `monitoring`: holds `ANALYTICS_API_TOKEN`.
+- `npm`: holds no secret, but npm's trusted publisher for
+  `@wonbyte/stratadb-client` names it (repository `wonbyte/stratadb`,
+  workflow `client.yml`, environment `npm`), so only a job on `main` can
+  publish the client.
+
+In Settings → Actions → General, require approval for workflows from fork
+pull requests, and protect `main` with a branch rule that requires the
+**check** and **oldest-node** checks and a pull request.
+
+### Self-hosted runners
+
+With `RUNNER` set, every job but the pull request gate and the client
+publish uses those runners. The workflow files choose the runner, though,
+and a pull request can edit a workflow file. A self-hosted runner that
+also deploys must therefore refuse such jobs itself:
+
+- Put the runners in a **runner group** that only this repository may use,
+  limited to the workflows on `refs/heads/main` (Settings → Actions →
+  Runner groups → "Selected workflows", for example
+  `wonbyte/stratadb/.github/workflows/deploy.yml@refs/heads/main`).
+- Leave "Allow public repositories" off for the group.
+- Prefer ephemeral runners (a fresh machine for each job), so one job can
+  leave nothing behind for the next. The runners need no Node.js: every
+  job installs it with `actions/setup-node`.
+- When `RUNNER` is not set, take the repository out of the runners'
+  access: runners that are not used should not be reachable either.
+
+### Tokens
+
+The deploy uploads both tokens to the Worker, so the `production`
+environment secrets are the single source of truth. Changing one cuts off
+every client that still uses the old value, so rotate without downtime:
 
 1. `wrangler secret put API_TOKEN_NEXT --name stratadb-production` with the new value;
    both are now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
-2. Move every client (ore's `STRATADB_TOKEN`, say) to the new value.
-3. Set the new value as the `API_TOKEN` CI secret, start a new CI run of
-   `main`, then `wrangler secret delete API_TOKEN_NEXT --name stratadb-production`.
-
-The deploy refuses to run if either token is missing or if they are the
-same.
+2. Move every client to the new value.
+3. Set the new value as the `API_TOKEN` environment secret, re-run the
+   Deploy workflow, then `wrangler secret delete API_TOKEN_NEXT --name stratadb-production`.
 
 ### Rules
 

@@ -1,0 +1,67 @@
+# The gate: everything `npm run check` runs (types, formatting, the docs
+# build, the semguard security rules, the spock models, the deploy
+# configuration tests and the full test suite inside workerd, the real
+# Workers runtime), on the Node.js of .nvmrc and on the oldest Node.js that
+# package.json's "engines" allows.
+#
+# Runs on every pull request, and is called by deploy.yml before a deploy.
+
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+# The job's GITHUB_TOKEN can only read the repository's code.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The repository variable RUNNER holds the label of self-hosted runners;
+    # when it is not set, jobs run on GitHub-hosted runners. Pull requests
+    # always run GitHub-hosted: their code is not reviewed yet, and
+    # self-hosted runners may also run the production deploy. This
+    # expression only chooses (a pull request can edit it); the control is
+    # on the runners' side (docs/deploying.md, "Self-hosted runners").
+    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
+    # Always bounded: a hung job on a self-hosted runner costs money.
+    timeout-minutes: 15
+    steps:
+      # Actions are pinned to a full commit SHA: a tag can be moved to
+      # different code later, a SHA cannot. Dependabot keeps them current.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes, so do not leave the token in git config.
+          persist-credentials: false
+
+      # The runners ship no Node.js; this installs the version in .nvmrc
+      # and restores the npm download cache.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # Installs exactly the versions in package-lock.json.
+      - run: npm ci
+
+      # semguard and spock come from their pinned, checksummed GitHub
+      # releases (scripts/tool.sh), fetched into node_modules/.cache.
+      - run: node --version && npm run check
+
+  # The same gate on the oldest Node.js the README promises (package.json
+  # "engines"), so that a lock file or a dependency that needs a newer npm
+  # or Node.js is caught here and not by a newcomer's `npm ci`.
+  oldest-node:
+    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.12"
+          cache: npm
+      - run: npm ci
+      - run: node --version && npm run check

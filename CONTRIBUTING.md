@@ -22,7 +22,9 @@ npm run check   # types, formatting, the full suite inside workerd, security rul
 npm run dev     # a local stratadb on http://localhost:8787
 ```
 
-`npm run check` must pass before every commit; CI runs the same command. It
+`npm run check` must pass before every commit; CI (GitHub Actions,
+`.github/workflows/ci.yml`) runs the same command on every pull request,
+on the Node.js of `.nvmrc` and on Node.js 22.12. It
 also builds the documentation site into `site/` (`npm run docs`) and fails
 on a broken link; open `site/index.html` to read it as published.
 After changing `wrangler.jsonc`, run `npm run types`.
@@ -71,6 +73,12 @@ checksummed release); other arguments go to semguard:
 
 ## Pull requests
 
+Open pull requests against `main` on
+[GitHub](https://github.com/wonbyte/stratadb); the template lists what a
+reviewer checks. A pull request merges once CI passes and it is reviewed;
+merging deploys it to production after the maintainer's approval
+([deploying](docs/deploying.md#deploying)).
+
 - One change per pull request, with tests. A bug fix comes with a test
   that fails without it.
 - Keep behaviour and the docs in step: `docs/api.md` for anything a
@@ -88,20 +96,6 @@ checksummed release); other arguments go to semguard:
 The TypeScript client lives in `client/`. Bump its version in
 `client/package.json` (Semantic Versioning) and add a `CHANGELOG.md`
 entry; merging to `main` publishes it.
-
-## Server releases
-
-The server deploys from `main` on every merge; a release names one of
-those commits for people who install stratadb elsewhere (ore's installer
-takes stratadb from a release). An admin tags a commit of `main` that
-production runs, `vX.Y.Z` (Semantic Versioning; `vX.Y.Z-rc.1` makes a
-prerelease), and pushes the tag. Move the `CHANGELOG.md` entries under
-"Unreleased" to a heading for the version first. The tag's pipeline
-runs the checks and the `bundles` step, which attaches
-`stratadb-bundles-<tag>.tar.gz` to the tag's release
-([deploying](docs/deploying.md#from-a-release-bundle)). Tags of any other
-shape fail that step, so don't tag the client: it is released by its
-version alone.
 
 ## Security issues
 
