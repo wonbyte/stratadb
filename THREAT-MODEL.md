@@ -142,8 +142,10 @@ and the docs site do not ship in the Worker.
 - invariants:
   - I7 Every key in `reads` and `writes` is checked against the token's prefixes. Enforced:
     `src/routes-transactions.ts`, `src/scope.ts`; checked by semguard `scoped-data-routes`.
-  - I8 A commit applies all writes or none, only if every read is still at its version. Enforced:
-    `src/kv-txn.ts`, `src/coordinator.ts`.
+  - I8 A commit applies all writes or none, only if every read is still at its version; a part's commit
+    or abort that reaches a shard not owning its slot is refused with `stale_map` and routed again, never
+    taken as done. Enforced: `src/kv-txn.ts`, `src/coordinator.ts`, `src/kv-coordinator.ts`; modelled in
+    `specs/kv-commit-expiry.spock`.
 - sinks: shard SQL across slots.
 
 ### S4 Ledger
@@ -159,8 +161,10 @@ and the docs site do not ship in the Worker.
   - Opening or reading an account, its entries, and the debited account of a transfer must be under the
     token's account prefixes (when it has any); the credited account need not be. Enforced: `src/scope.ts`
     `requireAccounts`, `src/routes-ledger.ts`.
-  - I10 A user account never goes below zero; a transfer id moves money at most once. Enforced:
-    `src/ledger.ts`, `src/coordinator.ts`; that the Worker and the Durable Objects retry only methods on an
+  - I10 A user account never goes below zero; a transfer id moves money at most once; after a promotion
+    rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
+    (unless that shard was restored to before it held the leg). Enforced: `src/ledger.ts`,
+    `src/coordinator.ts` (`resolve`), `Shard.decideForgotten`; modelled in `specs/transfer.spock`; that the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
     `idempotent-retries`.
 - sinks: balances and entries in shard SQL.
