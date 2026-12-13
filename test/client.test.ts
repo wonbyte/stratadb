@@ -172,6 +172,181 @@ describe("client: more", () => {
     expect(readOnly.outcomeUnknown).toBe(false);
   });
 
+  it("counts every 5xx that may follow an applied write as outcome unknown", () => {
+    for (const [status, code] of [
+      [503, "transfer_in_progress"],
+      [503, "overloaded"],
+      [500, "internal"],
+      [500, "transaction_not_prepared"],
+      [500, "http_error"],
+      [502, "http_error"],
+      [504, "http_error"],
+      [524, "http_error"],
+      [200, "bad_response"],
+    ] as const) {
+      const error = new StrataError(status, code, "r", null, null);
+      expect(error.outcomeUnknown, `${status} ${code}`).toBe(true);
+    }
+    for (const [status, code] of [
+      [503, "read_only"],
+      [503, "key_locked"],
+      [503, "stale_map"],
+      [503, "slot_migrating"],
+      [429, "rate_limited"],
+      [409, "transaction_conflict"],
+      [404, "http_error"],
+      [0, "invalid_request"],
+    ] as const) {
+      const error = new StrataError(status, code, "r", null, null);
+      expect(error.outcomeUnknown, `${status} ${code}`).toBe(false);
+    }
+  });
+
+  it("reports a gateway's HTML error page as outcome unknown", async () => {
+    const db = client({
+      retries: 0,
+      fetch: () =>
+        Promise.resolve(
+          new Response("<html>bad gateway</html>", {
+            status: 502,
+            headers: { "content-type": "text/html" },
+          }),
+        ),
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 502, code: "http_error" });
+    expect((error as StrataError).outcomeUnknown).toBe(true);
+  });
+
+  it("reports a success that is not JSON as a StrataError, not a SyntaxError", async () => {
+    const db = client({
+      fetch: () =>
+        Promise.resolve(
+          new Response("<html>captive portal</html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          }),
+        ),
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 200, code: "bad_response" });
+    expect((error as StrataError).outcomeUnknown).toBe(true);
+  });
+
+  it("refuses a request it cannot build, without sending or retrying it", async () => {
+    // Before, the Headers TypeError was retried and reported as a network
+    // error of unknown outcome (found in review).
+    let calls = 0;
+    const db = client({
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(Response.json({}));
+      },
+    });
+    for (const idempotencyKey of ["bad\nkey", "nul\u0000key"]) {
+      const error = await db.kv
+        .put("k", "v", { idempotencyKey })
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(StrataError);
+      expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+      expect((error as StrataError).outcomeUnknown).toBe(false);
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("leaves no abort listener behind on a long-lived signal", async () => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    let listening = 0;
+    let added = 0;
+    const add = signal.addEventListener.bind(signal);
+    const remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = ((...args: Parameters<typeof add>) => {
+      listening += 1;
+      added += 1;
+      add(...args);
+    }) as typeof signal.addEventListener;
+    signal.removeEventListener = ((...args: Parameters<typeof remove>) => {
+      listening -= 1;
+      remove(...args);
+    }) as typeof signal.removeEventListener;
+    const db = client({
+      fetch: () => Promise.resolve(new Response("x", { status: 200 })),
+    });
+    for (let call = 0; call < 50; call++) {
+      await db.kv.get("k", { signal });
+    }
+    expect(listening).toBe(0);
+    // Where AbortSignal.any is missing, the listener is removed after
+    // each attempt instead.
+    added = 0;
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Object.defineProperty(AbortSignal, "any", {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      for (let call = 0; call < 50; call++) {
+        await db.kv.get("k", { signal });
+      }
+    } finally {
+      if (any !== undefined) {
+        Object.defineProperty(AbortSignal, "any", any);
+      }
+    }
+    expect(added).toBe(50);
+    expect(listening).toBe(0);
+  });
+
+  it("keeps at most four batch reads in flight", async () => {
+    let inFlight = 0;
+    let most = 0;
+    const db = client({
+      fetch: async (request) => {
+        inFlight += 1;
+        most = Math.max(most, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const response = await worker(request);
+        inFlight -= 1;
+        return response;
+      },
+    });
+    const tag = `{${unique("client-concurrency")}}`;
+    const keys = Array.from({ length: 1_000 }, (_, i) => `${tag}:${i}`);
+    await db.kv.put(keys[999] as string, "last");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items).toHaveLength(1_000);
+    expect(batch.items[999]).toMatchObject({ value: "last" });
+    expect(batch.items[0]).toMatchObject({ key: keys[0] });
+    expect(most).toBe(4);
+  });
+
+  it("passes a signal through transactions and the ledger", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("stopped"));
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    const signal = controller.signal;
+    for (const attempt of [
+      () => db.transactions.read(["k"], { signal }),
+      () => db.transactions.update(["k"], () => [], { signal }),
+      () => db.ledger.openAccount("a", "user", { signal }),
+      () => db.ledger.account("a", { signal }),
+      () => db.ledger.entries("a", { signal }),
+      () => db.ledger.transfer({ from: "a", to: "b", amount: 1 }, { signal }),
+    ]) {
+      await expect(attempt()).rejects.toThrow("stopped");
+    }
+    expect(calls).toBe(0);
+  });
+
   it("names every written key's version, in one slot too", async () => {
     const db = client();
     const tag = `{${unique("client-ver")}}`;

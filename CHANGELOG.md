@@ -260,9 +260,30 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- `outcomeUnknown` no longer misreports writes that may have been
+  applied: it is true for `transfer_in_progress`, `overloaded`,
+  `internal`, `bad_response` and any 5xx other than `read_only`,
+  `key_locked`, `stale_map` and `slot_migrating`, including a 502, 504 or
+  524 or an HTML 500 without a code. Every 4xx is still "not applied".
+- A request the client cannot build (a header value with a newline, say)
+  throws a `StrataError` with status 0 and code `invalid_request` at once,
+  without being sent; it used to be retried and reported as a `network`
+  error of unknown outcome.
+- A success whose body is not JSON throws a `StrataError` with code
+  `bad_response` (outcome unknown) instead of a `SyntaxError`.
+- A call's `signal` leaves no listener behind once the call is over
+  (`AbortSignal.any`, or a listener removed after each attempt), and
+  also cancels the wait between retries.
+- `kv.getMany` keeps at most four batch requests in flight.
+- `transactions.update` waits a jittered backoff before re-running after
+  a conflict.
+- `transactions.read`, `transactions.update` and every ledger method take
+  a `signal` (`openAccount` and `account`, `transfer` as a new last
+  argument; `entries` in its options). Existing calls are unchanged.
+
 - Published to npm by the Client workflow (`.github/workflows/client.yml`)
   when `version` changes on `main`, with provenance, by npm trusted
-  publishing from the `npm` environment. No code changes.
+  publishing from the `npm` environment.
 
 ### 0.3.5
 

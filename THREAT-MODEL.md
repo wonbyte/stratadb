@@ -210,7 +210,10 @@ and the docs site do not ship in the Worker.
 - input: keys, account ids, values, options passed by the application
 - invariants:
   - I12 Keys and ids are percent-encoded into the path. Enforced: `client/src/index.ts`.
-  - I13 Retries reuse one idempotency key per call. Enforced: `client/src/index.ts`.
+  - I13 Retries reuse one idempotency key per call, and `outcomeUnknown` is true after any answer (or none)
+    that a write may have outlived: every 5xx but the four refusals that change nothing, no answer, and a
+    success that is not JSON. A request the client cannot build is never sent. Enforced:
+    `client/src/index.ts`.
 - sinks: the HTTP request to stratadb.
 
 ### S7 CI

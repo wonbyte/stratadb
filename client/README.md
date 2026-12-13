@@ -14,8 +14,11 @@ the ledger, with retries that never apply a write twice.
 - **Typed errors.** Anything else throws a `StrataError` carrying the
   status, the machine-readable `code`, the `reason` and the `requestId`,
   including a request that got no answer (status 0, code `network` or
-  `timeout`).
-- **Cancellable.** Every key-value and transaction call takes a `signal`.
+  `timeout`), a success whose body is not JSON (code `bad_response`) and
+  a request the client could not build, such as a header value with a
+  newline (status 0, code `invalid_request`, never sent).
+- **Cancellable.** Every key-value, transaction and ledger call takes a
+  `signal`.
 
 ## Install
 
@@ -63,7 +66,8 @@ await db.kv.delete("cart:42");
 // Every key under a hash tag, at one snapshot, page by page.
 for await (const item of db.kv.listAll("{user:42}:")) console.log(item.key);
 
-// Keys from anywhere: 100 a request, larger lists split for you.
+// Keys from anywhere: 100 a request, larger lists split for you (four
+// requests in flight at a time).
 const { items } = await db.kv.getMany(["a", "b", "c"]);
 
 // Give up on a slow call.
@@ -73,7 +77,8 @@ await db.kv.get("a", { signal: AbortSignal.timeout(2_000) });
 ### Transactions
 
 ```ts
-// Read, compute, commit; re-run automatically on a conflict.
+// Read, compute, commit; re-run automatically on a conflict, after a
+// short jittered wait.
 await db.transactions.update(
   ["{order:9}:status", "{order:9}:total"],
   (items) => [{ key: "{order:9}:status", value: "paid" }],
@@ -118,10 +123,14 @@ try {
 }
 ```
 
-A `StrataError` with `outcomeUnknown` true (no answer, or a `503`
-"unavailable", that outlasted the retries) means the write may or may
+A `StrataError` with `outcomeUnknown` true means the write may or may
 not have been applied: send it again with the same `idempotencyKey` to
-find out. Any other error means it was not applied. `code` is typed as
+find out. That is: no answer (`network`, `timeout`), an answer that is
+not JSON (`bad_response`), or a 5xx that outlasted the retries, unless it
+is one that changes nothing (`read_only`, `key_locked`, `stale_map`,
+`slot_migrating`). That includes `unavailable`, `transfer_in_progress`,
+`overloaded`, `internal` and a gateway's error without a code (a 502,
+504 or 524, or an HTML 500). Every 4xx means it was not applied. `code` is typed as
 `StrataErrorCode`; the full list is in
 [docs/api.md](../docs/api.md#errors). `LIMITS` exports the API's limits.
 

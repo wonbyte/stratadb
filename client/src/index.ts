@@ -64,8 +64,12 @@ export const LIMITS = {
 } as const;
 
 /**
- * Error codes stratadb answers with, plus the client's own two for a
- * request that got no answer: "network" and "timeout".
+ * Error codes stratadb answers with, plus the client's own: "network" and
+ * "timeout" for a request that got no answer, "bad_response" for a success
+ * whose body is not the JSON expected, "invalid_request" also for a
+ * request this client could not build (a header value that is not
+ * Latin-1, say), and "http_error" for an error without a code (a proxy's
+ * error page).
  */
 export type StrataErrorCode =
   | "invalid_request"
@@ -92,11 +96,34 @@ export type StrataErrorCode =
   | "internal"
   | "network"
   | "timeout"
+  | "bad_response"
+  | "http_error"
   // Any other code a newer server may send.
   | (string & {});
 
 /** Codes after which a write may or may not have been applied. */
-const OUTCOME_UNKNOWN = new Set(["unavailable", "network", "timeout"]);
+const OUTCOME_UNKNOWN = new Set([
+  "unavailable",
+  "network",
+  "timeout",
+  "transfer_in_progress",
+  "overloaded",
+  "internal",
+  "bad_response",
+]);
+
+/**
+ * 5xx codes that stratadb answers only when nothing was done. Any other
+ * 5xx (one of the above, an internal code, or an answer without a code
+ * from a proxy or gateway: a 502, 504, 524 or an HTML 500) leaves a
+ * write's outcome unknown.
+ */
+const NOT_APPLIED_5XX = new Set([
+  "read_only",
+  "key_locked",
+  "stale_map",
+  "slot_migrating",
+]);
 
 /** An error stratadb answered with (or the last one, after retries). */
 export class StrataError extends Error {
@@ -119,15 +146,17 @@ export class StrataError extends Error {
   }
 
   /**
-   * True when a write's outcome is unknown: no answer came, or stratadb
-   * answered "unavailable". It may or may not have been applied: send it
-   * again with the same idempotency key to find out. Other refusals (a
-   * 503 "read_only", say) were not applied.
+   * True when a write's outcome is unknown: no answer came, the answer
+   * could not be read, or stratadb (or something in front of it) answered
+   * with a 5xx other than a refusal that changed nothing ("read_only",
+   * "key_locked", "stale_map", "slot_migrating"). It may or may not have
+   * been applied: send it again with the same idempotency key to find
+   * out. Every 4xx was not applied. For a read it does not matter.
    */
   get outcomeUnknown(): boolean {
     return (
       OUTCOME_UNKNOWN.has(this.code) ||
-      (this.status === 503 && this.code === "http_error")
+      (this.status >= 500 && !NOT_APPLIED_5XX.has(this.code))
     );
   }
 }
@@ -301,6 +330,8 @@ export interface Transfer {
 }
 
 const DEFAULT_ORIGIN = "https://stratadb.internal";
+/** Batch requests `getMany` keeps in flight at once. */
+const GET_MANY_CONCURRENCY = 4;
 const RETRYABLE = new Set([429, 503]);
 
 interface Send {
@@ -313,6 +344,11 @@ interface Send {
   /** Statuses returned to the caller instead of thrown. */
   readonly accept?: readonly number[];
   readonly signal?: AbortSignal | undefined;
+}
+
+/** A request built once, from which each attempt makes its own. */
+interface Prepared {
+  readonly request: (signal: AbortSignal) => Request;
 }
 
 /** The stratadb client. */
@@ -337,9 +373,9 @@ export class Strata {
   /** Whether stratadb answers its health check. Never throws. */
   async health(): Promise<boolean> {
     try {
+      const prepared = this.#prepare({ method: "GET", path: "/health" });
       const response = await this.#fetch(
-        this.#build(
-          { method: "GET", path: "/health" },
+        prepared.request(
           AbortSignal.timeout(this.#options.timeoutMs ?? 10_000),
         ),
       );
@@ -353,11 +389,15 @@ export class Strata {
   /** @internal Sends one request, retrying what is safe to retry. */
   async send(request: Send): Promise<Response> {
     const retries = this.#options.retries ?? 3;
+    // Built once, before any attempt: a request this client cannot build
+    // (a header value that is not Latin-1, say) is the caller's mistake,
+    // reported as such, and never sent or retried.
+    const prepared = this.#prepare(request);
     for (let attempt = 0; ; attempt++) {
       request.signal?.throwIfAborted();
       let response: Response;
       try {
-        response = await this.#attempt(request);
+        response = await this.#attempt(prepared, request.signal);
       } catch (error) {
         if (request.signal?.aborted) {
           throw request.signal.reason;
@@ -365,7 +405,7 @@ export class Strata {
         if (attempt >= retries || !transient(error)) {
           throw transportError(error);
         }
-        await sleep(this.#backoff(attempt, null));
+        await sleep(this.#backoff(attempt, null), request.signal);
         continue;
       }
       if (response.ok || request.accept?.includes(response.status)) {
@@ -380,7 +420,7 @@ export class Strata {
       ) {
         throw failure;
       }
-      await sleep(this.#backoff(attempt, failure.retryAfter));
+      await sleep(this.#backoff(attempt, failure.retryAfter), request.signal);
     }
   }
 
@@ -389,7 +429,10 @@ export class Strata {
    * not through its body, so a large value is not cut off mid-transfer;
    * the caller's signal still cancels the body.
    */
-  async #attempt(request: Send): Promise<Response> {
+  async #attempt(
+    prepared: Prepared,
+    caller: AbortSignal | undefined,
+  ): Promise<Response> {
     const controller = new AbortController();
     const timeoutMs = this.#options.timeoutMs ?? 10_000;
     const timer =
@@ -402,53 +445,78 @@ export class Strata {
             timeoutMs,
           )
         : undefined;
-    const caller = request.signal;
+    let signal: AbortSignal = controller.signal;
+    let detach: (() => void) | undefined;
     if (caller !== undefined) {
-      if (caller.aborted) {
+      if (typeof AbortSignal.any === "function") {
+        // Follows both, and leaves no listener on the caller's signal
+        // once this attempt's request is gone.
+        signal = AbortSignal.any([caller, controller.signal]);
+      } else if (caller.aborted) {
         controller.abort(caller.reason);
       } else {
-        caller.addEventListener(
-          "abort",
-          () => controller.abort(caller.reason),
-          {
-            once: true,
-          },
-        );
+        const onAbort = () => controller.abort(caller.reason);
+        caller.addEventListener("abort", onAbort, { once: true });
+        detach = () => caller.removeEventListener("abort", onAbort);
       }
     }
     try {
-      return await this.#fetch(this.#build(request, controller.signal));
+      return await this.#fetch(prepared.request(signal));
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
+      detach?.();
     }
   }
 
-  #build(request: Send, signal: AbortSignal): Request {
-    const url = new URL(`${this.#origin}${request.path}`);
-    for (const [name, value] of Object.entries(request.query ?? {})) {
-      if (value !== undefined) {
-        url.searchParams.set(name, String(value));
+  /**
+   * Builds the URL, headers and body of a request once; each attempt then
+   * makes its own Request from them.
+   * @throws StrataError `invalid_request` (status 0, outcome known) when
+   *   they cannot be built.
+   */
+  #prepare(request: Send): Prepared {
+    try {
+      const url = new URL(`${this.#origin}${request.path}`);
+      for (const [name, value] of Object.entries(request.query ?? {})) {
+        if (value !== undefined) {
+          url.searchParams.set(name, String(value));
+        }
       }
-    }
-    const headers = new Headers({
-      authorization: `Bearer ${this.#options.token}`,
-    });
-    if (this.#options.caller !== undefined) {
-      headers.set("x-stratadb-caller", this.#options.caller);
-    }
-    for (const [name, value] of Object.entries(request.headers ?? {})) {
-      if (value !== undefined) {
-        headers.set(name, value);
+      const headers = new Headers({
+        authorization: `Bearer ${this.#options.token}`,
+      });
+      if (this.#options.caller !== undefined) {
+        headers.set("x-stratadb-caller", this.#options.caller);
       }
+      for (const [name, value] of Object.entries(request.headers ?? {})) {
+        if (value !== undefined) {
+          headers.set(name, value);
+        }
+      }
+      let body = request.body ?? null;
+      if (request.json !== undefined) {
+        headers.set("content-type", "application/json");
+        body = JSON.stringify(request.json);
+      }
+      const init = { method: request.method, headers, body };
+      // Fails now, not on the first attempt, if they do not make a request.
+      new Request(url, { method: init.method, headers });
+      return {
+        request: (signal) => new Request(url, { ...init, signal }),
+      };
+    } catch (error) {
+      throw new StrataError(
+        0,
+        "invalid_request",
+        `stratadb: the request cannot be built: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        null,
+        null,
+      );
     }
-    let body = request.body ?? null;
-    if (request.json !== undefined) {
-      headers.set("content-type", "application/json");
-      body = JSON.stringify(request.json);
-    }
-    return new Request(url, { method: request.method, headers, body, signal });
   }
 
   #fetch(request: Request): Promise<Response> {
@@ -459,6 +527,11 @@ export class Strata {
       return this.#options.binding.fetch(request);
     }
     return fetch(request);
+  }
+
+  /** @internal How long to wait before retry number `attempt` + 1. */
+  backoffMs(attempt: number): number {
+    return this.#backoff(attempt, null);
   }
 
   /** Full-jitter exponential backoff, at least what the server asked for. */
@@ -611,10 +684,10 @@ export class KvApi {
     }
   }
 
-  /** Reads up to 100 keys, from any slots, in one request. */
   /**
    * Reads many keys, from any slots, one snapshot per slot. More than
-   * LIMITS.batchKeys keys are split into several requests, sent together.
+   * LIMITS.batchKeys keys are split into several requests, at most
+   * GET_MANY_CONCURRENCY of them in flight at once.
    */
   async getMany(
     keys: readonly string[],
@@ -624,16 +697,25 @@ export class KvApi {
     for (let start = 0; start < keys.length; start += LIMITS.batchKeys) {
       chunks.push(keys.slice(start, start + LIMITS.batchKeys));
     }
-    const results = await Promise.all(
-      chunks.map(async (chunk) =>
-        json<BatchResult>(
+    const results: BatchResult[] = new Array(chunks.length);
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < chunks.length) {
+        const index = next++;
+        results[index] = await json<BatchResult>(
           await this.client.send({
             method: "POST",
             path: "/batch/get",
-            json: { keys: chunk },
+            json: { keys: chunks[index] },
             signal: options.signal,
           }),
-        ),
+        );
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(GET_MANY_CONCURRENCY, chunks.length) },
+        worker,
       ),
     );
     return {
@@ -675,7 +757,7 @@ export class TransactionsApi {
   /** Reads keys of one slot (one hash tag) at one consistent snapshot. */
   async read(
     keys: readonly string[],
-    options: { snapshot?: number } = {},
+    options: { snapshot?: number } & CallOptions = {},
   ): Promise<TxnReadResult> {
     const response = await this.client.send({
       method: "POST",
@@ -684,6 +766,7 @@ export class TransactionsApi {
         options.snapshot === undefined
           ? { keys }
           : { keys, snapshot: options.snapshot },
+      signal: options.signal,
     });
     return json<TxnReadResult>(response);
   }
@@ -720,7 +803,8 @@ export class TransactionsApi {
   }
 
   /**
-   * Read, compute, commit; again from the read on a conflict. `run` gets
+   * Read, compute, commit; again from the read on a conflict, after a
+   * jittered backoff so that contending writers spread out. `run` gets
    * the keys' current items and returns the writes. Keys must share a slot.
    */
   async update(
@@ -728,27 +812,33 @@ export class TransactionsApi {
     run: (
       items: ReadonlyMap<string, KvItem>,
     ) => readonly TxnWrite[] | Promise<readonly TxnWrite[]>,
-    options: { attempts?: number } = {},
+    options: { attempts?: number } & CallOptions = {},
   ): Promise<CommitResult> {
     const attempts = options.attempts ?? 5;
+    const signal = options.signal;
+    const call: CallOptions = signal === undefined ? {} : { signal };
     for (let attempt = 1; ; attempt++) {
-      const view = await this.read(keys);
+      const view = await this.read(keys, call);
       const items = new Map(view.items.map((item) => [item.key, item]));
       const writes = await run(items);
       try {
-        return await this.commit({
-          reads: view.items.map((item) => ({
-            key: item.key,
-            version: item.version,
-          })),
-          writes,
-        });
+        return await this.commit(
+          {
+            reads: view.items.map((item) => ({
+              key: item.key,
+              version: item.version,
+            })),
+            writes,
+          },
+          call,
+        );
       } catch (error) {
         if (
           error instanceof StrataError &&
           error.code === "transaction_conflict" &&
           attempt < attempts
         ) {
+          await sleep(this.client.backoffMs(attempt - 1), signal);
           continue;
         }
         throw error;
@@ -765,21 +855,27 @@ export class LedgerApi {
   async openAccount(
     accountId: string,
     kind: AccountKind = "user",
+    options: CallOptions = {},
   ): Promise<Account> {
     const response = await this.client.send({
       method: "PUT",
       path: `/ledger/accounts/${segment(accountId, "accountId")}`,
       json: { kind },
+      signal: options.signal,
     });
     return json<Account>(response);
   }
 
   /** An account and its balance. Null when it does not exist. */
-  async account(accountId: string): Promise<Account | null> {
+  async account(
+    accountId: string,
+    options: CallOptions = {},
+  ): Promise<Account | null> {
     const response = await this.client.send({
       method: "GET",
       path: `/ledger/accounts/${segment(accountId, "accountId")}`,
       accept: [404],
+      signal: options.signal,
     });
     if (response.status === 404) {
       await response.body?.cancel();
@@ -791,18 +887,22 @@ export class LedgerApi {
   /** One page of an account's history, oldest first. */
   async entries(
     accountId: string,
-    options: { after?: number; limit?: number } = {},
+    options: { after?: number; limit?: number } & CallOptions = {},
   ): Promise<EntryPage> {
     const response = await this.client.send({
       method: "GET",
       path: `/ledger/accounts/${segment(accountId, "accountId")}/entries`,
       query: { after: options.after, limit: options.limit },
+      signal: options.signal,
     });
     return json<EntryPage>(response);
   }
 
   /** Moves money, exactly once per transfer id. */
-  async transfer(request: TransferRequest): Promise<Transfer> {
+  async transfer(
+    request: TransferRequest,
+    options: CallOptions = {},
+  ): Promise<Transfer> {
     const response = await this.client.send({
       method: "POST",
       path: "/ledger/transfers",
@@ -812,6 +912,7 @@ export class LedgerApi {
         toAccount: request.to,
         amount: request.amount,
       },
+      signal: options.signal,
     });
     const body = await json<Omit<Transfer, "replayed">>(response);
     return {
@@ -878,8 +979,25 @@ async function errorOf(response: Response): Promise<StrataError> {
   );
 }
 
+/**
+ * A success's JSON body.
+ * @throws StrataError `bad_response` (outcome unknown) when it is not JSON:
+ *   something in front of stratadb answered, and a write may or may not
+ *   have reached it.
+ */
 async function json<T>(response: Response): Promise<T> {
-  return (await response.json()) as T;
+  const text = await response.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new StrataError(
+      response.status,
+      "bad_response",
+      `the answer is not JSON (${response.headers.get("content-type") ?? "no content type"})`,
+      response.headers.get("x-request-id"),
+      null,
+    );
+  }
 }
 
 /** A request that got no answer, as a StrataError the caller can test. */
@@ -905,6 +1023,21 @@ function transient(error: unknown): boolean {
   return !/too many subrequests/i.test(message);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits, or rejects with the signal's reason as soon as it aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

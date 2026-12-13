@@ -407,7 +407,7 @@ one. Reads never change anything, so for a read every error is "known".
 | `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done     |
 | `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                       |
 | `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                        |
-| `overloaded`               | 503    | after `Retry-After`         | the shard is too busy; retry a write with the same key      |
+| `overloaded`               | 503    | same key, after Retry-After | the shard is too busy; **outcome unknown** for a write      |
 | `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)      |
 | `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied          |
 | `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more          |
@@ -416,3 +416,11 @@ The Worker already retries internal hiccups (a moved slot, a restarted
 shard) before answering, so a 503 reaching you means they persisted. The
 codes `transaction_not_prepared`, `transfer_not_prepared` and
 `slot_state_conflict` are internal and answer 500 if ever seen.
+
+Treat a write's outcome as unknown after any 5xx except `read_only`,
+`key_locked`, `stale_map` and `slot_migrating`: that includes the
+internal codes, `overloaded` (an earlier attempt inside the Worker may
+have been applied), and an answer without a code, such as a 502, 504 or
+524 from Cloudflare or an HTML 500 page. The TypeScript client's
+`outcomeUnknown` follows this rule, and also counts no answer and a
+success whose body is not JSON (`bad_response`).
