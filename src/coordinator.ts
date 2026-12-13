@@ -523,13 +523,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       )
     ) {
       // The exact leg of the current transfer, held by an earlier attempt
-      // (aborted, or the id would not have been reused). On a shard never
-      // rewound the current attempt's prepare adopts such a hold (holds.ts
-      // prepareLeg), so it is asked about only until that prepare lands,
-      // and once the attempt has decided no earlier hold of the leg is
-      // left: the attempt holds it, or its entry is in the ledger and a
-      // late prepare creates no hold. A promoted restored copy can still
-      // hold it, restored to before the current attempt adopted it, and
+      // (an aborted one: only then is an id reused). A shard that was never
+      // rewound holds such a hold only before the current attempt's
+      // prepare reaches it, which adopts it (holds.ts prepareLeg); after
+      // the attempt decided, the leg is that attempt's hold or its entry,
+      // and a late prepare finds the entry and holds nothing. A promoted
+      // restored copy, restored to before the adoption, may hold it while
       // lacking the leg. It is the same leg (one per account and transfer
       // id), so it takes the current attempt's decision: committing the
       // hold applies exactly the entry that attempt would have; aborting
