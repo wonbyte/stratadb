@@ -10,6 +10,21 @@ changes.
 
 ### Unreleased
 
+- Logs: Workers Logs' invocation logs and traces are turned off in
+  `wrangler.jsonc` (`observability.logs.invocation_logs` and
+  `observability.traces.enabled`, both `false`); the Worker's own log
+  lines stay on. Invocation logs are on by default and recorded every
+  request's URL (its path names keys, account ids, prefixes and cursors)
+  and headers. A deployment made before this keeps writing them until it
+  is deployed again, and the lines it wrote stay for Workers Logs'
+  retention period (docs/deploying.md, "Workers Logs"). A test fails if
+  the setting is removed.
+
+- Development only: the client's publish job installs with
+  `npm ci --ignore-scripts`, so no dependency's install script runs while
+  the job holds `id-token` (which can publish the client); a test fails if
+  a job holding `id-token` installs with scripts.
+
 - Transfers: a cross-shard transfer committed with a leg lost to a
   restore is put right when it is sent again after a rebalance has put
   both accounts on one shard. The one-shard path answered

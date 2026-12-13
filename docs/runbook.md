@@ -114,7 +114,7 @@ stratadb`). Useful fields:
 | `message`                                | what happened: `request`, `transfer decided`, ...                        |
 | `requestId`                              | one HTTP request, across Worker and Durable Objects                      |
 | `transferRef`                            | one transfer, on the coordinator's and shards' lines                     |
-| `txnRef`                                 | one multi-slot key-value commit (below)                                  |
+| `txnRef`                                 | one transaction commit: single-slot (`kv commit`) or multi-slot (below)  |
 | `errorName`, `errorCode`, `errorMessage` | what failed; a domain error has a code, no message (nor a `SyntaxError`) |
 | `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line                        |
 | `route`, `status`, `durationMs`, `cache` | on the `request` line                                                    |
@@ -127,12 +127,21 @@ the first 16 hex digits of the SHA-256 of the transfer id (the
 `Idempotency-Key` the client sent), because a transfer id usually starts
 with an account's id; compute it with
 `printf %s "$TRANSFER_ID" | sha256sum | cut -c1-16`. A lost leg's
-accounts (`lostLegs`) are logged the same way. A multi-slot key-value
-commit is followed on `txnRef`, computed the same way from its
-`Idempotency-Key`. Paths are deliberately not logged, because they
-contain keys and account ids; nor is a domain error's reason (the text
-a client sees, which can name a key or an id): an error is logged by
-its `errorCode`.
+accounts (`lostLegs`) are logged the same way. A transaction commit
+(`POST /transactions/commit`), single-slot (the shard's `kv commit` line)
+or multi-slot (the coordinator's and shards' lines), is followed on
+`txnRef`, computed the same way from the idempotency key as stored: the
+`Idempotency-Key` the client sent for a client with the whole key space,
+and `@<client>:<Idempotency-Key>` for a key-scoped client (`<client>` is
+its name in `/admin/clients`). A key-scoped client's key too long for
+that form is stored as `@<client>.` and a digest of it, so look such a
+commit up by `requestId` instead. Paths are deliberately not logged,
+because they contain keys and account ids; nor is a domain error's
+reason (the text a client sees, which can name a key or an id): an error
+is logged by its `errorCode`. The platform's own per-request lines
+(Workers Logs invocation logs, which record the URL and headers) and
+traces are turned off in `wrangler.jsonc` for the same reason, so every
+line in Workers Logs is one of the Worker's own.
 
 Messages worth alerting on:
 

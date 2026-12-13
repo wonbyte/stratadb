@@ -353,7 +353,12 @@ and the docs site do not ship in the Worker.
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
-  a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
+  a fixed route name. Nor does the platform log them: Workers Logs' invocation logs (on by default, one per
+  request, with its URL and headers) and traces (which record URLs) are turned off in `wrangler.jsonc`
+  (`observability.logs.invocation_logs` and `observability.traces.enabled` false), checked by
+  `test/repo-config.test.ts`; a Worker deployed before that setting keeps writing them until it is
+  deployed again, and lines already written stay for Workers Logs' retention period (docs/deploying.md).
+  Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
   `no-logged-secrets` (no path, prefix, `after` or `cursor`, nor a slot move's row key `pk`, is logged;
   the /admin audit line, which logs an operator's path, is its one marked exception) and
   `console-only-in-log` (every line goes through `src/log.ts`). Since a field named otherwise slips past a
