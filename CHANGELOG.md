@@ -10,6 +10,17 @@ changes.
 
 ### Unreleased
 
+- Docs site: raw HTML in the Markdown is read tag by tag, and every `<`
+  that does not start a whole allowed tag is escaped. An unterminated tag
+  at the end of an HTML block (`<div` then `onmouseover="..."` on the
+  next line, then a blank line) passed through before, and the browser
+  finished it with the next block's markup, handler included. Every page
+  now also carries a Content-Security-Policy that runs only its own
+  inline scripts (by hash) and mermaid from jsDelivr; a browser without
+  import map integrity loads mermaid's files unchecked.
+  `scripts/build-docs.mjs` checks its sanitiser on known attacks before
+  it builds.
+
 - Fix: during a slot move whose source runs older code than the target
   (a rollback in the middle of a move), a changed row from the source,
   which lacks the newer trailing columns, no longer resets them on a row
