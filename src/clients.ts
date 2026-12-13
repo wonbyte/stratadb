@@ -108,6 +108,12 @@ interface ClientRecord {
 
 /** Most client records one Worker keeps in memory. */
 const MAX_CACHED_RECORDS = 1_000;
+/**
+ * Most names one Worker remembers as having no record. Kept apart from the
+ * records, so that tokens naming made-up clients (which anyone can send)
+ * never push real clients' records out.
+ */
+const MAX_CACHED_MISSES = 100;
 
 const encoder = new TextEncoder();
 
@@ -125,34 +131,60 @@ function base64url(bytes: Uint8Array): string {
     .replace(/=+$/, "");
 }
 
-/** Per-isolate copies of client records (null: known not to exist). */
+/** Per-isolate copies of client records that exist. */
 const cache = new Map<
   string,
-  { readonly record: ClientRecord | null; readonly until: number }
+  { readonly record: ClientRecord; readonly until: number }
 >();
+/** Per-isolate memory of names that have no record. */
+const misses = new Map<string, { readonly until: number }>();
+
+/** Adds an entry, making way by dropping the oldest when full. */
+function remember<T>(
+  entries: Map<string, T>,
+  max: number,
+  name: string,
+  entry: T,
+): void {
+  entries.delete(name);
+  if (entries.size >= max) {
+    const oldest = entries.keys().next().value;
+    if (oldest !== undefined) {
+      entries.delete(oldest);
+    }
+  }
+  entries.set(name, entry);
+}
 
 async function readRecord(
   env: Cloudflare.Env,
   name: string,
+  beforeLookup: (() => Promise<void>) | undefined,
 ): Promise<ClientRecord | null> {
+  const now = Date.now();
   const cached = cache.get(name);
-  if (cached !== undefined && cached.until > Date.now()) {
+  if (cached !== undefined && cached.until > now) {
     return cached.record;
   }
+  const missed = misses.get(name);
+  if (missed !== undefined && missed.until > now) {
+    return null;
+  }
+  await beforeLookup?.();
   const record = await env.CONFIG.get<ClientRecord>(`${KV_PREFIX}${name}`, {
     type: "json",
     cacheTtl: KV_CACHE_TTL_SECONDS,
   });
-  // Bounded: any well-formed token, valid or not, names a record to look
-  // up, so the oldest entries make way for new ones.
-  cache.delete(name);
-  if (cache.size >= MAX_CACHED_RECORDS) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) {
-      cache.delete(oldest);
-    }
+  // Both bounded: any well-formed token, valid or not, names a record to
+  // look up, so the oldest entries make way for new ones.
+  const until = Date.now() + CACHE_TTL_MS;
+  if (record === null) {
+    cache.delete(name);
+    remember(misses, MAX_CACHED_MISSES, name, { until });
+  } else {
+    misses.delete(name);
+    remember(cache, MAX_CACHED_RECORDS, name, { record, until });
   }
-  cache.set(name, { record, until: Date.now() + CACHE_TTL_MS });
   return record;
 }
 
@@ -163,13 +195,16 @@ async function readRecord(
 export async function clientOfToken(
   env: Cloudflare.Env,
   presented: string,
+  beforeLookup?: () => Promise<void>,
 ): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
   const match = TOKEN_PATTERN.exec(presented);
   const name = match?.[1] ?? DEFAULT_CLIENT;
   // The default name never has a record: a malformed token costs the same
-  // lookup and hash as a well-formed one.
+  // lookup and hash as a well-formed one (and is soon remembered as a
+  // miss). Only a well-formed one, which names a client, waits for
+  // `beforeLookup` (the throttle on a guessing address, src/index.ts).
   const [record, hash] = await Promise.all([
-    readRecord(env, name),
+    readRecord(env, name, match === null ? undefined : beforeLookup),
     sha256Hex(presented),
   ]);
   if (match === null || record === null) {
@@ -237,6 +272,7 @@ export async function createClient(
     metadata: { createdAt, scope },
   });
   cache.delete(name);
+  misses.delete(name);
   return { name, token, scope };
 }
 
@@ -349,4 +385,5 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
 /** For tests: forget cached records. */
 export function clearClientCache(): void {
   cache.clear();
+  misses.clear();
 }

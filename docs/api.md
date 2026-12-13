@@ -354,7 +354,10 @@ Things to know:
 - **Rate limiting.** 600 requests per minute per client (the one its
   token belongs to), and 600 failed authentications per minute per client
   address, so guessing tokens is throttled; 429 with `Retry-After` beyond
-  that. Authenticated traffic is not counted by address, because callers
+  that. While an address is over that limit, a client token it sends is
+  counted before it is looked up (so `API_TOKEN` and recently seen clients
+  are not held up, but an uncached client token from that address may be
+  refused with 429). Authenticated traffic is not counted by address, because callers
   can share one (Workers in other accounts reach the public hostname from
   a shared egress address). `/health` is exempt.
   Calls over a service binding have no client address; they get 6,000 a

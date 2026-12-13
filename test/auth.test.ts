@@ -336,6 +336,39 @@ describe("per-client tokens", () => {
     await response.body?.cancel();
   });
 
+  it("does not let made-up client names push real clients out of the cache", async () => {
+    const name = unique("kept").toLowerCase().slice(0, 32);
+    const { token } = await createClient(name);
+    const lookups: string[] = [];
+    const counting = {
+      ...env,
+      CONFIG: {
+        get: (key: string, options: KVNamespaceGetOptions<"json">) => {
+          lookups.push(key);
+          return env.CONFIG.get(key, options);
+        },
+      },
+    } as unknown as Cloudflare.Env;
+    const authenticate = (bearer: string) =>
+      requireBearerToken(
+        new Request("https://stratadb.test/", {
+          headers: { authorization: `Bearer ${bearer}` },
+        }),
+        counting,
+        "api",
+        "r",
+      );
+    expect(await authenticate(token)).toMatchObject({ client: name });
+    for (let guess = 0; guess < 1_100; guess++) {
+      await authenticate(`sdb_madeup-${guess}_${"x".repeat(43)}`).catch(
+        () => undefined,
+      );
+    }
+    lookups.length = 0;
+    expect(await authenticate(token)).toMatchObject({ client: name });
+    expect(lookups).toEqual([]);
+  });
+
   it("names the client in the request's identity", async () => {
     const name = unique("who").toLowerCase().slice(0, 32);
     const { token } = await createClient(name);

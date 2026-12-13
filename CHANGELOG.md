@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Security: token guessing costs fewer lookups. Once an address is over
+  its limit for failed authentications, a client token it sends is
+  counted against the address before its record is read from KV, so
+  further guesses are refused with 429 without a lookup (`API_TOKEN` and
+  cached clients are not held up). Client names that have no record are
+  remembered in a small cache of their own and no longer push real
+  clients' records out of the per-isolate cache.
+
 - Security: a deployment whose data token (`API_TOKEN` or its `_NEXT`)
   equals an admin token (`ADMIN_TOKEN` or its `_NEXT`) refuses every
   authenticated request with 503 and logs the misconfiguration (never the

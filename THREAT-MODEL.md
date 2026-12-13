@@ -98,7 +98,9 @@ and the docs site do not ship in the Worker.
 - invariants:
   - I1 Every path except `/health` passes `requireBearerToken` and `enforceRateLimit` before any routing: a failed
     authentication counts against its address (so guessing tokens is throttled), an authenticated request against
-    its client, and a service-binding call against its caller name.
+    its client, and a service-binding call against its caller name. From an address over its limit, a client
+    token that would need a KV lookup is counted first, and unknown client names are cached apart from real
+    ones, so guesses can neither cost lookups nor evict real clients' records.
     Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes`.
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
     token; neither opens the other, and a data token equal to an admin token refuses every request (503).
