@@ -53,7 +53,7 @@ import {
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import type { WriteCondition } from "./shard";
-import { MAX_VALUE_BYTES, validateKey } from "./validation";
+import { MAX_VALUE_BYTES, validateKey, validatePrefix } from "./validation";
 
 /** Query parameter selecting a snapshot for GET. */
 const SNAPSHOT_PARAM = "snapshot";
@@ -403,6 +403,7 @@ async function listKeys(ctx: RequestContext): Promise<Response> {
   if (prefix === null) {
     throw new DomainError("invalid_request", "a prefix parameter is required");
   }
+  validatePrefix(prefix);
   requirePrefix(ctx, prefix);
   const slot = prefixSlot(prefix);
   const limit =
@@ -414,10 +415,15 @@ async function listKeys(ctx: RequestContext): Promise<Response> {
     );
   }
   const values = params.get("values") !== "false";
+  // A cursor is a key the previous page ended at ("" starts at the top).
+  const after = params.get("after");
+  if (after !== null && after !== "") {
+    validateKey(after);
+  }
   const page = await callSharedOwner(ctx.env, [prefix], (shard) =>
     shard.scanKeys({
       prefix,
-      after: params.get("after"),
+      after,
       limit,
       snapshot: optionalInteger(params.get(SNAPSHOT_PARAM), SNAPSHOT_PARAM),
       withValues: values,
