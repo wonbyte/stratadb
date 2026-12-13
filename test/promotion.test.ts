@@ -934,6 +934,84 @@ describe("a promoted copy's prepared key-value parts", () => {
     expect((await getKey(a)).value).toBe(`${txnId}:${a}`);
     expect((await getKey(b)).value).toBe(`${txnId}:${b}`);
   });
+
+  it("keeps a restored part of a committed transaction from a reused key's other transaction", async () => {
+    const a = keyOn("reuse-a", SOURCE);
+    const b = keyOn("reuse-b", "shard-2");
+    const txnId = unique("reuse");
+    const stub = coordinatorFor(env, txnId);
+    const requestOf = (fingerprint: string, tag: string): KvTxnRequest => ({
+      txnId,
+      fingerprint,
+      parts: [a, b]
+        .map((key) => ({
+          slot: slotOf(key),
+          reads: [],
+          writes: [{ key, value: `${tag}:${key}` }],
+        }))
+        .sort((x, y) => x.slot - y.slot),
+    });
+    const request = requestOf(`one-${txnId}`, "one");
+    await stub.beginKv(request, "r");
+    const first = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    // a's part is prepared before the restore point, then the
+    // transaction commits in both slots.
+    valueOf(
+      await shardStub(SOURCE).prepareKvPart(
+        {
+          txnId,
+          attempt: first,
+          slot: slotOf(a),
+          reads: [],
+          writes: [{ key: a, value: `one:${a}` }],
+          fingerprint: request.fingerprint,
+          peers: request.parts.map((part) => part.slot),
+        },
+        "r",
+      ),
+    );
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+    await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const promoted = await promote(COPY);
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    expect(await partsOn(COPY)).toMatchObject([
+      { attempt: first, adopted_from: first },
+    ]);
+    // The record is purged, the commit remembered (kv_committed).
+    await runInDurableObject(stub, (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        `INSERT OR REPLACE INTO kv_committed
+           (txn_id, attempt, fingerprint, slots, forget_at)
+         SELECT txn_id, attempt, fingerprint, ?, ? FROM kv_txns
+         WHERE txn_id = ?`,
+        JSON.stringify(request.parts.map((part) => part.slot)),
+        Date.now() + 1e9,
+        txnId,
+      );
+      state.storage.sql.exec("DELETE FROM kv_txns WHERE txn_id = ?", txnId);
+    });
+    // Before the in-doubt check, the client reuses the key for another
+    // transaction. Its prepare must not drop the restored part.
+    await stub.beginKv(requestOf(`two-${txnId}`, "two"), "r2");
+    expect((await stub.kvStatus(txnId))?.attempt).toBeGreaterThan(first);
+    expect(await stub.advanceKv(txnId)).toBe("aborting");
+    expect(await stub.advanceKv(txnId)).toBe("aborted");
+    expect(await partsOn(COPY)).toMatchObject([
+      { attempt: first, adopted_from: first },
+    ]);
+    // The in-doubt check learns the first transaction committed.
+    await runInDurableObject(shardStub(COPY), (_instance, state) => {
+      state.storage.sql.exec("UPDATE kv_parts SET check_at = 0");
+    });
+    await runDurableObjectAlarm(shardStub(COPY));
+    expect(await partsOn(COPY)).toHaveLength(0);
+    expect((await getKey(a)).value).toBe(`one:${a}`);
+    expect((await getKey(b)).value).toBe(`one:${b}`);
+  });
 });
 
 describe("a promotion step during a rolling deploy", () => {

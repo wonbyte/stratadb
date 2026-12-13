@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Multi-slot key-value transactions: a transaction under a reused
+  idempotency key no longer drops a promoted copy's restored (or given
+  back) part of an earlier transaction under that key. If that earlier
+  transaction had committed in the other slots and its record was purged,
+  dropping the part left it applied there only. The prepare is refused
+  with `transaction_conflict` until the shard's in-doubt check settles
+  the part. Modelled in `specs/kv-commit-expiry.spock` (`reused_key`).
+
 - Development only: new semguard rule `sql-text-from-constants` (the SQL
   text of every `sql.exec` is built from the code's own constants and
   table specs; values go as bound parameters). Rules closed against ways

@@ -88,6 +88,20 @@
 // (adopting the part, or preparing afresh after it was dropped): the late
 // abort drops the part, the later attempt's commit finds none and takes it
 // as done long ago, and the writes are in the other slot only.
+//
+// With REUSE, once the coordinator record is purged the client may reuse
+// the idempotency key for another transaction (another fingerprint). Its
+// prepare reaches a slot that may hold a part of an earlier attempt of
+// this one. A part never restored nor given back is an aborted attempt's
+// leftover and is dropped; one a promotion restored or an abort gave back
+// (adopted_from set) may be of an attempt that committed in the other
+// slots, so the prepare is refused (transaction_conflict) and the part
+// left to its in-doubt check (REUSE_GUARD, prepareKvPart). Without it,
+// the other transaction's prepare drops the restored part of a committed
+// attempt, and the writes are in the other slot only. The other
+// transaction's own part, writes and fate are abstracted away: they are
+// not this transaction's writes, and it ends before this one is sent
+// again.
 
 type Slot;
 
@@ -106,6 +120,8 @@ const AGE_GUARD: Bool;
 const LATE_ABORT: Bool;
 const OWN_ABORTS: Bool;
 const RESTORED_INQUIRY: Bool;
+const REUSE: Bool;
+const REUSE_GUARD: Bool;
 
 type Record =
     | NoRecord
@@ -392,6 +408,8 @@ model fixed {
     const LATE_ABORT = false;
     const OWN_ABORTS = true;
     const RESTORED_INQUIRY = true;
+    const REUSE = false;
+    const REUSE_GUARD = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -803,6 +821,23 @@ impl Rw {
         }
     }
 
+    // The key reused for another transaction once the record is purged:
+    // its prepare at slot s, as it bears on this transaction (see the
+    // header). A live commit record refuses it (idempotency_conflict).
+    action reuse_prepare(self, s: Slot) -> Rw {
+        require REUSE && self.rec == None;
+        let d = self.side[s];
+        if d.record {
+            self
+        } else {
+            match (d.part, d.adopted) {
+                (Some(_), Some(_)) => if REUSE_GUARD { self } else { self.drop_part(s) },
+                (Some(_), None) => self.drop_part(s),
+                _ => self,
+            }
+        }
+    }
+
     action save(self, s: Slot) -> Rw {
         require !self.rewound;
         Self { ..self, saved: self.saved.update(s, Some(self.side[s])) }
@@ -842,6 +877,7 @@ impl Rw {
                 self.abort(s),
                 self.expire(s),
                 self.check(s),
+                self.reuse_prepare(s),
                 self.save(s),
                 self.rewind(s)
             },
@@ -966,5 +1002,22 @@ model late_abort_superseded_run {
 model late_abort_drops_restored_part {
     ..late_abort;
     const RESTORED_INQUIRY = false;
+    expect = invariant(Rw::all_or_nothing);
+}
+
+// As `rewound`, with the key reused for another transaction after a purge.
+model reused_key {
+    ..rewound;
+    const REUSE = true;
+}
+
+// Before the fix: the transaction commits in both slots; one slot's copy
+// is rewound to when it held its part, and the record is purged. The
+// client reuses the key for another transaction, whose prepare drops the
+// restored part as an aborted attempt's leftover: the writes are in the
+// other slot only.
+model reused_key_drops_restored_part {
+    ..reused_key;
+    const REUSE_GUARD = false;
     expect = invariant(Rw::all_or_nothing);
 }

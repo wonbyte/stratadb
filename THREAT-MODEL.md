@@ -186,9 +186,11 @@ and the docs site do not ship in the Worker.
     abort never drops a part whose writes a later attempt committed elsewhere: a coordinator run that lost
     the race to decide aborts its parts only while the record says its own attempt is aborting or aborted,
     and an abort message leaves a part a promotion restored, or an abort gave back, to the in-doubt check
-    (`adopted_from` equal to its attempt; `markRestoredKvParts`). Enforced: `src/kv-txn.ts`
-    (`abortKvPart`), `src/coordinator.ts`, `src/kv-coordinator.ts` (`prepare`), `Shard.promoteCopy`;
-    modelled in `specs/kv-commit-expiry.spock` (late aborts, `late_abort`); that a `transactionSync` callback never waits (no `await`, no
+    (`adopted_from` equal to its attempt; `markRestoredKvParts`); a prepare of another transaction under
+    a reused idempotency key never drops such a part (it is refused with `transaction_conflict` until the
+    in-doubt check settles the part). Enforced: `src/kv-txn.ts` (`abortKvPart`, `prepareKvPart`),
+    `src/coordinator.ts`, `src/kv-coordinator.ts` (`prepare`), `Shard.promoteCopy`; modelled in
+    `specs/kv-commit-expiry.spock` (late aborts, `late_abort`; a reused key, `reused_key`); that a `transactionSync` callback never waits (no `await`, no
     call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
 - sinks: shard SQL across slots.
 
