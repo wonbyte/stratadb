@@ -586,7 +586,10 @@ What to know before promoting:
   slots back onto `shard-<n>` names like any other slot move.
 - If the request fails part way, send it again: it resumes. The Directory's
   alarm also carries it on by itself. `GET /admin/shard-map` shows a
-  promotion in progress under `promotion`.
+  promotion in progress under `promotion`. The copy cannot be discarded
+  while it is in progress (400). Should the copy be gone anyway before it
+  took over, the promotion is abandoned (409 `promotion_refused`) and the
+  source serves its slots again.
 
 ### Putting back a few keys
 

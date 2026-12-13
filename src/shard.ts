@@ -141,10 +141,12 @@ import {
   purgeFencedSlot,
   slotSequences,
   trimCopy,
+  unfenceSlots,
   type PromotionPlan,
 } from "./promotion";
 import { withRetry } from "./retry";
 import { callOwner } from "./router";
+import { DIRECTORY_NAME } from "./directory";
 import {
   beginTracking,
   claimForExport,
@@ -1097,14 +1099,32 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * and untouched again. Refused for a live shard and while a restore runs.
    */
   async discardCopy(): Promise<Result<void>> {
+    const refused = (reason: string): Result<void> => ({
+      ok: false,
+      error: { code: "invalid_request", reason },
+    });
     if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
-      return {
-        ok: false,
-        error: {
-          code: "invalid_request",
-          reason: `shard ${this.shardName()} is not a finished or failed restored copy; only those can be discarded`,
-        },
-      };
+      return refused(
+        `shard ${this.shardName()} is not a finished or failed restored copy; only those can be discarded`,
+      );
+    }
+    // The old shard's slots are fenced for the copy from the first step of
+    // a promotion: without the copy they would stay unserved.
+    const promotion = await withRetry(() =>
+      this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
+        this.shardName(),
+      ),
+    );
+    // Re-read: the await let other calls in.
+    if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
+      return refused(
+        `shard ${this.shardName()} is no longer a restored copy; only those can be discarded`,
+      );
+    }
+    if (promotion !== null) {
+      return refused(
+        `shard ${this.shardName()} is being promoted (promotion ${promotion}); it can be discarded once that is over`,
+      );
     }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
@@ -1201,6 +1221,26 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       .exec<{ shard: string }>("SELECT shard FROM blob_heirs")
       .toArray()
       .map((row) => row.shard);
+  }
+
+  /**
+   * Old shard, when a promotion is abandoned before any copy took over:
+   * serve the slots it fenced again (see promotion.ts unfenceSlots), and
+   * forget the copies as heirs of its large values.
+   */
+  unfenceAfterPromotion(
+    slots: readonly number[],
+    mapVersion: number,
+    copies: readonly string[],
+  ): Result<void> {
+    return capture(() =>
+      this.write(() => {
+        unfenceSlots(this.sql, slots, mapVersion);
+        for (const copy of copies) {
+          this.sql.exec("DELETE FROM blob_heirs WHERE shard = ?", copy);
+        }
+      }),
+    );
   }
 
   /** Old shard, once the copy serves: delete the rows of a slot it gave up. */

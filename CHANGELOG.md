@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- Fix: discarding a restored copy while its promotion was in progress
+  left the source's slots fenced for ever, answering 503. A copy now
+  refuses to be discarded while a promotion names it, and a promotion
+  whose copy is gone before it took over is abandoned: the source serves
+  its slots again and the request answers `409 promotion_refused`.
+
 - Fix: the audit's cluster-wide balance sum (`GET /admin/audit` and a
   cluster restore's report) added each shard's sum as a JavaScript number,
   exact only up to 2^53, so a small amount of money created or lost could
