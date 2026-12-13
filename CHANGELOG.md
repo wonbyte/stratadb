@@ -10,6 +10,18 @@ changes.
 
 ### Unreleased
 
+- Auth: the check that data and admin tokens differ shares only its
+  answer between requests, never a promise of one, so a request cannot
+  hang on a comparison started by a request that was cancelled (raised
+  by the security audit).
+- Docs site: the build no longer rewrites links over the whole rendered
+  body after sanitising, which could match `src=` inside an alt or title
+  value and pull the text after a tag into it as attributes. `srcset` is
+  rewritten tag by tag like `href` and `src`. Text that marked passes
+  through raw after an inline `<kbd>` or `<code>` is escaped, so markup
+  such as `<script/src=...>` there no longer bypasses the sanitiser. Every
+  page's final body is checked against the allowed tags and attributes
+  before it is written (both found by the security audit).
 - Tools: semguard 0.10 and spock 0.17 (`scripts/tool.sh`). The specs
   are migrated with `spock fmt`, and `npm run spock` now also fails on a
   spec that `spock fmt --check` would change. semguard 0.10's rule packs

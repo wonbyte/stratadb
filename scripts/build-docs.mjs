@@ -267,12 +267,18 @@ function allowedTag(close, name, rest, selfClosing, source) {
     if (!HTML_ATTRIBUTES.has(key)) continue;
     let value = a ?? b ?? c ?? "";
     if (key === "href" || key === "src") value = rewriteLink(value, source);
-    if (
-      key === "srcset" &&
-      /[a-z][a-z0-9+.-]*:/i.test(value) &&
-      !/^https?:/i.test(value)
-    )
-      continue;
+    if (key === "srcset") {
+      if (/[a-z][a-z0-9+.-]*:/i.test(value) && !/^https?:/i.test(value))
+        continue;
+      // Each candidate is a URL and an optional width or density.
+      value = value
+        .split(",")
+        .map((candidate) => {
+          const [url, ...descriptor] = candidate.trim().split(/\s+/);
+          return [rewriteLink(url, source), ...descriptor].join(" ");
+        })
+        .join(", ");
+    }
     attributes.push(` ${key}="${escapeHtml(value)}"`);
   }
   return `<${lower}${attributes.join("")}${selfClosing ? " /" : ""}>`;
@@ -339,6 +345,66 @@ function unsafeMarkup(clean) {
   }
   return false;
 }
+
+/** Tags and attributes the Markdown renderers above write themselves. */
+const RENDERED_TAGS = new Set([
+  ...HTML_TAGS,
+  "blockquote",
+  "code",
+  "del",
+  "em",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "hr",
+  "input",
+  "li",
+  "ol",
+  "pre",
+  "table",
+  "tbody",
+  "td",
+  "th",
+  "thead",
+  "tr",
+  "ul",
+]);
+const RENDERED_ATTRIBUTES = new Set([
+  ...HTML_ATTRIBUTES,
+  "aria-hidden",
+  "checked",
+  "class",
+  "disabled",
+  "rel",
+  "start",
+  "type",
+]);
+
+/**
+ * The whole rendered body checked the same way, so that no step after
+ * the sanitiser can let markup through: every `<` starts a whole known
+ * tag whose attributes are all on the lists. The first offending tag, or
+ * null.
+ */
+function unsafeBody(body) {
+  for (let at = body.indexOf("<"); at !== -1; at = body.indexOf("<", at + 1)) {
+    TAG.lastIndex = at;
+    const tag = TAG.exec(body);
+    if (tag === null) return body.slice(at, at + 40);
+    if (!RENDERED_TAGS.has(tag[2].toLowerCase())) return tag[0];
+    for (const [, attribute, a, b, c] of tag[3].matchAll(
+      /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g,
+    )) {
+      if (!RENDERED_ATTRIBUTES.has(attribute.toLowerCase())) return tag[0];
+      if (/^\s*javascript:/i.test(a ?? b ?? c ?? "")) return tag[0];
+    }
+  }
+  return null;
+}
+
 for (const html of [
   '<div\nonmouseover="alert(1)"\n\n',
   "<script>alert(1)</script>",
@@ -378,8 +444,10 @@ for (const [html, kept] of [
   }
 }
 
-function render(page) {
-  const markdown = readFileSync(join(ROOT, page.source), "utf8");
+function render(
+  page,
+  markdown = readFileSync(join(ROOT, page.source), "utf8"),
+) {
   const slug = slugger();
   const toc = [];
   let title = page.title;
@@ -409,6 +477,14 @@ function render(page) {
       html({ text }) {
         return sanitizeHtml(text, page.source);
       },
+      // After an inline <kbd>, <code>, <pre> or <script>, marked passes
+      // the rest of the paragraph's text through raw (`escaped` set), as
+      // if it were the inside of that element; text that is markup, such
+      // as `<script/src=...>`, would never reach sanitizeHtml.
+      text(token) {
+        if (!token.tokens && token.escaped) return escapeHtml(token.text);
+        return false;
+      },
       image({ href, title: imageTitle, text }) {
         return `<img src="${escapeHtml(rewriteLink(href, page.source))}" alt="${escapeHtml(text)}"${
           imageTitle ? ` title="${escapeHtml(imageTitle)}"` : ""
@@ -416,13 +492,14 @@ function render(page) {
       },
     },
   });
-  let body = marked.parse(markdown);
-  // Raw HTML in the README (the logo and badges) uses repository paths.
-  body = body.replace(
-    /(src|srcset|href)="(?!https?:|#|mailto:)([^"]+)"/g,
-    (_match, attribute, href) =>
-      `${attribute}="${escapeHtml(rewriteLink(href, page.source))}"`,
-  );
+  // Raw HTML (the README's logo and badges) has its repository paths
+  // rewritten by allowedTag, tag by tag; nothing rewrites the body after
+  // it is rendered, which could match inside an attribute's value.
+  const body = marked.parse(markdown);
+  const unsafe = unsafeBody(body);
+  if (unsafe !== null) {
+    throw new Error(`docs: ${page.source} renders unsafe markup: ${unsafe}`);
+  }
   return { body, toc, title };
 }
 
@@ -570,6 +647,33 @@ h1:hover .anchor, h2:hover .anchor, h3:hover .anchor, h4:hover .anchor { opacity
 rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 cpSync(join(ROOT, "docs/assets"), join(OUT, "assets"), { recursive: true });
+// The whole pipeline, checked on text whose alt or title value ends in
+// an attribute name: nothing may pull the text after the tag into it.
+for (const markdown of [
+  '![xsrc=](x.png) style=position:fixed;inset:0 <a href="b">c</a>',
+  '[a](b "xhref=") style=position:fixed <img src="c.png">',
+  '<img alt="xsrcset=" src="a.png"> style=x <img src="b.png">',
+  'Press <kbd>x <script/src="x.js"></script>',
+  '<kbd>x <meta/http-equiv="refresh"/content="0;url=x">',
+]) {
+  const { body } = render({ source: "README.md", title: "test" }, markdown);
+  if (/<[^>]*\bstyle=|<script|<meta/i.test(body)) {
+    throw new Error(
+      `docs: ${JSON.stringify(markdown)} put an attribute in a tag: ${body}`,
+    );
+  }
+}
+for (const html of [
+  '<img src="x" alt="xsrc=" style=position:fixed>',
+  '<a href="x" onclick="y">',
+  "<script>",
+  '<a href="javascript:x">',
+]) {
+  if (unsafeBody(html) === null) {
+    throw new Error(`docs: the body check let through ${JSON.stringify(html)}`);
+  }
+}
+
 writeFileSync(join(OUT, "style.css"), STYLE.trimStart());
 for (const page of PAGES) {
   writeFileSync(join(OUT, page.file), layout(page, render(page)));
