@@ -448,15 +448,15 @@ export interface DeltaPage {
 }
 
 /**
- * Tables whose rows may be deleted and made afresh under the same key, and
- * the column that tells one such row from the next (see applyDelta).
- * kv_versions rows are never made again (their key holds the sequence
- * number); kv_locks has none, its trailing `expires_at` belongs to the
- * lock's write, which a new lock of the same transaction repeats.
+ * Tracked tables (TRACKED_TABLES) whose rows may be deleted and made
+ * afresh under the same key, and the column that tells one such row from
+ * the next (see applyDelta). kv_versions rows are never made again (their
+ * key holds the sequence number). A multi-slot transaction's parts and
+ * locks never travel with a slot: a slot with parts is never frozen or
+ * fenced (requireNoParts).
  */
 const GENERATION_COLUMNS: ReadonlyMap<string, string> = new Map([
   ["holds", "attempt"],
-  ["kv_parts", "attempt"],
   ["kv_commits", "seq"],
 ]);
 

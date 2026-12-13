@@ -71,10 +71,11 @@ commit` line names its idempotency key by `txnRef` (its `logRef`),
 
 - Slot moves during a deploy: a changed row from a source on older code
   (fewer columns) keeps the target's values of the missing columns only
-  when it is still the same row (a hold's or transaction part's attempt,
-  a commit record's sequence number). A hold, part or commit record the
-  source made afresh under the same key took the replaced row's
-  `adopted_from` or `peers` before; it now gets the schema defaults.
+  when it is still the same row (a hold's attempt, a commit record's
+  sequence number). A hold or commit record the source made afresh under
+  the same key took the replaced row's `adopted_from` or `peers` before;
+  it now gets the schema defaults. (A multi-slot transaction's parts never
+  travel with a slot.)
 
 - Multi-slot key-value transactions: a transaction under a reused
   idempotency key no longer drops a promoted copy's restored (or given
