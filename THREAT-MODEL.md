@@ -196,9 +196,10 @@ and the docs site do not ship in the Worker.
     separator. Enforced: `src/scope.ts` `requireAccounts`, `requireTransferId`, `src/clients.ts`
     `validateScope`, `src/routes-ledger.ts`; checked by semguard `ledger-account-scope` (`requireAccounts`
     runs before any shard or coordinator on every path from the ledger handler) and `transfer-id-scoped`
-    (`requireTransferId` runs before the one-shard transfer and the coordinator). Only `API_TOKEN` gets a
+    (`requireTransferId` runs before the one-shard transfer, the coordinator and any stub's `transfer` or
+    `run`; by line, so a check made only in one branch is for review). Only `API_TOKEN` gets a
     transfer's `Server-Timing` header, which says whether two accounts share a shard: checked by semguard
-    `server-timing-api-token-only`.
+    `server-timing-api-token-only` (the branch's test is the `DEFAULT_CLIENT` comparison or a `&&` of it).
   - I10 A user account never goes below zero; a transfer id moves money at most once; after a promotion
     rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
     (unless that shard was restored to before it held the leg), also when the transfer is sent again after
