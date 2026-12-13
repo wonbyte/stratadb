@@ -1,0 +1,269 @@
+// A transfer id run by both paths: the coordinator's two-phase commit
+// (src/coordinator.ts, src/holds.ts prepareLeg, commitLegOrRecordLost)
+// while its accounts are on different shards, and the one-shard path
+// (src/ledger.ts applyTransfer) once a rebalance put them on one shard.
+//
+// A promotion may rewind a leg's shard to before its prepare: the hold is
+// gone, and the coordinator's commit finds the leg neither held nor
+// applied. It records the leg lost (a tombstone of the attempt, which
+// refuses that attempt's late prepare) and finishes without it. The
+// transfer sent again is how the lost leg is put right: through the
+// coordinator, once it has forgotten the transfer (a new attempt, which
+// the tombstone does not refuse); or, the accounts on one shard, through
+// applyTransfer, which applies the missing leg alone (HEAL).
+//
+// What must hold:
+// - (`once`) a leg is applied at most once, whichever path, attempt or
+//   late message applies it;
+// - (`heals`, liveness) once the accounts share a shard and the transfer
+//   is sent again there, it ends with both legs applied.
+//
+// Abstracted away: amounts and funds (a leg the account can take; a
+// refused one changes nothing), aborts (transfer.spock), the in-doubt
+// checks of holds (a rewound hold is gone, not restored), the coordinator
+// record's contents (only whether it remembers the transfer), and wall
+// clocks.
+
+type Leg =
+    | Debit
+    | Credit
+type Att = 1..=ATTEMPTS;
+
+const ATTEMPTS: Int;
+const HEAL: Bool;
+// A naive heal: the whole transfer applied again when one leg is missing.
+const NAIVE: Bool;
+
+type Phase =
+    | Idle
+    | Preparing
+    | Committing
+    | Done
+
+struct State {
+    // Times each leg was applied (entries), its hold's attempt, its
+    // tombstone's attempt.
+    applied: Map<Leg, Int>,
+    hold: Map<Leg, Option<Int>>,
+    tomb: Map<Leg, Int>,
+    phase: Phase,
+    attempt: Int,
+    voted: Set<Leg>,
+    acked: Set<Leg>,
+    // The coordinator still remembers the finished transfer: a resend to
+    // it is answered as a replay.
+    remembered: Bool,
+    rewound: Bool,
+    together: Bool,
+    // The client sent the transfer again to the one-shard path.
+    resent: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            applied: {l -> 0 for l: Leg},
+            hold: {l -> None for l: Leg},
+            tomb: {l -> 0 for l: Leg},
+            phase: Idle,
+            attempt: 0,
+            voted: {},
+            acked: {},
+            remembered: false,
+            rewound: false,
+            together: false,
+            resent: false,
+        }
+    }
+
+    // The coordinator starts an attempt: first, or a resend after it
+    // forgot the transfer. Only while the accounts are apart.
+    action begin(self) -> State {
+        require !self.together && self.phase == Idle && !self.remembered;
+        require self.attempt < ATTEMPTS;
+        Self { ..self, phase: Preparing, attempt: self.attempt + 1, voted: {}, acked: {} }
+    }
+
+    // prepareLeg: "applied" for an entry; refused for an attempt its
+    // tombstone names; else a hold (a newer attempt adopts an older one).
+    action prepare(self, l: Leg) -> State {
+        require self.phase == Preparing && !(l in self.voted);
+        if self.applied[l] > 0 {
+            Self { ..self, voted: self.voted | {l} }
+        } else {
+            require self.tomb[l] < self.attempt;
+            Self { ..self, hold: self.hold.update(l, Some(self.attempt)), voted: self.voted | {l} }
+        }
+    }
+
+    action decide(self) -> State {
+        require self.phase == Preparing && self.voted == {Debit, Credit};
+        Self { ..self, phase: Committing }
+    }
+
+    // commitLegOrRecordLost.
+    action commit(self, l: Leg) -> State {
+        require self.phase == Committing && !(l in self.acked);
+        let t = if self.applied[l] > 0 {
+            self
+        } else {
+            match self.hold[l] {
+                Some(_) => Self {
+                    ..self,
+                    applied: self.applied.update(l, self.applied[l] + 1),
+                    hold: self.hold.update(l, None),
+                },
+                None => Self { ..self, tomb: self.tomb.update(l, self.attempt) },
+            }
+        };
+        Self { ..t, acked: t.acked | {l} }
+    }
+
+    action finish(self) -> State {
+        require self.phase == Committing && self.acked == {Debit, Credit};
+        Self { ..self, phase: Idle, remembered: true }
+    }
+
+    // A late copy of a prepare of an attempt so far, its run long gone.
+    action late_prepare(self, l: Leg, a: Int) -> State {
+        require a >= 1 && a <= self.attempt && self.phase == Idle;
+        if self.applied[l] > 0 || self.tomb[l] >= a {
+            self
+        } else {
+            match self.hold[l] {
+                None => Self { ..self, hold: self.hold.update(l, Some(a)) },
+                Some(_) => self,
+            }
+        }
+    }
+
+    // A late commit of an attempt: applies a held leg, else leaves it.
+    action late_commit(self, l: Leg) -> State {
+        require self.phase == Idle && self.applied[l] == 0;
+        require let Some(_) = self.hold[l];
+        Self { ..self, applied: self.applied.update(l, 1), hold: self.hold.update(l, None) }
+    }
+
+    // The coordinator forgets the transfer a day after it finished.
+    action forget(self) -> State {
+        require self.remembered;
+        Self { ..self, remembered: false }
+    }
+
+    // A promotion rewinds a leg's shard to before its prepare.
+    action rewind(self, l: Leg) -> State {
+        require !self.rewound && self.applied[l] == 0;
+        Self { ..self, hold: self.hold.update(l, None), rewound: true }
+    }
+
+    // A rebalance puts both accounts on one shard, once the coordinator
+    // is between attempts (a move mid-attempt only reroutes its calls).
+    action rebalance(self) -> State {
+        require !self.together && self.phase == Idle;
+        Self { ..self, together: true }
+    }
+
+    action resend(self) -> State {
+        require self.together && !self.resent;
+        Self { ..self, resent: true }
+    }
+
+    // applyTransfer: steps aside while a hold is left; a replay for both
+    // entries; both legs when new; with HEAL the missing leg alone (before,
+    // idempotency_conflict and nothing).
+    action single(self) -> State {
+        require self.together && self.resent;
+        require self.hold[Debit] == None && self.hold[Credit] == None;
+        let d = self.applied[Debit] > 0;
+        let c = self.applied[Credit] > 0;
+        require !(d && c);
+        if !d && !c {
+            Self { ..self, applied: {l -> self.applied[l] + 1 for l: Leg} }
+        } else {
+            require HEAL;
+            if NAIVE {
+                Self { ..self, applied: {l -> self.applied[l] + 1 for l: Leg} }
+            } else {
+                Self { ..self, applied: {l -> if self.applied[l] > 0 { self.applied[l] } else { 1 } for l: Leg} }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.begin(),
+            self.decide(),
+            self.finish(),
+            self.forget(),
+            self.rebalance(),
+            self.resend(),
+            self.single(),
+            any l: Leg {
+                self.prepare(l),
+                self.commit(l),
+                self.late_commit(l),
+                self.rewind(l),
+                any a: Att { self.late_prepare(l, a) },
+            },
+        }
+    }
+
+    fn once(self) -> Bool {
+        all l: Leg { self.applied[l] <= 1 }
+    }
+
+    fn sent_together(self) -> Bool {
+        self.together && self.resent && self.phase == Idle
+    }
+
+    fn whole(self) -> Bool {
+        all l: Leg { self.applied[l] == 1 }
+    }
+
+    fn heals() -> Temporal {
+        leads_to(State::sent_together, State::whole)
+    }
+}
+
+// Two attempts (the first, and a resend after the coordinator forgot the
+// transfer), one rewound leg, a rebalance and a resend to the one-shard
+// path at any point.
+model fixed {
+    const ATTEMPTS = 2;
+    const HEAL = true;
+    const NAIVE = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::once];
+    deadlock = false;
+}
+
+// The one-shard path repairs the lost leg: a transfer sent again once its
+// accounts share a shard ends whole. Late commits of a hold are part of
+// the path (they run before the one-shard path is let in).
+model heals {
+    ..fixed;
+    properties = [State::heals];
+    fairness = [
+        weakly_fair(|s: State| s.single()),
+        weakly_fair(|s: State| any l: Leg { s.late_commit(l) }),
+    ];
+}
+
+// Before the fix: the debit committed, the credit's shard was rewound and
+// the credit recorded lost; a rebalance puts both accounts on one shard
+// and the resend there answers idempotency_conflict for ever: the
+// transfer never ends whole.
+model unhealed {
+    ..heals;
+    const HEAL = false;
+    expect = property(State::heals);
+}
+
+// A naive heal, applying the whole transfer again when one leg is
+// missing: the applied leg is applied twice.
+model reapplied {
+    ..fixed;
+    const NAIVE = true;
+    expect = invariant(State::once);
+}

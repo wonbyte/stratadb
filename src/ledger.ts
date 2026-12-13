@@ -353,35 +353,48 @@ function validateTransferRequest(request: TransferRequest): void {
 }
 
 /**
- * Decides whether this transfer id was already applied.
+ * Which of this transfer id's legs are already in the ledger.
  *
  * Both accounts' histories are consulted. A same-shard transfer writes both
  * entries atomically, so for a genuine retry both exist and both match the
- * request. Any other combination means the id was used before for a
- * different transfer touching one of these accounts: a client bug, reported
- * as a conflict rather than silently executed.
+ * request. An entry that does not match the request (another counterparty
+ * or amount) means the id was used before for a different transfer
+ * touching one of these accounts: a client bug, reported as a conflict
+ * rather than silently executed.
  *
- * @returns true for a replay, false when the transfer is new.
+ * One matching entry without the other is a cross-shard transfer that
+ * committed with a leg lost to a restore (holds.ts `lost_legs`, the
+ * coordinator's `lost_accounts`), its accounts on one shard since. See
+ * applyTransfer.
+ *
+ * @returns "none" for a new transfer, "both" for a replay, or the one leg
+ *   that is applied.
  * @throws DomainError `idempotency_conflict`.
  */
-function isReplay(sql: SqlStorage, request: TransferRequest): boolean {
+function appliedLegs(
+  sql: SqlStorage,
+  request: TransferRequest,
+): "none" | "both" | "debit" | "credit" {
   const debit = findEntry(sql, request.fromAccount, request.transferId);
   const credit = findEntry(sql, request.toAccount, request.transferId);
   if (debit === null && credit === null) {
-    return false;
+    return "none";
   }
-  const matches =
-    debit?.counterparty === request.toAccount &&
-    debit.amount === -request.amount &&
-    credit?.counterparty === request.fromAccount &&
-    credit.amount === request.amount;
-  if (!matches) {
+  const debitMatches =
+    debit === null ||
+    (debit.counterparty === request.toAccount &&
+      debit.amount === -request.amount);
+  const creditMatches =
+    credit === null ||
+    (credit.counterparty === request.fromAccount &&
+      credit.amount === request.amount);
+  if (!debitMatches || !creditMatches) {
     throw new DomainError(
       "idempotency_conflict",
       `transfer ${request.transferId} was already used with different parameters`,
     );
   }
-  return true;
+  return debit === null ? "credit" : credit === null ? "debit" : "both";
 }
 
 /**
@@ -542,17 +555,36 @@ export function applyTransfer(
       `transfer ${transferId} is being processed`,
     );
   }
-  if (isReplay(sql, request)) {
+  const applied = appliedLegs(sql, request);
+  if (applied === "both") {
     return { transfer: request, replayed: true };
   }
 
   const from = requireAccount(sql, request.fromAccount);
   const to = requireAccount(sql, request.toAccount);
-  assertCanDebit(from, amount, heldTotals(sql, from.accountId));
-  assertCanCredit(to, amount, heldTotals(sql, to.accountId));
+  // One leg applied, the other not: a cross-shard transfer committed with
+  // that leg lost to a restore, its accounts on this shard since. Sending
+  // the transfer again is how the lost leg is put right (THREAT-MODEL.md
+  // I10), as the coordinator does for a resend once it has forgotten the
+  // transfer: the missing leg alone is applied, if the account can take
+  // it, so the transfer ends whole and its id moves money once. No hold of
+  // either leg is left (checked above), so no attempt can still commit
+  // it; a late prepare or commit of an attempt finds the entry and applies
+  // nothing (holds.ts prepareLeg, settleCommit), and a lost leg's
+  // tombstone only refuses the attempts that recorded it lost.
+  if (applied !== "debit") {
+    assertCanDebit(from, amount, heldTotals(sql, from.accountId));
+  }
+  if (applied !== "credit") {
+    assertCanCredit(to, amount, heldTotals(sql, to.accountId));
+  }
 
-  postEntry(sql, from, fromSlot, transferId, to.accountId, -amount);
-  postEntry(sql, to, toSlot, transferId, from.accountId, amount);
+  if (applied !== "debit") {
+    postEntry(sql, from, fromSlot, transferId, to.accountId, -amount);
+  }
+  if (applied !== "credit") {
+    postEntry(sql, to, toSlot, transferId, from.accountId, amount);
+  }
   return { transfer: request, replayed: false };
 }
 

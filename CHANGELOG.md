@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Transfers: a cross-shard transfer committed with a leg lost to a
+  restore is put right when it is sent again after a rebalance has put
+  both accounts on one shard. The one-shard path answered
+  `idempotency_conflict` for ever on finding one leg's entry without the
+  other; it now applies the missing leg alone (if the account can take
+  it), so the transfer ends whole and its id still moves money once.
+  Modelled in `specs/transfer-paths.spock`.
+
 - Development only: new semguard rules `log-fields-flat` (every log
   line's fields are flat: literals, constants, `logRef`s, numbers and
   booleans by their shape, or a short list of identifier names; no

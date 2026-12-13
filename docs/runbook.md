@@ -595,7 +595,10 @@ What to know before promoting:
   same transfer again (same id, accounts and amount) once its coordinator
   has forgotten it (more than a day after it finished; before that the
   resend is answered as a replay and does nothing): the applied leg answers "already applied", the missing
-  leg is prepared and committed, exactly once. If the missing leg is the
+  leg is prepared and committed, exactly once. If a rebalance has put both
+  accounts on one shard since, the resend is applied there at once,
+  whether or not the coordinator still remembers the transfer: the missing
+  leg alone is applied, exactly once. If the missing leg is the
   debit and the account no longer holds the amount (or a credit would pass
   its balance limit), that leg is refused; since the other leg is applied,
   the coordinator commits anyway and records the leg as lost again

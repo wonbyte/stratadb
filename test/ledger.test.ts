@@ -297,6 +297,93 @@ describe("idempotency", () => {
     expect(await balanceOf(shard, "bob")).toBe(1_300);
   });
 
+  /**
+   * Leaves `request` committed as a cross-shard transfer whose leg on
+   * `lostAccount` was lost to a restore: the other leg prepared and
+   * committed, the lost one committed unprepared (transfer_not_prepared,
+   * a tombstone left), both accounts now on this shard.
+   */
+  async function commitWithLostLeg(
+    shard: DurableObjectStub<Shard>,
+    lostAccount: "alice" | "bob",
+  ): Promise<void> {
+    const debit = {
+      transferId: request.transferId,
+      accountId: request.fromAccount,
+      counterparty: request.toAccount,
+      amount: -request.amount,
+      attempt: 1,
+    };
+    const credit = {
+      transferId: request.transferId,
+      accountId: request.toAccount,
+      counterparty: request.fromAccount,
+      amount: request.amount,
+      attempt: 1,
+    };
+    const [kept, lost] =
+      lostAccount === "bob" ? [debit, credit] : [credit, debit];
+    expect(valueOf(await shard.prepareTransfer(kept, REQUEST_ID))).toBe(
+      "prepared",
+    );
+    valueOf(await shard.commitTransfer(kept, REQUEST_ID));
+    expect(codeOf(await shard.commitTransfer(lost, REQUEST_ID))).toBe(
+      "transfer_not_prepared",
+    );
+    // The lost attempt's late prepare is refused by its tombstone.
+    expect(codeOf(await shard.prepareTransfer(lost, REQUEST_ID))).toBe(
+      "transfer_in_progress",
+    );
+  }
+
+  it("puts a leg lost to a restore right when the transfer is sent again", async () => {
+    for (const lostAccount of ["bob", "alice"] as const) {
+      const shard = await freshShard();
+      await openAccounts(shard, ["alice", "bob"], 1_000);
+      await commitWithLostLeg(shard, lostAccount);
+      expect(
+        (await balanceOf(shard, "alice")) + (await balanceOf(shard, "bob")),
+      ).toBe(lostAccount === "bob" ? 1_700 : 2_300);
+      // Sent again: the missing leg alone is applied, once.
+      const healed = valueOf(await shard.transfer(request, REQUEST_ID));
+      expect(healed.replayed).toBe(false);
+      expect(await balanceOf(shard, "alice")).toBe(700);
+      expect(await balanceOf(shard, "bob")).toBe(1_300);
+      expect(valueOf(await shard.transfer(request, REQUEST_ID)).replayed).toBe(
+        true,
+      );
+      expect(await balanceOf(shard, "alice")).toBe(700);
+      expect(await balanceOf(shard, "bob")).toBe(1_300);
+    }
+  });
+
+  it("refuses to put a lost debit right that the account can no longer cover", async () => {
+    const shard = await freshShard();
+    await openAccounts(shard, ["alice", "bob"], 1_000);
+    await commitWithLostLeg(shard, "alice");
+    // Alice spends what she had before the transfer is sent again.
+    valueOf(
+      await shard.transfer(
+        {
+          transferId: "spend",
+          fromAccount: "alice",
+          toAccount: "bob",
+          amount: 900,
+        },
+        REQUEST_ID,
+      ),
+    );
+    expect(codeOf(await shard.transfer(request, REQUEST_ID))).toBe(
+      "insufficient_funds",
+    );
+    expect(await balanceOf(shard, "alice")).toBe(100);
+    expect(await balanceOf(shard, "bob")).toBe(2_200);
+    // A leg applied with other parameters is still a conflict.
+    expect(
+      codeOf(await shard.transfer({ ...request, amount: 301 }, REQUEST_ID)),
+    ).toBe("idempotency_conflict");
+  });
+
   it("replays even when the balance could no longer cover the amount", async () => {
     const shard = await freshShard();
     await openAccounts(shard, ["alice", "bob"], 300);

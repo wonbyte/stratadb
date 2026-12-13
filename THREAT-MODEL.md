@@ -234,13 +234,18 @@ and the docs site do not ship in the Worker.
     its record's purge and that attempt is given up (an adopted hold goes back to the attempt it was made
     for); a leg the coordinator recorded as lost is never applied later by that attempt (its commit leaves a
     tombstone that refuses a late prepare, `lost_legs`, which moves with its slot), only by the transfer
-    sent again; a very late abort never drops money a later attempt moved: a coordinator run that lost the
+    sent again: through the coordinator once it has forgotten the transfer (a new attempt), or, once a
+    rebalance put both accounts on one shard, through the one-shard path, which applies the missing leg
+    alone (one matching entry, no hold left on either account; funds checked as for any debit), so the
+    transfer ends whole and its id still moves money once; a very late abort never drops money a later attempt moved: a coordinator run that lost the
     race to decide aborts its legs only while the record says its own attempt is aborting or aborted, and
     an abort message leaves a hold a promotion restored, or an abort gave back, to the in-doubt check
     (`adopted_from` equal to its attempt; `markRestoredHolds`). Enforced: `src/ledger.ts`,
     `src/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator.ts` (`resolve`, `prepare`),
     `Shard.decideForgotten`, `Shard.promoteCopy`; modelled in `specs/transfer.spock` (a rewound shard
-    with three messages in flight and two attempts, `rewound_wide`); that the Worker and the Durable Objects retry only methods on an
+    with three messages in flight and two attempts, `rewound_wide`) and `specs/transfer-paths.spock` (both
+    paths for one transfer id across a rebalance: at most once, and a lost leg put right, `heals`); that
+    the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
     `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.
