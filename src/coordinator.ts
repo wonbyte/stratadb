@@ -56,6 +56,7 @@ import type {
 } from "./ledger";
 import { errorFields, log } from "./log";
 import {
+  KV_COMMITTED_MIGRATION,
   KV_TXNS_MIGRATION,
   KvTxnEngine,
   type KvTxnOutcome,
@@ -275,6 +276,11 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
       // A JSON array of account ids; NULL for none.
       "ALTER TABLE txns ADD COLUMN lost_accounts TEXT",
     ],
+  },
+  {
+    version: 6,
+    name: "committed key-value transactions remembered after their purge",
+    statements: KV_COMMITTED_MIGRATION,
   },
 ];
 
@@ -709,6 +715,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         ALARM_BATCH,
       )
       .toArray();
+    this.kv.forgetCommitted(now);
     await Promise.all([
       ...due.map((row) => this.recover(row.transfer_id, now)),
       ...this.kv

@@ -437,3 +437,154 @@ describe("commit records that expire part by part", () => {
     });
   });
 });
+
+describe("a promoted copy's prepared parts", () => {
+  /** Runs `owner`'s in-doubt check now. */
+  async function settleParts(owner: DurableObjectStub<Shard>): Promise<void> {
+    await runInDurableObject(owner, (_instance: Shard, state) => {
+      state.storage.sql.exec("UPDATE kv_parts SET check_at = 0");
+    });
+    await runDurableObjectAlarm(owner);
+  }
+
+  async function partsOn(owner: DurableObjectStub<Shard>): Promise<number> {
+    return runInDurableObject(
+      owner,
+      (_instance: Shard, state) =>
+        state.storage.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM kv_parts")
+          .one().n,
+    );
+  }
+
+  it("commits a part an earlier attempt of the same transaction prepared", async () => {
+    const [a, b] = keysOnDistinctShards(2, "older-part") as [string, string];
+    const txnId = unique("older-part");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    // a's shard is a promoted copy restored to when it held the previous
+    // attempt's part of the same transaction.
+    const owner = shardStub(initialOwner(a));
+    await runInDurableObject(owner, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_parts SET attempt = attempt - 1 WHERE txn_id = ?",
+        txnId,
+      );
+    });
+    // The coordinator's commit applies it as that attempt's part...
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+    expect(await partsOn(owner)).toBe(0);
+  });
+
+  it("tells a part of an earlier attempt of the same transaction the current decision", async () => {
+    const [a, b] = keysOnDistinctShards(2, "older-doubt") as [string, string];
+    const txnId = unique("older-doubt");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    const attempt = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    const older = {
+      txnId,
+      attempt: attempt - 1,
+      slot: slotOf(a),
+      fingerprint: `fp-${txnId}`,
+    };
+    expect(await stub.resolveKv(older)).toBe("pending");
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    expect(await stub.resolveKv(older)).toBe("commit");
+    // Not one of a different transaction under the id, nor without a
+    // fingerprint (an older shard), nor of a slot it does not have.
+    expect(
+      await stub.resolveKv({ ...older, fingerprint: "something else" }),
+    ).toBe("abort");
+    expect(
+      await stub.resolveKv({ txnId, attempt: attempt - 1, slot: slotOf(a) }),
+    ).toBe("abort");
+    expect(
+      await stub.resolveKv({
+        ...older,
+        slot:
+          [0, 1, 2].find((slot) => slot !== slotOf(a) && slot !== slotOf(b)) ??
+          0,
+      }),
+    ).toBe("abort");
+    // The shard, asking with the part it holds, commits it.
+    const owner = shardStub(initialOwner(a));
+    await runInDurableObject(owner, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_parts SET attempt = attempt - 1 WHERE txn_id = ?",
+        txnId,
+      );
+    });
+    await settleParts(owner);
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect(await stub.advanceKv(txnId)).toBe("committed");
+  });
+
+  it("commits a part of a transaction that committed and was purged", async () => {
+    const [a, b] = keysOnDistinctShards(2, "purged-part") as [string, string];
+    const txnId = unique("purged-part");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    expect(await stub.advanceKv(txnId)).toBe("committing");
+    const attempt = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    // b commits; a's shard is a copy restored to before its part committed.
+    const shardB = shardStub(initialOwner(b));
+    expect(
+      (await shardB.commitKvPart({ txnId, attempt, slot: slotOf(b) }, "r")).ok,
+    ).toBe(true);
+    await runInDurableObject(stub, async (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        txnId,
+      );
+      await state.storage.setAlarm(Date.now());
+    });
+    // The record is purged; what is left of it still answers.
+    await runDurableObjectAlarm(stub);
+    expect(await stub.kvStatus(txnId)).toBeNull();
+    expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
+      "commit",
+    );
+    expect(
+      await stub.resolveKv({ txnId, attempt: attempt + 1, slot: slotOf(a) }),
+    ).toBe("unknown");
+    const owner = shardStub(initialOwner(a));
+    await settleParts(owner);
+    expect((await read(a)).value).toBe(`${txnId}:${a}`);
+    expect((await read(b)).value).toBe(`${txnId}:${b}`);
+    // A month later it is forgotten.
+    await runInDurableObject(stub, async (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_committed SET forget_at = 1 WHERE txn_id = ?",
+        txnId,
+      );
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
+      "unknown",
+    );
+  });
+
+  it("never commits a forgotten transaction's part that the record did not commit", async () => {
+    const [a, b] = keysOnDistinctShards(2, "purged-abort") as [string, string];
+    const txnId = unique("purged-abort");
+    const stub = coordinator(txnId);
+    await stub.beginKv(request(txnId, [a, b]), "r");
+    const attempt = (await stub.kvStatus(txnId))?.attempt ?? 0;
+    await runInDurableObject(stub, async (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_txns SET state = 'aborted', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        txnId,
+      );
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(stub);
+    expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
+      "unknown",
+    );
+  });
+});

@@ -110,6 +110,17 @@ changes.
   the same transfer again once its coordinator forgot it, not with a
   reversing transfer under a new id.
 
+- Fix: a promoted copy holding a prepared part of a multi-slot
+  transaction aborted it when the part was of an earlier attempt of the
+  same transaction that then committed, or when the coordinator had
+  purged the committed transaction's record (a day after it finished):
+  the transaction stayed applied in the other slots only. The coordinator
+  now gives an earlier attempt's part with the same fingerprint the
+  current decision (and its commit applies such a part instead of
+  recording it gone), and remembers each committed transaction's id,
+  attempt, fingerprint and slots for a month after its purge
+  (coordinator migration 6), answering a part of it `commit`.
+
 - Fix: a cluster promotion one of whose copies took over while the
   Directory was abandoning it (a takeover already in flight) carried on,
   but the other copies had recorded it as ended and refused to take over

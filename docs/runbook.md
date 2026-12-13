@@ -876,3 +876,12 @@ the README, not the tour.
 - A batch read or listing is one snapshot per slot, not one snapshot of
   the whole cluster (it never shows part of a multi-slot transaction
   without the rest, though).
+- A promoted copy holding a prepared part of a multi-slot transaction
+  that committed elsewhere commits it when it asks the coordinator, for
+  as long as the coordinator remembers the transaction (a month after its
+  record is purged, as long as backups are kept). But if the client sends
+  the same transaction again more than a day after it finished and before
+  the copy asked, the new attempt replaces that part when it prepares,
+  and if the new attempt is then aborted the copy's slot lacks the
+  transaction's writes. The deep audit does not see key-value data;
+  compare the copy's keys with the source's backup after a promotion.
