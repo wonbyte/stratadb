@@ -36,6 +36,7 @@ import {
   assertUnlocked,
   CLIENT_KEY_RETENTION_MS,
   collectGarbage,
+  dropExpiredRecord,
   readSlotMeta,
   validateReads,
   writeSlotMeta,
@@ -142,12 +143,20 @@ function findPart(
     : { ...toPart(row), fingerprint: row.fingerprint, peers: row.peers };
 }
 
-/** The idempotency record of a committed part, if any. */
+/**
+ * The idempotency record of a committed part, if any. A record past its
+ * expiry counts as absent whether or not garbage collection has reached
+ * it yet, and is deleted here, so that every part of a transaction tells
+ * a retry the same thing however busy its slot is (see kv.ts
+ * dropExpiredRecord).
+ */
 function findCommitted(
   sql: SqlStorage,
   txnId: string,
   slot: number,
+  now: number,
 ): { seq: number; fingerprint: string } | null {
+  dropExpiredRecord(sql, slot, txnId, now);
   return (
     sql
       .exec<{ seq: number; fingerprint: string }>(
@@ -189,7 +198,7 @@ export function prepareKvPart(
     );
   }
   requireOwned(sql, part.slot);
-  const committed = findCommitted(sql, part.txnId, part.slot);
+  const committed = findCommitted(sql, part.txnId, part.slot, now);
   if (committed !== null) {
     if (committed.fingerprint !== part.fingerprint) {
       throw new DomainError(
@@ -284,7 +293,7 @@ export function commitKvPart(
   ref: KvPartRef,
   now: number,
 ): number {
-  const committed = findCommitted(sql, ref.txnId, ref.slot);
+  const committed = findCommitted(sql, ref.txnId, ref.slot, now);
   const part = findPart(sql, ref.txnId, ref.slot);
   if (committed !== null) {
     // The record is this part's only if nothing of the part is left. A

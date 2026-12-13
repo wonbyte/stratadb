@@ -48,14 +48,14 @@
       "namespace_id": "1000",
       "simple": { "limit": 600, "period": 60 }
     },
-    // CALLER_RATE_LIMITER: service-binding calls, per caller name. Set
-    // high so the test suite never trips it; a deployment with
-    // service-binding callers may lower it to a few times its busiest
-    // minute.
+    // CALLER_RATE_LIMITER: service-binding calls, per caller name (which
+    // the caller chooses). Size it at a few times the busiest caller's
+    // busiest minute. The tests raise it (vitest.config.ts): the suite
+    // makes far more calls a minute than any one application.
     {
       "name": "CALLER_RATE_LIMITER",
       "namespace_id": "1001",
-      "simple": { "limit": 1000000, "period": 60 }
+      "simple": { "limit": 6000, "period": 60 }
     }
   ],
   // Declarative Durable Object class lifecycle. This replaces the legacy

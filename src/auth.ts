@@ -79,26 +79,72 @@ function secretFor(
 }
 
 /**
+ * Whether the data tokens and the admin tokens are all different. One
+ * value set as both would open the admin routes to every application
+ * holding the data token, so a deployment like that is refused outright.
+ * Remembered per environment object: the secrets cannot change under it.
+ */
+const tokensChecked = new WeakMap<object, Promise<boolean>>();
+
+function tokensAreDistinct(env: Cloudflare.Env): Promise<boolean> {
+  let checked = tokensChecked.get(env);
+  if (checked === undefined) {
+    checked = compareTokens(env);
+    tokensChecked.set(env, checked);
+  }
+  return checked;
+}
+
+async function compareTokens(env: Cloudflare.Env): Promise<boolean> {
+  const [api, operator] = [secretFor(env, "api"), secretFor(env, "admin")];
+  const data = [api.value, api.next].filter(isSet);
+  const admin = [operator.value, operator.next].filter(isSet);
+  const matches = await Promise.all(
+    data.flatMap((one) => admin.map((other) => secretsMatch(one, other))),
+  );
+  return !matches.includes(true);
+}
+
+function isSet(secret: string | undefined): secret is string {
+  return secret !== undefined && secret !== "";
+}
+
+/**
  * Rejects the request unless it carries the bearer token of `scope`.
  *
- * Fails closed: if that secret is missing from the environment, every
- * request needing it is refused (503) instead of being let through.
+ * Fails closed: if that secret is missing from the environment, or a data
+ * token and an admin token are equal, every request needing it is refused
+ * (503) instead of being let through.
+ *
+ * `beforeLookup` runs before a client token's record is read from KV (not
+ * when it is cached), and may throw to refuse the request instead.
  *
  * @returns the client the token belongs to: "admin" for the admin token,
  *   "default" for `API_TOKEN`, or a client's name.
  * @throws DomainError `unauthorized` for a missing or wrong token.
- * @throws DomainError `unavailable` when the Worker has no such secret.
+ * @throws DomainError `unavailable` when the Worker has no such secret, or
+ *   a data token equals an admin token.
  */
 export async function requireBearerToken(
   request: Request,
   env: Cloudflare.Env,
   scope: TokenScope,
   requestId: string,
+  beforeLookup?: () => Promise<void>,
 ): Promise<{ readonly client: string; readonly scope: ClientScope }> {
   const { name, value: expected, next } = secretFor(env, scope);
   if (!expected) {
     log("error", `${name} secret is not configured`, { requestId });
     throw new DomainError("unavailable", "authentication is not configured");
+  }
+  if (!(await tokensAreDistinct(env))) {
+    // The values are never logged.
+    log(
+      "error",
+      "a data token and an admin token have the same value; every request is refused until they differ",
+      { requestId },
+    );
+    throw new DomainError("unavailable", "authentication is misconfigured");
   }
   const header = request.headers.get("authorization") ?? "";
   const presented = BEARER_PATTERN.exec(header)?.[1];
@@ -110,7 +156,7 @@ export async function requireBearerToken(
           secretsMatch(presented, expected),
           next ? secretsMatch(presented, next) : Promise.resolve(false),
           scope === "api"
-            ? clientOfToken(env, presented)
+            ? clientOfToken(env, presented, beforeLookup)
             : Promise.resolve(null),
         ]);
   if (current || upcoming) {

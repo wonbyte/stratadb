@@ -18,39 +18,51 @@ You need Node.js 22.12 or newer (`.nvmrc`).
 ```sh
 npm ci
 cp .dev.vars.example .dev.vars
-npm run check   # types, formatting, the full suite inside workerd, security rules
+npm run check   # types, formatting, docs build, semguard, spock, then vitest
 npm run dev     # a local stratadb on http://localhost:8787
 ```
 
-`npm run check` must pass before every commit; CI (GitHub Actions,
+`npm run check` runs, in this order: `wrangler types --check` (the
+generated `worker-configuration.d.ts` matches `wrangler.jsonc`), `tsc`
+for the Worker, the tests and the client, `prettier --check`, the
+documentation build (`scripts/build-docs.mjs`, which writes `site/` and
+fails on a broken link; open `site/index.html` to read it as
+published), the semguard rules (`npm run semguard`), the spock models
+(`npm run spock`) and, last, the test suite inside workerd
+(`vitest run`). It must pass before every commit; CI (GitHub Actions,
 `.github/workflows/ci.yml`) runs the same command on every pull request
-and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.12;
-that is all CI does. It
-also builds the documentation site into `site/` (`npm run docs`) and fails
-on a broken link; open `site/index.html` to read it as published.
-After changing `wrangler.jsonc`, run `npm run types`.
+and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.12.
+After changing `wrangler.jsonc`, run `npm run types`. Working with a
+coding agent? [AGENTS.md](AGENTS.md) has the commands, a map of the
+repository and the invariants on one page.
 
 ### Security rules
 
-The last step of `npm run check` is `npm run semguard`
+After the docs build, `npm run check` runs `npm run semguard`
 (`scripts/semguard.sh check`): [semguard](https://github.com/leostera/semguard)
 checks the code against rules over its syntax, and a rule that denies
 fails the check. stratadb's own rules, one per security invariant, are
 in `.semguard/rules`:
 
-| Rule                           | Holds that                                                                                                                                                                           |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `authenticated-routes`         | `route` calls `requireBearerToken` and `enforceRateLimit` before any handler or `dispatch`, but for /health; only routing code calls a `handle*`                                     |
-| `validated-path-params`        | A route handler passes a path value (a key, a segment, a shard name) to nothing before a `validate*` call on it                                                                      |
-| `constant-time-secret-compare` | Tokens, secrets and token hashes are never compared with `===`; `timingSafeEqual` does it (`secretsMatch`, `clientOfToken`)                                                          |
-| `no-logged-secrets`            | No `log` or `console.*` call names a token, secret, hash, authorization header, client address, key, stored value or URL                                                             |
-| `kv-writers`                   | Only `src/clients.ts` and `src/config.ts` write the CONFIG namespace (client token hashes, runtime config); only the Directory writes SHARD_MAP                                      |
-| `worker-holds-no-storage`      | The request path's modules (`index`, `http`, `auth`, `scope`, `routes-*`) never touch a Durable Object's `storage` or `sql`                                                          |
-| `scoped-data-routes`           | From every data route handler, no shard, coordinator, read cache or R2 object is reached before `requireKeys`, `requirePrefix` or `requireLedger`                                    |
-| `admin-token-routes`           | `route` asks for the admin token by `ADMIN_PREFIX` and hands only that branch to the admin routes; each token secret is read in its own branch; data routes reach no operator action |
-| `r2-writers`                   | Only `backup.ts`, `large-values.ts` and `shard.ts` put or delete objects in the bucket; the orphan sweep deletes nothing                                                             |
-| `no-outbound-requests`         | Nothing in `src/` calls `fetch`, opens a socket or a WebSocket                                                                                                                       |
-| `no-cors-headers`              | No string in `src/` names an `Access-Control-*` header                                                                                                                               |
+| Rule                           | Holds that                                                                                                                                                                                |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `authenticated-routes`         | `route` calls `requireBearerToken`, `enforceRateLimit` and `refuseWritesWhenReadOnly` before any handler or `dispatch`, but for /health; only routing code calls a `handle*`              |
+| `validated-path-params`        | A route handler passes a path value (a key, a segment, a shard name) to nothing before a `validate*` call on it                                                                           |
+| `constant-time-secret-compare` | Tokens, secrets and token hashes are never compared with `===`; `timingSafeEqual` does it (`secretsMatch`, `clientOfToken`)                                                               |
+| `no-logged-secrets`            | No `log` or `console.*` call names a token, secret, hash, authorization header, client address, key, stored value, URL, path, prefix or `after` cursor                                    |
+| `kv-writers`                   | Only `src/clients.ts` and `src/config.ts` write the CONFIG namespace (client token hashes, runtime config); only the Directory writes SHARD_MAP                                           |
+| `worker-holds-no-storage`      | The request path's modules (`index`, `http`, `auth`, `scope`, `routes-*`) never touch a Durable Object's `storage` or `sql`                                                               |
+| `scoped-data-routes`           | From every data route handler, no shard, coordinator, read cache or R2 object is reached before `requireKeys`, `requirePrefix` or `requireLedger`                                         |
+| `admin-token-routes`           | `route` asks for the admin token by `ADMIN_PREFIX` and hands only that branch to the admin routes; each token secret is read in its own branch; data routes reach no operator action      |
+| `r2-writers`                   | Only `backup.ts`, `large-values.ts` and `shard.ts` put or delete objects in the bucket; the orphan sweep deletes nothing                                                                  |
+| `no-outbound-requests`         | Nothing in `src/` calls `fetch`, opens a socket or a WebSocket                                                                                                                            |
+| `no-cors-headers`              | No string in `src/` names an `Access-Control-*` header                                                                                                                                    |
+| `idempotent-retries`           | A method called on a stub inside `withRetry`, `callOwner`, `callSharedOwner` or `callShard` is on the rule's list of idempotent methods                                                   |
+| `bounded-body-reads`           | Outside `src/http.ts` nothing calls `json()`, `text()`, `arrayBuffer()`, `blob()` or `formData()` on a request or names its `body`; `readBodyBytes` and `readBodyText` always get a limit |
+| `client-encodes-paths`         | A client request's `path` is a literal, `keyPath(...)` or a template of `segment(...)`/`keyPath(...)` calls; its retried writes send an `idempotency-key`                                 |
+| `cache-namespace`              | Only `src/read-cache.ts` names `caches`; cache keys are `pointerUrl`/`valueUrl` under the origin from `cacheOrigin`, which reads no request                                               |
+| `errors-carry-no-internals`    | In a `catch`, `errorResponse`, `jsonResponse` and `new DomainError` never get the caught value's `.message`, `.stack` or text, unless it is a `DomainError`                               |
+| `crypto-randomness`            | `Math.random` appears only in `src/retry.ts` and the client, for backoff jitter                                                                                                           |
 
 Each rule's comment says what it accepts. A justified exception is
 written where it is made, with its reason:

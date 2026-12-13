@@ -29,7 +29,7 @@ import {
   TRACEPARENT_HEADER,
   traceparentOf,
 } from "./observability";
-import { enforceRateLimit, fromEdge } from "./rate-limit";
+import { enforceRateLimit, fromEdge, recentlyThrottled } from "./rate-limit";
 import { warmShardMap } from "./router";
 import { handleAdmin } from "./routes-admin";
 import { handleKv, handleKvCollection } from "./routes-kv";
@@ -123,6 +123,24 @@ async function route(ctx: RequestContext): Promise<Response> {
     // A service binding: limited per caller name, before authentication.
     await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
   }
+  // From an address already over its limit for failed authentications, a
+  // client token that would need a lookup is counted first, so that while
+  // the address stays over, guesses are refused without one. The shared
+  // tokens and cached clients need no lookup and are not held up.
+  let counted = false;
+  const beforeLookup =
+    edge && recentlyThrottled(ctx.request)
+      ? async () => {
+          counted = true;
+          await enforceRateLimit(
+            ctx.request,
+            ctx.env,
+            config,
+            ctx.requestId,
+            null,
+          );
+        }
+      : undefined;
   let caller: Awaited<ReturnType<typeof requireBearerToken>>;
   try {
     caller = await requireBearerToken(
@@ -130,11 +148,17 @@ async function route(ctx: RequestContext): Promise<Response> {
       ctx.env,
       path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
       ctx.requestId,
+      beforeLookup,
     );
   } catch (error) {
     // A failed attempt counts against its address, so guessing tokens is
     // throttled: over the limit, the answer is 429 instead of 401.
-    if (edge && error instanceof DomainError && error.code === "unauthorized") {
+    if (
+      edge &&
+      !counted &&
+      error instanceof DomainError &&
+      error.code === "unauthorized"
+    ) {
       await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
     }
     throw error;
@@ -153,6 +177,7 @@ async function route(ctx: RequestContext): Promise<Response> {
   ctx.scope = caller.scope;
   if (path.startsWith(ADMIN_PREFIX) && ctx.request.method !== "GET") {
     // The audit trail of operator actions: what was asked, and when.
+    // semguard: -no-logged-secrets -- an /admin path names shards, clients and actions, never keys or account ids
     log("info", "admin request", {
       requestId: ctx.requestId,
       method: ctx.request.method,

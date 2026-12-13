@@ -12,20 +12,20 @@ declare const env: { SHARD: { getByName(name: string): object } };
 
 async function readAccount(ctx: object, id: string) {
   requireLedger(ctx, "read");
-  return callOwner(ctx, [id], (shard) => shard.read(id));
+  return callOwner(ctx, [id], (shard) => shard.getValue(id));
 }
 async function postTransfer(ctx: object) {
   requireLedger(ctx, "write");
   return moveMoney(ctx, "from");
 }
 async function moveMoney(ctx: object, from: string) {
-  return callOwner(ctx, [from], (shard) => shard.read(from));
+  return callOwner(ctx, [from], (shard) => shard.getValue(from));
 }
 async function unchecked(ctx: object, id: string) {
-  return callOwner(ctx, [id], (shard) => shard.read(id));
+  return callOwner(ctx, [id], (shard) => shard.getValue(id));
 }
 async function checkedTooLate(ctx: object, id: string) {
-  const read = await callOwner(ctx, [id], (shard) => shard.read(id));
+  const read = await callOwner(ctx, [id], (shard) => shard.getValue(id));
   requireKeys(ctx, [id]);
   return read;
 }

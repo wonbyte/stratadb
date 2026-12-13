@@ -1,15 +1,17 @@
 % Every route but /health authenticates before it is routed.
 %
-% `route` (src/index.ts) calls `requireBearerToken` (src/auth.ts) and
-% `enforceRateLimit` (src/rate-limit.ts) before it hands a request to a
-% route's handler (`handle*`, src/routes-*.ts) or answers it with
-% `dispatch`: an anonymous caller reaches no handler, cannot probe which
-% paths exist, and guesses tokens only as fast as the rate limit allows
-% (THREAT-MODEL.md, I1). Which call of the rate limit runs depends on
-% where the request came from; the rule sees that one is written before
-% the routing. The one exception is the branch that answers /health
-% (`if (path === "/health")`), which uptime checks call without
-% credentials. A route handler is called only from `route` or from
+% `route` (src/index.ts) calls `requireBearerToken` (src/auth.ts),
+% `enforceRateLimit` (src/rate-limit.ts) and `refuseWritesWhenReadOnly`
+% before it hands a request to a route's handler (`handle*`,
+% src/routes-*.ts) or answers it with `dispatch`: an anonymous caller
+% reaches no handler, cannot probe which paths exist, and guesses tokens
+% only as fast as the rate limit allows (THREAT-MODEL.md, I1); and while
+% the runtime configuration says read-only, no data write reaches a
+% handler, whichever route it takes. Which call of the rate limit runs
+% depends on where the request came from; the rule sees that one is
+% written before the routing. The one exception is the branch that
+% answers /health (`if (path === "/health")`), which uptime checks call
+% without credentials. A route handler is called only from `route` or from
 % another route module (`handleAdmin` hands /admin/shards to
 % `handleShardAdmin`), so nothing reaches one around the checks.
 % CONTRIBUTING.md, "Security rules".
@@ -24,8 +26,9 @@ router(W) :-
   ts:expr(_, W, call, Callee, "src/index.ts", _),
   matchesRegex(Callee, "^handle[A-Z]\w*$").
 
-% What runs before any routing: the token check, and the rate limit.
-guard(requireBearerToken). guard(enforceRateLimit).
+% What runs before any routing: the token check, the rate limit and the
+% read-only gate.
+guard(requireBearerToken). guard(enforceRateLimit). guard(refuseWritesWhenReadOnly).
 guard_at(W, Guard, min(Line)) :-
   router(W),
   guard(Guard),

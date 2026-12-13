@@ -1,0 +1,21 @@
+% Identifiers and tokens come from the platform's cryptographic random source.
+%
+% `Math.random` is predictable: an id made with it (a large value's object
+% name, a snapshot id, an idempotency key, a client token) could be
+% guessed or collide. Ids and tokens come from `crypto.randomUUID()` and
+% `crypto.getRandomValues()`. `Math.random` is used, as a value or a call,
+% only for backoff jitter, where predictability costs nothing: in
+% src/retry.ts (`DEFAULT_RETRY_POLICY.random`) and in the client
+% (client/src/index.ts, its retry backoff). CONTRIBUTING.md, "Security
+% rules".
+
+jitter("src/retry.ts"). jitter("client/src/index.ts").
+
+found(File, Line, "Math.random") :-
+  ts:expr(M, _, member, random, File, Line),
+  matchesRegex(File, "^(src|client/src)/"),
+  ts:operand(M, 0, O),
+  ts:expr(O, _, name, "Math", _, _),
+  !jitter(File).
+
+found(File, Line, What)

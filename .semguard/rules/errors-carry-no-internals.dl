@@ -1,0 +1,66 @@
+% An error a client sees never carries a caught exception's text.
+%
+% What reaches a client is a code and a reason written for it
+% (`errorResponse`, src/http.ts; a `DomainError`'s reason is safe to show,
+% src/errors.ts). An exception caught from SQLite, R2, KV, a stub or the
+% runtime says how the service is built: table and column names, object
+% names, stack frames. So inside a `catch`, no argument of `errorResponse`,
+% `jsonResponse` or `new DomainError(...)` reads the caught value's
+% `.message` or `.stack`, `String(...)` of it, or puts it in a template,
+% unless it is under an `if` that tested `<it> instanceof DomainError`
+% (then the reason is one of ours, passed on). Log the exception
+% (`errorFields`, src/log.ts) and give the client a fixed reason.
+% CONTRIBUTING.md, "Security rules".
+
+caught(B) :- ts:binding(B, _, catch, _, File, _), startsWith(File, "src/").
+
+sink(Call) :-
+  ts:expr(Call, _, call, N, File, _),
+  startsWith(File, "src/"),
+  matchesRegex(N, "^(errorResponse|jsonResponse)$").
+sink(Call) :-
+  ts:expr(Call, _, new, "DomainError", File, _),
+  startsWith(File, "src/").
+
+% Every syntax node inside a sink's arguments.
+inside_node(Call, Id) :- sink(Call), ts:argument(Call, _, A), ts:expr_node(A, Id).
+inside_node(Call, Id) :- inside_node(Call, P), ts:parent(Id, P).
+inside(Call, X) :- inside_node(Call, Id), ts:expr_node(X, Id).
+
+names_caught(X, B) :- ts:expr(X, _, name, _, _, _), ts:names(X, B), caught(B).
+
+% What reveals the caught value's text.
+reveals(Call, B, File, Line) :-
+  inside(Call, X),
+  ts:expr(X, _, member, M, File, Line),
+  matchesRegex(M, "^(message|stack)$"),
+  ts:operand(X, 0, O),
+  names_caught(O, B).
+reveals(Call, B, File, Line) :-
+  inside(Call, X),
+  ts:expr(X, _, call, "String", File, Line),
+  ts:argument(X, 0, O),
+  names_caught(O, B).
+reveals(Call, B, File, Line) :-
+  inside(Call, X),
+  ts:expr(X, _, template, _, File, Line),
+  ts:operand(X, _, O),
+  names_caught(O, B).
+
+% The lines of an `if` whose condition tests `<b> instanceof DomainError`.
+domain_branch(B, File, From, To) :-
+  ts:statement(S, _, "if", File, From),
+  ts:statement_node(S, Id),
+  ts:node(Id, _, From, To, _),
+  ts:expr(T, _, binary, instanceof, File, From),
+  ts:operand(T, 0, O), names_caught(O, B),
+  ts:operand(T, 1, C), ts:expr(C, _, name, "DomainError", _, _).
+guarded(B, File, Line) :-
+  reveals(_, B, File, Line),
+  domain_branch(B, File, From, To), From <= Line, Line <= To.
+
+found(File, Line, "caught error") :-
+  reveals(_, B, File, Line),
+  !guarded(B, File, Line).
+
+found(File, Line, What)

@@ -35,6 +35,7 @@
  */
 
 import { DomainError } from "./errors";
+import { errorFields, log } from "./log";
 import type { Migration } from "./migrations";
 
 /** The columns and primary key of one logged table. */
@@ -527,9 +528,14 @@ export function applyRow(sql: SqlStorage, row: TableRow): void {
       ...row.row,
     );
   } catch (error) {
+    // The SQLite error names the schema: logged, not handed to the caller.
+    log("error", "row image not applied", {
+      table: row.table,
+      ...errorFields(error),
+    });
     throw new DomainError(
       "backup_incomplete",
-      `a row image for ${row.table} could not be applied: ${error instanceof Error ? error.message : String(error)}`,
+      `a row image for ${row.table} could not be applied`,
     );
   }
 }

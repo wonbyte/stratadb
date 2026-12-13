@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { clearConfigCache, CONFIG_KV_KEY, DEFAULT_CONFIG } from "../src/config";
 import worker from "../src/index";
 import { routeNameOf, traceOf, traceparentOf } from "../src/observability";
+import { clearThrottled } from "../src/rate-limit";
 import {
   call,
   callAnonymous,
@@ -15,6 +16,7 @@ import {
 afterEach(async () => {
   await env.CONFIG.delete(CONFIG_KV_KEY);
   clearConfigCache();
+  clearThrottled();
 });
 
 type WorkerRequest = Parameters<typeof worker.fetch>[0];
@@ -302,6 +304,73 @@ describe("rate limiting", () => {
     expect(response.status).toBe(200);
     await response.body?.cancel();
     expect(keys).toEqual(["203.0.113.9", "client:default"]);
+  });
+
+  it("refuses a guessing address's client tokens before looking them up", async () => {
+    clearThrottled();
+    const keys: string[] = [];
+    let allowAddress = false;
+    const RATE_LIMITER: RateLimit = {
+      limit: ({ key }: { key: string }) => {
+        keys.push(key);
+        return Promise.resolve({
+          success: key.startsWith("client:") || allowAddress,
+        });
+      },
+    };
+    const lookups: string[] = [];
+    const CONFIG = new Proxy(env.CONFIG, {
+      get(target, property) {
+        if (property === "get") {
+          return (name: string, options?: unknown) => {
+            if (name.startsWith("client:")) {
+              lookups.push(name);
+            }
+            return target.get(name, options as KVNamespaceGetOptions<"json">);
+          };
+        }
+        const member: unknown = Reflect.get(target, property, target);
+        return typeof member === "function" ? member.bind(target) : member;
+      },
+    });
+    const send = (authorization: string | null) =>
+      worker.fetch(
+        new Request("https://stratadb.test/", {
+          headers: {
+            ...FROM_INTERNET,
+            ...(authorization === null ? {} : { authorization }),
+          },
+        }) as WorkerRequest,
+        { ...env, RATE_LIMITER, CONFIG },
+        createExecutionContext(),
+      );
+    const madeUp = () =>
+      `Bearer sdb_${unique("guess").toLowerCase()}_${"x".repeat(43)}`;
+
+    // The address goes over its limit.
+    const first = await send(null);
+    expect(first.status).toBe(429);
+    await first.body?.cancel();
+    // A made-up client token from it is counted first, and refused without
+    // a lookup.
+    const guess = await send(madeUp());
+    expect(guess.status).toBe(429);
+    await guess.body?.cancel();
+    expect(lookups).toEqual([]);
+    expect(keys).toEqual(["203.0.113.9", "203.0.113.9"]);
+    // The shared token needs no lookup and is not held up.
+    const shared = await send(`Bearer ${env.API_TOKEN}`);
+    expect(shared.status).toBe(200);
+    await shared.body?.cancel();
+    // Once the address is under its limit again, a guess is looked up and
+    // counted once.
+    allowAddress = true;
+    keys.length = 0;
+    const later = await send(madeUp());
+    expect(later.status).toBe(401);
+    await later.body?.cancel();
+    expect(lookups).toHaveLength(1);
+    expect(keys).toEqual(["203.0.113.9"]);
   });
 
   it("never limits /health", async () => {

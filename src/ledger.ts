@@ -148,6 +148,12 @@ export interface LedgerAudit {
    * the middle of a move, when the same rows exist on two shards.
    */
   readonly authoritativeBalanceSum: number;
+  /**
+   * `authoritativeBalanceSum` exactly, as a decimal string: the number is
+   * only exact up to 2^53, and adding inexact numbers over the cluster can
+   * hide money created or lost. See {@link sumAuthoritativeBalances}.
+   */
+  readonly exactAuthoritativeBalanceSum: string;
   /** Sum of the entries on this shard. Equals `balanceSum` when consistent. */
   readonly entrySum: number;
   /**
@@ -678,12 +684,26 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     entryCount,
     balanceSum: Number(balanceSum),
     authoritativeBalanceSum: Number(authoritativeBalanceSum),
+    exactAuthoritativeBalanceSum: authoritativeBalanceSum.toString(),
     entrySum: Number(entrySum),
     mismatchedAccounts,
     overdrawnUserAccounts,
     pendingHolds,
     consistent,
   };
+}
+
+/**
+ * Adds up the authoritative balance sums of several shards exactly. Zero
+ * when money is conserved across them.
+ */
+export function sumAuthoritativeBalances(
+  audits: readonly LedgerAudit[],
+): bigint {
+  return audits.reduce(
+    (sum, audit) => sum + BigInt(audit.exactAuthoritativeBalanceSum),
+    0n,
+  );
 }
 
 /** One entry reduced to what a cross-shard pairing check needs. */

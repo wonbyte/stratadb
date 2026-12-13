@@ -9,7 +9,7 @@ Requires Node.js 22.12 or newer (CI uses the version in `.nvmrc`).
 
 ```sh
 npm ci
-npm run check                    # types, formatting and the full test suite
+npm run check                    # types, formatting, docs, semguard, spock, tests
 cp .dev.vars.example .dev.vars   # local API token, ignored by git
 npm run dev                      # local Worker on http://localhost:8787
 ```
@@ -22,8 +22,13 @@ Dependency install scripts are approved per package and version in
 `wrangler.jsonc`, run `npm run types` to regenerate
 `worker-configuration.d.ts` (never edit that file by hand).
 
-The check ends with `npm run spock`: [spock](https://spock.leostera.dev)
-explores every behavior of the models in `specs/` (see
+`npm run check` runs, in order: `wrangler types --check`, `tsc` (the
+Worker, the tests, the client), `prettier --check`, the docs build,
+`npm run semguard` (the security rules in `.semguard/rules`, see
+[CONTRIBUTING](../CONTRIBUTING.md#security-rules)), `npm run spock` and,
+last, the test suite inside workerd (`vitest run`).
+
+[spock](https://spock.leostera.dev) explores every behavior of the models in `specs/` (see
 [How it is verified](architecture.md#how-it-is-verified)) and compares each
 with what it expects, models of known bugs included. The binary is a pinned
 release that `scripts/tool.sh` fetches into `node_modules/.cache`. To check
@@ -94,14 +99,23 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
      created on the first write.
    - `ratelimits`: `simple.limit` is requests per minute per client
      address (`RATE_LIMITER`) and service-binding calls per minute per
-     caller name (`CALLER_RATE_LIMITER`, set very high for the tests; size
-     it at a few times your busiest minute). A `namespace_id` is a positive
+     caller name (`CALLER_RATE_LIMITER`, 6,000; size it at a few times
+     your busiest caller's busiest minute; the tests raise it in
+     `vitest.config.ts`). The caller name is whatever the calling Worker
+     sends in `x-stratadb-caller`, so this limit catches runaway loops,
+     not a caller that changes its name. A `namespace_id` is a positive
      integer no other Worker on the account uses: two Workers with the same
      id share one counter.
    - For a custom domain, add a `routes` entry with your host as `pattern`
      and `"custom_domain": true`, and set `"workers_dev": false`. On
      `workers.dev` everything works but the read cache: the Cache API
      stores nothing there, so every read goes to a shard.
+   - Give stratadb a zone of its own. The Cache API is shared by every
+     Worker on a zone, so another Worker there could write entries into
+     stratadb's read cache. A default read checks every cached value
+     against the shard and ignores one that does not match, but a read
+     that sends `Cache-Control: max-stale` trusts the cache without asking
+     a shard, and could be served such an entry.
 
    Run `npm run check` after editing the file, and `npm run types` if the
    bindings changed.
@@ -114,7 +128,10 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
 
 5. **Deploy with both secrets.** `API_TOKEN` (for applications) and
    `ADMIN_TOKEN` (for operators, on `/admin`) are required
-   (`secrets.required` in `wrangler.jsonc`) and must be different values. The first deploy uploads them
+   (`secrets.required` in `wrangler.jsonc`) and must be different values:
+   if a data token (`API_TOKEN` or `API_TOKEN_NEXT`) equals an admin token
+   (`ADMIN_TOKEN` or `ADMIN_TOKEN_NEXT`), every request answers 503 and the
+   Worker logs why. The first deploy uploads them
    with the code, so a new Worker is never live without its tokens:
 
    ```sh
@@ -156,10 +173,11 @@ After the first deploy:
    (the Worker `stratadb`, the dataset `stratadb_requests`) and `$URL` for
    your deployment's address; replace them if you changed them.
 
-There is no staging environment in this repository's own setup, so nothing
-exercises a new version on Cloudflare before production gets it: the gate
-runs the whole test suite inside the real Workers runtime, and whoever
-deploys is the last check.
+Nothing in this repository exercises a new version on Cloudflare before a
+deployment with real data gets it: the gate runs the whole test suite
+inside the real Workers runtime, and whoever deploys is the last check. A
+throwaway deployment (its own Worker name, bucket and namespaces) is the
+place for the full smoke test, the load test and the README tour.
 
 ### Tokens
 
@@ -188,7 +206,9 @@ npm run docs
 npx wrangler deploy -c wrangler.docs.jsonc
 ```
 
-For your own copy, change its `name` and `routes` first.
+It is served on its `workers.dev` address; change its `name` first if
+you like, and add a `routes` entry with `"custom_domain": true` for a host
+of your own.
 
 ### Rules
 
@@ -203,4 +223,4 @@ For your own copy, change its `name` and `routes` first.
 - A deploy to a deployment that holds real data ends with the read-only
   smoke test (`node scripts/smoke.mjs --read-only`) and nothing else. The
   full smoke test, the load test and the README tour write data: never run
-  them against production.
+  them against a deployment that holds real data.

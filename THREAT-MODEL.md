@@ -1,8 +1,8 @@
 # Threat model: stratadb
 
 <!-- threat-model-format: 1 -->
-<!-- Read by security reviews (the security-audit skill and reviewers). Keep it current: see "Keep it
-current" in that skill, and change it like code. -->
+<!-- Read by security reviews. Keep it current, and change it like code: a change that adds a surface,
+a principal or an invariant updates this file in the same pull request. -->
 
 ## System
 
@@ -17,9 +17,10 @@ and the docs site do not ship in the Worker.
 
 - P1 Anonymous internet caller: anyone who can reach the Worker. Controls: method, path, headers, body of
   any request. Trusted for: `GET /health` only.
-- P2 Scoped client: an application holding a per-client token created with a `scope` (key prefixes and a
-  ledger level none/read/write/system). Controls: everything P1 controls, with that token. Trusted for:
-  keys under its prefixes and ledger actions up to its level.
+- P2 Scoped client: an application holding a per-client token created with a `scope` (key prefixes, a
+  ledger level none/read/write/system and ledger account prefixes). Controls: everything P1 controls, with
+  that token. Trusted for: keys under its prefixes, and ledger actions up to its level on accounts under
+  its account prefixes (crediting any account).
 - P3 Full data client: holder of `API_TOKEN` (or a client token without a scope). Controls: as P2. Trusted
   for: every data route (`/kv`, `/batch`, `/transactions`, `/ledger`), not `/admin`.
 - P4 End user of an application: supplies keys, account ids and values that an application passes to the
@@ -36,14 +37,15 @@ and the docs site do not ship in the Worker.
 - A2 Ledger balances and entries: money must be neither created, lost nor moved twice.
 - A3 Tokens: `API_TOKEN`, `ADMIN_TOKEN`, per-client tokens (stored as SHA-256 hashes in KV).
 - A4 Backups and restored copies in R2 (30 to 37 days of history, including deleted values).
-- A5 The Cloudflare and npm deploy credentials used by CI.
+- A5 The right to publish the client on npm. CI holds no Cloudflare credentials and no npm token:
+  `client.yml` publishes by npm's trusted publishing (OIDC), from `main` only.
 - A6 Availability and integrity of the shard map during slot moves.
 
 ## Wanted
 
 - W1 P1 reaches any route other than `/health`, or reads data or timing that reveals a token. Where: S1.
-- W2 A P2 token reads, lists, writes or deletes a key outside its prefixes, or exceeds its ledger level,
-  by any route (kv, list, batch, transactions, large values, read cache, replays). Where: S2, S3, S4.
+- W2 A P2 token reads, lists, writes or deletes a key outside its prefixes, exceeds its ledger level, or
+  opens, reads or debits an account outside its account prefixes, by any route (kv, list, batch, transactions, large values, read cache, replays). Where: S2, S3, S4.
 - W3 A data token (P2/P3) reaches an `/admin` operation, or an admin action can be triggered through a
   data route. Where: S1, S5.
 - W4 Ledger integrity: a transfer applied twice, a user balance below zero, money created or lost across
@@ -51,7 +53,9 @@ and the docs site do not ship in the Worker.
   by a token below ledger level `system`. Where: S4. Source: README "Guarantees", docs/api.md "Ledger".
 - W5 Data served from the wrong place: a read cache entry, snapshot, replayed idempotent result or
   restored copy that shows one application's or one version's data where another's is expected, or a
-  read cache answer that is staler than docs/api.md allows. Where: S2, S3, S5.
+  read cache answer that is staler than docs/api.md allows, or a confirmed (default) read that serves
+  a Cache API entry planted by another Worker on the same zone. Assumes stratadb has a zone of its own
+  for `max-stale` reads (N6). Where: S2, S3, S5.
 - W6 Client library: a P4 string (key, account id) changes the method, path or route of the request the
   client sends, or a client retry applies a write twice. Where: S6.
 - W7 CI: a PR (P6) gets a secret, write access to the repository or a way to reach Cloudflare through
@@ -72,12 +76,18 @@ and the docs site do not ship in the Worker.
   each other's writes. Reason: scopes limit what a token may touch; they are not namespaces. Source:
   docs/api.md "Per-client tokens and scopes".
 
+- N6 A `max-stale` read serving a value or pointer that another Worker on the same zone planted in the
+  Cache API (`caches.default` is shared by every Worker on a zone, and a stale read trusts its entries
+  without asking a shard). Reason: deployment assumption; a confirmed read checks every cached value
+  against the shard's digest. Source: docs/deploying.md "give stratadb a zone of its own",
+  `src/read-cache.ts` header.
+
 ## Validation
 
 - V1 A finding names the request (method, path, headers that matter), the token class that sends it
   (P1 to P5), and the handler path from `src/index.ts` `route` to the operation.
 - V2 Behaviour can be checked with the workerd test suite: `npm run check` (vitest in workerd with the real
-  Durable Objects, KV and R2 simulators). Write-heavy checks never run against production.
+  Durable Objects, KV and R2 simulators). Write-heavy checks never run against a deployment that holds real data.
 
 ## Surfaces
 
@@ -89,10 +99,14 @@ and the docs site do not ship in the Worker.
 - invariants:
   - I1 Every path except `/health` passes `requireBearerToken` and `enforceRateLimit` before any routing: a failed
     authentication counts against its address (so guessing tokens is throttled), an authenticated request against
-    its client, and a service-binding call against its caller name.
-    Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes`.
+    its client, and a service-binding call against its caller name. From an address over its limit, a client
+    token that would need a KV lookup is counted first, and unknown client names are cached apart from real
+    ones, so guesses can neither cost lookups nor evict real clients' records.
+    Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes` (which also holds that
+    `refuseWritesWhenReadOnly` runs before any routing).
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
-    token; neither opens the other. Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
+    token; neither opens the other, and a data token equal to an admin token refuses every request (503).
+    Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
     `route`; checked by semguard `admin-token-routes` (the token is chosen by `ADMIN_PREFIX`, only that branch
     reaches the admin routes, each secret and the client-token lookup sit in their own scope's branch).
   - I3 Token comparison is constant time over SHA-256 digests. Enforced: `src/auth.ts`; checked by semguard
@@ -114,6 +128,10 @@ and the docs site do not ship in the Worker.
     a data route handler; which keys it names is left to review and tests).
   - I6 Reads at a snapshot, conditional writes and idempotent replays answer only for the same key and
     request. Enforced: `src/kv.ts`.
+  - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
+    "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
+    `readLatest`. That only `src/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
+    `cacheOrigin` and never the request's URL or Host, is checked by semguard `cache-namespace`.
 - sinks: shard SQL, R2 large-value objects, Cache API entries.
 
 ### S3 Transactions
@@ -138,8 +156,13 @@ and the docs site do not ship in the Worker.
     money); other transfers need `write`; reads need `read`. Enforced: `src/scope.ts` `requireLedger`,
     `src/routes-ledger.ts` `putAccount`, `requireSystemToDebitSystem`; checked by semguard `scoped-data-routes`
     (that a check runs first, not which level it asks for).
+  - Opening or reading an account, its entries, and the debited account of a transfer must be under the
+    token's account prefixes (when it has any); the credited account need not be. Enforced: `src/scope.ts`
+    `requireAccounts`, `src/routes-ledger.ts`.
   - I10 A user account never goes below zero; a transfer id moves money at most once. Enforced:
-    `src/ledger.ts`, `src/coordinator.ts`.
+    `src/ledger.ts`, `src/coordinator.ts`; that the Worker and the Durable Objects retry only methods on an
+    idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
+    `idempotent-retries`.
 - sinks: balances and entries in shard SQL.
 
 ### S5 Operator routes, backup and restore, slot moves
@@ -191,8 +214,13 @@ and the docs site do not ship in the Worker.
 - reached by: P4 (through an application)
 - input: keys, account ids, values, options passed by the application
 - invariants:
-  - I12 Keys and ids are percent-encoded into the path. Enforced: `client/src/index.ts`.
-  - I13 Retries reuse one idempotency key per call. Enforced: `client/src/index.ts`.
+  - I12 Keys and ids are percent-encoded into the path. Enforced: `client/src/index.ts`; checked by semguard
+    `client-encodes-paths` (a path interpolates only `segment(...)` and `keyPath(...)`).
+  - I13 Retries reuse one idempotency key per call, and `outcomeUnknown` is true after any answer (or none)
+    that a write may have outlived: every 5xx but the four refusals that change nothing, no answer, and a
+    success that is not JSON. A request the client cannot build is never sent. Enforced:
+    `client/src/index.ts`; that every retried write (a key's PUT or DELETE, a commit, a transfer) sends an
+    `idempotency-key` is checked by semguard `client-encodes-paths`.
 - sinks: the HTTP request to stratadb.
 
 ### S7 CI
@@ -216,15 +244,16 @@ and the docs site do not ship in the Worker.
   - I22 A deploy by hand to a deployment that holds real data ends with the read-only smoke test only:
     the full smoke test, the load test and the README tour, which write data, run only against
     `wrangler dev` or a throwaway deployment. Enforced: docs/deploying.md "Rules", docs/runbook.md
-    "Deploying"; `scripts/load.mjs` (`LOAD_CONFIRM`) and `scripts/readme-tour.mjs` (`TOUR_CONFIRM`,
-    production's address refused) refuse any host but localhost unless confirmed.
+    "Deploying"; `scripts/load.mjs` (`LOAD_CONFIRM`) and `scripts/readme-tour.mjs` (`TOUR_CONFIRM`) refuse
+    any host but a local one unless the variable repeats its host name: that confirmation is the guard.
 - sinks: none outside GitHub: the job's output and status.
 
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
-  `no-logged-secrets`.
+  `no-logged-secrets` (no path, prefix or `after` cursor is logged; the /admin audit line, which logs an
+  operator's path, is its one marked exception).
 - G2 No CORS headers are sent. Enforced: absence in `src/`; checked by semguard `no-cors-headers`.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard

@@ -21,7 +21,9 @@ CORS headers.
 
 Every `GET` route also answers `HEAD`, with the same status and headers
 and no body. `GET /health` answers `{ "status": "ok", "version": "<id>" }`,
-the id of the Worker version that served it.
+the id of the Worker version that served it, or `null` where the runtime
+gives none (`wrangler dev`, or a Worker without the version metadata
+binding).
 
 Errors are listed, with whether to retry, under [Errors](#errors).
 
@@ -38,7 +40,11 @@ A client can be limited with a **scope**:
 ```json
 {
   "name": "shop",
-  "scope": { "keys": ["{shop:", "shop/"], "ledger": "read" }
+  "scope": {
+    "keys": ["{shop:", "shop/"],
+    "ledger": "write",
+    "accounts": ["shop:"]
+  }
 }
 ```
 
@@ -50,8 +56,15 @@ A client can be limited with a **scope**:
   (also create user accounts and transfer out of them) or `"system"`
   (also create system accounts and transfer out of them: they can go
   negative, so both mint money).
+- `accounts`: the ledger account id prefixes the client may open, read
+  (the account and its entries) and transfer out of (1 to 20 prefixes),
+  or `null` (the default) for every account. A transfer's `toAccount`
+  need not be in them: a client may pay into any account, but cannot read
+  it. Such a transfer does tell the client whether the account exists
+  (404 `account_not_found` otherwise).
 
-Without a scope a client may use every key and has ledger `"write"`.
+Without a scope a client may use every key and every account, and has
+ledger `"write"`.
 `API_TOKEN` has every key and ledger `"system"`. Scopes isolate what a
 token may touch; they are not separate namespaces. Two clients that use
 the same key see the same value, and **idempotency keys are not
@@ -165,6 +178,11 @@ nothing changed. A client that prefers speed may send
 without asking the shard, at most that many seconds out of date (capped by
 the operator).
 
+A confirmed read checks the cached value against a SHA-256 digest the
+shard sends, and treats a mismatch as a miss. A `max-stale` read trusts
+the cache without asking the shard, which assumes no other Worker on the
+zone writes into its Cache API ([Deploying](deploying.md)).
+
 **Read-your-writes.** Every read and write returns the slot snapshot it was
 served at in `x-stratadb-snapshot`. Send that number back as
 `x-stratadb-min-snapshot` on a stale-tolerant read and the answer is
@@ -198,7 +216,9 @@ on a write. A commit's body may be up to 8 MiB, a read's up to 64 KiB.
 
 A commit that touches one slot answers `{ "snapshot", "snapshots":
 { "<slot>": n }, "versions": { "<key>": n } }`; a multi-slot commit the
-same without `snapshot`.
+same without `snapshot`. A multi-slot commit that took more than a day to
+reach one of its shards may answer `null` for the versions of a slot whose
+part was applied long before (its record of the sequence is gone).
 
 All keys of one **read** must share a **slot**. Put a hash tag in the key
 to guarantee that: keys with the same `{tag}`, such as `{order:42}:header`
@@ -271,7 +291,8 @@ in front of `/admin` if you can: then a leaked admin token alone is not
 enough.
 
 The runtime configuration lives in Workers KV and can be changed without a
-deploy. Changes reach all locations within about a minute.
+deploy. Changes reach all locations within about 90 seconds (KV's edge
+cache of 60 seconds plus each isolate's copy of 30).
 
 | Field                | Default | Meaning                                              |
 | -------------------- | ------- | ---------------------------------------------------- |
@@ -338,12 +359,17 @@ Things to know:
 - **Rate limiting.** 600 requests per minute per client (the one its
   token belongs to), and 600 failed authentications per minute per client
   address, so guessing tokens is throttled; 429 with `Retry-After` beyond
-  that. Authenticated traffic is not counted by address, because callers
+  that. While an address is over that limit, a client token it sends is
+  counted before it is looked up (so `API_TOKEN` and recently seen clients
+  are not held up, but an uncached client token from that address may be
+  refused with 429). Authenticated traffic is not counted by address, because callers
   can share one (Workers in other accounts reach the public hostname from
   a shared egress address). `/health` is exempt.
   Calls over a service binding have no client address; they get 6,000 a
   minute per caller name (`x-stratadb-caller`, or "untagged"), enough for
-  any normal load and low enough to cut off a caller stuck in a loop.
+  any normal load and low enough to cut off a caller stuck in a loop. The
+  caller chooses its own name, so this budget guards against runaway
+  Workers of the same account, not against one that means harm.
 - **Responses** carry `x-content-type-options: nosniff` and are `no-store`
   unless a route allows revalidated reuse.
 
@@ -386,7 +412,7 @@ one. Reads never change anything, so for a read every error is "known".
 | `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done     |
 | `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                       |
 | `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                        |
-| `overloaded`               | 503    | after `Retry-After`         | the shard is too busy; retry a write with the same key      |
+| `overloaded`               | 503    | same key, after Retry-After | the shard is too busy; **outcome unknown** for a write      |
 | `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)      |
 | `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied          |
 | `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more          |
@@ -395,3 +421,11 @@ The Worker already retries internal hiccups (a moved slot, a restarted
 shard) before answering, so a 503 reaching you means they persisted. The
 codes `transaction_not_prepared`, `transfer_not_prepared` and
 `slot_state_conflict` are internal and answer 500 if ever seen.
+
+Treat a write's outcome as unknown after any 5xx except `read_only`,
+`key_locked`, `stale_map` and `slot_migrating`: that includes the
+internal codes, `overloaded` (an earlier attempt inside the Worker may
+have been applied), and an answer without a code, such as a 502, 504 or
+524 from Cloudflare or an HTML 500 page. The TypeScript client's
+`outcomeUnknown` follows this rule, and also counts no answer and a
+success whose body is not JSON (`bad_response`).

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sha256Hex } from "../src/digest";
 import {
   POINTER_REFRESH_MS,
   readThroughCache,
@@ -50,10 +51,10 @@ class FakeShard {
     this.version = value === null ? null : this.snapshot;
   }
 
-  loadLatest = (knownVersion: number | null): Promise<LatestRead> => {
+  loadLatest = async (knownVersion: number | null): Promise<LatestRead> => {
     this.calls.push(knownVersion);
     const unchanged = this.version !== null && this.version === knownVersion;
-    return Promise.resolve({
+    return {
       item: {
         key: KEY,
         value: unchanged ? null : this.value,
@@ -61,7 +62,8 @@ class FakeShard {
       },
       snapshot: this.snapshot,
       unchanged,
-    });
+      ...(unchanged ? { digest: await sha256Hex(this.value ?? "") } : {}),
+    };
   };
 }
 
@@ -186,6 +188,44 @@ describe("confirmed reads (the default)", () => {
       }
     }
     const read = await readThroughCache(deps, KEY, stale(60_000));
+    expect(read).toMatchObject({ item: { value: "hello" }, cache: "miss" });
+  });
+
+  it("never serves a cached value that does not match the shard's digest", async () => {
+    const { store, shard, deps } = setup();
+    shard.write("genuine");
+    await readThroughCache(deps, KEY, CONSISTENT);
+    // Another Worker on the zone plants a different value under the same
+    // (key, version) entry.
+    for (const url of [...store.entries.keys()]) {
+      if (url.includes("/value/")) {
+        store.entries.set(url, "FORGED");
+      }
+    }
+    const read = await readThroughCache(deps, KEY, CONSISTENT);
+    expect(read).toMatchObject({ item: { value: "genuine" }, cache: "miss" });
+    // Asked "still version 1?", got a digest that did not match, and then
+    // asked for the value itself.
+    expect(shard.calls).toEqual([null, 1, null]);
+    // The bad entry was overwritten, so the next read is a hit again.
+    expect(await readThroughCache(deps, KEY, CONSISTENT)).toMatchObject({
+      item: { value: "genuine" },
+      cache: "hit",
+    });
+  });
+
+  it("does not serve a cached value when the shard sends no digest", async () => {
+    const { shard, deps } = setup();
+    shard.write("hello");
+    await readThroughCache(deps, KEY, CONSISTENT);
+    const withoutDigest: ReadDeps = {
+      ...deps,
+      loadLatest: async (known) => {
+        const { digest: _digest, ...rest } = await shard.loadLatest(known);
+        return rest;
+      },
+    };
+    const read = await readThroughCache(withoutDigest, KEY, CONSISTENT);
     expect(read).toMatchObject({ item: { value: "hello" }, cache: "miss" });
   });
 

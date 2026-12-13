@@ -9,7 +9,9 @@
  * (the client its token belongs to). One that fails authentication is
  * limited per address (`cf-connecting-ip`, set by Cloudflare on every
  * request from the internet and not forgeable by a client), so guessing
- * tokens is throttled. Authenticated traffic is not keyed on the address
+ * tokens is throttled; once an address is over its limit, a client token
+ * it sends is counted before its record is looked up, so further guesses
+ * cost no lookups (`recentlyThrottled`). Authenticated traffic is not keyed on the address
  * because many callers can share one: Workers in other Cloudflare
  * accounts reach the public hostname from a shared egress address, and an
  * anonymous caller could otherwise use up their budget.
@@ -37,6 +39,55 @@ import { errorFields, log } from "./log";
 
 /** Header carrying the client address, set by Cloudflare's edge. */
 const CLIENT_ADDRESS_HEADER = "cf-connecting-ip";
+
+/**
+ * Addresses this isolate recently refused for failed authentications, and
+ * until when it keeps them. While an address is here, a client token it
+ * sends is counted before its record is looked up (see `route`,
+ * src/index.ts), so a flood of guesses costs no lookups. Held in memory
+ * only, never logged.
+ */
+const throttled = new Map<string, number>();
+/** How long an address stays in `throttled`: one limiter period. */
+const THROTTLED_MS = 60_000;
+/** Most addresses kept in `throttled`. */
+const MAX_THROTTLED = 1_000;
+
+/**
+ * Whether this request's address was refused for failed authentications
+ * within the last limiter period, in this isolate.
+ */
+export function recentlyThrottled(request: Request): boolean {
+  const client = request.headers.get(CLIENT_ADDRESS_HEADER);
+  if (client === null) {
+    return false;
+  }
+  const until = throttled.get(client);
+  if (until === undefined) {
+    return false;
+  }
+  if (until <= Date.now()) {
+    throttled.delete(client);
+    return false;
+  }
+  return true;
+}
+
+function rememberThrottled(client: string): void {
+  throttled.delete(client);
+  if (throttled.size >= MAX_THROTTLED) {
+    const oldest = throttled.keys().next().value;
+    if (oldest !== undefined) {
+      throttled.delete(oldest);
+    }
+  }
+  throttled.set(client, Date.now() + THROTTLED_MS);
+}
+
+/** For tests: forget throttled addresses. */
+export function clearThrottled(): void {
+  throttled.clear();
+}
 
 /** Whether the request came from the internet, through Cloudflare's edge. */
 export function fromEdge(request: Request): boolean {
@@ -81,6 +132,13 @@ export async function enforceRateLimit(
       ...errorFields(error),
     });
     return;
+  }
+  if (client !== null && authenticated === null) {
+    if (allowed) {
+      throttled.delete(client);
+    } else {
+      rememberThrottled(client);
+    }
   }
   if (!allowed) {
     // The client address is personal data; the request id is enough to

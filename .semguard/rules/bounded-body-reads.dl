@@ -1,0 +1,48 @@
+% A request body is read only through src/http.ts, with a limit.
+%
+% `request.json()`, `.text()`, `.arrayBuffer()`, `.blob()` and
+% `.formData()` buffer a body of any size, so a caller could make the
+% Worker hold as much as it sends. src/http.ts reads bodies instead
+% (`readBodyBytes`, `readBodyText`, `readJsonObject`): it checks
+% Content-Length, counts the stream as it reads and cancels it past the
+% limit (`payload_too_large`). Outside src/http.ts nothing calls those
+% methods on a request, or names a request's `body` at all (no
+% `body.getReader()`, no stream handed on); and every call of
+% `readBodyBytes` or `readBodyText` passes its limit. A request is a name
+% or member called `request` (`ctx.request`), or a name declared as a
+% `Request`. Responses and R2 objects the service wrote itself are not
+% requests. CONTRIBUTING.md, "Security rules".
+
+request(E) :- ts:expr(E, _, name, request, _, _).
+request(E) :- ts:expr(E, _, member, request, _, _).
+request(E) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_type(B, T),
+  ts:type_names(T, "Request").
+
+outside(File) :- ts:file(File), startsWith(File, "src/"), File != "src/http.ts".
+
+found(File, Line, Method) :-
+  ts:expr(Call, _, call, Method, File, Line),
+  outside(File),
+  matchesRegex(Method, "^(json|text|arrayBuffer|blob|formData|bytes)$"),
+  ts:operand(Call, 0, Member),
+  ts:expr(Member, _, member, _, _, _),
+  ts:operand(Member, 0, Target),
+  request(Target).
+found(File, Line, "body") :-
+  ts:expr(Member, _, member, body, File, Line),
+  outside(File),
+  ts:operand(Member, 0, Target),
+  request(Target).
+
+% A body read with no limit.
+limited(Call) :- ts:argument(Call, 1, _).
+found(File, Line, Reader) :-
+  ts:expr(Call, _, call, Reader, File, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Reader, "^(readBodyBytes|readBodyText)$"),
+  !limited(Call).
+
+found(File, Line, What)

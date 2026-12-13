@@ -24,6 +24,7 @@ import {
   dispatch,
   errorResponse,
   jsonResponse,
+  isUtf8,
   readBodyBytes,
   tryDecodeUtf8,
   type RequestContext,
@@ -312,20 +313,15 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const idempotencyKey = writeIdempotencyKey(ctx.request);
   const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
   const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
-  const text = tryDecodeUtf8(bytes);
   // A value too large for a shard row goes to R2 first (large-values.ts),
   // and so does one that is not text, whatever its size: rows hold text.
+  // A large one is only checked for UTF-8 (for its content type), never
+  // held as a string as well as bytes.
+  const large = bytes.byteLength > MAX_VALUE_BYTES;
+  const text = large ? null : tryDecodeUtf8(bytes);
+  const binary = large ? !isUtf8(bytes) : text === null;
   const uploaded =
-    text === null || bytes.byteLength > MAX_VALUE_BYTES
-      ? await uploadBlob(
-          ctx.env.BACKUPS,
-          bytes.buffer.slice(
-            bytes.byteOffset,
-            bytes.byteOffset + bytes.byteLength,
-          ) as ArrayBuffer,
-          text === null,
-        )
-      : null;
+    large || binary ? await uploadBlob(ctx.env.BACKUPS, bytes, binary) : null;
   let result;
   // callOwner retries; an attempt whose outcome is unknown may have been
   // applied, and then the version references this upload.

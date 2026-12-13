@@ -252,9 +252,10 @@ transaction. Across shards, a **Coordinator** Durable Object runs
 two-phase commit with durable **holds**. Each transfer id belongs to one of
 a fixed pool of 64 coordinators, which keep one record per transfer: a
 long-lived object is reached quickly, where a brand-new object per transfer
-cost a global lookup about as long as the whole protocol. Every transfer
-response carries a `Server-Timing` header with the path it took (`local`
-or `2pc`) and, for `2pc`, the coordinator's phases.
+cost a global lookup about as long as the whole protocol. A transfer made
+with `API_TOKEN` answers with a `Server-Timing` header giving the path it
+took (`local` or `2pc`) and, for `2pc`, the coordinator's phases; a client
+token is not sent it, since it tells which accounts share a shard.
 
 ```mermaid
 sequenceDiagram
@@ -309,7 +310,9 @@ What makes it safe:
 - **Two independent recovery paths.** The coordinator's alarm repeats the
   outstanding step until the transfer is over. Each shard's alarm also asks
   the coordinator about any hold that has waited too long. A decided
-  transfer is never abandoned.
+  transfer is never abandoned. A hold no coordinator remembers (only a
+  promoted restored copy can have one) is settled from the other leg's
+  ledger: an entry that pairs with it means the transfer committed.
 - **Resharding-safe.** Participants are addressed by account through the
   stale-map-aware router, and holds move with their slot.
 
@@ -423,7 +426,9 @@ and the Cache API.
 flowchart LR
     gate["npm run check"] --> types["wrangler types --check<br/>tsc (strict)"]
     gate --> fmt["prettier --check"]
-    gate --> tests["vitest in workerd<br/>600+ tests"]
+    gate --> docs["docs build:<br/>every link checked"]
+    gate --> semguard["semguard: security rules<br/>over the code's syntax"]
+    gate --> tests["vitest in workerd<br/>700+ tests"]
     tests --> unit["unit: hashing, validation,<br/>retry, migrations"]
     tests --> crash["crash matrices: every durable<br/>step of 2PC and slot moves"]
     tests --> chaos["fault injection: drops,<br/>duplicates, overload, evictions"]
@@ -440,6 +445,16 @@ flowchart LR
 | Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
 | Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
 | Models                  | `specs/*.spock`                 | every interleaving of the riskiest protocols, at a small size  |
+| Security rules          | `.semguard/rules/*.dl`          | the security invariants, over the code's syntax                |
+
+The rules in `.semguard/rules` are checked by
+[semguard](https://github.com/leostera/semguard): each is a small Datalog
+program over the code's syntax and names that holds one security invariant
+(every route authenticates first, data routes check the scope before a
+shard, only idempotent methods are retried, nothing logs a key, ...), and
+`.semguard/fixture` holds a caught and an allowed example of each, so that
+a rule cannot pass by matching nothing. [CONTRIBUTING](../CONTRIBUTING.md#security-rules)
+lists them.
 
 The models in `specs/` are checked by [spock](https://spock.leostera.dev),
 which tries every behavior of each and reports the shortest one that breaks
@@ -447,16 +462,18 @@ what must hold. Each file says in its header what it covers, what must hold
 and what it leaves out, and puts a model of the bug a fix closed (expected
 to fail) next to the model of the code as it is (expected to pass):
 
-| File                          | Covers                                                                                                                                        | Bug models                                                                                                  |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `specs/transfer.spock`        | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages                                | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed                        |
-| `specs/kv-idempotency.spock`  | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                                                 | Before commit 60bc21a, and with half of its fix                                                             |
-| `specs/large-values.spock`    | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard                    |
-| `specs/orphan-sweep.spock`    | The orphan sweep asking several shards while a slot moves                                                                                     | A sweep with no fence on the map version                                                                    |
-| `specs/slot-moves.spock`      | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, fences, stale routing, crashes, late calls, a target gone for good   | No ownership check, change tracking or freeze; no move ids (before 992e482); no fences                      |
-| `specs/backup-restore.spock`  | Log shipping, fuzzy snapshots, pruning and a restore by LSN: exact when it succeeds, always possible inside the retention window              | Replay from the snapshot's end; pruning at the base's end; the target checked before a gap (before 4add856) |
-| `specs/cluster-restore.spock` | A cluster restore over three shards: copies cut at unrelated points of their logs, closeCut, settling restored holds                          | No closeCut; one round of it; every restored hold released                                                  |
-| `specs/promotion.spock`       | Promoting a restored copy: fence, promote, commit, with writes routed by a stale map: no version names two values, one owner                  | No sequence jump; the sequence read before the fence; the copy owning the slot first                        |
+| File                           | Covers                                                                                                                                                                             | Bug models                                                                                                                                                 |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `specs/transfer.spock`         | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages                                                                     | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed                                                                       |
+| `specs/kv-idempotency.spock`   | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                                                                                      | Before commit 60bc21a, and with half of its fix                                                                                                            |
+| `specs/large-values.spock`     | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left                                      | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard                                                                   |
+| `specs/orphan-sweep.spock`     | The orphan sweep asking several shards while a slot moves                                                                                                                          | A sweep with no fence on the map version                                                                                                                   |
+| `specs/slot-moves.spock`       | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, fences, stale routing, crashes, late calls, a target gone for good                                        | No ownership check, change tracking or freeze; no move ids (before 992e482); no fences                                                                     |
+| `specs/backup-restore.spock`   | Log shipping, fuzzy snapshots, pruning and a restore by LSN: exact when it succeeds, always possible inside the retention window                                                   | Replay from the snapshot's end; pruning at the base's end; the target checked before a gap (before 4add856)                                                |
+| `specs/cluster-restore.spock`  | A cluster restore over three shards: copies cut at unrelated points of their logs, closeCut, settling restored holds                                                               | No closeCut; one round of it; every restored hold released                                                                                                 |
+| `specs/promotion.spock`        | Promoting a restored copy: fence, promote, commit, with writes routed by a stale map: no version names two values, one owner; a copy discarded meanwhile: the slot is served again | No sequence jump; the sequence read before the fence; the copy owning the slot first; a copy discarded mid-promotion, with and without discardCopy's check |
+| `specs/ttl-gc.spock`           | Collecting a key's versions when values expire, a write committed after its own expiry included: a reader never sees a collected-away value come back                              | An expired version collected from its expiry, not its write                                                                                                |
+| `specs/kv-commit-expiry.spock` | Multi-slot transactions across the expiry of their parts' commit records and the purge of their coordinator record: applied whole on a retry; a committing transaction ends        | An expired record counted until collected; finish repeating `transaction_not_prepared`                                                                     |
 
 In `specs/slot-moves.spock` a call sent by a Directory step that crashed
 may arrive at any later time, after the calls of the steps that followed,
@@ -473,8 +490,8 @@ move ends and an aborted slot serves. The models of the code before fences
 
 The load test writes accounts that can never be removed, so run it only
 against a deployment that holds no real data: `npm run dev` locally, or a
-separate test deployment. **Never against production**, which holds live
-data. The runbook ("Load testing") says how to deploy a throwaway copy of
+separate test deployment. **Never against a deployment that holds real
+data.** The runbook ("Load testing") says how to deploy a throwaway copy of
 the Worker with empty storage by hand, and how to delete it and its data
 afterwards. For any host other than localhost
 the script refuses to start unless `LOAD_CONFIRM` is set to that host name.
@@ -492,50 +509,79 @@ requests failed.
 
 ## Code layout
 
-| File                         | Purpose                                             |
-| ---------------------------- | --------------------------------------------------- |
-| `src/index.ts`               | Worker entry: routing, request ids, access log      |
-| `src/auth.ts`                | Bearer-token authentication                         |
-| `src/http.ts`                | Responses, error-to-HTTP mapping, bounded bodies    |
-| `src/routes-kv.ts`           | Key-value routes                                    |
-| `src/routes-ledger.ts`       | Ledger routes                                       |
-| `src/routes-transactions.ts` | Multi-key read and commit routes                    |
-| `src/routes-admin.ts`        | Operator routes                                     |
-| `src/read-cache.ts`          | Cached read path over the Cache API                 |
-| `src/config.ts`              | Runtime configuration in Workers KV                 |
-| `src/router.ts`              | Shard map cache, routing and stale-map retry        |
-| `src/partition.ts`           | Key to slot hashing                                 |
-| `src/shard-map.ts`           | Shard map type, validation and rebalance planning   |
-| `src/directory.ts`           | Directory Durable Object: map authority, slot moves |
-| `src/large-values.ts`        | Large values in R2: upload, read, discard           |
-| `src/orphan-sweep.ts`        | Trashing R2 objects no version references           |
-| `src/slots.ts`               | Per-shard slot ownership states                     |
-| `src/slot-data.ts`           | Paged export, import and purge of a slot            |
-| `src/slot-moves.ts`          | Move ids and change tracking for live slot copies   |
-| `src/changelog.ts`           | Trigger-based change log, replay, digests           |
-| `src/backup.ts`              | Log shipping, snapshots and restore with R2         |
-| `src/routes-backup.ts`       | Backup and restore operator routes                  |
-| `src/audit.ts`               | Cluster-wide invariant checker                      |
-| `src/observability.ts`       | Trace context and Analytics Engine metrics          |
-| `src/clients.ts`             | Per-client data tokens: create, check, revoke       |
-| `src/rate-limit.ts`          | Per-client rate limiting                            |
-| `docs/runbook.md`            | Operating instructions                              |
-| `scripts/load.mjs`           | Load test with invariant verification               |
-| `scripts/latency-check.mjs`  | Hourly production latency and 5xx alert (Analytics) |
-| `src/promotion.ts`           | Putting a restored copy into service: shard side    |
-| `src/cluster-restore.ts`     | Cluster-wide consistent restore and its promotion   |
-| `src/coordinator.ts`         | Coordinator Durable Object: two-phase commit        |
-| `src/holds.ts`               | Participant side: prepare, commit, abort            |
-| `src/retry.ts`               | The one retry policy (backoff, jitter, no overload) |
-| `src/shard.ts`               | Shard Durable Object: RPC surface over SQLite       |
-| `src/kv.ts`                  | Versioned key-value store: commits, snapshots, GC   |
-| `src/ledger.ts`              | Double-entry ledger logic and audit                 |
-| `src/migrations.ts`          | Numbered, forward-only schema migrations            |
-| `src/errors.ts`              | Error codes, `Result`, `DomainError`                |
-| `src/validation.ts`          | Limits and validators shared by Worker and shard    |
-| `src/log.ts`                 | Structured JSON logs                                |
-| `scripts/restore-drill.mjs`  | Restores every shard from R2 and compares digests   |
-| `scripts/smoke.mjs`          | Smoke test against a deployed Worker                |
+The request path, in the order a request meets it:
+
+| File                         | Purpose                                                       |
+| ---------------------------- | ------------------------------------------------------------- |
+| `src/index.ts`               | Worker entry: routing, request ids, access log, Cron Trigger  |
+| `src/auth.ts`                | Bearer-token authentication                                   |
+| `src/clients.ts`             | Per-client data tokens: create, check, revoke                 |
+| `src/rate-limit.ts`          | Per-client, per-address and per-caller rate limiting          |
+| `src/config.ts`              | Runtime configuration in Workers KV                           |
+| `src/http.ts`                | Responses, error-to-HTTP mapping, bounded bodies              |
+| `src/scope.ts`               | A token's scope: key prefixes, ledger level, account prefixes |
+| `src/validation.ts`          | Limits and validators shared by Worker and shard              |
+| `src/routes-kv.ts`           | Key-value routes                                              |
+| `src/routes-batch.ts`        | `POST /batch/get`: keys from any slots in one request         |
+| `src/routes-transactions.ts` | Multi-key read and commit routes                              |
+| `src/routes-ledger.ts`       | Ledger routes                                                 |
+| `src/routes-admin.ts`        | Operator routes                                               |
+| `src/routes-backup.ts`       | Backup and restore operator routes                            |
+| `src/read-cache.ts`          | Cached read path over the Cache API                           |
+| `src/router.ts`              | Shard map cache, routing and stale-map retry                  |
+| `src/retry.ts`               | The one retry policy (backoff, jitter, no overload)           |
+| `src/partition.ts`           | Key to slot hashing                                           |
+| `src/shard-map.ts`           | Shard map type, validation and rebalance planning             |
+| `src/observability.ts`       | Trace context and Analytics Engine metrics                    |
+| `src/log.ts`                 | Structured JSON logs                                          |
+| `src/errors.ts`              | Error codes, `Result`, `DomainError`                          |
+| `src/env.d.ts`               | Optional secrets `wrangler types` cannot know about           |
+
+The Durable Objects and what runs inside them:
+
+| File                     | Purpose                                                        |
+| ------------------------ | -------------------------------------------------------------- |
+| `src/shard.ts`           | Shard Durable Object: RPC surface over SQLite                  |
+| `src/kv.ts`              | Versioned key-value store: commits, snapshots, GC              |
+| `src/kv-txn.ts`          | Participant side of multi-slot key-value transactions          |
+| `src/ledger.ts`          | Double-entry ledger logic and audit                            |
+| `src/holds.ts`           | Participant side of transfers: prepare, commit, abort          |
+| `src/large-values.ts`    | Large values in R2: upload, read, discard                      |
+| `src/digest.ts`          | SHA-256 fingerprints of requests and values                    |
+| `src/slots.ts`           | Per-shard slot ownership states                                |
+| `src/slot-data.ts`       | Paged export, import and purge of a slot                       |
+| `src/slot-moves.ts`      | Move ids and change tracking for live slot copies              |
+| `src/changelog.ts`       | Trigger-based change log, replay, digests                      |
+| `src/backup.ts`          | Log shipping, snapshots and restore with R2                    |
+| `src/promotion.ts`       | Putting a restored copy into service: shard side               |
+| `src/migrations.ts`      | Numbered, forward-only schema migrations                       |
+| `src/coordinator.ts`     | Coordinator Durable Object: two-phase commit of transfers      |
+| `src/kv-coordinator.ts`  | Two-phase commit of multi-slot key-value transactions          |
+| `src/directory.ts`       | Directory Durable Object: map authority, slot moves, promotion |
+| `src/orphan-sweep.ts`    | Trashing R2 objects no version references                      |
+| `src/cluster-restore.ts` | Cluster-wide consistent restore and its promotion              |
+| `src/restore-keys.ts`    | Copying single keys back from a restored copy                  |
+| `src/audit.ts`           | Cluster-wide invariant checker                                 |
+
+Around the code:
+
+| Path                           | Purpose                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `client/`                      | The TypeScript client, published to npm by `client.yml`                          |
+| `test/`                        | The vitest suite, run inside workerd                                             |
+| `specs/`                       | spock models of the protocols                                                    |
+| `.semguard/rules/`             | semguard rules, one per security invariant; `.semguard/fixture` their tests      |
+| `scripts/tool.sh`              | Fetches the pinned, checksummed semguard and spock binaries                      |
+| `scripts/semguard.sh`          | Runs semguard as the check does (`check`), or with any arguments                 |
+| `scripts/semguard-fixture.mjs` | Checks that the rules still catch the fixture's examples                         |
+| `scripts/spock.sh`             | Runs spock over `specs/` as the check does, or with any arguments                |
+| `scripts/build-docs.mjs`       | Builds the documentation site into `site/` and checks every link                 |
+| `scripts/smoke.mjs`            | Smoke test against a deployed Worker (`--read-only` writes nothing)              |
+| `scripts/load.mjs`             | Load test with invariant verification (`LOAD_CONFIRM` for a non-local host)      |
+| `scripts/readme-tour.mjs`      | Runs the README's commands and checks them (`TOUR_CONFIRM` for a non-local host) |
+| `scripts/restore-drill.mjs`    | Restores every shard from R2 into scratch copies and compares digests            |
+| `scripts/latency-check.mjs`    | Latency and 5xx check over Analytics Engine, run by hand                         |
+| `docs/runbook.md`              | Operating instructions                                                           |
 
 ## Roadmap
 
@@ -556,4 +602,4 @@ Built in eleven steps, each ending with the full gate passing:
 
 Operating instructions are in [the runbook](runbook.md), which
 also lists what could only be verified locally and still needs to be
-confirmed on the first production deploy.
+confirmed on the first real deploy.

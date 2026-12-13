@@ -52,7 +52,7 @@ import {
 import { DomainError, unwrap, type Result } from "./errors";
 import type { Hold, TransferLeg } from "./holds";
 import type { KvPartRef, PreparedPart } from "./kv-txn";
-import type { LedgerAudit } from "./ledger";
+import { sumAuthoritativeBalances, type LedgerAudit } from "./ledger";
 import { log } from "./log";
 import { slotOf, SLOT_COUNT } from "./partition";
 import { withRetry } from "./retry";
@@ -75,8 +75,13 @@ export interface RestoredCopy {
 
 /** The consistency check of a set of restored copies. */
 export interface CopiesAudit {
-  /** Sum of all balances over the copies. Zero when money is conserved. */
+  /**
+   * Sum of all balances over the copies. Zero when money is conserved.
+   * Only exact up to 2^53 in magnitude; `exactBalanceSum` always is.
+   */
   readonly balanceSum: number;
+  /** `balanceSum` exactly, as a decimal string. */
+  readonly exactBalanceSum: string;
   readonly pendingHolds: number;
   /** Transfers without exactly one debit and one credit that cancel out. */
   readonly unpairedTransfers: readonly string[];
@@ -322,7 +327,7 @@ export async function restoreCluster(
     copiesAdvanced: advanced.length,
     holdsCommitted: report.holds.committed,
     holdsAborted: report.holds.aborted,
-    balanceSum: report.balanceSum,
+    balanceSum: report.exactBalanceSum,
     unpairedTransfers: report.unpairedTransfers.length,
     consistent: report.consistent,
   });
@@ -687,23 +692,21 @@ export async function auditCopies(
   for (const copy of copies) {
     ledgers.push(await withRetry(() => shard(env, copy).auditLedger()));
   }
-  const balanceSum = ledgers.reduce(
-    (sum, ledger) => sum + ledger.authoritativeBalanceSum,
-    0,
-  );
+  const balanceSum = sumAuthoritativeBalances(ledgers);
   const pendingHolds = ledgers.reduce(
     (sum, ledger) => sum + ledger.pendingHolds,
     0,
   );
   const pairing = await findUnpairedTransfers(env, copies);
   return {
-    balanceSum,
+    balanceSum: Number(balanceSum),
+    exactBalanceSum: balanceSum.toString(),
     pendingHolds,
     unpairedTransfers: pairing.unpaired.slice(0, MAX_REPORTED_TRANSFERS),
     truncated: pairing.truncated,
     consistent:
       ledgers.every((ledger) => ledger.consistent) &&
-      balanceSum === 0 &&
+      balanceSum === 0n &&
       pendingHolds === 0 &&
       !pairing.truncated &&
       pairing.unpaired.length === 0,
@@ -730,7 +733,7 @@ export async function promoteRestoredCluster(
     const audit = await auditCopies(env, copies);
     if (!audit.consistent) {
       refuse(
-        `the copies are not consistent (balance sum ${audit.balanceSum}, ${audit.pendingHolds} holds, ${audit.unpairedTransfers.length} unpaired transfers${audit.truncated ? ", audit truncated" : ""}); restore again to another time`,
+        `the copies are not consistent (balance sum ${audit.exactBalanceSum}, ${audit.pendingHolds} holds, ${audit.unpairedTransfers.length} unpaired transfers${audit.truncated ? ", audit truncated" : ""}); restore again to another time`,
       );
     }
     return unwrap(

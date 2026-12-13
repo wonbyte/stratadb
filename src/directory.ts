@@ -547,6 +547,18 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * The id of the promotion in progress if it names `shard` as a copy, or
+   * null. A copy refuses to be discarded while one does (Shard.discardCopy).
+   */
+  promotionOf(shard: string): string | null {
+    const promotion = this.readPromotion();
+    return promotion !== null &&
+      promotion.copies.some((part) => part.shard === shard)
+      ? promotion.id
+      : null;
+  }
+
+  /**
    * Plans an even spread of all slots over the first `shardCount` shards
    * and starts moving. Returns at once; the alarm does the work.
    *
@@ -1150,7 +1162,18 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         ok: false,
         error: {
           code: "unavailable",
-          reason: `the promotion is under way but a step failed (${error instanceof Error ? error.message : String(error)}); the Directory keeps trying, and sending the request again resumes it`,
+          reason:
+            "the promotion is under way but a step failed (logged); the Directory keeps trying, and sending the request again resumes it",
+        },
+      };
+    }
+    if (this.readMap().version < promotion.version) {
+      // Abandoned: its copy is gone (see abandonPromotion).
+      return {
+        ok: false,
+        error: {
+          code: "promotion_refused",
+          reason: `${promotion.copy} is no longer a restored copy; the promotion was abandoned and ${promotion.source} serves its slots again`,
         },
       };
     }
@@ -1338,15 +1361,27 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         if (sequences === null) {
           throw new Error("promotion has no commit sequences");
         }
-        for (const copy of promotion.copies) {
-          await this.callShard(copy.shard, (shard) =>
-            shard.promoteCopy({
-              promotionId: promotion.id,
-              slots: copy.slots,
-              sequences,
-              mapVersion: promotion.version,
-            }),
+        for (const [index, copy] of promotion.copies.entries()) {
+          const promoted = await withRetry(
+            async (): Promise<Result<void>> =>
+              await this.shard(copy.shard).promoteCopy({
+                promotionId: promotion.id,
+                slots: copy.slots,
+                sequences,
+                mapVersion: promotion.version,
+              }),
           );
+          if (
+            !promoted.ok &&
+            promoted.error.code === "promotion_refused" &&
+            index === 0 &&
+            (await this.copyIsGone(copy.shard))
+          ) {
+            // Copies take over in order, so none has: abandon it.
+            await this.abandonPromotion(promotion);
+            return;
+          }
+          unwrap(promoted);
         }
         this.sql.exec(
           "UPDATE promotion SET state = 'committing' WHERE state = 'activating'",
@@ -1405,6 +1440,39 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         });
         return;
     }
+  }
+
+  /**
+   * Whether a copy named by a promotion is no restored copy any more (it
+   * was discarded, or never finished) and has not taken over either. A
+   * copy that has refuses nothing, so this is asked only after a refusal.
+   */
+  private async copyIsGone(copy: string): Promise<boolean> {
+    const backup = await withRetry(() => this.shard(copy).backupStatus());
+    return backup.restoredFrom === null || backup.restoredLsn === null;
+  }
+
+  /**
+   * Gives up a promotion none of whose copies took over: every source
+   * serves the slots it fenced again, and the map stays as it is. Repeated
+   * by the alarm if a source cannot be reached.
+   */
+  private async abandonPromotion(promotion: Promotion): Promise<void> {
+    const copies = promotion.copies.map((part) => part.shard);
+    for (const source of promotion.sources) {
+      await this.callShard(source.shard, (shard) =>
+        shard.unfenceAfterPromotion(source.slots, promotion.version, copies),
+      );
+    }
+    this.sql.exec(
+      "DELETE FROM promotion WHERE promotion_id = ? AND state = 'activating'",
+      promotion.id,
+    );
+    log("warn", "promotion abandoned: its copy is gone", {
+      promotionId: promotion.id,
+      copy: promotion.copy,
+      source: promotion.source,
+    });
   }
 
   private readPromotion(): Promotion | null {

@@ -357,7 +357,15 @@ export async function writeSnapshot(
   // that log must be in R2 before the manifest declares it complete.
   const endLsn = currentLsn(sql);
   while (readBackupState(sql).shippedLsn < endLsn) {
-    await shipLog(bucket, shardName, sql, 1);
+    const shipped = await shipLog(bucket, shardName, sql, 1);
+    if (shipped.records === 0) {
+      // Nothing left to ship yet still short of the end: the log does not
+      // reach it (a restored copy keeps no log of its own). Waiting would
+      // spin for ever.
+      throw new Error(
+        `the change log of ${shardName} ends at LSN ${shipped.shippedLsn}, before the snapshot's end at ${endLsn}`,
+      );
+    }
   }
   const endAt = Date.now();
   const manifest: SnapshotManifest = {

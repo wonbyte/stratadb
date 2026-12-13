@@ -73,7 +73,7 @@ export const BINARY_TYPE = "application/octet-stream";
  */
 export async function uploadBlob(
   bucket: R2Bucket,
-  bytes: ArrayBuffer,
+  bytes: ArrayBuffer | Uint8Array,
   binary = false,
 ): Promise<UploadedBlob> {
   if (bytes.byteLength > MAX_LARGE_VALUE_BYTES) {
@@ -83,7 +83,9 @@ export async function uploadBlob(
     );
   }
   const blob = `${bytes.byteLength}:${crypto.randomUUID()}`;
-  const digest = await sha256Hex(new Uint8Array(bytes));
+  const digest = await sha256Hex(
+    bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+  );
   await bucket.put(blobObjectKey(blob), bytes, {
     httpMetadata: { contentType: binary ? BINARY_TYPE : TEXT_TYPE },
   });

@@ -5,9 +5,10 @@
   // (docs/deploying.md, "The docs site"); nothing deploys it automatically.
   "name": "stratadb-docs",
   "compatibility_date": "2026-11-27",
-  // One address for the docs, as for stratadb itself (wrangler.jsonc).
-  "routes": [{ "pattern": "docs.wonbyte.dev", "custom_domain": true }],
-  "workers_dev": false,
+  // Served on its workers.dev address, as stratadb itself is by default
+  // (wrangler.jsonc). For a host of your own, add
+  // "routes": [{ "pattern": "<host>", "custom_domain": true }].
+  "workers_dev": true,
   "assets": {
     "directory": "./site",
     "not_found_handling": "404-page"

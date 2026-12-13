@@ -10,11 +10,111 @@ changes.
 
 ### Unreleased
 
-- Development only: GitHub Actions now only runs checks. `ci.yml` runs
-  `npm run check` on every pull request and push to `main`, on
-  GitHub-hosted runners, and is the only workflow: the deploy, client
-  publish, latency alert, restore drill, load test and deploy guide check
-  workflows are removed, so no workflow holds a secret or talks to
+- A restore that cannot apply a row image answers `backup_incomplete`
+  without SQLite's message, which named tables and columns; the message
+  is logged instead.
+
+- A large `PUT` holds less memory. With a `Content-Length` the body is
+  written straight into one buffer (a body of unknown length is joined
+  once, freeing its chunks as they are copied), a value above the row
+  limit is checked for UTF-8 a slice at a time instead of being decoded
+  to a string as well, and the bytes go to R2 without another copy.
+
+- `CALLER_RATE_LIMITER` in `wrangler.jsonc` is the documented 6,000 calls
+  a minute per caller name; it was 1,000,000 so that the test suite never
+  tripped it. The tests now raise it in `vitest.config.ts` instead. The
+  docs say that the caller chooses its own name.
+
+- Security: token guessing costs fewer lookups. Once an address is over
+  its limit for failed authentications, a client token it sends is
+  counted against the address before its record is read from KV, so
+  further guesses are refused with 429 without a lookup (`API_TOKEN` and
+  cached clients are not held up). Client names that have no record are
+  remembered in a small cache of their own and no longer push real
+  clients' records out of the per-isolate cache.
+
+- Security: a deployment whose data token (`API_TOKEN` or its `_NEXT`)
+  equals an admin token (`ADMIN_TOKEN` or its `_NEXT`) refuses every
+  authenticated request with 503 and logs the misconfiguration (never the
+  values), instead of letting the data token open `/admin`.
+
+- Security: a transfer's `Server-Timing` header (the path it took and the
+  coordinator's phases, which tell whether two accounts share a shard) is
+  sent only to `API_TOKEN`, no longer to client tokens.
+
+- Security: ledger scopes have an account dimension. A client's `scope`
+  takes `accounts`, a list of account id prefixes; such a client may open,
+  read (with entries) and transfer out of only those accounts, though it
+  may pay into any account. Absent or `null`, as for every existing
+  client, means every account. Before, a client with ledger `write` could
+  transfer out of any user account. `docs/api.md`, "Per-client tokens and
+  scopes".
+
+- Security: a cached key-value read is checked against the shard. With
+  "unchanged" the shard now sends the SHA-256 of the current value, and
+  the Worker serves its cached copy only if it matches; anything else
+  (an entry planted in the zone's Cache API by another Worker, say) is a
+  miss and is overwritten. `max-stale` reads still trust the cache
+  without asking a shard: give stratadb a zone of its own
+  (`docs/deploying.md`, THREAT-MODEL N6).
+
+- Development only: new spock models `specs/ttl-gc.spock` (collecting
+  versions of expiring keys, a write committed after its own expiry
+  included) and `specs/kv-commit-expiry.spock` (multi-slot transactions
+  across commit-record expiry and coordinator purge), and
+  `specs/promotion.spock` now covers a copy discarded mid-promotion, each
+  with models of the bugs fixed above expected to fail.
+
+- Fix: discarding a restored copy while its promotion was in progress
+  left the source's slots fenced for ever, answering 503. A copy now
+  refuses to be discarded while a promotion names it, and a promotion
+  whose copy is gone before it took over is abandoned: the source serves
+  its slots again and the request answers `409 promotion_refused`.
+
+- Fix: the audit's cluster-wide balance sum (`GET /admin/audit` and a
+  cluster restore's report) added each shard's sum as a JavaScript number,
+  exact only up to 2^53, so a small amount of money created or lost could
+  read as a sum of zero. The sums are now added exactly, consistency is
+  judged on the exact total, and the reports gain `exactBalanceSum` (a
+  decimal string; each shard's ledger audit gains
+  `exactAuthoritativeBalanceSum`). `balanceSum` stays a number.
+
+- Fix: `POST /admin/shards/<copy>/snapshot` on a restored copy that had
+  not been promoted never answered, and kept the copy busy: the snapshot
+  waited for change records the copy does not keep. It now answers `400`,
+  and a snapshot whose log cannot reach its end fails instead of waiting.
+
+- Fix: a promoted restored copy aborted a hold it had restored once the
+  transfer's coordinator had forgotten it (a day after it finished), even
+  when the transfer had committed and the other leg's money had moved: the
+  ledger no longer balanced. A shard now settles a hold no coordinator
+  knows from the other leg's ledger, committing it when that leg
+  committed. And a coordinator committing a transfer whose leg a restore
+  had dropped retried for ever; it now commits the other leg, records
+  `transfer_not_prepared` on the transfer and logs an error.
+
+- Fix: multi-slot transactions whose commit records expire part by part.
+  A transaction still committing when one part's record expired (a shard
+  of another part away for more than a day) was retried for ever; it now
+  finishes, answering `null` for that part's versions. And a commit record
+  past its expiry but not yet collected counted as present, so a retry
+  after the coordinator had forgotten the transaction applied it in busy
+  slots and answered "already applied" in quiet ones; expired records now
+  count as absent everywhere.
+
+- Fix: a key written with a time-to-live that committed after its own
+  expiry (a multi-slot transaction applies its writes at commit, with the
+  expiry worked out when the request was parsed) could bring back the
+  value it had overwritten once garbage collection ran. A version's
+  retention now runs from the later of its expiry and its write, and a
+  write's stored expiry is never earlier than the write.
+
+- Development only: GitHub Actions only checks and publishes the client.
+  `ci.yml` runs `npm run check` on every pull request and push to `main`,
+  on GitHub-hosted runners; `client.yml` publishes the client after that
+  check, by npm trusted publishing from the `npm` environment. The deploy,
+  latency alert, restore drill, load test and deploy guide check workflows
+  are removed, so no workflow deploys, holds a secret or talks to
   Cloudflare. Deploys are manual: `wrangler.jsonc` is the one
   configuration, deployed with `npx wrangler deploy` (KV namespaces
   provisioned on the first deploy, the R2 bucket `stratadb-backups`
@@ -27,16 +127,30 @@ changes.
   to your own account".
 
 - Development only: stratadb is a standalone project on GitHub again.
-  CI, the production deploy, the client publish and the scheduled
-  monitors and drills run on GitHub Actions (`.github/workflows/`):
+  CI and the client publish run on GitHub Actions (`.github/workflows/`):
   every pull request runs `npm run check` on the Node.js of `.nvmrc` and
-  on Node.js 22.12; a push to `main` deploys `production` after approval
-  in the `production` environment and finishes with the read-only smoke
-  test; the client is published by trusted publishing from the `npm`
-  environment; Dependabot proposes dependency updates. The previous
-  pipeline file, its scripts and `scripts/deps-update.mjs` are removed,
+  on Node.js 22.12; the client is published by trusted publishing from
+  the `npm` environment; Dependabot proposes dependency updates. (The
+  deploy and scheduled workflows this first brought are removed again,
+  above.) The previous pipeline file, its scripts and `scripts/deps-update.mjs` are removed,
   and so is the release bundle that server tags built, which nothing
   released. `docs/deploying.md`, "Deploying".
+
+- Development only: six more security rules in `.semguard/rules`, and
+  two extended. `idempotent-retries`: a method called through
+  `withRetry`, `callOwner`, `callSharedOwner` or the Directory's
+  `callShard` is on a list of idempotent methods. `bounded-body-reads`:
+  request bodies are read only by `src/http.ts`, always with a limit.
+  `client-encodes-paths`: the client's paths interpolate only
+  `segment(...)` and `keyPath(...)`, and its retried writes send an
+  idempotency key. `cache-namespace`: only `src/read-cache.ts` uses the
+  Cache API, under the origin from `cacheOrigin`. `errors-carry-no-internals`:
+  a caught exception's text never reaches an error response or a
+  `DomainError`. `crypto-randomness`: `Math.random` only for backoff
+  jitter. `no-logged-secrets` now also forbids logging a path, a prefix
+  or an `after` cursor (the `/admin` audit line is a marked exception),
+  and `authenticated-routes` holds that `refuseWritesWhenReadOnly` runs
+  before any routing.
 
 - Development only: five more security rules in `.semguard/rules`.
   `scoped-data-routes`: no data route reaches a shard, a coordinator, the
@@ -58,15 +172,9 @@ changes.
   `specs/promotion.spock` (no version issued twice, one owner), each beside
   models of the bugs they rule out.
 
-- Deployments are described by settings files, `deploy/<name>.json`
-  (Worker name, optional custom domain, bucket and dataset names, optional
-  KV namespace ids, rate limits), instead of `env` entries in
-  `wrangler.jsonc`, which now holds no account's values.
-  `scripts/deploy.sh <name>` generates the Wrangler configuration from it
-  (`scripts/deploy-config.mjs`). Production and the load test deploy
-  exactly what they did before, which `npm run check` proves against the
-  old `env` block. `docs/deploying.md` has the steps for another account,
-  starting from `deploy/example.json`.
+- `wrangler.jsonc` holds no account's values: its `env` entries are
+  gone, and the one configuration deploys to any account
+  (`docs/deploying.md`, "Deploy to your own account").
 
 - Slot moves are fenced against late calls. A call that a crashed or
   evicted Directory step left in flight could land after the calls of the
@@ -169,12 +277,11 @@ changes.
 - A ledger `write` token can no longer transfer out of a system account.
   System accounts can go negative, so that created money, which needs
   ledger access `system` (found by a security audit).
-- Every pull request's checks run on GitHub-hosted runners, never on the
-  self-hosted runners that also deploy production; the client is
+- Every pull request's checks run on GitHub-hosted runners; the client is
   published from a GitHub-hosted runner in the `npm` environment.
 - Licensed under Apache-2.0 (server and client).
-- A documentation site, built from README.md and docs/ and published with
-  every deploy: https://docs.wonbyte.dev
+- A documentation site, built from README.md and docs/ (`npm run docs`)
+  and published by hand with `wrangler.docs.jsonc`.
 - The audit no longer reports false faults while slots move: copies a
   move leaves on a shard that is not authoritative for the slot are not
   counted (they made transfers look unpaired), and an audit that finds a
@@ -216,9 +323,30 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- `outcomeUnknown` no longer misreports writes that may have been
+  applied: it is true for `transfer_in_progress`, `overloaded`,
+  `internal`, `bad_response` and any 5xx other than `read_only`,
+  `key_locked`, `stale_map` and `slot_migrating`, including a 502, 504 or
+  524 or an HTML 500 without a code. Every 4xx is still "not applied".
+- A request the client cannot build (a header value with a newline, say)
+  throws a `StrataError` with status 0 and code `invalid_request` at once,
+  without being sent; it used to be retried and reported as a `network`
+  error of unknown outcome.
+- A success whose body is not JSON throws a `StrataError` with code
+  `bad_response` (outcome unknown) instead of a `SyntaxError`.
+- A call's `signal` leaves no listener behind once the call is over
+  (`AbortSignal.any`, or a listener removed after each attempt), and
+  also cancels the wait between retries.
+- `kv.getMany` keeps at most four batch requests in flight.
+- `transactions.update` waits a jittered backoff before re-running after
+  a conflict.
+- `transactions.read`, `transactions.update` and every ledger method take
+  a `signal` (`openAccount` and `account`, `transfer` as a new last
+  argument; `entries` in its options). Existing calls are unchanged.
+
 - Published to npm by the Client workflow (`.github/workflows/client.yml`)
   when `version` changes on `main`, with provenance, by npm trusted
-  publishing from the `npm` environment. No code changes.
+  publishing from the `npm` environment.
 
 ### 0.3.5
 

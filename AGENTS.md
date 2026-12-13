@@ -1,0 +1,195 @@
+# AGENTS.md
+
+How to work in this repository: for coding agents, and for anyone who
+wants the essentials on one page. [CONTRIBUTING.md](CONTRIBUTING.md),
+[THREAT-MODEL.md](THREAT-MODEL.md) and [docs/](docs/architecture.md)
+have the detail.
+
+## What this is
+
+stratadb is a sharded, transactional key-value store and double-entry
+ledger on Cloudflare: one Worker (`src/index.ts`) in front of three kinds
+of SQLite Durable Objects (the **Shard**, which owns data; the
+**Directory**, which owns the shard map and slot moves; the
+**Coordinator**, which runs two-phase commits), with Workers KV (shard map
+hint, runtime config, client token hashes), R2 (backups, large values),
+Analytics Engine (metrics) and the Cache API (read cache).
+
+This repository runs no deployment. Operators deploy it by hand to their
+own accounts. GitHub Actions only builds and tests (`ci.yml`) and
+publishes the client to npm (`client.yml`).
+
+## Commands
+
+```sh
+npm ci                     # install exactly package-lock.json
+npm run check              # the gate; must pass before every commit
+npx vitest run test/retry.test.ts                  # one test file
+npx vitest run test/retry.test.ts -t "overloaded"  # tests whose name matches
+scripts/spock.sh                                   # every spock model
+scripts/spock.sh check specs/transfer.spock --model fixed   # one model
+scripts/semguard.sh check  # the security rules and their fixture
+SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
+                           # rewrite .semguard/fixture/expected.txt after a rule change
+scripts/semguard.sh query '<datalog>'      # try a query
+scripts/semguard.sh facts --file src/x.ts  # what the rules see in a file
+npm run types              # after any change to wrangler.jsonc
+npm run format             # prettier --write .
+npm run docs               # build the docs site into site/
+npm run dev                # local Worker on http://localhost:8787 (needs .dev.vars)
+```
+
+`npm run check` runs, in order, stopping at the first failure:
+`wrangler types --check` → `tsc` (Worker, `test/`, `client/`) →
+`prettier --check .` → docs build (`scripts/build-docs.mjs`, every link
+checked) → `npm run semguard` → `npm run spock` → `vitest run` (last,
+and the slowest). semguard and spock are pinned, checksummed release
+binaries that `scripts/tool.sh` downloads into `node_modules/.cache` on
+first use.
+
+## Repository map
+
+A request's path:
+
+- `src/index.ts` `route`: `/health` without credentials; otherwise
+  `enforceRateLimit` (`src/rate-limit.ts`), `requireBearerToken`
+  (`src/auth.ts`, client tokens in `src/clients.ts`) and
+  `refuseWritesWhenReadOnly` (runtime config, `src/config.ts`), then the
+  route modules.
+- `src/routes-kv.ts`, `routes-batch.ts`, `routes-transactions.ts`,
+  `routes-ledger.ts` (data); `routes-admin.ts`, `routes-backup.ts`
+  (`/admin`, admin token only). Helpers: `src/http.ts` (`dispatch`,
+  bounded body reads, `errorResponse`), `src/validation.ts` (path and body
+  validators), `src/scope.ts` (a token's key and ledger scope).
+- `src/router.ts`: shard map cache, `callOwner` / `callSharedOwner`
+  (Shard RPC with retries, `src/retry.ts`); `src/read-cache.ts` (Cache
+  API); `src/large-values.ts` (R2 objects of large values).
+
+Inside the Durable Objects:
+
+- Shard (`src/shard.ts`, the RPC surface): `kv.ts` (MVCC key-value),
+  `kv-txn.ts` (multi-slot transaction parts), `ledger.ts` and `holds.ts`
+  (ledger, transfer legs), `slots.ts`, `slot-data.ts`, `slot-moves.ts`
+  (slot ownership and moves), `changelog.ts` and `backup.ts` (change log,
+  R2 backups, restore), `promotion.ts`, `migrations.ts`, `digest.ts`.
+- Coordinators: `src/coordinator.ts` (transfers' two-phase commit, and the
+  Durable Object class) and `src/kv-coordinator.ts` (multi-slot key-value
+  commits, run inside it).
+- Directory (`src/directory.ts`): the shard map, rebalancing, promotion,
+  the orphan sweep (`src/orphan-sweep.ts`).
+- Operator flows: `src/cluster-restore.ts`, `src/restore-keys.ts`,
+  `src/audit.ts`.
+
+Around the code:
+
+- `client/`: the TypeScript client (`client/src/index.ts`, one file).
+- `test/`: vitest inside workerd; `specs/`: spock models of the protocols.
+- `.semguard/rules/*.dl`: one semguard rule per security invariant;
+  `.semguard/fixture/`: a caught and an allowed example of each.
+- `scripts/`: `tool.sh`, `semguard.sh`, `semguard-fixture.mjs`,
+  `spock.sh`, `build-docs.mjs` (used by the check); `smoke.mjs`,
+  `load.mjs`, `readme-tour.mjs`, `restore-drill.mjs`, `latency-check.mjs`
+  (operator tools that talk to a deployment). `load.mjs` and
+  `readme-tour.mjs` refuse a non-local host unless `LOAD_CONFIRM` /
+  `TOUR_CONFIRM` repeats its name; `smoke.mjs` and `restore-drill.mjs`
+  have no such guard.
+- `docs/`: API reference, architecture, deploying, runbook.
+
+## Invariants not to break
+
+From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
+
+- Every route but `/health` is rate limited and authenticated before it
+  is routed [I1].
+- `/admin` takes only the admin token; data tokens never reach it, and no
+  data route reaches an operator action [I2, I11].
+- Tokens are compared in constant time over SHA-256; client tokens are
+  stored only as hashes [I3, I4].
+- A data route checks the token's scope before any shard, coordinator,
+  cache or R2 call [I5, I7, I9].
+- A commit applies all its writes or none; a transfer id moves money at
+  most once; a user balance never goes negative [I8, I10].
+- Slot moves are fenced: one writer per slot, no lost acknowledged write
+  [I17]. Restores are exact; promotions never reuse a version [I18-I20].
+- The orphan sweep deletes nothing itself [I16].
+- The client percent-encodes keys and ids into paths, and retries a write
+  only with the same idempotency key [I12, I13].
+- No path, key, prefix, cursor, token or client address is logged [G1];
+  no CORS headers [G2]; no outbound network requests from `src/` [G3].
+
+And in the code:
+
+- Domain failures cross Durable Object RPC as a `Result`, never thrown
+  (`src/errors.ts`): anything thrown out of a stub is infrastructure.
+- Only idempotent RPCs are retried (`withRetry`, `callOwner`,
+  `callSharedOwner`, `callShard`); the list is in
+  `.semguard/rules/idempotent-retries.dl`.
+- A new error code goes in `ERROR_CODES` (`src/errors.ts`), gets a
+  `STATUS_BY_CODE` entry (`src/http.ts`), a row in the docs/api.md
+  "Errors" table, and a place in the client's `StrataErrorCode`.
+- No `await` inside a `transactionSync` callback (ledger, key-value and
+  slot changes): it must run to completion synchronously.
+- `Date.now()` never orders anything: versions and commits are ordered by
+  sequence numbers; the clock is for expiry, throttling and durations.
+- Schema and RPC changes are expand-then-contract: a rollback runs the old
+  code against the new data.
+- No runtime dependencies (`package.json` has only `devDependencies`).
+
+## How to
+
+**Add a route.** Write the handler in the right `src/routes-*.ts`
+(`handle*` functions route; `dispatch(ctx, { GET, POST, ... })` picks the
+method). Validate every path value with a `validate*` call before using
+it, check the scope (`requireKeys`, `requirePrefix`, `requireLedger`,
+`requireAccounts`) before any shard call, read bodies only with
+`src/http.ts` helpers. Wire it in `route` (`src/index.ts`) after the
+guards; give it a fixed metrics name in `routeNameOf`
+(`src/observability.ts`); if it is a `POST` that writes nothing, add it to
+`READ_ONLY_POST_PATHS`. Document it in `docs/api.md`, add tests, and a
+line in `CHANGELOG.md` under "Unreleased".
+
+**Add a semguard rule.** One invariant per file,
+`.semguard/rules/<name>.dl`, starting with a `%` comment that says what
+holds and why (with its THREAT-MODEL id) and ending with the
+`found(File, Line, What)` query. Add a caught and an allowed example to
+`.semguard/fixture/src/` (or `client/src/`), regenerate `expected.txt`
+(command above), add a row to the CONTRIBUTING.md "Security rules" table
+and a "checked by semguard `<name>`" to the invariant in THREAT-MODEL.md.
+A justified exception is a comment on the line before:
+`// semguard: -<rule> -- <reason>`.
+
+**Add a spock model.** Models live in `specs/*.spock`; read
+[The Little Checker](https://spock.leostera.dev) first. Copy the shape of
+an existing spec: a header comment with what it covers, what must hold
+and what it abstracts away; a `model fixed` of the code as it is,
+expected to pass, and models of the bugs it rules out, each with its
+`expect`. Check it with `scripts/spock.sh check specs/<file>.spock`, list
+it in docs/architecture.md "How it is verified", and name it in the
+invariant it models in THREAT-MODEL.md.
+
+## Testing conventions
+
+- Tests run inside workerd with real Durable Objects, KV, R2 and the Cache
+  API (`vitest.config.ts`); tokens are fixed there, no `.dev.vars` needed.
+- Storage is shared by every test in a file: give each test its own key,
+  account or shard name with `unique()` (`test/helpers.ts`).
+- Inject time, randomness and sleeps (`RetryPolicy`, `ReadDeps`) instead
+  of waiting; `test/chaos.ts` injects faults, `test/linearizability.ts`
+  checks histories.
+- A bug fix comes with a test that fails without it.
+
+## Never
+
+- Deploy, or run `wrangler deploy`, `wrangler delete` or
+  `wrangler secret ...`; touch secrets or tokens.
+- Run the smoke test, the load test, the README tour or the restore drill
+  against a real deployment. Only `scripts/smoke.mjs --read-only` may run
+  against one, and only when the operator asks.
+- Commit `.dev.vars` (git ignores it) or any credential.
+- Edit `worker-configuration.d.ts` by hand: run `npm run types`.
+- Add CORS headers, an outbound `fetch`, or logging of paths, keys,
+  prefixes, values or tokens.
+- Silence a semguard rule without a `// semguard: -<rule> -- <reason>`
+  comment that a reviewer can judge.
+- Bump `client/package.json`'s version or `npm publish` by hand: merging
+  a version bump to `main` publishes the client.

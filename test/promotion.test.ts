@@ -253,3 +253,75 @@ describe("promoting a restored copy", () => {
     expect(await audit.json()).toMatchObject({ consistent: true });
   }, 30_000);
 });
+
+describe("a promotion whose copy goes away", () => {
+  /** Plans the promotion of COPY from these facts, without running it. */
+  async function plan(backup: unknown, records: unknown): Promise<void> {
+    await runInDurableObject(directory(), (instance: Directory, state) => {
+      // Private: called as the Directory's promote does, with these facts.
+      const planPromotion: unknown = Reflect.get(instance, "planPromotion");
+      expect(typeof planPromotion).toBe("function");
+      if (typeof planPromotion === "function") {
+        state.storage.transactionSync(() =>
+          planPromotion.call(instance, COPY, backup, records),
+        );
+      }
+    });
+  }
+
+  it("keeps the copy from being discarded while the promotion names it", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    await plan(await copy.backupStatus(), await copy.listSlots());
+    const discarded = await copy.discardCopy();
+    expect(discarded.ok).toBe(false);
+    const response = await call(`/admin/shards/${COPY}/restore`, {
+      method: "DELETE",
+    });
+    expect(response.status).toBe(400);
+    await response.body?.cancel();
+    // The promotion goes on to the end.
+    const resumed = await promote(COPY);
+    expect(resumed.status, await resumed.clone().text()).toBe(200);
+    await resumed.body?.cancel();
+    expect((await getKey(KEY)).value).toBe(`${KEY}-first`);
+    // Over: now a promoted copy is a live shard, never discarded.
+    expect((await copy.discardCopy()).ok).toBe(false);
+  });
+
+  it("is abandoned, the source serving again, when the copy was discarded before it took over", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    // The Directory read the copy's facts, then the copy was discarded
+    // before the plan was stored.
+    const backup = await copy.backupStatus();
+    const records = await copy.listSlots();
+    valueOf(await copy.discardCopy());
+    await plan(backup, records);
+    await directory().stepMoves(); // fences the source
+    expect((await getKey(KEY)).status).toBe(503);
+    await directory().stepMoves(); // the copy refuses; abandoned
+    expect((await status()).promotion).toBeNull();
+    expect((await status()).map.version).toBe(1);
+    const read = await getKey(KEY);
+    expect(read.status).toBe(200);
+    expect(read.value).toBe(`${KEY}-again`);
+    // And a new promotion can be planned later.
+    expect(await putKey(KEY, "after")).toBeGreaterThan(0);
+  });
+
+  it("answers the caller that the promotion was abandoned", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const backup = await copy.backupStatus();
+    const records = await copy.listSlots();
+    valueOf(await copy.discardCopy());
+    await plan(backup, records);
+    const response = await promote(COPY);
+    expect(response.status).toBe(409);
+    const body = await response.json<ErrorBody>();
+    expect(body.error).toBe("promotion_refused");
+    expect((await status()).promotion).toBeNull();
+    expect((await getKey(KEY)).status).toBe(200);
+  });
+});

@@ -1,0 +1,82 @@
+% Only idempotent Durable Object methods are retried.
+%
+% `withRetry` (src/retry.ts) calls its operation again after a transient
+% failure, and so do the helpers built on it: `callOwner` and
+% `callSharedOwner` (src/router.ts) and the Directory's `callShard`
+% (src/directory.ts). An attempt whose outcome is unknown may have been
+% applied, so a method called through them must be safe to run twice: a
+% read, or a write keyed by an idempotency key, a transfer or move id, or
+% a fence (THREAT-MODEL.md, W4, I13). Every method called on a stub inside
+% a function handed to one of them, directly or in a closure written in
+% it, is on the list below. A stub is a call of `getByName`, `shard`,
+% `directory` or `coordinatorFor`, a name bound to one, or the helper's
+% callback parameter (`(shard) => shard.getValue(...)`). A method that
+% refuses or misbehaves when repeated (`takeSnapshot`, `restoreFrom`,
+% `discardCopy`, `sweepOrphans`, ...) is called once, outside them. Adding
+% a method to the list says that it is idempotent: review it as such.
+% CONTRIBUTING.md, "Security rules".
+
+retrier(withRetry). retrier(callOwner). retrier(callSharedOwner). retrier(callShard).
+
+% Reads.
+idempotent(auditLedger). idempotent(backupStatus). idempotent(blobsInUse).
+idempotent(digest). idempotent(exportSlotDelta). idempotent(exportSlotPage).
+idempotent(getAccount). idempotent(getMap). idempotent(getValue).
+idempotent(listEntries). idempotent(listEntryLegs). idempotent(listSlots).
+idempotent(objectsInUse). idempotent(orphanSweepStatus). idempotent(readKeys).
+idempotent(readLatest). idempotent(readSlots). idempotent(resolve).
+idempotent(resolveKv). idempotent(restoredEntries). idempotent(restoredHolds).
+idempotent(restoredItems). idempotent(restoredKvCommits).
+idempotent(restoredKvParts). idempotent(restoredScan). idempotent(scanKeys).
+idempotent(status). idempotent(promotionOf). idempotent(committedLeg).
+% Writes keyed by an idempotency key or a transfer or transaction id.
+idempotent(commitKeys). idempotent(createAccount). idempotent(deleteValue).
+idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).
+idempotent(prepareTransfer). idempotent(commitTransfer). idempotent(abortTransfer).
+idempotent(prepareKvPart). idempotent(commitKvPart). idempotent(abortKvPart).
+% Slot moves and the shard map: each call carries the move's id and a fence.
+idempotent(assignSlots). idempotent(beginSlotExport). idempotent(beginSlotImport).
+idempotent(beginSlotTracking). idempotent(importSlotPage). idempotent(activateSlot).
+idempotent(releaseSlot). idempotent(abortSlotExport). idempotent(abortSlotImport).
+idempotent(rebalance). idempotent(abortMoves). idempotent(trashOrphans).
+% Promotion and restore steps: a repeat resumes or finds the step done.
+idempotent(promote). idempotent(promoteCluster). idempotent(promoteCopy).
+idempotent(fenceForPromotion). idempotent(purgeAfterPromotion).
+idempotent(trimRestoredCopy). idempotent(settleRestoredHolds).
+idempotent(settleRestoredKvParts). idempotent(unfenceAfterPromotion).
+
+% A function handed to a retrying helper, and the closures written in it.
+retried(F) :-
+  ts:expr(C, _, call, R, File, _),
+  startsWith(File, "src/"),
+  retrier(R),
+  ts:argument(C, _, F),
+  ts:expr(F, _, function, _, _, _).
+in_retried(F, F) :- retried(F).
+in_retried(G, F) :- in_retried(P, F), ts:function(G, P, _, _, _).
+
+stub_call(E) :-
+  ts:expr(E, _, call, N, _, _),
+  matchesRegex(N, "^(getByName|shard|directory|coordinatorFor)$").
+stub(E, F) :- in_retried(W, F), ts:expr(E, W, _, _, _, _), stub_call(E).
+stub(E, F) :-
+  in_retried(W, F),
+  ts:expr(E, W, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_init(B, Init),
+  stub_call(Init).
+stub(E, F) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:param(F, _, B).
+
+found(File, Line, Method) :-
+  in_retried(W, F),
+  ts:expr(Call, W, call, Method, File, Line),
+  ts:operand(Call, 0, Member),
+  ts:expr(Member, _, member, _, _, _),
+  ts:operand(Member, 0, Target),
+  stub(Target, F),
+  !idempotent(Method).
+
+found(File, Line, Method)

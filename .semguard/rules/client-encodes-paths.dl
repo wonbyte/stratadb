@@ -1,0 +1,59 @@
+% The client encodes what it puts in a path, and keys its writes.
+%
+% The client (client/src) builds every request as an object handed to
+% `send`: `{ method, path, headers, ... }`. A key or an account id comes
+% from an application's end users, so a `path` is a string literal, a
+% `keyPath(key)` call, or a template whose every substitution is a
+% `segment(...)` or `keyPath(...)` call, which percent-encodes all of it,
+% slashes too: a P4 string cannot change the route (THREAT-MODEL.md, I12,
+% W6). And a write the client may retry sends an `idempotency-key` header,
+% made once per call before the retries, so a retried write applies once
+% (I13): a `PUT` or `DELETE` of a `keyPath(...)`, and a request to
+% `/transactions/commit` or `/ledger/transfers`. Opening an account
+% (`PUT /ledger/accounts/<id>`) needs none: opening it again returns it.
+% CONTRIBUTING.md, "Security rules".
+
+client_file(File) :- ts:file(File), startsWith(File, "client/src/").
+
+encoder(E) :-
+  ts:expr(E, _, call, N, _, _),
+  matchesRegex(N, "^(segment|keyPath)$").
+
+path_value(Obj, V, File, Line) :-
+  ts:property(Obj, "path", V),
+  ts:expr(V, _, _, _, File, Line),
+  client_file(File).
+
+safe_path(V) :- ts:expr(V, _, string, _, _, _).
+safe_path(V) :- encoder(V).
+safe_path(V) :- ts:expr(V, _, template, _, _, _), !unencoded(V).
+unencoded(V) :-
+  ts:expr(V, _, template, _, _, _),
+  ts:operand(V, _, X),
+  !encoder(X).
+
+found(File, Line, "path") :-
+  path_value(_, V, File, Line),
+  !safe_path(V).
+
+% A write the client retries.
+write(Obj, File, Line) :-
+  path_value(Obj, V, File, Line),
+  ts:expr(V, _, call, keyPath, _, _),
+  ts:property(Obj, "method", M),
+  ts:expr(M, _, string, Method, _, _),
+  matchesRegex(Method, "^(PUT|DELETE)$").
+write(Obj, File, Line) :-
+  path_value(Obj, V, File, Line),
+  ts:expr(V, _, string, Path, _, _),
+  matchesRegex(Path, "^/(transactions/commit|ledger/transfers)$").
+
+keyed(Obj) :-
+  ts:property(Obj, "headers", H),
+  ts:property(H, "idempotency-key", _).
+
+found(File, Line, "idempotency-key") :-
+  write(Obj, File, Line),
+  !keyed(Obj).
+
+found(File, Line, What)

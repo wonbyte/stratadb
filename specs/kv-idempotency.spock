@@ -25,7 +25,8 @@
 // Abstracted away: values and versions (a write landed or not), read
 // validation and locks (a part's prepare may simply be refused), attempts
 // (one attempt; transfer.spock covers stale attempts), the expiry of
-// kv_commits records, and the transaction's coordinator record purge.
+// kv_commits records, and the transaction's coordinator record purge
+// (both in kv-commit-expiry.spock).
 
 type Slot;
 

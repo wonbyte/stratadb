@@ -1,6 +1,6 @@
 /**
- * Enforcing a token's scope (clients.ts): which keys, and how much of the
- * ledger, a request may touch. Checked in the routes, before any shard is
+ * Enforcing a token's scope (clients.ts): which keys, how much of the
+ * ledger, and which ledger accounts, a request may touch. Checked in the routes, before any shard is
  * called, so a refused request changes nothing and reveals nothing about
  * the data it named.
  */
@@ -59,5 +59,29 @@ export function requireLedger(
         ? "this token may not open system accounts"
         : `this token's ledger access is ${ctx.scope.ledger}; this needs ${needed}`,
     );
+  }
+}
+
+/**
+ * Opening, reading and transferring out of an account need its id to be
+ * under one of the token's account prefixes (when it has any). Crediting
+ * an account does not: see `postTransfer` (routes-ledger.ts).
+ * @throws DomainError `forbidden` when an account is outside them.
+ */
+export function requireAccounts(
+  ctx: RequestContext,
+  accountIds: Iterable<string>,
+): void {
+  const prefixes = ctx.scope.accounts;
+  if (prefixes === null) {
+    return;
+  }
+  for (const accountId of accountIds) {
+    if (!prefixes.some((prefix) => accountId.startsWith(prefix))) {
+      throw new DomainError(
+        "forbidden",
+        "this token may not use that account: it is outside the token's account prefixes",
+      );
+    }
   }
 }

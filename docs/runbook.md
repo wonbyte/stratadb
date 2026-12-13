@@ -13,16 +13,17 @@ export DATA_AUTH="authorization: Bearer <API_TOKEN>"
 
 Worker names and datasets below are the defaults in `wrangler.jsonc`
 (`stratadb`, `stratadb_requests`); use yours if you changed them. Serve
-production on a custom domain, not on its `workers.dev` address: the Cache
+a deployment with real data on a custom domain, not on its `workers.dev`
+address: the Cache
 API is a no-op on `workers.dev`, so the read cache would never hit there.
 
 ## What has and has not been verified
 
 Everything in this repository is covered by the test suite, which runs
 inside the real Workers runtime (workerd) locally and in CI. The following
-can NOT be reproduced locally. There is no staging environment, so they
-are first exercised on production: watch the first deploy closely, before
-real data depends on it.
+can NOT be reproduced locally, so they are first exercised on a real
+deployment: try them on a throwaway one, and watch the first deploy of a
+deployment closely, before real data depends on it.
 
 | Area                                     | Why it could not be verified locally            |
 | ---------------------------------------- | ----------------------------------------------- |
@@ -82,18 +83,15 @@ Analytics Engine and fails (exit status 1) when:
   `/ledger/transfers` p99 2,000 ms; or
 - more than 1% of all requests answered 5xx.
 
-The budgets sit well above normal. In early December 2026, hourly `/kv`
-p99 ran 200 to 500 ms until 2026-12-04 19:00 UTC, then 700 to 1,200 ms
-with no deploy in between. The rise was in cache misses, and since callers
-are recorded the slowest misses come from one application's `cron`
-caller. Override the budgets with `--budget` (see the script's header for
-the format).
+The budgets sit well above normal; set your own from what your
+deployment measures, with `--budget` (see the script's header for the
+format). A rise in `/kv` p99 with no deploy is usually cache misses: the
+access log's `caller` field tells which application's caller makes them.
 
-It needs a Cloudflare API token with only **Account > Account Analytics
-
-> Read**, for this one account. Nothing runs it for you: run it by hand, or
-> hourly from a scheduler you control (cron on a machine of yours, for
-> example), and alert on a non-zero exit:
+It needs a Cloudflare API token with only **Account > Account Analytics >
+Read**, for this one account. Nothing runs it for you: run it by hand, or
+hourly from a scheduler you control (cron on a machine of yours, for
+example), and alert on a non-zero exit:
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=... ANALYTICS_API_TOKEN=... \
@@ -207,7 +205,7 @@ GROUP BY outcome, failure
 
 Nothing deploys automatically: GitHub Actions only runs the checks. Deploy
 by hand from an up-to-date `main` whose CI passed, then run the read-only
-smoke test, and nothing else, against production
+smoke test, and nothing else, against a deployment with real data
 ([deploying](deploying.md#deploy-to-your-own-account)):
 
 ```sh
@@ -217,8 +215,9 @@ SMOKE_URL=$URL SMOKE_API_TOKEN=... SMOKE_ADMIN_TOKEN=... \
   node scripts/smoke.mjs --read-only
 ```
 
-There is no staging environment: review the change before deploying,
-because whoever deploys is the last check.
+Nothing exercises a new version on Cloudflare before the deployment gets
+it: review the change before deploying, because whoever deploys is the
+last check.
 
 - **Always `wrangler deploy`.** The configuration declares Durable Object
   classes in `exports`; `wrangler versions upload` and gradual rollouts are
@@ -303,9 +302,9 @@ The rate limits themselves are in `wrangler.jsonc` and change with a
 deploy: 600 requests per minute per client, the same number of failed
 authentications per client address, and 6,000 per minute
 per caller name for calls over a service binding (an application's
-`web`, `queue` and `cron` Workers, say). The second one is sized at about
-three times the busiest caller's busiest minute so far (a bulk sync). If
-a caller is refused with `rate_limited`, the log line `rate limited`
+`web`, `queue` and `cron` Workers, say). Size the last one at a few times
+your busiest caller's busiest minute (a bulk sync, say), and remember that
+a caller chooses its own name. If a caller is refused with `rate_limited`, the log line `rate limited`
 names it: a caller stuck in a loop is a bug in that application; a
 legitimate burst that big means the limit should go up.
 
@@ -488,6 +487,7 @@ curl -s -X POST -H "$AUTH" "$URL/admin/shards/shard-0/snapshot"
 ```
 
 Only one snapshot of a shard runs at a time; a second request answers 409.
+A restored copy that has not been promoted is not backed up, and answers 400.
 
 **Rebuild a shard from R2** into a new, empty shard name. The source is
 not touched:
@@ -566,7 +566,12 @@ What to know before promoting:
   another shard. The deep audit lists such transfers (`unpairedTransfers`,
   and `balanceSum` is off by their amounts). Put them right with
   compensating transfers. Transfers that were prepared before the restore
-  point and decided after it are settled by the copy itself.
+  point and decided after it are settled by the copy itself: it asks their
+  coordinator, or, once the coordinator has forgotten the transfer (a day
+  after it finished), looks for the other leg in its account's ledger and
+  commits only if that leg committed. A transfer decided after the restore
+  point whose leg on the source was prepared after it too is committed
+  without that leg; it shows in `unpairedTransfers`.
 - Promotion is refused while slots are being moved, and a rebalance is
   refused while a promotion runs. It is also refused when a slot the
   source owns now moved onto it after the restore point: the copy has no
@@ -580,7 +585,10 @@ What to know before promoting:
   slots back onto `shard-<n>` names like any other slot move.
 - If the request fails part way, send it again: it resumes. The Directory's
   alarm also carries it on by itself. `GET /admin/shard-map` shows a
-  promotion in progress under `promotion`.
+  promotion in progress under `promotion`. The copy cannot be discarded
+  while it is in progress (400). Should the copy be gone anyway before it
+  took over, the promotion is abandoned (409 `promotion_refused`) and the
+  source serves its slots again.
 
 ### Putting back a few keys
 
@@ -737,8 +745,8 @@ version numbers. That tool does not exist yet.
 
 ## Load testing
 
-**Production is live (it holds applications' data): never load-test it.** The
-load test writes accounts that can never be removed.
+**Never load-test a deployment with real data.** The load test writes
+accounts that can never be removed.
 
 To measure a real deployment, deploy the current code by hand as a
 separate, throwaway Worker with its own empty Durable Objects, KV
@@ -747,7 +755,7 @@ namespaces and R2 bucket. Do it from a separate checkout whose
 `stratadb-loadtest`), a different `bucket_name` and dataset, rate limit
 `namespace_id`s no other Worker uses and limits too high to trip (all the
 load comes from one machine). Never only `--name`: the bucket name and the
-rate limit counters would still be production's. Then:
+rate limit counters would still be the real deployment's. Then:
 
 ```sh
 LOAD_URL=https://stratadb-loadtest.<your-subdomain>.workers.dev \
@@ -781,7 +789,8 @@ Afterwards delete the throwaway Worker and its resources by hand:
 (`npx wrangler kv namespace list`, then `npx wrangler kv namespace delete
 --namespace-id <id>`) and its bucket (empty it, then
 `npx wrangler r2 bucket delete <name>`). Check every name twice before
-deleting: nothing stops these commands from deleting production's.
+deleting: nothing stops these commands from deleting the real
+deployment's.
 
 Locally, against `npm run dev`:
 
@@ -802,8 +811,8 @@ on afterwards.
 `scripts/readme-tour.mjs` runs every README tour and operator command,
 exactly as written, and checks each answer. It writes data and rebalances,
 so run it against `npm run dev` or a throwaway deployment (as for the load
-test), never production; for any host but localhost, `TOUR_CONFIRM` must
-repeat the host name:
+test), never a deployment with real data; for any host but a local one,
+`TOUR_CONFIRM` must repeat the host name:
 
 ```sh
 TOUR_URL=http://localhost:8787 TOUR_TOKEN=<API_TOKEN> \

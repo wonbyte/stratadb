@@ -13,7 +13,24 @@ process.env["API_TOKEN"] = "test-api-token";
 process.env["ADMIN_TOKEN"] = "test-admin-token";
 
 export default defineConfig({
-  plugins: [cloudflareTest({ wrangler: { configPath: "./wrangler.jsonc" } })],
+  plugins: [
+    cloudflareTest({
+      wrangler: { configPath: "./wrangler.jsonc" },
+      // The tests call the Worker directly, which counts as a service-
+      // binding call with no caller name: thousands a minute, far beyond
+      // the production limit in wrangler.jsonc. Only this binding is
+      // raised; RATE_LIMITER keeps its production value, which a test
+      // checks.
+      miniflare: {
+        ratelimits: {
+          CALLER_RATE_LIMITER: {
+            namespace_id: "1001",
+            simple: { limit: 1_000_000, period: 60 },
+          },
+        },
+      },
+    }),
+  ],
   test: {
     include: ["test/**/*.test.ts"],
     // Several tests drive hundreds of Durable Object round trips (a whole

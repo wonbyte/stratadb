@@ -3,7 +3,15 @@ import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { coordinatorFor } from "../src/coordinator";
 import type { KvTxnRequest } from "../src/kv-coordinator";
-import { prefixUpperBound, VERSION_RETENTION_MS } from "../src/kv";
+import {
+  collectGarbage,
+  commitKeys,
+  nextExpirySweep,
+  prefixUpperBound,
+  readKeys,
+  slotsWithExpiredKeys,
+  VERSION_RETENTION_MS,
+} from "../src/kv";
 import { MAX_LARGE_VALUE_BYTES } from "../src/large-values";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
@@ -18,6 +26,7 @@ import {
 import {
   call,
   callJson,
+  freshShard,
   initialOwner,
   unique,
   uniqueOnShard as uniqueOn,
@@ -207,6 +216,27 @@ describe("large values", () => {
     // A small text value still lives in its row.
     await (await put(unique("text"), "plain")).body?.cancel();
     expect(await blobObjects()).toHaveLength(1);
+  });
+
+  it("tells large text from large bytes by their content type", async () => {
+    const text = unique("large-text");
+    await (await put(text, big("é€x"))).body?.cancel();
+    const textRead = await read(text);
+    expect(textRead.headers.get("content-type")).toBe(
+      "text/plain; charset=utf-8",
+    );
+    await textRead.body?.cancel();
+
+    const binary = unique("large-binary");
+    const bytes = new TextEncoder().encode(big("abc"));
+    // One invalid byte deep inside, past the first slice that is checked.
+    bytes[MAX_VALUE_BYTES * 2] = 0xff;
+    const created = await call(`/kv/${binary}`, { method: "PUT", body: bytes });
+    expect(created.status).toBe(201);
+    await created.body?.cancel();
+    const got = await read(binary);
+    expect(got.headers.get("content-type")).toBe("application/octet-stream");
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(bytes);
   });
 
   it("keeps one object per write: replays and failed conditions upload nothing lasting", async () => {
@@ -554,5 +584,128 @@ describe("reads during a multi-slot transaction", () => {
     expect(
       "items" in error ? error.items.map((item) => item.value) : error,
     ).toEqual([`${a}-new`, `${b}-new`]);
+  });
+});
+
+/**
+ * A write's expiry is worked out when the request is parsed (the Worker
+ * turns `ttl` into an absolute time), but the write can commit later: a
+ * multi-slot transaction stores its writes at prepare and applies them at
+ * commit, possibly much later. So a write can arrive already past its
+ * expiry. Collecting its version must not let the value it replaced come
+ * back.
+ */
+describe("a version written after its own expiry", () => {
+  const t0 = 1_000_000_000_000;
+  // The client asked for a 1 s time-to-live at parse time; the commit
+  // landed 30 s later.
+  const expiresAt = t0 + 2_000;
+  const committedAt = t0 + 31_000;
+  // Past the expiry plus retention, but not past the write plus retention.
+  const gcAt = expiresAt + VERSION_RETENTION_MS + 10;
+  const later = committedAt + VERSION_RETENTION_MS + 10;
+
+  /**
+   * Writes "old", then "new" with the early expiry. `legacy` stores the
+   * expiry as given, as versions written before it was clamped were.
+   */
+  async function overwriteLate(legacy: boolean) {
+    const shard = await freshShard();
+    const key = unique("{ttl-gc}k");
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      const write = (value: string, at: number, ttl?: number) =>
+        commitKeys(
+          sql,
+          {
+            reads: [],
+            writes: [
+              ttl === undefined
+                ? { key, value }
+                : { key, value, expiresAt: ttl },
+            ],
+            idempotencyKey: unique("w"),
+            fingerprint: value,
+          },
+          "transaction_conflict",
+          at,
+        );
+      state.storage.transactionSync(() => {
+        write("old", t0);
+        write("new", committedAt, expiresAt);
+        if (legacy) {
+          sql.exec(
+            "UPDATE kv_versions SET expires_at = ? WHERE key = ? AND seq = 2",
+            expiresAt,
+            key,
+          );
+        }
+      });
+    });
+    return { shard, key };
+  }
+
+  for (const legacy of [false, true]) {
+    const suffix = legacy ? " (stored before the clamp)" : "";
+
+    it(`is not collected before the value it replaced${suffix}`, async () => {
+      const { shard, key } = await overwriteLate(legacy);
+      await runInDurableObject(shard, (_instance, state) => {
+        const sql = state.storage.sql;
+        const read = (now: number) =>
+          readKeys(sql, [key], null, { now, waitForCommits: true }).items[0]
+            ?.value;
+        expect(read(gcAt)).toBeNull();
+        state.storage.transactionSync(() =>
+          collectGarbage(sql, slotOf(key), gcAt),
+        );
+        expect(read(gcAt)).toBeNull();
+        // Once both are past retention both go, and the key stays absent.
+        state.storage.transactionSync(() =>
+          collectGarbage(sql, slotOf(key), later),
+        );
+        expect(read(later)).toBeNull();
+        expect(
+          sql.exec("SELECT 1 FROM kv_versions WHERE key = ?", key).toArray(),
+        ).toHaveLength(0);
+      });
+    });
+
+    it(`is swept no earlier than the write's own retention${suffix}`, async () => {
+      const { shard, key } = await overwriteLate(legacy);
+      await runInDurableObject(shard, (_instance, state) => {
+        const sql = state.storage.sql;
+        const slot = slotOf(key);
+        expect(slotsWithExpiredKeys(sql, gcAt, 1000)).not.toContain(slot);
+        expect(slotsWithExpiredKeys(sql, later, 1000)).toContain(slot);
+        expect(nextExpirySweep(sql)).toBeGreaterThan(
+          committedAt + VERSION_RETENTION_MS,
+        );
+      });
+    });
+  }
+
+  it("keeps the expiry it was given when that is still ahead", async () => {
+    const shard = await freshShard();
+    const key = unique("{ttl-gc}k");
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      state.storage.transactionSync(() =>
+        commitKeys(
+          sql,
+          {
+            reads: [],
+            writes: [{ key, value: "v", expiresAt: t0 + 60_000 }],
+            idempotencyKey: unique("w"),
+            fingerprint: "v",
+          },
+          "transaction_conflict",
+          t0,
+        ),
+      );
+      const item = readKeys(sql, [key], null, { now: t0, waitForCommits: true })
+        .items[0];
+      expect(item?.expiresAt).toBe(t0 + 60_000);
+    });
   });
 });

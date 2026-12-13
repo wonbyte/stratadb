@@ -3,5 +3,5 @@
 export declare function callOwner(
   env: object,
   keys: string[],
-  call: (shard: { read(k: string): string }) => string,
+  call: (shard: { getValue(k: string): string }) => string,
 ): Promise<string>;

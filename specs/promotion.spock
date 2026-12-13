@@ -14,9 +14,17 @@
 // shard at any time (a stale map), and each shard takes one only while it
 // owns the slot.
 //
+// An operator may discard the copy at any time it is still a restored
+// copy (Shard.discardCopy). The Directory plans a promotion from facts it
+// read from the copy a moment before, so the copy can be discarded between
+// the two.
+//
 // What must hold:
 // - no version is issued for two different values, by either shard;
-// - at most one shard owns the slot.
+// - at most one shard owns the slot;
+// - (liveness, in `served`) once the old shard is fenced, the slot is
+//   served again, by the shard the map points at: the promotion finishes,
+//   or it is abandoned and the old shard serves again.
 //
 // A cluster promotion (Directory.promoteCluster) runs the same steps over
 // every shard of the map: every source is fenced, and each slot's highest
@@ -26,7 +34,9 @@
 // floor (raised with the sequence, so a read as of an old version is
 // refused), prepared transactions (fenceForPromotion refuses a slot with
 // a prepared part, requireNoParts), large values kept for the heirs,
-// retries of each step (each is idempotent), and many slots.
+// retries of each step (each is idempotent), many slots, and a cluster
+// promotion's several copies (the first copy refusing is the only case
+// abandoned).
 
 const MAX: Int;
 
@@ -38,6 +48,11 @@ type Num = 0..=MAX;
 const JUMP: Bool;
 const REPORT_IN_FENCE: Bool;
 const FENCE_FIRST: Bool;
+// The fixes for a copy that goes away: discardCopy refuses while a
+// promotion names the copy; the Directory abandons a promotion whose copy
+// is gone before it took over, unfencing the old shard.
+const DISCARD_CHECKS: Bool;
+const ABANDON: Bool;
 
 type Shard =
     | Old
@@ -50,6 +65,8 @@ type SlotState =
 
 type Step =
     | Idle
+    | Reading
+    | Planned
     | Reported
     | Fenced
     | Promoted
@@ -66,6 +83,8 @@ struct State {
     step: Step,
     // The old shard's sequence as the Directory was told it.
     reported: Num,
+    // Whether the copy was a restored copy when the Directory read it.
+    facts: Bool,
     // Where the map points.
     map: Shard,
 }
@@ -80,6 +99,7 @@ impl State {
             issued: {},
             step: Idle,
             reported: 0,
+            facts: false,
             map: Old,
         }
     }
@@ -107,10 +127,44 @@ impl State {
         }
     }
 
+    // The operator discards the copy: refused once it took the slot (it is
+    // a live shard), and, with the fix, while a promotion names it.
+    action discard(self) -> State {
+        require self.restored && self.slot[Copy] == Absent;
+        require !DISCARD_CHECKS || !self.promoting();
+        Self {
+            ..self,
+            restored: false,
+            seq: self.seq.update(Copy, 0),
+        }
+    }
+
+    fn promoting(self) -> Bool {
+        self.step == Planned || self.step == Reported || self.step == Fenced
+    }
+
     // ---- The Directory's steps -----------------------------------------------
 
+    // promote: read the copy's facts, then plan (or refuse) from them.
+    action read_facts(self) -> State {
+        require self.step == Idle && self.restored;
+        Self {
+            ..self,
+            step: Reading,
+            facts: self.restored,
+        }
+    }
+
+    action plan(self) -> State {
+        require self.step == Reading;
+        Self {
+            ..self,
+            step: if self.facts { Planned } else { Idle },
+        }
+    }
+
     action report(self) -> State {
-        require !REPORT_IN_FENCE && self.restored && self.step == Idle;
+        require !REPORT_IN_FENCE && self.step == Planned;
         Self {
             ..self,
             step: Reported,
@@ -119,8 +173,7 @@ impl State {
     }
 
     action fence(self) -> State {
-        require self.restored;
-        require if REPORT_IN_FENCE { self.step == Idle } else { self.step == Reported };
+        require if REPORT_IN_FENCE { self.step == Planned } else { self.step == Reported };
         Self {
             ..self,
             slot: self.slot.update(Old, Released),
@@ -151,13 +204,35 @@ impl State {
         }
     }
 
-    action next(self) -> State {
+    // The copy refused to take over and is no restored copy any more: the
+    // old shard serves the slot again, and the map stays.
+    action abandon(self) -> State {
+        require ABANDON && self.step == Fenced;
+        require !self.restored && self.slot[Copy] == Absent;
+        Self {
+            ..self,
+            slot: self.slot.update(Old, Owned),
+            step: Idle,
+        }
+    }
+
+    action step(self) -> State {
         any {
-            self.restore(),
+            self.read_facts(),
+            self.plan(),
             self.report(),
             self.fence(),
             self.promote(),
             self.commit(),
+            self.abandon(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.step(),
+            self.restore(),
+            self.discard(),
             any s: Shard {
                 self.write(s)
             },
@@ -177,6 +252,18 @@ impl State {
     fn one_owner(self) -> Bool {
         !(self.slot[Old] == Owned && self.slot[Copy] == Owned)
     }
+
+    fn serving(self) -> Bool {
+        self.slot[self.map] == Owned
+    }
+
+    fn unserved(self) -> Bool {
+        !self.serving()
+    }
+
+    fn served_again() -> Temporal {
+        leads_to(State::unserved, State::serving)
+    }
 }
 
 model fixed {
@@ -184,6 +271,8 @@ model fixed {
     const JUMP = true;
     const REPORT_IN_FENCE = true;
     const FENCE_FIRST = true;
+    const DISCARD_CHECKS = true;
+    const ABANDON = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -218,4 +307,33 @@ model own_before_fence {
     const FENCE_FIRST = false;
     invariants = [State::one_owner];
     expect = invariant(State::one_owner);
+}
+
+// The slot is served again once fenced, while the Directory's steps keep
+// going: the promotion finishes, or, if the copy was discarded between
+// the Directory reading its facts and planning, it is abandoned.
+model served {
+    ..fixed;
+    const MAX = 2;
+    properties = [State::served_again];
+    fairness = [weakly_fair(|s: State| s.step())];
+}
+
+// Before the fixes: the copy is discarded after the plan, the old shard
+// is fenced, and the copy refuses to take over for ever: the slot is
+// never served again.
+model discard_unchecked {
+    ..served;
+    const DISCARD_CHECKS = false;
+    const ABANDON = false;
+    expect = property(State::served_again);
+}
+
+// discardCopy's check alone: the copy is discarded after the Directory
+// read its facts and before it planned, which the check cannot see. The
+// abandon step is what still frees the slot.
+model discard_check_only {
+    ..served;
+    const ABANDON = false;
+    expect = property(State::served_again);
 }

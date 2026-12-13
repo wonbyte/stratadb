@@ -1,0 +1,52 @@
+% The Cache API is used in one module, under this deployment's namespace.
+%
+% `caches.default` is shared by every Worker on the zone and keyed by URL,
+% so what a cache key holds decides whose entries a read sees
+% (THREAT-MODEL.md, W5, N6). Only src/read-cache.ts names `caches`. Its
+% entries are keyed by `pointerUrl` and `valueUrl`, under the `origin` a
+% read is given, and that origin comes from `cacheOrigin`
+% (src/routes-kv.ts): a fixed host and the deployment's name, never the
+% request's URL or Host header, so a caller cannot pick another
+% deployment's entries or plant its own. In src/read-cache.ts a URL handed
+% to the store (`match`, `put`, `putInBackground`) is a `pointerUrl` or
+% `valueUrl` call or a parameter passing one on; every `origin:` property
+% in src/ is a `cacheOrigin(...)` call; and `cacheOrigin` reads no
+% request, URL or header. CONTRIBUTING.md, "Security rules".
+
+found(File, Line, "caches") :-
+  ts:expr(_, _, name, caches, File, Line),
+  startsWith(File, "src/"),
+  File != "src/read-cache.ts".
+
+% The URL argument of a store call in src/read-cache.ts.
+url_argument(match, 0). url_argument(put, 0). url_argument(putInBackground, 1).
+cache_url(E) :-
+  ts:expr(E, _, call, N, _, _),
+  matchesRegex(N, "^(pointerUrl|valueUrl)$").
+cache_url(E) :-
+  ts:expr(E, W, name, _, _, _),
+  ts:names(E, B),
+  ts:param(W, _, B).
+found(File, Line, Method) :-
+  ts:expr(Call, _, call, Method, File, Line),
+  File = "src/read-cache.ts",
+  url_argument(Method, I),
+  ts:argument(Call, I, U),
+  !cache_url(U).
+
+found(File, Line, "origin") :-
+  ts:property(Obj, "origin", V),
+  ts:expr(Obj, _, _, _, File, Line),
+  startsWith(File, "src/"),
+  !origin_call(V).
+origin_call(V) :- ts:expr(V, _, call, cacheOrigin, _, _).
+
+% `cacheOrigin` builds its value from configuration only.
+origin_function(W) :- ts:binding(W, _, function, cacheOrigin, File, _), startsWith(File, "src/").
+found(File, Line, Name) :-
+  origin_function(F),
+  ts:expr(_, F, Kind, Name, File, Line),
+  matchesRegex(Kind, "^(name|member)$"),
+  matchesRegex(Name, "^(request|url|headers|host|Host)$").
+
+found(File, Line, What)

@@ -15,6 +15,12 @@
  * The old shard leaves `owned` before the copy enters it, so a key is never
  * writable on two shards, the same rule a slot move follows (slots.ts).
  *
+ * A copy cannot be discarded while a promotion names it. Should one be
+ * gone all the same before it took over (the first copy refuses step 2 and
+ * is no longer a restored copy), the Directory abandons the promotion:
+ * each old shard serves its fenced slots again (unfenceSlots), with every
+ * row still there, and the map never changes.
+ *
  * Why the commit sequences jump. A key's version is the slot's commit
  * sequence at the time of the write, and a version must never name two
  * different values: the read cache keeps values by (key, version) for good,
@@ -77,6 +83,35 @@ export function fenceSlots(
     sql.exec(
       "UPDATE slots SET state = 'released', map_version = ? WHERE slot = ?",
       mapVersion,
+      slot,
+    );
+  }
+}
+
+/**
+ * Old shard, undoing step 1 when the promotion is abandoned before any
+ * copy took over: serves `slots` again. Only slots this promotion fenced
+ * (released at `mapVersion`, rows kept) are taken back; nothing was
+ * written to them meanwhile. Idempotent.
+ * @throws DomainError `slot_state_conflict` for a slot in any other state,
+ *   which this shard does not own and that promotion did not fence.
+ */
+export function unfenceSlots(
+  sql: SqlStorage,
+  slots: readonly number[],
+  mapVersion: number,
+): void {
+  for (const slot of slots) {
+    const record = findSlot(sql, slot);
+    if (record?.state === "owned") {
+      continue;
+    }
+    if (record?.state !== "released" || record.mapVersion !== mapVersion) {
+      throw conflict(slot, "unfence", record);
+    }
+    sql.exec(
+      "UPDATE slots SET state = 'owned', map_version = ? WHERE slot = ?",
+      mapVersion - 1,
       slot,
     );
   }
