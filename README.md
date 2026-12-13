@@ -357,7 +357,8 @@ design trade-offs and how it is tested, is in
 - **Transactions are serializable and atomic**, within a tag and across
   tags.
 - **Writes apply at most once** for a given idempotency key (kept 24
-  hours), and a **transfer at most once** per transfer id and account.
+  hours), and a **transfer at most once** per transfer id and account
+  (treat transfer ids as one namespace and never reuse one).
 - **Money is conserved**: the sum of every balance is always zero.
 - **A slot is writable on at most one shard**, even while data moves.
 - **Acknowledged writes are durable**, and in R2 within about a second.

@@ -1,0 +1,49 @@
+% Keys are ordered as SQLite orders them, never with `<`.
+%
+% A shard stores keys as SQLite TEXT and pages, scans and fences ranges in
+% SQLite's order: the bytes of their UTF-8. JavaScript's `<` on strings
+% compares UTF-16 code units, which put a character above U+FFFF (a
+% surrogate pair) below U+E000..U+FFFF, the other way round. A key, cursor
+% or prefix compared with `<` in the Worker or a Durable Object would
+% disagree with the shard's own order at those characters: a page that
+% skips or repeats keys, a range check that lets a key through
+% (THREAT-MODEL.md, I5).
+% `compareKeys` (src/kv.ts) compares in SQLite's order. So in src/, no
+% `<`, `<=`, `>` or `>=` has an operand that is a name or member called
+% key, after, prefix, upTo, cursor or next (in any case), outside
+% `compareKeys`; one compared with a number literal, or a name declared
+% as a `number`, is a number, not a key. CONTRIBUTING.md, "Security
+% rules".
+
+order("<"). order("<="). order(">"). order(">=").
+
+keyish(X) :-
+  ts:expr(X, _, Kind, N, _, _),
+  matchesRegex(Kind, "^(name|member)$"),
+  matchesRegex(N, "(?i)^(key|after|prefix|upTo|cursor|next)$").
+
+numeric(X) :- ts:expr(X, _, number, _, _, _).
+numeric(X) :-
+  ts:expr(X, _, name, _, _, _),
+  ts:names(X, B),
+  ts:binding_type(B, T),
+  ts:type(T, "number", _, _, _).
+numeric(X) :-
+  ts:expr(X, _, unary, "-", _, _),
+  ts:operand(X, 0, Y),
+  numeric(Y).
+
+found(File, Line, Name) :-
+  ts:expr(C, W, binary, Op, File, Line),
+  order(Op),
+  startsWith(File, "src/"),
+  W != "src/kv.ts#compareKeys",
+  ts:operand(C, _, X),
+  keyish(X),
+  ts:expr(X, _, _, Name, _, _),
+  !numeric(X),
+  ts:operand(C, _, Y),
+  Y != X,
+  !numeric(Y).
+
+found(File, Line, What)

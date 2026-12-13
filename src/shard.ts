@@ -62,6 +62,7 @@ import {
   deferHold,
   dueHolds,
   listHolds,
+  HOLD_ADOPTED_MIGRATION_STATEMENTS,
   HOLD_ATTEMPT_MIGRATION_STATEMENTS,
   HOLDS_MIGRATION_STATEMENTS,
   nextHoldCheck,
@@ -119,6 +120,7 @@ import {
   deferPart,
   dueParts,
   KV_TXN_MIGRATION_STATEMENTS,
+  KV_PART_ADOPTED_MIGRATION_STATEMENTS,
   listParts,
   nextPartCheck,
   prepareKvPart,
@@ -139,6 +141,7 @@ import {
   fenceSlots,
   matchesPlan,
   PROMOTION_MIGRATION_STATEMENTS,
+  forgetEnded,
   hasEnded,
   PROMOTION_END_MIGRATION_STATEMENTS,
   purgeFencedSlot,
@@ -330,6 +333,29 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 19,
     name: "ended promotions",
     statements: PROMOTION_END_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 20,
+    name: "the attempt an adopted hold was made for",
+    statements: [
+      ...HOLD_ADOPTED_MIGRATION_STATEMENTS,
+      ...retriggerStatements("holds", [
+        ...HOLDS_COLUMNS_AT_MIGRATION_6,
+        "adopted_from",
+      ]),
+    ],
+  },
+  {
+    version: 21,
+    name: "the attempt an adopted transaction part was prepared for",
+    statements: [
+      ...KV_PART_ADOPTED_MIGRATION_STATEMENTS,
+      ...retriggerStatements("kv_parts", [
+        ...KV_PARTS_COLUMNS_AT_MIGRATION_14,
+        "peers",
+        "adopted_from",
+      ]),
+    ],
   },
 ];
 
@@ -796,7 +822,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * a hold of another attempt is left alone.
    */
   abortTransfer(leg: TransferLeg, requestId: string): Result<void> {
-    const result = capture(() => this.write(() => abortLeg(this.sql, leg)));
+    const result = capture(() =>
+      this.write(() => abortLeg(this.sql, leg, Date.now())),
+    );
     this.logLeg("abort", leg, requestId, result);
     return result;
   }
@@ -835,7 +863,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /** Phase two: drop the part's locks. Idempotent. */
   abortKvPart(ref: KvPartRef, requestId: string): Result<void> {
-    const result = capture(() => this.write(() => abortKvPart(this.sql, ref)));
+    const result = capture(() =>
+      this.write(() => abortKvPart(this.sql, ref, Date.now())),
+    );
     this.logPart("abort", ref, requestId, result);
     return result;
   }
@@ -1323,6 +1353,20 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     });
   }
 
+  /**
+   * Copy, when the Directory calls off abandoning a promotion because
+   * another copy took over first: undo {@link endPromotion}, so that this
+   * copy can take over too. Idempotent; does nothing on a copy that took
+   * over (endPromotion recorded nothing there).
+   */
+  reopenPromotion(promotionId: string): void {
+    this.ctx.storage.transactionSync(() => {
+      if (!this.hasPromotion(promotionId)) {
+        forgetEnded(this.sql, promotionId);
+      }
+    });
+  }
+
   /** Whether this shard took over in the promotion `promotionId`. */
   hasPromotion(promotionId: string): boolean {
     return (
@@ -1557,7 +1601,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         if (commit) {
           commitLeg(this.sql, leg);
         } else {
-          abortLeg(this.sql, leg);
+          abortLeg(this.sql, leg, null);
         }
       }
     }, true);
@@ -1629,7 +1673,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         if (commit) {
           commitKvPart(this.sql, part, Date.now());
         } else {
-          abortKvPart(this.sql, part);
+          abortKvPart(this.sql, part, null);
         }
       }
     }, true);
@@ -2041,14 +2085,16 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         coordinatorFor(this.env, part.txnId).resolveKv(part),
       );
       // Unknown to the coordinator: over and forgotten, never a missed
-      // commit (a commit is only forgotten once every part has applied it).
+      // commit (a committed transaction is remembered for a month after
+      // its record's purge, kv_committed). An abort gives an adopted part
+      // back to the attempt it was prepared for, which asks in turn.
       const decision: Decision = answer === "unknown" ? "abort" : answer;
       const applied = capture(() =>
         this.write(() => {
           if (decision === "commit") {
             commitKvPart(this.sql, part, Date.now());
           } else if (decision === "abort") {
-            abortKvPart(this.sql, part);
+            abortKvPart(this.sql, part, Date.now());
           } else {
             requireOwned(this.sql, part.slot);
             deferPart(this.sql, part, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
@@ -2074,7 +2120,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     if (decision === "commit") {
       commitLeg(this.sql, holdLeg(hold));
     } else if (decision === "abort") {
-      abortLeg(this.sql, holdLeg(hold));
+      abortLeg(this.sql, holdLeg(hold), Date.now());
     } else {
       // Still undecided: look again later, and let other holds go first.
       requireOwned(this.sql, slotOf(hold.accountId));

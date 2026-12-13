@@ -11,3 +11,16 @@ export function badFunction(body: string): unknown {
 export function goodParse(text: string): unknown {
   return JSON.parse(text);
 }
+export function badFunctionAlias(body: string): unknown {
+  const Make = Function;
+  return new Make(body);
+}
+export function badFunctionReflect(body: string): unknown {
+  return Reflect.construct(Function, [body]);
+}
+export function badEvalIndirect(text: string): unknown {
+  return (0, eval)(text);
+}
+export function goodType(callback: Function): string {
+  return typeof callback;
+}

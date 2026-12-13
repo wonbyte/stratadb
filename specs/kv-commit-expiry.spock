@@ -43,6 +43,24 @@
 // matters; a record expires at any time after its part committed, and the
 // coordinator record is purged only once no part's record is live), and
 // clock skew between objects.
+//
+// The second part (struct Rw, the models from `rewound` on) adds what the
+// first leaves out: aborts and attempts, the shards' in-doubt checks, and
+// a slot rewound by a promotion (promotion.spock) to an earlier restore
+// point, where it may hold a prepared part of an earlier attempt of the
+// transaction, or of a transaction that committed and whose coordinator
+// record has been purged. What must hold there (`all_or_nothing`): at
+// quiescence (no part held, the record finished or purged) the
+// transaction's writes are in every slot or in none, except a slot
+// rewound to before it held anything of the transaction (the restore
+// lost that part, as for a transfer's leg). The fixes: a part of an
+// earlier attempt of the same transaction takes the current attempt's
+// decision, and a commit applies it (OLDER_PART); a committed transaction
+// is remembered after its purge (kv_committed), and a part of it, or of
+// an attempt from before a newer record (`known_since`), is told to
+// commit (TOMBSTONE); a newer attempt's prepare adopts an earlier
+// attempt's part and its abort gives it back (ADOPT_PART). Values and
+// lost replies are left out there.
 
 type Slot;
 
@@ -51,6 +69,11 @@ const FAULTS: Int;
 const EXPIRED_IS_ABSENT: Bool;
 const FINISH_TOLERATES_GONE: Bool;
 const OWNER_FIRST: Bool;
+// The second part (see the header).
+const MAX_ATTEMPT: Int;
+const OLDER_PART: Bool;
+const TOMBSTONE: Bool;
+const ADOPT_PART: Bool;
 
 type Record =
     | NoRecord
@@ -328,6 +351,10 @@ model fixed {
     const EXPIRED_IS_ABSENT = true;
     const FINISH_TOLERATES_GONE = true;
     const OWNER_FIRST = true;
+    const MAX_ATTEMPT = 1;
+    const OLDER_PART = true;
+    const TOMBSTONE = true;
+    const ADOPT_PART = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -377,4 +404,390 @@ model stale_route {
     const OWNER_FIRST = false;
     invariants = [State::parts_applied];
     expect = invariant(State::parts_applied);
+}
+
+// ---- Second part: attempts, in-doubt checks and a rewound slot ---------------
+
+type Att = 1..=MAX_ATTEMPT;
+
+type Ph =
+    | RPreparing
+    | RCommitting
+    | RCommitted
+    | RAborting
+    | RAborted
+
+type RVote =
+    | RYes
+    | RApplied
+    | RNo
+
+struct Rec {
+    attempt: Att,
+    phase: Ph,
+    known_since: Att,
+}
+
+// One slot's side, as a restore point keeps it: whether the transaction's
+// writes are applied, its commit record live, the attempt of a prepared
+// part, and the attempt it was prepared for before a newer one adopted it
+// (adopted_from).
+struct Side {
+    applied: Bool,
+    record: Bool,
+    part: Option<Att>,
+    adopted: Option<Att>,
+}
+
+struct Rw {
+    side: Map<Slot, Side>,
+    rec: Option<Rec>,
+    last: 0..=MAX_ATTEMPT,
+    votes: Map<Slot, Option<RVote>>,
+    acks: Set<Slot>,
+    // What kv_committed keeps of the last committed record once purged.
+    tomb: Option<Att>,
+    saved: Map<Slot, Option<Side>>,
+    rewound: Bool,
+    // Not in the code: slots rewound to holding nothing of the transaction.
+    missing: Set<Slot>,
+}
+
+impl Rw {
+    action init() -> Rw {
+        Rw {
+            side: {s -> Side { applied: false, record: false, part: None, adopted: None } for s: Slot},
+            rec: None,
+            last: 0,
+            votes: {s -> None for s: Slot},
+            acks: {},
+            tomb: None,
+            saved: {s -> None for s: Slot},
+            rewound: false,
+            missing: {},
+        }
+    }
+
+    fn phase_is(self, p: Ph) -> Bool {
+        match self.rec {
+            Some(r) => r.phase == p,
+            None => false,
+        }
+    }
+
+    fn set_phase(self, p: Ph) -> Rw {
+        match self.rec {
+            Some(r) => Self {
+                ..self,
+                rec: Some(Rec { ..r, phase: p }),
+            },
+            None => self,
+        }
+    }
+
+    // A part committed: its writes applied, its commit record written.
+    fn apply_part(self, s: Slot) -> Rw {
+        Self {
+            ..self,
+            side: self.side.update(s, Side { applied: true, record: true, part: None, adopted: None }),
+        }
+    }
+
+    fn drop_part(self, s: Slot) -> Rw {
+        Self {
+            ..self,
+            side: self.side.update(s, Side { ..self.side[s], part: None, adopted: None }),
+        }
+    }
+
+    // abortKvPart with a time for the in-doubt check: an adopted part goes
+    // back to the attempt it was prepared for.
+    fn abort_part(self, s: Slot) -> Rw {
+        let d = self.side[s];
+        match d.adopted {
+            Some(b) => Self {
+                ..self,
+                side: self.side.update(s, Side { ..d, part: Some(b), adopted: None }),
+            },
+            None => self.drop_part(s),
+        }
+    }
+
+    // begin: the transaction sent again, after an abort or a purge.
+    action begin(self) -> Rw {
+        require self.last < MAX_ATTEMPT;
+        require match self.rec {
+            None => true,
+            Some(r) => r.phase == RAborted,
+        };
+        let n = self.last + 1;
+        let known_since = match self.rec {
+            None => n,
+            Some(r) => r.known_since,
+        };
+        Self {
+            ..self,
+            rec: Some(Rec { attempt: n, phase: RPreparing, known_since }),
+            last: n,
+            votes: {s -> None for s: Slot},
+            acks: {},
+        }
+    }
+
+    // prepareKvPart: "applied" with a live record; a part of an earlier
+    // attempt of the transaction is adopted, remembering that attempt
+    // (ADOPT_PART; before the fix it was dropped and the part prepared
+    // afresh); a newer one refuses (not a vote). It may also refuse (a
+    // conflict).
+    action prepare(self, s: Slot, refuse: Bool) -> Rw {
+        require let Some(r) = self.rec;
+        require r.phase == RPreparing;
+        let d = self.side[s];
+        if d.record {
+            Self { ..self, votes: self.votes.update(s, Some(RApplied)) }
+        } else if refuse {
+            require d.part != Some(r.attempt);
+            Self { ..self, votes: self.votes.update(s, Some(RNo)) }
+        } else {
+            require match d.part {
+                Some(a) => a <= r.attempt,
+                None => true,
+            };
+            let adopted = match d.part {
+                Some(a) => if a == r.attempt {
+                    d.adopted
+                } else if ADOPT_PART && a < r.attempt {
+                    match d.adopted {
+                        Some(b) => Some(b),
+                        None => Some(a),
+                    }
+                } else {
+                    None
+                },
+                None => None,
+            };
+            Self {
+                ..self,
+                side: self.side.update(s, Side { ..d, part: Some(r.attempt), adopted }),
+                votes: self.votes.update(s, Some(RYes)),
+            }
+        }
+    }
+
+    action decide(self) -> Rw {
+        require self.phase_is(RPreparing);
+        require all s: Slot {
+            self.votes[s] != None
+        };
+        if exists s: Slot { self.votes[s] == Some(RNo) } {
+            self.set_phase(RAborting)
+        } else if all s: Slot { self.votes[s] == Some(RApplied) } {
+            self.set_phase(RCommitted)
+        } else {
+            self.set_phase(RCommitting)
+        }
+    }
+
+    action give_up(self) -> Rw {
+        require self.phase_is(RPreparing);
+        self.set_phase(RAborting)
+    }
+
+    // commitKvPart (with the transaction's fingerprint), and finish taking
+    // a part that is neither prepared nor recorded as done.
+    action commit(self, s: Slot) -> Rw {
+        require let Some(r) = self.rec;
+        require r.phase == RCommitting;
+        let d = self.side[s];
+        let t = if d.record {
+            self
+        } else {
+            match d.part {
+                Some(a) => if a == r.attempt || (OLDER_PART && a < r.attempt) {
+                    self.apply_part(s)
+                } else {
+                    self
+                },
+                None => self,
+            }
+        };
+        Self { ..t, acks: t.acks | {s} }
+    }
+
+    // abortKvPart: a part this attempt adopted goes back to the attempt it
+    // was prepared for, for its in-doubt check to settle.
+    action abort(self, s: Slot) -> Rw {
+        require let Some(r) = self.rec;
+        require r.phase == RAborting;
+        let t = if self.side[s].part == Some(r.attempt) { self.abort_part(s) } else { self };
+        Self { ..t, acks: t.acks | {s} }
+    }
+
+    action finish(self) -> Rw {
+        require all s: Slot {
+            s in self.acks
+        };
+        if self.phase_is(RCommitting) {
+            self.set_phase(RCommitted)
+        } else {
+            require self.phase_is(RAborting);
+            self.set_phase(RAborted)
+        }
+    }
+
+    // The coordinator loses its run's memory; the alarm starts over.
+    action crash(self) -> Rw {
+        Self { ..self, votes: {s -> None for s: Slot}, acks: {} }
+    }
+
+    // The record is purged a day after it finished; with TOMBSTONE a
+    // committed one leaves its attempt in kv_committed.
+    action purge(self) -> Rw {
+        require let Some(r) = self.rec;
+        require r.phase == RCommitted || r.phase == RAborted;
+        Self {
+            ..self,
+            rec: None,
+            tomb: if TOMBSTONE && r.phase == RCommitted { Some(r.attempt) } else { self.tomb },
+        }
+    }
+
+    // A commit record expires (a day after its part committed).
+    action expire(self, s: Slot) -> Rw {
+        require self.side[s].record;
+        Self { ..self, side: self.side.update(s, Side { ..self.side[s], record: false }) }
+    }
+
+    // What kv_committed says of a part of attempt `a`: one of the
+    // remembered attempt or an earlier one of the same transaction.
+    fn remembered(self, a: Att) -> Bool {
+        match self.tomb {
+            Some(t) => a <= t,
+            None => false,
+        }
+    }
+
+    // resolveKv and resolvePart, as one step: the part's in-doubt check.
+    action check(self, s: Slot) -> Rw {
+        require let Some(a) = self.side[s].part;
+        match self.rec {
+            None => if self.remembered(a) { self.apply_part(s) } else { self.abort_part(s) },
+            Some(r) => {
+                let going = r.phase == RPreparing || r.phase == RCommitting || r.phase == RCommitted;
+                if a == r.attempt || (OLDER_PART && a < r.attempt && going) {
+                    if r.phase == RPreparing {
+                        self
+                    } else if going {
+                        self.apply_part(s)
+                    } else {
+                        self.abort_part(s)
+                    }
+                } else if TOMBSTONE && a < r.known_since && self.remembered(a) {
+                    self.apply_part(s)
+                } else {
+                    self.abort_part(s)
+                }
+            },
+        }
+    }
+
+    action save(self, s: Slot) -> Rw {
+        require !self.rewound;
+        Self { ..self, saved: self.saved.update(s, Some(self.side[s])) }
+    }
+
+    action rewind(self, s: Slot) -> Rw {
+        require !self.rewound;
+        require let Some(d) = self.saved[s];
+        Self {
+            ..self,
+            side: self.side.update(s, d),
+            rewound: true,
+            missing: if d.part == None && !d.applied { self.missing | {s} } else { self.missing },
+        }
+    }
+
+    action next(self) -> Rw {
+        any {
+            self.begin(),
+            self.decide(),
+            self.give_up(),
+            self.finish(),
+            self.crash(),
+            self.purge(),
+            any s: Slot {
+                self.prepare(s, false),
+                self.prepare(s, true),
+                self.commit(s),
+                self.abort(s),
+                self.expire(s),
+                self.check(s),
+                self.save(s),
+                self.rewind(s)
+            },
+        }
+    }
+
+    fn quiet(self) -> Bool {
+        (all s: Slot { self.side[s].part == None })
+        && match self.rec {
+            Some(r) => r.phase == RCommitted || r.phase == RAborted,
+            None => true,
+        }
+    }
+
+    fn all_or_nothing(self) -> Bool {
+        self.quiet()
+        ==> (
+            (exists s in self.missing { !self.side[s].applied })
+            || all s: Slot {
+                all t: Slot {
+                    self.side[s].applied == self.side[t].applied
+                }
+            }
+        )
+    }
+}
+
+// Two slots, three attempts (aborted, or sent again after a purge), one
+// slot rewound once at any point.
+model rewound {
+    ..fixed;
+    const MAX_ATTEMPT = 3;
+    const OLDER_PART = true;
+    const TOMBSTONE = true;
+    init = Rw::init;
+    next = Rw::next;
+    invariants = [Rw::all_or_nothing];
+}
+
+// Before the fix: attempt 1 is refused by one slot, while the other holds
+// its part at the restore point; attempt 2 commits both. The slot rewound
+// to that point holds attempt 1's part: the commit finds no part of
+// attempt 2 and takes it as done, and the in-doubt check is told to abort
+// it. The transaction stays in the other slot only.
+model rewound_older_part_aborted {
+    ..rewound;
+    const OLDER_PART = false;
+    expect = invariant(Rw::all_or_nothing);
+}
+
+// Before the fix: the transaction commits in both slots and its record is
+// purged; a slot rewound to when it held its part asks, is answered
+// "unknown", and aborts it.
+model rewound_forgotten_part_aborted {
+    ..rewound;
+    const TOMBSTONE = false;
+    expect = invariant(Rw::all_or_nothing);
+}
+
+// Before the fix: the transaction commits, one slot's copy is rewound to
+// when it held its part, and the record is purged. The client sends it
+// again; that attempt's prepare drops the rewound part and prepares its
+// own, and the attempt is given up: its abort drops the part, and the
+// writes stay in the other slot only.
+model rewound_resent_part_dropped {
+    ..rewound;
+    const ADOPT_PART = false;
+    expect = invariant(Rw::all_or_nothing);
 }

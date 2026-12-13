@@ -3,7 +3,7 @@
  */
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import { Strata, StrataError } from "../client/src/index";
+import { LIMITS, Strata, StrataError } from "../client/src/index";
 import { resetCluster } from "./cluster";
 import { callJson, unique, uniqueOnShard } from "./helpers";
 import { slotOf } from "../src/partition";
@@ -365,6 +365,33 @@ describe("client: more", () => {
     );
   });
 
+  it("splits a batch read whose body would pass the server's limit", async () => {
+    // 100 keys of control characters, six bytes each as JSON, made a body
+    // the server refuses (413) with only the key count checked (found in
+    // review).
+    const sent: number[] = [];
+    const db = client({
+      fetch: async (request) => {
+        if (new URL(request.url).pathname === "/batch/get") {
+          sent.push((await request.clone().arrayBuffer()).byteLength);
+        }
+        return worker(request);
+      },
+    });
+    const tag = `{${unique("client-bytes")}}`;
+    const keys = Array.from({ length: 100 }, (_, i) =>
+      `${tag}:${i}:`.padEnd(400, "\u0001"),
+    );
+    await db.kv.put(keys[99] as string, "last");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items).toHaveLength(100);
+    expect(batch.items[99]).toMatchObject({ value: "last" });
+    expect(sent.length).toBeGreaterThan(1);
+    for (const bytes of sent) {
+      expect(bytes).toBeLessThanOrEqual(LIMITS.batchBodyBytes);
+    }
+  });
+
   it("stops a batch read's other requests after one fails", async () => {
     let calls = 0;
     let aborted = 0;
@@ -415,6 +442,19 @@ describe("client: more", () => {
     await operator.ledger.transfer({ from: bank, to: from, amount: 10 });
     const sent = await tenant.ledger.transfer({ from, to, amount: 3 });
     expect(sent.transferId.startsWith(`${from}.`)).toBe(true);
+    // An account id too long for `<from>.<uuid>` keeps as much of itself
+    // as fits, which still starts with the prefix; a bare UUID, which it
+    // fell back to, was refused 403 (found in review).
+    const long = `tenant:${unique("long")}`.padEnd(128, "x");
+    await tenant.ledger.openAccount(long);
+    await operator.ledger.transfer({ from: bank, to: long, amount: 5 });
+    const fromLong = await tenant.ledger.transfer({
+      from: long,
+      to,
+      amount: 2,
+    });
+    expect(fromLong.transferId).toHaveLength(128);
+    expect(fromLong.transferId.startsWith(`${long.slice(0, 91)}.`)).toBe(true);
   });
 
   it("passes a signal through transactions and the ledger", async () => {

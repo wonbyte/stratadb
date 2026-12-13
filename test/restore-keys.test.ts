@@ -2,7 +2,8 @@
  * Restoring single keys from a restored copy into the live cluster.
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import type { RestoreKeysReport } from "../src/restore-keys";
+import { MAX_RESTORE_KEYS, type RestoreKeysReport } from "../src/restore-keys";
+import { MAX_KEY_BYTES } from "../src/validation";
 import { directory, resetCluster, shardStub } from "./cluster";
 import { call, callJson, uniqueOnShard } from "./helpers";
 
@@ -210,8 +211,28 @@ describe("restoring keys into the live cluster", () => {
       { from: "c", keys: [] },
       { from: "c", keys: ["k"], limit: 0 },
       { from: "c", prefix: "{a}:", dryRun: "yes" },
+      // prefix and after are checked as GET /kv checks them.
+      { from: "c", prefix: `{a}:${"x".repeat(MAX_KEY_BYTES)}` },
+      { from: "c", prefix: "{a}:", after: `{a}:${"x".repeat(MAX_KEY_BYTES)}` },
+      { from: "c", prefix: "{a}:", after: "{a}:/../b" },
+      { from: "c", prefix: "{a}:", after: 7 },
     ]) {
       expect((await restoreKeys(body)).status, JSON.stringify(body)).toBe(400);
     }
+  });
+
+  it("takes 100 keys of the longest length", async () => {
+    // The body was read with the default 4 KiB limit (found in review).
+    await copyOfNow("shard-1-rk-long");
+    const keys = Array.from({ length: MAX_RESTORE_KEYS }, (_, i) =>
+      `${i}:`.padEnd(MAX_KEY_BYTES, "k"),
+    );
+    const dry = await restoreKeys({
+      from: "shard-1-rk-long",
+      keys,
+      dryRun: true,
+    });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    expect(dry.body.results).toHaveLength(MAX_RESTORE_KEYS);
   });
 });

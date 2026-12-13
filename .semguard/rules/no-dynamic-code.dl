@@ -5,8 +5,10 @@
 % (or inside the application using the client) with all its bindings and
 % credentials (THREAT-MODEL.md, G5). workerd refuses most of them anyway; the rule keeps the
 % code from relying on that. Neither src/ nor client/src names `eval` or
-% calls `Function`, with or without `new`. CONTRIBUTING.md, "Security
-% rules".
+% `Function` at all: no call, with or without `new`, and no reference that
+% could reach one (`const F = Function`, `Reflect.construct(Function,
+% ...)`, `(0, eval)(...)`). `Function` as a type is not a value and is not
+% caught. CONTRIBUTING.md, "Security rules".
 
 checked(File) :- ts:file(File), matchesRegex(File, "^(src|client/src)/").
 
@@ -21,6 +23,12 @@ found(File, Line, "Function") :-
   checked(File).
 found(File, Line, "Function") :-
   ts:expr(_, _, call, "Function", File, Line),
+  checked(File).
+found(File, Line, "Function") :-
+  ts:expr(_, _, name, "Function", File, Line),
+  checked(File).
+found(File, Line, "Function") :-
+  ts:expr(_, _, member, "Function", File, Line),
   checked(File).
 
 found(File, Line, What)

@@ -9,9 +9,13 @@
 % methods on a request, or names a request's `body` at all (no
 % `body.getReader()`, no stream handed on); and every call of
 % `readBodyBytes` or `readBodyText` passes its limit. A request is a name
-% or member called `request` (`ctx.request`), or a name declared as a
-% `Request`. Responses and R2 objects the service wrote itself are not
-% requests. CONTRIBUTING.md, "Security rules".
+% or member called `request` (`ctx.request`), a name declared as a
+% `Request`, or such a request cast (`as`) or cloned (`.clone()`). A
+% method named through brackets (`request["json"]()`) is a method, and a
+% request indexed by a computed name (`request[method]`) or destructured
+% for its `body` (`const { body } = request`) is caught too. Responses
+% and R2 objects the service wrote itself are not requests.
+% CONTRIBUTING.md, "Security rules".
 
 request(E) :- ts:expr(E, _, name, request, _, _).
 request(E) :- ts:expr(E, _, member, request, _, _).
@@ -20,6 +24,12 @@ request(E) :-
   ts:names(E, B),
   ts:binding_type(B, T),
   ts:type_names(T, "Request").
+request(E) :- ts:expr(E, _, as, _, _, _), ts:operand(E, 0, X), request(X).
+request(E) :-
+  ts:expr(E, _, call, clone, _, _),
+  ts:operand(E, 0, M),
+  ts:operand(M, 0, X),
+  request(X).
 
 outside(File) :- ts:file(File), startsWith(File, "src/"), File != "src/http.ts".
 
@@ -36,6 +46,17 @@ found(File, Line, "body") :-
   outside(File),
   ts:operand(Member, 0, Target),
   request(Target).
+
+found(File, Line, "request[...]") :-
+  ts:expr(Member, _, member, "", File, Line),
+  outside(File),
+  ts:operand(Member, 0, Target),
+  request(Target).
+found(File, Line, "body") :-
+  ts:binding(B, _, _, body, File, Line),
+  outside(File),
+  ts:destructures(B, E),
+  request(E).
 
 % A body read with no limit.
 limited(Call) :- ts:argument(Call, 1, _).

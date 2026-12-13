@@ -38,7 +38,20 @@
 // is on both legs or on neither (`whole`), except where the copy was
 // restored to before it held anything of the transfer and the coordinator
 // then committed it: that leg is lost to the restore, and the runbook says
-// how to put it right.
+// how to put it right. Such a leg, once the coordinator recorded it as
+// lost, is never applied by an in-doubt check while the record is kept
+// (`lost_stays_lost`).
+//
+// After a rewind the client may also send a committed id again once its
+// record is purged: a new attempt, which adopts a hold the copy restored
+// (the adopted hold remembers the attempt it was made for), and which may
+// be given up. Its abort gives such a hold back to that attempt, and the
+// coordinator answers a hold of an attempt from before its record existed
+// (`known_since`) from the other leg's ledger, like a forgotten one. A
+// commit applies the same leg held by an earlier attempt (the restored
+// hold of an attempt the current one would have adopted). A prepare that
+// answers "applied" on one leg and "no" on the other is committed, its
+// lost leg recorded (APPLIED_COMMITS).
 //
 // Abstracted away: amounts (every transfer moves 1), the balance cap,
 // several transfer ids (holds are per account and id, and ids do not
@@ -71,6 +84,16 @@ const REWIND: Bool;
 // the current attempt's decision (resolve in coordinator.ts).
 const FORGOTTEN_LEDGER: Bool;
 const EARLIER_ATTEMPT: Bool;
+// The fixes for a committed id sent again after a purge (see the header):
+// an abort gives an adopted hold back (ADOPTED_RETURNED); resolve answers a
+// hold of an attempt from before the record from the ledger (KNOWN_SINCE);
+// commit takes the same leg held by an earlier attempt (OLDER_COMMIT); a
+// leg recorded lost is told to abort (LOST_ABORTS).
+const ADOPTED_RETURNED: Bool;
+const KNOWN_SINCE: Bool;
+const OLDER_COMMIT: Bool;
+const LOST_ABORTS: Bool;
+const APPLIED_COMMITS: Bool;
 
 type Attempt = 1..=MAX_ATTEMPT;
 
@@ -88,6 +111,10 @@ struct Rec {
     to: Account,
     attempt: Attempt,
     phase: Phase,
+    // The first attempt this record knew (begin keeps it across attempts).
+    known_since: Attempt,
+    // The accounts whose legs finish recorded as lost to a restore.
+    lost: Set<Account>,
 }
 
 // One account's side of an attempt.
@@ -103,6 +130,8 @@ struct Hold {
     amount: Int,
     // The attempt the shard stores with the hold (ignored without ATTEMPTS).
     attempt: Attempt,
+    // adopted_from: the attempt it was made for, once a newer one adopted it.
+    adopted: Option<Attempt>,
     // Not in the code: the attempts this very hold was answered "prepared"
     // for.
     promised: Set<Attempt>,
@@ -127,9 +156,11 @@ type Msg =
     | Commit(Leg)
     | Abort(Leg)
 
+// Acked(leg, committed, lost): lost when a commit found the leg neither
+// held nor applied (transfer_not_prepared).
 type Reply =
     | Voted(Leg, Vote)
-    | Acked(Leg, Bool)
+    | Acked(Leg, Bool, Bool)
 
 type Decision =
     | Commit
@@ -164,6 +195,10 @@ struct State {
     // of the decision it has for the current attempt.
     votes: Map<Account, Option<Vote>>,
     acks: Set<Account>,
+    lost_run: Set<Account>,
+    // Not in the code: whether an in-doubt check applied a leg its record
+    // says was lost.
+    lost_applied: Bool,
     // Not in the code: the attempts that decided to commit.
     decided: Set<Attempt>,
     // The restore point of each shard, if one was taken, and whether a
@@ -219,6 +254,8 @@ impl State {
             net: {},
             votes: {x -> None for x: Account},
             acks: {},
+            lost_run: {},
+            lost_applied: false,
             decided: {},
             saved: {x -> None for x: Account},
             rewound: false,
@@ -252,22 +289,24 @@ impl State {
     // begin: a new attempt, when there is no record or the last one aborted.
     action begin(self) -> State {
         require self.last < MAX_ATTEMPT;
-        // With a rewind, an id that committed is not sent again once its
-        // record is purged (a day later; see `rewound`).
-        require !(REWIND && self.decided.len() > 0 && self.rec == None);
         require match self.rec {
             None => true,
             Some(r) => r.phase == Aborted,
+        };
+        let known_since = match self.rec {
+            None => self.last + 1,
+            Some(r) => r.known_since,
         };
         let p = one_of(PARAMS);
         let (from, to) = p;
         let n = self.last + 1;
         Self {
             ..self,
-            rec: Some(Rec { from, to, attempt: n, phase: Preparing }),
+            rec: Some(Rec { from, to, attempt: n, phase: Preparing, known_since, lost: {} }),
             last: n,
             votes: {x -> None for x: Account},
             acks: {},
+            lost_run: {},
         }
     }
 
@@ -307,8 +346,15 @@ impl State {
     action decide(self) -> State {
         require let Some(r) = self.rec;
         require r.phase == Preparing;
-        if self.voted(r.from, No) || self.voted(r.to, No) {
+        let refused = self.voted(r.from, No) || self.voted(r.to, No);
+        let applied = self.voted(r.from, Applied) || self.voted(r.to, Applied);
+        if refused && !(APPLIED_COMMITS && applied) {
             self.set_phase(Aborting)
+        } else if refused {
+            Self {
+                ..self.set_phase(Committing),
+                decided: self.decided | {r.attempt},
+            }
         } else {
             require self.votes[r.from] != None && self.votes[r.to] != None;
             let phase = if self.voted(r.from, Applied) && self.voted(r.to, Applied) {
@@ -334,7 +380,10 @@ impl State {
         require let Some(r) = self.rec;
         require r.from in self.acks && r.to in self.acks;
         match r.phase {
-            Committing => self.set_phase(Committed),
+            Committing => Self {
+                ..self,
+                rec: Some(Rec { ..r, phase: Committed, lost: self.lost_run }),
+            },
             Aborting => self.set_phase(Aborted),
             Preparing => {
                 require false;
@@ -358,6 +407,7 @@ impl State {
             ..self,
             votes: {x -> None for x: Account},
             acks: {},
+            lost_run: {},
         }
     }
 
@@ -374,20 +424,24 @@ impl State {
     // attempt it answered about. With no record, the shard decides from
     // the other leg's ledger (decideForgotten), answering about the attempt
     // that made that entry.
+    fn forgotten(self, l: Leg) -> (Decision, Option<Attempt>) {
+        if FORGOTTEN_LEDGER {
+            match self.entry[l.cp] {
+                Some(e) => if e.cp == l.account && e.amount == -l.amount {
+                    (Commit, Some(e.by))
+                } else {
+                    (Abort, None)
+                },
+                None => (Abort, None),
+            }
+        } else {
+            (Abort, None)
+        }
+    }
+
     fn resolve(self, l: Leg) -> (Decision, Option<Attempt>) {
         match self.rec {
-            None => if FORGOTTEN_LEDGER {
-                match self.entry[l.cp] {
-                    Some(e) => if e.cp == l.account && e.amount == -l.amount {
-                        (Commit, Some(e.by))
-                    } else {
-                        (Abort, None)
-                    },
-                    None => (Abort, None),
-                }
-            } else {
-                (Abort, None)
-            },
+            None => self.forgotten(l),
             Some(r) => {
                 let legs = legs_of(r.from, r.to, r.attempt);
                 let known = exists k in legs {
@@ -401,12 +455,18 @@ impl State {
                 && exists k in legs {
                     k.account == l.account && same_leg(k.cp, k.amount, l)
                 };
-                if r.phase == Aborting || r.phase == Aborted || !(known || earlier) {
-                    (Abort, Some(r.attempt))
-                } else if r.phase == Preparing {
-                    (Pending, Some(r.attempt))
+                let aborted = r.phase == Aborting || r.phase == Aborted;
+                let lost = LOST_ABORTS && l.account in r.lost;
+                if (known || earlier) && !aborted && !lost {
+                    if r.phase == Preparing {
+                        (Pending, Some(r.attempt))
+                    } else {
+                        (Commit, Some(r.attempt))
+                    }
+                } else if KNOWN_SINCE && ATTEMPTS && !known && l.attempt < r.known_since {
+                    self.forgotten(l)
                 } else {
-                    (Commit, Some(r.attempt))
+                    (Abort, Some(r.attempt))
                 }
             },
         }
@@ -473,12 +533,13 @@ impl State {
                         }
                     }
                 },
-                Acked(l, committed) => {
+                Acked(l, committed, lost) => {
                     let phase = if committed { Committing } else { Aborting };
                     if r.attempt == l.attempt && r.phase == phase {
                         Self {
                             ..self,
                             acks: self.acks | {l.account},
+                            lost_run: if lost { self.lost_run | {l.account} } else { self.lost_run },
                         }
                     } else {
                         self
@@ -508,10 +569,17 @@ impl State {
                         }
                     } else {
                         // Adopted by a newer attempt (with ATTEMPTS).
-                        let attempt = if ATTEMPTS { l.attempt } else { h.attempt };
+                        let adopting = ATTEMPTS && l.attempt > h.attempt;
+                        let attempt = if adopting { l.attempt } else { h.attempt };
+                        let adopted = if adopting && h.adopted == None {
+                            Some(h.attempt)
+                        } else {
+                            h.adopted
+                        };
                         let h2 = Hold {
                             ..h,
                             attempt,
+                            adopted,
                             promised: h.promised | {l.attempt},
                         };
                         Self {
@@ -529,6 +597,7 @@ impl State {
                             cp: l.cp,
                             amount: l.amount,
                             attempt: l.attempt,
+                            adopted: None,
                             promised: {l.attempt},
                         };
                         Self {
@@ -542,11 +611,12 @@ impl State {
     }
 
     // commitLeg: Some(state) when it succeeds, None when it throws
-    // (transfer_not_prepared).
+    // (transfer_not_prepared). With OLDER_COMMIT it also takes the same leg
+    // held by an earlier attempt (canCommit).
     fn commit_leg(self, l: Leg, by: Attempt) -> Option<State> {
         let x = l.account;
         match self.hold[x] {
-            Some(h) => if is_hold_for(h, l) {
+            Some(h) => if is_hold_for(h, l) || (OLDER_COMMIT && ATTEMPTS && same_leg(h.cp, h.amount, l) && h.attempt < l.attempt) {
                 let e = Entry { cp: h.cp, amount: h.amount, by, promised: by in h.promised };
                 Some(Self {
                     ..self,
@@ -564,14 +634,29 @@ impl State {
         }
     }
 
-    // abortLeg.
+    // abortLeg. With ADOPTED_RETURNED, a hold this attempt adopted goes
+    // back to the attempt it was made for (an in-doubt check may ask about
+    // it at any time) instead of being dropped.
     fn abort_leg(self, l: Leg) -> State {
         let x = l.account;
         match self.hold[x] {
             Some(h) => if is_hold_for(h, l) {
-                Self {
-                    ..self,
-                    hold: self.hold.update(x, None),
+                match h.adopted {
+                    Some(o) => if ADOPTED_RETURNED {
+                        Self {
+                            ..self,
+                            hold: self.hold.update(x, Some(Hold { ..h, attempt: o, adopted: None })),
+                        }
+                    } else {
+                        Self {
+                            ..self,
+                            hold: self.hold.update(x, None),
+                        }
+                    },
+                    None => Self {
+                        ..self,
+                        hold: self.hold.update(x, None),
+                    },
                 }
             } else {
                 self
@@ -585,13 +670,13 @@ impl State {
         match m {
             Prepare(l) => self.prepare_leg(l),
             Commit(l) => match self.commit_leg(l, l.attempt) {
-                Some(t) => t.reply(Acked(l, true)),
+                Some(t) => t.reply(Acked(l, true, false)),
                 // transfer_not_prepared: after a rewind the coordinator
                 // records the leg as lost and finishes (finish in
                 // coordinator.ts). Unreachable otherwise.
-                None => if self.rewound { self.reply(Acked(l, true)) } else { self },
+                None => if self.rewound { self.reply(Acked(l, true, true)) } else { self },
             },
-            Abort(l) => self.abort_leg(l).reply(Acked(l, false)),
+            Abort(l) => self.abort_leg(l).reply(Acked(l, false, false)),
         }
     }
 
@@ -650,8 +735,15 @@ impl State {
                     Some(n) => n,
                     None => l.attempt
                 };
+                let lost = match self.rec {
+                    Some(r) => x in r.lost,
+                    None => false,
+                };
                 match s.commit_leg(l, by) {
-                    Some(t) => t,
+                    Some(t) => Self {
+                        ..t,
+                        lost_applied: t.lost_applied || lost,
+                    },
                     None => s,
                 }
             },
@@ -758,6 +850,12 @@ impl State {
         )
     }
 
+    // A leg the record says was lost is not applied by an in-doubt check
+    // while the record is kept.
+    fn lost_stays_lost(self) -> Bool {
+        !self.lost_applied
+    }
+
     // Every entry comes from an attempt that decided to commit.
     fn decided_only(self) -> Bool {
         all x: Account {
@@ -792,6 +890,11 @@ model fixed {
     const REWIND = false;
     const FORGOTTEN_LEDGER = true;
     const EARLIER_ATTEMPT = true;
+    const ADOPTED_RETURNED = true;
+    const KNOWN_SINCE = true;
+    const OLDER_COMMIT = true;
+    const LOST_ABORTS = true;
+    const APPLIED_COMMITS = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -854,14 +957,9 @@ model no_attempts_commits_stale_hold {
 // a later attempt's decision (or, forgotten, by the attempt of the other
 // leg's entry), so the legs' entries may name two attempts of the one
 // transfer, and that hold was promised to the later attempt only on the
-// shard as it was before the rewind.
-//
-// Left out (begin): the client sending a committed id again after the
-// coordinator purged its record. A new attempt then adopts the copy's
-// restored hold, and if that attempt is given up its abort drops the hold
-// of a transfer that committed: the deep audit lists it as unpaired.
-// That needs a promotion, a retry more than a day after the commit, and
-// the retry given up, at once.
+// shard as it was before the rewind. The id may be sent again after its
+// record is purged, also once it committed, and that attempt may be given
+// up.
 model rewound {
     ..fixed;
     const REWIND = true;
@@ -870,6 +968,7 @@ model rewound {
         State::whole,
         State::decided_only,
         State::never_overdrawn,
+        State::lost_stays_lost,
     ];
 }
 
@@ -891,4 +990,40 @@ model rewound_earlier_attempt_aborted {
     const EARLIER_ATTEMPT = false;
     invariants = [State::whole];
     expect = invariant(State::whole);
+}
+
+// Before the fix: attempt 1 commits, the payer's shard is rewound to when
+// it held attempt 1's debit, and the record is purged. The client sends
+// the id again: attempt 2 adopts the restored hold, is given up, and its
+// abort drops the hold. The payee keeps the credit: money created.
+model rewound_resent_adopted_hold_dropped {
+    ..rewound;
+    const ADOPTED_RETURNED = false;
+    invariants = [State::whole];
+    expect = invariant(State::whole);
+}
+
+// The abort gives the hold back to attempt 1, but the coordinator, which
+// knows attempt 2 aborted, tells the in-doubt check about attempt 1 to
+// abort instead of deciding it from the payee's ledger.
+model rewound_resent_earlier_attempt_aborted {
+    ..rewound;
+    const KNOWN_SINCE = false;
+    invariants = [State::whole];
+    expect = invariant(State::whole);
+}
+
+// Before the fix: the payer's shard is rewound to when it held attempt 1's
+// debit while attempt 2 of the same transfer commits. The commit finds no
+// hold of attempt 2 and records the leg as lost, yet the in-doubt check is
+// told to commit attempt 1's hold: the leg recorded lost is applied (and
+// the runbook's compensating advice would move the money twice). With
+// LOST_ABORTS alone, that hold would be dropped instead, leaving the
+// transfer on one leg: the commit must take it (OLDER_COMMIT).
+model rewound_lost_leg_applied {
+    ..rewound;
+    const OLDER_COMMIT = false;
+    const LOST_ABORTS = false;
+    invariants = [State::lost_stays_lost];
+    expect = invariant(State::lost_stays_lost);
 }

@@ -6,9 +6,17 @@
 // the account prefixes (caught); postTransfer checks both before
 // moveMoney reaches a shard (allowed). The examples without any check are
 // caught by both rules.
+// And for transfer-id-scoped: transferChecked checks the transfer id
+// before its one-shard transfer (allowed); transferUnchecked does not
+// (caught).
 
-import { callOwner } from "./router";
-import { requireAccounts, requireKeys, requireLedger } from "./scope";
+import { callOwner, callSharedOwner } from "./router";
+import {
+  requireAccounts,
+  requireKeys,
+  requireLedger,
+  requireTransferId,
+} from "./scope";
 
 declare function dispatch(ctx: object, h: object): Response;
 declare function validateId(id: string): void;
@@ -63,4 +71,45 @@ export function handleBadStub(ctx: object, name: string) {
 declare const directory: { rebalance(n: number): Promise<void> };
 export async function badOperatorCall() {
   return directory.rebalance(4);
+}
+async function transferChecked(ctx: object) {
+  requireLedger(ctx, "write");
+  requireAccounts(ctx, ["from"]);
+  requireTransferId(ctx, "from.1");
+  return callSharedOwner(ctx, ["from", "to"], (shard) =>
+    shard.transfer("from.1"),
+  );
+}
+async function transferUnchecked(ctx: object) {
+  requireLedger(ctx, "write");
+  requireAccounts(ctx, ["from"]);
+  return callSharedOwner(ctx, ["from", "to"], (shard) =>
+    shard.transfer("other.1"),
+  );
+}
+export function handleTransfers(ctx: object, which: string) {
+  validateId(which);
+  return dispatch(ctx, {
+    POST: which === "checked" ? transferChecked : transferUnchecked,
+  });
+}
+
+// Examples for .semguard/rules/server-timing-api-token-only.dl: a
+// function named bad... is caught, one named good... is not.
+declare const DEFAULT_CLIENT: string;
+const SERVER_TIMING_HEADER = "server-timing";
+export function goodTiming(client: string) {
+  return client === DEFAULT_CLIENT ? { [SERVER_TIMING_HEADER]: "x" } : {};
+}
+export function goodTimingIf(client: string, headers: Headers) {
+  if (client === DEFAULT_CLIENT) {
+    headers.set("Server-Timing", "x");
+  }
+}
+export function badTiming(client: string, headers: Headers) {
+  headers.set(SERVER_TIMING_HEADER, "x");
+  if (client !== DEFAULT_CLIENT) {
+    headers.set("server-timing", "x");
+  }
+  return client === DEFAULT_CLIENT ? {} : { [SERVER_TIMING_HEADER]: "x" };
 }

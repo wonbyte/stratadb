@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Security, behaviour change: a key-value or transaction
+  `Idempotency-Key` that starts with `@` answers 400 `invalid_request`,
+  as one starting with `auto:` already did. `@<client>:<key>` is how a
+  key-scoped client's keys are stored (below), so `API_TOKEN` or an
+  unscoped client sending `@shop:order-1` would have met client `shop`'s
+  record of `order-1`. Anyone who sends such keys today must change
+  them; transfer ids (`POST /ledger/transfers`) are unaffected.
+
 - Security: idempotency keys and transfer ids are no longer one namespace
   for every client. A client whose scope has `accounts` must use transfer
   ids under one of its account prefixes (403 otherwise); account prefixes
@@ -32,9 +40,27 @@ changes.
   Content-Length: a client that declared 25 MiB and trickled bytes held
   25 MiB per request. A short body no longer pins a larger buffer.
 
+- Docs: transfer ids are remembered per account, but reusing one for two
+  other accounts may be refused by the first transfer's coordinator or
+  applied, depending on where the accounts live; the API reference, the
+  README and the runbook now all say to treat them as one namespace.
+  `wrangler.jsonc` says what `RATE_LIMITER` counts: per client for an
+  authenticated request, per address for a failed one.
+
+- `POST /admin/restore-keys` checks `prefix` and `after` as `GET /kv`
+  does (400 for a prefix longer than a key, or an `after` that is not a
+  valid key; an empty or null `after` is the start), and reads a body
+  large enough for 100 keys of the longest length: the default 4 KiB
+  limit refused 100 keys of more than about 40 bytes.
+
 - `GET /kv?prefix=` answers 400 for a prefix longer than a key, or an
   `after` cursor that is not a valid key; both went to the shard
   unchecked.
+
+- Fix: `POST /admin/clients` read its body with the 4 KiB limit of other
+  JSON bodies, so a valid scope with long key prefixes answered 413. It
+  now reads up to 77,410 bytes, the largest valid scope's JSON with
+  every string escaped at its longest.
 
 - Fix: `POST /admin/clients` with a long but valid scope answered 500
   (KV metadata holds at most 1024 bytes). Such a scope is now kept in the
@@ -42,9 +68,33 @@ changes.
 
 - Fix: two creations of one client name at once could both answer 201,
   the first handing out a token that no longer worked. The record is read
-  back after it is written, and the loser answers `409 client_exists`
-  (two creations in different locations within KV's propagation delay
-  still can both succeed; `docs/api.md`).
+  back after it is written, and the loser usually answers `409
+client_exists`. Not always: two creations, even from one location, can
+  still both succeed when neither write lands between the other's write
+  and its read-back; list the clients after creating one (`docs/api.md`,
+  "Operations").
+
+- Development only: new semguard rules `idempotency-keys-client-scoped`
+  (the key-value and transaction routes store an `Idempotency-Key` only
+  through `storedIdempotencyKey`), `transfer-id-scoped`
+  (`requireTransferId` before any transfer reaches a shard or
+  coordinator), `keys-compared-in-sqlite-order` (no `<` on keys, cursors
+  or prefixes outside `compareKeys`) and `server-timing-api-token-only`
+  (the transfer `Server-Timing` header only for `API_TOKEN`).
+
+- Development only: semguard rules closed against ways around them
+  found in review, each now a caught fixture example:
+  `secrets-only-in-secretFor` (destructuring, `env[name]`),
+  `no-outbound-requests` (any reference to `fetch`), `no-cors-headers`
+  (templates, `+`), `no-dynamic-code` (any reference to `Function`,
+  indirect `eval`), `no-logged-secrets` (local names set to a path, key
+  or object holding one; header names in constants),
+  `bounded-body-reads` (`clone()`, brackets, a destructured `body`),
+  `validated-query-params` (a destructured `searchParams`,
+  `URLSearchParams`, `getAll`, the parameters handed whole to a call;
+  checkers by name, not any `validate*`) and
+  `idempotency-header-validated` (the header name in another constant,
+  a request's headers handed whole to a call).
 
 - Development only: new semguard rules `ledger-account-scope`,
   `error-codes-complete`, `no-await-in-transactionSync`,
@@ -85,6 +135,56 @@ changes.
   left the transfer on the other leg only, creating money. On a shard
   that was never rewound such a hold is adopted by the next attempt's
   prepare, so nothing changes there.
+
+- Fix: a committed transfer sent again after its coordinator purged the
+  record could end on one leg only. On a promoted copy still holding the
+  first attempt's leg, the new attempt adopted that hold; if the new
+  attempt was given up (the other shard unreachable), its abort dropped
+  the hold although the other leg's money had moved. A hold now remembers
+  the attempt it was made for when adopted (shard migration 20), an abort
+  of the adopting attempt gives it back to that attempt, due for an
+  in-doubt check, and the coordinator answers `unknown` for an attempt
+  from before its record existed (coordinator migration 5 records the
+  first attempt a record knew), so the shard settles it from the other
+  leg's ledger.
+
+- Fix: a commit that reached a promoted copy holding an earlier attempt's
+  hold of the same leg recorded the leg as lost to a restore
+  (`transfer_not_prepared`), though the in-doubt check later committed
+  the hold anyway. The commit now applies such a hold as it would have
+  been adopted. A leg the coordinator did record as lost is never applied
+  later: an in-doubt hold of it (a late prepare) is told to abort. And a
+  transfer sent again whose one leg answers "already applied" while the
+  other refuses is committed, recording the lost leg, instead of aborted
+  with the refusal. The runbook says to put a lost leg right by sending
+  the same transfer again once its coordinator forgot it, not with a
+  reversing transfer under a new id.
+
+- Fix: a promoted copy holding a prepared part of a multi-slot
+  transaction aborted it when the part was of an earlier attempt of the
+  same transaction that then committed, or when the coordinator had
+  purged the committed transaction's record (a day after it finished):
+  the transaction stayed applied in the other slots only. The coordinator
+  now gives an earlier attempt's part with the same fingerprint the
+  current decision (and its commit applies such a part instead of
+  recording it gone), and remembers each committed transaction's id,
+  attempt, fingerprint and slots for a month after its purge
+  (coordinator migration 6), answering a part of it `commit`. A
+  transaction sent again adopts such a part when it prepares instead of
+  replacing it, and an abort of that attempt gives the part back to the
+  attempt it was prepared for (shard migration 21), as for a transfer's
+  hold.
+
+- Fix: a cluster promotion one of whose copies took over while the
+  Directory was abandoning it (a takeover already in flight) carried on,
+  but the other copies had recorded it as ended and refused to take over
+  for good: their slots answered 503 until an operator intervened. The
+  Directory now has those copies forget it again
+  (`Shard.reopenPromotion`) before carrying on. A promotion step that
+  reaches a shard still running code without the step's method (a
+  rolling deploy) is logged as
+  `promotion waits for shards not yet upgraded`; the runbook says not to
+  deploy or roll back while a promotion is in progress.
 
 - Keys are compared in SQLite's order (UTF-8 bytes) wherever the Worker
   or a shard compares them in JavaScript. A paged `/admin/restore-keys`
@@ -423,9 +523,15 @@ structured logs, tracing and metrics. See the git history for details.
   100th, and one slot's keys could be read at two); a slot with more than
   100 keys reports its earliest snapshot. After one request fails, the
   others are cancelled and no more are sent; that first error is thrown.
-- `ledger.transfer` without an `id` uses `<from>.<uuid>` (a bare UUID
-  when `from` is too long), which a token with account prefixes may use;
-  a bare UUID would be refused.
+- `ledger.transfer` without an `id` uses `<from>.<uuid>`, which a token
+  with account prefixes may use; a bare UUID would be refused. A `from`
+  longer than 91 characters is cut to its first 91, so the id still fits
+  128 characters and still starts with the account's prefix.
+
+- `kv.getMany` also splits by the size of a batch request's body
+  (`LIMITS.batchBodyBytes`, 128 KiB), not only by its 100 keys: keys that
+  JSON escapes (control characters take six bytes each) could make one
+  request the server refuses with 413.
 
 - `outcomeUnknown` no longer misreports writes that may have been
   applied: it is true for `transfer_in_progress`, `overloaded`,

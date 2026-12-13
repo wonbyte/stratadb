@@ -54,3 +54,18 @@ export function secretFor(scope: "api" | "admin") {
     ? { value: secrets.ADMIN_TOKEN, next: secrets.ADMIN_TOKEN_NEXT }
     : { value: secrets.API_TOKEN, next: secrets.API_TOKEN_NEXT };
 }
+
+// Ways around a member read, caught: destructuring, a literal index and a
+// computed one.
+declare const environment: Record<string, string>;
+export function badDestructured(env: Record<string, string>) {
+  const { ADMIN_TOKEN } = env;
+  return ADMIN_TOKEN;
+}
+export function badIndexed(env: Record<string, string>, name: string) {
+  return [env["API_TOKEN_NEXT"], env[name]];
+}
+// Allowed: other names, and indexing what is not the environment.
+export function goodIndexed(env: { SHARD: string }, name: string) {
+  return [env.SHARD, environment[name]];
+}

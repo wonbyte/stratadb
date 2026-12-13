@@ -3,11 +3,17 @@
 % A query string is the caller's: `?prefix=`, `?after=`, `?snapshot=`,
 % `?limit=` reach a shard's SQL, and an operator's `?suffix=` names
 % Durable Objects. Each value read from a URL's `searchParams` (directly,
-% or through a name bound to them: `const params = ctx.url.searchParams`)
+% or through a name bound to them: `const params = ctx.url.searchParams`,
+% `const { searchParams } = ctx.url`, or a `new URLSearchParams(...)`)
 % is, where it is read, compared (`=== "true"`) or handed straight to a
-% checker (`validate*`, `optional*`, `integerParam`, a regular
-% expression's `test`), or bound to a name that goes to such a checker
-% before it goes to any other call. So no unbounded or malformed value
+% checker (one of the validators of src/validation.ts and
+% src/cluster-restore.ts, `optionalInteger`, `integerParam`, a regular
+% expression's `test`: by name, so a made-up `validateAnything` is not
+% one), or bound to a name that goes to such a checker before it goes to
+% any other call. The parameters themselves are only read one at a time
+% with `get` (or tested with `has`): never handed whole to a call
+% (`Object.fromEntries(searchParams)`), iterated or read with `getAll`,
+% which would pass values no checker saw. So no unbounded or malformed value
 % reaches a shard or a Durable Object's name (THREAT-MODEL.md, I23), as
 % validated-path-params holds for path values. CONTRIBUTING.md,
 % "Security rules".
@@ -20,6 +26,26 @@ query_params(E) :-
   ts:names(E, B),
   ts:binding_init(B, I),
   query_params(I).
+query_params(E) :-
+  ts:expr(E, _, name, _, File, _),
+  startsWith(File, "src/"),
+  ts:names(E, B),
+  ts:destructures(B, _),
+  ts:binding(B, _, _, searchParams, _, _).
+query_params(E) :-
+  ts:expr(E, _, new, "URLSearchParams", File, _),
+  startsWith(File, "src/").
+
+% Read one at a time, or bound to a name whose uses are checked in turn.
+one_at_a_time(P) :-
+  ts:operand(M, 0, P),
+  ts:expr(M, _, member, N, _, _),
+  matchesRegex(N, "^(get|has)$").
+one_at_a_time(P) :- ts:binding_init(_, P).
+found(File, Line, "searchParams") :-
+  query_params(P),
+  ts:expr(P, _, _, _, File, Line),
+  !one_at_a_time(P).
 
 query_get(G, File, Line) :-
   ts:expr(G, _, call, get, File, Line),
@@ -31,7 +57,7 @@ query_get(G, File, Line) :-
 
 checker(N) :-
   ts:expr(_, _, call, N, _, _),
-  matchesRegex(N, "^(validate\w*|optional[A-Z]\w*|integerParam|test)$").
+  matchesRegex(N, "^(validate(Key|Prefix|Id|Amount|Suffix)|optionalInteger|integerParam|test)$").
 
 comparison("==="). comparison("!=="). comparison("=="). comparison("!=").
 compared(G) :-

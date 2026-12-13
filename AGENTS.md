@@ -139,6 +139,13 @@ And in the code:
   never repeats even after the coordinator purged the record and lost
   the counter; it only has to be new, and the `+ 1` keeps it increasing
   (semguard `clock-orders-nothing`, which marks it).
+- Keys, prefixes and cursors are ordered with `compareKeys`
+  (`src/kv.ts`), as SQLite orders them, never with `<` on strings, which
+  orders UTF-16 code units (semguard `keys-compared-in-sqlite-order`).
+- A key-value or transaction `Idempotency-Key` reaches a shard only
+  through `storedIdempotencyKey` (`src/scope.ts`), which gives key-scoped
+  clients keys of their own; clients may not send keys starting with
+  `auto:` or `@` (semguard `idempotency-keys-client-scoped`).
 - Schema and RPC changes are expand-then-contract: a rollback runs the old
   code against the new data.
 - No runtime dependencies (`package.json` has only `devDependencies`).

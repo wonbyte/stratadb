@@ -229,6 +229,12 @@ last check.
   against the new schema and the new code against the old, because a
   rollback (and the moment of a deploy) mixes versions. Never edit a
   migration that has been deployed; add a new one.
+- **Never deploy or roll back while a promotion is in progress**
+  (`GET /admin/shard-map` shows one under `promotion`). A deploy mixes
+  versions for a moment, and a promotion step that reaches a shard still
+  on the other version can find the method it needs missing: the
+  Directory logs `promotion waits for shards not yet upgraded` and retries
+  until every shard runs the new code, while the source's slots answer 503. Let the promotion finish (or be abandoned) first.
 - **Rolling back code** that did not change `exports`: revert the change
   on `main` and deploy the revert by hand, or `npx wrangler rollback`. Data written by the newer code stays; that is what
   expand-then-contract is for.
@@ -275,7 +281,10 @@ token belongs to (`client` in the `request` line, `blob8` in the dataset;
 `default` is `API_TOKEN`). A revoked token can keep working for up to about
 two minutes while Workers' cached copies expire. To rotate a client's
 token, create a second client (say `myapp-2`), move the application to it,
-then delete the first.
+then delete the first. Two creations of one name at once usually answer
+one token and one `409 client_exists`, but can both answer 201, leaving
+only the later token working: list the clients after creating one and
+check its `createdAt`.
 
 ## Runtime switches
 
@@ -391,8 +400,9 @@ reachable.
 
 Transfer ids are unique per account, not globally. Reusing an id for a
 transfer between other accounts is accepted on one shard; across shards the
-coordinator for that id refuses it as a conflict. Clients should simply use
-a fresh id per transfer.
+coordinator for that id refuses it as a conflict (while it keeps the first
+transfer's record, 24 hours). Clients should treat transfer ids as one
+namespace and use a fresh id per transfer.
 
 **The audit reports `unpairedTransfers`.** If `pendingHolds` is also
 non-zero, a transfer is between its two commits: run the audit again in a
@@ -564,16 +574,29 @@ What to know before promoting:
 - **Cross-shard transfers can be left half done.** A transfer whose leg on
   the source came after the restore point still has its other leg on
   another shard. The deep audit lists such transfers (`unpairedTransfers`,
-  and `balanceSum` is off by their amounts). Put them right with
-  compensating transfers. Transfers that were prepared before the restore
+  and `balanceSum` is off by their amounts). Put one right by sending the
+  same transfer again (same id, accounts and amount) once its coordinator
+  has forgotten it (more than a day after it finished; before that the
+  resend is answered as a replay and does nothing): the applied leg answers "already applied", the missing
+  leg is prepared and committed, exactly once. Do not reverse the applied
+  leg with a transfer under a new id: a later resend of the original id
+  by its client would then apply the missing leg as well, moving the
+  money twice. Transfers that were prepared before the restore
   point and decided after it are settled by the copy itself: it asks their
   coordinator, or, once the coordinator has forgotten the transfer (a day
   after it finished), looks for the other leg in its account's ledger and
   commits only if that leg committed. A hold on the copy from an earlier,
   aborted attempt of a transfer whose id was then sent again with the same
-  parameters takes the decision of the attempt that followed. A transfer decided after the restore
-  point whose leg on the source was prepared after it too is committed
-  without that leg; it shows in `unpairedTransfers`.
+  parameters takes the decision of the attempt that followed, and the
+  coordinator commits it as that attempt's leg. A transfer sent again
+  after its coordinator forgot it adopts such a hold; if that attempt is
+  aborted (given up while the other shard is unreachable), the hold goes
+  back to the earlier attempt and is settled from the other leg's ledger.
+  A transfer decided after the restore point whose leg on the source was
+  prepared after it too is committed without that leg (logged as
+  `transfer committed with a leg lost to a restore`, the record's
+  `failure` is `transfer_not_prepared`); it shows in `unpairedTransfers`,
+  and that leg is never applied later by the in-doubt check.
 - Promotion is refused while slots are being moved, and a rebalance is
   refused while a promotion runs. It is also refused when a slot the
   source owns now moved onto it after the restore point: the copy has no
@@ -593,7 +616,11 @@ What to know before promoting:
   abandoned (409 `promotion_refused`) and the source serves its slots
   again. For a cluster promotion every copy is checked before the first
   takes over; a copy lost after that leaves the promotion waiting (logged
-  as `promotion stuck`) until that copy is restored again as planned.
+  as `promotion stuck`) until that copy is restored again as planned. The
+  same goes for a copy that took over while the Directory was abandoning
+  the promotion (logged as `promotion not abandoned: a copy took over
+meanwhile`): the promotion carries on, and the other copies take over
+  as well once the missing one is restored as planned.
 
 ### Putting back a few keys
 
@@ -629,7 +656,10 @@ prefix, live keys in the same range that the copy lacks are deleted
 too, so the tag ends up exactly as the copy has it. A key whose slot the
 copy does not hold is skipped and listed as such: restore the shard that
 owned it at that time. A large value older than the grace period (32
-days) has no bytes left and is skipped too.
+days) has no bytes left and is skipped too. A `prefix` and an `after`
+are checked as `GET /kv` checks them (no longer than a key; `after` a
+valid key or empty), and the body may carry 100 keys of the longest
+length.
 
 ### Restoring the whole cluster to one point in time
 
@@ -853,3 +883,10 @@ the README, not the tour.
 - A batch read or listing is one snapshot per slot, not one snapshot of
   the whole cluster (it never shows part of a multi-slot transaction
   without the rest, though).
+- A promoted copy holding a prepared part of a multi-slot transaction
+  that committed elsewhere commits it when it asks the coordinator, for
+  as long as the coordinator remembers the transaction (a month after its
+  record is purged, as long as backups are kept); a copy restored to a
+  point older than that aborts it. The deep audit does not see key-value
+  data; compare the copy's keys with the source's backup after a
+  promotion.

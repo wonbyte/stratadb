@@ -26,9 +26,12 @@
   // CONFIG: runtime settings an operator can change without a deploy.
   // BACKUPS (R2): change log segments and snapshots of every shard.
   // METRICS (Analytics Engine): one data point per request and transfer.
-  // RATE_LIMITER: requests per client address; the limit is set here and
-  // changes with a deploy. A namespace_id must be unique in the account,
-  // or two Workers share one counter.
+  // RATE_LIMITER: requests from the internet, per client for an
+  // authenticated request (the client its token names, "default" for
+  // API_TOKEN) and per client address for one that failed authentication
+  // (src/rate-limit.ts). The limit is set here and changes with a deploy.
+  // A namespace_id must be unique in the account, or two Workers share
+  // one counter.
   // No KV `id`: Wrangler creates each namespace on the first deploy
   // (automatic provisioning) and finds it again through the deployed
   // Worker. To bind namespaces you created yourself, add

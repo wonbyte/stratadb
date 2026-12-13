@@ -32,3 +32,20 @@ export function goodException(path: string) {
   // semguard: -no-logged-secrets -- an operator's path, as src/index.ts logs it
   log("info", "admin request", { path });
 }
+export function badCarried(url: URL, request: Request, key: string) {
+  const where = url.pathname;
+  log("info", "read", { where });
+  const data = { key };
+  log("info", "read", data);
+  const header = "authorization";
+  log("warn", "auth", { sent: request.headers.get(header) });
+  const message = `read ${key}`;
+  log("info", message);
+  log("info", `read ${key}`);
+}
+export function goodCarried(url: URL, key: string) {
+  const ctx = { url, requestId: "r" };
+  log("info", "read", { requestId: ctx.requestId });
+  const found = key.length > 0;
+  log("info", "read", { found });
+}

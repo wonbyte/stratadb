@@ -105,7 +105,7 @@ await db.transactions.commit({
 await db.ledger.openAccount("bank", "system");
 await db.ledger.openAccount("alice");
 // Pass your own id (an order id, say): a retry from anywhere then moves the money once.
-// Without one the id is `<from>.<uuid>`. A token with account prefixes must
+// Without one the id is `<from>.<uuid>` (`from` cut to 91 characters). A token with account prefixes must
 // use ids under them (`shop:order-1001` for a token limited to `shop:`).
 await db.ledger.transfer({
   from: "bank",
@@ -244,7 +244,9 @@ When a write times out or stratadb is briefly unavailable, the client
 retries for you. If that runs out, the error's `outcomeUnknown` is true:
 the write may have happened. Sending it again with the same
 `idempotencyKey` (within 24 hours) is always safe: stratadb applies it
-once and answers a repeat with the first write's result (`replayed: true`):
+once and answers a repeat with the first write's result (`replayed: true`).
+A key-value or transaction `idempotencyKey` must not start with `auto:` or
+`@` (both reserved: 400 `invalid_request`):
 
 ```ts
 import { type Strata, StrataError } from "@wonbyte/stratadb-client";

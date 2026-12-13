@@ -27,7 +27,12 @@
  */
 
 import { DomainError } from "./errors";
-import { MAX_ID_BYTES } from "./validation";
+import {
+  MAX_ID_BYTES,
+  MAX_KEY_BYTES,
+  maxJsonArray,
+  maxJsonString,
+} from "./validation";
 
 /** Allowed client names: the same shape as caller names (see http.ts). */
 export const CLIENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -89,6 +94,19 @@ export const UNSCOPED_CLIENT: ClientScope = {
 
 /** Most key prefixes, or account id prefixes, one client may be given. */
 export const MAX_SCOPE_PREFIXES = 20;
+
+/**
+ * The largest body POST /admin/clients reads: `{ "name", "scope" }` with
+ * the longest name and scope validateScope accepts, every string at its
+ * longest JSON, plus room for the field names and punctuation. A body
+ * with whitespace on top may pass it (413).
+ */
+export const MAX_CREATE_CLIENT_BODY_BYTES =
+  256 +
+  maxJsonString(32) +
+  maxJsonArray(MAX_SCOPE_PREFIXES, MAX_KEY_BYTES) +
+  maxJsonString("system".length) +
+  maxJsonArray(MAX_SCOPE_PREFIXES, MAX_ID_BYTES);
 
 /** A stored scope as it is enforced: what an older record lacks is "all". */
 function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {
@@ -275,9 +293,12 @@ function metadataOf(createdAt: number, scope: ClientScope): ClientMetadata {
  * record is read back after it is written: one whose hash is not this
  * token's means another creation won, and this one answers
  * `client_exists` instead of handing out a token that no longer works.
- * KV is eventually consistent across locations, so two creations far
- * apart within moments can still both succeed, the later write replacing
- * the earlier token; listing the clients afterwards shows one record.
+ * That catches only a write that lands between this one's write and its
+ * read-back: two creations whose writes both precede both reads (even in
+ * one location; more often across locations, KV being eventually
+ * consistent) both succeed, the later write replacing the earlier token.
+ * So this usually, not always, answers one token; listing the clients
+ * afterwards shows the record that stands (docs/api.md).
  * @throws DomainError `client_exists` when the name is taken.
  */
 export async function createClient(
@@ -371,7 +392,7 @@ function validateScope(raw: unknown): ClientScope {
         (prefix) =>
           typeof prefix === "string" &&
           prefix.length > 0 &&
-          encoder.encode(prefix).byteLength <= 512,
+          encoder.encode(prefix).byteLength <= MAX_KEY_BYTES,
       ))
   ) {
     throw new DomainError(

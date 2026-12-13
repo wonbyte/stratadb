@@ -67,9 +67,9 @@ A client can be limited with a **scope**:
   whether the account exists (404 `account_not_found` otherwise). The
   client's transfer ids (its `Idempotency-Key`s on `POST
 /ledger/transfers`) must start with one of them too (403 otherwise):
-  transfer ids are one namespace for the deployment, and this keeps one
-  tenant from taking an id another will use, or learning that it was
-  used.
+  transfer ids are best treated as one namespace for the deployment (see
+  [Ledger](#ledger)), and this keeps one tenant from taking an id another
+  will use, or learning that it was used.
 
 Without a scope a client may use every key and every account, and has
 ledger `"write"`.
@@ -81,8 +81,14 @@ scope allows it:
 - A client with `keys` has key-value and transaction idempotency keys of
   its own: stratadb stores each under the client's name
   (`@<client>:<key>`, or `@<client>.<SHA-256 of the key>` when that would
-  pass 128 characters, which an `idempotency_conflict` reason may show),
-  so no other client can collide with it. A retry that spans the deploy
+  pass 128 characters, which an `idempotency_conflict` reason may show).
+  No other client can collide with it: other scoped clients' keys carry
+  their own names, and an `Idempotency-Key` that starts with `@` is
+  refused (400), so `API_TOKEN` and unscoped clients, whose keys are
+  stored as sent, cannot name one either. Which form a client's keys
+  take follows its scope: a client deleted and created again with `keys`
+  added or removed stores its keys in the other form, and a retry that
+  spans the change does not find its first attempt's record. A retry that spans the deploy
   that introduced this (or a rollback of it) does not find the first
   attempt's record and is applied as a new write: a plain `PUT` or
   `DELETE` writes the same thing again, and a commit with `reads` meets
@@ -151,7 +157,10 @@ keys in one request, from any slots, asking each shard once, in parallel.
 It answers `{ "items": [...], "snapshots": { "<slot>": n } }`, items in
 request order (a missing key has `value` and `version` null). Keys of one
 slot are read at one snapshot; the batch as a whole is not one snapshot
-across slots.
+across slots. Its body may be up to 131,072 bytes (128 KiB; 413
+`payload_too_large` beyond): enough for 100 keys of the longest length
+unless JSON escapes them (a control character takes six bytes). The
+client's `getMany` splits by both the key count and the body size.
 
 **Reads wait for transactions in flight.** While a multi-slot transaction
 is applying its writes, reads of the keys it writes (and listings that
@@ -167,7 +176,9 @@ timeout or a 503, say) returns the stored result with
 the Worker generates a key per request, which protects its own internal
 retries; a client that retries on its own should send one. Client keys are
 kept for 24 hours and must not start with `auto:` (reserved for generated
-keys, which are kept 5 minutes).
+keys, which are kept 5 minutes) or `@` (reserved for the keys stored for
+clients with key prefixes, below): either answers 400 `invalid_request`.
+The same holds for a transaction's `Idempotency-Key`.
 
 A `503` on a write means the outcome is unknown: the write may or may not
 have been applied. Retry it **with the same `Idempotency-Key`**; a fresh key
@@ -274,9 +285,15 @@ A client with account prefixes uses transfer ids under one of them
 (`shop:order-42`).
 Repeating a request with the same key returns the stored transfer with
 `Idempotent-Replayed: true` and moves no money. Reusing a key with different
-parameters is a 409. A transfer id is unique per account: the record of a
-transfer lives in the two accounts' histories, so it moves with them when
-data is rebalanced.
+parameters is a 409. The record of a transfer lives in the two accounts'
+histories (so it moves with them when data is rebalanced), and a transfer
+id is remembered per account: reusing one for a transfer that touches
+either account is a replay or a 409. Reusing it for two other accounts is
+not reliably caught: it may be refused (409, while the coordinator that
+ran the first, for 24 hours after it, remembers it) or applied as a new
+transfer (when the two accounts share a shard). So treat transfer ids as
+one namespace for the whole deployment and never reuse one; a client with
+account prefixes is held to ids under them for that reason (above).
 
 Failed transfers are not remembered: a transfer that was refused (for
 example for insufficient funds) changed nothing, so the same key may be
@@ -310,13 +327,21 @@ the retry reports what happened.
 lowercase letters, digits and `-`, not `default` or `admin`, which name
 the deployment's own tokens; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
-`{ "name", "token", "scope" }`. `GET /admin/clients` lists
-names, creation times and scopes. KV has no "create if absent": two
-creations of one name at the same moment from the same location answer
-one token and one `409 client_exists`, but two from different locations
-within KV's propagation delay (about a minute) can both answer 201, the
-later replacing the earlier's token. List the clients after creating one
-from two places at once. Put [Cloudflare
+`{ "name", "token", "scope" }`. Its body may be up to 77,410 bytes, room
+for the largest valid scope however its strings are escaped.
+`GET /admin/clients` lists
+names, creation times and scopes. KV has no "create if absent": creating
+a name is checked, written and then read back, and of two creations of
+one name at once the one whose write lost usually answers `409
+client_exists`. Not always: the read-back catches only a write that
+landed between the other's write and its read, so two creations even
+from the same location can both answer 201 (and two from different
+locations, within KV's propagation delay of about a minute, more often
+do), the later replacing the earlier's token, which then no longer
+works. After creating a client, list the clients and check that its
+`createdAt` is the one you were answered, or make a request with the new
+token; if creations may have overlapped, delete the client and create it
+again. Put [Cloudflare
 Access](https://developers.cloudflare.com/cloudflare-one/applications/)
 in front of `/admin` if you can: then a leaked admin token alone is not
 enough.

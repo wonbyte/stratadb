@@ -88,8 +88,10 @@ export function requireAccounts(
 }
 
 /**
- * A transfer id is the idempotency key of a transfer, and transfer ids are
- * one namespace for the whole deployment. A client with account prefixes
+ * A transfer id is the idempotency key of a transfer. It is remembered per
+ * account, but a coordinator is named after the id alone, so reusing one
+ * for other accounts may be refused: transfer ids are best treated as one
+ * namespace for the whole deployment (docs/api.md, "Ledger"). A client with account prefixes
  * names its transfers under one of them too, so that it can neither take
  * an id another tenant will use (answering it `idempotency_conflict` or
  * `transfer_in_progress`) nor learn, from such an answer, that another
@@ -122,7 +124,13 @@ export function requireTransferId(
  * `@<client>:<key>`, or `@<client>.<SHA-256 of the key>` when that would
  * be longer than an id may be. Client names have neither `:` nor `.`, so
  * no two clients' keys meet. `API_TOKEN` and clients without key prefixes
- * may write every key anyway and keep the key as sent.
+ * may write every key anyway and keep the key as sent; a key sent with a
+ * leading `@` is refused (`validateClientIdempotencyKey`, kv.ts), so such
+ * a key can never be one stored for a scoped client.
+ *
+ * Which form a client's keys take follows its scope: a client deleted and
+ * created again with key prefixes added or removed looks for the other
+ * form, and a retry across that change does not find its first attempt.
  *
  * A retry that spans the deploy of this change (or a rollback of it) looks
  * for the other form and does not find the first attempt's record.

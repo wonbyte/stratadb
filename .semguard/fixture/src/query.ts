@@ -34,3 +34,18 @@ export async function badQuery(url: URL) {
   const never = url.searchParams.get("prefix");
   return never;
 }
+declare function validateAnything(raw: unknown): void;
+export async function badQueryAround(url: URL) {
+  const { searchParams } = url;
+  await scan("{a}", searchParams.get("after"));
+  await scan("{a}", new URLSearchParams(url.search).get("after"));
+  const all = Object.fromEntries(url.searchParams);
+  const first = url.searchParams.getAll("after")[0] ?? null;
+  const made = url.searchParams.get("prefix");
+  validateAnything(made);
+  return [all, first, made];
+}
+export function goodQueryHas(url: URL) {
+  const { searchParams } = url;
+  return searchParams.has("deep") && searchParams.get("deep") === "true";
+}
