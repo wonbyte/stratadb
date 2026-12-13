@@ -206,11 +206,13 @@ and the docs site do not ship in the Worker.
     sequences jump past what the fenced source reported in the fence's transaction) and never leaves two
     shards owning a slot (the source is fenced first). Once no promotion is stored, every slot is owned by the
     shard the map names, whatever order late or repeated fence, unfence and promote calls arrive in: fences
-    carry the promotion id and a source refuses one it saw abandoned, the Directory runs one step at a time
-    and re-reads the promotion after every call, and a copy takes over only for the promotion in progress for
-    it and only as the restore it was planned from. Enforced: `src/promotion.ts`, `Shard.fenceForPromotion`,
-    `unfenceAfterPromotion`, `promoteCopy`, `src/directory.ts` (`advancePromotion`, `checkCopies`); modelled
-    in `specs/promotion.spock`.
+    carry the promotion id, a source refuses a fence and ignores an unfence of a promotion that is over there
+    (abandoned or purged), the Directory runs one step at a time and re-reads the promotion after every call,
+    and a copy takes over only for the promotion in progress for it, only as the restore it was planned from,
+    and never once it has been told the promotion is abandoned. Enforced: `src/promotion.ts`,
+    `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `promoteCopy`,
+    `src/directory.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
+    `specs/promotion.spock`.
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
 
 ### S6 TypeScript client

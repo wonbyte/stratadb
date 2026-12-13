@@ -199,6 +199,8 @@ export interface Promotion {
   readonly state: PromotionState;
   /** Per slot, the highest commit sequence of any source once fenced. */
   readonly sequences: Readonly<Record<number, number>> | null;
+  /** Being abandoned: no copy may take over in it any more. */
+  readonly abandoning: boolean;
 }
 
 /** What promoteCluster learns about each copy before planning. */
@@ -403,6 +405,15 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE moves ADD COLUMN abort_failures INTEGER NOT NULL DEFAULT 0",
     ],
   },
+  {
+    version: 9,
+    name: "abandoning a promotion",
+    statements: [
+      // 1 once the promotion is being abandoned (see abandonPromotion):
+      // no copy may take over in it any more.
+      "ALTER TABLE promotion ADD COLUMN abandoning INTEGER NOT NULL DEFAULT 0",
+    ],
+  },
 ];
 
 type MapRow = {
@@ -562,14 +573,23 @@ export class Directory extends DurableObject<Cloudflare.Env> {
 
   /**
    * The id of the promotion in progress if it names `shard` as a copy, or
-   * null. A copy refuses to be discarded while one does (Shard.discardCopy).
+   * null. A copy refuses to be discarded while one does (Shard.discardCopy),
+   * and takes over only in this one (Shard.promoteCopy): not in one being
+   * abandoned, which still keeps it from being discarded.
    */
-  promotionOf(shard: string): string | null {
+  promotionOf(
+    shard: string,
+    purpose: "discard" | "take over" = "discard",
+  ): string | null {
     const promotion = this.readPromotion();
-    return promotion !== null &&
-      promotion.copies.some((part) => part.shard === shard)
-      ? promotion.id
-      : null;
+    if (
+      promotion === null ||
+      !promotion.copies.some((part) => part.shard === shard) ||
+      (purpose === "take over" && promotion.abandoning)
+    ) {
+      return null;
+    }
+    return promotion.id;
   }
 
   /**
@@ -1315,6 +1335,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       version,
       state: "fencing",
       sequences: null,
+      abandoning: false,
     };
     this.sql.exec(
       `INSERT INTO promotion
@@ -1434,6 +1455,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         return;
       }
       case "activating": {
+        if (promotion.abandoning) {
+          // A run stopped part way through abandoning it: go on.
+          await this.abandonPromotion(promotion);
+          return;
+        }
         const sequences = promotion.sequences;
         if (sequences === null) {
           throw new Error("promotion has no commit sequences");
@@ -1525,7 +1551,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         for (const source of promotion.sources) {
           for (const slot of source.slots) {
             await this.callShard(source.shard, (shard) =>
-              shard.purgeAfterPromotion(slot),
+              shard.purgeAfterPromotion(slot, promotion.id),
             );
           }
         }
@@ -1583,9 +1609,44 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   /**
    * Gives up a promotion none of whose copies took over: every source
    * serves the slots it fenced again, and the map stays as it is. Repeated
-   * by the alarm if a source cannot be reached.
+   * by the alarm if a shard cannot be reached.
+   *
+   * First the row is marked, so that no copy is told it may take over any
+   * more (promotionOf), then every copy records the promotion as ended,
+   * which closes the gap for a takeover already past that question (see
+   * Shard.endPromotion). Only then do the sources serve again. A copy that
+   * took over all the same (it got there first) makes the promotion go on
+   * instead.
    */
   private async abandonPromotion(promotion: Promotion): Promise<void> {
+    this.sql.exec(
+      `UPDATE promotion SET abandoning = 1
+       WHERE promotion_id = ? AND state = 'activating'`,
+      promotion.id,
+    );
+    let tookOver = false;
+    for (const copy of promotion.copies) {
+      const took = await withRetry(() =>
+        this.shard(copy.shard).endPromotion(promotion.id),
+      );
+      if (!this.isCurrent(promotion, "activating")) {
+        return;
+      }
+      tookOver ||= took;
+    }
+    if (tookOver) {
+      // It cannot be undone: carry on, and wait for the missing copy.
+      this.sql.exec(
+        `UPDATE promotion SET abandoning = 0
+         WHERE promotion_id = ? AND state = 'activating'`,
+        promotion.id,
+      );
+      log("error", "promotion not abandoned: a copy took over meanwhile", {
+        promotionId: promotion.id,
+        copy: promotion.copy,
+      });
+      return;
+    }
     const copies = promotion.copies.map((part) => part.shard);
     for (const source of promotion.sources) {
       await this.callShard(source.shard, (shard) =>
@@ -1604,7 +1665,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       "DELETE FROM promotion WHERE promotion_id = ? AND state = 'activating'",
       promotion.id,
     );
-    log("warn", "promotion abandoned: its copy is gone", {
+    log("warn", "promotion abandoned: a copy is gone", {
       promotionId: promotion.id,
       copy: promotion.copy,
       source: promotion.source,
@@ -1623,9 +1684,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         sequences: string | null;
         copies: string | null;
         sources: string | null;
+        abandoning: number;
       }>(
         `SELECT promotion_id, copy, source, slots, version, state, sequences,
-                copies, sources
+                copies, sources, abandoning
          FROM promotion`,
       )
       .toArray()[0];
@@ -1653,6 +1715,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         row.sequences === null
           ? null
           : (JSON.parse(row.sequences) as Record<number, number>),
+      abandoning: row.abandoning === 1,
     };
   }
 

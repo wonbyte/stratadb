@@ -20,11 +20,11 @@
  * or restored again from another source or point than the plan says), the
  * Directory abandons the promotion: each old shard serves its fenced
  * slots again (unfenceSlots), with every row still there, and the map
- * never changes. Every copy is checked before the first takes over. The
- * old shard remembers the abandoned promotion's id and refuses a fence of
- * it that arrives later; a copy takes over only for the promotion the
- * Directory has in progress for it, and only as the restore it was
- * planned from.
+ * never changes. Every copy is checked before the first takes over, and
+ * a copy takes over only for the promotion the Directory has in progress
+ * for it, only as the restore it was planned from, and not once the
+ * promotion is abandoned. Late calls of a promotion change nothing (see
+ * ended_promotions below).
  *
  * Why the commit sequences jump. A key's version is the slot's commit
  * sequence at the time of the write, and a version must never name two
@@ -60,62 +60,78 @@ export const PROMOTION_MIGRATION_STATEMENTS: readonly string[] = [
 ];
 
 /**
- * The promotions this shard, as an old shard, saw abandoned. A fence of an
- * abandoned promotion that arrives after its unfence (delayed in the
- * network, or sent by a run of the Directory that read the promotion
- * before it was abandoned) would fence the slots again with nothing left
- * to unfence them; it is refused instead, as slot moves refuse a fenced
- * move id (slot-moves.ts). Not logged or backed up, like `promotions`.
+ * Which promotions are over for this shard. Calls of a promotion may arrive late: delayed in the network,
+ * repeated by a retry whose first attempt also landed, or sent by a run
+ * of the Directory that read the promotion before it moved on. Slot moves
+ * order such calls with fences (slot-moves.ts); a promotion's calls carry
+ * its id instead:
+ *
+ * - an old shard records the id as ended when it unfences (the promotion
+ *   was abandoned) or purges (it finished), and refuses a fence of an
+ *   ended promotion, which would otherwise fence its slots again with
+ *   nothing left to unfence them;
+ * - an old shard does nothing for an unfence of an ended promotion: the
+ *   first one did it all, and a late one must not hand back a slot that a
+ *   later promotion fenced and gave to its copy (nor forget that copy as
+ *   an heir of its large values);
+ * - a copy records the id as ended when the Directory abandons the
+ *   promotion (Shard.endPromotion), and refuses to take over in it.
+ *
+ * Not logged or backed up, like `promotions`: they only have to outlive
+ * the calls of a promotion.
  */
-export const PROMOTION_TOMBSTONE_MIGRATION_STATEMENTS: readonly string[] = [
-  `CREATE TABLE abandoned_promotions (
+export const PROMOTION_END_MIGRATION_STATEMENTS: readonly string[] = [
+  `CREATE TABLE ended_promotions (
      promotion_id TEXT PRIMARY KEY,
-     abandoned_at INTEGER NOT NULL
+     ended_at INTEGER NOT NULL
    )`,
 ];
 
 /**
- * How long an abandoned promotion's id is remembered: far longer than any
- * message of it can be delayed.
+ * How long an ended promotion's id is remembered: far longer than any
+ * call of it can be delayed.
  */
-export const ABANDONED_PROMOTION_RETENTION_MS = 30 * 24 * 3_600_000;
+export const ENDED_PROMOTION_RETENTION_MS = 30 * 24 * 3_600_000;
 
-/** Records that `promotionId` was abandoned, and forgets very old ones. */
-export function recordAbandoned(
+/** Records that `promotionId` is over here, and forgets very old ones. */
+export function recordEnded(
   sql: SqlStorage,
   promotionId: string,
   now: number,
 ): void {
   sql.exec(
-    "DELETE FROM abandoned_promotions WHERE abandoned_at < ?",
-    now - ABANDONED_PROMOTION_RETENTION_MS,
+    "DELETE FROM ended_promotions WHERE ended_at < ?",
+    now - ENDED_PROMOTION_RETENTION_MS,
   );
   sql.exec(
-    `INSERT INTO abandoned_promotions (promotion_id, abandoned_at)
+    `INSERT INTO ended_promotions (promotion_id, ended_at)
      VALUES (?, ?) ON CONFLICT DO NOTHING`,
     promotionId,
     now,
   );
 }
 
+/** Whether `promotionId` is over here. */
+export function hasEnded(sql: SqlStorage, promotionId: string): boolean {
+  return (
+    sql
+      .exec(
+        "SELECT 1 FROM ended_promotions WHERE promotion_id = ?",
+        promotionId,
+      )
+      .toArray().length > 0
+  );
+}
+
 /**
- * @throws DomainError `promotion_refused` when `promotionId` was abandoned
- *   here: a late fence of it must change nothing.
+ * @throws DomainError `promotion_refused` when `promotionId` is over here:
+ *   a late call of it must change nothing.
  */
-export function requireNotAbandoned(
-  sql: SqlStorage,
-  promotionId: string,
-): void {
-  const found = sql
-    .exec(
-      "SELECT 1 FROM abandoned_promotions WHERE promotion_id = ?",
-      promotionId,
-    )
-    .toArray().length;
-  if (found > 0) {
+export function requireNotEnded(sql: SqlStorage, promotionId: string): void {
+  if (hasEnded(sql, promotionId)) {
     throw new DomainError(
       "promotion_refused",
-      `promotion ${promotionId} was abandoned; its fence is refused`,
+      `promotion ${promotionId} is over; its late call is refused`,
     );
   }
 }

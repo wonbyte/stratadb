@@ -395,6 +395,81 @@ describe("late and repeated steps of an abandoned promotion", () => {
     ).toEqual([]);
   });
 
+  it("does nothing for a repeated unfence of it once a later promotion took the slots", async () => {
+    const stale = await abandoned();
+    const source = stale.sources[0];
+    // Promote a fresh copy for real.
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(COPY).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const promoted = await promote(COPY);
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    // The abandoned promotion's unfence, repeated by a retry, lands now.
+    valueOf(
+      await shardStub(SOURCE).unfenceAfterPromotion(
+        source?.slots ?? [],
+        stale.version,
+        [COPY],
+        stale.id,
+      ),
+    );
+    expect(
+      (await shardStub(SOURCE).listSlots()).filter(
+        (record) => record.state === "owned",
+      ),
+    ).toEqual([]);
+    expect((await getKey(KEY)).value).toBe(`${KEY}-again`);
+  });
+
+  it("refuses a fence of a finished promotion", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const promotion = await plan(
+      await copy.backupStatus(),
+      await copy.listSlots(),
+    );
+    const done = await promote(COPY);
+    expect(done.status).toBe(200);
+    await done.body?.cancel();
+    const late = await shardStub(SOURCE).fenceForPromotion(
+      promotion.slots,
+      promotion.version,
+      [COPY],
+      promotion.id,
+    );
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.error.code).toBe("promotion_refused");
+  });
+
+  it("keeps a copy from taking over once the promotion is being abandoned", async () => {
+    await restoreBeforeSecondRound();
+    const copy = shardStub(COPY);
+    const promotion = await plan(
+      await copy.backupStatus(),
+      await copy.listSlots(),
+    );
+    await directory().stepMoves(); // fences the source
+    // The Directory starts abandoning it (marks it, then tells the copy),
+    // while a takeover that asked earlier is still on its way.
+    await runInDurableObject(directory(), (_instance: Directory, state) => {
+      state.storage.sql.exec("UPDATE promotion SET abandoning = 1");
+    });
+    expect(await copy.endPromotion(promotion.id)).toBe(false);
+    const late = await copy.promoteCopy({
+      promotionId: promotion.id,
+      slots: promotion.slots,
+      sequences: {},
+      mapVersion: promotion.version,
+    });
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.error.code).toBe("promotion_refused");
+    expect(await copy.hasPromotion(promotion.id)).toBe(false);
+    // The Directory finishes abandoning it.
+    await directory().stepMoves();
+    expect((await status()).promotion).toBeNull();
+    expect((await getKey(KEY)).value).toBe(`${KEY}-again`);
+  });
+
   it("is abandoned when its copy was restored again from another point", async () => {
     await restoreBeforeSecondRound();
     const copy = shardStub(COPY);

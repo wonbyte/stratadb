@@ -193,7 +193,7 @@ describe("change capture", () => {
           "slot_dirty",
           // Which promotions this shard went through (see promotion.ts).
           "promotions",
-          "abandoned_promotions",
+          "ended_promotions",
           // Where an unfinished snapshot stands (see backup.ts).
           "snapshot_progress",
           // R2 objects of large values waiting to be deleted (kv.ts).

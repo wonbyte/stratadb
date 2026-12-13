@@ -139,10 +139,11 @@ import {
   fenceSlots,
   matchesPlan,
   PROMOTION_MIGRATION_STATEMENTS,
-  PROMOTION_TOMBSTONE_MIGRATION_STATEMENTS,
+  hasEnded,
+  PROMOTION_END_MIGRATION_STATEMENTS,
   purgeFencedSlot,
-  recordAbandoned,
-  requireNotAbandoned,
+  recordEnded,
+  requireNotEnded,
   slotSequences,
   trimCopy,
   unfenceSlots,
@@ -327,8 +328,8 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 19,
-    name: "abandoned promotions",
-    statements: PROMOTION_TOMBSTONE_MIGRATION_STATEMENTS,
+    name: "ended promotions",
+    statements: PROMOTION_END_MIGRATION_STATEMENTS,
   },
 ];
 
@@ -1171,9 +1172,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /**
    * Old shard: stop serving `slots`, keeping their rows, and report every
    * slot's commit sequence as it stands once nothing more can be written.
-   * Refused (`promotion_refused`) for a promotion this shard saw abandoned
-   * (see promotion.ts abandoned_promotions); a caller that names none (one
-   * deployed before the id was sent) is not checked.
+   * Refused (`promotion_refused`) for a promotion that is over here (see
+   * promotion.ts ended_promotions); a caller that names none (one deployed
+   * before the id was sent) is not checked.
    */
   fenceForPromotion(
     slots: readonly number[],
@@ -1184,7 +1185,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return capture(() =>
       this.write(() => {
         if (promotionId !== undefined) {
-          requireNotAbandoned(this.sql, promotionId);
+          requireNotEnded(this.sql, promotionId);
         }
         for (const slot of slots) {
           requireNoParts(this.sql, slot);
@@ -1262,9 +1263,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /**
    * Old shard, when a promotion is abandoned before any copy took over:
    * serve the slots it fenced again (see promotion.ts unfenceSlots), and
-   * forget the copies as heirs of its large values. Remembers the
-   * promotion as abandoned, so that a fence of it arriving later is
-   * refused instead of fencing the slots again for good.
+   * forget the copies as heirs of its large values. Records the promotion
+   * as ended, so that a fence of it arriving later is refused; a repeat
+   * of this call, which may land at any later time, does nothing.
    */
   unfenceAfterPromotion(
     slots: readonly number[],
@@ -1275,7 +1276,10 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return capture(() =>
       this.write(() => {
         if (promotionId !== undefined) {
-          recordAbandoned(this.sql, promotionId, Date.now());
+          if (hasEnded(this.sql, promotionId)) {
+            return;
+          }
+          recordEnded(this.sql, promotionId, Date.now());
         }
         unfenceSlots(this.sql, slots, mapVersion);
         for (const copy of copies) {
@@ -1285,9 +1289,36 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     );
   }
 
-  /** Old shard, once the copy serves: delete the rows of a slot it gave up. */
-  purgeAfterPromotion(slot: number): Result<void> {
-    return capture(() => this.write(() => purgeFencedSlot(this.sql, slot)));
+  /**
+   * Old shard, once the copy serves: delete the rows of a slot it gave up.
+   * Records the promotion (when named) as ended: a late fence of it finds
+   * nothing to do.
+   */
+  purgeAfterPromotion(slot: number, promotionId?: string): Result<void> {
+    return capture(() =>
+      this.write(() => {
+        purgeFencedSlot(this.sql, slot);
+        if (promotionId !== undefined) {
+          recordEnded(this.sql, promotionId, Date.now());
+        }
+      }),
+    );
+  }
+
+  /**
+   * Copy, when the Directory abandons a promotion: from now on refuse to
+   * take over in it (see promotion.ts ended_promotions).
+   * @returns whether this copy took over in it already, in which case the
+   *   promotion cannot be abandoned and nothing is recorded.
+   */
+  endPromotion(promotionId: string): boolean {
+    return this.ctx.storage.transactionSync(() => {
+      if (this.hasPromotion(promotionId)) {
+        return true;
+      }
+      recordEnded(this.sql, promotionId, Date.now());
+      return false;
+    });
   }
 
   /** Whether this shard took over in the promotion `promotionId`. */
@@ -1339,6 +1370,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       const current = await withRetry(() =>
         this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
           this.shardName(),
+          "take over",
         ),
       );
       if (current !== plan.promotionId) {
@@ -1355,6 +1387,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       }
       const adopted = capture(() =>
         this.ctx.storage.transactionSync(() => {
+          // Abandoned meanwhile: endPromotion reached this copy first.
+          requireNotEnded(this.sql, plan.promotionId);
           adoptSlots(this.sql, plan);
           // Its own history starts here; the snapshot below covers all of
           // it, so the records of this very transaction need not ship.
