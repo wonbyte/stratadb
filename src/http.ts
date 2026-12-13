@@ -174,6 +174,7 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
     // its code: the reason names what the client named (a transfer's
     // account ids, a transaction id), which no log line carries.
     if (STATUS_BY_CODE[error.code] === 500) {
+      // semguard: -log-fields-flat -- what a route threw, caught by the caller
       log("error", "request failed", { requestId, ...errorFields(error) });
     }
     return errorResponse(
@@ -197,6 +198,7 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
     log("warn", "shard unavailable", {
       requestId,
       attempts,
+      // semguard: -log-fields-flat -- the cause of what a route threw, caught by the caller
       ...errorFields(error.cause),
     });
     return errorResponse(
@@ -206,6 +208,7 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
       retryAfter,
     );
   }
+  // semguard: -log-fields-flat -- what a route threw, caught by the caller
   log("error", "unhandled error", { requestId, ...errorFields(error) });
   return errorResponse("internal", "internal error", requestId);
 }

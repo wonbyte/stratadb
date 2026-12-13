@@ -10,3 +10,10 @@ export function logRef(id: string): string {
 export function logRefs(ids: readonly string[]): string[] {
   return ids.map(logRef);
 }
+
+export function errorFields(error: unknown): object {
+  return { errorName: error instanceof Error ? error.name : typeof error };
+}
+export function errorNameFields(error: unknown): object {
+  return { errorName: error instanceof Error ? error.name : typeof error };
+}

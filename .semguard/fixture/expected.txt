@@ -160,6 +160,12 @@ src/index.ts:54 authenticated-routes
 src/index.ts:71 admin-token-routes
 src/index.ts:86 admin-token-routes
 src/large-values.ts:11 r2-writers
+src/log-fields.ts:163 log-fields-flat
+src/log-fields.ts:164 log-fields-flat
+src/log-fields.ts:166 log-fields-flat
+src/log-fields.ts:168 log-fields-flat
+src/log-fields.ts:171 log-fields-flat
+src/log-fields.ts:172 log-fields-flat
 src/log-fields.ts:36 log-fields-flat
 src/log-fields.ts:37 log-fields-flat
 src/log-fields.ts:37 no-logged-secrets
@@ -169,8 +175,10 @@ src/log-fields.ts:40 domain-errors-logged-by-code
 src/log-fields.ts:40 log-fields-flat
 src/log-fields.ts:48 log-fields-flat
 src/log-fields.ts:49 log-fields-flat
+src/log-fields.ts:5 log-fields-flat
 src/log-fields.ts:51 log-fields-flat
 src/log-fields.ts:52 log-fields-flat
+src/log-fields.ts:6 log-fields-flat
 src/log-fields.ts:61 log-fields-flat
 src/log-fields.ts:62 log-fields-flat
 src/log-fields.ts:64 log-fields-flat

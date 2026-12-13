@@ -384,12 +384,14 @@ and the docs site do not ship in the Worker.
   rule of names, every log line is flat: its fields are an object literal with no spread but
   `...errorFields(...)`, each a literal, a constant, a `logRef`, a number or boolean by its shape, or under a
   short list of names of the service's own identifiers (request id, shard, slot, state, version, move and
-  promotion ids...), each of which vouches only for a flat value, a member of one of the service's own
-  records (never its `.error`), the shard's own name, a domain error's code, or a string named as the
+  promotion ids...), each of which vouches only for a flat value, one of a service record's own identifier
+  members (a move's slot or fence, never a transaction record's transfer), the shard's own name, a domain
+  error's code, or a string named as the
   field; a slot move is logged by those fields (`moveId`, `fromShard`, `toShard`), never with its copy
   cursor, and a client's scope by its ledger access and prefix counts, never its prefixes. A line's
   message is a literal or a template of flat values, `errorFields` takes only a caught error, and `log` is
-  only ever called by its name (never aliased, `.call`-ed, `Reflect.apply`-ed or given spread arguments).
+  only ever called by its name (never aliased, imported renamed, `.call`-ed, `Reflect.apply`-ed or given
+  spread arguments).
   Checked by semguard `log-fields-flat` (the few reports of counts spread whole carry marked exceptions).
   A platform failure whose message may name what it touched (the Cache API's quotes the entry's URL, a
   key; a rate limiter's its key, a client address) is logged by its name alone (`errorNameFields`). Account ids and transfer ids (the client's default transfer id is `<from>.<uuid>`, so it
