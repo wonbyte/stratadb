@@ -36,6 +36,7 @@
 // Transfers are reported by the path the server says they took, from its
 // Server-Timing header: transfer-local (both accounts on one shard) and
 // transfer-2pc (two-phase commit), with the coordinator's phases below.
+// The server sends it only to API_TOKEN, which is what this script uses.
 //
 // Exit status: 0 when every check passes, 1 otherwise.
 

@@ -252,9 +252,10 @@ transaction. Across shards, a **Coordinator** Durable Object runs
 two-phase commit with durable **holds**. Each transfer id belongs to one of
 a fixed pool of 64 coordinators, which keep one record per transfer: a
 long-lived object is reached quickly, where a brand-new object per transfer
-cost a global lookup about as long as the whole protocol. Every transfer
-response carries a `Server-Timing` header with the path it took (`local`
-or `2pc`) and, for `2pc`, the coordinator's phases.
+cost a global lookup about as long as the whole protocol. A transfer made
+with `API_TOKEN` answers with a `Server-Timing` header giving the path it
+took (`local` or `2pc`) and, for `2pc`, the coordinator's phases; a client
+token is not sent it, since it tells which accounts share a shard.
 
 ```mermaid
 sequenceDiagram

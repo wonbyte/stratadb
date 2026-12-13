@@ -550,6 +550,39 @@ describe("client scopes", () => {
     });
   });
 
+  it("sends a transfer's Server-Timing to API_TOKEN only", async () => {
+    const client = await scoped({ ledger: "write" });
+    const bank = unique("bank");
+    const from = unique("from");
+    const to = unique("to");
+    for (const [id, body] of [
+      [bank, '{"kind":"system"}'],
+      [from, "{}"],
+      [to, "{}"],
+    ] as const) {
+      expect(
+        await status(call(`/ledger/accounts/${id}`, { method: "PUT", body })),
+      ).toBe(201);
+    }
+    const init = (fromAccount: string, toAccount: string) => ({
+      method: "POST",
+      headers: { "idempotency-key": unique("t") },
+      body: JSON.stringify({ fromAccount, toAccount, amount: 10 }),
+    });
+    const shared = await call("/ledger/transfers", init(bank, from));
+    expect(shared.status).toBe(201);
+    expect(shared.headers.get("server-timing")).toMatch(/^transfer;/);
+    await shared.body?.cancel();
+    const scopedTransfer = await as(
+      client,
+      "/ledger/transfers",
+      init(from, to),
+    );
+    expect(scopedTransfer.status).toBe(201);
+    expect(scopedTransfer.headers.get("server-timing")).toBeNull();
+    await scopedTransfer.body?.cancel();
+  });
+
   it("lets a client without account prefixes use every account", async () => {
     const plain = await scoped({ ledger: "write" });
     const id = unique("any");

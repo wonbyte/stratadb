@@ -10,6 +10,10 @@ changes.
 
 ### Unreleased
 
+- Security: a transfer's `Server-Timing` header (the path it took and the
+  coordinator's phases, which tell whether two accounts share a shard) is
+  sent only to `API_TOKEN`, no longer to client tokens.
+
 - Security: ledger scopes have an account dimension. A client's `scope`
   takes `accounts`, a list of account id prefixes; such a client may open,
   read (with entries) and transfer out of only those accounts, though it

@@ -8,6 +8,7 @@
  */
 
 import { requireAccounts, requireLedger } from "./scope";
+import { DEFAULT_CLIENT } from "./clients";
 import { coordinatorFor } from "./coordinator";
 import { DomainError, unwrap, type Result } from "./errors";
 import {
@@ -216,13 +217,19 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
   const startedAt = Date.now();
   const local = await transferOnOneShard(ctx, transfer);
   const outcome = local ?? (await transferAcrossShards(ctx, transfer));
-  const headers: Record<string, string> = {
-    [SERVER_TIMING_HEADER]: serverTiming(
-      local === null ? "2pc" : "local",
-      Date.now() - startedAt,
-      outcome.timing,
-    ),
-  };
+  // Where the transfer ran says whether two accounts share a shard, and
+  // the coordinator's timings describe the cluster: only the deployment's
+  // own API_TOKEN (the load test, an operator) is told.
+  const headers: Record<string, string> =
+    ctx.client === DEFAULT_CLIENT
+      ? {
+          [SERVER_TIMING_HEADER]: serverTiming(
+            local === null ? "2pc" : "local",
+            Date.now() - startedAt,
+            outcome.timing,
+          ),
+        }
+      : {};
   return outcome.replayed
     ? jsonResponse(200, outcome.transfer, {
         ...headers,
@@ -231,7 +238,7 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
     : jsonResponse(201, outcome.transfer, headers);
 }
 
-/** Response header: where a transfer spent its time. */
+/** Response header: where a transfer spent its time (API_TOKEN only). */
 const SERVER_TIMING_HEADER = "server-timing";
 
 /**
