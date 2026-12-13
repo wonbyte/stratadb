@@ -117,6 +117,7 @@ async function postClusterPromote(ctx: RequestContext): Promise<Response> {
 async function deleteClusterRestore(ctx: RequestContext): Promise<Response> {
   const deleted = await discardRestoredCluster(
     ctx.env,
+    // semguard: -validated-query-params -- discardRestoredCluster validates the suffix first (validateSuffix, cluster-restore.ts)
     ctx.url.searchParams.get("suffix"),
   );
   return jsonResponse(200, { deleted });

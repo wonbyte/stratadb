@@ -1,0 +1,50 @@
+% A `transactionSync` callback runs to completion without waiting.
+%
+% `storage.transactionSync(fn)` commits what `fn` wrote when `fn` returns,
+% and rolls it back if `fn` throws. An `await` inside it, or a promise it
+% starts and does not wait for, would let the transaction commit before
+% the work after the first wait, outside the transaction: half a ledger
+% transfer, a key-value commit without its idempotency record, a slot
+% change without its fence (THREAT-MODEL.md, I8, I10, I17). So in src/,
+% inside a function passed to `transactionSync` (and the closures written
+% in it), there is no `await`, and no call of a function of the same
+% file, or a method of `this`, whose declared return type is a `Promise`.
+% CONTRIBUTING.md, "Security rules".
+
+tx_callback(F) :-
+  ts:expr(C, _, call, transactionSync, File, _),
+  startsWith(File, "src/"),
+  ts:argument(C, 0, F),
+  ts:expr(F, _, function, _, _, _).
+in_tx(F) :- tx_callback(F).
+in_tx(G) :- in_tx(P), ts:function(G, P, _, _, _).
+
+found(File, Line, "await") :-
+  in_tx(W),
+  ts:expr(_, W, await, _, File, Line).
+
+% A function, or a method of `this`, of the file declared to return a
+% promise.
+async_binding(B) :-
+  ts:binding(B, _, Kind, _, File, _),
+  startsWith(File, "src/"),
+  matchesRegex(Kind, "^(function|method)$"),
+  ts:returns(B, T),
+  ts:type(T, reference, "Promise", _, _).
+found(File, Line, Name) :-
+  in_tx(W),
+  ts:expr(Call, W, call, Name, File, Line),
+  ts:operand(Call, 0, Callee),
+  ts:names(Callee, B),
+  async_binding(B).
+found(File, Line, Name) :-
+  in_tx(W),
+  ts:expr(Call, W, call, Name, File, Line),
+  ts:operand(Call, 0, Member),
+  ts:expr(Member, _, member, Name, _, _),
+  ts:operand(Member, 0, This),
+  ts:expr(This, _, this, _, _, _),
+  ts:binding(B, _, method, Name, File, _),
+  async_binding(B).
+
+found(File, Line, What)

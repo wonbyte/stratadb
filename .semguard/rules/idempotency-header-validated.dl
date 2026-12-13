@@ -1,0 +1,62 @@
+% An Idempotency-Key is validated before it is used.
+%
+% The `Idempotency-Key` header becomes a transfer id, the key of a
+% key-value idempotency record, and the name of a coordinator: it is
+% stored, routed on and echoed in errors. `validateId` (or
+% `validateClientIdempotencyKey`, which also refuses the Worker's own
+% `auto:` prefix) bounds its length and alphabet, so that a caller cannot
+% store an unbounded string or one that collides with the Worker's own
+% keys (THREAT-MODEL.md, I23). In src/, the header (`IDEMPOTENCY_KEY_HEADER`
+% or "idempotency-key") is read only into a local name, that name is
+% passed to a `validate*` call, and before that call it is handed to no
+% other call. Comparing it (`=== null`) is fine. CONTRIBUTING.md,
+% "Security rules".
+
+header_name(H) :- ts:expr(H, _, name, "IDEMPOTENCY_KEY_HEADER", _, _).
+header_name(H) :- ts:expr(H, _, string, N, _, _), matchesRegex(N, "(?i)^idempotency-key$").
+
+header_read(E, File, Line) :-
+  ts:expr(E, _, call, get, File, Line),
+  startsWith(File, "src/"),
+  ts:argument(E, 0, H),
+  header_name(H).
+
+read_into(B) :- ts:binding_init(B, E), header_read(E, _, _).
+
+found(File, Line, "Idempotency-Key") :-
+  header_read(E, File, Line),
+  !bound(E).
+bound(E) :- ts:binding_init(_, E).
+
+validated_at(B, min(Line)) :-
+  read_into(B),
+  ts:expr(Call, _, call, Callee, _, Line),
+  matchesRegex(Callee, "^validate\w*$"),
+  ts:argument(Call, _, X),
+  ts:names(X, B).
+validated(B) :- validated_at(B, _).
+
+found(File, Line, Name) :-
+  read_into(B),
+  !validated(B),
+  ts:binding(B, _, _, Name, File, Line).
+
+% Handed to another call before it is validated: anywhere in its
+% arguments (`send(key ?? "")`).
+passing(Call, File, Line) :-
+  ts:expr(Call, _, call, Callee, File, Line),
+  startsWith(File, "src/"),
+  notMatchesRegex(Callee, "^validate\w*$").
+inside(Call, Id) :- passing(Call, _, _), ts:argument(Call, _, A), ts:expr_node(A, Id).
+inside(Call, Id) :- inside(Call, P), ts:parent(Id, P).
+found(File, Line, Name) :-
+  read_into(B),
+  validated_at(B, At),
+  passing(Call, File, Line),
+  Line < At,
+  inside(Call, Id),
+  ts:expr_node(X, Id),
+  ts:names(X, B),
+  ts:binding(B, _, _, Name, _, _).
+
+found(File, Line, What)

@@ -174,6 +174,7 @@ const NO_VOTE_CODES: ReadonlySet<string> = new Set([
  * the previous attempt if that is larger (a clock that went backwards).
  */
 export function nextAttempt(previous: number): number {
+  // semguard: -clock-orders-nothing -- attempts only need to never repeat, even once the record is purged; max(previous + 1, ...) keeps them increasing
   return Math.max(previous + 1, Date.now());
 }
 

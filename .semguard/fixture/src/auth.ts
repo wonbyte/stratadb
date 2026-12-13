@@ -45,3 +45,12 @@ export function badSwapped(scope: "api" | "admin") {
 export function badClient(presented: string) {
   return clientOfToken(presented);
 }
+
+// Examples for .semguard/rules/secrets-only-in-secretFor.dl: every read of
+// a token secret above is outside `secretFor` (caught); the ones in
+// `secretFor` below are not.
+export function secretFor(scope: "api" | "admin") {
+  return scope === "admin"
+    ? { value: secrets.ADMIN_TOKEN, next: secrets.ADMIN_TOKEN_NEXT }
+    : { value: secrets.API_TOKEN, next: secrets.API_TOKEN_NEXT };
+}

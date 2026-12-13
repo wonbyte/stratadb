@@ -35,3 +35,9 @@ export function badErrors(): Response | null {
   }
   return null;
 }
+
+// For .semguard/rules/error-codes-complete.dl: "made_up_code" is not on
+// the rule's list (caught on its line), and the codes of the list missing
+// here are caught on the declaration's line. "invalid_request" is listed
+// and present (allowed); src/errors.ts itself is the complete case.
+export const ERROR_CODES = ["invalid_request", "made_up_code"] as const;

@@ -945,6 +945,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     // Finishes the snapshot under way, if there is one: it is as good.
     const manifest = await this.runSnapshot();
     if (manifest === null) {
+      // semguard: -domain-errors-not-thrown-over-rpc -- a broken invariant, not a domain failure: the caller retries or reports it
       throw new Error("an unbounded snapshot run stopped early");
     }
     return { ok: true, value: manifest };
@@ -1102,6 +1103,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           error: { code: error.code, reason: error.message },
         };
       }
+      // semguard: -domain-errors-not-thrown-over-rpc -- re-throws an infrastructure error: DomainErrors were returned just above
       throw error;
     } finally {
       this.restoring = false;
@@ -1404,6 +1406,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           error: { code: error.code, reason: error.message },
         };
       }
+      // semguard: -domain-errors-not-thrown-over-rpc -- re-throws an infrastructure error: DomainErrors were returned just above
       throw error;
     } finally {
       this.restoring = false;

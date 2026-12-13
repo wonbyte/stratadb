@@ -1,0 +1,21 @@
+% Only the logger writes to the console; the client writes nothing.
+%
+% Every log line goes through `log` (src/log.ts), which writes one JSON
+% object per line and is what no-logged-secrets checks most closely: one
+% place to keep tokens, keys, paths and client addresses out of the logs
+% (THREAT-MODEL.md, G1). So in src/ nothing but src/log.ts names
+% `console`. The client (client/src) is a library inside someone else's
+% application: it reports through its return values and `StrataError`,
+% and never writes to that application's console, where it could not
+% know what may be shown, so it names `console` nowhere.
+% CONTRIBUTING.md, "Security rules".
+
+found(File, Line, "console") :-
+  ts:expr(_, _, name, console, File, Line),
+  startsWith(File, "src/"),
+  File != "src/log.ts".
+found(File, Line, "console") :-
+  ts:expr(_, _, name, console, File, Line),
+  startsWith(File, "client/src/").
+
+found(File, Line, What)

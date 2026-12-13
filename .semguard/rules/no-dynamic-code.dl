@@ -1,0 +1,26 @@
+% No code is built from strings at run time.
+%
+% `eval(...)`, `new Function(...)` and `Function(...)` run text as code: a
+% key, a value or a header that reached one would run inside the Worker
+% (or inside the application using the client) with all its bindings and
+% credentials (THREAT-MODEL.md, G5). workerd refuses most of them anyway; the rule keeps the
+% code from relying on that. Neither src/ nor client/src names `eval` or
+% calls `Function`, with or without `new`. CONTRIBUTING.md, "Security
+% rules".
+
+checked(File) :- ts:file(File), matchesRegex(File, "^(src|client/src)/").
+
+found(File, Line, "eval") :-
+  ts:expr(_, _, name, eval, File, Line),
+  checked(File).
+found(File, Line, "eval") :-
+  ts:expr(_, _, member, eval, File, Line),
+  checked(File).
+found(File, Line, "Function") :-
+  ts:expr(_, _, new, "Function", File, Line),
+  checked(File).
+found(File, Line, "Function") :-
+  ts:expr(_, _, call, "Function", File, Line),
+  checked(File).
+
+found(File, Line, What)

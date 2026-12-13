@@ -2,3 +2,4 @@
 
 export declare function requireKeys(ctx: object, keys: string[]): void;
 export declare function requireLedger(ctx: object, needed: string): void;
+export declare function requireAccounts(ctx: object, ids: string[]): void;

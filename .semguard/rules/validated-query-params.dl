@@ -1,0 +1,84 @@
+% A query parameter is checked before it is used.
+%
+% A query string is the caller's: `?prefix=`, `?after=`, `?snapshot=`,
+% `?limit=` reach a shard's SQL, and an operator's `?suffix=` names
+% Durable Objects. Each value read from a URL's `searchParams` (directly,
+% or through a name bound to them: `const params = ctx.url.searchParams`)
+% is, where it is read, compared (`=== "true"`) or handed straight to a
+% checker (`validate*`, `optional*`, `integerParam`, a regular
+% expression's `test`), or bound to a name that goes to such a checker
+% before it goes to any other call. So no unbounded or malformed value
+% reaches a shard or a Durable Object's name (THREAT-MODEL.md, I23), as
+% validated-path-params holds for path values. CONTRIBUTING.md,
+% "Security rules".
+
+query_params(E) :-
+  ts:expr(E, _, member, searchParams, File, _),
+  startsWith(File, "src/").
+query_params(E) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_init(B, I),
+  query_params(I).
+
+query_get(G, File, Line) :-
+  ts:expr(G, _, call, get, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(G, 0, M),
+  ts:expr(M, _, member, get, _, _),
+  ts:operand(M, 0, P),
+  query_params(P).
+
+checker(N) :-
+  ts:expr(_, _, call, N, _, _),
+  matchesRegex(N, "^(validate\w*|optional[A-Z]\w*|integerParam|test)$").
+
+comparison("==="). comparison("!=="). comparison("=="). comparison("!=").
+compared(G) :-
+  ts:expr(C, _, binary, Op, _, _),
+  comparison(Op),
+  ts:operand(C, _, G).
+checked_arg(G) :-
+  ts:expr(C, _, call, N, _, _),
+  checker(N),
+  ts:argument(C, _, G).
+bound(G) :- ts:binding_init(_, G).
+
+found(File, Line, "query parameter") :-
+  query_get(G, File, Line),
+  !compared(G),
+  !checked_arg(G),
+  !bound(G).
+
+% A name bound to one: checked before any other call gets it.
+read_into(B) :- ts:binding_init(B, G), query_get(G, _, _).
+checked_at(B, min(Line)) :-
+  read_into(B),
+  ts:expr(C, _, call, N, _, Line),
+  checker(N),
+  ts:argument(C, _, X),
+  ts:names(X, B).
+checked(B) :- checked_at(B, _).
+
+found(File, Line, Name) :-
+  read_into(B),
+  !checked(B),
+  ts:binding(B, _, _, Name, File, Line).
+
+passing(Call, File, Line) :-
+  ts:expr(Call, _, call, N, File, Line),
+  startsWith(File, "src/"),
+  !checker(N).
+inside(Call, Id) :- passing(Call, _, _), ts:argument(Call, _, A), ts:expr_node(A, Id).
+inside(Call, Id) :- inside(Call, P), ts:parent(Id, P).
+found(File, Line, Name) :-
+  read_into(B),
+  checked_at(B, At),
+  passing(Call, File, Line),
+  Line < At,
+  inside(Call, Id),
+  ts:expr_node(X, Id),
+  ts:names(X, B),
+  ts:binding(B, _, _, Name, _, _).
+
+found(File, Line, What)

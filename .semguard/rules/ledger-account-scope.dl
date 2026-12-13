@@ -1,0 +1,64 @@
+% A ledger route checks the token's account prefixes before it reaches a shard.
+%
+% A client may be limited to ledger accounts under some prefixes
+% (`scope.accounts`, src/clients.ts). In src/routes-ledger.ts every route
+% that names an account (opening, reading, its entries, a transfer's
+% debited account) calls `requireAccounts` (src/scope.ts) before any
+% shard or coordinator is reached, so a client cannot open, read or debit
+% another tenant's account, nor learn from the answer whether it exists
+% (THREAT-MODEL.md, I21). `requireLedger` alone, which
+% scoped-data-routes accepts, does not do: it says how much of the
+% ledger, not which accounts. Followed from each route handler
+% (`handle*`) through the module's functions that it calls or hands on,
+% as in scoped-data-routes: a function that calls `requireAccounts` covers
+% what it calls or hands on after that line. A call to `callOwner`,
+% `callSharedOwner`, `coordinatorFor` or a stub's `getByName` that no
+% check covers is a finding. CONTRIBUTING.md, "Security rules".
+
+ledger_file("src/routes-ledger.ts").
+
+sink("src/router.ts#callOwner").
+sink("src/router.ts#callSharedOwner").
+sink("src/coordinator.ts#coordinatorFor").
+
+% The first line of a function that checks the account prefixes.
+checked_at(F, min(Line)) :-
+  ref(F, "src/scope.ts#requireAccounts", call, File, Line),
+  ledger_file(File).
+covered(F, Line) :-
+  ref(F, _, _, _, Line), checked_at(F, At), At < Line.
+covered(F, Line) :-
+  top(W, F), ts:expr(_, W, call, _, _, Line), checked_at(F, At), At < Line.
+
+route_function(F) :-
+  symbol(F, function, _),
+  defined_at(F, File, _),
+  ledger_file(File).
+
+reaches(F, G, Line) :-
+  route_function(F),
+  ref(F, G, Kind, _, Line),
+  matchesRegex(Kind, "^(call|value)$"),
+  route_function(G).
+
+exposed(F) :-
+  route_function(F),
+  ts:binding(F, _, function, Name, _, _),
+  matchesRegex(Name, "^handle[A-Z]\w*$").
+exposed(G) :- exposed(F), reaches(F, G, Line), !covered(F, Line).
+
+found(File, Line, Sink) :-
+  exposed(F),
+  ref(F, Sink, call, File, Line),
+  sink(Sink),
+  !covered(F, Line).
+
+top(F, F) :- route_function(F).
+top(C, F) :- top(P, F), ts:function(C, P, _, _, _).
+found(File, Line, "getByName") :-
+  exposed(F),
+  top(W, F),
+  ts:expr(_, W, call, getByName, File, Line),
+  !covered(F, Line).
+
+found(File, Line, What)

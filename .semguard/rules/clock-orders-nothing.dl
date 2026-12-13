@@ -1,0 +1,72 @@
+% The clock never stands in for a sequence number.
+%
+% Versions, commit sequences, LSNs and fences order what happened; they
+% come from counters kept in storage, never from `Date.now()`, which can
+% repeat, jump and go backwards (and on a Durable Object stands still
+% while it runs). A version or fence taken from the clock could be
+% reused after a promotion or a clock step, letting an old write or an old
+% owner pass for a new one (THREAT-MODEL.md, I17, I18, I20; AGENTS.md,
+% "Invariants not to break"). In src/ no binding, property or assignment
+% whose name says seq, version, lsn, fence or attempt is set from an
+% expression that calls `Date.now()`, and no function so named returns
+% one. The one exception is `nextAttempt` (src/coordinator.ts), whose
+% numbers must never repeat even after the counter is purged, and which
+% keeps them increasing with `Math.max(previous + 1, ...)`.
+% CONTRIBUTING.md, "Security rules".
+
+clock(C) :-
+  ts:expr(C, _, call, now, File, _),
+  startsWith(File, "src/"),
+  ts:operand(C, 0, M),
+  ts:expr(M, _, member, now, _, _),
+  ts:operand(M, 0, O),
+  ts:expr(O, _, name, "Date", _, _).
+
+ordering(Name) :-
+  ts:identifier(Name, _, File, _),
+  startsWith(File, "src/"),
+  matchesRegex(Name, "(?i)(seq|version|lsn|fence|attempt)").
+
+% Every expression inside E, E included.
+within_expr(E, E) :- ts:expr(E, _, _, _, _, _).
+within_expr(E, X) :-
+  within_expr(E, Y),
+  ts:expr_node(Y, P),
+  ts:parent(Id, P),
+  ts:expr_node(X, Id).
+from_clock(E) :- within_expr(E, C), clock(C).
+
+found(File, Line, Name) :-
+  ts:binding(B, _, _, Name, File, Line),
+  ordering(Name),
+  ts:binding_init(B, Init),
+  from_clock(Init).
+found(File, Line, Name) :-
+  ts:property(Obj, Name, V),
+  ordering(Name),
+  from_clock(V),
+  ts:expr(V, _, _, _, File, Line).
+found(File, Line, Name) :-
+  ts:assigned(B, V),
+  ts:binding(B, _, _, Name, _, _),
+  ordering(Name),
+  from_clock(V),
+  ts:expr(V, _, _, _, File, Line).
+% An assignment to a member (`state.version = Date.now()`): semguard keeps
+% no fact for the member assigned, so a name so called on the line of an
+% assignment from the clock counts.
+found(File, Line, Name) :-
+  ts:expr(A, _, assign, _, File, Line),
+  ts:operand(A, 0, V),
+  from_clock(V),
+  ts:identifier(Name, _, File, Line),
+  ordering(Name).
+found(File, Line, Name) :-
+  ts:binding(F, _, Kind, Name, File, _),
+  matchesRegex(Kind, "^(function|method)$"),
+  ordering(Name),
+  ts:return(F, E),
+  from_clock(E),
+  ts:expr(E, _, _, _, _, Line).
+
+found(File, Line, What)
