@@ -35,7 +35,10 @@ export interface StrataOptions {
   /**
    * How long one attempt may take, in milliseconds, before it is given up
    * and retried like a lost connection (under the same idempotency key).
-   * Default 10,000; 0 for no limit.
+   * It runs until the whole answer has arrived, its body included (a
+   * value read with `get` or `getBytes` too), so a body that stalls is
+   * given up like a connection that does: raise it to read large values
+   * over a slow link. Default 10,000; 0 for no limit.
    */
   readonly timeoutMs?: number;
   /**
@@ -371,6 +374,28 @@ interface Prepared {
   readonly request: (signal: AbortSignal) => Request;
 }
 
+/**
+ * An answer read to its end: its body is bytes in memory, so nothing that
+ * reads it can meet a dropped connection.
+ */
+interface Answer {
+  readonly status: number;
+  readonly statusText: string;
+  readonly ok: boolean;
+  readonly headers: Headers;
+  readonly body: Uint8Array;
+}
+
+/** An answer whose body broke off: its status came, the rest did not. */
+class BodyFailure extends Error {
+  constructor(
+    readonly status: number,
+    override readonly cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause));
+  }
+}
+
 /** The stratadb client. */
 export class Strata {
   readonly kv: KvApi;
@@ -406,8 +431,11 @@ export class Strata {
     }
   }
 
-  /** @internal Sends one request, retrying what is safe to retry. */
-  async send(request: Send): Promise<Response> {
+  /**
+   * @internal Sends one request, retrying what is safe to retry, and
+   * reads its answer to the end.
+   */
+  async send(request: Send): Promise<Answer> {
     const retries = this.#options.retries ?? 3;
     // Built once, before any attempt: a request this client cannot build
     // (a header value that is not Latin-1, say) is the caller's mistake,
@@ -415,7 +443,7 @@ export class Strata {
     const prepared = this.#prepare(request);
     for (let attempt = 0; ; attempt++) {
       request.signal?.throwIfAborted();
-      let response: Response;
+      let response: Answer;
       try {
         response = await this.#attempt(prepared, request.signal);
       } catch (error) {
@@ -431,7 +459,7 @@ export class Strata {
       if (response.ok || request.accept?.includes(response.status)) {
         return response;
       }
-      const failure = await errorOf(response);
+      const failure = errorOf(response);
       if (
         !RETRYABLE.has(response.status) ||
         attempt >= retries ||
@@ -445,14 +473,15 @@ export class Strata {
   }
 
   /**
-   * One attempt. The time limit runs until the response's headers arrive,
-   * not through its body, so a large value is not cut off mid-transfer;
-   * the caller's signal still cancels the body.
+   * One attempt, its answer's body read to the end. The time limit and
+   * the caller's signal run until then, so a body that stalls is given up
+   * and retried like a lost connection.
+   * @throws BodyFailure when the answer came but its body broke off.
    */
   async #attempt(
     prepared: Prepared,
     caller: AbortSignal | undefined,
-  ): Promise<Response> {
+  ): Promise<Answer> {
     const controller = new AbortController();
     const timeoutMs = this.#options.timeoutMs ?? 10_000;
     const timer =
@@ -481,7 +510,14 @@ export class Strata {
       }
     }
     try {
-      return await this.#fetch(prepared.request(signal));
+      const response = await this.#fetch(prepared.request(signal));
+      return {
+        status: response.status,
+        statusText: response.statusText,
+        ok: response.ok,
+        headers: response.headers,
+        body: await readBody(response, signal),
+      };
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -573,7 +609,7 @@ export class KvApi {
     if (response === null) {
       return null;
     }
-    return { ...readMeta(response), value: await response.text() };
+    return { ...readMeta(response), value: decode(response.body) };
   }
 
   /** Reads a key as bytes, exactly as stored. Null when it does not exist. */
@@ -587,7 +623,7 @@ export class KvApi {
     }
     return {
       ...readMeta(response),
-      value: new Uint8Array(await response.arrayBuffer()),
+      value: response.body,
     };
   }
 
@@ -626,7 +662,7 @@ export class KvApi {
       body: value as BodyInit,
       signal: options.signal,
     });
-    const body = await json<{
+    const body = json<{
       key: string;
       outcome: string;
       version: number;
@@ -650,7 +686,7 @@ export class KvApi {
 
   /** Deletes a key. Succeeds whether or not it existed. */
   async delete(key: string, options: DeleteOptions = {}): Promise<void> {
-    const response = await this.client.send({
+    await this.client.send({
       method: "DELETE",
       path: keyPath(key),
       headers: {
@@ -662,7 +698,6 @@ export class KvApi {
       },
       signal: options.signal,
     });
-    await response.body?.cancel();
   }
 
   /**
@@ -742,7 +777,7 @@ export class KvApi {
       try {
         while (failure === undefined && next < chunks.length) {
           const index = next++;
-          results[index] = await json<BatchResult>(
+          results[index] = json<BatchResult>(
             await this.client.send({
               method: "POST",
               path: "/batch/get",
@@ -791,7 +826,7 @@ export class KvApi {
     };
   }
 
-  async #read(key: string, options: GetOptions): Promise<Response | null> {
+  async #read(key: string, options: GetOptions): Promise<Answer | null> {
     const response = await this.client.send({
       method: "GET",
       path: keyPath(key),
@@ -810,7 +845,6 @@ export class KvApi {
       signal: options.signal,
     });
     if (response.status === 404) {
-      await response.body?.cancel();
       return null;
     }
     return response;
@@ -856,7 +890,7 @@ export class TransactionsApi {
       json: { reads: commit.reads ?? [], writes: commit.writes },
       signal: options.signal,
     });
-    const body = await json<{
+    const body = json<{
       snapshot?: number;
       snapshots?: Record<string, number>;
       versions?: Record<string, number>;
@@ -945,7 +979,6 @@ export class LedgerApi {
       signal: options.signal,
     });
     if (response.status === 404) {
-      await response.body?.cancel();
       return null;
     }
     return json<Account>(response);
@@ -981,7 +1014,7 @@ export class LedgerApi {
       },
       signal: options.signal,
     });
-    const body = await json<Omit<Transfer, "replayed">>(response);
+    const body = json<Omit<Transfer, "replayed">>(response);
     return {
       ...body,
       replayed: response.headers.get("idempotent-replayed") === "true",
@@ -1043,6 +1076,7 @@ interface BatchChunk {
 function batchChunks(keys: readonly string[]): string[][] {
   const bySlot = new Map<number, string[]>();
   for (const key of new Set(keys)) {
+    wellFormed(key, "key");
     const slot = slotOf(key);
     const group = bySlot.get(slot);
     if (group === undefined) {
@@ -1058,6 +1092,17 @@ function batchChunks(keys: readonly string[]): string[][] {
     let piece: BatchChunk = { keys: [], bytes: 0 };
     for (const key of group) {
       const bytes = batchBytes(key);
+      if (bytes > BATCH_KEYS_BYTES) {
+        // No request could carry it (the server would refuse the key in
+        // any case): say so here rather than send one it answers 413.
+        throw new StrataError(
+          0,
+          "invalid_request",
+          `stratadb: a key of ${bytes - 1} bytes as JSON does not fit a batch request`,
+          null,
+          null,
+        );
+      }
       if (
         piece.keys.length === LIMITS.batchKeys ||
         piece.bytes + bytes > BATCH_KEYS_BYTES
@@ -1099,10 +1144,35 @@ function segment(value: string, label: string): string {
   if (value === "." || value === "..") {
     throw new TypeError(`${label} must not be "." or ".."`);
   }
+  wellFormed(value, label);
   return encodeURIComponent(value);
 }
 
-function readMeta(response: Response): Omit<KvValue, "value"> {
+/**
+ * A lone UTF-16 surrogate: with the `u` flag a well-formed pair is one
+ * code point, which is not in the category, so only a half of one matches.
+ */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/**
+ * Refuses a string with a lone surrogate (half of a pair), which has no
+ * UTF-8: encodeURIComponent would throw a URIError for it, and the
+ * server refuses such a key.
+ * @throws StrataError `invalid_request` (status 0, nothing sent).
+ */
+function wellFormed(value: string, label: string): void {
+  if (LONE_SURROGATE.test(value)) {
+    throw new StrataError(
+      0,
+      "invalid_request",
+      `stratadb: ${label} must be well-formed Unicode (no lone surrogate)`,
+      null,
+      null,
+    );
+  }
+}
+
+function readMeta(response: Answer): Omit<KvValue, "value"> {
   const expiresAt = response.headers.get("x-stratadb-expires-at");
   return {
     version: Number((response.headers.get("etag") ?? "").replaceAll('"', "")),
@@ -1112,13 +1182,13 @@ function readMeta(response: Response): Omit<KvValue, "value"> {
   };
 }
 
-async function errorOf(response: Response): Promise<StrataError> {
+function errorOf(response: Answer): StrataError {
   const retryAfter = response.headers.get("retry-after");
   let code = "http_error";
   let reason = response.statusText;
   let requestId = response.headers.get("x-request-id");
   try {
-    const body = await json<{
+    const body = json<{
       error?: string;
       reason?: string;
       requestId?: string;
@@ -1146,10 +1216,9 @@ async function errorOf(response: Response): Promise<StrataError> {
  *   something in front of stratadb answered, and a write may or may not
  *   have reached it.
  */
-async function json<T>(response: Response): Promise<T> {
-  const text = await response.text();
+function json<T>(response: Answer): T {
   try {
-    return JSON.parse(text) as T;
+    return JSON.parse(decode(response.body)) as T;
   } catch {
     throw new StrataError(
       response.status,
@@ -1161,17 +1230,74 @@ async function json<T>(response: Response): Promise<T> {
   }
 }
 
-/** A request that got no answer, as a StrataError the caller can test. */
+/**
+ * A request that got no answer, or only part of one (its status, with the
+ * body broken off), as a StrataError the caller can test: "network" or
+ * "timeout", whose outcome is unknown.
+ */
 function transportError(error: unknown): StrataError {
+  const status = error instanceof BodyFailure ? error.status : 0;
+  const cause = error instanceof BodyFailure ? error.cause : error;
   const timedOut =
-    error instanceof DOMException && error.name === "TimeoutError";
+    cause instanceof DOMException && cause.name === "TimeoutError";
   return new StrataError(
-    0,
+    status,
     timedOut ? "timeout" : "network",
-    error instanceof Error ? error.message : String(error),
+    cause instanceof Error ? cause.message : String(cause),
     null,
     null,
   );
+}
+
+/**
+ * Reads a response's body to its end, or until `signal` aborts (which
+ * cancels it even when the response does not follow the signal itself).
+ * The one place the client reads a body from the network.
+ * @throws BodyFailure when the body breaks off or `signal` aborts.
+ */
+async function readBody(
+  response: Response,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  const stream = response.body;
+  if (stream === null) {
+    return new Uint8Array(0);
+  }
+  const reader = stream.getReader();
+  // A cancel resolves a pending read as done; the check after it throws.
+  const onAbort = () => void reader.cancel(signal.reason).catch(() => {});
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      chunks.push(value);
+      size += value.byteLength;
+    }
+    signal.throwIfAborted();
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, at);
+      at += chunk.byteLength;
+    }
+    return bytes;
+  } catch (error) {
+    void reader.cancel(error).catch(() => {});
+    throw new BodyFailure(response.status, error);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/** UTF-8 text, as Response.text() decodes it. */
+function decode(bytes: Uint8Array): string {
+  return new TextDecoder().decode(bytes);
 }
 
 /**

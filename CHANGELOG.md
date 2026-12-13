@@ -521,6 +521,25 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- An answer whose body breaks off after its status (a dropped
+  connection) is a `StrataError` with code `network` (or `timeout`), the
+  answer's status and `outcomeUnknown` true, and is retried under the same
+  idempotency key like a lost connection. Before, the caller got a raw
+  `TypeError` from reading the body, with no `outcomeUnknown` to test; a
+  caller that retried `ledger.transfer` without its own `id` got a fresh
+  default id and could move the money twice.
+- `timeoutMs` now runs until the whole answer has arrived, its body
+  included (values read with `get` and `getBytes` too), not only until its
+  headers: a body that stalled hung the call for good and was never
+  retried. Raise `timeoutMs` to read large values over a slow link.
+- A key or account id with a lone UTF-16 surrogate throws a `StrataError`
+  `invalid_request` (status 0, nothing sent) instead of a raw `URIError`
+  from `encodeURIComponent`; `kv.getMany` refuses one too. The server now
+  refuses such keys (400).
+- `kv.getMany` throws a `StrataError` `invalid_request` for a key too
+  large for any batch request, instead of sending an empty batch the
+  server answers 400.
+
 - `StrataErrorCode` names every code the server answers with: it lacked
   `transaction_not_prepared`, `transfer_not_prepared`,
   `rebalance_in_progress`, `stale_map`, `slot_migrating`,

@@ -672,6 +672,141 @@ describe("client: retries", () => {
     expect(calls).toBe(1);
   });
 
+  it("reports a body that breaks off as a StrataError, and retries it under the same key", async () => {
+    // Before, a body that broke off after the status reached the caller as
+    // a raw TypeError: no outcomeUnknown to test, and a caller retrying a
+    // transfer without its own id would have moved money twice (found in
+    // review).
+    const broken = (status: number) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"key":'));
+            controller.error(new TypeError("connection reset"));
+          },
+        }),
+        { status, headers: { "content-type": "application/json" } },
+      );
+    for (const status of [201, 503, 404]) {
+      const db = client({
+        retries: 0,
+        fetch: () => Promise.resolve(broken(status)),
+      });
+      for (const call of [
+        () => db.kv.put("k", "v"),
+        () => db.kv.get("k"),
+        () => db.kv.getBytes("k"),
+        () => db.ledger.transfer({ from: "a", to: "b", amount: 1 }),
+      ]) {
+        const error = await call().catch((e: unknown) => e);
+        expect(error, String(status)).toBeInstanceOf(StrataError);
+        expect(error).toMatchObject({ status, code: "network" });
+        expect((error as StrataError).outcomeUnknown).toBe(true);
+      }
+    }
+
+    const ids: (string | null)[] = [];
+    let breakNext = false;
+    const db = client({
+      fetch: async (request) => {
+        ids.push(request.headers.get("idempotency-key"));
+        const answer = await worker(request);
+        if (breakNext) {
+          breakNext = false;
+          await answer.body?.cancel();
+          return broken(answer.status);
+        }
+        return answer;
+      },
+    });
+    const from = unique("client-body:a");
+    const to = unique("client-body:b");
+    await db.ledger.openAccount(from, "system");
+    await db.ledger.openAccount(to);
+    ids.length = 0;
+    breakNext = true;
+    const moved = await db.ledger.transfer({ from, to, amount: 5 });
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBe(ids[1]);
+    expect(moved.replayed).toBe(true);
+    expect((await db.ledger.account(to))?.balance).toBe(5);
+  });
+
+  it("gives up a body that stalls once the attempt's time is up", async () => {
+    // The time limit stopped at the headers: a body that never ended hung
+    // the call for good, and was never retried (found in review).
+    const stalled = (status: number) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"err'));
+          },
+        }),
+        { status, headers: { "content-type": "application/json" } },
+      );
+    for (const status of [503, 200]) {
+      let calls = 0;
+      const db = client({
+        timeoutMs: 30,
+        retries: 1,
+        fetch: () => {
+          calls += 1;
+          return Promise.resolve(stalled(status));
+        },
+      });
+      for (const call of [() => db.kv.put("k", "v"), () => db.kv.get("k")]) {
+        calls = 0;
+        const error = await call().catch((e: unknown) => e);
+        expect(error, String(status)).toBeInstanceOf(StrataError);
+        expect(error).toMatchObject({ status, code: "timeout" });
+        expect((error as StrataError).outcomeUnknown).toBe(true);
+        expect(calls).toBe(2);
+      }
+    }
+  });
+
+  it("refuses a key with a lone surrogate before sending anything", async () => {
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    for (const call of [
+      () => db.kv.get("a\ud800"),
+      () => db.kv.put("\udc00", "v"),
+      () => db.kv.delete("a\ud800b"),
+      () => db.kv.getMany(["ok", "a\ud800"]),
+      () => db.ledger.account("a\ud800"),
+    ]) {
+      const error = await call().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(StrataError);
+      expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+      expect((error as StrataError).outcomeUnknown).toBe(false);
+    }
+    expect(calls).toBe(0);
+    // A whole pair is fine.
+    const key = unique("client-pair:\ud83d\ude00");
+    await db.kv.put(key, "v");
+    expect((await db.kv.get(key))?.value).toBe("v");
+  });
+
+  it("refuses a key no batch request could carry, instead of sending an empty one", async () => {
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    const huge = "k".repeat(LIMITS.batchBodyBytes);
+    const error = await db.kv.getMany(["a", huge]).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+    expect(calls).toBe(0);
+  });
+
   it("checks health and sends the caller name", async () => {
     const callers: (string | null)[] = [];
     const db = client({
