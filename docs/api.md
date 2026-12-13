@@ -432,7 +432,12 @@ Things to know:
   minute per caller name (`x-stratadb-caller`, or "untagged"), enough for
   any normal load and low enough to cut off a caller stuck in a loop. The
   caller chooses its own name, so this budget guards against runaway
-  Workers of the same account, not against one that means harm.
+  Workers of the same account, not against one that means harm. Nor do
+  tokens and scopes: any Worker on the same Cloudflare account can bind
+  the Durable Object namespaces themselves (`SHARD`, `DIRECTORY`,
+  `COORDINATOR`, by `script_name`) and call their methods, operator
+  actions included, without a token. Deploy stratadb to an account whose
+  Workers you trust as you trust the admin token (THREAT-MODEL.md, N2).
 - **Responses** carry `x-content-type-options: nosniff` and are `no-store`
   unless a route allows revalidated reuse.
 

@@ -106,7 +106,14 @@ Two in a row, or 5xx, warrant a look at the logs.
 ## Logs
 
 Every log line is one JSON object (Workers Logs, or `npx wrangler tail
-stratadb`). Useful fields:
+stratadb`). Useful fields are below.
+
+`wrangler tail` is not filtered like Workers Logs: it streams each
+invocation's trace event to your terminal, with the request's URL (its
+path names keys, account ids, prefixes and cursors), and with
+`--format json` its headers. Keep its output out of shared terminals,
+tickets and chat, and filter it down to the `logs` you need before
+keeping any.
 
 | Field                                    | Meaning                                                                  |
 | ---------------------------------------- | ------------------------------------------------------------------------ |

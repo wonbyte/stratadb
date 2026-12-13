@@ -66,6 +66,11 @@ and the docs site do not ship in the Worker.
 - N1 Denial of service by an authenticated client within its rate limit. Reason: accepted risk. Source:
   SECURITY.md.
 - N2 Anything that needs the Cloudflare account itself. Reason: trusted principal. Source: SECURITY.md.
+  That includes every Worker deployed on the same account: one can bind `SHARD`, `DIRECTORY` and
+  `COORDINATOR` by `script_name` (and the KV namespaces and R2 bucket by id) and call the Durable Objects'
+  RPC methods directly, operator actions included (restore, promotion, slot moves, purges), with no token
+  at all. Tokens and scopes isolate callers of the Worker's HTTP routes and service binding, not code on
+  the same account; deploy stratadb to an account whose every Worker is trusted as P5 is.
 - N3 Deleted values staying in R2 backup history for 30 to 37 days (and the bytes of a large write that
   never committed, until the orphan sweep and the trash delete them, 33 to 34 days). Reason: documented
   behaviour with an erasure procedure. Source: SECURITY.md, docs/runbook.md "Erasing data".
@@ -366,9 +371,12 @@ and the docs site do not ship in the Worker.
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Nor does the platform log them: Workers Logs' invocation logs (on by default, one per
   request, with its URL and headers) and traces (which record URLs) are turned off in `wrangler.jsonc`
-  (`observability.logs.invocation_logs` and `observability.traces.enabled` false), checked by
-  `test/repo-config.test.ts`; a Worker deployed before that setting keeps writing them until it is
-  deployed again, and lines already written stay for Workers Logs' retention period (docs/deploying.md).
+  (`observability.logs.invocation_logs` and `observability.traces.enabled` false), as are real-time
+  Issues, query strings are redacted from any URL still recorded, and no Logpush job or Tail Worker
+  receives invocations (`logpush`, `tail_consumers`), checked by `test/repo-config.test.ts`; a Worker
+  deployed before that setting keeps writing them until it is deployed again, and lines already written
+  stay for Workers Logs' retention period (docs/deploying.md). `wrangler tail`, which an operator runs by
+  hand, does print each request's URL to the operator's terminal (docs/runbook.md, "Logs").
   Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
   `no-logged-secrets` (no path, prefix, `after` or `cursor`, nor a slot move's row key `pk`, is logged;
   the /admin audit line, which logs an operator's path, is its one marked exception) and
