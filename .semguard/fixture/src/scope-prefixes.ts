@@ -64,3 +64,16 @@ export function goodDeclared(keys: string[], scope: ClientScope): ClientScope {
   scope.keys = keys.length > 0 ? [...(keys as string[])] : null;
   return { ...EVERYTHING, keys };
 }
+// A way around it (found in review): `keys` set in a const that is then
+// spread into the scope.
+export function badSpreadName(keys: string[]) {
+  const part = { keys };
+  return { ...part, ledger: "read", accounts: null };
+}
+export function goodSpreadName(keys: string[]) {
+  for (const prefix of keys) {
+    validatePrefix(prefix);
+  }
+  const part = { keys };
+  return { ...part, ledger: "read", accounts: null };
+}

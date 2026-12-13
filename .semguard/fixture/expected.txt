@@ -341,6 +341,7 @@ src/scope-prefixes.ts:44 scope-prefixes-validated
 src/scope-prefixes.ts:47 scope-prefixes-validated
 src/scope-prefixes.ts:53 scope-prefixes-validated
 src/scope-prefixes.ts:57 scope-prefixes-validated
+src/scope-prefixes.ts:70 scope-prefixes-validated
 src/shard.ts:12 authenticated-routes
 src/shard.ts:15 kv-writers
 src/shard.ts:16 kv-writers

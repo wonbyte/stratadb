@@ -11,7 +11,9 @@
 % `ledger` and `accounts`, or with `keys` and a spread (`{ ...FULL, keys }`),
 % or with `keys` returned from a function declared to return a
 % `ClientScope` or set to a name declared one, or handed to
-% `Object.assign`; and any assignment to a `.keys` (`s.keys = keys`). Its
+% `Object.assign`, or set to a `const` that is spread into another object
+% (followed from the spread to its initializer); and any assignment to a
+% `.keys` (`s.keys = keys`). Its
 % `keys` is a literal (`null`, an array of string literals), an UPPER_CASE
 % constant's member, or made only of names (spread into an array, cast,
 % chosen by a conditional) that were validated: the name itself passed to
@@ -55,6 +57,14 @@ scope_value(V) :-
   ts:operand(M, 0, G),
   ts:expr(G, _, name, "Object", _, _),
   ts:argument(C, _, O).
+% Or a `const` set to an object with `keys` and spread into another
+% (`const part = { keys }; return { ...part, ledger, accounts }`).
+scope_value(V) :-
+  has_keys(O, V),
+  ts:binding_init(B, O),
+  ts:spread(_, X),
+  ts:expr(X, _, name, _, _, _),
+  ts:names(X, B).
 % `x.keys = value`: the assignment's operand is its value.
 scope_value(V) :-
   ts:expr(A, _, assign, _, File, Line),
