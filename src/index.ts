@@ -28,6 +28,7 @@ import {
   traceOf,
   TRACEPARENT_HEADER,
   traceparentOf,
+  type Trace,
 } from "./observability";
 import { enforceRateLimit, fromEdge, recentlyThrottled } from "./rate-limit";
 import { warmShardMap } from "./router";
@@ -177,10 +178,11 @@ async function route(ctx: RequestContext): Promise<Response> {
   ctx.scope = caller.scope;
   if (path.startsWith(ADMIN_PREFIX) && ctx.request.method !== "GET") {
     // The audit trail of operator actions: what was asked, and when.
+    const method: string = ctx.request.method;
     // semguard: -no-logged-secrets -- an /admin path names shards, clients and actions, never keys or account ids
     log("info", "admin request", {
       requestId: ctx.requestId,
-      method: ctx.request.method,
+      method,
       // semguard: -log-fields-flat -- an /admin path, as above
       path,
     });
@@ -275,7 +277,7 @@ export default {
       client: "",
       scope: NO_SCOPE,
     };
-    const trace = traceOf(request);
+    const trace: Trace = traceOf(request);
     const response = await respond(ctx);
 
     response.headers.set(REQUEST_ID_HEADER, ctx.requestId);

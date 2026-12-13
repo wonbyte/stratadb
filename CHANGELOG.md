@@ -10,6 +10,57 @@ changes.
 
 ### Unreleased
 
+- Logs: Workers Logs' invocation logs and traces are turned off in
+  `wrangler.jsonc` (`observability.logs.invocation_logs` and
+  `observability.traces.enabled`, both `false`); the Worker's own log
+  lines stay on. Invocation logs are on by default and recorded every
+  request's URL (its path names keys, account ids, prefixes and cursors)
+  and headers. A deployment made before this keeps writing them until it
+  is deployed again, and the lines it wrote stay for Workers Logs'
+  retention period (docs/deploying.md, "Workers Logs"). A test fails if
+  the setting is removed.
+
+- Logs: a failed Cache API write (`cache write failed`) and an
+  unreachable rate limiter are logged by the error's name alone
+  (`errorNameFields`, `src/log.ts`), and a failed Cache API read fails
+  the request as a `CacheReadError` that names only the platform error:
+  the Cache API's messages quote the entry's URL, which holds a key, and
+  a limiter's may quote its key, a client address.
+- Logs: the slot-move lines name a move's id and shards `moveId`,
+  `fromShard` and `toShard` (were `id`, `from`, `to`), a promotion's
+  source is `sourceShard` (was `source`), and `restored copy advanced`
+  logs `fromLsn` and `toLsn` (were `from`, `to`): those generic names are
+  no longer trusted by `log-fields-flat`. Update saved Workers Logs
+  queries that filter on them.
+- docs/runbook.md: `txnRef` is on the single-slot `kv commit` line too,
+  and is the `logRef` of the idempotency key as stored, which for a
+  key-scoped client is `@<client>:<Idempotency-Key>`; the instructions
+  said to hash the header alone.
+
+- Development only: semguard rules closed against ways around them found
+  in review, each a caught fixture example: `log-fields-flat` (a name on
+  its list vouches only for a flat value, a member of one of the
+  service's records, the shard's name, a domain error's code or a string
+  named as the field, so not `{ id: mark.id }`, a destructured `{ id }`,
+  `{ state: item.name }` or `{ failure: result.error }`; `id`, `from`,
+  `to` and `source` are off the list; the message is a literal or a
+  template of flat values; `errorFields` takes a caught error; `log` is
+  not aliased, `.call`-ed, `Reflect.apply`-ed, imported as a namespace or
+  given spread arguments), `scope-prefixes-validated` (a scope spread from
+  a constant, declared or returned as a `ClientScope`, merged with
+  `Object.assign` or assigned `.keys =` is checked, and `validatePrefix`
+  of something else no longer counts), `env-never-whole` (`Response.json`,
+  `jsonResponse`, `new Response`, `Array.from`, a whole value's
+  `.entries()`, and any function but a list of the project's own),
+  `sql-text-from-constants` (only src/changelog.ts's `placeholders`, of a
+  count; a receiver declared with an object type that has `exec`). New
+  rules `client-errors-quote-no-input` and `client-requests-no-redirect`.
+
+- Development only: the client's publish job installs with
+  `npm ci --ignore-scripts`, so no dependency's install script runs while
+  the job holds `id-token` (which can publish the client); a test fails if
+  a job holding `id-token` installs with scripts.
+
 - Transfers: a cross-shard transfer committed with a leg lost to a
   restore is put right when it is sent again after a rebalance has put
   both accounts on one shard. The one-shard path answered
@@ -56,10 +107,11 @@ commit` line names its idempotency key by `txnRef` (its `logRef`),
 
 - Slot moves during a deploy: a changed row from a source on older code
   (fewer columns) keeps the target's values of the missing columns only
-  when it is still the same row (a hold's or transaction part's attempt,
-  a commit record's sequence number). A hold, part or commit record the
-  source made afresh under the same key took the replaced row's
-  `adopted_from` or `peers` before; it now gets the schema defaults.
+  when it is still the same row (a hold's attempt, a commit record's
+  sequence number). A hold or commit record the source made afresh under
+  the same key took the replaced row's `adopted_from` or `peers` before;
+  it now gets the schema defaults. (A multi-slot transaction's parts never
+  travel with a slot.)
 
 - Multi-slot key-value transactions: a transaction under a reused
   idempotency key no longer drops a promoted copy's restored (or given
@@ -747,6 +799,23 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- An error the client makes for a request it cannot build names the bad
+  input without its value. Before, it copied the platform's message,
+  which quotes the token, an idempotency key or the URL's password; the
+  token, `caller` and `url` are now checked when the client is made (a
+  `TypeError`), and header values before each request.
+- Redirects are no longer followed (requests are sent with
+  `redirect: "manual"`): a redirect is a `bad_response` StrataError
+  (outcome unknown), never retried. Following one sent the token, and a
+  write's body, wherever it pointed.
+- A `url` of plain `http:` is refused unless it names this machine
+  (`localhost`, `127.0.0.1`, `[::1]`) or a `binding` carries the
+  requests: the token would cross the network in the clear. A `url` with
+  a user name or password is refused.
+- An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB, exported); a
+  larger one, or one whose `Content-Length` says so, is a `bad_response`
+  StrataError, never retried, instead of being read into memory whole.
 
 - A lone UTF-16 surrogate in a `kv.list` prefix or `after`, a string
   value of `kv.put`, or a key or value of `transactions.read` /

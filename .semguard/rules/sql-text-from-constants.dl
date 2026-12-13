@@ -6,12 +6,14 @@
 % column list or a `WHERE` clause spliced into a template from what a
 % caller passed would be an injection (THREAT-MODEL.md, I5, I8). So in
 % src/, the first argument of `sql.exec` (on a `sql` or `.sql`, a name
-% declared `SqlStorage`, or a local set to one; `exec` is never taken off
+% declared `SqlStorage` or an object type with an `exec`, or a local set to
+% one; `exec` is never taken off
 % it, as by `.bind`) is a string literal, an UPPER_CASE `const` set to SQL
 % text (not a parameter or `let`), a `const` set to SQL text, or a
 % template whose every substitution is SQL text: a string literal, an
 % UPPER_CASE constant (`HOLD_COLUMNS`), a `const` set to SQL text (`where`,
-% `columns`), a conditional or `??` / `||` of SQL text, `placeholders(n)`,
+% `columns`), a conditional or `??` / `||` of SQL text, `placeholders(n)` (src/changelog.ts's,
+% of a number literal, a `.length` or a name declared `number`),
 % or a table spec's `.name`, `.columns` or `.primaryKey` (a name `spec`,
 % which by convention holds one of the module's table specs:
 % `LOGGED_TABLES`, `specOf`, `trackedSpec`; one set to an object literal
@@ -35,6 +37,14 @@ sql_receiver(R) :-
   ts:names(R, B),
   ts:binding_init(B, I),
   sql_receiver(I).
+% Or one declared with an object type of its own that has an `exec`
+% (`s: { exec(query: string): unknown }`): SqlStorage by another name.
+sql_receiver(R) :-
+  ts:expr(R, _, name, _, _, _),
+  ts:names(R, B),
+  ts:binding_type(B, T),
+  ts:type(T, "type_literal", _, _, _),
+  ts:type_member(T, "exec", _, _).
 
 sql_exec(C, File, Line) :-
   ts:expr(C, _, call, exec, File, Line),
@@ -105,6 +115,22 @@ bad(X) :-
 bad(X) :-
   ts:expr(X, _, call, Method, _, _),
   notMatchesRegex(Method, "^(placeholders|slice|map|join)$").
+% `placeholders(n)` is src/changelog.ts's (question marks only), of a
+% count: a number literal, a `.length`, or a name declared `number`.
+placeholders_call(X) :-
+  ts:expr(X, _, call, placeholders, _, _),
+  ts:operand(X, 0, F),
+  ts:names(F, "src/changelog.ts#placeholders").
+count(A) :- ts:expr(A, _, number, _, _, _).
+count(A) :- ts:expr(A, _, member, length, _, _).
+count(A) :-
+  ts:expr(A, _, name, _, _, _),
+  ts:names(A, B),
+  ts:binding_type(B, T),
+  ts:type(T, "number", _, _, _).
+counted(X) :- ts:argument(X, 0, A), count(A).
+bad(X) :- ts:expr(X, _, call, placeholders, _, _), !placeholders_call(X).
+bad(X) :- placeholders_call(X), !counted(X).
 bad(X) :-
   ts:expr(X, _, call, Method, _, _),
   matchesRegex(Method, "^(slice|map|join)$"),

@@ -29,3 +29,38 @@ export function goodStored(stored: { keys: string[] | null }) {
     accounts: null,
   };
 }
+// Ways around it (found in review): a scope spread from a constant, a
+// validatePrefix of something else, `keys` assigned or merged in.
+interface ClientScope {
+  keys: string[] | null;
+  ledger: string;
+  accounts: string[] | null;
+}
+export function badSpread(keys: string[]) {
+  return { ...EVERYTHING, keys: [...keys] };
+}
+export function badOtherPrefix(keys: string[]) {
+  validatePrefix("");
+  return { keys: [...keys], ledger: "read", accounts: null };
+}
+export function badAssigned(keys: string[], scope: ClientScope) {
+  scope.keys = keys;
+  return scope;
+}
+export function badMerged(keys: string[]) {
+  return Object.assign(
+    { keys: null, ledger: "read", accounts: null },
+    { keys },
+  );
+}
+export function badDeclared(keys: string[]): ClientScope {
+  const scope: ClientScope = { keys, ledger: "read", accounts: null };
+  return scope;
+}
+export function goodDeclared(keys: string[], scope: ClientScope): ClientScope {
+  for (const prefix of keys) {
+    validatePrefix(String(prefix));
+  }
+  scope.keys = keys.length > 0 ? [...(keys as string[])] : null;
+  return { ...EVERYTHING, keys };
+}

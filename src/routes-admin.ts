@@ -49,6 +49,7 @@ import {
   deleteClient,
   listClients,
   MAX_CREATE_CLIENT_BODY_BYTES,
+  type LedgerAccess,
 } from "./clients";
 import { loadConfig, saveConfig, validateConfig } from "./config";
 import { log } from "./log";
@@ -185,10 +186,12 @@ async function postClient(ctx: RequestContext): Promise<Response> {
   // there are, 0 for every key or account (a scope's list is never empty).
   const keyPrefixes: number = created.scope.keys?.length ?? 0;
   const accountPrefixes: number = created.scope.accounts?.length ?? 0;
+  const client: string = created.name;
+  const ledger: LedgerAccess = created.scope.ledger;
   log("info", "api client created", {
     requestId: ctx.requestId,
-    client: created.name,
-    ledger: created.scope.ledger,
+    client,
+    ledger,
     keyPrefixes,
     accountPrefixes,
   });
@@ -200,7 +203,8 @@ async function deleteClientRoute(
   name: string,
 ): Promise<Response> {
   await deleteClient(ctx.env, name);
-  log("info", "api client revoked", { requestId: ctx.requestId, client: name });
+  const client: string = name;
+  log("info", "api client revoked", { requestId: ctx.requestId, client });
   return new Response(null, { status: 204 });
 }
 

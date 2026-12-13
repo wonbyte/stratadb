@@ -49,10 +49,11 @@ import {
   defaultCacheStore,
   readThroughCache,
   type CachedRead,
+  type CacheStatus,
 } from "./read-cache";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
-import type { WriteCondition } from "./shard";
+import type { PutOutcome, WriteCondition } from "./shard";
 import { MAX_VALUE_BYTES, validateKey, validatePrefix } from "./validation";
 
 /** Query parameter selecting a snapshot for GET. */
@@ -247,9 +248,10 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
     snapshot === null
       ? await readLatest(ctx, key)
       : await readAtSnapshot(ctx, key, snapshot);
+  const cache: CacheStatus = read.cache;
   log("info", "kv read", {
     requestId: ctx.requestId,
-    cache: read.cache,
+    cache,
     found: read.item.version !== null,
   });
 
@@ -358,7 +360,9 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
     // A replay of an earlier request: its upload is the one kept.
     ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
   }
-  const { outcome, version, replayed } = result;
+  const outcome: PutOutcome = result.outcome;
+  const replayed: boolean = result.replayed;
+  const version = result.version;
   log("info", "kv write", { requestId: ctx.requestId, outcome, replayed });
   return jsonResponse(
     outcome === "created" && !replayed ? 201 : 200,
@@ -467,11 +471,9 @@ async function deleteValue(
   const result = await callOwner(ctx.env, [key], (shard) =>
     shard.deleteValue(key, condition, idempotencyKey),
   );
-  log("info", "kv delete", {
-    requestId: ctx.requestId,
-    existed: result.existed,
-    replayed: result.replayed,
-  });
+  const existed: boolean = result.existed;
+  const replayed: boolean = result.replayed;
+  log("info", "kv delete", { requestId: ctx.requestId, existed, replayed });
   return new Response(null, {
     status: 204,
     headers: { [SNAPSHOT_HEADER]: String(result.snapshot) },

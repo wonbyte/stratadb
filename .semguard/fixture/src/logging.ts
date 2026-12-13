@@ -23,7 +23,7 @@ export function good(request: Request, result: { value: string }) {
   log("warn", "rate limited", {
     requestId: "r",
     ...(client === null ? { caller: "svc" } : {}),
-    outcome: result.value,
+    outcome: result.value === "" ? "empty" : "some",
   });
   console.error(JSON.stringify({ message: "x", client: "default" }));
   log("info", "sweep", { prefix: BLOB_KEY_PREFIX, path: "/admin/config" });
@@ -45,7 +45,8 @@ export function badCarried(url: URL, request: Request, key: string) {
 }
 export function goodCarried(url: URL, key: string) {
   const ctx = { url, requestId: "r" };
-  log("info", "read", { requestId: ctx.requestId });
+  const requestId: string = ctx.requestId;
+  log("info", "read", { requestId });
   const found = key.length > 0;
   log("info", "read", { found });
 }

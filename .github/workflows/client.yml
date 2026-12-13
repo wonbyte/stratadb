@@ -56,7 +56,11 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
-      - run: npm ci
+      # No install scripts: this job holds id-token, which can publish the
+      # client, and a dependency's install script would run with it. The
+      # job only needs tsc, which installs as plain files. A test
+      # (test/workflows.test.ts) fails if a job with id-token drops this.
+      - run: npm ci --ignore-scripts
 
       # The client's own tests run in the main suite (test/client.test.ts),
       # and `npm run check` type-checks it: the check job above. Here it is

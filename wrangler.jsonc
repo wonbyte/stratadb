@@ -11,9 +11,21 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-27",
   // Workers Logs: every console.log line (the structured JSON logs) is kept
-  // and searchable in the dashboard.
+  // and searchable in the dashboard. Invocation logs are off: Cloudflare
+  // writes one per request by default, with the request's URL (its path:
+  // keys, account ids, prefixes, cursors) and headers, which no log line
+  // may carry (THREAT-MODEL.md, G1). Traces are off for the same reason:
+  // their spans record URLs. test/repo-config.test.ts fails if either is
+  // turned back on.
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": false
+    }
   },
   "durable_objects": {
     "bindings": [

@@ -17,11 +17,16 @@ the ledger, with retries that never apply a write twice.
   status, the machine-readable `code`, the `reason` and the `requestId`,
   including a request that got no answer (status 0, code `network` or
   `timeout`), an answer whose body broke off or stalled (its status, code
-  `network` or `timeout`), a success whose body is not JSON (code
-  `bad_response`) and a request the client could not build, such as a
+  `network` or `timeout`), a success whose body is not JSON, a redirect
+  or an answer larger than `MAX_RESPONSE_BYTES` (code `bad_response`,
+  never retried) and a request the client could not build, such as a
   header value with a newline or a key, prefix or string value with a
   lone UTF-16 surrogate
-  (status 0, code `invalid_request`, never sent).
+  (status 0, code `invalid_request`, never sent). Such an error names the
+  input it refuses, never its value: no token, idempotency key or URL
+  password ends up in your logs through one.
+- **Never redirected.** A redirect is not followed (it would take the
+  token and a write's body elsewhere): it is a `bad_response` error.
 - **Cancellable.** Every key-value, transaction and ledger call takes a
   `signal`.
 
@@ -136,7 +141,7 @@ try {
 A `StrataError` with `outcomeUnknown` true means the write may or may
 not have been applied: send it again with the same `idempotencyKey` to
 find out. That is: no answer or only part of one (`network`, `timeout`),
-an answer that is not JSON (`bad_response`), or a 5xx that outlasted the retries, unless it
+an answer that is not JSON, a redirect or one too large (`bad_response`), or a 5xx that outlasted the retries, unless it
 is one that changes nothing (`read_only`, `key_locked`, `stale_map`,
 `slot_migrating`). That includes `unavailable`, `transfer_in_progress`,
 `overloaded`, `internal` and a gateway's error without a code (a 502,
@@ -302,7 +307,7 @@ async function handle(db: Strata, key: string): Promise<Response> {
 | Option            | Default | Meaning                                                      |
 | ----------------- | ------- | ------------------------------------------------------------ |
 | `token`           |         | the app's API token (required)                               |
-| `url`             |         | the deployment's URL; or pass `binding`                      |
+| `url`             |         | the deployment's `https:` URL; or pass `binding`             |
 | `binding`         |         | a service binding to the stratadb Worker                     |
 | `caller`          |         | your app's name in stratadb's logs and limits                |
 | `retries`         | 3       | retries after a 503, a 429 or a network error                |
@@ -311,6 +316,19 @@ async function handle(db: Strata, key: string): Promise<Response> {
 | `timeoutMs`       | 10000   | how long one attempt may take, body included; 0 for no limit |
 | `maxRetryAfterMs` | 30000   | a longer `Retry-After` is thrown, not waited out             |
 | `fetch`           |         | a `fetch` to use instead of the global one                   |
+
+`token`, `caller` and `url` are checked when the client is made, and a
+`TypeError` names the one that is wrong without quoting it: the token
+must be printable ASCII without spaces, and `url` an `https:` URL with no
+user name or password. Plain `http:` is refused (the token would cross
+the network in the clear) except to this machine (`localhost`,
+`127.0.0.1`, `[::1]`, for `npm run dev`) or with a `binding`, where the
+URL only names the requests.
+
+An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB, above the largest
+stratadb sends: a 25 MiB value, or a batch read of 100 inline values
+JSON-escaped); a larger one, or one whose `Content-Length` says so, is a
+`bad_response` error, never retried.
 
 `timeoutMs` runs until the whole answer has arrived, its body included: a
 value read with `get` or `getBytes` too. A body that stalls is given up

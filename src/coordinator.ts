@@ -753,10 +753,11 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     try {
       await this.drive(transferId);
     } catch (error) {
-      const attempts = this.noteFailedRecovery(transferId);
+      const attempts: number = this.noteFailedRecovery(transferId);
+      const requestId: string = row.request_id;
       log("warn", "transfer recovery attempt failed", {
         transferRef: logRef(transferId),
-        requestId: row.request_id,
+        requestId,
         attempts,
         ...errorFields(error),
       });

@@ -179,6 +179,23 @@ inside the real Workers runtime, and whoever deploys is the last check. A
 throwaway deployment (its own Worker name, bucket and namespaces) is the
 place for the full smoke test, the load test and the README tour.
 
+### Workers Logs
+
+`wrangler.jsonc` keeps the Worker's own log lines (its structured JSON
+logs) in Workers Logs and turns the platform's invocation logs and traces
+off (`observability.logs.invocation_logs` and
+`observability.traces.enabled`, both `false`). Invocation logs are on by
+default, and each records the request's URL (a path names a key, an
+account id, a prefix or a cursor) and its headers; traces record URLs
+too. Neither may reach the logs (THREAT-MODEL.md, G1), and a test fails
+if the setting is removed.
+
+A Worker deployed before this setting still writes invocation logs: an
+operator who deployed one should deploy again (`npx wrangler deploy`).
+The lines it already wrote stay in Workers Logs for the account's
+retention period; deploying does not remove them. Whoever can read the
+account's Workers Logs can read them until they expire.
+
 ### Tokens
 
 The Worker's secrets are the single source of truth for both tokens.

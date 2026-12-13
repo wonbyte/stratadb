@@ -2,7 +2,7 @@
 // named bad... is caught, one named good... is not.
 
 declare const sql: { exec(query: string, ...values: unknown[]): unknown };
-declare function placeholders(n: number): string;
+import { placeholders } from "./changelog";
 
 const COLUMNS = "key, value";
 const spec = { name: "kv", columns: ["key", "value"], primaryKey: ["key"] };
@@ -58,4 +58,20 @@ export function goodSqlNames(db: { sql: SqlStorage }, key: string) {
 }
 interface SqlStorage {
   exec(query: string, ...values: unknown[]): unknown;
+}
+// Ways around placeholders (found in review): one of another module, or
+// of something that is not a count.
+function placeholdersOf(text: string): string {
+  return text;
+}
+export function badReceiver(s: { exec(q: string): unknown }, v: string) {
+  s.exec(`SELECT * FROM t WHERE k = '${v}'`);
+}
+export function badPlaceholders(values: string[], text: string) {
+  sql.exec(`SELECT * FROM kv WHERE key IN (${placeholders(Number(text))})`);
+  sql.exec(`SELECT * FROM kv WHERE key IN (${placeholdersOf(text)})`);
+}
+export function goodPlaceholders(values: string[], count: number) {
+  sql.exec(`SELECT * FROM kv WHERE key IN (${placeholders(values.length)})`);
+  sql.exec(`SELECT * FROM kv WHERE key IN (${placeholders(count)})`);
 }

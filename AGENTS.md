@@ -116,7 +116,10 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
   only with the same idempotency key [I12, I13]. It reads an answer's body
   only in `readBody`, under the attempt's time limit, so a body that breaks
   off or stalls is a `StrataError` (`network`/`timeout`, outcome unknown),
-  never a raw `TypeError` (semguard `client-bodies-typed`).
+  never a raw `TypeError` (semguard `client-bodies-typed`). It follows no
+  redirect (`client-requests-no-redirect`), and its errors name a bad
+  input without quoting a caught error's message, which can hold the
+  token (`client-errors-quote-no-input`).
 - No path, key, prefix, cursor, token or client address is logged, and
   account and transfer ids only as `logRef(id)` (`src/log.ts`) [G1];
   `env`, a request and its context are never logged, serialized or spread
