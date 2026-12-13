@@ -64,7 +64,17 @@
 // only as the planned restore and only for the promotion the Directory has
 // in progress and not abandoning (PLAN_CHECK); every copy checked before
 // the first takes over (CHECK_ALL); abandoning marks the row and tells
-// every copy before any old shard serves again (MARK_FIRST).
+// every copy before any old shard serves again (MARK_FIRST); when a copy
+// took over all the same, every other copy forgets that the promotion
+// ended before it carries on (REOPEN, Shard.reopenPromotion).
+//
+// discardCopy asks the Directory whether a promotion names the copy, then
+// deletes it after the await: a plan stored in between still names it, so
+// a copy can be gone after a run found every copy fit and a takeover is
+// already in flight (`discard_begin`, `discard_end`). An operator may then
+// restore the missing copy again exactly as planned (`rerestore`). What
+// must hold then (`carried_on`, three copies): a promotion a copy took
+// over in still ends committed once the missing copy is back.
 
 const MAX: Int;
 
@@ -93,6 +103,7 @@ const SERIAL: Bool;
 const PLAN_CHECK: Bool;
 const CHECK_ALL: Bool;
 const MARK_FIRST: Bool;
+const REOPEN: Bool;
 
 type Shard =
     | Old
@@ -359,6 +370,8 @@ struct CopySh {
     // A takeover past the Directory's answer, not yet adopted.
     asked: Option<Pid>,
     ended: Set<Pid>,
+    // A discardCopy past the Directory's answer, not yet deleting.
+    discarding: Bool,
 }
 
 // A Directory run: the row as it read it, and whether it sent its calls.
@@ -382,7 +395,7 @@ struct Steps {
 }
 
 fn fresh_copy() -> CopySh {
-    CopySh { gen: 0, took: None, ok: true, asked: None, ended: {} }
+    CopySh { gen: 0, took: None, ok: true, asked: None, ended: {}, discarding: false }
 }
 
 impl Steps {
@@ -403,9 +416,16 @@ impl Steps {
 
     // ---- The operator -------------------------------------------------------
 
+    // While a promotion is in progress, the operator restores a copy it
+    // names only as planned (`rerestore`): the runbook says so, and a copy
+    // restored from another point after another copy took over could
+    // never take over, nor be discarded while the promotion names it.
+    // (Restored again before the plan, from facts read earlier, is what
+    // the plan check is for.)
     action restore(self, k: K) -> Steps {
         let c = self.cp[k];
         require c.gen == 0 && c.took == None && self.restores[k] < GENS;
+        require self.row == None;
         let g = self.restores[k] + 1;
         Self {
             ..self,
@@ -421,16 +441,64 @@ impl Steps {
         }
     }
 
-    // discardCopy: refused for a live shard and while a promotion names
-    // the copy (every copy is named by the one promotion). It deletes
-    // everything, ended_promotions included.
-    action discard(self, k: K) -> Steps {
+    // The operator restores a missing copy again exactly as the promotion
+    // in progress planned it (same source and point).
+    action rerestore(self, k: K) -> Steps {
         let c = self.cp[k];
-        require c.gen != 0 && c.took == None && c.asked == None;
+        require c.gen == 0 && c.took == None;
+        require let Some(row) = self.row;
+        require row.gens[k] != 0;
+        Self {
+            ..self,
+            cp:
+                self.cp.update(
+                    k,
+                    CopySh {
+                        ..c,
+                        gen: row.gens[k],
+                    }
+                ),
+        }
+    }
+
+    // discardCopy: refused for a live shard and while a promotion names
+    // the copy (every copy is named by the one promotion), as the
+    // Directory answers before the await. After it, it deletes everything,
+    // ended_promotions included, unless the copy took over meanwhile.
+    action discard_begin(self, k: K) -> Steps {
+        let c = self.cp[k];
+        require c.gen != 0 && c.took == None && !c.discarding;
         require self.row == None;
         Self {
             ..self,
-            cp: self.cp.update(k, fresh_copy()),
+            cp:
+                self.cp.update(
+                    k,
+                    CopySh {
+                        ..c,
+                        discarding: true,
+                    }
+                ),
+        }
+    }
+
+    action discard_end(self, k: K) -> Steps {
+        let c = self.cp[k];
+        require c.discarding;
+        Self {
+            ..self,
+            cp:
+                self.cp.update(
+                    k,
+                    if c.took == None {
+                        fresh_copy()
+                    } else {
+                        CopySh {
+                            ..c,
+                            discarding: false,
+                        }
+                    }
+                ),
         }
     }
 
@@ -636,7 +704,9 @@ impl Steps {
         }
     }
 
-    // MARK_FIRST: a copy took over all the same: unmark, and go on.
+    // MARK_FIRST: a copy took over all the same: unmark, and go on. With
+    // REOPEN every other copy forgets the end first (while the row is
+    // still marked, no copy may take over, so the order does not matter).
     action unmark(self, r: RunId) -> Steps {
         require MARK_FIRST;
         require let Some(run) = self.runs[r];
@@ -645,8 +715,21 @@ impl Steps {
         require all k: K {
             self.cp[k].took == Some(run.row.id) || run.row.id in self.cp[k].ended
         };
+        let id = run.row.id;
         Self {
             ..self,
+            cp:
+                if REOPEN {
+                    {
+                        k -> CopySh {
+                            ..self.cp[k],
+                            ended: self.cp[k].ended - {id},
+                        }
+                        for k: K
+                    }
+                } else {
+                    self.cp
+                },
             row:
                 self.write_row(
                     run,
@@ -659,12 +742,10 @@ impl Steps {
         }
     }
 
-    // The run's calls have answered: it moves the row on and ends.
-    action advance(self, r: RunId) -> Steps {
-        require let Some(run) = self.runs[r];
-        require self.may_act(run);
+    // Whether the run's calls have answered as it needs.
+    fn ready(self, run: Run) -> Bool {
         let row = run.row;
-        let ready = match row.phase {
+        match row.phase {
             PFence => run.sent
             && all k: K {
                 self.old[k].st != SOwned
@@ -691,8 +772,32 @@ impl Steps {
             && all k: K {
                 self.old[k].st == SPurged
             },
+        }
+    }
+
+    // A run whose calls have all landed without the outcome it needs (a
+    // copy refused, being away) fails; the alarm runs the step again.
+    action retry(self, r: RunId) -> Steps {
+        require let Some(run) = self.runs[r];
+        require run.sent && !self.ready(run);
+        require all c in self.calls(run.row) {
+            !(c in self.net)
         };
-        require ready;
+        require all k: K {
+            self.cp[k].asked == None
+        };
+        Self {
+            ..self,
+            runs: self.runs.update(r, None),
+        }
+    }
+
+    // The run's calls have answered: it moves the row on and ends.
+    action advance(self, r: RunId) -> Steps {
+        require let Some(run) = self.runs[r];
+        require self.may_act(run);
+        let row = run.row;
+        require self.ready(run);
         let next = match row.phase {
             PFence => Some(Row {
                 ..row,
@@ -738,6 +843,7 @@ impl Steps {
             self.mark(r),
             self.unmark(r),
             self.advance(r),
+            self.retry(r),
             any k: K {
                 self.end_copy(r, k)
             },
@@ -877,7 +983,12 @@ impl Steps {
             any r: RunId {
                 self.crash(r)
             },
-            any k: K { self.restore(k), self.discard(k) },
+            any k: K {
+                self.restore(k),
+                self.discard_begin(k),
+                self.discard_end(k),
+                self.rerestore(k)
+            },
         }
     }
 
@@ -917,6 +1028,32 @@ impl Steps {
     fn ends() -> Temporal {
         leads_to(Steps::promoting, Steps::not_promoting)
     }
+
+    // A copy took over in the promotion in progress: it cannot be undone.
+    fn carried(self) -> Bool {
+        match self.row {
+            Some(row) => self.took_any(row.id),
+            None => false,
+        }
+    }
+
+    // Every slot served by its copy, the promotion over.
+    fn committed(self) -> Bool {
+        self.row == None
+        && all k: K {
+            self.map[k]
+        }
+    }
+
+    fn carried_on() -> Temporal {
+        leads_to(Steps::carried, Steps::committed)
+    }
+
+    action operator(self) -> Steps {
+        any k: K {
+            self.rerestore(k)
+        }
+    }
 }
 
 model fixed {
@@ -937,6 +1074,7 @@ model fixed {
     const PLAN_CHECK = true;
     const CHECK_ALL = true;
     const MARK_FIRST = true;
+    const REOPEN = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -1019,7 +1157,9 @@ model steps {
 }
 
 // Two copies of a cluster promotion, one of them discarded or restored
-// again before the plan: every promotion ends.
+// again before the plan, or discarded after it (its discardCopy passed
+// the Directory's check before the plan): every promotion ends, once the
+// operator restores a copy lost after another took over as planned.
 model steps_end {
     ..fixed;
     const COPIES = 2;
@@ -1038,6 +1178,7 @@ model steps_end {
     fairness = [
         weakly_fair(|s: Steps| s.dir()),
         weakly_fair(|s: Steps| s.shards()),
+        weakly_fair(|s: Steps| s.operator()),
     ];
 }
 
@@ -1083,16 +1224,18 @@ model no_plan_check {
     expect = invariant(Steps::planned);
 }
 
-// The same, owners only: with the copies told first, still one owner.
+// The same, owners only. Telling the copies first does not make up for
+// the plan check: a copy whose discardCopy passed the Directory's check
+// before the plan is deleted after it, forgetting that the abandoned
+// promotion ended; restored again, it takes over in it, after its old
+// shard serves again.
 model no_plan_check_one_owner {
     ..steps;
     const COPIES = 2;
     const PROMOS = 1;
     const PLAN_CHECK = false;
-    invariants = [
-        Steps::one_owner,
-        Steps::settled,
-    ];
+    invariants = [Steps::one_owner];
+    expect = invariant(Steps::one_owner);
 }
 
 // A copy that asks nothing of the Directory and checks no plan, with the
@@ -1116,4 +1259,45 @@ model first_copy_only {
     ..steps_end;
     const CHECK_ALL = false;
     expect = property(Steps::ends);
+}
+
+// Three copies of a cluster promotion. A copy's discardCopy passed the
+// Directory's check before the plan and deletes it after; a run found
+// every copy fit and sent the takeovers, and crashed with the first copy's
+// takeover in flight; the next run abandons, and the takeover lands first.
+// The promotion carries on, the operator restores the missing copy as
+// planned, and the promotion still ends committed. (A restore need not
+// forget the ended promotions: the copies forget this one before it
+// carries on, the missing one too; and keeping them is what still keeps
+// a copy from taking over in an abandoned promotion in
+// `no_plan_check_one_owner`.)
+model carried_on {
+    ..fixed;
+    const COPIES = 3;
+    const PROMOS = 1;
+    const RUNS = 1;
+    const GENS = 1;
+    const LATE = false;
+    init = Steps::init;
+    next = Steps::next;
+    invariants = [
+        Steps::one_owner,
+        Steps::settled,
+        Steps::planned,
+    ];
+    properties = [Steps::carried_on];
+    fairness = [
+        weakly_fair(|s: Steps| s.dir()),
+        weakly_fair(|s: Steps| s.shards()),
+        weakly_fair(|s: Steps| s.operator()),
+    ];
+}
+
+// Before the fix: the copies that recorded the abandoned promotion as
+// ended keep refusing to take over after it carried on: their sources'
+// slots stay fenced for good.
+model carried_on_not_reopened {
+    ..carried_on;
+    const REOPEN = false;
+    expect = property(Steps::carried_on);
 }
