@@ -126,6 +126,59 @@ describe("bearer authentication", () => {
   });
 });
 
+describe("refusing equal data and admin tokens", () => {
+  it.each([
+    ["API_TOKEN and ADMIN_TOKEN", { ADMIN_TOKEN: "same-value" }],
+    [
+      "API_TOKEN_NEXT and ADMIN_TOKEN",
+      { API_TOKEN_NEXT: "next-value", ADMIN_TOKEN: "next-value" },
+    ],
+    [
+      "API_TOKEN and ADMIN_TOKEN_NEXT",
+      { ADMIN_TOKEN: "admin-value", ADMIN_TOKEN_NEXT: "same-value" },
+    ],
+  ])(
+    "answers 503 on both kinds of route when %s are equal",
+    async (_label, secrets) => {
+      const misconfigured = {
+        ...env,
+        API_TOKEN: "same-value",
+        ...secrets,
+      } as Cloudflare.Env;
+      for (const [scope, presented] of [
+        ["api", "same-value"],
+        ["admin", misconfigured.ADMIN_TOKEN],
+      ] as const) {
+        const request = new Request("https://stratadb.test/", {
+          headers: { authorization: `Bearer ${presented}` },
+        });
+        try {
+          await requireBearerToken(request, misconfigured, scope, "r");
+          expect.unreachable();
+        } catch (error) {
+          expect(error).toBeInstanceOf(DomainError);
+          expect((error as DomainError).code).toBe("unavailable");
+        }
+      }
+    },
+  );
+
+  it("accepts distinct tokens, with or without their _NEXT", async () => {
+    const configured = {
+      ...env,
+      API_TOKEN: "data-value",
+      API_TOKEN_NEXT: "data-next",
+      ADMIN_TOKEN: "admin-value",
+    } as Cloudflare.Env;
+    const request = new Request("https://stratadb.test/", {
+      headers: { authorization: "Bearer data-next" },
+    });
+    expect(
+      await requireBearerToken(request, configured, "api", "r"),
+    ).toMatchObject({ client: "default" });
+  });
+});
+
 describe("separate data and admin tokens", () => {
   const adminRoutes: [string, RequestInit][] = [
     ["/admin/shard-map", { method: "GET" }],

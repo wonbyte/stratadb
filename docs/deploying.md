@@ -120,7 +120,10 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
 
 5. **Deploy with both secrets.** `API_TOKEN` (for applications) and
    `ADMIN_TOKEN` (for operators, on `/admin`) are required
-   (`secrets.required` in `wrangler.jsonc`) and must be different values. The first deploy uploads them
+   (`secrets.required` in `wrangler.jsonc`) and must be different values:
+   if a data token (`API_TOKEN` or `API_TOKEN_NEXT`) equals an admin token
+   (`ADMIN_TOKEN` or `ADMIN_TOKEN_NEXT`), every request answers 503 and the
+   Worker logs why. The first deploy uploads them
    with the code, so a new Worker is never live without its tokens:
 
    ```sh

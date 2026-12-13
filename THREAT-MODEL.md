@@ -101,7 +101,8 @@ and the docs site do not ship in the Worker.
     its client, and a service-binding call against its caller name.
     Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes`.
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
-    token; neither opens the other. Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
+    token; neither opens the other, and a data token equal to an admin token refuses every request (503).
+    Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
     `route`; checked by semguard `admin-token-routes` (the token is chosen by `ADMIN_PREFIX`, only that branch
     reaches the admin routes, each secret and the client-token lookup sit in their own scope's branch).
   - I3 Token comparison is constant time over SHA-256 digests. Enforced: `src/auth.ts`; checked by semguard

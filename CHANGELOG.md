@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- Security: a deployment whose data token (`API_TOKEN` or its `_NEXT`)
+  equals an admin token (`ADMIN_TOKEN` or its `_NEXT`) refuses every
+  authenticated request with 503 and logs the misconfiguration (never the
+  values), instead of letting the data token open `/admin`.
+
 - Security: a transfer's `Server-Timing` header (the path it took and the
   coordinator's phases, which tell whether two accounts share a shard) is
   sent only to `API_TOKEN`, no longer to client tokens.
