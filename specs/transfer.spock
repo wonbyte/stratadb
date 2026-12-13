@@ -63,6 +63,22 @@
 // (`lost_is_true`). The tombstone outlives the record (a week against a
 // day), so its expiry is left out.
 //
+// An abort message may be very late too, and reach a shard rewound to
+// before what came after it. So a run that lost the race to decide aborts
+// its legs only when the record says its own attempt is aborting or
+// aborted, never when a newer attempt superseded it (OWN_ABORTS): its
+// attempt may have committed (the newer one being the id sent again after
+// a purge), and its abort, reaching a copy restored to when it held its
+// leg, would drop money the other leg had moved. And a promotion marks the
+// holds it restored (adopted_from = attempt, also kept by a hold given
+// back): an abort message only makes such a hold due for an in-doubt
+// check, whose own abort drops it (RESTORED_INQUIRY). Without it, a late
+// abort of an attempt that was aborted reaches a copy restored to when it
+// held that attempt's leg, while on the shard as it was a later attempt
+// committed the same leg (adopting the hold, or holding it afresh): the
+// copy drops the hold, and the other leg keeps its entry. The marking alone also stops the first case here;
+// OWN_ABORTS keeps the coordinator from sending such an abort at all.
+//
 // Abstracted away: amounts (every transfer moves 1), the balance cap,
 // several transfer ids (holds are per account and id, and ids do not
 // interact except through funds), the single-shard path (applyTransfer,
@@ -105,6 +121,14 @@ const OLDER_COMMIT: Bool;
 const LOST_ABORTS: Bool;
 const APPLIED_COMMITS: Bool;
 const TOMBSTONES: Bool;
+// The fixes for very late aborts (see the header): a losing run aborts its
+// legs only for its own attempt aborting (OWN_ABORTS); an abort message
+// leaves a hold a promotion restored or an abort gave back to the in-doubt
+// check (RESTORED_INQUIRY).
+const OWN_ABORTS: Bool;
+const RESTORED_INQUIRY: Bool;
+// The accounts whose shard may be rewound.
+const REWINDABLE: Set<Account>;
 
 type Attempt = 1..=MAX_ATTEMPT;
 
@@ -141,7 +165,9 @@ struct Hold {
     amount: Int,
     // The attempt the shard stores with the hold (ignored without ATTEMPTS).
     attempt: Attempt,
-    // adopted_from: the attempt it was made for, once a newer one adopted it.
+    // adopted_from: the attempt it was made for, once a newer one adopted it;
+    // with RESTORED_INQUIRY, its own attempt for a hold a promotion restored
+    // or an abort gave back.
     adopted: Option<Attempt>,
     // Not in the code: the attempts this very hold was answered "prepared"
     // for.
@@ -490,7 +516,7 @@ impl State {
 
     // A restore point of one shard is taken (its log is shipped).
     action save(self, x: Account) -> State {
-        require REWIND && !self.rewound;
+        require REWIND && !self.rewound && x in REWINDABLE;
         let side = Side { balance: self.balance[x], entry: self.entry[x], hold: self.hold[x], tomb: self.tomb[x] };
         Self {
             ..self,
@@ -499,7 +525,8 @@ impl State {
     }
 
     // A copy restored to that point is promoted in the shard's place: the
-    // shard is back where it was, with an in-doubt check due for any hold.
+    // shard is back where it was, with an in-doubt check due for any hold,
+    // which it marks as restored (markRestoredHolds, with RESTORED_INQUIRY).
     action rewind(self, x: Account) -> State {
         require REWIND && !self.rewound;
         require let Some(side) = self.saved[x];
@@ -507,7 +534,14 @@ impl State {
             ..self,
             balance: self.balance.update(x, side.balance),
             entry: self.entry.update(x, side.entry),
-            hold: self.hold.update(x, side.hold),
+            hold: self.hold.update(x, match side.hold {
+                Some(h) => if RESTORED_INQUIRY && h.adopted == None {
+                    Some(Hold { ..h, adopted: Some(h.attempt) })
+                } else {
+                    Some(h)
+                },
+                None => None,
+            }),
             tomb: self.tomb.update(x, side.tomb),
             asking: self.asking.update(x, None),
             rewound: true,
@@ -526,7 +560,8 @@ impl State {
     // current attempt still preparing is counted. A yes for an attempt that
     // is not going ahead, while the record is not preparing, is a run that
     // lost the race to decide: it aborts the leg it prepared (prepare in
-    // coordinator.ts).
+    // coordinator.ts), with OWN_ABORTS only when the record says its own
+    // attempt is aborting or aborted.
     fn reply(self, reply: Reply) -> State {
         match self.rec {
             None => self,
@@ -540,7 +575,9 @@ impl State {
                     } else {
                         let going_ahead = r.attempt == l.attempt
                         && (r.phase == Committing || r.phase == Committed);
-                        if v != No && !going_ahead && r.phase != Preparing {
+                        let own = r.attempt == l.attempt
+                        && (r.phase == Aborting || r.phase == Aborted);
+                        if v != No && !going_ahead && r.phase != Preparing && (own || !OWN_ABORTS) {
                             Self {
                                 ..self,
                                 net: self.net | {Abort(l)},
@@ -655,19 +692,25 @@ impl State {
         }
     }
 
-    // abortLeg. With ADOPTED_RETURNED, a hold this attempt adopted goes
-    // back to the attempt it was made for (an in-doubt check may ask about
-    // it at any time) instead of being dropped.
-    fn abort_leg(self, l: Leg) -> State {
+    // abortLeg, for an abort message or (inquiry) an in-doubt check's
+    // answer. With ADOPTED_RETURNED, a hold this attempt adopted goes back
+    // to the attempt it was made for (an in-doubt check may ask about it at
+    // any time) instead of being dropped. With RESTORED_INQUIRY, it stays
+    // marked as given back, and an abort message leaves a marked hold to
+    // the in-doubt check (which may run at any time here).
+    fn abort_leg(self, l: Leg, inquiry: Bool) -> State {
         let x = l.account;
         match self.hold[x] {
             Some(h) => if is_hold_for(h, l) {
                 match h.adopted {
-                    Some(o) => if ADOPTED_RETURNED {
+                    Some(o) => if o < h.attempt && ADOPTED_RETURNED {
+                        let back = if RESTORED_INQUIRY { Some(o) } else { None };
                         Self {
                             ..self,
-                            hold: self.hold.update(x, Some(Hold { ..h, attempt: o, adopted: None })),
+                            hold: self.hold.update(x, Some(Hold { ..h, attempt: o, adopted: back })),
                         }
+                    } else if o == h.attempt && !inquiry {
+                        self
                     } else {
                         Self {
                             ..self,
@@ -708,7 +751,7 @@ impl State {
                     t.reply(Acked(l, true, true))
                 } else { self },
             },
-            Abort(l) => self.abort_leg(l).reply(Acked(l, false, false)),
+            Abort(l) => self.abort_leg(l, false).reply(Acked(l, false, false)),
         }
     }
 
@@ -779,7 +822,7 @@ impl State {
                     None => s,
                 }
             },
-            Abort => s.abort_leg(l),
+            Abort => s.abort_leg(l, true),
             Pending => s,
         }
     }
@@ -937,6 +980,9 @@ model fixed {
     const LOST_ABORTS = true;
     const APPLIED_COMMITS = true;
     const TOMBSTONES = true;
+    const OWN_ABORTS = true;
+    const RESTORED_INQUIRY = true;
+    const REWINDABLE = {a, b};
     init = State::init;
     next = State::next;
     invariants = [
@@ -1090,4 +1136,42 @@ model rewound_late_prepare_applies_lost_leg {
     const TOMBSTONES = false;
     invariants = [State::lost_is_true];
     expect = invariant(State::lost_is_true);
+}
+
+// Two attempts, the payer's shard rewound, and three messages in flight:
+// enough for an abort of the first attempt, or a late reply to its
+// prepare, to outlive it beside the second attempt's two messages, and to
+// reach the rewound shard. (The payee's shard is the mirror image; the
+// models above rewind either with two messages in flight.)
+model rewound_wide {
+    ..rewound;
+    const NET = 3;
+    const REWINDABLE = {a};
+}
+
+// Before both fixes: attempt 1 commits, its record is purged, and the id
+// is sent again; attempt 2 finds both legs applied and is committed. A late
+// run of attempt 1's prepare gets "applied" from the payer, finds its
+// attempt superseded, and aborts the leg. The payer's shard is rewound to
+// when it held attempt 1's debit, and the abort drops it: the payee keeps
+// the credit, money created.
+model rewound_wide_superseded_run_aborts {
+    ..rewound_wide;
+    const OWN_ABORTS = false;
+    const RESTORED_INQUIRY = false;
+    invariants = [State::whole];
+    expect = invariant(State::whole);
+}
+
+// With the first fix only: attempt 1 is given up, and its abort to the
+// payer is sent twice; the first copy drops the payer's hold, the second
+// is delayed. Attempt 2 commits both legs. The payer's shard is rewound to
+// when it held attempt 1's debit, which stands for attempt 2's (the
+// in-doubt check would commit it); the late abort of attempt 1, an aborted
+// attempt, drops it. The payee keeps the credit.
+model rewound_wide_late_abort_drops_restored_hold {
+    ..rewound_wide;
+    const RESTORED_INQUIRY = false;
+    invariants = [State::whole];
+    expect = invariant(State::whole);
 }
