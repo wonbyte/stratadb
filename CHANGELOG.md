@@ -10,6 +10,8 @@ changes.
 
 ### Unreleased
 
+- Checks: spock 0.18.0 (was 0.17.0), pinned by SHA-256 in `scripts/tool.sh`;
+  every model passes and every spec is formatted as before.
 - Repository: `.npmrc` sets `ignore-scripts=true`, so no dependency's
   install script runs on `npm ci` or `npm install`, in CI or locally.
   `package.json`'s `allowScripts` is gone: npm never enforced it (npm 10
