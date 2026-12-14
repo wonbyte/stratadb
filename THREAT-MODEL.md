@@ -353,7 +353,7 @@ and the docs site do not ship in the Worker.
 
 ### S7 CI
 
-- paths: `.github/workflows/ci.yml`, `.github/workflows/client.yml`, `.github/dependabot.yml`
+- paths: `.github/workflows/ci.yml`, `.github/workflows/client.yml`, `.github/dependabot.yml`, `.npmrc`
 - reached by: P6
 - input: PR code, including changes to the workflow file itself
 - invariants:

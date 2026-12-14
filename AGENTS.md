@@ -22,7 +22,7 @@ publishes the client to npm (`client.yml`).
 ## Commands
 
 ```sh
-npm ci                     # install exactly package-lock.json
+npm ci                     # install exactly package-lock.json, no install scripts (.npmrc)
 npm run check              # the gate; must pass before every commit
 npx vitest run test/retry.test.ts                  # one test file
 npx vitest run test/retry.test.ts -t "overloaded"  # tests whose name matches
@@ -225,6 +225,9 @@ invariant it models in THREAT-MODEL.md.
   against a real deployment. Only `scripts/smoke.mjs --read-only` may run
   against one, and only when the operator asks.
 - Commit `.dev.vars` (git ignores it) or any credential.
+- Turn dependency install scripts back on: no change to `.npmrc`'s
+  `ignore-scripts=true` and no `--ignore-scripts=false` on an install
+  (only the reviewed, by-name `npm rebuild <package>` above).
 - Edit `worker-configuration.d.ts` by hand: run `npm run types`.
 - Add CORS headers, an outbound `fetch`, or logging of paths, keys,
   prefixes, values or tokens.

@@ -65,7 +65,9 @@ publishing (OIDC), so no npm token is stored anywhere. One-time setup:
 No workflow holds a secret, talks to Cloudflare or deploys.
 
 Dependabot (`.github/dependabot.yml`) opens weekly pull requests for newer
-npm packages and GitHub Actions. Protect `main` with a branch rule that
+npm packages and GitHub Actions. CI installs them without install scripts
+(`.npmrc`), so a bumped package's script never runs; if one stops working
+without it, the check fails on that pull request. Protect `main` with a branch rule that
 requires the **check** and **oldest-node** checks and a pull request, and
 require approval for workflows from fork pull requests (Settings → Actions
 → General).

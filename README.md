@@ -79,6 +79,9 @@ cp .dev.vars.example .dev.vars   # local tokens; never committed
 npm run dev                      # stratadb is now on http://localhost:8787
 ```
 
+`npm ci` runs no dependency's install script: `.npmrc` turns them off
+(see [deploying](docs/deploying.md)).
+
 In another terminal, set two variables and say hello:
 
 ```bash
