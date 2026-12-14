@@ -207,6 +207,24 @@ describe("workflows", () => {
     expect(publish !== undefined && hasIdToken(publish.text)).toBe(true);
   });
 
+  // The npm cache is written by ci.yml's jobs, which run install scripts;
+  // restored in a job that holds id-token, a poisoned entry would reach
+  // the publish (found by the security audit).
+  it("restores no cache in a job that holds id-token", () => {
+    for (const [path, text] of Object.entries(files)) {
+      const { topIdToken, jobs } = workflowJobs(text);
+      for (const job of jobs) {
+        if (!topIdToken && !hasIdToken(job.text)) continue;
+        expect(
+          /^\s*cache(?:-dependency-path)?\s*:|actions\/cache[@/]/m.test(
+            job.text,
+          ),
+          `${path} ${job.name}`,
+        ).toBe(false);
+      }
+    }
+  });
+
   it("lets npx run only bins of devDependencies", () => {
     const { devDependencies } = JSON.parse(packageText) as {
       devDependencies: Record<string, string>;
