@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- Repository: `.npmrc` sets `ignore-scripts=true`, so no dependency's
+  install script runs on `npm ci` or `npm install`, in CI or locally.
+  `package.json`'s `allowScripts` is gone: npm never enforced it (npm 10
+  ignores it, npm 11 only warns), so every install ran esbuild's and
+  workerd's scripts, which neither needs (found by the security audit).
 - Backups: the first deployment to write to the backup bucket claims it
   (`stratadb/deployment`, holding its `DEPLOYMENT`). Another deployment
   given the same bucket writes and deletes nothing there (backups, large

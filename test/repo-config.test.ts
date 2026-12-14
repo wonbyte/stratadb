@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import npmrcText from "../.npmrc?raw";
 import packageText from "../package.json?raw";
 import wranglerText from "../wrangler.jsonc?raw";
 
@@ -180,6 +181,23 @@ function unsafeInstalls(text: string): string[] {
   }
   return found;
 }
+
+describe("npm", () => {
+  // npm does not enforce package.json's allowScripts (npm 10 ignores it,
+  // npm 11 only warns), so every install ran every dependency's install
+  // script (found by the security audit).
+  it("runs no dependency's install script on any install", () => {
+    const settings = npmrcText
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+    expect(settings).toContain("ignore-scripts=true");
+    expect(
+      settings.filter((line) => line.startsWith("ignore-scripts")),
+    ).toEqual(["ignore-scripts=true"]);
+    expect(JSON.parse(packageText)).not.toHaveProperty("allowScripts");
+  });
+});
 
 describe("workflows", () => {
   const files = import.meta.glob<string>("../.github/workflows/*.{yml,yaml}", {

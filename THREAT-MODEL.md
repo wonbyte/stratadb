@@ -368,7 +368,8 @@ and the docs site do not ship in the Worker.
     whose deployment-branch rule admits only `main`, and npm's trusted publisher accepts only that
     repository, workflow and environment. It holds no npm token (OIDC, `id-token: write` on that job
     only) and publishes only after the check passes. That job installs with `npm ci --ignore-scripts`, so
-    no dependency's install script runs while it holds `id-token`. Enforced: `.github/workflows/client.yml`,
+    no dependency's install script runs while it holds `id-token`; `.npmrc` (`ignore-scripts=true`) keeps
+    them off in every other install too, CI's included. Enforced: `.github/workflows/client.yml`,
     the `npm` environment's settings, the package's trusted-publisher settings on npmjs.com; that every job
     holding `id-token: write` installs without scripts is checked by `test/repo-config.test.ts`.
   - I22 A deploy by hand to a deployment that holds real data ends with the read-only smoke test only:

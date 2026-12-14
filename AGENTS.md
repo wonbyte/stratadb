@@ -168,6 +168,9 @@ And in the code:
 - Schema and RPC changes are expand-then-contract: a rollback runs the old
   code against the new data.
 - No runtime dependencies (`package.json` has only `devDependencies`).
+- No dependency install scripts: `.npmrc` sets `ignore-scripts=true` (npm
+  does not enforce `allowScripts`); one a dependency needs is run by name,
+  `npm rebuild <package> --ignore-scripts=false`, after review.
 
 ## How to
 
