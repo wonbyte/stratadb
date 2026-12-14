@@ -405,6 +405,66 @@ describe("cluster-wide consistent restore", () => {
     expect(await readKey(right)).toBe(`${right}-v`);
   });
 
+  it("does not commit a prepared part because another transaction under its id committed", async () => {
+    // Before, a commit record matched by its fingerprint gave back only
+    // the id, and every prepared part under that id was committed, even
+    // one of a different transaction (found by the security audit).
+    const left = uniqueOnShard("other-l", "shard-0");
+    const right = uniqueOnShard("other-r", "shard-1");
+    const far = uniqueOnShard("other-f", "shard-2");
+    const txnId = `kv-reused-${Date.now()}`;
+    const attempt = Date.now();
+    const committedPart = {
+      txnId,
+      attempt,
+      slot: slotOfKey(right),
+      reads: [],
+      writes: [{ key: right, value: "from-b" }],
+      fingerprint: "transaction-b",
+      peers: [slotOfKey(right), slotOfKey(far)],
+    };
+    valueOf(await shardStub("shard-1").prepareKvPart(committedPart, "t"));
+    // Transaction B's other part is still prepared at the cut: restore
+    // commits it, and so asks about B's fingerprint as well as A's.
+    valueOf(
+      await shardStub("shard-2").prepareKvPart(
+        {
+          ...committedPart,
+          slot: slotOfKey(far),
+          writes: [{ key: far, value: "from-b" }],
+        },
+        "t",
+      ),
+    );
+    valueOf(
+      await shardStub("shard-1").commitKvPart(
+        { txnId, attempt, slot: committedPart.slot },
+        "t",
+      ),
+    );
+    valueOf(
+      await shardStub("shard-0").prepareKvPart(
+        {
+          txnId,
+          attempt: attempt + 1,
+          slot: slotOfKey(left),
+          reads: [],
+          writes: [{ key: left, value: "from-a" }],
+          fingerprint: "transaction-a",
+          peers: [slotOfKey(left), slotOfKey(`${left}-other`)],
+        },
+        "t",
+      ),
+    );
+    const time = await restorePoint();
+    await flushAll();
+
+    const restored = await clusterRestore("r11", time);
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    // B's part committed, A's aborted.
+    expect(restored.body.kvParts).toEqual({ committed: 1, aborted: 1 });
+  });
+
   it("does not commit a prepared part because a single-key write used its id", async () => {
     // Before, any commit record under the transaction's id counted, and a
     // single-key write keeps its record under the same stored key in its

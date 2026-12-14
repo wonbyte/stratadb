@@ -479,16 +479,10 @@ async function closeCut(
     const committedTxns = new Set<string>();
     if (txns.size > 0) {
       for (const { copy } of pairs) {
-        const found = unwrap(
-          await withRetry(
-            async (): Promise<Result<string[]>> =>
-              await shard(env, copy).restoredKvCommits([...txns.values()]),
-          ),
-        );
-        for (const txn of txns.values()) {
-          if (found.includes(txn.txnId)) {
-            committedTxns.add(txnKey(txn));
-          }
+        for (const txn of await kvCommitsOn(shard(env, copy), [
+          ...txns.values(),
+        ])) {
+          committedTxns.add(txnKey(txn));
         }
       }
     }
@@ -610,40 +604,30 @@ async function sidesPresent(
           await stub.restoredKvParts(),
       ),
     );
-    const prepared = new Set(
-      parts.map((part) => JSON.stringify([part.txnId, String(part.slot)])),
+    // A part or commit record counts only in the side's own slot and with
+    // the transaction's fingerprint (not a single-key write, or another
+    // transaction, that used the same idempotency key).
+    const sideOf = (txnId: string, slot: number, fingerprint: string) =>
+      JSON.stringify([true, txnId, String(slot), fingerprint]);
+    const found = new Set(
+      parts.map((part) =>
+        sideOf(part.txnId, part.slot, part.fingerprint ?? ""),
+      ),
     );
-    // A commit record counts only in the side's own slot and with the
-    // transaction's fingerprint (not a single-key write that used the
-    // same idempotency key). Asked one slot at a time, so each id found
-    // names one side.
-    const bySlot = new Map<string, (typeof kv)[number][]>();
-    for (const entry of kv) {
-      const slot = entry[1][2];
-      bySlot.set(slot, [...(bySlot.get(slot) ?? []), entry]);
+    const committed = await kvCommitsOn(
+      shard(env, copy),
+      kv.map(([, [, txnId, slot, fingerprint = ""]]) => ({
+        txnId,
+        fingerprint,
+        slot: Number(slot),
+      })),
+    );
+    for (const txn of committed) {
+      found.add(sideOf(txn.txnId, txn.slot ?? 0, txn.fingerprint));
     }
-    for (const [slot, entries] of bySlot) {
-      const committed = new Set(
-        unwrap(
-          await withRetry(
-            async (): Promise<Result<string[]>> =>
-              await stub.restoredKvCommits(
-                entries.map(([, [, txnId, , fingerprint = ""]]) => ({
-                  txnId,
-                  fingerprint,
-                  slot: Number(slot),
-                })),
-              ),
-          ),
-        ),
-      );
-      for (const [side, [, txnId]] of entries) {
-        if (
-          committed.has(txnId) ||
-          prepared.has(JSON.stringify([txnId, slot]))
-        ) {
-          present.push(side);
-        }
+    for (const [side] of kv) {
+      if (found.has(side)) {
+        present.push(side);
       }
     }
   }
@@ -691,15 +675,29 @@ async function settleKvParts(
   if (txns.size === 0) {
     return { committed: 0, aborted: 0 };
   }
+  // Keyed by id and fingerprint: a record of another transaction under
+  // the same id decides nothing for this one.
   const decided = new Set<string>();
+  const bareIds = [...txns.values()].filter(
+    (txn): txn is string => typeof txn === "string",
+  );
+  const withFingerprint = [...txns.values()].filter(
+    (txn): txn is { txnId: string; fingerprint: string } =>
+      typeof txn !== "string",
+  );
   for (const copy of copies) {
-    const found = unwrap(
-      await withRetry(
-        async (): Promise<Result<string[]>> =>
-          await shard(env, copy).restoredKvCommits([...txns.values()]),
-      ),
-    );
-    found.forEach((txnId) => decided.add(txnId));
+    if (bareIds.length > 0) {
+      const found = unwrap(
+        await withRetry(
+          async (): Promise<Result<string[]>> =>
+            await shard(env, copy).restoredKvCommits(bareIds),
+        ),
+      );
+      found.forEach((txnId) => decided.add(`${txnId}\u0000`));
+    }
+    for (const txn of await kvCommitsOn(shard(env, copy), withFingerprint)) {
+      decided.add(txnKey(txn));
+    }
   }
   let committed = 0;
   let aborted = 0;
@@ -708,7 +706,9 @@ async function settleKvParts(
       continue;
     }
     const decisions = parts.map((part) => {
-      const commit = decided.has(part.txnId);
+      const commit = decided.has(
+        txnKey({ txnId: part.txnId, fingerprint: part.fingerprint ?? "" }),
+      );
       if (commit) {
         committed += 1;
       } else {
@@ -836,4 +836,47 @@ export async function discardRestoredCluster(
 /** A multi-slot transaction's key: its id and fingerprint together. */
 function txnKey(txn: { txnId: string; fingerprint: string }): string {
   return `${txn.txnId}\u0000${txn.fingerprint}`;
+}
+
+/** A commit record to look for: a transaction, and where given its slot. */
+interface KvCommitQuery {
+  readonly txnId: string;
+  readonly fingerprint: string;
+  readonly slot?: number;
+}
+
+/**
+ * The queries the copy `copy` has a commit record for. restoredKvCommits answers
+ * with ids alone, so it is asked in rounds in which each id appears
+ * once: an id it gives back then names one query, never another
+ * transaction (or slot) under the same id.
+ */
+async function kvCommitsOn(
+  copy: ReturnType<typeof shard>,
+  queries: readonly KvCommitQuery[],
+): Promise<KvCommitQuery[]> {
+  const found: KvCommitQuery[] = [];
+  let rest = [...queries];
+  while (rest.length > 0) {
+    const round = new Map<string, KvCommitQuery>();
+    const later: KvCommitQuery[] = [];
+    for (const query of rest) {
+      if (round.has(query.txnId)) {
+        later.push(query);
+      } else {
+        round.set(query.txnId, query);
+      }
+    }
+    const ids = new Set(
+      unwrap(
+        await withRetry(
+          async (): Promise<Result<string[]>> =>
+            await copy.restoredKvCommits([...round.values()]),
+        ),
+      ),
+    );
+    found.push(...[...round.values()].filter((query) => ids.has(query.txnId)));
+    rest = later;
+  }
+  return found;
 }

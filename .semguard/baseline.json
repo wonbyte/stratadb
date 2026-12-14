@@ -800,6 +800,20 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
+        "E": "test/auth.test.ts~f4~f7~e1",
+        "T": "test/auth.test.ts~f4~f7~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f4~f7~e2",
+        "T": "test/auth.test.ts~f4~f7~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
         "E": "test/auth.test.ts~f5~as~e9",
         "T": "test/auth.test.ts~f5~as~t5"
       }
@@ -2170,7 +2184,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1538
+        "Aw": 1535
       }
     },
     {
@@ -2194,7 +2208,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1588
+        "Aw": 1585
       }
     },
     {
@@ -2266,7 +2280,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1801
+        "Aw": 1800
       }
     },
     {
@@ -2284,13 +2298,19 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
+        "Aw": 1978
+      }
+    },
+    {
+      "rule": "typescript/no-await-in-loop",
+      "bindings": {
         "Aw": 1987
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2011
+        "Aw": 2022
       }
     },
     {
@@ -2303,12 +2323,6 @@
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 2054
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2055
       }
     },
     {
@@ -2338,7 +2352,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2513
+        "Aw": 2586
       }
     },
     {
@@ -2362,25 +2376,25 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2648
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 2691
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2773
+        "Aw": 2776
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 2795
+      }
+    },
+    {
+      "rule": "typescript/no-await-in-loop",
+      "bindings": {
+        "Aw": 2820
       }
     },
     {
@@ -2404,37 +2418,37 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2906
+        "Aw": 2940
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2979
+        "Aw": 3013
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 3348
+        "Aw": 3382
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 3357
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3380
+        "Aw": 3391
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 3397
+      }
+    },
+    {
+      "rule": "typescript/no-await-in-loop",
+      "bindings": {
+        "Aw": 3414
       }
     },
     {
@@ -2453,6 +2467,12 @@
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 3559
+      }
+    },
+    {
+      "rule": "typescript/no-await-in-loop",
+      "bindings": {
+        "Aw": 3589
       }
     },
     {
