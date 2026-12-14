@@ -399,6 +399,41 @@ describe("per-client tokens", () => {
     expect(lookups).toEqual([]);
   });
 
+  it("looks up no record for a malformed token", async () => {
+    // Before, a malformed token looked up the default name's record without
+    // waiting for the throttle, so once that miss was pushed out of the
+    // cache a throttled address could still cost KV reads (found by the
+    // security audit).
+    const lookups: string[] = [];
+    const counting = {
+      ...env,
+      CONFIG: {
+        get: (key: string, options: KVNamespaceGetOptions<"json">) => {
+          lookups.push(key);
+          return env.CONFIG.get(key, options);
+        },
+      },
+    } as unknown as Cloudflare.Env;
+    const authenticate = (bearer: string) =>
+      requireBearerToken(
+        new Request("https://stratadb.test/", {
+          headers: { authorization: `Bearer ${bearer}` },
+        }),
+        counting,
+        "api",
+        "r",
+      ).catch(() => undefined);
+    // Push any remembered miss for the default name out of the cache.
+    for (let guess = 0; guess < 150; guess++) {
+      await authenticate(`sdb_evict-${guess}_${"x".repeat(43)}`);
+    }
+    lookups.length = 0;
+    for (const malformed of ["not-a-client-token", "sdb_x_short"]) {
+      await authenticate(malformed);
+    }
+    expect(lookups).toEqual([]);
+  });
+
   it("names the client in the request's identity", async () => {
     const name = unique("who").toLowerCase().slice(0, 32);
     const { token } = await createClient(name);

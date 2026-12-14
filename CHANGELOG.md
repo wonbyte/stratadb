@@ -21,10 +21,16 @@ changes.
 - Cluster restore: a commit record counts for a multi-slot key-value
   transaction only when it has the transaction's fingerprint, both when
   settling prepared parts and when deciding how far to advance a copy
-  (where it must also be in the part's slot). Before, a single-key write
-  that used the same idempotency key could make restore commit a part,
-  or stop it advancing a copy that missed one, leaving a transaction
-  with only some of its writes (found by the security audit).
+  (where it must also be in the part's slot), and a match decides only
+  that transaction, not every part under its id. Before, a single-key
+  write or another transaction that used the same idempotency key could
+  make restore commit a part, or stop it advancing a copy that missed
+  one, leaving a transaction with only some of its writes (found by the
+  security audit).
+- Authentication: a malformed token is refused without looking up any
+  client record. Before, it looked up the default name's record without
+  the throttle's count, so an address over its limit could still cost KV
+  reads (found by the security audit).
 - Client scopes: a scope that leaves out `ledger` now gives ledger
   `"none"`, not `"write"` on every account, so a client limited to key
   prefixes cannot open accounts or move money. Clients created before

@@ -228,16 +228,22 @@ export async function clientOfToken(
   beforeLookup?: () => Promise<void>,
 ): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
   const match = TOKEN_PATTERN.exec(presented);
-  const name = match?.[1] ?? DEFAULT_CLIENT;
-  // The default name never has a record: a malformed token costs the same
-  // lookup and hash as a well-formed one (and is soon remembered as a
-  // miss). Only a well-formed one, which names a client, waits for
+  // A malformed token names no client, so no record is looked up for it:
+  // before, it looked up the default name's (which never exists) without
+  // waiting for `beforeLookup`, so a throttled address could still cost
+  // KV reads once that miss expired or was pushed out (found by the
+  // security audit). The token format is public, so answering a malformed
+  // one sooner tells a caller nothing. A well-formed one waits for
   // `beforeLookup` (the throttle on a guessing address, src/index.ts).
+  if (match === null) {
+    return null;
+  }
+  const name = match[1] ?? DEFAULT_CLIENT;
   const [record, hash] = await Promise.all([
-    readRecord(env, name, match === null ? undefined : beforeLookup),
+    readRecord(env, name, beforeLookup),
     sha256Hex(presented),
   ]);
-  if (match === null || record === null) {
+  if (record === null) {
     return null;
   }
   // Both are 64 hex digits; the length check only guards a corrupt record.
