@@ -170,6 +170,12 @@ export class StrataError extends Error {
     readonly requestId: string | null,
     /** Seconds the server asked to wait (`Retry-After`), if any. */
     readonly retryAfter: number | null,
+    /**
+     * True when an earlier attempt of the same call left its outcome
+     * unknown (no answer, or one that could not be read, or a 5xx that
+     * may have been applied) and a retry then got this answer.
+     */
+    readonly earlierOutcomeUnknown = false,
   ) {
     super(`${status} ${code}: ${reason}`);
   }
@@ -180,10 +186,13 @@ export class StrataError extends Error {
    * with a 5xx other than a refusal that changed nothing ("read_only",
    * "key_locked", "stale_map", "slot_migrating"). It may or may not have
    * been applied: send it again with the same idempotency key to find
-   * out. Every 4xx was not applied. For a read it does not matter.
+   * out. Also true whatever this answer was when an earlier attempt of
+   * the same call left the outcome unknown (`earlierOutcomeUnknown`).
+   * Otherwise every 4xx was not applied. For a read it does not matter.
    */
   get outcomeUnknown(): boolean {
     return (
+      this.earlierOutcomeUnknown ||
       OUTCOME_UNKNOWN.has(this.code) ||
       (this.status >= 500 && !NOT_APPLIED_5XX.has(this.code))
     );
@@ -423,6 +432,12 @@ export class Strata {
     if (options.url === undefined && options.binding === undefined) {
       throw new TypeError("stratadb: pass a url or a binding");
     }
+    // A `fetch` sends requests over the network even beside a binding (see
+    // #fetch), so it needs a url: never a default host the application did
+    // not name, which would be given the token.
+    if (options.url === undefined && options.fetch !== undefined) {
+      throw new TypeError("stratadb: a fetch needs a url");
+    }
     // Checked here, and named without their values: an error that quoted
     // one would carry the token, or the password in a URL, into whatever
     // logs it.
@@ -477,6 +492,12 @@ export class Strata {
     // (a header value that is not Latin-1, say) is the caller's mistake,
     // reported as such, and never sent or retried.
     const prepared = this.#prepare(request);
+    // Whether an attempt so far may have been applied: then the error this
+    // call ends with says the outcome is unknown, whatever its own status,
+    // so the caller sends it again with the same key rather than a new one.
+    let unknown = false;
+    const fail = (error: StrataError): StrataError =>
+      unknown ? afterUnknown(error) : error;
     for (let attempt = 0; ; attempt++) {
       request.signal?.throwIfAborted();
       let response: Answer;
@@ -489,11 +510,13 @@ export class Strata {
         // An answer the client refuses (a redirect, one too large): the
         // same every time, so never retried.
         if (error instanceof StrataError) {
-          throw error;
+          // semguard: -client-errors-quote-no-input -- a StrataError this client built (never a platform error's message); fail copies its own fields
+          throw fail(error);
         }
         if (attempt >= retries || !transient(error)) {
-          throw transportError(error);
+          throw fail(transportError(error));
         }
+        unknown = true;
         await sleep(this.#backoff(attempt, null), request.signal);
         continue;
       }
@@ -507,8 +530,9 @@ export class Strata {
         (failure.retryAfter ?? 0) * 1_000 >
           (this.#options.maxRetryAfterMs ?? 30_000)
       ) {
-        throw failure;
+        throw fail(failure);
       }
+      unknown ||= failure.outcomeUnknown;
       await sleep(this.#backoff(attempt, failure.retryAfter), request.signal);
     }
   }
@@ -1293,6 +1317,21 @@ function errorOf(response: Answer): StrataError {
     retryAfter === null || Number.isNaN(Number(retryAfter))
       ? null
       : Number(retryAfter),
+  );
+}
+
+/** `error`, marked as following an attempt whose outcome is unknown. */
+function afterUnknown(error: StrataError): StrataError {
+  if (error.earlierOutcomeUnknown) {
+    return error;
+  }
+  return new StrataError(
+    error.status,
+    error.code,
+    error.reason,
+    error.requestId,
+    error.retryAfter,
+    true,
   );
 }
 

@@ -39,7 +39,9 @@ and the docs site do not ship in the Worker.
 - A4 Backups and restored copies in R2 (30 to 37 days of history, including deleted values). The bucket
   is claimed by the first deployment that writes to it (`src/bucket-owner.ts`, an object naming its
   `DEPLOYMENT`): another deployment given the same bucket writes and deletes nothing in it, so it can
-  neither overwrite this one's backups nor sweep its large values.
+  neither overwrite this one's backups nor sweep its large values. The claim is a guard against operator
+  error and goes by `DEPLOYMENT`, which the operator keeps equal to the Worker's name; a copy that keeps
+  it unchanged is not told apart.
 - A5 The right to publish the client on npm. CI holds no Cloudflare credentials and no npm token:
   `client.yml` publishes by npm's trusted publishing (OIDC), from `main` only.
 - A6 Availability and integrity of the shard map during slot moves.

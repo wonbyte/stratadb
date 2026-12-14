@@ -342,6 +342,69 @@ describe("cluster-wide consistent restore", () => {
     expect(await readKey(right)).toBe(`${right}-v`);
   });
 
+  it("advances a copy past the cut although a single-key write used the transaction's id", async () => {
+    // Before, the cut closure counted the single-key write's commit record
+    // as the missing part, so the copy was not advanced and the restored
+    // transaction kept only some of its writes (found by the security
+    // audit).
+    const left = uniqueOnShard("left-s", "shard-0");
+    const right = uniqueOnShard("right-s", "shard-1");
+    let single = uniqueOnShard("single-s", "shard-0");
+    while (slotOfKey(single) === slotOfKey(left)) {
+      single = uniqueOnShard("single-s", "shard-0");
+    }
+    const txnId = `kv-ahead-${Date.now()}`;
+    const written = await call(`/kv/${single}`, {
+      method: "PUT",
+      body: "single",
+      headers: { "idempotency-key": txnId },
+    });
+    expect(written.status, await written.clone().text()).toBe(201);
+    await written.body?.cancel();
+    const attempt = Date.now();
+    const peers = [slotOfKey(left), slotOfKey(right)];
+    const part = (key: string) => ({
+      txnId,
+      attempt,
+      slot: slotOfKey(key),
+      reads: [],
+      writes: [{ key, value: `${key}-v` }],
+      fingerprint: "a-transaction",
+      peers,
+    });
+    const rightPart = part(right);
+    valueOf(await shardStub("shard-1").prepareKvPart(rightPart, "t"));
+    valueOf(
+      await shardStub("shard-1").commitKvPart(
+        { txnId, attempt, slot: rightPart.slot },
+        "t",
+      ),
+    );
+    const time = await restorePoint();
+    const leftPart = part(left);
+    valueOf(await shardStub("shard-0").prepareKvPart(leftPart, "t"));
+    valueOf(
+      await shardStub("shard-0").commitKvPart(
+        { txnId, attempt, slot: leftPart.slot },
+        "t",
+      ),
+    );
+    await flushAll();
+
+    const restored = await clusterRestore("r10", time);
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    expect(restored.body.advanced.map((copy) => copy.copy)).toEqual([
+      "shard-0-r10",
+    ]);
+    expect(restored.body.kvParts).toEqual({ committed: 1, aborted: 0 });
+
+    const promoted = await promote("r10");
+    expect(promoted.status, await promoted.clone().text()).toBe(200);
+    await promoted.body?.cancel();
+    expect(await readKey(left)).toBe(`${left}-v`);
+    expect(await readKey(right)).toBe(`${right}-v`);
+  });
+
   it("does not commit a prepared part because a single-key write used its id", async () => {
     // Before, any commit record under the transaction's id counted, and a
     // single-key write keeps its record under the same stored key in its

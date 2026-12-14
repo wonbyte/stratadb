@@ -147,7 +147,10 @@ an answer that is not JSON, a redirect or one too large (`bad_response`), or a 5
 is one that changes nothing (`read_only`, `key_locked`, `stale_map`,
 `slot_migrating`). That includes `unavailable`, `transfer_in_progress`,
 `overloaded`, `internal` and a gateway's error without a code (a 502,
-504 or 524, or an HTML 500). Every 4xx means it was not applied. `code`
+504 or 524, or an HTML 500). It is also true, whatever the final
+answer, when an earlier attempt of the same call ended in one of those
+and a retry was then refused (`earlierOutcomeUnknown`). Otherwise every
+4xx means it was not applied. `code`
 is typed as `StrataErrorCode`; the full list is in
 [docs/api.md](../docs/api.md#errors). `LIMITS` exports the API's limits.
 
@@ -317,7 +320,7 @@ async function handle(db: Strata, key: string): Promise<Response> {
 | `retryMaxMs`      | 5000    | longest wait between retries                                 |
 | `timeoutMs`       | 10000   | how long one attempt may take, body included; 0 for no limit |
 | `maxRetryAfterMs` | 30000   | a longer `Retry-After` is thrown, not waited out             |
-| `fetch`           |         | a `fetch` to use instead of the global one                   |
+| `fetch`           |         | a `fetch` to use instead of the global one; needs `url`      |
 
 `token`, `caller` and `url` are checked when the client is made, and a
 `TypeError` names the one that is wrong without quoting it: the token

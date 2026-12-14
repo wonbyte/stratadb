@@ -241,6 +241,55 @@ describe("client: more", () => {
     expect((error as StrataError).outcomeUnknown).toBe(true);
   });
 
+  it("keeps the outcome unknown when a retry of a lost write is refused", async () => {
+    // Before, a write whose first attempt got no answer and whose retry
+    // got a 429 or a read_only 503 ended with outcomeUnknown false, so a
+    // caller would send it again under a new key and apply it twice
+    // (found by the security audit).
+    for (const [status, code] of [
+      [429, "rate_limited"],
+      [503, "read_only"],
+    ] as const) {
+      let calls = 0;
+      const db = client({
+        retries: 1,
+        fetch: () => {
+          calls += 1;
+          return calls === 1
+            ? Promise.reject(new TypeError("connection reset"))
+            : Promise.resolve(
+                Response.json(
+                  { error: code, reason: "refused" },
+                  { status, headers: { "retry-after": "3600" } },
+                ),
+              );
+        },
+      });
+      const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(StrataError);
+      expect(error).toMatchObject({
+        status,
+        code,
+        earlierOutcomeUnknown: true,
+      });
+      expect((error as StrataError).outcomeUnknown, code).toBe(true);
+      expect(calls).toBe(2);
+    }
+  });
+
+  it("refuses a fetch with a binding but no url", () => {
+    // Before, it sent the token over the network to stratadb.internal, a
+    // host the application never named (found by the security audit).
+    expect(
+      () =>
+        new Strata({
+          binding: { fetch: worker },
+          fetch: worker,
+          token: env.API_TOKEN,
+        }),
+    ).toThrow(/url/);
+  });
+
   it("refuses a request it cannot build, without sending or retrying it", async () => {
     // Before, the Headers TypeError was retried and reported as a network
     // error of unknown outcome (found in review).
