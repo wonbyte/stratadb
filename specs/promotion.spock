@@ -225,10 +225,13 @@ impl State {
         require self.step == Reading;
         Self {
             ..self,
+            // The read happens only once the copy is restored, so `spock
+            // lint` reports the `else` arm as never taken.
             step: if self.facts { Planned } else { Idle },
         }
     }
 
+    // Only in the bug model `report_before_fence`.
     action report(self) -> State {
         require !REPORT_IN_FENCE && self.step == Planned;
         Self {
@@ -645,6 +648,10 @@ impl Steps {
 
     // Writes the row: with SERIAL only if it is still the run's (the
     // updates name the promotion); before, only by the state it was in.
+    // With SERIAL a run acts only on the row as it is (may_act), so here
+    // and where a run's row or a deletion finds the row changed or gone,
+    // `spock lint` reports the arms as never taken: they are reached only
+    // without SERIAL (`stale_run`, which stops at its violation first).
     fn write_row(self, run: Run, next: Option<Row>) -> Option<Row> {
         match self.row {
             None => None,
@@ -959,6 +966,12 @@ impl Steps {
                         s.old.update(
                             k,
                             OldSh {
+                                // A purge goes out after the commit; for
+                                // the old shard to own the slot again an
+                                // unfence of the promotion would have to
+                                // land after it, which IDS ignores. So
+                                // `spock lint` reports this arm as never
+                                // taken.
                                 st: if o.st == SOwned { SOwned } else { SPurged },
                                 ended: if IDS { o.ended | {id} } else { o.ended },
                             }
