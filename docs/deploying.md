@@ -14,9 +14,12 @@ cp .dev.vars.example .dev.vars   # local API token, ignored by git
 npm run dev                      # local Worker on http://localhost:8787
 ```
 
-Dependency install scripts are approved per package and version in
-`package.json` (`allowScripts`). After a dependency bump, run
-`npm install-scripts ls` and approve `esbuild` and `workerd` again if listed.
+No dependency's install script runs: `.npmrc` sets `ignore-scripts=true`
+for every `npm ci` and `npm install` in this repository, CI included. None
+is needed (esbuild and workerd get their binaries from optional platform
+packages). If a new dependency needs its script, review it and run it by
+name, `npm rebuild <package> --ignore-scripts=false`, rather than turning
+scripts back on.
 
 `npm run check` is the gate: it must pass before every commit. After changing
 `wrangler.jsonc`, run `npm run types` to regenerate
@@ -62,7 +65,9 @@ publishing (OIDC), so no npm token is stored anywhere. One-time setup:
 No workflow holds a secret, talks to Cloudflare or deploys.
 
 Dependabot (`.github/dependabot.yml`) opens weekly pull requests for newer
-npm packages and GitHub Actions. Protect `main` with a branch rule that
+npm packages and GitHub Actions. CI installs them without install scripts
+(`.npmrc`), so a bumped package's script never runs; if one stops working
+without it, the check fails on that pull request. Protect `main` with a branch rule that
 requires the **check** and **oldest-node** checks and a pull request, and
 require approval for workflows from fork pull requests (Settings → Actions
 → General).

@@ -1619,8 +1619,8 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/repo-config.test.ts~f1~f2~e0",
-        "T": "test/repo-config.test.ts~f1~f2~t0"
+        "E": "test/repo-config.test.ts~f2~f2~e0",
+        "T": "test/repo-config.test.ts~f2~f2~t0"
       }
     },
     {
@@ -2612,7 +2612,7 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 611
+        "N": 615
       }
     },
     {
@@ -2834,7 +2834,7 @@
     {
       "rule": "typescript/sort-has-comparator",
       "bindings": {
-        "Call": "test/repo-config.test.ts~f1~f4~e5"
+        "Call": "test/repo-config.test.ts~f2~f4~e5"
       }
     },
     {

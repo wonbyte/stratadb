@@ -1,6 +1,7 @@
 # Dependabot opens pull requests when a pinned dependency has a new version.
 # Versions are pinned exactly (npm) or to a commit SHA (actions), so nothing
-# changes without a reviewed pull request that has passed the gate.
+# changes without a reviewed pull request that has passed the gate, and the
+# gate installs it without install scripts (.npmrc ignore-scripts=true).
 version: 2
 updates:
   - package-ecosystem: npm

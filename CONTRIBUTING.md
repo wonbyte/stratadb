@@ -36,6 +36,14 @@ After changing `wrangler.jsonc`, run `npm run types`. Working with a
 coding agent? [AGENTS.md](AGENTS.md) has the commands, a map of the
 repository and the invariants on one page.
 
+`.npmrc` sets `ignore-scripts=true`, so `npm ci` and `npm install` run no
+dependency's install script, here or in CI (npm does not enforce
+`package.json`'s `allowScripts`, so that is not used). Do not turn it off
+or pass `--ignore-scripts=false` to an install; if a dependency truly
+needs its script, review the script and run it by name,
+`npm rebuild <package> --ignore-scripts=false`, and say so in the pull
+request. `test/repo-config.test.ts` fails if the setting goes.
+
 ### Security rules
 
 After the docs build, `npm run check` runs `npm run semguard`
@@ -126,7 +134,9 @@ Merging deploys nothing: the maintainer deploys by hand
 - Schema and RPC changes must work with the previous version of the code
   (expand first, contract in a later change): a rollback runs old code
   against new data.
-- No new runtime dependencies without discussing it first.
+- No new runtime dependencies without discussing it first. A new or
+  bumped dev dependency installs without its install script (`.npmrc`);
+  check that it still works that way rather than turning scripts on.
 - Never commit secrets. Local tokens live in `.dev.vars`, which git
   ignores.
 
