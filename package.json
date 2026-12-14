@@ -19,7 +19,7 @@
     "spock": "scripts/spock.sh"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.10.1",
+    "@cloudflare/vitest-plugin": "1.11.3",
     "marked": "18.2.1",
     "prettier": "3.10.1",
     "typescript": "7.0.2",
