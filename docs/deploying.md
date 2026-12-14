@@ -107,7 +107,7 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
      created on the first write.
    - `ratelimits`: `simple.limit` is requests per minute per client, and
      failed authentications per minute per address (an IPv6 address by
-     its /64) (`RATE_LIMITER`), and service-binding calls per minute per
+     its /48) (`RATE_LIMITER`), and service-binding calls per minute per
      caller name (`CALLER_RATE_LIMITER`, 6,000; size it at a few times
      your busiest caller's busiest minute; the tests raise it in
      `vitest.config.ts`). The caller name is whatever the calling Worker

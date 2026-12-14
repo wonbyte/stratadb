@@ -558,7 +558,7 @@ export function markRestoredKvParts(sql: SqlStorage): void {
 export function listParts(sql: SqlStorage): PreparedPart[] {
   return sql
     .exec<PartRow>(
-      "SELECT txn_id, slot, attempt, check_at FROM kv_parts ORDER BY check_at",
+      "SELECT txn_id, slot, attempt, check_at, fingerprint FROM kv_parts ORDER BY check_at",
     )
     .toArray()
     .map(toPart);

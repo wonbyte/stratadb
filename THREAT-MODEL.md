@@ -109,10 +109,12 @@ and the docs site do not ship in the Worker.
 - input: the whole request
 - invariants:
   - I1 Every path except `/health` passes `requireBearerToken` and `enforceRateLimit` before any routing: a failed
-    authentication counts against its address, an IPv6 one by its /64 (so guessing tokens is throttled), an authenticated request against
+    authentication counts against its address, an IPv6 one by its /48 (so guessing tokens is throttled), an authenticated request against
     its client, and a service-binding call against its caller name. From an address over its limit, a client
     token that would need a KV lookup is counted first, and unknown client names are cached apart from real
-    ones, so guesses can neither cost lookups nor evict real clients' records.
+    ones, so guesses can neither cost lookups nor evict real clients' records. Accepted: an address over its
+    limit is still let in with a correct token, since refusing it would lock out every client behind a shared
+    address while one caller keeps guessing; a 256-bit token is not guessable within any budget.
     Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes` (which also holds that
     `refuseWritesWhenReadOnly` runs before any routing).
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client

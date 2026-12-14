@@ -9,7 +9,7 @@
  * (the client its token belongs to). One that fails authentication is
  * limited per address (`cf-connecting-ip`, set by Cloudflare on every
  * request from the internet and not forgeable by a client; an IPv6
- * address by its /64, `addressKey`), so guessing
+ * address by its /48, `addressKey`), so guessing
  * tokens is throttled; once an address is over its limit, a client token
  * it sends is counted before its record is looked up, so further guesses
  * cost no lookups (`recentlyThrottled`). Authenticated traffic is not keyed on the address
@@ -56,10 +56,12 @@ const MAX_THROTTLED = 1_000;
 
 /**
  * The key a failed authentication is counted under: an IPv4 address as
- * it is, an IPv6 address by its /64 network. One subscriber is usually
- * given a whole /64 and can use any address in it, so counting each
- * address apart would let a caller rotate through them to keep guessing
- * tokens (found by the security audit). Null without an address.
+ * it is, an IPv6 address by its /48 network. One subscriber is often
+ * given a whole /48 or /56 and can use any address in it, so counting
+ * each address, or each /64, apart would let a caller rotate through
+ * them to keep guessing tokens (found by the security audit). Everyone
+ * behind one /48 shares a budget, which only matters to callers that
+ * keep failing to authenticate. Null without an address.
  */
 export function addressKey(address: string | null): string | null {
   if (address === null || !address.includes(":")) {
@@ -84,9 +86,9 @@ export function addressKey(address: string | null): string | null {
       ]
     : front;
   return `${groups
-    .slice(0, 4)
+    .slice(0, 3)
     .map((group) => group.replace(/^0+(?=.)/, ""))
-    .join(":")}::/64`;
+    .join(":")}::/48`;
 }
 
 /**

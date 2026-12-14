@@ -342,6 +342,43 @@ describe("cluster-wide consistent restore", () => {
     expect(await readKey(right)).toBe(`${right}-v`);
   });
 
+  it("does not commit a prepared part because a single-key write used its id", async () => {
+    // Before, any commit record under the transaction's id counted, and a
+    // single-key write keeps its record under the same stored key in its
+    // own slot (found by the security audit).
+    const left = uniqueOnShard("lone", "shard-0");
+    const right = uniqueOnShard("single", "shard-1");
+    const txnId = `kv-shared-${Date.now()}`;
+    const written = await call(`/kv/${right}`, {
+      method: "PUT",
+      body: "single",
+      headers: { "idempotency-key": txnId },
+    });
+    expect(written.status, await written.clone().text()).toBe(201);
+    await written.body?.cancel();
+    const attempt = Date.now();
+    valueOf(
+      await shardStub("shard-0").prepareKvPart(
+        {
+          txnId,
+          attempt,
+          slot: slotOfKey(left),
+          reads: [],
+          writes: [{ key: left, value: "from-txn" }],
+          fingerprint: "a-transaction",
+          peers: [slotOfKey(left), slotOfKey(`${left}-other`)],
+        },
+        "t",
+      ),
+    );
+    const time = await restorePoint();
+    await flushAll();
+
+    const restored = await clusterRestore("r9", time);
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    expect(restored.body.kvParts).toEqual({ committed: 0, aborted: 1 });
+  });
+
   it("brings back a slot that was moving at the restore point from its source", async () => {
     for (const key of KEYS) {
       await putKey(key, `${key}-first`);
