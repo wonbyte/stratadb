@@ -350,7 +350,8 @@ guarantee: do not rely on `readOnly` to mean "no write is in flight".
 
 The rate limits themselves are in `wrangler.jsonc` and change with a
 deploy: 600 requests per minute per client, the same number of failed
-authentications per client address, and 6,000 per minute
+authentications per client address (an IPv6 address counts by its /64
+network), and 6,000 per minute
 per caller name for calls over a service binding (an application's
 `web`, `queue` and `cron` Workers, say). Size the last one at a few times
 your busiest caller's busiest minute (a bulk sync, say), and remember that

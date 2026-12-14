@@ -57,7 +57,8 @@ A client can be limited with a **scope**:
 - `ledger`: `"none"`, `"read"` (accounts and their entries), `"write"`
   (also create user accounts and transfer out of them) or `"system"`
   (also create system accounts and transfer out of them: they can go
-  negative, so both mint money).
+  negative, so both mint money). Left out of a scope, it is `"none"`: a
+  scope that names only key prefixes gives no ledger access.
 - `accounts`: the ledger account id prefixes the client may open, read
   (the account and its entries) and transfer out of (1 to 20 prefixes),
   or `null` (the default) for every account. Each ends in a separator

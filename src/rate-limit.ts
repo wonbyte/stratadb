@@ -8,7 +8,8 @@
  * A request from the internet that authenticates is limited per client
  * (the client its token belongs to). One that fails authentication is
  * limited per address (`cf-connecting-ip`, set by Cloudflare on every
- * request from the internet and not forgeable by a client), so guessing
+ * request from the internet and not forgeable by a client; an IPv6
+ * address by its /64, `addressKeyOf`), so guessing
  * tokens is throttled; once an address is over its limit, a client token
  * it sends is counted before its record is looked up, so further guesses
  * cost no lookups (`recentlyThrottled`). Authenticated traffic is not keyed on the address
@@ -54,11 +55,47 @@ const THROTTLED_MS = 60_000;
 const MAX_THROTTLED = 1_000;
 
 /**
+ * The key a failed authentication is counted under: an IPv4 address as
+ * it is, an IPv6 address by its /64 network. One subscriber is usually
+ * given a whole /64 and can use any address in it, so counting each
+ * address apart would let a caller rotate through them to keep guessing
+ * tokens (found by the security audit). Null without an address.
+ */
+export function addressKeyOf(request: Request): string | null {
+  const address = request.headers.get(CLIENT_ADDRESS_HEADER);
+  if (address === null || !address.includes(":")) {
+    return address;
+  }
+  // An IPv4 address written as IPv6 (`::ffff:192.0.2.1`) is that address.
+  if (address.includes(".")) {
+    return address.slice(address.lastIndexOf(":") + 1);
+  }
+  const [head = "", tail = ""] = address.toLowerCase().split("::", 2);
+  const front = head === "" ? [] : head.split(":");
+  const back = address.includes("::")
+    ? tail === ""
+      ? []
+      : tail.split(":")
+    : [];
+  const groups = address.includes("::")
+    ? [
+        ...front,
+        ...Array(Math.max(0, 8 - front.length - back.length)).fill("0"),
+        ...back,
+      ]
+    : front;
+  return `${groups
+    .slice(0, 4)
+    .map((group) => group.replace(/^0+(?=.)/, ""))
+    .join(":")}::/64`;
+}
+
+/**
  * Whether this request's address was refused for failed authentications
  * within the last limiter period, in this isolate.
  */
 export function recentlyThrottled(request: Request): boolean {
-  const client = request.headers.get(CLIENT_ADDRESS_HEADER);
+  const client = addressKeyOf(request);
   if (client === null) {
     return false;
   }
@@ -115,7 +152,7 @@ export async function enforceRateLimit(
   if (!config.rateLimitEnabled) {
     return;
   }
-  const client = request.headers.get(CLIENT_ADDRESS_HEADER);
+  const client = addressKeyOf(request);
   const caller = callerOf(request) || "untagged";
   let allowed: boolean;
   try {
