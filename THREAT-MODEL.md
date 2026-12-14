@@ -36,7 +36,10 @@ and the docs site do not ship in the Worker.
 - A1 Stored values and keys of every application.
 - A2 Ledger balances and entries: money must be neither created, lost nor moved twice.
 - A3 Tokens: `API_TOKEN`, `ADMIN_TOKEN`, per-client tokens (stored as SHA-256 hashes in KV).
-- A4 Backups and restored copies in R2 (30 to 37 days of history, including deleted values).
+- A4 Backups and restored copies in R2 (30 to 37 days of history, including deleted values). The bucket
+  is claimed by the first deployment that writes to it (`src/bucket-owner.ts`, an object naming its
+  `DEPLOYMENT`): another deployment given the same bucket writes and deletes nothing in it, so it can
+  neither overwrite this one's backups nor sweep its large values.
 - A5 The right to publish the client on npm. CI holds no Cloudflare credentials and no npm token:
   `client.yml` publishes by npm's trusted publishing (OIDC), from `main` only.
 - A6 Availability and integrity of the shard map during slot moves.
@@ -224,7 +227,11 @@ and the docs site do not ship in the Worker.
     transfer tells such a token whether the credited account exists (`account_not_found`, whichever leg
     fails first), as paying it would; reordering the checks so an unfunded debit answers first would
     only make the probe cost one unit of a funded account, and would not hold on the coordinator path,
-    where the two legs are refused on different shards. Account ids are not secret (see G1). Such a token's
+    where the two legs are refused on different shards. Accepted too: a credit that would take the credited
+    account past the balance cap is refused (`balance_limit_exceeded`), so a token that can pay it could
+    learn that its balance is near the cap. Only a system-level token can pay amounts that large (it mints
+    them), the answer changes only within 1e12 of the 4e15 cap, and reaching it means paying thousands of
+    accepted transfers into the account, which is visible in its entries. Account ids are not secret (see G1). Such a token's
     transfer ids are under its account prefixes too, so tenants cannot take each other's transfer ids or
     learn which were used. Account prefixes end in a separator (`:` `.` `@` `_` `-`), so `shop:` never covers
     `shopify:`; key prefixes are matched as given (`shop` covers `shopify`), so operators end them in a

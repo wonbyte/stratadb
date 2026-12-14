@@ -22,6 +22,7 @@
  *    does not.
  */
 
+import { ownedBucket } from "./bucket-owner";
 import { DurableObject } from "cloudflare:workers";
 import { coordinatorFor, TXN_RETENTION_MS, type Decision } from "./coordinator";
 import {
@@ -974,7 +975,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
     try {
       await shipLog(
-        this.env.BACKUPS,
+        await this.ownedBucket(),
         this.shardName(),
         this.sql,
         SHIP_SEGMENTS_PER_ALARM,
@@ -1016,12 +1017,22 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * The backup bucket, once it is known to be this deployment's: every
+   * write and delete in it goes through here (bucket-owner.ts).
+   *
+   * @throws BucketOwnedElsewhere when another deployment claimed it.
+   */
+  private ownedBucket(): Promise<R2Bucket> {
+    return ownedBucket(this.env.BACKUPS, this.env.DEPLOYMENT);
+  }
+
+  /**
    * Ships every pending change record to R2 now, instead of waiting for
    * the alarm. For operators before maintenance, and for tests.
    */
   async flushLog(): Promise<BackupStatus> {
     while (unshippedCount(this.sql) > 0) {
-      await shipLog(this.env.BACKUPS, this.shardName(), this.sql, 1);
+      await shipLog(await this.ownedBucket(), this.shardName(), this.sql, 1);
     }
     return this.backupStatus();
   }
@@ -1097,7 +1108,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   private async pruneHistory(): Promise<void> {
     try {
       const report = await pruneBackups(
-        this.env.BACKUPS,
+        await this.ownedBucket(),
         this.shardName(),
         Date.now(),
       );
@@ -1129,7 +1140,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     this.snapshotRunning = true;
     try {
       return await writeSnapshot(
-        this.env.BACKUPS,
+        await this.ownedBucket(),
         this.shardName(),
         this.sql,
         maxParts,
@@ -2288,7 +2299,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       }
       const doomed = due.filter((blob) => !kept.has(blob));
       if (doomed.length > 0) {
-        await this.env.BACKUPS.delete(doomed.map(blobObjectKey));
+        await (await this.ownedBucket()).delete(doomed.map(blobObjectKey));
         const bytes: number = doomed.reduce(
           (sum, ref) => sum + blobSize(ref),
           0,

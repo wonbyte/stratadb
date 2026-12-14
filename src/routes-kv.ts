@@ -17,6 +17,7 @@
  * see its own write.
  */
 
+import { ownedBucket } from "./bucket-owner";
 import { requireKeys, requirePrefix, storedIdempotencyKey } from "./scope";
 import { loadConfig } from "./config";
 import { DomainError } from "./errors";
@@ -323,7 +324,13 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const text = large ? null : tryDecodeUtf8(bytes);
   const binary = large ? !isUtf8(bytes) : text === null;
   const uploaded =
-    large || binary ? await uploadBlob(ctx.env.BACKUPS, bytes, binary) : null;
+    large || binary
+      ? await uploadBlob(
+          await ownedBucket(ctx.env.BACKUPS, ctx.env.DEPLOYMENT),
+          bytes,
+          binary,
+        )
+      : null;
   let result;
   // callOwner retries; an attempt whose outcome is unknown may have been
   // applied, and then the version references this upload.

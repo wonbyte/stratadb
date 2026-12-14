@@ -4,7 +4,9 @@
 % only copy of history beyond the live shard, THREAT-MODEL.md A4) and the
 % bytes of large values. Objects are put only by src/backup.ts (log
 % segments, snapshot parts, manifests) and src/large-values.ts
-% (`uploadBlob`, under a fresh random id), and deleted only by three
+% (`uploadBlob`, under a fresh random id), and the one object that names
+% the bucket's deployment by src/bucket-owner.ts (`claimBucket`, under a
+% fixed name, only if absent), and deleted only by three
 % functions: `pruneBackups` (src/backup.ts, history past retention),
 % `discardBlob` (src/large-values.ts, an upload no version kept) and
 % `Shard.sweepExpired` (src/shard.ts, a large value's object once its
@@ -17,6 +19,7 @@
 
 owner(put, "src/backup.ts").
 owner(put, "src/large-values.ts").
+owner(put, "src/bucket-owner.ts").
 deleter("src/backup.ts#pruneBackups").
 deleter("src/large-values.ts#discardBlob").
 deleter("src/shard.ts#Shard.sweepExpired").

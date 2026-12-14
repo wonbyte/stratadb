@@ -459,6 +459,19 @@ takes its first snapshot as soon as it holds data, then one after every
 50,000 changes (at most once an hour), and in any case one a week if it has
 changed at all.
 
+**One bucket, one deployment.** The first deployment to write to the
+bucket claims it: the object `stratadb/deployment` holds its `DEPLOYMENT`.
+A deployment that finds another name there writes and deletes nothing in
+the bucket: shipping, snapshots, pruning, the sweep's deletes and
+large-value uploads fail with `BucketOwnedElsewhere` in the log (a large
+value's write answers 500). Give it a bucket of its own. Only when you
+mean to hand a bucket to a new deployment, such as one rebuilt under a new
+name after the old one is gone for good, overwrite that object with the
+new `DEPLOYMENT` (`npx wrangler r2 object put
+<bucket>/stratadb/deployment --pipe --remote` with the name on
+stdin) before the
+new deployment writes, and make sure the old one is no longer running.
+
 **Retention.** Every point of the last 30 days can be restored. After each
 snapshot the shard deletes what only older restores would need: the
 snapshots before the newest one that is more than 30 days old, and the log

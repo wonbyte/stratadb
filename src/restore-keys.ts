@@ -25,6 +25,7 @@
  * send it as `after` to go on.
  */
 
+import { ownedBucket } from "./bucket-owner";
 import { DomainError } from "./errors";
 import { readJsonObject, type RequestContext } from "./http";
 import { compareKeys, type KvItem, type KvScanPage } from "./kv";
@@ -312,7 +313,7 @@ async function writeKey(
     object === null
       ? null
       : await uploadBlob(
-          ctx.env.BACKUPS,
+          await ownedBucket(ctx.env.BACKUPS, ctx.env.DEPLOYMENT),
           await object.arrayBuffer(),
           object.httpMetadata?.contentType === BINARY_TYPE,
         );
