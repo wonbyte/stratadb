@@ -18,14 +18,19 @@ changes.
   existing deployment claims its bucket on its next write. The deploy
   docs and `wrangler.jsonc` no longer say a renamed Worker gets its own
   bucket (raised by the security audit).
+- Cluster restore: a prepared multi-slot key-value part is committed only
+  when a commit record matches both its transaction id and its
+  fingerprint. Before, a single-key write that used the same idempotency
+  key on another shard made restore commit the part (found by the
+  security audit).
 - Client scopes: a scope that leaves out `ledger` now gives ledger
   `"none"`, not `"write"` on every account, so a client limited to key
   prefixes cannot open accounts or move money. Clients created before
   keep the scope stored with them. A client created with no scope at all
   still has ledger `"write"` (found by the security audit).
 - Rate limits: failed authentications from an IPv6 address count against
-  its /64 network, so rotating addresses within one subscriber's block no
-  longer gets past the token-guessing throttle (found by the security
+  its /48 network, so rotating addresses (or /64s) within one
+  subscriber's block no longer gets past the token-guessing throttle (found by the security
   audit).
 - Publishing: the client's publish job no longer restores the npm cache,
   which ci.yml's jobs write after running install scripts; it holds

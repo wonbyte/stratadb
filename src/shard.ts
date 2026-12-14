@@ -1710,18 +1710,37 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return this.onRestoredCopy(() => listParts(this.sql));
   }
 
-  /** Copy: which of these transaction ids it has a commit record for. */
-  restoredKvCommits(txnIds: readonly string[]): Result<string[]> {
+  /**
+   * Copy: which of these transactions it has a commit record for. A
+   * single-key write may have used the same idempotency key as a
+   * multi-slot transaction (its record is kept in its own slot, so the
+   * transaction could still prepare elsewhere): a record counts only when
+   * its fingerprint is the transaction's. A bare id (from an older
+   * caller) matches by id alone.
+   */
+  restoredKvCommits(
+    txns: readonly (string | { txnId: string; fingerprint: string })[],
+  ): Result<string[]> {
     return this.onRestoredCopy(() =>
-      txnIds.filter(
-        (txnId) =>
-          this.sql
-            .exec(
-              "SELECT 1 FROM kv_commits WHERE idempotency_key = ? LIMIT 1",
-              txnId,
-            )
-            .toArray().length > 0,
-      ),
+      txns
+        .filter((txn) =>
+          typeof txn === "string"
+            ? this.sql
+                .exec(
+                  "SELECT 1 FROM kv_commits WHERE idempotency_key = ? LIMIT 1",
+                  txn,
+                )
+                .toArray().length > 0
+            : this.sql
+                .exec(
+                  `SELECT 1 FROM kv_commits
+                   WHERE idempotency_key = ? AND fingerprint = ? LIMIT 1`,
+                  txn.txnId,
+                  txn.fingerprint,
+                )
+                .toArray().length > 0,
+        )
+        .map((txn) => (typeof txn === "string" ? txn : txn.txnId)),
     );
   }
 

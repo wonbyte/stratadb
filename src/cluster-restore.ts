@@ -641,10 +641,23 @@ async function settleKvParts(
       ),
     );
   }
-  const txnIds = [
-    ...new Set([...partsByCopy.values()].flat().map((part) => part.txnId)),
-  ];
-  if (txnIds.length === 0) {
+  // Each transaction once, with its fingerprint: a commit record under the
+  // same id from a single-key write is not this transaction's.
+  // (kv_parts.fingerprint is NOT NULL; a part without one is asked about
+  // by its id alone.)
+  const txns = new Map<
+    string,
+    string | { txnId: string; fingerprint: string }
+  >();
+  for (const part of [...partsByCopy.values()].flat()) {
+    txns.set(
+      `${part.txnId}\u0000${part.fingerprint ?? ""}`,
+      part.fingerprint === undefined
+        ? part.txnId
+        : { txnId: part.txnId, fingerprint: part.fingerprint },
+    );
+  }
+  if (txns.size === 0) {
     return { committed: 0, aborted: 0 };
   }
   const decided = new Set<string>();
@@ -652,7 +665,7 @@ async function settleKvParts(
     const found = unwrap(
       await withRetry(
         async (): Promise<Result<string[]>> =>
-          await shard(env, copy).restoredKvCommits(txnIds),
+          await shard(env, copy).restoredKvCommits([...txns.values()]),
       ),
     );
     found.forEach((txnId) => decided.add(txnId));

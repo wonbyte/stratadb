@@ -401,11 +401,12 @@ describe("rate limiting", () => {
     expect(keys).toEqual([]);
   });
 
-  it("counts failed authentications from one IPv6 /64 together", async () => {
-    // Before, each address counted apart, so a caller could rotate through
-    // its /64 to keep guessing tokens (found by the security audit).
+  it("counts failed authentications from one IPv6 /48 together", async () => {
+    // Before, each address (then each /64) counted apart, so a caller could
+    // rotate through its block to keep guessing tokens (found by the
+    // security audit).
     const { keys, RATE_LIMITER } = fixedLimiter(true);
-    for (const address of ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9"]) {
+    for (const address of ["2001:db8:1:2::1", "2001:db8:1:ff02::9"]) {
       const request = new Request("https://stratadb.test/", {
         headers: { "cf-connecting-ip": address, authorization: "Bearer wrong" },
       }) as WorkerRequest;
@@ -417,15 +418,15 @@ describe("rate limiting", () => {
       expect(response.status).toBe(401);
       await response.body?.cancel();
     }
-    expect(keys).toEqual(["2001:db8:1:2::/64", "2001:db8:1:2::/64"]);
+    expect(keys).toEqual(["2001:db8:1::/48", "2001:db8:1::/48"]);
   });
 
   it.each([
     ["203.0.113.9", "203.0.113.9"],
-    ["2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"],
-    ["2001:0DB8:0001:0002::", "2001:db8:1:2::/64"],
-    ["2001:db8::1", "2001:db8:0:0::/64"],
-    ["::1", "0:0:0:0::/64"],
+    ["2001:db8:1:2:3:4:5:6", "2001:db8:1::/48"],
+    ["2001:0DB8:0001:0002::", "2001:db8:1::/48"],
+    ["2001:db8::1", "2001:db8:0::/48"],
+    ["::1", "0:0:0::/48"],
     ["::ffff:192.0.2.1", "192.0.2.1"],
   ])("keys the address %s as %s", (address, key) => {
     expect(addressKey(address)).toBe(key);
