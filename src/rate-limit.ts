@@ -9,7 +9,7 @@
  * (the client its token belongs to). One that fails authentication is
  * limited per address (`cf-connecting-ip`, set by Cloudflare on every
  * request from the internet and not forgeable by a client; an IPv6
- * address by its /64, `addressKeyOf`), so guessing
+ * address by its /64, `addressKey`), so guessing
  * tokens is throttled; once an address is over its limit, a client token
  * it sends is counted before its record is looked up, so further guesses
  * cost no lookups (`recentlyThrottled`). Authenticated traffic is not keyed on the address
@@ -61,8 +61,7 @@ const MAX_THROTTLED = 1_000;
  * address apart would let a caller rotate through them to keep guessing
  * tokens (found by the security audit). Null without an address.
  */
-export function addressKeyOf(request: Request): string | null {
-  const address = request.headers.get(CLIENT_ADDRESS_HEADER);
+export function addressKey(address: string | null): string | null {
   if (address === null || !address.includes(":")) {
     return address;
   }
@@ -95,7 +94,7 @@ export function addressKeyOf(request: Request): string | null {
  * within the last limiter period, in this isolate.
  */
 export function recentlyThrottled(request: Request): boolean {
-  const client = addressKeyOf(request);
+  const client = addressKey(request.headers.get(CLIENT_ADDRESS_HEADER));
   if (client === null) {
     return false;
   }
@@ -152,7 +151,7 @@ export async function enforceRateLimit(
   if (!config.rateLimitEnabled) {
     return;
   }
-  const client = addressKeyOf(request);
+  const client = addressKey(request.headers.get(CLIENT_ADDRESS_HEADER));
   const caller = callerOf(request) || "untagged";
   let allowed: boolean;
   try {

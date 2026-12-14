@@ -450,21 +450,21 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/clients.ts#validateScope~e135",
+        "E": "src/clients.ts#validateScope~e134",
         "T": "src/clients.ts#validateScope~t7"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/clients.ts#validateScope~e146",
+        "E": "src/clients.ts#validateScope~e145",
         "T": "src/clients.ts#validateScope~t5"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/clients.ts#validateScope~e158",
+        "E": "src/clients.ts#validateScope~e157",
         "T": "src/clients.ts#validateScope~t8"
       }
     },
@@ -1486,6 +1486,13 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
+        "E": "test/observability.test.ts~f4~f6~e6",
+        "T": "test/observability.test.ts~f4~f6~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
         "E": "test/promotion.test.ts#KEY~e0",
         "T": "test/promotion.test.ts#KEY~t0"
       }
@@ -2109,13 +2116,13 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1539
+        "Aw": 1538
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1540
+        "Aw": 1539
       }
     },
     {
@@ -2133,7 +2140,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1590
+        "Aw": 1588
       }
     },
     {

@@ -5,7 +5,7 @@ import { clearConfigCache, CONFIG_KV_KEY, DEFAULT_CONFIG } from "../src/config";
 import worker from "../src/index";
 import apiDoc from "../docs/api.md?raw";
 import { routeNameOf, traceOf, traceparentOf } from "../src/observability";
-import { addressKeyOf, clearThrottled } from "../src/rate-limit";
+import { addressKey, clearThrottled } from "../src/rate-limit";
 import {
   call,
   callAnonymous,
@@ -428,10 +428,7 @@ describe("rate limiting", () => {
     ["::1", "0:0:0:0::/64"],
     ["::ffff:192.0.2.1", "192.0.2.1"],
   ])("keys the address %s as %s", (address, key) => {
-    const request = new Request("https://stratadb.test/", {
-      headers: { "cf-connecting-ip": address },
-    });
-    expect(addressKeyOf(request)).toBe(key);
+    expect(addressKey(address)).toBe(key);
   });
 
   it("gives service-binding calls their own budget, per caller", async () => {
