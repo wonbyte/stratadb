@@ -93,8 +93,11 @@ and storage limits).
    - `r2_buckets[0].bucket_name`: the bucket for change logs, snapshots
      and large values. The first deploy creates it if it does not exist
      (or `npx wrangler r2 bucket create <name>` beforehand). One bucket
-     per deployment: the orphan sweep and backup pruning of one would
-     delete the other's large values and backups.
+     per deployment: the first deployment to write claims it (an object
+     `stratadb/deployment` holding its `DEPLOYMENT`), and another one
+     given the same bucket fails every backup and large-value write
+     (logged as `BucketOwnedElsewhere`) rather than overwrite the first
+     one's backups or sweep its large values.
    - `kv_namespaces`: without an `id` the first deploy creates both
      namespaces and later deploys find them through the Worker. To bind
      namespaces you created yourself (with `npx wrangler kv namespace

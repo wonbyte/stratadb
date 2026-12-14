@@ -18,7 +18,7 @@
     {
       "rule": "structure/large-types",
       "bindings": {
-        "N": 85,
+        "N": 86,
         "T": "src/shard.ts#Shard"
       }
     },
@@ -75,14 +75,14 @@
       "rule": "structure/wide-modules",
       "bindings": {
         "M": "src",
-        "N": 44
+        "N": 45
       }
     },
     {
       "rule": "structure/wide-modules",
       "bindings": {
         "M": "test",
-        "N": 41
+        "N": 42
       }
     },
     {
@@ -214,49 +214,49 @@
     {
       "rule": "typescript/comment-banner",
       "bindings": {
-        "C": "src/shard.ts~c111",
+        "C": "src/shard.ts~c112",
         "Text": "---------------------------------------------------------------------"
       }
     },
     {
       "rule": "typescript/comment-banner",
       "bindings": {
-        "C": "src/shard.ts~c114",
+        "C": "src/shard.ts~c115",
         "Text": "---------------------------------------------------------------------"
       }
     },
     {
       "rule": "typescript/comment-banner",
       "bindings": {
-        "C": "src/shard.ts~c148",
+        "C": "src/shard.ts~c149",
         "Text": "---------------------------------------------------------------------"
       }
     },
     {
       "rule": "typescript/comment-banner",
       "bindings": {
-        "C": "src/shard.ts~c152",
+        "C": "src/shard.ts~c153",
         "Text": "---------------------------------------------------------------------"
       }
     },
     {
       "rule": "typescript/comment-banner",
       "bindings": {
-        "C": "src/shard.ts~c167",
+        "C": "src/shard.ts~c168",
         "Text": "---------------------------------------------------------------------"
       }
     },
     {
       "rule": "typescript/comment-banner",
       "bindings": {
-        "C": "src/shard.ts~c175",
+        "C": "src/shard.ts~c176",
         "Text": "---------------------------------------------------------------------"
       }
     },
     {
       "rule": "typescript/comment-banner",
       "bindings": {
-        "C": "src/shard.ts~c189",
+        "C": "src/shard.ts~c190",
         "Text": "---------------------------------------------------------------------"
       }
     },
@@ -865,6 +865,48 @@
       "bindings": {
         "E": "test/backup.test.ts~f5~f0~e77",
         "T": "test/backup.test.ts~f5~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/bucket-owner.test.ts#memoryBucket~e7",
+        "T": "test/bucket-owner.test.ts#memoryBucket~t8"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/bucket-owner.test.ts#memoryBucket~e8",
+        "T": "test/bucket-owner.test.ts#memoryBucket~t9"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/bucket-owner.test.ts~f0~f3~e10",
+        "T": "test/bucket-owner.test.ts~f0~f3~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/bucket-owner.test.ts~f0~f3~e34",
+        "T": "test/bucket-owner.test.ts~f0~f3~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/bucket-owner.test.ts~f0~f3~e37",
+        "T": "test/bucket-owner.test.ts~f0~f3~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/bucket-owner.test.ts~f0~f3~e66",
+        "T": "test/bucket-owner.test.ts~f0~f3~t3"
       }
     },
     {
@@ -1556,8 +1598,8 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/repo-config.test.ts~f1~f1~e0",
-        "T": "test/repo-config.test.ts~f1~f1~t0"
+        "E": "test/repo-config.test.ts~f1~f2~e0",
+        "T": "test/repo-config.test.ts~f1~f2~t0"
       }
     },
     {
@@ -1960,13 +2002,18 @@
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 858
-      },
-      "count": 2
+      }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 885
+        "Aw": 863
+      }
+    },
+    {
+      "rule": "typescript/no-await-in-loop",
+      "bindings": {
+        "Aw": 890
       }
     },
     {
@@ -2008,7 +2055,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 967
+        "Aw": 972
       }
     },
     {
@@ -2038,7 +2085,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1125
+        "Aw": 1130
       }
     },
     {
@@ -2297,13 +2344,13 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2620
+        "Aw": 2625
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2642
+        "Aw": 2647
       }
     },
     {
@@ -2339,7 +2386,13 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2869
+        "Aw": 2898
+      }
+    },
+    {
+      "rule": "typescript/no-await-in-loop",
+      "bindings": {
+        "Aw": 2901
       }
     },
     {
@@ -2453,7 +2506,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 7391
+        "Aw": 7420
       }
     },
     {
@@ -2671,6 +2724,12 @@
     {
       "rule": "typescript/sort-has-comparator",
       "bindings": {
+        "Call": "test/bucket-owner.test.ts~f0~f2~e20"
+      }
+    },
+    {
+      "rule": "typescript/sort-has-comparator",
+      "bindings": {
         "Call": "test/client.test.ts~f2~f0~e25"
       }
     },
@@ -2737,7 +2796,7 @@
     {
       "rule": "typescript/sort-has-comparator",
       "bindings": {
-        "Call": "test/repo-config.test.ts~f1~f3~e5"
+        "Call": "test/repo-config.test.ts~f1~f4~e5"
       }
     },
     {

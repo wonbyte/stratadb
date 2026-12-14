@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Backups: the first deployment to write to the backup bucket claims it
+  (`stratadb/deployment`, holding its `DEPLOYMENT`). Another deployment
+  given the same bucket writes and deletes nothing there (backups, large
+  values, pruning, the orphan sweep's deletes), so it can neither
+  overwrite the first one's backups nor sweep its large values. An
+  existing deployment claims its bucket on its next write. The deploy
+  docs and `wrangler.jsonc` no longer say a renamed Worker gets its own
+  bucket (raised by the security audit).
 - Client scopes: a scope that leaves out `ledger` now gives ledger
   `"none"`, not `"write"` on every account, so a client limited to key
   prefixes cannot open accounts or move money. Clients created before

@@ -9,8 +9,9 @@
   // data and KV namespaces. The bucket, the dataset and the rate limits'
   // namespace_ids are named here, not derived from the Worker's name: a
   // second deployment in the same account that changes only `name` shares
-  // them, and the two delete each other's backups and large values. Give
-  // each deployment its own.
+  // them. Give each deployment its own: the first deployment to write to a
+  // bucket claims it (src/bucket-owner.ts), and a second one is refused
+  // every backup and large value until it has a bucket of its own.
   "name": "stratadb",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-27",
