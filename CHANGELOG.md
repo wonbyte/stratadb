@@ -896,7 +896,7 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
-### Unreleased
+### 0.4.0
 
 - **Breaking:** a `fetch` given without a `url` (beside a `binding`) now
   throws a `TypeError` when the client is made. Before, the requests,
