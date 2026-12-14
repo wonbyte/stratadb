@@ -147,6 +147,8 @@ impl State {
         require all k: Key {
             run.pages[k] != None
         };
+        // Every page is shipped (the `require` above), so `spock lint`
+        // reports the `None` arm as never taken.
         let pages = {
             k -> (
                 match run.pages[k] {

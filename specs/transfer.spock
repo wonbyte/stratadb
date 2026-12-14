@@ -246,8 +246,8 @@ struct State {
     // shard was rewound to one.
     saved: Map<Account, Option<Side>>,
     rewound: Bool,
-    // Not in the code: the shards rewound to a point where they held
-    // nothing of the transfer.
+    // Not in the code: the shard rewound, if any (its restore point is
+    // in `saved`).
     missing: Set<Account>,
 }
 
@@ -562,12 +562,7 @@ impl State {
             tomb: self.tomb.update(x, side.tomb),
             asking: self.asking.update(x, None),
             rewound: true,
-            missing:
-                if side.hold == None && side.entry == None {
-                    self.missing | {x}
-                } else {
-                    self.missing
-                },
+            missing: self.missing | {x},
         }
     }
 
@@ -943,20 +938,44 @@ impl State {
 
     // At quiescence the transfer is on both legs or on neither, unless a
     // leg was lost to a rewind to before it was held: the shard rewound to
-    // holding nothing of it lacks its entry.
+    // holding nothing of it lacks its entry. Both legs: every entry's
+    // counterparty holds the matching entry (with the id reused for other
+    // accounts, an account the transfer never named holds none).
     fn whole(self) -> Bool {
-        let lost = exists x in self.missing {
-            self.entry[x] == None
-        };
         self.quiet()
-        ==> (
-            lost
-            || all x: Account {
-                all y: Account {
-                    (self.entry[x] == None) == (self.entry[y] == None)
-                }
+        ==> all x: Account {
+            match self.entry[x] {
+                Some(e) => {
+                    let matched = match self.entry[e.cp] {
+                        Some(f) => f.cp == x && f.amount == -e.amount,
+                        None => false,
+                    };
+                    matched || self.lost_to_restore(e.cp, x, -e.amount)
+                },
+                None => true,
             }
-        )
+        }
+    }
+
+    // Whether `y` was rewound to a point where it held nothing of its leg
+    // (counterparty `cp`, `amount`): neither a hold nor an entry of it.
+    // A hold of the id with other accounts is not that leg.
+    fn lost_to_restore(self, y: Account, cp: Account, amount: Int) -> Bool {
+        y in self.missing
+        && match self.saved[y] {
+            Some(side) => {
+                let held = match side.hold {
+                    Some(h) => h.cp == cp && h.amount == amount,
+                    None => false,
+                };
+                let entered = match side.entry {
+                    Some(e) => e.cp == cp && e.amount == amount,
+                    None => false,
+                };
+                !held && !entered
+            },
+            None => false,
+        }
     }
 
     // A leg the record says was lost is not applied by an in-doubt check
@@ -1095,6 +1114,21 @@ model rewound {
         State::lost_stays_lost,
         State::lost_is_true,
     ];
+}
+
+// A rewind with the id reused for a transfer from another account: the
+// other leg's entry may be of the other transfer, which the forgotten
+// path must not take for this one's (decideForgotten checks the
+// counterparty and amount).
+model rewound_other_accounts {
+    ..rewound;
+    type Account = {a, b, c};
+    const PARAMS = {(a, b), (c, b)};
+    const FUNDS = {a -> 1, b -> 0, c -> 1};
+    const TOTAL = 2;
+    const NET = 2;
+    // c's side mirrors a's.
+    const REWINDABLE = {a, b};
 }
 
 // Without decideForgotten: the copy aborts a hold whose transfer committed

@@ -209,6 +209,16 @@ model fixed_with_clamp {
     const CLAMP = true;
 }
 
+// Three writes: a version superseded once keeps the time of that first
+// write when a later one comes, as the code marks only the current
+// version (`superseded_seq IS NULL`). With two writes nothing is ever
+// superseded twice.
+model three_writes {
+    ..fixed_with_clamp;
+    const WRITES = 3;
+    const MAX_T = 4;
+}
+
 // The clamp alone keeps new rows right: their expiry is never before
 // their write, so the old rule collects them in order.
 model clamp_only {

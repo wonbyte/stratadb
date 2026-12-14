@@ -110,6 +110,8 @@ const FAULTS: Int;
 const LATE: Bool;
 const IDS: Bool;
 const SERIAL: Bool;
+// SERIAL's first half alone: one Directory run at a time.
+const ONE_RUN: Bool;
 const PLAN_CHECK: Bool;
 const CHECK_ALL: Bool;
 const MARK_FIRST: Bool;
@@ -565,7 +567,7 @@ impl Steps {
     action start(self, r: RunId) -> Steps {
         require self.runs[r] == None;
         require let Some(row) = self.row;
-        require !SERIAL || self.idle();
+        require !ONE_RUN || self.idle();
         Self {
             ..self,
             runs: self.runs.update(r, Some(Run { row, sent: false })),
@@ -1182,6 +1184,7 @@ model fixed {
     const LATE = true;
     const IDS = true;
     const SERIAL = true;
+    const ONE_RUN = true;
     const PLAN_CHECK = true;
     const CHECK_ALL = true;
     const MARK_FIRST = true;
@@ -1316,6 +1319,7 @@ model stale_run {
     const LATE = false;
     const FAULTS = 0;
     const SERIAL = false;
+    const ONE_RUN = false;
     const IDS = false;
     const MARK_FIRST = false;
     invariants = [Steps::settled];
@@ -1447,4 +1451,13 @@ model carried_on_stale_end {
     ..carried_on_late_end;
     const ROUNDS = false;
     expect = property(Steps::carried_on);
+}
+
+// SERIAL's second half alone: two runs at once, as a Durable Object may
+// interleave at its awaits, but each re-reads the row before acting and
+// its updates name the promotion. The run whose row changed under it
+// stops (retire), so the fixes hold without the first half.
+model reread_only {
+    ..steps;
+    const ONE_RUN = false;
 }

@@ -202,7 +202,11 @@ and what it abstracts away; a `model fixed` of the code as it is,
 expected to pass, and models of the bugs it rules out, each with its
 `expect`. Format it with `scripts/spock.sh fmt specs` (the check fails on
 an unformatted spec), check it with
-`scripts/spock.sh check specs/<file>.spock`, list
+`scripts/spock.sh check specs/<file>.spock`, then run
+`scripts/spock.sh lint specs/<file>.spock` (not part of the check; a
+large spec takes minutes, more with `--max-distinct`): an action or an
+arm that no model takes is a gap to close with a model, or, if it can't
+happen, a comment saying why. List
 it in docs/architecture.md "How it is verified", and name it in the
 invariant it models in THREAT-MODEL.md.
 
