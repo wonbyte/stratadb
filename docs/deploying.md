@@ -86,10 +86,15 @@ and storage limits).
    try; for a deployment you keep, look at each:
    - `name` and `vars.DEPLOYMENT`: the Worker's name, unique in the
      account. Keep the two equal: `DEPLOYMENT` namespaces the read cache.
-     A different name is a different deployment, with its own data.
+     A different name is a different deployment, with its own Durable
+     Object data and KV namespaces, but not its own bucket, dataset or
+     rate limits: those are the names below, and a second deployment in
+     the same account must change each of them too.
    - `r2_buckets[0].bucket_name`: the bucket for change logs, snapshots
      and large values. The first deploy creates it if it does not exist
-     (or `npx wrangler r2 bucket create <name>` beforehand).
+     (or `npx wrangler r2 bucket create <name>` beforehand). One bucket
+     per deployment: the orphan sweep and backup pruning of one would
+     delete the other's large values and backups.
    - `kv_namespaces`: without an `id` the first deploy creates both
      namespaces and later deploys find them through the Worker. To bind
      namespaces you created yourself (with `npx wrangler kv namespace
@@ -97,8 +102,9 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
      still binds the same ones.
    - `analytics_engine_datasets[0].dataset`: the request metrics dataset,
      created on the first write.
-   - `ratelimits`: `simple.limit` is requests per minute per client
-     address (`RATE_LIMITER`) and service-binding calls per minute per
+   - `ratelimits`: `simple.limit` is requests per minute per client, and
+     failed authentications per minute per address (an IPv6 address by
+     its /64) (`RATE_LIMITER`), and service-binding calls per minute per
      caller name (`CALLER_RATE_LIMITER`, 6,000; size it at a few times
      your busiest caller's busiest minute; the tests raise it in
      `vitest.config.ts`). The caller name is whatever the calling Worker
