@@ -5,7 +5,7 @@ import { clearConfigCache, CONFIG_KV_KEY, DEFAULT_CONFIG } from "../src/config";
 import worker from "../src/index";
 import apiDoc from "../docs/api.md?raw";
 import { routeNameOf, traceOf, traceparentOf } from "../src/observability";
-import { clearThrottled } from "../src/rate-limit";
+import { addressKey, clearThrottled } from "../src/rate-limit";
 import {
   call,
   callAnonymous,
@@ -399,6 +399,36 @@ describe("rate limiting", () => {
     expect(response.status).toBe(200);
     await response.body?.cancel();
     expect(keys).toEqual([]);
+  });
+
+  it("counts failed authentications from one IPv6 /64 together", async () => {
+    // Before, each address counted apart, so a caller could rotate through
+    // its /64 to keep guessing tokens (found by the security audit).
+    const { keys, RATE_LIMITER } = fixedLimiter(true);
+    for (const address of ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9"]) {
+      const request = new Request("https://stratadb.test/", {
+        headers: { "cf-connecting-ip": address, authorization: "Bearer wrong" },
+      }) as WorkerRequest;
+      const response = await worker.fetch(
+        request,
+        { ...env, RATE_LIMITER },
+        createExecutionContext(),
+      );
+      expect(response.status).toBe(401);
+      await response.body?.cancel();
+    }
+    expect(keys).toEqual(["2001:db8:1:2::/64", "2001:db8:1:2::/64"]);
+  });
+
+  it.each([
+    ["203.0.113.9", "203.0.113.9"],
+    ["2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"],
+    ["2001:0DB8:0001:0002::", "2001:db8:1:2::/64"],
+    ["2001:db8::1", "2001:db8:0:0::/64"],
+    ["::1", "0:0:0:0::/64"],
+    ["::ffff:192.0.2.1", "192.0.2.1"],
+  ])("keys the address %s as %s", (address, key) => {
+    expect(addressKey(address)).toBe(key);
   });
 
   it("gives service-binding calls their own budget, per caller", async () => {

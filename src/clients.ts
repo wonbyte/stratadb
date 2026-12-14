@@ -409,7 +409,9 @@ function validateScope(raw: unknown): ClientScope {
       validatePrefix(String(prefix));
     }
   }
-  const access = ledger ?? UNSCOPED_CLIENT.ledger;
+  // Inside a scope, a ledger access left out is none, not the widest:
+  // a scope that names only key prefixes means only those keys.
+  const access = ledger ?? "none";
   if (!LEDGER_ACCESS.some((level) => level === access)) {
     throw new DomainError(
       "invalid_request",

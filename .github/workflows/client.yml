@@ -50,11 +50,12 @@ jobs:
 
       # The runner image's own Node.js may be any version; this installs
       # the one in .nvmrc. npm 11.5 or later (Node.js 24+) authenticates by
-      # trusted publishing on its own.
+      # trusted publishing on its own. No `cache`: the npm cache is written
+      # by ci.yml's jobs, which run install scripts, and this job holds
+      # id-token (test/repo-config.test.ts checks it).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
-          cache: npm
 
       # No install scripts: this job holds id-token, which can publish the
       # client, and a dependency's install script would run with it. The

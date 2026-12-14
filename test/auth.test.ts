@@ -576,6 +576,29 @@ describe("client scopes", () => {
     ).toBe(201);
   });
 
+  it("gives a scope that leaves out ledger no ledger access", async () => {
+    // Before, a scope naming only key prefixes fell back to ledger
+    // "write" on every account (found by the security audit).
+    const name = unique("keysonly").toLowerCase().slice(0, 32);
+    const created = await callJson("POST", "/admin/clients", {
+      name,
+      scope: { keys: ["{keysonly:"] },
+    });
+    expect(created.status).toBe(201);
+    const { token, scope } = await created.json<{
+      token: string;
+      scope: { ledger: string };
+    }>();
+    expect(scope.ledger).toBe("none");
+    const id = unique("keysonly-acct");
+    expect(
+      await status(
+        as(token, `/ledger/accounts/${id}`, { method: "PUT", body: "{}" }),
+      ),
+    ).toBe(403);
+    expect(await status(as(token, `/ledger/accounts/${id}`))).toBe(403);
+  });
+
   it("keeps a ledger client inside its account prefixes", async () => {
     // Before account scopes, a client limited to its own keys could still
     // debit any account (found in review).

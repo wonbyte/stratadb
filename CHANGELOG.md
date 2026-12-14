@@ -10,6 +10,19 @@ changes.
 
 ### Unreleased
 
+- Client scopes: a scope that leaves out `ledger` now gives ledger
+  `"none"`, not `"write"` on every account, so a client limited to key
+  prefixes cannot open accounts or move money. Clients created before
+  keep the scope stored with them. A client created with no scope at all
+  still has ledger `"write"` (found by the security audit).
+- Rate limits: failed authentications from an IPv6 address count against
+  its /64 network, so rotating addresses within one subscriber's block no
+  longer gets past the token-guessing throttle (found by the security
+  audit).
+- Publishing: the client's publish job no longer restores the npm cache,
+  which ci.yml's jobs write after running install scripts; it holds
+  `id-token`. A test fails if a job holding `id-token` restores a cache
+  (raised by the security audit).
 - Auth: the check that data and admin tokens differ shares only its
   answer between requests, never a promise of one, so a request cannot
   hang on a comparison started by a request that was cancelled (raised
