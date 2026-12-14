@@ -10,8 +10,10 @@
   // namespace_ids are named here, not derived from the Worker's name: a
   // second deployment in the same account that changes only `name` shares
   // them. Give each deployment its own: the first deployment to write to a
-  // bucket claims it (src/bucket-owner.ts), and a second one is refused
-  // every backup and large value until it has a bucket of its own.
+  // bucket claims it under its DEPLOYMENT (src/bucket-owner.ts), and one
+  // with another DEPLOYMENT is refused every backup and large value until
+  // it has a bucket of its own. The claim goes by DEPLOYMENT, not `name`,
+  // so a copy that changes only `name` is not refused: change both.
   "name": "stratadb",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-27",

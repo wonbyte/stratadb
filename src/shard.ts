@@ -1715,11 +1715,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * single-key write may have used the same idempotency key as a
    * multi-slot transaction (its record is kept in its own slot, so the
    * transaction could still prepare elsewhere): a record counts only when
-   * its fingerprint is the transaction's. A bare id (from an older
-   * caller) matches by id alone.
+   * its fingerprint is the transaction's, and, when a slot is given, it
+   * is in that slot. A bare id (from an older caller) matches by id alone.
    */
   restoredKvCommits(
-    txns: readonly (string | { txnId: string; fingerprint: string })[],
+    txns: readonly (
+      string | { txnId: string; fingerprint: string; slot?: number }
+    )[],
   ): Result<string[]> {
     return this.onRestoredCopy(() =>
       txns
@@ -1731,14 +1733,24 @@ export class Shard extends DurableObject<Cloudflare.Env> {
                   txn,
                 )
                 .toArray().length > 0
-            : this.sql
-                .exec(
-                  `SELECT 1 FROM kv_commits
-                   WHERE idempotency_key = ? AND fingerprint = ? LIMIT 1`,
-                  txn.txnId,
-                  txn.fingerprint,
-                )
-                .toArray().length > 0,
+            : txn.slot === undefined
+              ? this.sql
+                  .exec(
+                    `SELECT 1 FROM kv_commits
+                     WHERE idempotency_key = ? AND fingerprint = ? LIMIT 1`,
+                    txn.txnId,
+                    txn.fingerprint,
+                  )
+                  .toArray().length > 0
+              : this.sql
+                  .exec(
+                    `SELECT 1 FROM kv_commits WHERE slot = ?
+                     AND idempotency_key = ? AND fingerprint = ? LIMIT 1`,
+                    txn.slot,
+                    txn.txnId,
+                    txn.fingerprint,
+                  )
+                  .toArray().length > 0,
         )
         .map((txn) => (typeof txn === "string" ? txn : txn.txnId)),
     );

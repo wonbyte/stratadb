@@ -466,22 +466,30 @@ async function closeCut(
       });
     }
 
-    // Multi-slot transactions: has any copy a commit record?
-    const txnIds = [
-      ...new Set(
-        marks.filter((mark) => mark.table === "kv_parts").map((m) => m.id),
-      ),
-    ];
+    // Multi-slot transactions: has any copy a commit record? One with
+    // the transaction's fingerprint: a single-key write may have used the
+    // same idempotency key.
+    const txns = new Map<string, { txnId: string; fingerprint: string }>();
+    for (const mark of marks) {
+      if (mark.table === "kv_parts") {
+        const txn = { txnId: mark.id, fingerprint: mark.fingerprint ?? "" };
+        txns.set(txnKey(txn), txn);
+      }
+    }
     const committedTxns = new Set<string>();
-    if (txnIds.length > 0) {
+    if (txns.size > 0) {
       for (const { copy } of pairs) {
         const found = unwrap(
           await withRetry(
             async (): Promise<Result<string[]>> =>
-              await shard(env, copy).restoredKvCommits(txnIds),
+              await shard(env, copy).restoredKvCommits([...txns.values()]),
           ),
         );
-        found.forEach((txnId) => committedTxns.add(txnId));
+        for (const txn of txns.values()) {
+          if (found.includes(txn.txnId)) {
+            committedTxns.add(txnKey(txn));
+          }
+        }
       }
     }
 
@@ -494,16 +502,18 @@ async function closeCut(
       for (const mark of marksByCopy.get(copy) ?? []) {
         const needed =
           mark.table === "kv_parts"
-            ? committedTxns.has(mark.id)
+            ? committedTxns.has(
+                txnKey({ txnId: mark.id, fingerprint: mark.fingerprint ?? "" }),
+              )
             : committedLegs.has(JSON.stringify([mark.id, mark.counterparty]));
         if (!needed) {
           continue;
         }
-        const side = JSON.stringify([
-          mark.table === "kv_parts",
-          mark.id,
-          mark.of,
-        ]);
+        const side = JSON.stringify(
+          mark.table === "kv_parts"
+            ? [true, mark.id, mark.of, mark.fingerprint ?? ""]
+            : [false, mark.id, mark.of],
+        );
         earliest.set(
           side,
           Math.min(earliest.get(side) ?? Infinity, mark.endLsn),
@@ -556,7 +566,8 @@ async function sidesPresent(
   sides: Iterable<string>,
 ): Promise<string[]> {
   const parsed = [...sides].map(
-    (side) => [side, JSON.parse(side) as [boolean, string, string]] as const,
+    (side) =>
+      [side, JSON.parse(side) as [boolean, string, string, string?]] as const,
   );
   const ledger = parsed.filter(([, [kv]]) => !kv);
   const kv = parsed.filter(([, [isKv]]) => isKv);
@@ -602,17 +613,37 @@ async function sidesPresent(
     const prepared = new Set(
       parts.map((part) => JSON.stringify([part.txnId, String(part.slot)])),
     );
-    const committed = new Set(
-      unwrap(
-        await withRetry(
-          async (): Promise<Result<string[]>> =>
-            await stub.restoredKvCommits(kv.map(([, [, txnId]]) => txnId)),
+    // A commit record counts only in the side's own slot and with the
+    // transaction's fingerprint (not a single-key write that used the
+    // same idempotency key). Asked one slot at a time, so each id found
+    // names one side.
+    const bySlot = new Map<string, (typeof kv)[number][]>();
+    for (const entry of kv) {
+      const slot = entry[1][2];
+      bySlot.set(slot, [...(bySlot.get(slot) ?? []), entry]);
+    }
+    for (const [slot, entries] of bySlot) {
+      const committed = new Set(
+        unwrap(
+          await withRetry(
+            async (): Promise<Result<string[]>> =>
+              await stub.restoredKvCommits(
+                entries.map(([, [, txnId, , fingerprint = ""]]) => ({
+                  txnId,
+                  fingerprint,
+                  slot: Number(slot),
+                })),
+              ),
+          ),
         ),
-      ),
-    );
-    for (const [side, [, txnId, slot]] of kv) {
-      if (committed.has(txnId) || prepared.has(JSON.stringify([txnId, slot]))) {
-        present.push(side);
+      );
+      for (const [side, [, txnId]] of entries) {
+        if (
+          committed.has(txnId) ||
+          prepared.has(JSON.stringify([txnId, slot]))
+        ) {
+          present.push(side);
+        }
       }
     }
   }
@@ -800,4 +831,9 @@ export async function discardRestoredCluster(
     deleted.push(copy);
   }
   return deleted;
+}
+
+/** A multi-slot transaction's key: its id and fingerprint together. */
+function txnKey(txn: { txnId: string; fingerprint: string }): string {
+  return `${txn.txnId}\u0000${txn.fingerprint}`;
 }

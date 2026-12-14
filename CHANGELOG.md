@@ -18,11 +18,13 @@ changes.
   existing deployment claims its bucket on its next write. The deploy
   docs and `wrangler.jsonc` no longer say a renamed Worker gets its own
   bucket (raised by the security audit).
-- Cluster restore: a prepared multi-slot key-value part is committed only
-  when a commit record matches both its transaction id and its
-  fingerprint. Before, a single-key write that used the same idempotency
-  key on another shard made restore commit the part (found by the
-  security audit).
+- Cluster restore: a commit record counts for a multi-slot key-value
+  transaction only when it has the transaction's fingerprint, both when
+  settling prepared parts and when deciding how far to advance a copy
+  (where it must also be in the part's slot). Before, a single-key write
+  that used the same idempotency key could make restore commit a part,
+  or stop it advancing a copy that missed one, leaving a transaction
+  with only some of its writes (found by the security audit).
 - Client scopes: a scope that leaves out `ledger` now gives ledger
   `"none"`, not `"write"` on every account, so a client limited to key
   prefixes cannot open accounts or move money. Clients created before
@@ -885,6 +887,16 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- **Breaking:** a `fetch` given without a `url` (beside a `binding`) now
+  throws a `TypeError` when the client is made. Before, the requests,
+  token included, went over the network to `https://stratadb.internal`,
+  a host the application never named (found by the security audit).
+- `outcomeUnknown` stays true when an earlier attempt of the same call
+  got no answer (or a 5xx that may have been applied) and a retry was
+  then refused with a 429 or a 503 that changes nothing; the new
+  `earlierOutcomeUnknown` says so. Before, it was false, so a caller
+  following the docs could send the write again under a new key and
+  apply it twice (found by the security audit).
 - **Breaking:** a `token` that is not printable ASCII without spaces
   (one read from a file with its trailing newline, say) now throws a
   `TypeError` when the client is made; trim it first. Before, the request

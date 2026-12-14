@@ -642,6 +642,11 @@ export interface LogMark {
   readonly of: string;
   /** For ledger rows: the account on the transfer's other side. */
   readonly counterparty?: string;
+  /**
+   * For parts: the transaction's fingerprint, which tells its commit
+   * records from a single-key write's under the same idempotency key.
+   */
+  readonly fingerprint?: string;
   /** The LSN that ends the source transaction that wrote it. */
   readonly endLsn: number;
 }
@@ -724,8 +729,13 @@ function markOf(record: ChangeRecord): Mark | null {
         of: String(a),
         counterparty: String(d),
       };
-    case "kv_parts": // txn_id, slot, ...
-      return { table: "kv_parts", id: String(a), of: String(b) };
+    case "kv_parts": // txn_id, slot, attempt, fingerprint, ...
+      return {
+        table: "kv_parts",
+        id: String(a),
+        of: String(b),
+        fingerprint: String(d),
+      };
     default:
       return null;
   }
