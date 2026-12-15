@@ -75,7 +75,6 @@ You need Node.js 22.19 or newer.
 git clone https://github.com/wonbyte/stratadb.git
 cd stratadb
 npm ci
-cp .dev.vars.example .dev.vars   # local tokens; never committed
 npm run dev                      # stratadb is now on http://localhost:8787
 ```
 
@@ -322,7 +321,8 @@ cluster to a point in time. The [runbook](docs/runbook.md) walks through
 each of these, plus alerts and incident playbooks. To deploy your own
 copy on your own Cloudflare account, follow
 [Deploy to your own account](docs/deploying.md#deploy-to-your-own-account): about ten minutes,
-by hand with Wrangler.
+by hand with Wrangler. `npm run setup` checks your setup, makes the two
+tokens and prints the deploy command.
 
 ## How it works, in one minute
 

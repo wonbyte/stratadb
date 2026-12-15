@@ -37,7 +37,8 @@ scripts/semguard.sh facts --file src/x.ts  # what the rules see in a file
 npm run types              # after any change to wrangler.jsonc
 npm run format             # prettier --write .
 npm run docs               # build the docs site into site/
-npm run dev                # local Worker on http://localhost:8787 (needs .dev.vars)
+npm run dev                # local Worker on http://localhost:8787 (creates .dev.vars if missing)
+npm run setup              # before a first deploy: checks, tokens file, next commands
 ```
 
 `npm run check` runs, in order, stopping at the first failure:
@@ -88,7 +89,9 @@ Around the code:
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.
 - `scripts/`: `tool.sh`, `semguard.sh`, `semguard-fixture.mjs`,
-  `spock.sh`, `build-docs.mjs` (used by the check); `smoke.mjs`,
+  `spock.sh`, `build-docs.mjs` (used by the check); `setup.mjs`
+  (`npm run dev` creates `.dev.vars` with it; `npm run setup` prepares a
+  first deploy, and deploys nothing); `smoke.mjs`,
   `load.mjs`, `readme-tour.mjs`, `restore-drill.mjs`, `latency-check.mjs`
   (operator tools that talk to a deployment). `load.mjs` and
   `readme-tour.mjs` refuse a non-local host unless `LOAD_CONFIRM` /
