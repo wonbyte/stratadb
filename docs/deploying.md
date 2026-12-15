@@ -200,6 +200,30 @@ inside the real Workers runtime, and whoever deploys is the last check. A
 throwaway deployment (its own Worker name, bucket and namespaces) is the
 place for the full smoke test, the load test and the README tour.
 
+### With the Deploy to Cloudflare button
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/wonbyte/stratadb)
+
+The button copies this repository into your GitHub or GitLab account,
+creates the Durable Objects, the KV namespaces and the R2 bucket named in
+`wrangler.jsonc`, and deploys with Workers Builds, which then deploys every
+push to your copy's main branch. Its form lets you rename the Worker and
+the resources, and asks for the two secrets:
+
+- **Replace both example tokens** with new random values
+  (`openssl rand -hex 32`, two different ones). The form offers the
+  values from `.dev.vars.example`, which are public: a deployment holding
+  one answers every request with 503 (`authentication is misconfigured`,
+  and the log says which), so it is never open to anyone who read them.
+  To fix one, set a new value with `npx wrangler secret put API_TOKEN` (or
+  `ADMIN_TOKEN`) and `--name <worker>`.
+- **If you renamed the Worker**, set `vars.DEPLOYMENT` in your copy's
+  `wrangler.jsonc` to the same name and push: it namespaces the read cache.
+- R2 must be enabled on the account first, as for a deploy by hand.
+
+Then check it as in step 6 above, and read "After the first deploy". Your
+copy's `client.yml` never publishes: its job runs only in this repository.
+
 ### Workers Logs
 
 `wrangler.jsonc` keeps the Worker's own log lines (its structured JSON

@@ -120,7 +120,7 @@ and the docs site do not ship in the Worker.
     Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes` (which also holds that
     `refuseWritesWhenReadOnly` runs before any routing).
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
-    token; neither opens the other, and a data token equal to an admin token refuses every request (503).
+    token; neither opens the other, and a data token equal to an admin token refuses every request (503), and so does a token left at a public example value from `.dev.vars.example`, except on a loopback address (`npm run dev`).
     Enforced: `src/auth.ts` `secretFor`, `requireBearerToken`, `src/index.ts`
     `route`; checked by semguard `admin-token-routes` (the token is chosen by `ADMIN_PREFIX`, only that branch
     reaches the admin routes, each secret and the client-token lookup sit in their own scope's branch) and
