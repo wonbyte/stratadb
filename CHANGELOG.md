@@ -18,8 +18,9 @@ changes.
   shard with the id reused for another account (the forgotten path's
   counterparty check). New models: `ttl-gc` `three_writes` (a version
   superseded twice), `kv-idempotency` `part_check_keeps_writes`
-  (commitKvPart's fingerprint check on its own) and `promotion`
-  `reread_only` (two Directory runs, each re-reading the row);
+  (commitKvPart's fingerprint check on its own), `promotion`
+  `reread_only` (two Directory runs, each re-reading the row) and
+  `transfer` `refused_payer` (a leg refused for lack of funds);
   `transfer-paths` lets late prepares and commits arrive in any phase.
 - Repository: `.npmrc` sets `ignore-scripts=true`, so no dependency's
   install script runs on `npm ci` or `npm install`, in CI or locally.

@@ -312,6 +312,8 @@ impl State {
         }
     }
 
+    // Every caller holds a record, so `spock lint` reports the `None` arm
+    // as never taken.
     fn set_phase(self, p: Phase) -> State {
         match self.rec {
             Some(r) => Self {
@@ -390,6 +392,10 @@ impl State {
         require r.phase == Preparing;
         let refused = self.voted(r.from, No) || self.voted(r.to, No);
         let applied = self.voted(r.from, Applied) || self.voted(r.to, Applied);
+        // A "no" beside an "applied" needs a payer that lacks both the entry
+        // and the funds while the payee has its entry; with one transfer id
+        // and funds moved only by it, that never arises here, so `spock
+        // lint` reports the second arm as never taken.
         if refused && !(APPLIED_COMMITS && applied) {
             self.set_phase(Aborting)
         } else if refused {
@@ -421,6 +427,8 @@ impl State {
     action finish(self) -> State {
         require let Some(r) = self.rec;
         require r.from in self.acks && r.to in self.acks;
+        // Acks come only from commits and aborts, so `spock lint` reports
+        // the Preparing arm as never taken.
         match r.phase {
             Committing => Self {
                 ..self,
@@ -632,6 +640,10 @@ impl State {
                             // transfer_in_progress: not a vote; the run stops.
                             self
                         } else if !same_leg(h.cp, h.amount, l) {
+                            // An attempt has one pair of accounts, so a
+                            // hold of the same attempt is the same leg:
+                            // `spock lint` reports the `else` arm below as
+                            // never taken.
                             if ATTEMPTS && l.attempt > h.attempt {
                                 // transfer_in_progress: still releasing an
                                 // earlier attempt.
@@ -701,6 +713,10 @@ impl State {
             } else {
                 None
             },
+            // A commit is sent only after both legs voted yes or applied,
+            // and an entry of another leg votes no (the "no" beside an
+            // "applied" above never arises), so `spock lint` reports the
+            // `else` arm as never taken.
             None => match self.entry[x] {
                 Some(e) => if same_leg(e.cp, e.amount, l) { Some(self) } else { None },
                 None => None,
@@ -835,6 +851,8 @@ impl State {
         let l = Leg { account: x, cp: a.hold.cp, amount: a.hold.amount, attempt: a.hold.attempt };
         match a.decision {
             Commit => {
+                // resolve answers a commit always about an attempt, so
+                // `spock lint` reports the `None` arm as never taken.
                 let by = match a.about {
                     Some(n) => n,
                     None => l.attempt
@@ -1058,6 +1076,15 @@ model other_accounts {
     const FUNDS = {a -> 1, b -> 0, c -> 1};
     const TOTAL = 2;
     const NET = 2;
+}
+
+// The id reused for a payer without the funds: its prepare is refused
+// (a "no" vote) and the attempt aborts, while the other payer's goes
+// through.
+model refused_payer {
+    ..other_accounts;
+    const FUNDS = {a -> 1, b -> 0, c -> 0};
+    const TOTAL = 1;
 }
 
 // Three attempts of the same transfer.
