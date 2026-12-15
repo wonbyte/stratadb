@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- Development: Node.js 22.19 or newer (was 22.12), which wrangler 4.173
+  and `@cloudflare/vitest-plugin` 1.11 need; CI's oldest-node job runs on
+  22.19. Dev dependencies bumped: wrangler 4.173.1,
+  `@cloudflare/vitest-plugin` 1.11.3, marked 18.4.1, prettier 3.10.2, and
+  `actions/setup-node` 7.2.0. The Worker and the client are unaffected.
 - Checks: spock 0.18.0 (was 0.17.0), pinned by SHA-256 in `scripts/tool.sh`.
   Its new `spock lint` found actions and branches no model reached; the
   specs now reach them or say why they can't happen. `transfer.spock`'s

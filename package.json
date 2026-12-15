@@ -6,7 +6,7 @@
   "description": "A sharded, transactional, distributed key-value and ledger database on Cloudflare",
   "type": "module",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "dev": "wrangler dev",
@@ -19,12 +19,12 @@
     "spock": "scripts/spock.sh"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.10.1",
-    "marked": "18.2.1",
-    "prettier": "3.10.1",
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "marked": "18.4.1",
+    "prettier": "3.10.2",
     "typescript": "7.0.2",
     "vitest": "5.1.2",
-    "wrangler": "4.169.1"
+    "wrangler": "4.173.1"
   },
   "overrides": {
     "ws": "^8.23.2"

@@ -5,7 +5,7 @@ your own Cloudflare account by hand.
 
 ## Develop
 
-Requires Node.js 22.12 or newer (CI uses the version in `.nvmrc`).
+Requires Node.js 22.19 or newer (CI uses the version in `.nvmrc`).
 
 ```sh
 npm ci
@@ -47,7 +47,7 @@ scripts/spock.sh check specs/transfer.spock --model no_attempts --ignore-expect
 GitHub Actions builds and tests stratadb and publishes the client; it
 never deploys. `.github/workflows/ci.yml` runs on every pull request and
 every push to `main`: **check** (`npm run check`, on the Node.js of
-`.nvmrc`) and **oldest-node** (the same check on Node.js 22.12, the oldest
+`.nvmrc`) and **oldest-node** (the same check on Node.js 22.19, the oldest
 that `package.json` allows). Both run on GitHub-hosted runners with a
 read-only `GITHUB_TOKEN`.
 

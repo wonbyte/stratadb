@@ -13,7 +13,7 @@ time.
 
 ## Develop
 
-You need Node.js 22.12 or newer (`.nvmrc`).
+You need Node.js 22.19 or newer (`.nvmrc`).
 
 ```sh
 npm ci
@@ -31,7 +31,7 @@ published), the semguard rules (`npm run semguard`), the spock specs'
 formatting and models (`npm run spock`) and, last, the test suite inside workerd
 (`vitest run`). It must pass before every commit; CI (GitHub Actions,
 `.github/workflows/ci.yml`) runs the same command on every pull request
-and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.12.
+and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.19.
 After changing `wrangler.jsonc`, run `npm run types`. Working with a
 coding agent? [AGENTS.md](AGENTS.md) has the commands, a map of the
 repository and the invariants on one page.
