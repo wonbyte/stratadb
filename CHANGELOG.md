@@ -10,6 +10,18 @@ changes.
 
 ### Unreleased
 
+- Checks: spock 0.18.0 (was 0.17.0), pinned by SHA-256 in `scripts/tool.sh`.
+  Its new `spock lint` found actions and branches no model reached; the
+  specs now reach them or say why they can't happen. `transfer.spock`'s
+  `whole` held only for two accounts: it now checks each entry against its
+  counterparty's, and a new model, `rewound_other_accounts`, rewinds a
+  shard with the id reused for another account (the forgotten path's
+  counterparty check). New models: `ttl-gc` `three_writes` (a version
+  superseded twice), `kv-idempotency` `part_check_keeps_writes`
+  (commitKvPart's fingerprint check on its own), `promotion`
+  `reread_only` (two Directory runs, each re-reading the row) and
+  `transfer` `refused_payer` (a leg refused for lack of funds);
+  `transfer-paths` lets late prepares and commits arrive in any phase.
 - Repository: `.npmrc` sets `ignore-scripts=true`, so no dependency's
   install script runs on `npm ci` or `npm install`, in CI or locally.
   `package.json`'s `allowScripts` is gone: npm never enforced it (npm 10

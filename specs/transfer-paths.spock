@@ -151,9 +151,11 @@ impl State {
         }
     }
 
-    // A late copy of a prepare of an attempt so far, its run long gone.
+    // A late copy of a prepare of an attempt so far, its run long gone or
+    // still committing (it may reach a shard rewound to before its first
+    // copy, ahead of the commit).
     action late_prepare(self, l: Leg, a: Int) -> State {
-        require a >= 1 && a <= self.attempt && self.phase == Idle;
+        require a >= 1 && a <= self.attempt;
         if self.applied[l] > 0 || self.tomb[l] >= a {
             self
         } else {
@@ -167,9 +169,10 @@ impl State {
         }
     }
 
-    // A late commit of an attempt: applies a held leg, else leaves it.
+    // A late or repeated commit of an attempt, in any phase: applies a
+    // held leg, else leaves it.
     action late_commit(self, l: Leg) -> State {
-        require self.phase == Idle && self.applied[l] == 0;
+        require self.applied[l] == 0;
         require let Some(_) = self.hold[l];
         Self {
             ..self,

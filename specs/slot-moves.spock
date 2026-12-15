@@ -298,7 +298,6 @@ fn uncommitted(st: MoveSt) -> Bool {
     st == Pending || st == Live || st == Freezing || st == Frozen
 }
 
-// The call a step makes next.
 // The call a step makes next. It carries the fence of the state the step
 // started from (the move's row as the step read it).
 fn call_of(m: Move, r: Run) -> Msg {
@@ -373,7 +372,10 @@ fn row_page(s: Sh) -> Page {
     }
 }
 
-// The slot's rows deleted, tracking off (endTracking + purgeSlot).
+// The slot's rows deleted, tracking off (endTracking + purgeSlot). Its
+// callers are a release (of an exporting slot, which beginSlotExport gave
+// a record) and an abort of a source (which has one), so the None arm
+// cannot happen.
 fn untrack(s: Sh) -> Sh {
     match s.rec {
         Some(r) => Sh {
@@ -452,6 +454,8 @@ fn begin_tracking(s: Sh, f: Fence) -> (Sh, Res) {
 }
 
 // exportSlotPage: the live pass while tracked for this move, or frozen.
+// (Its call goes to the source only after beginSlotTracking: a shard with
+// no record never gets one, and would be refused all the same.)
 fn export_page(s: Sh, f: Fence) -> (Sh, Res) {
     let tracked = match s.rec {
         Some(r) => r.role == Source && r.tracking && same_move(r, f.id) && s.slot == Owned,
@@ -465,6 +469,8 @@ fn export_page(s: Sh, f: Fence) -> (Sh, Res) {
 }
 
 // exportSlotDelta: the current image of the rows that changed, or a delete.
+// (Its call goes to the source only after beginSlotExport, so there is a
+// record; without one it would be refused all the same.)
 fn export_delta(s: Sh, f: Fence) -> (Sh, Res) {
     let ours = match s.rec {
         Some(r) => same_move(r, f.id) && r.tracking,
@@ -486,7 +492,8 @@ fn import_page(s: Sh, f: Fence, p: Page) -> (Sh, Res) {
     if s.slot != Importing || !move_ok(s, f.id) { (s, Refused) } else { (apply_page(s, p), Done) }
 }
 
-// beginSlotExport: claimForExport, then beginExport.
+// beginSlotExport: claimForExport, then beginExport. (The None arm under
+// tracking_source cannot happen: a tracking source has a record.)
 fn begin_export(s: Sh, f: Fence) -> (Sh, Res) {
     let claimed = if tracking_source(s) {
         match s.rec {
@@ -517,6 +524,12 @@ fn begin_export(s: Sh, f: Fence) -> (Sh, Res) {
     }
 }
 
+// activateSlot. The last arm (a slot exported or released under this
+// move's id) is the code's refusal of what cannot happen here: Activate is
+// sent only once the move committed, so it was never aborted, and the
+// target's record changes to a later move before its slot can leave
+// Owned; without move ids (no_move_ids) the fences refuse a late Activate
+// before it gets here.
 fn activate(s: Sh, f: Fence) -> (Sh, Res) {
     if !move_ok(s, f.id) {
         (s, Refused)
@@ -556,6 +569,9 @@ fn release(s: Sh, f: Fence) -> (Sh, Res) {
 // this move or of an older, dead one, and leaves its fence and move id
 // behind as a tombstone even where nothing was imported, so a late
 // beginSlotImport of the move is refused.
+// (The refusal of an abort for a target that owns or exports the slot
+// under this very move cannot happen: the move never committed, so the
+// target never activated it. The code refuses rather than drop the slot.)
 fn abort_import(s: Sh, f: Fence) -> (Sh, Res) {
     let mine = move_ok(s, f.id);
     if s.slot == Owned || s.slot == Exporting {
@@ -584,7 +600,10 @@ fn abort_import(s: Sh, f: Fence) -> (Sh, Res) {
 
 // abortSlotExport: serve again, stop tracking. With fences a fresh abort
 // is of the newest move of the slot, and leaves its tombstone, so a late
-// beginSlotTracking or beginSlotExport of the move is refused.
+// beginSlotTracking or beginSlotExport of the move is refused. (The refusal
+// of a slot neither owned nor exported cannot happen: a source releases a
+// slot only after its move committed, which is then never aborted, and a
+// later move gives it another id, or another fence.)
 fn abort_export(s: Sh, f: Fence) -> (Sh, Res) {
     let mine = move_ok(s, f.id);
     let source = match s.rec {
@@ -666,6 +685,8 @@ fn handle_call(s: Sh, c: Call) -> (Sh, Res) {
 
 // A call in one transaction: refused when older than the slot's fence,
 // else applied, and an applied write records its fence (recordFence).
+// (Every write that is applied leaves the slot a record, so the None arm
+// below cannot happen.)
 fn handle(s: Sh, c: Call) -> (Sh, Res) {
     let f = fence_of(c);
     if !fresh(s, f) {
@@ -806,7 +827,10 @@ impl State {
         }
     }
 
-    // The step sends its next call (again, after a lost call).
+    // The step sends its next call (again, after a lost call). Here, in
+    // finish and in time_out, the move is there whenever this needs it: a
+    // step runs only while its move does (finish ends both), and the only
+    // call of the current epoch is the running step's own.
     action send(self) -> State {
         require let Some(r) = self.run;
         require let Some(m) = self.mv;

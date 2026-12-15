@@ -246,8 +246,8 @@ struct State {
     // shard was rewound to one.
     saved: Map<Account, Option<Side>>,
     rewound: Bool,
-    // Not in the code: the shards rewound to a point where they held
-    // nothing of the transfer.
+    // Not in the code: the shard rewound, if any (its restore point is
+    // in `saved`).
     missing: Set<Account>,
 }
 
@@ -312,6 +312,8 @@ impl State {
         }
     }
 
+    // Every caller holds a record, so `spock lint` reports the `None` arm
+    // as never taken.
     fn set_phase(self, p: Phase) -> State {
         match self.rec {
             Some(r) => Self {
@@ -390,6 +392,10 @@ impl State {
         require r.phase == Preparing;
         let refused = self.voted(r.from, No) || self.voted(r.to, No);
         let applied = self.voted(r.from, Applied) || self.voted(r.to, Applied);
+        // A "no" beside an "applied" needs a payer that lacks both the entry
+        // and the funds while the payee has its entry; with one transfer id
+        // and funds moved only by it, that never arises here, so `spock
+        // lint` reports the second arm as never taken.
         if refused && !(APPLIED_COMMITS && applied) {
             self.set_phase(Aborting)
         } else if refused {
@@ -421,6 +427,8 @@ impl State {
     action finish(self) -> State {
         require let Some(r) = self.rec;
         require r.from in self.acks && r.to in self.acks;
+        // Acks come only from commits and aborts, so `spock lint` reports
+        // the Preparing arm as never taken.
         match r.phase {
             Committing => Self {
                 ..self,
@@ -562,12 +570,7 @@ impl State {
             tomb: self.tomb.update(x, side.tomb),
             asking: self.asking.update(x, None),
             rewound: true,
-            missing:
-                if side.hold == None && side.entry == None {
-                    self.missing | {x}
-                } else {
-                    self.missing
-                },
+            missing: self.missing | {x},
         }
     }
 
@@ -637,6 +640,10 @@ impl State {
                             // transfer_in_progress: not a vote; the run stops.
                             self
                         } else if !same_leg(h.cp, h.amount, l) {
+                            // An attempt has one pair of accounts, so a
+                            // hold of the same attempt is the same leg:
+                            // `spock lint` reports the `else` arm below as
+                            // never taken.
                             if ATTEMPTS && l.attempt > h.attempt {
                                 // transfer_in_progress: still releasing an
                                 // earlier attempt.
@@ -706,6 +713,10 @@ impl State {
             } else {
                 None
             },
+            // A commit is sent only after both legs voted yes or applied,
+            // and an entry of another leg votes no (the "no" beside an
+            // "applied" above never arises), so `spock lint` reports the
+            // `else` arm as never taken.
             None => match self.entry[x] {
                 Some(e) => if same_leg(e.cp, e.amount, l) { Some(self) } else { None },
                 None => None,
@@ -840,6 +851,8 @@ impl State {
         let l = Leg { account: x, cp: a.hold.cp, amount: a.hold.amount, attempt: a.hold.attempt };
         match a.decision {
             Commit => {
+                // resolve answers a commit always about an attempt, so
+                // `spock lint` reports the `None` arm as never taken.
                 let by = match a.about {
                     Some(n) => n,
                     None => l.attempt
@@ -943,20 +956,44 @@ impl State {
 
     // At quiescence the transfer is on both legs or on neither, unless a
     // leg was lost to a rewind to before it was held: the shard rewound to
-    // holding nothing of it lacks its entry.
+    // holding nothing of it lacks its entry. Both legs: every entry's
+    // counterparty holds the matching entry (with the id reused for other
+    // accounts, an account the transfer never named holds none).
     fn whole(self) -> Bool {
-        let lost = exists x in self.missing {
-            self.entry[x] == None
-        };
         self.quiet()
-        ==> (
-            lost
-            || all x: Account {
-                all y: Account {
-                    (self.entry[x] == None) == (self.entry[y] == None)
-                }
+        ==> all x: Account {
+            match self.entry[x] {
+                Some(e) => {
+                    let matched = match self.entry[e.cp] {
+                        Some(f) => f.cp == x && f.amount == -e.amount,
+                        None => false,
+                    };
+                    matched || self.lost_to_restore(e.cp, x, -e.amount)
+                },
+                None => true,
             }
-        )
+        }
+    }
+
+    // Whether `y` was rewound to a point where it held nothing of its leg
+    // (counterparty `cp`, `amount`): neither a hold nor an entry of it.
+    // A hold of the id with other accounts is not that leg.
+    fn lost_to_restore(self, y: Account, cp: Account, amount: Int) -> Bool {
+        y in self.missing
+        && match self.saved[y] {
+            Some(side) => {
+                let held = match side.hold {
+                    Some(h) => h.cp == cp && h.amount == amount,
+                    None => false,
+                };
+                let entered = match side.entry {
+                    Some(e) => e.cp == cp && e.amount == amount,
+                    None => false,
+                };
+                !held && !entered
+            },
+            None => false,
+        }
     }
 
     // A leg the record says was lost is not applied by an in-doubt check
@@ -1041,6 +1078,15 @@ model other_accounts {
     const NET = 2;
 }
 
+// The id reused for a payer without the funds: its prepare is refused
+// (a "no" vote) and the attempt aborts, while the other payer's goes
+// through.
+model refused_payer {
+    ..other_accounts;
+    const FUNDS = {a -> 1, b -> 0, c -> 0};
+    const TOTAL = 1;
+}
+
 // Three attempts of the same transfer.
 model three_attempts {
     ..fixed;
@@ -1095,6 +1141,21 @@ model rewound {
         State::lost_stays_lost,
         State::lost_is_true,
     ];
+}
+
+// A rewind with the id reused for a transfer from another account: the
+// other leg's entry may be of the other transfer, which the forgotten
+// path must not take for this one's (decideForgotten checks the
+// counterparty and amount).
+model rewound_other_accounts {
+    ..rewound;
+    type Account = {a, b, c};
+    const PARAMS = {(a, b), (c, b)};
+    const FUNDS = {a -> 1, b -> 0, c -> 1};
+    const TOTAL = 2;
+    const NET = 2;
+    // c's side mirrors a's.
+    const REWINDABLE = {a, b};
 }
 
 // Without decideForgotten: the copy aborts a hold whose transfer committed

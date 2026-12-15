@@ -552,6 +552,8 @@ impl Rw {
         }
     }
 
+    // Every caller holds a record, so `spock lint` reports the `None` arm
+    // as never taken.
     fn set_phase(self, p: Ph) -> Rw {
         match self.rec {
             Some(r) => Self {
@@ -946,6 +948,10 @@ impl Rw {
         if d.record {
             self
         } else {
+            // A part not adopted once the record is purged never arises
+            // here (a purge waits for every part to settle, and a rewind
+            // marks the parts it restores adopted), so `spock lint`
+            // reports its arm as never taken.
             match (d.part, d.adopted) {
                 (Some(_), Some(_)) => if REUSE_GUARD { self } else { self.drop_part(s) },
                 (Some(_), None) => self.drop_part(s),

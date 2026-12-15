@@ -115,6 +115,11 @@ impl State {
     // prepareKvPart.
     fn prepare_part(self, s: Slot) -> (State, Vote) {
         match self.record[s] {
+            // Applied only answers a transaction sent again after it
+            // committed, which this spec leaves out (one run;
+            // kv-commit-expiry.spock sends it again), so `spock lint`
+            // reports that arm, and decide's all-applied one, as never
+            // taken.
             Some(fp) => (self, if fp == Txn { Applied } else { No }),
             None => if self.part[s] {
                 (self, Yes)
@@ -200,6 +205,10 @@ impl State {
                     Some(self)
                 }
             },
+            // A commit finding neither its part nor a record throws
+            // (transaction_not_prepared). Nothing here drops a part before
+            // its commit, so `spock lint` reports the `else` arm as never
+            // taken; the code keeps the refusal.
             None => if self.part[s] {
                 Some(Self {
                     ..self,
@@ -342,4 +351,18 @@ model part_check_only {
         State::key_not_taken,
     ];
     expect = invariant(State::key_not_taken);
+}
+
+// commitKvPart's check on its own, held to what it protects: the single
+// write takes the key beside the prepared part (key_not_taken fails, as
+// above), but the transaction never takes that record for its own commit,
+// so it never reports committed with the slot unwritten and the slot's
+// record stays the single write's.
+model part_check_keeps_writes {
+    ..fixed;
+    const COMMIT_KEYS_CHECKS_PARTS = false;
+    invariants = [
+        State::all_or_nothing,
+        State::records_match,
+    ];
 }

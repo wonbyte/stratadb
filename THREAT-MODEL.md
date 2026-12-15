@@ -261,7 +261,8 @@ and the docs site do not ship in the Worker.
     (`adopted_from` equal to its attempt; `markRestoredHolds`). Enforced: `src/ledger.ts`,
     `src/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator.ts` (`resolve`, `prepare`),
     `Shard.decideForgotten`, `Shard.promoteCopy`; modelled in `specs/transfer.spock` (a rewound shard
-    with three messages in flight and two attempts, `rewound_wide`) and `specs/transfer-paths.spock` (both
+    with three messages in flight and two attempts, `rewound_wide`; and with the id reused for other
+    accounts, `rewound_other_accounts`) and `specs/transfer-paths.spock` (both
     paths for one transfer id across a rebalance: at most once, and a lost leg put right, `heals`); that
     the Worker and the Durable Objects retry only methods on an
     idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
