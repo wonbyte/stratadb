@@ -1,6 +1,7 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
-import { requireBearerToken } from "../src/auth";
+import { EXAMPLE_TOKENS, requireBearerToken } from "../src/auth";
+import devVarsExample from "../.dev.vars.example?raw";
 import {
   createClient as createStoredClient,
   MAX_CREATE_CLIENT_BODY_BYTES,
@@ -17,11 +18,7 @@ import {
   type ErrorBody,
 } from "./helpers";
 
-/**
- * The token the Worker under test expects. Read from the environment rather
- * than hard-coded: a developer's local .dev.vars overrides the value that
- * vitest.config.ts sets, and the tests must pass either way.
- */
+/** The token the Worker under test expects (vitest.config.ts sets it). */
 const TOKEN = env.API_TOKEN;
 
 function withAuthorization(path: string, value: string): Promise<Response> {
@@ -183,6 +180,66 @@ describe("refusing equal data and admin tokens", () => {
       await requireBearerToken(request, configured, "api", "r"),
     ).toMatchObject({ client: "default" });
   });
+});
+
+describe("refusing the public example tokens", () => {
+  type Secrets = Cloudflare.Env & {
+    API_TOKEN_NEXT?: string;
+    ADMIN_TOKEN_NEXT?: string;
+  };
+
+  it("lists exactly the tokens in .dev.vars.example", () => {
+    const values = devVarsExample
+      .split("\n")
+      .filter((line) => /^[A-Z_]+=/.test(line))
+      .map((line) => line.slice(line.indexOf("=") + 1).trim());
+    expect(new Set(values)).toEqual(new Set(EXAMPLE_TOKENS));
+  });
+
+  it.each<[string, Partial<Secrets>]>([
+    ["API_TOKEN", { API_TOKEN: "local-dev-token" }],
+    ["ADMIN_TOKEN", { ADMIN_TOKEN: "local-admin-token" }],
+    ["API_TOKEN_NEXT", { API_TOKEN_NEXT: "local-dev-token" }],
+    ["ADMIN_TOKEN_NEXT", { ADMIN_TOKEN_NEXT: "local-admin-token" }],
+  ])(
+    "answers 503 on a deployment's address when %s is an example",
+    async (_label, secrets) => {
+      const exposed: Secrets = {
+        ...env,
+        API_TOKEN: "data-value",
+        ADMIN_TOKEN: "admin-value",
+        ...secrets,
+      };
+      for (const [scope, presented] of [
+        ["api", exposed.API_TOKEN],
+        ["admin", exposed.ADMIN_TOKEN],
+      ] as const) {
+        const request = new Request("https://stratadb.example.workers.dev/", {
+          headers: { authorization: `Bearer ${presented}` },
+        });
+        const refusal = requireBearerToken(request, exposed, scope, "r");
+        await expect(refusal).rejects.toBeInstanceOf(DomainError);
+        await expect(refusal).rejects.toMatchObject({ code: "unavailable" });
+      }
+    },
+  );
+
+  it.each(["localhost:8787", "127.0.0.1:8787", "[::1]:8787"])(
+    "accepts them on %s, for npm run dev",
+    async (host) => {
+      const local: Secrets = {
+        ...env,
+        API_TOKEN: "local-dev-token",
+        ADMIN_TOKEN: "local-admin-token",
+      };
+      const request = new Request(`http://${host}/`, {
+        headers: { authorization: "Bearer local-admin-token" },
+      });
+      expect(
+        await requireBearerToken(request, local, "admin", "r"),
+      ).toMatchObject({ client: "admin" });
+    },
+  );
 });
 
 describe("separate data and admin tokens", () => {

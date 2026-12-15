@@ -108,6 +108,39 @@ async function compareTokens(env: Cloudflare.Env): Promise<boolean> {
   return !matches.includes(true);
 }
 
+/**
+ * The tokens in `.dev.vars.example`, public in this repository. They are
+ * for `npm run dev` alone; a deployment set up with them, as the Deploy to
+ * Cloudflare button's form offers them as defaults, would let anyone who
+ * reads the repository in.
+ */
+export const EXAMPLE_TOKENS: readonly string[] = [
+  "local-dev-token",
+  "local-admin-token",
+];
+
+/** Host names a request can carry only on the machine running the Worker. */
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Whether no secret is one of `EXAMPLE_TOKENS`, compared like a presented
+ * token. Remembered per environment object, as in `tokensAreDistinct`.
+ */
+const examplesChecked = new WeakMap<object, boolean>();
+
+async function noneIsExample(
+  secrets: (string | undefined)[],
+): Promise<boolean> {
+  const matches = await Promise.all(
+    secrets
+      .filter(isSet)
+      .flatMap((one) =>
+        EXAMPLE_TOKENS.map((example) => secretsMatch(one, example)),
+      ),
+  );
+  return !matches.includes(true);
+}
+
 function isSet(secret: string | undefined): secret is string {
   return secret !== undefined && secret !== "";
 }
@@ -115,9 +148,10 @@ function isSet(secret: string | undefined): secret is string {
 /**
  * Rejects the request unless it carries the bearer token of `scope`.
  *
- * Fails closed: if that secret is missing from the environment, or a data
- * token and an admin token are equal, every request needing it is refused
- * (503) instead of being let through.
+ * Fails closed: if that secret is missing from the environment, a data
+ * token and an admin token are equal, or (except on a loopback address,
+ * for `npm run dev`) a token is one of `EXAMPLE_TOKENS`, every request
+ * needing it is refused (503) instead of being let through.
  *
  * `beforeLookup` runs before a client token's record is read from KV (not
  * when it is cached), and may throw to refuse the request instead.
@@ -147,6 +181,30 @@ export async function requireBearerToken(
     log(
       "error",
       "a data token and an admin token have the same value; every request is refused until they differ",
+      { requestId },
+    );
+    throw new DomainError("unavailable", "authentication is misconfigured");
+  }
+  // A request to a loopback address, as `wrangler dev` serves them, may use
+  // the example tokens. On Cloudflare a request is routed by its host name,
+  // which is then the deployment's own; only a service binding's caller,
+  // trusted as much as the admin token, could send another.
+  const loopback = LOOPBACK_HOSTS.has(new URL(request.url).hostname);
+  let noExample = examplesChecked.get(env);
+  if (!loopback && noExample === undefined) {
+    const [api, admin] = [secretFor(env, "api"), secretFor(env, "admin")];
+    noExample = await noneIsExample([
+      api.value,
+      api.next,
+      admin.value,
+      admin.next,
+    ]);
+    examplesChecked.set(env, noExample);
+  }
+  if (!loopback && !noExample) {
+    log(
+      "error",
+      "a token is a public example value from .dev.vars.example; every request is refused until it is replaced",
       { requestId },
     );
     throw new DomainError("unavailable", "authentication is misconfigured");

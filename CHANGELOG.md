@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Deploy: a Deploy to Cloudflare button (README, docs/deploying.md). Its
+  form describes both secrets (`package.json` `cloudflare.bindings`). The
+  Worker refuses every request (503, `authentication is misconfigured`)
+  while a token is one of the public example values of
+  `.dev.vars.example`, except on a loopback address, so a deployment never
+  runs with a token anyone can read. The tests set their own tokens over a
+  local `.dev.vars`. `client.yml` publishes only from this repository, not
+  from a copy.
 - Setup: `npm run dev` creates `.dev.vars` from `.dev.vars.example` when
   it is missing, so a fresh clone runs with `npm ci` and `npm run dev`.
   `npm run setup` prepares a first deploy: it checks Node.js, the names in

@@ -32,7 +32,9 @@ jobs:
 
   publish:
     needs: check
-    if: github.ref == 'refs/heads/main'
+    # Only this repository publishes the client: a copy (a fork, or one
+    # the Deploy to Cloudflare button made) skips the job.
+    if: github.repository == 'wonbyte/stratadb' && github.ref == 'refs/heads/main'
     # A fresh GitHub-hosted machine for every publish: the package's
     # identity never touches a long-lived runner.
     runs-on: ubuntu-latest

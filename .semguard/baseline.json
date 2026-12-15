@@ -751,78 +751,78 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f3~f1~e0",
-        "T": "test/auth.test.ts~f3~f1~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/auth.test.ts~f3~f2~e0",
-        "T": "test/auth.test.ts~f3~f2~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/auth.test.ts~f4~f1~e28",
+        "E": "test/auth.test.ts~f4~f1~e0",
         "T": "test/auth.test.ts~f4~f1~t0"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f4~f3~e11",
-        "T": "test/auth.test.ts~f4~f3~t0"
+        "E": "test/auth.test.ts~f4~f2~e0",
+        "T": "test/auth.test.ts~f4~f2~t0"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f4~f3~e12",
-        "T": "test/auth.test.ts~f4~f3~t1"
+        "E": "test/auth.test.ts~f5~f1~e28",
+        "T": "test/auth.test.ts~f5~f1~t0"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f4~f6~e14",
-        "T": "test/auth.test.ts~f4~f6~t2"
+        "E": "test/auth.test.ts~f5~f3~e11",
+        "T": "test/auth.test.ts~f5~f3~t0"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f4~f6~e15",
-        "T": "test/auth.test.ts~f4~f6~t3"
+        "E": "test/auth.test.ts~f5~f3~e12",
+        "T": "test/auth.test.ts~f5~f3~t1"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f4~f7~e1",
-        "T": "test/auth.test.ts~f4~f7~t2"
+        "E": "test/auth.test.ts~f5~f6~e14",
+        "T": "test/auth.test.ts~f5~f6~t2"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f4~f7~e2",
-        "T": "test/auth.test.ts~f4~f7~t3"
+        "E": "test/auth.test.ts~f5~f6~e15",
+        "T": "test/auth.test.ts~f5~f6~t3"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f5~as~e9",
-        "T": "test/auth.test.ts~f5~as~t5"
+        "E": "test/auth.test.ts~f5~f7~e1",
+        "T": "test/auth.test.ts~f5~f7~t2"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/auth.test.ts~f5~f0~e48",
-        "T": "test/auth.test.ts~f5~f0~t0"
+        "E": "test/auth.test.ts~f5~f7~e2",
+        "T": "test/auth.test.ts~f5~f7~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f6~as~e9",
+        "T": "test/auth.test.ts~f6~as~t5"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "test/auth.test.ts~f6~f0~e48",
+        "T": "test/auth.test.ts~f6~f0~t0"
       }
     },
     {

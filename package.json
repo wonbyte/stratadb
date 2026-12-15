@@ -5,6 +5,16 @@
   "license": "Apache-2.0",
   "description": "A sharded, transactional, distributed key-value and ledger database on Cloudflare",
   "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "API_TOKEN": {
+        "description": "The data token your applications use. Replace the example value with a new random one, from `openssl rand -hex 32`: stratadb refuses the example tokens outside local development."
+      },
+      "ADMIN_TOKEN": {
+        "description": "The operator token for /admin, different from API_TOKEN. Replace the example value with a new random one, from `openssl rand -hex 32`, and keep it in a password manager."
+      }
+    }
+  },
   "engines": {
     "node": ">=22.19.0"
   },

@@ -7,10 +7,15 @@ import { defineConfig } from "vitest/config";
 //
 // API_TOKEN and ADMIN_TOKEN are required secrets (wrangler.jsonc, `secrets.required`). The
 // plugin resolves required secrets from .dev.vars, .env or the process
-// environment; setting it here gives the tests a fixed value on every
-// machine, including CI, without a secrets file.
-process.env["API_TOKEN"] = "test-api-token";
-process.env["ADMIN_TOKEN"] = "test-admin-token";
+// environment; setting them here gives the tests fixed values on every
+// machine, including CI, without a secrets file. The bindings below set
+// them again, over a developer's .dev.vars, whose example values the
+// Worker refuses on any address but a loopback one (src/auth.ts).
+const TEST_TOKENS = {
+  API_TOKEN: "test-api-token",
+  ADMIN_TOKEN: "test-admin-token",
+};
+Object.assign(process.env, TEST_TOKENS);
 
 export default defineConfig({
   plugins: [
@@ -22,6 +27,7 @@ export default defineConfig({
       // raised; RATE_LIMITER keeps its production value, which a test
       // checks.
       miniflare: {
+        bindings: TEST_TOKENS,
         ratelimits: {
           CALLER_RATE_LIMITER: {
             namespace_id: "1001",
