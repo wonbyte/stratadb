@@ -69,7 +69,7 @@ secret.
 
 ## Quickstart
 
-You need Node.js 22.12 or newer.
+You need Node.js 22.19 or newer.
 
 ```bash
 git clone https://github.com/wonbyte/stratadb.git
