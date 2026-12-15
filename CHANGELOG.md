@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- Setup: `npm run dev` creates `.dev.vars` from `.dev.vars.example` when
+  it is missing, so a fresh clone runs with `npm ci` and `npm run dev`.
+  `npm run setup` prepares a first deploy: it checks Node.js, the names in
+  `wrangler.jsonc` and Wrangler's login, writes two new tokens to a
+  secrets file only you can read, and prints the deploy command. It
+  deploys nothing and prints no token.
 - Development: Node.js 22.19 or newer (was 22.12), which wrangler 4.173
   and `@cloudflare/vitest-plugin` 1.11 need; CI's oldest-node job runs on
   22.19. Dev dependencies bumped: wrangler 4.173.1,

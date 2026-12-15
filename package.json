@@ -9,7 +9,8 @@
     "node": ">=22.19.0"
   },
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "node scripts/setup.mjs --dev && wrangler dev",
+    "setup": "node scripts/setup.mjs",
     "types": "wrangler types",
     "docs": "node scripts/build-docs.mjs",
     "format": "prettier --write .",

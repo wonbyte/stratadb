@@ -10,7 +10,6 @@ Requires Node.js 22.19 or newer (CI uses the version in `.nvmrc`).
 ```sh
 npm ci
 npm run check                    # types, formatting, docs, semguard, spock, tests
-cp .dev.vars.example .dev.vars   # local API token, ignored by git
 npm run dev                      # local Worker on http://localhost:8787
 ```
 
@@ -80,6 +79,14 @@ the tests use is also the deployment's configuration, and nothing in it
 belongs to an account. stratadb runs on any Cloudflare account with R2
 enabled (Workers Paid is recommended for production: higher request, CPU
 and storage limits).
+
+**The short way.** After choosing the names (step 3), `npm run setup`
+checks Node.js, `wrangler.jsonc` and that Wrangler is logged in, writes
+two new random tokens to `~/stratadb.secrets` (mode 600; another path
+with `npm run setup -- --secrets-file <path>`) and prints the deploy
+command and what to do after. It never deploys, never prints a token and
+never replaces a secrets file that exists. The steps below are what it
+checks and prints, in full.
 
 1. **Enable R2** once in the Cloudflare dashboard (R2 Object Storage)
    before the first bucket can be created. Without it the deploy fails.

@@ -17,9 +17,8 @@ You need Node.js 22.19 or newer (`.nvmrc`).
 
 ```sh
 npm ci
-cp .dev.vars.example .dev.vars
 npm run check   # types, formatting, docs build, semguard, spock, then vitest
-npm run dev     # a local stratadb on http://localhost:8787
+npm run dev     # a local stratadb on http://localhost:8787 (creates .dev.vars)
 ```
 
 `npm run check` runs, in this order: `wrangler types --check` (the
