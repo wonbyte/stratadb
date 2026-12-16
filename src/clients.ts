@@ -30,6 +30,7 @@
  * are not secrets (they appear in logs and metrics); the secret is.
  */
 
+import { digestsEqual, sha256Hex } from "./digest";
 import { DomainError } from "./errors";
 import {
   MAX_ID_BYTES,
@@ -58,6 +59,13 @@ const TOKEN_PATTERN = /^sdb_([a-z0-9][a-z0-9-]{0,31})_([A-Za-z0-9_-]{43})$/;
 const KV_PREFIX = "client:";
 /** How long a Worker keeps a client record it read, in milliseconds. */
 const CACHE_TTL_MS = 30_000;
+/**
+ * How long a previously verified client name is recognized after its record
+ * expires so IP-level failed-auth throttling only gates unknown client names.
+ */
+const KNOWN_CLIENT_WINDOW_MS = 10 * 60_000;
+/** Bounded concurrency when fetching client records in listClients(). */
+const LIST_CONCURRENCY = 16;
 /** Workers KV edge cache for client records, in seconds (its minimum). */
 const KV_CACHE_TTL_SECONDS = 60;
 
@@ -147,13 +155,6 @@ const MAX_CACHED_MISSES = 100;
 
 const encoder = new TextEncoder();
 
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(text));
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
 function base64url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes))
     .replaceAll("+", "-")
@@ -200,7 +201,13 @@ async function readRecord(
   if (missed !== undefined && missed.until > now) {
     return null;
   }
-  await beforeLookup?.();
+  // Skip IP-level failed-auth throttling when refreshing a known client name
+  // seen recently in this isolate, so shared-IP attackers cannot DoS it.
+  const knownClient =
+    cached !== undefined && now - cached.until < KNOWN_CLIENT_WINDOW_MS;
+  if (!knownClient) {
+    await beforeLookup?.();
+  }
   const record = await env.CONFIG.get<ClientRecord>(`${KV_PREFIX}${name}`, {
     type: "json",
     cacheTtl: KV_CACHE_TTL_SECONDS,
@@ -246,10 +253,8 @@ export async function clientOfToken(
   if (record === null) {
     return null;
   }
-  // Both are 64 hex digits; the length check only guards a corrupt record.
-  const [mine, stored] = [encoder.encode(hash), encoder.encode(record.hash)];
-  return mine.byteLength === stored.byteLength &&
-    crypto.subtle.timingSafeEqual(mine, stored)
+  // Both are 64 hex digits; compared in constant time.
+  return digestsEqual(hash, record.hash)
     ? { name, scope: storedScope(record.scope) }
     : null;
 }
@@ -348,14 +353,7 @@ export async function createClient(
     type: "json",
   });
   // Both are hashes of 64 hex digits, compared in constant time.
-  const [mine, theirs] = [
-    encoder.encode(record.hash),
-    encoder.encode(stored?.hash ?? ""),
-  ];
-  if (
-    mine.byteLength !== theirs.byteLength ||
-    !crypto.subtle.timingSafeEqual(mine, theirs)
-  ) {
+  if (!digestsEqual(record.hash, stored?.hash ?? "")) {
     throw taken();
   }
   return { name, token, scope };
@@ -461,14 +459,26 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
       prefix: KV_PREFIX,
       ...(cursor === undefined ? {} : { cursor }),
     });
+    const missing = page.keys.filter(
+      (key) => key.metadata?.scope === undefined,
+    );
+    const fetched = new Map<string, Partial<ClientScope> | undefined>();
+    for (let i = 0; i < missing.length; i += LIST_CONCURRENCY) {
+      const batch = missing.slice(i, i + LIST_CONCURRENCY);
+      const records = await Promise.all(
+        batch.map((key) =>
+          env.CONFIG.get<ClientRecord>(key.name, { type: "json" }),
+        ),
+      );
+      batch.forEach((key, index) => {
+        fetched.set(key.name, records[index]?.scope);
+      });
+    }
     for (const key of page.keys) {
-      let scope = key.metadata?.scope;
-      if (scope === undefined) {
-        const record = await env.CONFIG.get<ClientRecord>(key.name, {
-          type: "json",
-        });
-        scope = record?.scope;
-      }
+      const scope =
+        key.metadata?.scope !== undefined
+          ? key.metadata.scope
+          : fetched.get(key.name);
       clients.push({
         name: key.name.slice(KV_PREFIX.length),
         createdAt: key.metadata?.createdAt ?? 0,

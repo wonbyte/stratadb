@@ -646,13 +646,17 @@ function count(sql: SqlStorage, query: string): number {
 }
 
 /**
- * Runs a SUM exactly. SQLite sums integers in 64 bits, but a JavaScript
- * number is only exact to 2^53, so the total is read as text and compared
- * as a BigInt.
+ * Sums an integer column exactly in JS BigInt. SQLite's SUM() overflows its
+ * 64-bit signed accumulator once a shard holds enough near-cap balances or
+ * entries, whereas each individual value is a safe integer.
  */
 function exactSum(sql: SqlStorage, query: string): bigint {
+  let total = 0n;
   // semguard: -sql-text-from-constants -- every caller (auditLedger) passes a template of module constants
-  return BigInt(sql.exec<{ n: string }>(query).one().n);
+  for (const row of sql.exec<{ n: string }>(query)) {
+    total += BigInt(row.n);
+  }
+  return total;
 }
 
 /**
@@ -681,14 +685,14 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
   );
   const balanceSum = exactSum(
     sql,
-    `SELECT CAST(COALESCE(SUM(balance), 0) AS TEXT) AS n FROM accounts
+    `SELECT CAST(balance AS TEXT) AS n FROM accounts
      WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
   );
   // The same sum; kept as its own field for the cluster-wide check.
   const authoritativeBalanceSum = balanceSum;
   const entrySum = exactSum(
     sql,
-    `SELECT CAST(COALESCE(SUM(amount), 0) AS TEXT) AS n FROM entries
+    `SELECT CAST(amount AS TEXT) AS n FROM entries
      WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
   );
   const mismatchedAccounts = count(
@@ -708,7 +712,10 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     `SELECT COUNT(*) AS n FROM accounts
      WHERE kind = 'user' AND balance < 0 AND slot IN ${AUTHORITATIVE_SLOTS}`,
   );
-  const pendingHolds = count(sql, "SELECT COUNT(*) AS n FROM holds");
+  const pendingHolds = count(
+    sql,
+    `SELECT COUNT(*) AS n FROM holds WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
+  );
   const consistent =
     balanceSum === entrySum &&
     mismatchedAccounts === 0 &&

@@ -10,6 +10,7 @@
  */
 
 import { DomainError } from "./errors";
+import { errorNameFields, log } from "./log";
 
 /** The settings an operator can change without a deploy. */
 export interface RuntimeConfig {
@@ -65,7 +66,10 @@ export const CONFIG_CACHE_TTL_MS = 30_000;
  */
 export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
   const { cacheEnabled, maxStaleSeconds, readOnly, rateLimitEnabled } = value;
-  const orphanSweepEnabled = value["orphanSweepEnabled"] ?? true;
+  const orphanSweepEnabled =
+    value["orphanSweepEnabled"] === undefined
+      ? true
+      : value["orphanSweepEnabled"];
   if (typeof cacheEnabled !== "boolean") {
     throw new DomainError("invalid_request", "cacheEnabled must be a boolean");
   }
@@ -111,12 +115,21 @@ export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
  * service down.
  */
 export function parseConfig(value: unknown): RuntimeConfig {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (value === null) {
+    return DEFAULT_CONFIG;
+  }
+  if (typeof value !== "object" || Array.isArray(value)) {
+    log("warn", "stored configuration is invalid; using defaults", {});
     return DEFAULT_CONFIG;
   }
   try {
     return validateConfig(value as Record<string, unknown>);
-  } catch {
+  } catch (error) {
+    log(
+      "warn",
+      "stored configuration is invalid; using defaults",
+      errorNameFields(error),
+    );
     return DEFAULT_CONFIG;
   }
 }
@@ -157,7 +170,12 @@ export async function loadConfig(env: Cloudflare.Env): Promise<RuntimeConfig> {
     const config = parseConfig(await env.CONFIG.get(CONFIG_KV_KEY, "json"));
     cached = { config, loadedAt: now };
     return config;
-  } catch {
+  } catch (error) {
+    log(
+      "warn",
+      "configuration unavailable; using fallback",
+      errorNameFields(error),
+    );
     const config = cached?.config ?? DEFAULT_CONFIG;
     cached = {
       config,

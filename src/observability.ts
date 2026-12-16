@@ -34,8 +34,9 @@ export const TRACEPARENT_HEADER = "traceparent";
 
 /** version "00", trace id, parent span id, flags. */
 const TRACEPARENT_PATTERN = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
-/** An all-zero trace id is invalid by the specification. */
+/** An all-zero trace id or parent id is invalid by the specification. */
 const INVALID_TRACE_ID = "0".repeat(32);
+const INVALID_PARENT_ID = "0".repeat(16);
 
 function randomHex(bytes: number): string {
   return [...crypto.getRandomValues(new Uint8Array(bytes))]
@@ -48,12 +49,17 @@ function randomHex(bytes: number): string {
  * `traceparent`, and starts a new one otherwise.
  */
 export function traceOf(request: Request): Trace {
-  const incoming = TRACEPARENT_PATTERN.exec(
+  const match = TRACEPARENT_PATTERN.exec(
     request.headers.get(TRACEPARENT_HEADER) ?? "",
-  )?.[1];
+  );
+  const incoming = match?.[1];
+  const parentId = match?.[2];
   return {
     traceId:
-      incoming !== undefined && incoming !== INVALID_TRACE_ID
+      incoming !== undefined &&
+      incoming !== INVALID_TRACE_ID &&
+      parentId !== undefined &&
+      parentId !== INVALID_PARENT_ID
         ? incoming
         : randomHex(16),
     spanId: randomHex(8),
@@ -75,24 +81,28 @@ export function routeNameOf(pathname: string): string {
   if (pathname === "/" || pathname === "/health") {
     return pathname;
   }
-  const [, first, second, , fourth] = pathname.split("/");
+  const parts = pathname.split("/");
+  const [, first, second, third, fourth] = parts;
   switch (first) {
     case "kv":
       return second === undefined ? "/kv/list" : "/kv";
     case "batch":
-      return second === "get" ? "/batch/get" : "other";
+      return parts.length === 3 && second === "get" ? "/batch/get" : "other";
     case "transactions":
-      return second === "read" || second === "commit"
+      return parts.length === 3 && (second === "read" || second === "commit")
         ? `/transactions/${second}`
         : "other";
     case "ledger":
-      if (second === "transfers") {
+      if (parts.length === 3 && second === "transfers") {
         return "/ledger/transfers";
       }
-      if (second === "accounts") {
-        return fourth === "entries"
-          ? "/ledger/accounts/entries"
-          : "/ledger/accounts";
+      if (second === "accounts" && third !== undefined && third !== "") {
+        if (parts.length === 4) {
+          return "/ledger/accounts";
+        }
+        if (parts.length === 5 && fourth === "entries") {
+          return "/ledger/accounts/entries";
+        }
       }
       return "other";
     case "admin":

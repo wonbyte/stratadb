@@ -23,13 +23,13 @@ import type { KvItem, KvSnapshot } from "./kv";
 import { slotOf } from "./partition";
 import { callSharedOwner, groupByOwner, NOT_COLOCATED } from "./router";
 import { itemJson } from "./routes-kv";
-import { validateKey } from "./validation";
+import { MAX_KEY_BYTES, maxJsonArray, validateKey } from "./validation";
 
 /** Most keys one batch may read. */
 export const MAX_BATCH_KEYS = 100;
 
-/** Largest request body: the keys, at their longest, and some JSON. */
-const MAX_BATCH_BODY_BYTES = 128 * 1024;
+/** Largest request body: the keys, at their longest (escaped JSON), and wrapper. */
+const MAX_BATCH_BODY_BYTES = 256 + maxJsonArray(MAX_BATCH_KEYS, MAX_KEY_BYTES);
 
 /** Splits keys into one array per slot. */
 function bySlot(keys: readonly string[]): string[][] {
@@ -50,6 +50,7 @@ function bySlot(keys: readonly string[]): string[][] {
 async function readGroup(
   env: Cloudflare.Env,
   keys: readonly string[],
+  allowRegroup = true,
 ): Promise<KvSnapshot[]> {
   const slots = bySlot(keys);
   const together = await callSharedOwner(env, keys, (shard) =>
@@ -58,8 +59,15 @@ async function readGroup(
   if (together !== NOT_COLOCATED) {
     return [...together];
   }
-  // The plan was stale and these keys no longer share a shard: one call
-  // per slot instead, each routed on its own.
+  if (allowRegroup) {
+    // The plan was stale and these keys no longer share a shard: re-group
+    // with the fresh authoritative map before falling back to per-slot RPCs.
+    const regrouped = await groupByOwner(env, keys);
+    return (
+      await Promise.all(regrouped.map((group) => readGroup(env, group, false)))
+    ).flat();
+  }
+  // Still split across shards after regrouping: one call per slot, each routed on its own.
   return Promise.all(
     slots.map(async (slotKeys) => {
       const views = await callSharedOwner(env, slotKeys, (shard) =>

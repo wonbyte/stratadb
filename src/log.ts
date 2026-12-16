@@ -23,7 +23,7 @@ export function log(
   message: string,
   fields: LogFields = {},
 ): void {
-  const line = JSON.stringify({ level, message, ...fields });
+  const line = JSON.stringify({ ...fields, level, message });
   if (level === "error") {
     console.error(line);
   } else if (level === "warn") {

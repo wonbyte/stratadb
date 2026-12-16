@@ -83,9 +83,15 @@ export interface CopiesAudit {
   /** `balanceSum` exactly, as a decimal string. */
   readonly exactBalanceSum: string;
   readonly pendingHolds: number;
+  /** Prepared multi-slot key-value transaction parts still unsettled. */
+  readonly pendingKvParts: number;
+  /** Key-value transaction locks still held. */
+  readonly pendingKvLocks: number;
   /** Transfers without exactly one debit and one credit that cancel out. */
   readonly unpairedTransfers: readonly string[];
-  /** True when the pairing check stopped at its limit. */
+  /** Multi-slot key-value transactions missing a peer slot's commit record. */
+  readonly unpairedKvTxns: readonly string[];
+  /** True when a pairing or log-mark scan stopped at its limit. */
   readonly truncated: boolean;
   readonly consistent: boolean;
 }
@@ -122,6 +128,9 @@ const MAX_CLOSURE_ROUNDS = 8;
 
 /** Most unpaired transfers listed in a report. */
 const MAX_REPORTED_TRANSFERS = 100;
+
+/** Most items sent in one restoredEntries / restoredKvCommits RPC call. */
+const RPC_BATCH_SIZE = 500;
 
 function shard(env: Cloudflare.Env, name: string) {
   return env.SHARD.getByName(name);
@@ -210,7 +219,8 @@ export async function restoreCluster(
   const restoredLsns = new Map(
     pairs.map(({ copy }, index) => [copy, reports[index]?.restoredLsn ?? 0]),
   );
-  const advanced = await closeCut(env, pairs, restoredLsns, time);
+  const closed = await closeCut(env, pairs, restoredLsns, time);
+  const advanced = closed.advanced;
 
   // 3. Trim: keep in each copy only the slots it is authoritative for.
   const { holder, held } = await holders(env, pairs);
@@ -241,7 +251,12 @@ export async function restoreCluster(
   for (const holds of holdsByCopy.values()) {
     for (const hold of holds) {
       const where = holder[slotOf(hold.counterparty)] ?? "";
-      lookups.set(where, [...(lookups.get(where) ?? []), hold]);
+      let list = lookups.get(where);
+      if (list === undefined) {
+        list = [];
+        lookups.set(where, list);
+      }
+      list.push(hold);
     }
   }
   const committed = new Set<Hold>();
@@ -249,16 +264,12 @@ export async function restoreCluster(
     if (copy === "") {
       continue;
     }
-    const legs = unwrap(
-      await withRetry(
-        async (): Promise<Result<(TransferLeg | null)[]>> =>
-          await shard(env, copy).restoredEntries(
-            holds.map((hold) => ({
-              accountId: hold.counterparty,
-              transferId: hold.transferId,
-            })),
-          ),
-      ),
+    const legs = await restoredEntriesChunked(
+      shard(env, copy),
+      holds.map((hold) => ({
+        accountId: hold.counterparty,
+        transferId: hold.transferId,
+      })),
     );
     holds.forEach((hold, index) => {
       const leg = legs[index];
@@ -306,6 +317,7 @@ export async function restoreCluster(
   const audit = await auditCopies(
     env,
     pairs.map(({ copy }) => copy),
+    closed.truncated,
   );
   const report: ClusterRestoreReport = {
     time,
@@ -412,21 +424,23 @@ async function closeCut(
   pairs: readonly { source: string; copy: string }[],
   restoredLsns: Map<string, number>,
   time: number,
-): Promise<AdvancedCopy[]> {
+): Promise<{ readonly advanced: AdvancedCopy[]; readonly truncated: boolean }> {
   const advanced = new Map<string, AdvancedCopy>();
+  let truncated = false;
   for (let round = 0; round < MAX_CLOSURE_ROUNDS; round++) {
     const { holder } = await holders(env, pairs);
-    const marksByCopy = new Map<string, LogMark[]>();
+    const marksByCopy = new Map<string, readonly LogMark[]>();
     for (const { source, copy } of pairs) {
-      marksByCopy.set(
-        copy,
-        await findLogMarks(
-          env.BACKUPS,
-          source,
-          restoredLsns.get(copy) ?? 0,
-          time + MAX_CLOCK_SKEW_MS,
-        ),
+      const found = await findLogMarks(
+        env.BACKUPS,
+        source,
+        restoredLsns.get(copy) ?? 0,
+        time + MAX_CLOCK_SKEW_MS,
       );
+      if (found.truncated) {
+        truncated = true;
+      }
+      marksByCopy.set(copy, found.marks);
     }
     const marks = [...marksByCopy.values()].flat();
     if (marks.length === 0) {
@@ -446,19 +460,16 @@ async function closeCut(
       if (where === undefined) {
         continue;
       }
-      legsByCopy.set(where, [
-        ...(legsByCopy.get(where) ?? []),
-        { accountId: mark.counterparty ?? "", transferId: mark.id },
-      ]);
+      let list = legsByCopy.get(where);
+      if (list === undefined) {
+        list = [];
+        legsByCopy.set(where, list);
+      }
+      list.push({ accountId: mark.counterparty ?? "", transferId: mark.id });
     }
     const committedLegs = new Set<string>();
     for (const [copy, keys] of legsByCopy) {
-      const legs = unwrap(
-        await withRetry(
-          async (): Promise<Result<(TransferLeg | null)[]>> =>
-            await shard(env, copy).restoredEntries(keys),
-        ),
-      );
+      const legs = await restoredEntriesChunked(shard(env, copy), keys);
       keys.forEach((key, index) => {
         if (legs[index] !== null && legs[index] !== undefined) {
           committedLegs.add(JSON.stringify([key.transferId, key.accountId]));
@@ -546,7 +557,7 @@ async function closeCut(
       break;
     }
   }
-  return [...advanced.values()];
+  return { advanced: [...advanced.values()], truncated };
 }
 
 /**
@@ -576,16 +587,12 @@ async function sidesPresent(
     const held = new Set(
       holds.map((hold) => JSON.stringify([hold.transferId, hold.accountId])),
     );
-    const entries = unwrap(
-      await withRetry(
-        async (): Promise<Result<(TransferLeg | null)[]>> =>
-          await stub.restoredEntries(
-            ledger.map(([, [, transferId, accountId]]) => ({
-              accountId,
-              transferId,
-            })),
-          ),
-      ),
+    const entries = await restoredEntriesChunked(
+      stub,
+      ledger.map(([, [, transferId, accountId]]) => ({
+        accountId,
+        transferId,
+      })),
     );
     ledger.forEach(([side, [, transferId, accountId]], index) => {
       if (
@@ -686,11 +693,12 @@ async function settleKvParts(
       typeof txn !== "string",
   );
   for (const copy of copies) {
-    if (bareIds.length > 0) {
+    for (let i = 0; i < bareIds.length; i += RPC_BATCH_SIZE) {
+      const batch = bareIds.slice(i, i + RPC_BATCH_SIZE);
       const found = unwrap(
         await withRetry(
           async (): Promise<Result<string[]>> =>
-            await shard(env, copy).restoredKvCommits(bareIds),
+            await shard(env, copy).restoredKvCommits(batch),
         ),
       );
       found.forEach((txnId) => decided.add(`${txnId}\u0000`));
@@ -731,33 +739,78 @@ async function settleKvParts(
   return { committed, aborted };
 }
 
-/** Checks restored copies as one ledger. Read-only. */
+/** Checks restored copies as one ledger and key-value store. Read-only. */
 export async function auditCopies(
   env: Cloudflare.Env,
   copies: readonly string[],
+  marksTruncated = false,
 ): Promise<CopiesAudit> {
   const ledgers: LedgerAudit[] = [];
+  let pendingKvParts = 0;
+  let pendingKvLocks = 0;
+  let kvTruncated = false;
+  const kvCommitSet = new Set<string>();
+  const kvCommits: {
+    readonly slot: number;
+    readonly txnId: string;
+    readonly fingerprint: string;
+    readonly peers: readonly number[];
+  }[] = [];
   for (const copy of copies) {
-    ledgers.push(await withRetry(() => shard(env, copy).auditLedger()));
+    const stub = shard(env, copy);
+    const [ledger, kv] = await Promise.all([
+      withRetry(() => stub.auditLedger()),
+      stub.auditKv(),
+    ]);
+    ledgers.push(ledger);
+    pendingKvParts += kv.pendingParts;
+    pendingKvLocks += kv.pendingLocks;
+    if (kv.truncated) {
+      kvTruncated = true;
+    }
+    for (const commit of kv.commits) {
+      kvCommits.push(commit);
+      kvCommitSet.add(`${commit.slot}\u0000${txnKey(commit)}`);
+    }
   }
+  const unpairedKvSet = new Set<string>();
+  if (!kvTruncated) {
+    for (const commit of kvCommits) {
+      const key = txnKey(commit);
+      if (
+        commit.peers.length === 0 ||
+        commit.peers.some((peer) => !kvCommitSet.has(`${peer}\u0000${key}`))
+      ) {
+        unpairedKvSet.add(commit.txnId);
+      }
+    }
+  }
+  const unpairedKvTxns = [...unpairedKvSet].slice(0, MAX_REPORTED_TRANSFERS);
   const balanceSum = sumAuthoritativeBalances(ledgers);
   const pendingHolds = ledgers.reduce(
     (sum, ledger) => sum + ledger.pendingHolds,
     0,
   );
   const pairing = await findUnpairedTransfers(env, copies);
+  const truncated = pairing.truncated || kvTruncated || marksTruncated;
   return {
     balanceSum: Number(balanceSum),
     exactBalanceSum: balanceSum.toString(),
     pendingHolds,
+    pendingKvParts,
+    pendingKvLocks,
     unpairedTransfers: pairing.unpaired.slice(0, MAX_REPORTED_TRANSFERS),
-    truncated: pairing.truncated,
+    unpairedKvTxns,
+    truncated,
     consistent:
       ledgers.every((ledger) => ledger.consistent) &&
       balanceSum === 0n &&
       pendingHolds === 0 &&
-      !pairing.truncated &&
-      pairing.unpaired.length === 0,
+      pendingKvParts === 0 &&
+      pendingKvLocks === 0 &&
+      !truncated &&
+      pairing.unpaired.length === 0 &&
+      unpairedKvTxns.length === 0,
   };
 }
 
@@ -781,7 +834,7 @@ export async function promoteRestoredCluster(
     const audit = await auditCopies(env, copies);
     if (!audit.consistent) {
       refuse(
-        `the copies are not consistent (balance sum ${audit.exactBalanceSum}, ${audit.pendingHolds} holds, ${audit.unpairedTransfers.length} unpaired transfers${audit.truncated ? ", audit truncated" : ""}); restore again to another time`,
+        `the copies are not consistent (balance sum ${audit.exactBalanceSum}, ${audit.pendingHolds} holds, ${audit.unpairedTransfers.length} unpaired transfers, ${audit.pendingKvParts} kv parts, ${audit.pendingKvLocks} kv locks, ${audit.unpairedKvTxns.length} unpaired kv txns${audit.truncated ? ", audit truncated" : ""}); restore again to another time`,
       );
     }
     return unwrap(
@@ -795,7 +848,16 @@ export async function promoteRestoredCluster(
   // names the copies after it; either way the promotion in progress has
   // the list.
   const copies = status.promotion.copies.map((part) => part.shard);
-  if (!copies.every((copy) => copy.endsWith(`-${suffix}`))) {
+  const sourceSet = new Set(status.promotion.sources.map((part) => part.shard));
+  const matchesSuffix =
+    status.promotion.copies.length > 0 &&
+    status.promotion.copies.every((part) =>
+      part.restoredFrom !== undefined
+        ? part.shard === `${part.restoredFrom}-${suffix}`
+        : part.shard.endsWith(`-${suffix}`) &&
+          sourceSet.has(part.shard.slice(0, -(suffix.length + 1))),
+    );
+  if (!matchesSuffix) {
     throw new DomainError(
       "rebalance_in_progress",
       `a promotion of ${status.promotion.copy} is already in progress`,
@@ -867,16 +929,38 @@ async function kvCommitsOn(
         round.set(query.txnId, query);
       }
     }
-    const ids = new Set(
-      unwrap(
+    const roundValues = [...round.values()];
+    const ids = new Set<string>();
+    for (let i = 0; i < roundValues.length; i += RPC_BATCH_SIZE) {
+      const batch = roundValues.slice(i, i + RPC_BATCH_SIZE);
+      const matched = unwrap(
         await withRetry(
           async (): Promise<Result<string[]>> =>
-            await copy.restoredKvCommits([...round.values()]),
+            await copy.restoredKvCommits(batch),
         ),
-      ),
-    );
-    found.push(...[...round.values()].filter((query) => ids.has(query.txnId)));
+      );
+      matched.forEach((id) => ids.add(id));
+    }
+    found.push(...roundValues.filter((query) => ids.has(query.txnId)));
     rest = later;
   }
   return found;
+}
+
+async function restoredEntriesChunked(
+  copy: ReturnType<typeof shard>,
+  keys: readonly { accountId: string; transferId: string }[],
+): Promise<(TransferLeg | null)[]> {
+  const result: (TransferLeg | null)[] = [];
+  for (let i = 0; i < keys.length; i += RPC_BATCH_SIZE) {
+    const batch = keys.slice(i, i + RPC_BATCH_SIZE);
+    const legs = unwrap(
+      await withRetry(
+        async (): Promise<Result<(TransferLeg | null)[]>> =>
+          await copy.restoredEntries(batch),
+      ),
+    );
+    result.push(...legs);
+  }
+  return result;
 }

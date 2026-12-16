@@ -38,7 +38,7 @@
 import { DomainError, type ErrorCode } from "./errors";
 import type { Migration } from "./migrations";
 import { slotOf } from "./partition";
-import { requireOwned } from "./slots";
+import { findSlot, requireOwned } from "./slots";
 import { validateId, validateKey, validateValue } from "./validation";
 
 /** A key as a reader sees it. `value` and `version` are null when absent. */
@@ -292,6 +292,23 @@ export const BLOB_ID_MIGRATION_STATEMENTS: Migration["statements"] = [
 ];
 
 /**
+ * Shard migration 24: indexes for garbage collection (superseded versions,
+ * tombstones, expired commit records) and prefix-scan write-lock checks.
+ */
+export const KV_GC_INDEX_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE INDEX IF NOT EXISTS kv_versions_by_superseded
+     ON kv_versions (slot, superseded_at)
+     WHERE superseded_at IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS kv_versions_by_tombstone
+     ON kv_versions (slot, written_at)
+     WHERE superseded_seq IS NULL AND value IS NULL`,
+  `CREATE INDEX IF NOT EXISTS kv_commits_by_expiry
+     ON kv_commits (slot, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS kv_locks_by_slot_mode_key
+     ON kv_locks (slot, mode, key)`,
+];
+
+/**
  * Whether this shard still needs the R2 object `id`: a version it keeps
  * refers to it (current, superseded or past its time-to-live, in any slot
  * it holds rows for), or it waits out its grace period in the trash.
@@ -485,6 +502,8 @@ export interface ReadOptions {
    * shard's own look at a key inside a write.
    */
   readonly waitForCommits: boolean;
+  /** Allow reading a slot in `exporting` state (for restored copies). */
+  readonly allowExporting?: boolean;
 }
 
 /**
@@ -653,24 +672,38 @@ export function scanKeys(
       `limit must be between 1 and ${MAX_SCAN_LIMIT}`,
     );
   }
-  requireOwned(sql, slot);
+  if (options.allowExporting) {
+    const state = findSlot(sql, slot)?.state;
+    if (state !== "owned" && state !== "exporting") {
+      requireOwned(sql, slot);
+    }
+  } else {
+    requireOwned(sql, slot);
+  }
   const upper = prefixUpperBound(scan.prefix);
   const from =
     scan.after !== null && compareKeys(scan.after, scan.prefix) >= 0
       ? scan.after
       : null;
   if (options.waitForCommits && scan.snapshot === null) {
-    const locked = sql
-      .exec(
-        `SELECT 1 FROM kv_locks
-         WHERE slot = ? AND mode = 'write' AND key >= ? AND (? IS NULL OR key < ?)
-         LIMIT 1`,
-        slot,
-        scan.prefix,
-        upper,
-        upper,
-      )
-      .toArray();
+    const locked = (
+      upper === null
+        ? sql.exec(
+            `SELECT 1 FROM kv_locks
+             WHERE slot = ? AND mode = 'write' AND key >= ?
+             LIMIT 1`,
+            slot,
+            scan.prefix,
+          )
+        : sql.exec(
+            `SELECT 1 FROM kv_locks
+             WHERE slot = ? AND mode = 'write' AND key >= ? AND key < ?
+             LIMIT 1`,
+            slot,
+            scan.prefix,
+            upper,
+          )
+    ).toArray();
     if (locked.length > 0) {
       throw new DomainError(
         "key_locked",
@@ -684,25 +717,60 @@ export function scanKeys(
   let more = false;
   let examined = 0;
   let lastExamined: string | null = null;
-  // One row per key: the newest version at or below the snapshot. The
-  // primary key (key, seq) makes this a range scan of the prefix. No await
-  // happens while the cursor is open, so stopping early is safe.
-  for (const row of sql.exec<VersionRow & { key: string }>(
-    `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
-     WHERE key >= ? AND (? IS NULL OR key < ?) AND (? IS NULL OR key > ?)
-       AND slot = ? AND seq <= ?
-       AND seq = (SELECT MAX(seq) FROM kv_versions
-                  WHERE key = v.key AND seq <= ?)
-     ORDER BY key`,
-    scan.prefix,
-    upper,
-    upper,
-    from,
-    from,
-    slot,
-    at,
-    at,
-  )) {
+  // One row per key: the newest version at or below the snapshot. Concrete
+  // bounds let SQLite use kv_versions_by_slot (slot, key, seq) directly.
+  // No await happens while the cursor is open, so stopping early is safe.
+  const cursor =
+    from !== null
+      ? upper !== null
+        ? sql.exec<VersionRow & { key: string }>(
+            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+             WHERE slot = ? AND key > ? AND key < ? AND seq <= ?
+               AND seq = (SELECT MAX(seq) FROM kv_versions
+                          WHERE key = v.key AND seq <= ?)
+             ORDER BY key`,
+            slot,
+            from,
+            upper,
+            at,
+            at,
+          )
+        : sql.exec<VersionRow & { key: string }>(
+            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+             WHERE slot = ? AND key > ? AND seq <= ?
+               AND seq = (SELECT MAX(seq) FROM kv_versions
+                          WHERE key = v.key AND seq <= ?)
+             ORDER BY key`,
+            slot,
+            from,
+            at,
+            at,
+          )
+      : upper !== null
+        ? sql.exec<VersionRow & { key: string }>(
+            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+             WHERE slot = ? AND key >= ? AND key < ? AND seq <= ?
+               AND seq = (SELECT MAX(seq) FROM kv_versions
+                          WHERE key = v.key AND seq <= ?)
+             ORDER BY key`,
+            slot,
+            scan.prefix,
+            upper,
+            at,
+            at,
+          )
+        : sql.exec<VersionRow & { key: string }>(
+            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+             WHERE slot = ? AND key >= ? AND seq <= ?
+               AND seq = (SELECT MAX(seq) FROM kv_versions
+                          WHERE key = v.key AND seq <= ?)
+             ORDER BY key`,
+            slot,
+            scan.prefix,
+            at,
+            at,
+          );
+  for (const row of cursor) {
     if (examined === maxRows) {
       // Ends at the last key looked at, live or not: the next page starts
       // after it.
@@ -916,28 +984,56 @@ export function collectGarbage(
   // its writes at commit, with the expiry worked out when the request was
   // parsed), and the version it replaced is kept until VERSION_RETENTION_MS
   // after that write. Collecting this one first would bring that one back.
+  type GcRow = {
+    key: string;
+    seq: number;
+    superseded_seq: number | null;
+    blob: string | null;
+  };
+  // Collect superseded versions first using kv_versions_by_superseded.
+  // Current tombstones and expired values are only collected once no
+  // superseded versions past retention remain in the slot, so a batch can
+  // never delete a tombstone or expired version before a superseded version
+  // of the same key (which would resurrect the older value).
   const expired = sql
-    .exec<{
-      key: string;
-      seq: number;
-      superseded_seq: number | null;
-      blob: string | null;
-    }>(
+    .exec<GcRow>(
       `SELECT key, seq, superseded_seq, blob FROM kv_versions
-       WHERE slot = ? AND (
-         (superseded_at IS NOT NULL AND superseded_at < ?) OR
-         (superseded_seq IS NULL AND value IS NULL AND written_at < ?) OR
-         (superseded_seq IS NULL AND expires_at IS NOT NULL
-          AND MAX(expires_at, written_at) < ?)
-       )
-       ORDER BY key, seq LIMIT ?`,
+       WHERE slot = ? AND superseded_at IS NOT NULL AND superseded_at < ?
+       ORDER BY superseded_at LIMIT ?`,
       slot,
-      cutoff,
-      cutoff,
       cutoff,
       GC_BATCH_ROWS,
     )
     .toArray();
+  if (expired.length < GC_BATCH_ROWS) {
+    const tombstones = sql
+      .exec<GcRow>(
+        `SELECT key, seq, superseded_seq, blob FROM kv_versions
+         WHERE slot = ? AND superseded_seq IS NULL AND value IS NULL
+           AND written_at < ?
+         ORDER BY written_at LIMIT ?`,
+        slot,
+        cutoff,
+        GC_BATCH_ROWS - expired.length,
+      )
+      .toArray();
+    expired.push(...tombstones);
+  }
+  if (expired.length < GC_BATCH_ROWS) {
+    const ttlExpired = sql
+      .exec<GcRow>(
+        `SELECT key, seq, superseded_seq, blob FROM kv_versions
+         WHERE slot = ? AND superseded_seq IS NULL AND expires_at IS NOT NULL
+           AND expires_at < ? AND written_at < ?
+         LIMIT ?`,
+        slot,
+        cutoff,
+        cutoff,
+        GC_BATCH_ROWS - expired.length,
+      )
+      .toArray();
+    expired.push(...ttlExpired);
+  }
   let floor = 0;
   for (const row of expired) {
     sql.exec(
@@ -1014,14 +1110,16 @@ export function slotsWithExpiredKeys(
   now: number,
   limit: number,
 ): number[] {
+  const cutoff = now - VERSION_RETENTION_MS;
   return sql
     .exec<{ slot: number }>(
       `SELECT DISTINCT v.slot FROM kv_versions AS v
        JOIN slots AS s ON s.slot = v.slot AND s.state = 'owned'
        WHERE v.expires_at IS NOT NULL AND v.superseded_seq IS NULL
-         AND MAX(v.expires_at, v.written_at) < ?
+         AND v.expires_at < ? AND v.written_at < ?
        LIMIT ?`,
-      now - VERSION_RETENTION_MS,
+      cutoff,
+      cutoff,
       limit,
     )
     .toArray()
@@ -1030,13 +1128,31 @@ export function slotsWithExpiredKeys(
 
 /** When the next sweep of expired keys is due; null for none. */
 export function nextExpirySweep(sql: SqlStorage): number | null {
-  const row = sql
-    .exec<{ at: number | null }>(
-      `SELECT MIN(MAX(expires_at, written_at)) AS at FROM kv_versions
-       WHERE expires_at IS NOT NULL AND superseded_seq IS NULL`,
+  const first = sql
+    .exec<{ expires_at: number; written_at: number }>(
+      `SELECT expires_at, written_at FROM kv_versions
+       WHERE expires_at IS NOT NULL AND superseded_seq IS NULL
+       ORDER BY expires_at ASC LIMIT 1`,
     )
-    .one();
-  return row.at === null ? null : row.at + VERSION_RETENTION_MS + 1;
+    .toArray()[0];
+  if (!first) {
+    return null;
+  }
+  let earliest = first.expires_at;
+  if (first.expires_at < first.written_at) {
+    // Legacy pre-clamp row: any row with a smaller effective expiry must also
+    // have expires_at < first.written_at, so this stays within the index range.
+    const row = sql
+      .exec<{ at: number | null }>(
+        `SELECT MIN(MAX(expires_at, written_at)) AS at FROM kv_versions
+         WHERE expires_at IS NOT NULL AND superseded_seq IS NULL
+           AND expires_at < ?`,
+        first.written_at,
+      )
+      .one();
+    earliest = row.at ?? first.written_at;
+  }
+  return earliest + VERSION_RETENTION_MS + 1;
 }
 
 /** When the next large value's R2 object may be deleted; null for none. */

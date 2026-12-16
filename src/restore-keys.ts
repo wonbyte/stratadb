@@ -169,7 +169,6 @@ export async function restoreKeys(
   // What the copy has: the keys asked for, or a page of the prefix.
   let wanted: { key: string; item: KvItem | null; held: boolean }[];
   let next: string | null = null;
-  let extraDeletes: string[] = [];
   if (request.keys !== null) {
     const keys = request.keys;
     const items = unwrap(
@@ -194,12 +193,65 @@ export async function restoreKeys(
           }),
       ),
     );
-    wanted = page.items.map((item) => ({ key: item.key, item, held: true }));
-    next = page.next;
-    // The live keys in the same range that the copy does not have.
-    const inCopy = new Set(wanted.map(({ key }) => key));
-    extraDeletes = (await liveKeys(ctx, prefix, request.after, next)).filter(
-      (key) => !inCopy.has(key),
+    const live = await liveKeys(
+      ctx,
+      prefix,
+      request.after,
+      page.next,
+      request.limit,
+    );
+    // Merge-iterate copy items and live keys in UTF-8 key order so combined
+    // writes and deletes stay bounded by request.limit.
+    const merged: (
+      | { readonly kind: "copy"; readonly item: KvItem }
+      | { readonly kind: "delete"; readonly key: string }
+    )[] = [];
+    let ci = 0;
+    let li = 0;
+    while (
+      merged.length < request.limit &&
+      (ci < page.items.length || li < live.keys.length)
+    ) {
+      const copyItem = page.items[ci];
+      const liveKey = live.keys[li];
+      if (copyItem !== undefined && liveKey !== undefined) {
+        const cmp = compareKeys(copyItem.key, liveKey);
+        if (cmp < 0) {
+          merged.push({ kind: "copy", item: copyItem });
+          ci += 1;
+        } else if (cmp === 0) {
+          merged.push({ kind: "copy", item: copyItem });
+          ci += 1;
+          li += 1;
+        } else {
+          merged.push({ kind: "delete", key: liveKey });
+          li += 1;
+        }
+      } else if (copyItem !== undefined) {
+        merged.push({ kind: "copy", item: copyItem });
+        ci += 1;
+      } else if (liveKey !== undefined) {
+        merged.push({ kind: "delete", key: liveKey });
+        li += 1;
+      }
+    }
+    const stoppedEarly =
+      ci < page.items.length || li < live.keys.length || live.hasMore;
+    if (stoppedEarly) {
+      const last = merged.at(-1);
+      next =
+        last === undefined
+          ? page.next
+          : last.kind === "copy"
+            ? last.item.key
+            : last.key;
+    } else {
+      next = page.next;
+    }
+    wanted = merged.map((entry) =>
+      entry.kind === "copy"
+        ? { key: entry.item.key, item: entry.item, held: true }
+        : { key: entry.key, item: null, held: true },
     );
   }
 
@@ -237,12 +289,6 @@ export async function restoreKeys(
       throw error;
     }
   }
-  for (const key of extraDeletes) {
-    results.push({ key, action: "delete" });
-    if (!request.dryRun) {
-      await deleteKey(ctx, key);
-    }
-  }
   return {
     from: request.from,
     dryRun: request.dryRun,
@@ -258,22 +304,24 @@ function isLive(item: KvItem, now: number): boolean {
   return (item.expiresAt ?? null) === null || (item.expiresAt as number) > now;
 }
 
-/** Live keys under `prefix`, after `after`, up to and including `upTo`. */
+/** Live keys under `prefix`, after `after`, up to and including `upTo` (at most `maxKeys`). */
 async function liveKeys(
   ctx: RequestContext,
   prefix: string,
   after: string | null,
   upTo: string | null,
-): Promise<string[]> {
+  maxKeys: number,
+): Promise<{ readonly keys: string[]; readonly hasMore: boolean }> {
   const keys: string[] = [];
   let cursor = after;
   for (;;) {
     const from = cursor;
+    const remaining = maxKeys - keys.length;
     const page = await callSharedOwner(ctx.env, [prefix], (shard) =>
       shard.scanKeys({
         prefix,
         after: from,
-        limit: 1000,
+        limit: Math.min(1000, remaining + 1),
         snapshot: null,
         withValues: false,
       }),
@@ -285,7 +333,10 @@ async function liveKeys(
       // In SQLite's order (UTF-8 bytes), which the pages come in; `>` on
       // strings would stop early, or late, at characters above U+FFFF.
       if (upTo !== null && compareKeys(item.key, upTo) > 0) {
-        return keys;
+        return { keys, hasMore: false };
+      }
+      if (keys.length >= maxKeys) {
+        return { keys, hasMore: true };
       }
       keys.push(item.key);
     }
@@ -295,7 +346,10 @@ async function liveKeys(
       page.next === null ||
       (upTo !== null && compareKeys(page.next, upTo) >= 0)
     ) {
-      return keys;
+      return { keys, hasMore: false };
+    }
+    if (keys.length >= maxKeys) {
+      return { keys, hasMore: true };
     }
     cursor = page.next;
   }
@@ -309,20 +363,22 @@ async function writeKey(
 ): Promise<void> {
   const blob = item.blob ?? null;
   const object = blob === null ? null : await readBlob(ctx.env.BACKUPS, blob);
-  const uploaded =
-    object === null
-      ? null
-      : await uploadBlob(
-          await ownedBucket(ctx.env.BACKUPS, ctx.env.DEPLOYMENT),
-          await object.arrayBuffer(),
-          object.httpMetadata?.contentType === BINARY_TYPE,
-        );
-  if (
-    uploaded !== null &&
-    blob !== null &&
-    blobSize(blob) !== blobSize(uploaded.blob)
-  ) {
+  if (object !== null && blob !== null && object.size !== blobSize(blob)) {
+    await object.body?.cancel();
     throw new DomainError("internal", "a large value's bytes are damaged");
+  }
+  let uploaded: { readonly blob: string; readonly digest: string } | null =
+    null;
+  if (object !== null && blob !== null) {
+    const bytes = await object.arrayBuffer();
+    if (bytes.byteLength !== blobSize(blob)) {
+      throw new DomainError("internal", "a large value's bytes are damaged");
+    }
+    uploaded = await uploadBlob(
+      await ownedBucket(ctx.env.BACKUPS, ctx.env.DEPLOYMENT),
+      bytes,
+      object.httpMetadata?.contentType === BINARY_TYPE,
+    );
   }
   const expiresAt = item.expiresAt ?? null;
   const idempotencyKey = `restore:${crypto.randomUUID()}`;

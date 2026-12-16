@@ -404,10 +404,12 @@ async function sweepPage(
     const id = object.key.slice(BLOB_KEY_PREFIX.length);
     if (!used.has(id)) {
       const shard = afterwards.trashOf(id);
-      byShard.set(shard, [
-        ...(byShard.get(shard) ?? []),
-        `${object.size}:${id}`,
-      ]);
+      let mine = byShard.get(shard);
+      if (mine === undefined) {
+        mine = [];
+        byShard.set(shard, mine);
+      }
+      mine.push(`${object.size}:${id}`);
     }
   }
   const refs = (

@@ -217,16 +217,36 @@ export function sharedAuthoritativeRead(
     return entry.promise;
   }
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const own = new Promise<ShardMap>((resolve, reject) => {
+  let startedOwn = false;
+  const runOwn = (
+    resolve: (map: ShardMap) => void,
+    reject: (reason: unknown) => void,
+  ) => {
+    if (startedOwn) {
+      return;
+    }
+    startedOwn = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    source.readAuthoritative().then(resolve, reject);
+  };
+  return new Promise<ShardMap>((resolve, reject) => {
     timer = setTimeout(
-      () => {
-        source.readAuthoritative().then(resolve, reject);
-      },
+      () => runOwn(resolve, reject),
       Math.max(0, waitMs - (now - joined.startedAt)),
     );
-  });
-  return Promise.race([joined.promise, own]).finally(() => {
-    clearTimeout(timer);
+    joined.promise.then(
+      (map) => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(map);
+      },
+      () => runOwn(resolve, reject),
+    );
   });
 }
 

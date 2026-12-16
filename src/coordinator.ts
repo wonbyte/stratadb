@@ -476,6 +476,16 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       return begun;
     }
     if (begun.value.state === "committed") {
+      if (begun.value.lostAccounts.length === legsOf(begun.value).length) {
+        return {
+          ok: false,
+          error: begun.value.failure ?? {
+            code: "transfer_not_prepared",
+            reason:
+              "all legs of the transfer were lost to a restore and not applied",
+          },
+        };
+      }
       return { ok: true, value: { transfer: request, replayed: true } };
     }
     // The recovery path exists before any message is sent: the record is
@@ -518,6 +528,16 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       };
     }
     if (final.state === "committed") {
+      if (final.lostAccounts.length === legsOf(final).length) {
+        return {
+          ok: false,
+          error: final.failure ?? {
+            code: "transfer_not_prepared",
+            reason:
+              "all legs of the transfer were lost to a restore and not applied",
+          },
+        };
+      }
       const timing: TransferTiming = { beginMs, ...phases };
       return {
         ok: true,
@@ -741,28 +761,40 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       const purgeAt = row.purge_at ?? now + TXN_RETENTION_MS;
       if (purgeAt <= now) {
         this.sql.exec(
-          "DELETE FROM txns WHERE transfer_id = ? AND state = ?",
+          "DELETE FROM txns WHERE transfer_id = ? AND state = ? AND attempt = ?",
           transferId,
           row.state,
+          row.attempt,
         );
       } else {
-        this.setDue(transferId, purgeAt);
+        this.sql.exec(
+          "UPDATE txns SET due_at = ? WHERE transfer_id = ? AND state = ? AND attempt = ?",
+          purgeAt,
+          transferId,
+          row.state,
+          row.attempt,
+        );
       }
       return;
     }
     try {
-      await this.drive(transferId);
+      await this.drive(transferId, row.attempt);
     } catch (error) {
-      const attempts: number = this.noteFailedRecovery(transferId);
+      const attempts = this.noteFailedRecovery(transferId, row.attempt);
+      if (attempts === null) {
+        return;
+      }
       const requestId: string = row.request_id;
+      const attemptCount: number = attempts;
       log("warn", "transfer recovery attempt failed", {
         transferRef: logRef(transferId),
         requestId,
-        attempts,
+        attempts: attemptCount,
         ...errorFields(error),
       });
       this.setDue(
         transferId,
+        row.attempt,
         Date.now() +
           backoffDelayMs(attempts, {
             ...DEFAULT_RETRY_POLICY,
@@ -790,6 +822,10 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     phases?: { prepareMs: number; finishMs: number },
   ): Promise<TxnRecord> {
     for (;;) {
+      const current = this.require(transferId);
+      if (attempt !== undefined && current.attempt !== attempt) {
+        return current;
+      }
       const state = await this.advance(transferId, phases);
       const now = this.require(transferId);
       if (attempt !== undefined && now.attempt !== attempt) {
@@ -840,8 +876,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const appliedSomewhere = votes.some(
       (vote) => vote.yes && vote.outcome === "applied",
     );
+    let wonAbort = false;
     if (refusal !== undefined && !refusal.yes && !appliedSomewhere) {
-      this.decide("aborting", refusal.failure, false, record);
+      wonAbort = this.decide("aborting", refusal.failure, false, record);
     } else if (refusal !== undefined && !refusal.yes) {
       // One leg is in its ledger already: this transfer committed before
       // (an earlier attempt, whose record has been purged), and the other
@@ -871,7 +908,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const now = this.require(record.transfer.transferId);
     const abortingThisAttempt =
       now.attempt === record.attempt &&
-      (now.state === "aborting" || now.state === "aborted");
+      (now.state === "aborted" || (now.state === "aborting" && !wonAbort));
     if (abortingThisAttempt) {
       await Promise.all(
         legs
@@ -913,7 +950,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     failure: Failure | null,
     replayed: boolean,
     record: TxnRecord,
-  ): void {
+  ): boolean {
     const { rowsWritten } = this.sql.exec(
       `UPDATE txns SET state = ?, failure_code = ?, failure_reason = ?,
                        replayed = ?, purge_at = ?
@@ -934,6 +971,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         failure: failure?.code,
       });
     }
+    return rowsWritten > 0;
   }
 
   /**
@@ -988,7 +1026,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         lostLegs: logRefs(lost.map((leg) => leg.accountId)),
       });
     }
-    this.sql.exec(
+    const { rowsWritten } = this.sql.exec(
       `UPDATE txns SET state = ?, purge_at = ?, failure_code = ?,
                        failure_reason = ?, lost_accounts = ?
        WHERE transfer_id = ? AND state = ? AND attempt = ?`,
@@ -1003,17 +1041,19 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       record.state,
       record.attempt,
     );
-    log("info", "transfer finished", {
-      transferRef: logRef(transferId),
-      requestId: record.requestId,
-      state: terminal,
-    });
-    recordTransfer(
-      this.env,
-      terminal,
-      record.failure?.code ?? "",
-      record.recoveryAttempts,
-    );
+    if (rowsWritten > 0) {
+      log("info", "transfer finished", {
+        transferRef: logRef(transferId),
+        requestId: record.requestId,
+        state: terminal,
+      });
+      recordTransfer(
+        this.env,
+        terminal,
+        failure?.code ?? "",
+        record.recoveryAttempts,
+      );
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -1026,14 +1066,22 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * compare-and-set as any other decision), which releases the funds held
    * on the shard that could be reached.
    */
-  private noteFailedRecovery(transferId: string): number {
-    this.sql.exec(
+  private noteFailedRecovery(
+    transferId: string,
+    attempt: number,
+  ): number | null {
+    const { rowsWritten } = this.sql.exec(
       `UPDATE txns SET recovery_attempts = recovery_attempts + 1
-       WHERE transfer_id = ?`,
+       WHERE transfer_id = ? AND attempt = ? AND state NOT IN ('committed', 'aborted')`,
       transferId,
+      attempt,
     );
+    if (rowsWritten === 0) {
+      return null;
+    }
     const record = this.require(transferId);
     if (
+      record.attempt === attempt &&
       record.state === "preparing" &&
       record.recoveryAttempts >= MAX_PREPARE_RECOVERY_ATTEMPTS
     ) {
@@ -1062,12 +1110,14 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     runMigrations(this.ctx.storage, COORDINATOR_MIGRATIONS);
   }
 
-  /** Sets when the alarm must next look at one transaction. */
-  private setDue(transferId: string, dueAt: number): void {
+  /** Sets when the alarm must next look at one unfinished transaction. */
+  private setDue(transferId: string, attempt: number, dueAt: number): void {
     this.sql.exec(
-      "UPDATE txns SET due_at = ? WHERE transfer_id = ?",
+      `UPDATE txns SET due_at = ?
+       WHERE transfer_id = ? AND attempt = ? AND state NOT IN ('committed', 'aborted')`,
       dueAt,
       transferId,
+      attempt,
     );
   }
 
@@ -1087,12 +1137,16 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       (at): at is number => at !== null,
     );
     const next = due.length === 0 ? null : Math.min(...due);
-    // semguard: -keys-compared-in-sqlite-order -- next is an alarm time in milliseconds, not a key
-    if (next === null || (this.alarmAt !== null && this.alarmAt <= next)) {
+    const now = Date.now();
+    if (
+      next === null ||
+      // semguard: -keys-compared-in-sqlite-order -- alarmAt, now, and next are epoch ms, not keys
+      (this.alarmAt !== null && this.alarmAt > now && this.alarmAt <= next)
+    ) {
       return;
     }
-    this.alarmAt = next;
     await this.ctx.storage.setAlarm(next);
+    this.alarmAt = next;
   }
 
   private readRow(transferId: string): TxnRow | null {

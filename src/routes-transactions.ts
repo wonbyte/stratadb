@@ -28,6 +28,9 @@ import {
 } from "./http";
 import {
   commonSlot,
+  MAX_READ_KEYS,
+  MAX_TXN_READS,
+  MAX_TXN_WRITES,
   validateClientIdempotencyKey,
   validateCommit,
   type KvCommit,
@@ -145,12 +148,20 @@ function fingerprintOf(
 async function postRead(ctx: RequestContext): Promise<Response> {
   const body = await readJsonObject(ctx.request, MAX_READ_BODY_BYTES);
   const keys = arrayField(body, "keys");
+  if (keys.length > MAX_READ_KEYS) {
+    throw invalid(`at most ${MAX_READ_KEYS} keys can be read at once`);
+  }
   if (!keys.every((key): key is string => typeof key === "string")) {
     throw invalid("keys must be an array of strings");
   }
   const snapshot = body["snapshot"] ?? null;
-  if (snapshot !== null && typeof snapshot !== "number") {
-    throw invalid("snapshot must be a number");
+  if (
+    snapshot !== null &&
+    (typeof snapshot !== "number" ||
+      !Number.isSafeInteger(snapshot) ||
+      snapshot < 0)
+  ) {
+    throw invalid("snapshot must be a non-negative integer");
   }
   requireKeys(ctx, keys);
   // Checked here as well as in the shard: it decides where to route.
@@ -177,11 +188,19 @@ async function parseCommit(ctx: RequestContext): Promise<KvCommit> {
   validateClientIdempotencyKey(supplied);
   const idempotencyKey = await storedIdempotencyKey(ctx, supplied);
   const body = await readJsonObject(ctx.request, MAX_COMMIT_BODY_BYTES);
-  const reads = arrayField(body, "reads").map(parseRead);
+  const rawReads = arrayField(body, "reads");
+  if (rawReads.length > MAX_TXN_READS) {
+    throw invalid(`a transaction can read at most ${MAX_TXN_READS} keys`);
+  }
+  const rawWrites = arrayField(body, "writes");
+  if (rawWrites.length === 0 || rawWrites.length > MAX_TXN_WRITES) {
+    throw invalid(
+      `a transaction must write between 1 and ${MAX_TXN_WRITES} keys`,
+    );
+  }
+  const reads = rawReads.map(parseRead);
   const now = Date.now();
-  const parsed = arrayField(body, "writes").map((item) =>
-    parseWrite(item, now),
-  );
+  const parsed = rawWrites.map((item) => parseWrite(item, now));
   const writes = parsed.map(({ write }) => write);
   for (const write of writes) {
     // Checked before any coordinator call; the shard checks again.
@@ -204,6 +223,7 @@ async function parseCommit(ctx: RequestContext): Promise<KvCommit> {
  */
 async function postCommit(ctx: RequestContext): Promise<Response> {
   const commit = await parseCommit(ctx);
+  validateCommit(commit);
   const keys = [
     ...commit.writes.map((write) => write.key),
     ...commit.reads.map((read) => read.key),
@@ -242,8 +262,6 @@ async function postMultiSlotCommit(
   ctx: RequestContext,
   commit: KvCommit,
 ): Promise<Response> {
-  // Same limits as within one slot, checked before anything is sent.
-  validateCommit(commit);
   const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
   const partOf = (key: string) => {
     const slot = slotOf(key);

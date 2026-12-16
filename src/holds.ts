@@ -323,9 +323,11 @@ export function prepareLeg(
       // hold goes back to that one (see abortLeg). Adopted twice, it keeps
       // the first.
       sql.exec(
-        `UPDATE holds SET attempt = ?, adopted_from = COALESCE(adopted_from, ?)
+        `UPDATE holds SET attempt = ?, check_at = ?,
+                          adopted_from = COALESCE(adopted_from, ?)
          WHERE account_id = ? AND transfer_id = ?`,
         leg.attempt,
+        checkAt,
         hold.attempt,
         leg.accountId,
         leg.transferId,
@@ -566,10 +568,11 @@ export function dueHolds(sql: SqlStorage, now: number, limit: number): Hold[] {
 /** Postpones the next check of a hold that is still undecided. */
 export function deferHold(sql: SqlStorage, hold: Hold, checkAt: number): void {
   sql.exec(
-    "UPDATE holds SET check_at = ? WHERE account_id = ? AND transfer_id = ?",
+    "UPDATE holds SET check_at = ? WHERE account_id = ? AND transfer_id = ? AND attempt = ?",
     checkAt,
     hold.accountId,
     hold.transferId,
+    hold.attempt,
   );
 }
 

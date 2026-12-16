@@ -8,7 +8,7 @@
 
 import { NO_SCOPE } from "./clients";
 import { requireBearerToken } from "./auth";
-import { loadConfig } from "./config";
+import { loadConfig, type RuntimeConfig } from "./config";
 import { DIRECTORY_NAME } from "./directory";
 import { DomainError } from "./errors";
 import {
@@ -82,16 +82,21 @@ const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
  * requests that would change data are refused with 503. Admin routes stay
  * usable, otherwise the switch could not be turned off again.
  */
-async function refuseWritesWhenReadOnly(ctx: RequestContext): Promise<void> {
+function refuseWritesWhenReadOnly(
+  ctx: RequestContext,
+  config: RuntimeConfig,
+): void {
   const path = ctx.url.pathname;
+  if (READ_METHODS.has(ctx.request.method) || path.startsWith(ADMIN_PREFIX)) {
+    return;
+  }
   if (
-    READ_METHODS.has(ctx.request.method) ||
-    READ_ONLY_POST_PATHS.has(path) ||
-    path.startsWith(ADMIN_PREFIX)
+    ctx.request.method === "POST" &&
+    READ_ONLY_POST_PATHS.has(decodePath(path))
   ) {
     return;
   }
-  if ((await loadConfig(ctx.env)).readOnly) {
+  if (config.readOnly) {
     throw new DomainError(
       "read_only",
       "the service is in read-only mode for maintenance; retry later",
@@ -176,7 +181,11 @@ async function route(ctx: RequestContext): Promise<Response> {
   }
   ctx.client = caller.client;
   ctx.scope = caller.scope;
-  if (path.startsWith(ADMIN_PREFIX) && ctx.request.method !== "GET") {
+  if (
+    path.startsWith(ADMIN_PREFIX) &&
+    ctx.request.method !== "GET" &&
+    ctx.request.method !== "HEAD"
+  ) {
     // The audit trail of operator actions: what was asked, and when.
     const method: string = ctx.request.method;
     // semguard: -no-logged-secrets -- an /admin path names shards, clients and actions, never keys or account ids
@@ -187,7 +196,7 @@ async function route(ctx: RequestContext): Promise<Response> {
       path,
     });
   }
-  await refuseWritesWhenReadOnly(ctx);
+  refuseWritesWhenReadOnly(ctx, config);
   // Fetches the shard map hint (if this isolate's copy has expired) while
   // the rest of the request is prepared, instead of after it.
   if (
