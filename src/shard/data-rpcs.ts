@@ -47,6 +47,7 @@ import {
   AUTO_KEY_RETENTION_MS,
   CLIENT_KEY_RETENTION_MS,
   commitKeys,
+  commonSlot,
   liveBefore,
   readChanges,
   readKeys,
@@ -70,6 +71,7 @@ import {
   type KvPrepareOutcome,
   type PreparedPart,
 } from "../kv/txn";
+import { requireFence, type Fence } from "../kv/leases";
 import { errorFields, log, logRef } from "../core/log";
 import type { LatestRead } from "../kv/read-cache";
 import { sha256Hex } from "../core/digest";
@@ -127,6 +129,11 @@ export interface PutExtras {
   readonly ttlMs?: number | null;
   /** A large value already uploaded to R2 (see large-values.ts). */
   readonly blob?: { readonly ref: string; readonly digest: string };
+  /**
+   * A lease that must be held with this token for the write to apply,
+   * checked in its transaction (kv/leases.ts requireFence).
+   */
+  readonly fence?: Fence;
 }
 
 /** The result of a single-key delete. */
@@ -251,6 +258,15 @@ export abstract class ShardData extends ShardBase {
       // synchronous transaction, so no other request can slip in between.
       this.write(() => {
         const now = Date.now();
+        if (extras.fence !== undefined) {
+          requireFence(
+            this.sql,
+            slotOf(key),
+            extras.fence,
+            idempotencyKey,
+            now,
+          );
+        }
         const stored =
           legacyFingerprint === null
             ? undefined
@@ -306,11 +322,15 @@ export abstract class ShardData extends ShardBase {
     key: string,
     condition: WriteCondition,
     idempotencyKey: string,
+    fence?: Fence,
   ): Promise<Result<DeleteResult>> {
     const fingerprint = await writeFingerprint(key, null, condition, null);
     return capture(() =>
       this.write(() => {
         const now = Date.now();
+        if (fence !== undefined) {
+          requireFence(this.sql, slotOf(key), fence, idempotencyKey, now);
+        }
         const { snapshot, replayed, existedBefore } = this.commitOne(
           { key, value: null },
           condition,
@@ -426,11 +446,25 @@ export abstract class ShardData extends ShardBase {
    * Commits a multi-key transaction against one slot, refusing it if any
    * key it read has changed. See {@link commitKeys}.
    */
-  commitKeys(commit: KvCommit, requestId: string): Result<KvCommitOutcome> {
+  commitKeys(
+    commit: KvCommit,
+    requestId: string,
+    fence?: Fence,
+  ): Result<KvCommitOutcome> {
     const result = capture(() =>
-      this.write(() =>
-        commitKeys(this.sql, commit, "transaction_conflict", Date.now()),
-      ),
+      this.write(() => {
+        const now = Date.now();
+        if (fence !== undefined) {
+          requireFence(
+            this.sql,
+            commonSlot(commitKeysOf(commit)),
+            fence,
+            commit.idempotencyKey,
+            now,
+          );
+        }
+        return commitKeys(this.sql, commit, "transaction_conflict", now);
+      }),
     );
     log("info", "kv commit", {
       requestId,
@@ -939,6 +973,14 @@ export abstract class ShardData extends ShardBase {
       now,
     );
   }
+}
+
+/** Every key a commit reads or writes. */
+function commitKeysOf(commit: KvCommit): string[] {
+  return [
+    ...commit.writes.map((write) => write.key),
+    ...commit.reads.map((read) => read.key),
+  ];
 }
 
 /** A short label for the transfer log line. */

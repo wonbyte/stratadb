@@ -185,6 +185,17 @@ describe("MCP protocol", () => {
       "ledger_get_account",
       "ledger_list_entries",
       "ledger_transfer",
+      "lease_acquire",
+      "lease_renew",
+      "lease_release",
+      "lease_get",
+      "queue_enqueue",
+      "queue_claim",
+      "queue_ack",
+      "queue_release",
+      "queue_extend",
+      "queue_stats",
+      "queue_dead",
       "whoami",
     ]);
     const reads = new Set([
@@ -195,6 +206,9 @@ describe("MCP protocol", () => {
       "transaction_read",
       "ledger_get_account",
       "ledger_list_entries",
+      "lease_get",
+      "queue_stats",
+      "queue_dead",
       "whoami",
     ]);
     for (const entry of listed.tools) {
@@ -511,6 +525,142 @@ describe("MCP tools", () => {
       amount: 1_000,
     });
     expect(broke).toMatchObject({ error: "insufficient_funds", status: 422 });
+  });
+
+  it("acquires, renews and releases a lease, and fences writes with it", async () => {
+    const tag = unique("lease");
+    const lease = `{${tag}}`;
+    const key = `{${tag}}:state`;
+    const grant = await ok("lease_acquire", {
+      name: lease,
+      holder: "agent-a",
+      ttl_ms: 60_000,
+    });
+    expect(grant).toMatchObject({ name: lease, holder: "agent-a" });
+    const token = Number(grant["token"]);
+    expect(token).toBeGreaterThan(0);
+    expect(await ok("lease_get", { name: lease })).toMatchObject({
+      held: true,
+      holder: "agent-a",
+      token,
+    });
+    expect(
+      await failed("lease_acquire", {
+        name: lease,
+        holder: "agent-b",
+        ttl_ms: 60_000,
+      }),
+    ).toMatchObject({ error: "lease_held", status: 409 });
+    expect(
+      await ok("kv_put", {
+        key,
+        value: "v1",
+        fence: { lease, token },
+      }),
+    ).toMatchObject({ outcome: "created" });
+    expect(
+      await failed("kv_put", {
+        key,
+        value: "stale",
+        fence: { lease, token: token + 1 },
+      }),
+    ).toMatchObject({ error: "lease_lost" });
+    expect(
+      await ok("transaction_commit", {
+        writes: [{ key, value: "v2" }],
+        fence: { lease, token },
+      }),
+    ).toMatchObject({ replayed: false });
+    expect(
+      await ok("lease_renew", { name: lease, token, ttl_ms: 120_000 }),
+    ).toMatchObject({ token });
+    expect(await ok("lease_release", { name: lease, token })).toMatchObject({
+      released: true,
+    });
+    expect(
+      await failed("kv_delete", { key, fence: { lease, token } }),
+    ).toMatchObject({ error: "lease_lost" });
+    expect(
+      await failed("lease_renew", { name: lease, token, ttl_ms: 1_000 }),
+    ).toMatchObject({ error: "lease_lost" });
+    expect(
+      await failed("kv_put", {
+        key: unique("elsewhere"),
+        value: "x",
+        fence: { lease, token },
+      }),
+    ).toMatchObject({ error: "keys_not_colocated" });
+  });
+
+  it("enqueues, claims, acks, releases and counts queue items", async () => {
+    const queue = unique("queue");
+    const enqueued = await ok("queue_enqueue", {
+      queue,
+      value: { job: 1 },
+      idempotency_key: unique("enq"),
+    });
+    const first = Number(enqueued["id"]);
+    // A retry with the same key adds nothing.
+    expect(
+      await ok("queue_enqueue", {
+        queue,
+        value: { job: 1 },
+        idempotency_key: enqueued["idempotencyKey"],
+      }),
+    ).toMatchObject({ id: first });
+    await ok("queue_enqueue", { queue, value: "two", max_attempts: 1 });
+    expect(await ok("queue_stats", { queue })).toMatchObject({
+      ready: 2,
+      total: 2,
+    });
+    const claimed = await ok("queue_claim", { queue, max: 2 });
+    const items = claimed["items"] as {
+      id: number;
+      value: unknown;
+      claimToken: number;
+      attempts: number;
+    }[];
+    expect(items.map((item) => item.value)).toEqual([{ job: 1 }, "two"]);
+    const [one, two] = items;
+    expect(
+      await ok("queue_extend", {
+        queue,
+        id: one?.id,
+        claim_token: one?.claimToken,
+        visibility_timeout_ms: 60_000,
+      }),
+    ).toMatchObject({ id: one?.id });
+    expect(
+      await ok("queue_ack", {
+        queue,
+        id: one?.id,
+        claim_token: one?.claimToken,
+      }),
+    ).toMatchObject({ acked: true });
+    expect(
+      await failed("queue_ack", {
+        queue,
+        id: one?.id,
+        claim_token: one?.claimToken,
+      }),
+    ).toMatchObject({ error: "claim_lost" });
+    // One attempt only: released, it is dead.
+    expect(
+      await ok("queue_release", {
+        queue,
+        id: two?.id,
+        claim_token: two?.claimToken,
+      }),
+    ).toMatchObject({ dead: true });
+    expect(await ok("queue_stats", { queue })).toMatchObject({
+      ready: 0,
+      dead: 1,
+      total: 1,
+    });
+    const dead = await ok("queue_dead", { queue });
+    expect(dead["items"]).toEqual([
+      expect.objectContaining({ id: two?.id, value: "two" }),
+    ]);
   });
 
   it("checks arguments against the schema before any request", async () => {

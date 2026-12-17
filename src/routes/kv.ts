@@ -62,6 +62,8 @@ import {
 import { jurisdictionOf } from "../core/jurisdiction";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { fenceOf } from "./leases";
+import { slotOf } from "../slots/partition";
 import {
   MAX_CHANGES_WAIT_MS,
   type PutOutcome,
@@ -367,6 +369,7 @@ async function writeIdempotencyKey(ctx: RequestContext): Promise<string> {
  */
 async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
+  const fence = fenceOf(ctx, slotOf(key));
   const idempotencyKey = await writeIdempotencyKey(ctx);
   const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
   const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
@@ -401,6 +404,7 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
           idempotencyKey,
           {
             ttlMs,
+            ...(fence === null ? {} : { fence }),
             ...(uploaded === null
               ? {}
               : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
@@ -652,9 +656,10 @@ async function deleteValue(
   key: string,
 ): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
+  const fence = fenceOf(ctx, slotOf(key));
   const idempotencyKey = await writeIdempotencyKey(ctx);
   const result = await callOwner(ctx.env, [key], (shard) =>
-    shard.deleteValue(key, condition, idempotencyKey),
+    shard.deleteValue(key, condition, idempotencyKey, fence ?? undefined),
   );
   const existed: boolean = result.existed;
   const replayed: boolean = result.replayed;

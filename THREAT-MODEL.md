@@ -490,6 +490,44 @@ and the docs site do not ship in the Worker.
     operator action), `authenticated-routes`, and by test/routes/mcp.test.ts.
 - sinks: the data routes (S2, S3, S4), through `handleData`.
 
+### S9 Leases and work queues
+
+- paths: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`,
+  `src/shard/coordination-rpcs.ts`, the fence check in `src/shard/data-rpcs.ts`
+- reached by: P2, P3 (agents coordinating through one deployment, possibly through `/mcp`)
+- input: a lease or queue name (a key), holder, time to live, fencing token, the fence header
+  (`X-Stratadb-Fence`) of a key-value write or commit; a queue item's value, delay, attempts, item id,
+  claim token, visibility timeout; idempotency key
+- invariants:
+  - I27 A fencing token is never issued twice for a slot, and a fenced write is applied only while its
+    token holds the lease, unexpired. A token is the slot's next commit sequence (the counter key versions
+    come from), which moves with the slot in a slot move, is restored exactly, and jumps past the source's
+    in a promotion (I20); a promotion also ends every lease of the slots it takes over, since the restored
+    rows name grants the source may have replaced. The fence is checked in the write's own synchronous
+    transaction (a commit of one slot only; the lease must share the keys' slot, else
+    `keys_not_colocated`), so no write lands between the check and the commit; a stale token's renewal,
+    release or fenced write is refused with `lease_lost`; a write that replays an earlier, fenced one
+    answers as before. A lease name, including the one a fence names, is checked against the token's key
+    prefixes like a key (I5) before any shard call. Enforced: `src/kv/leases.ts` (`acquireLease`,
+    `requireFence`, `endLeases`), `src/kv/keyed.ts` `nextSeq`, `src/shard/data-rpcs.ts`,
+    `src/shard/promotion.ts` `adoptSlots`, `src/routes/leases.ts` `fenceOf`; modelled in
+    `specs/lease.spock` (a token per lease reset after a sweep, `token_reset_after_expiry`; a fence blind to
+    expiry, `unfenced_write_after_expiry`; a promotion without the jump or keeping the leases); checked by
+    semguard `scoped-data-routes` (the lease and queue routes check the scope first),
+    `data-routes-call-allowed-rpcs` and `idempotent-retries` (every lease and queue write is keyed, so the
+    router's retries replay), and `no-await-in-transactionSync`.
+  - I28 A queue item is acked at most once, and only by the claim that holds it now: each claim gets a new
+    claim token (the slot's sequence again), and an ack, release or extension with a claim that lapsed is
+    refused with `claim_lost`, even after the item was handed out again; an item is never lost: a lapsed
+    claim makes it visible again, and one claimed `maxAttempts` times without an ack is kept as dead until
+    an operator of the queue requeues or deletes it. Items are handed out in the order of their ids (the
+    sequence), never of a clock. A queue lives in one slot, so it moves, is backed up and restored with
+    it; a queue holds at most 10,000 items (`queue_full`). An enqueue under the client's idempotency key
+    happens at most once while its record lasts (24 hours). Enforced: `src/kv/queues.ts`
+    (`claimItems`, `ackItem`, `releaseItem`, `claimedWith`); modelled in `specs/queue.spock` (a late ack
+    accepted, `late_ack_accepted`; an ack that keeps the item; a lapsed item never claimed again).
+- sinks: shard SQL (`leases`, `queue_items`, `kv_commits`).
+
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry

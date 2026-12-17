@@ -30,6 +30,11 @@ import {
   LOST_LEGS_MIGRATION_STATEMENTS,
 } from "../ledger/holds";
 import { LEDGER_MIGRATION_STATEMENTS } from "../ledger/ledger";
+import { LEASES_COLUMNS, LEASES_MIGRATION_STATEMENTS } from "../kv/leases";
+import {
+  QUEUE_ITEMS_COLUMNS,
+  QUEUE_ITEMS_MIGRATION_STATEMENTS,
+} from "../kv/queues";
 import {
   BLOB_ID_MIGRATION_STATEMENTS,
   KV_CHANGES_INDEX_MIGRATION_STATEMENTS,
@@ -260,5 +265,17 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 29,
     name: "promotion markers waiting for the export",
     statements: EXPORT_MARKERS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 30,
+    name: "leases and work queues",
+    statements: [
+      ...LEASES_MIGRATION_STATEMENTS,
+      ...triggerStatements("leases", LEASES_COLUMNS),
+      ...trackingStatements("leases"),
+      ...QUEUE_ITEMS_MIGRATION_STATEMENTS,
+      ...triggerStatements("queue_items", QUEUE_ITEMS_COLUMNS),
+      ...trackingStatements("queue_items"),
+    ],
   },
 ];

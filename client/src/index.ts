@@ -132,6 +132,10 @@ export type StrataErrorCode =
   | "restore_target_not_empty"
   | "client_exists"
   | "promotion_refused"
+  | "lease_held"
+  | "lease_lost"
+  | "claim_lost"
+  | "queue_full"
   | "overloaded"
   | "unavailable"
   | "misconfigured"
@@ -270,6 +274,8 @@ export interface PutOptions extends CallOptions {
   readonly ttlSeconds?: number;
   /** Defaults to a fresh UUID per call, reused by this call's retries. */
   readonly idempotencyKey?: string;
+  /** Write only while this lease is held with this token (`leases`). */
+  readonly fence?: Fence;
 }
 
 export interface PutResult {
@@ -284,6 +290,8 @@ export interface PutResult {
 export interface DeleteOptions extends CallOptions {
   readonly ifVersion?: number;
   readonly idempotencyKey?: string;
+  /** Delete only while this lease is held with this token (`leases`). */
+  readonly fence?: Fence;
 }
 
 /** One key in a listing, a batch read or a transaction read. */
@@ -470,6 +478,62 @@ export interface Transfer {
   readonly replayed: boolean;
 }
 
+/** Apply a write only while `lease` is held with `token` (`lease_lost`). */
+export interface Fence {
+  readonly lease: string;
+  readonly token: number;
+}
+
+/** A lease's state (`leases.get`). */
+export interface LeaseState {
+  readonly name: string;
+  readonly held: boolean;
+  readonly holder: string | null;
+  readonly token: number | null;
+  readonly expiresAt: number | null;
+}
+
+/** A held lease, as acquire and renew answer it. */
+export interface LeaseGrant {
+  readonly name: string;
+  readonly holder: string;
+  /** The fencing token: pass it to renew, release and fenced writes. */
+  readonly token: number;
+  readonly expiresAt: number;
+  readonly replayed: boolean;
+}
+
+/** An item a claim took (`queues.claim`). */
+export interface ClaimedItem<T = unknown> {
+  readonly id: number;
+  readonly value: T;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly claimToken: number;
+  readonly claimExpiresAt: number;
+  readonly enqueuedAt: number;
+}
+
+/** An item that used up its attempts (`queues.dead`). */
+export type DeadItem<T = unknown> = Omit<
+  ClaimedItem<T>,
+  "claimToken" | "claimExpiresAt"
+>;
+
+/** A queue's counts (`queues.stats`). */
+export interface QueueStats {
+  readonly queue: string;
+  readonly ready: number;
+  readonly delayed: number;
+  readonly claimed: number;
+  readonly dead: number;
+  readonly total: number;
+  readonly oldestReadyEnqueuedAt: number | null;
+}
+
+/** A lease or queue write's options; a key is made when none is given. */
+export type KeyedOptions = { readonly idempotencyKey?: string } & CallOptions;
+
 /** What the calling token may do (`whoami`). */
 export interface Whoami {
   /** "default" for `API_TOKEN`, otherwise the client's name. */
@@ -549,6 +613,8 @@ export class Strata {
   readonly kv: KvApi;
   readonly transactions: TransactionsApi;
   readonly ledger: LedgerApi;
+  readonly leases: LeasesApi;
+  readonly queues: QueuesApi;
   readonly #options: StrataOptions;
   readonly #origin: string;
 
@@ -588,6 +654,8 @@ export class Strata {
     this.kv = new KvApi(this);
     this.transactions = new TransactionsApi(this);
     this.ledger = new LedgerApi(this);
+    this.leases = new LeasesApi(this);
+    this.queues = new QueuesApi(this);
   }
 
   /** Whether stratadb answers its health check. Never throws. */
@@ -919,6 +987,7 @@ export class KvApi {
           options.ttlSeconds === undefined
             ? undefined
             : String(options.ttlSeconds),
+        "x-stratadb-fence": fenceHeader(options.fence),
       },
       // A Uint8Array is a valid body; recent DOM typings narrow it to
       // ArrayBuffer-backed arrays, which this API need not demand.
@@ -958,6 +1027,7 @@ export class KvApi {
           options.ifVersion === undefined
             ? undefined
             : `"${options.ifVersion}"`,
+        "x-stratadb-fence": fenceHeader(options.fence),
       },
       signal: options.signal,
     });
@@ -1273,7 +1343,11 @@ export class TransactionsApi {
    */
   async commit(
     commit: { reads?: readonly TxnRead[]; writes: readonly TxnWrite[] },
-    options: { readonly idempotencyKey?: string } & CallOptions = {},
+    options: {
+      readonly idempotencyKey?: string;
+      /** Commit only while this lease is held (keys of its one slot). */
+      readonly fence?: Fence;
+    } & CallOptions = {},
   ): Promise<CommitResult> {
     for (const read of commit.reads ?? []) {
       wellFormed(read.key, "key");
@@ -1289,6 +1363,7 @@ export class TransactionsApi {
       path: "/transactions/commit",
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
+        "x-stratadb-fence": fenceHeader(options.fence),
       },
       json: { reads: commit.reads ?? [], writes: commit.writes },
       signal: options.signal,
@@ -1427,6 +1502,257 @@ export class LedgerApi {
       replayed: response.headers.get("idempotent-replayed") === "true",
     };
   }
+}
+
+/**
+ * Leases: locks that expire, each grant with a fencing token that only
+ * grows, for `fence` on `kv.put`, `kv.delete` and `transactions.commit`.
+ */
+export class LeasesApi {
+  constructor(private readonly client: Strata) {}
+
+  /** The lease's state: who holds it, with which token, until when. */
+  async get(name: string, options: CallOptions = {}): Promise<LeaseState> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/leases/${segment(name, "lease")}`,
+      signal: options.signal,
+    });
+    return json<LeaseState>(response);
+  }
+
+  /** Takes the lease for `ttlMs`, with a new token (or `lease_held`). */
+  async acquire(
+    name: string,
+    holder: string,
+    ttlMs: number,
+    options: KeyedOptions = {},
+  ): Promise<LeaseGrant> {
+    return grantOf(
+      await this.#post(name, "acquire", { holder, ttlMs }, options),
+    );
+  }
+
+  /** Extends a held lease, keeping its token; `lease_lost` once it is not. */
+  async renew(
+    name: string,
+    token: number,
+    ttlMs: number,
+    options: KeyedOptions = {},
+  ): Promise<LeaseGrant> {
+    return grantOf(await this.#post(name, "renew", { token, ttlMs }, options));
+  }
+
+  /** Gives the lease up; `lease_lost` when the token no longer holds it. */
+  async release(
+    name: string,
+    token: number,
+    options: KeyedOptions = {},
+  ): Promise<void> {
+    await this.#post(name, "release", { token }, options);
+  }
+
+  #post(
+    name: string,
+    action: string,
+    body: Record<string, unknown>,
+    options: KeyedOptions,
+  ): Promise<Answer> {
+    return this.client.send({
+      method: "POST",
+      path: `/leases/${segment(name, "lease")}/${segment(action, "action")}`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: body,
+      signal: options.signal,
+    });
+  }
+}
+
+/** A claimed item, as ack, release and extend name it. */
+export type ClaimRef = Pick<ClaimedItem, "id" | "claimToken">;
+
+/** Work queues: each item handed to one claimer at a time, in order. */
+export class QueuesApi {
+  constructor(private readonly client: Strata) {}
+
+  /** Adds an item (any JSON value); once per `idempotencyKey` (24 h). */
+  async enqueue(
+    queue: string,
+    value: unknown,
+    options: {
+      /** Hidden for this long first, in milliseconds. */
+      readonly delayMs?: number;
+      /** Claims without an ack before it is dead (default 5). */
+      readonly maxAttempts?: number;
+    } & KeyedOptions = {},
+  ): Promise<{ readonly id: number; readonly replayed: boolean }> {
+    const response = await this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/items`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: {
+        value,
+        delayMs: options.delayMs,
+        maxAttempts: options.maxAttempts,
+      },
+      signal: options.signal,
+    });
+    return {
+      id: json<{ id: number }>(response).id,
+      replayed: response.headers.get("idempotent-replayed") === "true",
+    };
+  }
+
+  /** Claims up to `max` ready items (default 1), oldest first, hidden
+   * for `visibilityTimeoutMs` (default 30 s). Empty when none is ready. */
+  async claim<T = unknown>(
+    queue: string,
+    options: {
+      readonly max?: number;
+      readonly visibilityTimeoutMs?: number;
+    } & KeyedOptions = {},
+  ): Promise<readonly ClaimedItem<T>[]> {
+    const response = await this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/claim`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: {
+        max: options.max,
+        visibilityTimeoutMs: options.visibilityTimeoutMs,
+      },
+      signal: options.signal,
+    });
+    return json<{ items: ClaimedItem<T>[] }>(response).items;
+  }
+
+  /** Deletes a claimed item; `claim_lost` once its claim lapsed. */
+  async ack(
+    queue: string,
+    item: ClaimRef,
+    options: KeyedOptions = {},
+  ): Promise<void> {
+    await this.#item(queue, item, "ack", {}, options);
+  }
+
+  /** Hands a claimed item back (dead after its last attempt). */
+  async release(
+    queue: string,
+    item: ClaimRef,
+    options: { readonly delayMs?: number } & KeyedOptions = {},
+  ): Promise<{ readonly dead: boolean; readonly visibleAt: number | null }> {
+    const delayMs = options.delayMs;
+    const response = await this.#item(
+      queue,
+      item,
+      "release",
+      { delayMs },
+      options,
+    );
+    return json<{ dead: boolean; visibleAt: number | null }>(response);
+  }
+
+  /** Keeps a claimed item hidden for `visibilityTimeoutMs` from now. */
+  async extend(
+    queue: string,
+    item: ClaimRef,
+    visibilityTimeoutMs: number,
+    options: KeyedOptions = {},
+  ): Promise<{ readonly claimExpiresAt: number }> {
+    const extra = { visibilityTimeoutMs };
+    const response = await this.#item(queue, item, "extend", extra, options);
+    return json<{ claimExpiresAt: number }>(response);
+  }
+
+  /** The queue's counts. */
+  async stats(queue: string, options: CallOptions = {}): Promise<QueueStats> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/queues/${segment(queue, "queue")}`,
+      signal: options.signal,
+    });
+    return json<QueueStats>(response);
+  }
+
+  /** One page of dead items, by id; pass `next` as `after` for the next. */
+  async dead<T = unknown>(
+    queue: string,
+    options: {
+      readonly after?: number;
+      readonly limit?: number;
+    } & CallOptions = {},
+  ): Promise<{
+    readonly items: readonly DeadItem<T>[];
+    readonly next: number | null;
+  }> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/queues/${segment(queue, "queue")}/dead`,
+      query: { after: options.after, limit: options.limit },
+      signal: options.signal,
+    });
+    return json<{ items: DeadItem<T>[]; next: number | null }>(response);
+  }
+
+  /** Makes a dead item ready again, its attempts reset. */
+  async requeue(
+    queue: string,
+    id: number,
+    options: CallOptions = {},
+  ): Promise<void> {
+    await this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/dead/${segment(String(id), "id")}/requeue`,
+      signal: options.signal,
+    });
+  }
+
+  /** Deletes a dead item. */
+  async deleteDead(
+    queue: string,
+    id: number,
+    options: CallOptions = {},
+  ): Promise<void> {
+    await this.client.send({
+      method: "DELETE",
+      path: `/queues/${segment(queue, "queue")}/dead/${segment(String(id), "id")}`,
+      signal: options.signal,
+    });
+  }
+
+  #item(
+    queue: string,
+    item: ClaimRef,
+    action: string,
+    body: Record<string, unknown>,
+    options: KeyedOptions,
+  ): Promise<Answer> {
+    return this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/items/${segment(String(item.id), "id")}/${segment(action, "action")}`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: { ...body, claimToken: item.claimToken },
+      signal: options.signal,
+    });
+  }
+}
+
+function grantOf(response: Answer): LeaseGrant {
+  return {
+    ...json<Omit<LeaseGrant, "replayed">>(response),
+    replayed: response.headers.get("idempotent-replayed") === "true",
+  };
+}
+
+function keyOf(options: KeyedOptions): string {
+  return options.idempotencyKey ?? crypto.randomUUID();
+}
+
+/**
+ * The `x-stratadb-fence` header of a fence, or undefined without one. The
+ * server refuses a token that is not a positive integer.
+ */
+function fenceHeader(fence: Fence | undefined): string | undefined {
+  return fence && `${segment(fence.lease, "lease")}=${fence.token}`;
 }
 
 /** Longest transfer id the server accepts. */

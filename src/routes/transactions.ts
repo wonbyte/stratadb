@@ -49,6 +49,7 @@ import {
 } from "../core/validation";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
 import { itemJson, ttlMsOf } from "./kv";
+import { fenceOf } from "./leases";
 
 /**
  * Largest commit body accepted, in bytes: room for the maximum number of
@@ -240,7 +241,11 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
   ];
   keys.forEach(validateKey);
   requireKeys(ctx, keys);
-  if (new Set(keys.map(slotOf)).size > 1) {
+  const slots = new Set(keys.map(slotOf));
+  // A fence is checked in the commit's own transaction, on one shard: a
+  // fenced commit's keys share one slot with the lease (kv/leases.ts).
+  const fence = fenceOf(ctx, slots.size === 1 ? ([...slots][0] ?? null) : null);
+  if (slots.size > 1) {
     return postMultiSlotCommit(ctx, commit);
   }
   commonSlot(keys);
@@ -249,7 +254,7 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
     throw invalid("at least one key is required");
   }
   const outcome = await callOwner(ctx.env, [routingKey], (shard) =>
-    shard.commitKeys(commit, ctx.requestId),
+    shard.commitKeys(commit, ctx.requestId, fence ?? undefined),
   );
   // The same shape as a multi-slot commit's, plus `snapshot`: every
   // written key's new version is the slot's commit sequence.

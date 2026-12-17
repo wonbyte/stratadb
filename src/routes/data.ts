@@ -21,11 +21,15 @@ import { handleBatch } from "./batch";
 import { handleLedger } from "./ledger";
 import { handleTransactions } from "./transactions";
 import { handleWhoami } from "./whoami";
+import { handleLeases } from "./leases";
+import { handleQueues } from "./queues";
 
 const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
 const TRANSACTIONS_PREFIX = "/transactions/";
 const BATCH_PREFIX = "/batch/";
+const LEASES_PREFIX = "/leases/";
+const QUEUES_PREFIX = "/queues/";
 
 /** The operator routes' prefix: the admin token's, and only its. */
 export const ADMIN_PREFIX = "/admin/";
@@ -111,8 +115,8 @@ export function refuseWritesWhenReadOnly(
 }
 
 /**
- * Routes an authenticated data request: the key-value, batch, ledger and
- * transaction routes. Never /admin, never /mcp.
+ * Routes an authenticated data request: the key-value, batch, ledger,
+ * transaction, lease and queue routes. Never /admin, never /mcp.
  */
 export function handleData(ctx: RequestContext): Promise<Response> | Response {
   const path = ctx.url.pathname;
@@ -123,7 +127,9 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
     path === "/kv" ||
     path === "/kv-changes" ||
     path.startsWith(TRANSACTIONS_PREFIX) ||
-    path.startsWith(BATCH_PREFIX)
+    path.startsWith(BATCH_PREFIX) ||
+    path.startsWith(LEASES_PREFIX) ||
+    path.startsWith(QUEUES_PREFIX)
   ) {
     warmShardMap(ctx.env, ctx.waitUntil);
   }
@@ -156,6 +162,14 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
   if (path.startsWith(TRANSACTIONS_PREFIX)) {
     const segments = path.slice(TRANSACTIONS_PREFIX.length).split("/");
     return handleTransactions(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  if (path.startsWith(LEASES_PREFIX)) {
+    const segments = path.slice(LEASES_PREFIX.length).split("/");
+    return handleLeases(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  if (path.startsWith(QUEUES_PREFIX)) {
+    const segments = path.slice(QUEUES_PREFIX.length).split("/");
+    return handleQueues(ctx, segments.map(decodePath)) ?? notFound();
   }
   return notFound();
 }

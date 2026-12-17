@@ -109,6 +109,19 @@ export function routeNameOf(pathname: string): string {
         }
       }
       return "other";
+    case "leases":
+      if (second === undefined || second === "") {
+        return "other";
+      }
+      if (parts.length === 3) {
+        return "/leases";
+      }
+      return parts.length === 4 &&
+        (third === "acquire" || third === "renew" || third === "release")
+        ? `/leases/${third}`
+        : "other";
+    case "queues":
+      return queueRouteName(parts);
     case "admin":
       return "/admin";
     case "mcp":
@@ -116,6 +129,38 @@ export function routeNameOf(pathname: string): string {
     default:
       return "other";
   }
+}
+
+/** The metrics name of a /queues path (see routes/queues.ts). */
+function queueRouteName(parts: readonly string[]): string {
+  const [, , name, part, id, action] = parts;
+  if (name === undefined || name === "") {
+    return "other";
+  }
+  if (parts.length === 3) {
+    return "/queues";
+  }
+  if (
+    parts.length === 4 &&
+    (part === "items" || part === "claim" || part === "dead")
+  ) {
+    return `/queues/${part}`;
+  }
+  if (id === undefined || id === "") {
+    return "other";
+  }
+  if (parts.length === 5 && part === "dead") {
+    return "/queues/dead/item";
+  }
+  if (
+    parts.length === 6 &&
+    ((part === "items" &&
+      (action === "ack" || action === "release" || action === "extend")) ||
+      (part === "dead" && action === "requeue"))
+  ) {
+    return `/queues/${part}/${action}`;
+  }
+  return "other";
 }
 
 /** What is recorded about one finished request. */

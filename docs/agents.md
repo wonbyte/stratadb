@@ -138,6 +138,48 @@ from it instead of learning from 403s.
   data, then ask with the cursor, with `wait` to long-poll. On 410
   `cursor_expired`, read the data again and start from a new cursor.
 
+## Coordinating several agents
+
+Agents that share work need to agree on who does what. Two primitives
+do that, inside the same scope and limits as keys
+([Leases](api.md#leases), [Work queues](api.md#work-queues)).
+
+- **A lease is a lock that expires.** `POST /leases/<name>/acquire`
+  (MCP `lease_acquire`) with a `holder` and `ttlMs` either takes it, with
+  a new **fencing token**, or answers `409 lease_held` (retryable: try
+  again after its `expiresAt`). Renew before it expires
+  (`lease_renew`), release when done (`lease_release`). The name is a
+  key: put it under your scope, and under the `{hash tag}` of the keys
+  it guards.
+- **Fence the writes a lease guards.** A holder can pause (a long tool
+  call, a lost renewal) and wake up after its lease passed to another
+  agent. Send the token with each such write: the header
+  `X-Stratadb-Fence: <name>=<token>` on `PUT`/`DELETE /kv/<key>` and
+  `POST /transactions/commit` (MCP `fence: { lease, token }` on
+  `kv_put`, `kv_delete`, `transaction_commit`). The shard applies the
+  write only if that token still holds the lease, in the write's own
+  transaction; otherwise `409 lease_lost`, and nothing was written. Tokens
+  only grow, so a token from before never passes again. Stop working on
+  `lease_lost`: someone else has the work now.
+- **A work queue hands each item to one claimer at a time.**
+  `queue_enqueue` adds an item (any JSON value; with an
+  `idempotency_key`, at most once). `queue_claim` takes the oldest ready
+  items, hidden from other claimers for `visibility_timeout_ms`, each
+  with a `claimToken`. Then `queue_ack` (done: deleted), `queue_release`
+  (give it back, optionally after `delay_ms`), or `queue_extend` (more
+  time). If you stall past the timeout, the item goes to the next
+  claimer, and your ack answers `409 claim_lost`: do not ack or redo
+  side effects you cannot undo; make the work itself idempotent, or
+  fence it with a lease.
+- **Failing items end as dead.** An item claimed `max_attempts` times
+  without an ack is dead: `queue_dead` lists them, `queue_stats` counts
+  them; requeue or delete one with `POST .../dead/<id>/requeue` or
+  `DELETE .../dead/<id>`.
+- **Delivery is at least once.** A claim that lapses is handed out
+  again, so the same item can be worked on twice; only the ack is at most
+  once. Keep `visibility_timeout_ms` above the work's time, and extend
+  it for long work.
+
 ## Limits
 
 The numbers are in `GET /whoami` `limits`. The ones an agent meets most:

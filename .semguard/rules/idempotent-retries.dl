@@ -38,6 +38,14 @@ idempotent(commitKeys). idempotent(createAccount). idempotent(deleteValue).
 idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).
 idempotent(prepareTransfer). idempotent(commitTransfer). idempotent(abortTransfer).
 idempotent(prepareKvPart). idempotent(commitKvPart). idempotent(abortKvPart).
+% Leases and queues: reads, writes keyed by an idempotency key (a claim
+% retried under its key answers the items it claimed), and the dead
+% items' requeue and delete, which change nothing when repeated.
+idempotent(getLease). idempotent(queueStats). idempotent(listDead).
+idempotent(acquireLease). idempotent(renewLease). idempotent(releaseLease).
+idempotent(enqueueItem). idempotent(claimItems). idempotent(ackItem).
+idempotent(releaseItem). idempotent(extendClaim).
+idempotent(requeueDead). idempotent(deleteDead).
 % Slot moves and the shard map: each call carries the move's id and a fence.
 idempotent(assignSlots). idempotent(beginSlotExport). idempotent(beginSlotImport).
 idempotent(beginSlotTracking). idempotent(importSlotPage). idempotent(activateSlot).

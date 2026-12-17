@@ -56,6 +56,16 @@ import {
 } from "./kv";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
 import { MAX_COMMIT_BODY_BYTES } from "./transactions";
+import { FENCE_HEADER } from "./leases";
+import { MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS } from "../kv/leases";
+import {
+  MAX_ATTEMPTS_LIMIT,
+  MAX_CLAIM_ITEMS,
+  MAX_DEAD_PAGE,
+  MAX_QUEUE_DELAY_MS,
+  MAX_VISIBILITY_MS,
+  MIN_VISIBILITY_MS,
+} from "../kv/queues";
 
 /** The MCP versions served, newest first: the first is offered by default. */
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
@@ -104,6 +114,7 @@ const INSTRUCTIONS = [
   "Writes are applied at most once per idempotency key. Each write tool returns the `idempotencyKey` it used (generated when you pass none); if a write fails with an outcome that may be unknown (`unavailable`, `overloaded`, `transfer_in_progress`, `internal`, or no answer at all), retry it with that same `idempotency_key` (for a transfer, the same `transfer_id`), never a new one. `read_only`, `rate_limited`, `key_locked`, `stale_map` and `slot_migrating` changed nothing: wait `retryAfter` seconds and retry.",
   "Avoid lost updates: read with `kv_get`, then write with `if_version`, or commit with `transaction_commit` listing every key you read; `precondition_failed` and `transaction_conflict` mean re-read and try again.",
   "Keys that are listed, followed or read in one transaction share a {hash tag}, such as `{order:42}:lines`. Ledger amounts are integers in minor units.",
+  "Several agents coordinate with leases and queues. `lease_acquire` gives a fencing `token`: renew before `expiresAt`, pass `fence: {lease, token}` on every write the lease guards (a lease named with the keys' {hash tag}), and stop at once on `lease_lost`. `queue_claim` hands out items with a `claimToken`: finish, then `queue_ack`; `queue_extend` for long work; `claim_lost` means another worker has it. Delivery is at least once, so make each item's work idempotent.",
   "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
 ].join(" ");
 
@@ -168,6 +179,17 @@ type McpToolName =
   | "ledger_get_account"
   | "ledger_list_entries"
   | "ledger_transfer"
+  | "lease_acquire"
+  | "lease_renew"
+  | "lease_release"
+  | "lease_get"
+  | "queue_enqueue"
+  | "queue_claim"
+  | "queue_ack"
+  | "queue_release"
+  | "queue_extend"
+  | "queue_stats"
+  | "queue_dead"
   | "whoami";
 
 interface Tool {
@@ -271,6 +293,106 @@ function encode(part: string): string {
 function idempotencyKeyOf(args: Args): string {
   const supplied = args["idempotency_key"];
   return typeof supplied === "string" ? supplied : `mcp-${crypto.randomUUID()}`;
+}
+
+const FENCE: Schema = {
+  type: "object",
+  properties: {
+    lease: {
+      type: "string",
+      minLength: 1,
+      maxLength: MAX_KEY_BYTES,
+      description:
+        "The lease's name; it shares the written keys' {hash tag}, such as `{job:42}` for keys `{job:42}:...`.",
+    },
+    token: {
+      type: "integer",
+      minimum: 1,
+      description: "The fencing token lease_acquire returned.",
+    },
+  },
+  required: ["lease", "token"],
+  additionalProperties: false,
+  description:
+    "Apply this write only while the lease is held with this token, checked atomically with the write; otherwise `lease_lost` and nothing is written. Pass it on every write a lease guards, so a holder that stalled past its expiry cannot overwrite its successor's work.",
+};
+const LEASE_NAME: Schema = {
+  ...KEY,
+  description:
+    "The lease's name: a key, checked against the token's key prefixes. Give it the {hash tag} of the keys it guards, so fenced writes to them are atomic.",
+};
+const QUEUE_NAME: Schema = {
+  ...KEY,
+  description:
+    "The queue's name: a key, checked against the token's key prefixes. A queue lives on one shard; split heavy work over several names.",
+};
+const LEASE_TOKEN: Schema = {
+  type: "integer",
+  minimum: 1,
+  description: "The fencing token lease_acquire returned.",
+};
+const LEASE_TTL: Schema = {
+  type: "integer",
+  minimum: MIN_LEASE_TTL_MS,
+  maximum: MAX_LEASE_TTL_MS,
+  description:
+    "How long the lease lasts, in milliseconds, unless renewed. Renew well before it ends (at about a third of it).",
+};
+const ITEM_ID: Schema = {
+  type: "integer",
+  minimum: 1,
+  description: "The item's id, from queue_enqueue or queue_claim.",
+};
+const CLAIM_TOKEN: Schema = {
+  type: "integer",
+  minimum: 1,
+  description: "The claimToken queue_claim returned with the item.",
+};
+const VISIBILITY: Schema = {
+  type: "integer",
+  minimum: MIN_VISIBILITY_MS,
+  maximum: MAX_VISIBILITY_MS,
+  description:
+    "Milliseconds the claimed items stay invisible to other workers; after that they are delivered again.",
+};
+const DELAY: Schema = {
+  type: "integer",
+  minimum: 0,
+  maximum: MAX_QUEUE_DELAY_MS,
+  description: "Milliseconds before the item becomes visible.",
+};
+
+/** The fence header of a write tool's `fence` argument, if any. */
+function fenceHeaders(args: Args): Record<string, string> {
+  const fence = args["fence"];
+  if (!isObject(fence)) {
+    return {};
+  }
+  return {
+    [FENCE_HEADER]: `${encode(String(fence["lease"]))}=${String(fence["token"])}`,
+  };
+}
+
+/** The path of a lease or queue, its name percent-encoded. */
+function leasePath(args: Args, action?: string): string {
+  const base = `/leases/${encode(str(args, "name"))}`;
+  return action === undefined ? base : `${base}/${action}`;
+}
+function queuePath(args: Args, ...rest: readonly string[]): string {
+  return [`/queues/${encode(str(args, "queue"))}`, ...rest].join("/");
+}
+
+/** A keyed write's headers: the agent's idempotency key, or a new one. */
+function keyedCall(
+  args: Args,
+  call: Omit<InnerCall, "headers" | "idempotencyKey">,
+): InnerCall {
+  const idempotencyKey = idempotencyKeyOf(args);
+  return {
+    ...call,
+    headers: { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey },
+    idempotencyKey,
+  };
 }
 
 /** A write condition as the key-value routes take it. */
@@ -408,6 +530,7 @@ const TOOLS: readonly Tool[] = [
           type: "boolean",
           description: "Create the key only if it does not exist.",
         },
+        fence: FENCE,
         idempotency_key: IDEMPOTENCY_KEY,
       },
       ["key", "value"],
@@ -428,6 +551,7 @@ const TOOLS: readonly Tool[] = [
         text: str(args, "value"),
         headers: {
           ...conditionHeaders(args),
+          ...fenceHeaders(args),
           ...(args["ttl"] === undefined
             ? {}
             : { [TTL_HEADER]: String(args["ttl"]) }),
@@ -447,7 +571,12 @@ const TOOLS: readonly Tool[] = [
     description:
       "Deletes a key. Succeeds whether or not it existed. `if_version` deletes only if the key is still at that version. Returns the `idempotencyKey` used: retry an unknown outcome with it.",
     inputSchema: object(
-      { key: KEY, if_version: VERSION, idempotency_key: IDEMPOTENCY_KEY },
+      {
+        key: KEY,
+        if_version: VERSION,
+        fence: FENCE,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
       ["key"],
     ),
     outputSchema: output({
@@ -464,6 +593,7 @@ const TOOLS: readonly Tool[] = [
         path: `/kv/${encode(str(args, "key"))}`,
         headers: {
           ...conditionHeaders(args),
+          ...fenceHeaders(args),
           [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
         },
         idempotencyKey,
@@ -647,6 +777,10 @@ const TOOLS: readonly Tool[] = [
             ["key"],
           ),
         },
+        fence: {
+          ...FENCE,
+          description: `${FENCE.description ?? ""} A fenced commit's keys all share the lease's slot.`,
+        },
         idempotency_key: IDEMPOTENCY_KEY,
       },
       ["writes"],
@@ -664,7 +798,10 @@ const TOOLS: readonly Tool[] = [
         method: "POST",
         path: "/transactions/commit",
         json: { reads: args["reads"] ?? [], writes: args["writes"] },
-        headers: { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey },
+        headers: {
+          ...fenceHeaders(args),
+          [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
+        },
         idempotencyKey,
       };
     },
@@ -777,6 +914,293 @@ const TOOLS: readonly Tool[] = [
     read: async (response) => ({
       ok: true,
       value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "lease_acquire",
+    title: "Acquire a lease",
+    description:
+      "Takes a lease (a lock with a fencing token) for `holder` (any id naming you) for `ttl_ms`, if it is free or expired; otherwise `lease_held` with when it ends. Returns `token`, which only grows: pass it as `fence` on every write the lease guards, and to lease_renew and lease_release. Renew before `expiresAt`; once it passes, another agent may take the lease and your fenced writes are refused. Retry an unknown outcome with the same `idempotency_key`.",
+    inputSchema: object(
+      {
+        name: LEASE_NAME,
+        holder: { ...ID, description: "Who holds it: an id naming you." },
+        ttl_ms: LEASE_TTL,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["name", "holder", "ttl_ms"],
+    ),
+    outputSchema: output({
+      name: { type: "string" },
+      holder: { type: "string" },
+      token: { type: "integer" },
+      expiresAt: { type: "integer" },
+      idempotencyKey: { type: "string" },
+    }),
+    annotations: write(false, false),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: leasePath(args, "acquire"),
+        json: { holder: args["holder"], ttlMs: args["ttl_ms"] },
+      }),
+  },
+  {
+    name: "lease_renew",
+    title: "Renew a lease",
+    description:
+      "Extends a lease you hold to `ttl_ms` from now. `lease_lost` means it expired or another holder has it: stop the work it guards and acquire it again. Renew at about a third of the ttl, so one failed renewal leaves time for another.",
+    inputSchema: object(
+      {
+        name: LEASE_NAME,
+        token: LEASE_TOKEN,
+        ttl_ms: LEASE_TTL,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["name", "token", "ttl_ms"],
+    ),
+    outputSchema: output({
+      name: { type: "string" },
+      token: { type: "integer" },
+      expiresAt: { type: "integer" },
+    }),
+    annotations: write(false, true),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: leasePath(args, "renew"),
+        json: { token: args["token"], ttlMs: args["ttl_ms"] },
+      }),
+  },
+  {
+    name: "lease_release",
+    title: "Release a lease",
+    description:
+      "Ends a lease you hold, so another agent can take it at once. `lease_lost` means it was no longer yours.",
+    inputSchema: object(
+      {
+        name: LEASE_NAME,
+        token: LEASE_TOKEN,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["name", "token"],
+    ),
+    outputSchema: output({
+      name: { type: "string" },
+      released: { type: "boolean" },
+    }),
+    annotations: write(true, false),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: leasePath(args, "release"),
+        json: { token: args["token"] },
+      }),
+  },
+  {
+    name: "lease_get",
+    title: "Read a lease",
+    description:
+      "Whether a lease is held now, and by whom, with its token and expiry.",
+    inputSchema: object({ name: LEASE_NAME }, ["name"]),
+    outputSchema: output({
+      name: { type: "string" },
+      held: { type: "boolean" },
+      holder: { type: ["string", "null"] },
+      token: { type: ["integer", "null"] },
+      expiresAt: { type: ["integer", "null"] },
+    }),
+    annotations: READ,
+    build: (args) => ({ method: "GET", path: leasePath(args) }),
+  },
+  {
+    name: "queue_enqueue",
+    title: "Add work to a queue",
+    description: `Adds an item (\`value\`: any JSON, up to 64 KiB) at the queue's tail; items are claimed oldest first. Pass an \`idempotency_key\` to enqueue exactly once: a retry with it returns the same \`id\` and adds nothing. \`max_attempts\` (1 to ${MAX_ATTEMPTS_LIMIT}, default 5) is how many claims it gets before it is dead.`,
+    inputSchema: object(
+      {
+        queue: QUEUE_NAME,
+        value: { description: "The work item: any JSON value." },
+        delay_ms: DELAY,
+        max_attempts: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_ATTEMPTS_LIMIT,
+        },
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["queue", "value"],
+    ),
+    outputSchema: output({
+      queue: { type: "string" },
+      id: { type: "integer" },
+    }),
+    annotations: write(false, false),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: queuePath(args, "items"),
+        json: {
+          value: args["value"],
+          delayMs: args["delay_ms"],
+          maxAttempts: args["max_attempts"],
+        },
+      }),
+  },
+  {
+    name: "queue_claim",
+    title: "Claim work from a queue",
+    description: `Claims up to \`max\` (1 to ${MAX_CLAIM_ITEMS}) visible items, oldest first; an empty \`items\` means none is ready. Each comes with a \`claimToken\` and stays invisible to other workers for \`visibility_timeout_ms\` (default 30000). Do the work, then queue_ack it; queue_extend if it takes longer; queue_release to give it back. An unacked item is delivered again after the timeout, so work must be safe to do twice.`,
+    inputSchema: object(
+      {
+        queue: QUEUE_NAME,
+        max: { type: "integer", minimum: 1, maximum: MAX_CLAIM_ITEMS },
+        visibility_timeout_ms: VISIBILITY,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["queue"],
+    ),
+    outputSchema: output({
+      queue: { type: "string" },
+      items: { type: "array" },
+    }),
+    annotations: write(false, false),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: queuePath(args, "claim"),
+        json: {
+          max: args["max"],
+          visibilityTimeoutMs: args["visibility_timeout_ms"],
+        },
+      }),
+  },
+  {
+    name: "queue_ack",
+    title: "Finish a claimed item",
+    description:
+      "Acknowledges an item you finished: it is deleted. `claim_lost` means your claim lapsed and the item may be with another worker; do not ack it again.",
+    inputSchema: object(
+      {
+        queue: QUEUE_NAME,
+        id: ITEM_ID,
+        claim_token: CLAIM_TOKEN,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["queue", "id", "claim_token"],
+    ),
+    outputSchema: output({
+      queue: { type: "string" },
+      id: { type: "integer" },
+      acked: { type: "boolean" },
+    }),
+    annotations: write(true, false),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: queuePath(args, "items", String(args["id"]), "ack"),
+        json: { claimToken: args["claim_token"] },
+      }),
+  },
+  {
+    name: "queue_release",
+    title: "Give a claimed item back",
+    description:
+      "Gives back an item you cannot finish: visible again after `delay_ms`, or dead if it has had its attempts (`dead: true`).",
+    inputSchema: object(
+      {
+        queue: QUEUE_NAME,
+        id: ITEM_ID,
+        claim_token: CLAIM_TOKEN,
+        delay_ms: DELAY,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["queue", "id", "claim_token"],
+    ),
+    outputSchema: output({
+      queue: { type: "string" },
+      id: { type: "integer" },
+      dead: { type: "boolean" },
+      visibleAt: { type: ["integer", "null"] },
+    }),
+    annotations: write(false, false),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: queuePath(args, "items", String(args["id"]), "release"),
+        json: { claimToken: args["claim_token"], delayMs: args["delay_ms"] },
+      }),
+  },
+  {
+    name: "queue_extend",
+    title: "Keep a claimed item longer",
+    description:
+      "Moves your claim's timeout to `visibility_timeout_ms` from now, for work that takes longer than claimed. Call it before `claimExpiresAt`.",
+    inputSchema: object(
+      {
+        queue: QUEUE_NAME,
+        id: ITEM_ID,
+        claim_token: CLAIM_TOKEN,
+        visibility_timeout_ms: VISIBILITY,
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["queue", "id", "claim_token", "visibility_timeout_ms"],
+    ),
+    outputSchema: output({
+      queue: { type: "string" },
+      id: { type: "integer" },
+      claimExpiresAt: { type: "integer" },
+    }),
+    annotations: write(false, true),
+    build: (args) =>
+      keyedCall(args, {
+        method: "POST",
+        path: queuePath(args, "items", String(args["id"]), "extend"),
+        json: {
+          claimToken: args["claim_token"],
+          visibilityTimeoutMs: args["visibility_timeout_ms"],
+        },
+      }),
+  },
+  {
+    name: "queue_stats",
+    title: "Count a queue's items",
+    description:
+      "How many items are ready, delayed, claimed and dead, and when the oldest ready one was enqueued.",
+    inputSchema: object({ queue: QUEUE_NAME }, ["queue"]),
+    outputSchema: output({
+      queue: { type: "string" },
+      ready: { type: "integer" },
+      delayed: { type: "integer" },
+      claimed: { type: "integer" },
+      dead: { type: "integer" },
+      total: { type: "integer" },
+    }),
+    annotations: READ,
+    build: (args) => ({ method: "GET", path: queuePath(args) }),
+  },
+  {
+    name: "queue_dead",
+    title: "List a queue's dead items",
+    description: `Lists items that used up their attempts, oldest first, at most \`limit\` (up to ${MAX_DEAD_PAGE}); while \`next\` is not null, call again with \`after: next\`.`,
+    inputSchema: object(
+      {
+        queue: QUEUE_NAME,
+        after: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: MAX_DEAD_PAGE },
+      },
+      ["queue"],
+    ),
+    outputSchema: output({
+      queue: { type: "string" },
+      items: { type: "array" },
+      next: { type: ["integer", "null"] },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: queuePath(args, "dead"),
+      query: { after: opt(args, "after"), limit: opt(args, "limit") },
     }),
   },
   {

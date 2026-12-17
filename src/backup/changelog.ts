@@ -147,6 +147,27 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
     columns: ["account_id", "transfer_id", "slot", "attempt", "expires_at"],
     primaryKey: ["account_id", "transfer_id"],
   },
+  {
+    name: "leases",
+    columns: ["name", "slot", "holder", "token", "expires_at", "acquired_at"],
+    primaryKey: ["name"],
+  },
+  {
+    name: "queue_items",
+    columns: [
+      "queue",
+      "id",
+      "slot",
+      "value",
+      "attempts",
+      "max_attempts",
+      "visible_at",
+      "claim_token",
+      "dead",
+      "enqueued_at",
+    ],
+    primaryKey: ["queue", "id"],
+  },
 ];
 
 /** Logged tables created after shard migration 5, by later migrations. */
@@ -154,6 +175,8 @@ const TABLES_AFTER_MIGRATION_5: ReadonlySet<string> = new Set([
   "kv_parts",
   "kv_locks",
   "lost_legs",
+  "leases",
+  "queue_items",
 ]);
 
 /**

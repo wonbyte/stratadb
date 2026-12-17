@@ -10,6 +10,36 @@ changes.
 
 ### Unreleased
 
+- Leases with fencing tokens, for agents (or any clients) that must not
+  act at once: `GET /leases/<name>`, `POST /leases/<name>/acquire`,
+  `/renew` and `/release` (MCP `lease_acquire`, `lease_renew`,
+  `lease_release`, `lease_get`). Each grant gets a token from the slot's
+  commit sequence, so tokens only grow, through expiries, slot moves,
+  restores and promotions (a promotion also ends the leases of the slots
+  it takes over). A key-value `PUT` or `DELETE`, or a commit of one slot,
+  sent with `X-Stratadb-Fence: <name>=<token>` (MCP `fence`) is applied
+  only while that token holds the lease, checked in the write's
+  transaction; otherwise `409 lease_lost`. New error codes `lease_held`
+  and `lease_lost`; `keys_not_colocated` also answers a fence whose lease
+  is in another slot than the write.
+- Work queues: `POST /queues/<name>/items` (enqueue, with a delay, a
+  number of attempts and an `Idempotency-Key` for exactly-once),
+  `/claim` (visibility timeout, up to 32 items, oldest first by
+  sequence), `/items/<id>/ack`, `/release` and `/extend` with the claim's
+  token, `GET /queues/<name>` (counts), and dead items after the last
+  attempt (`GET .../dead`, `POST .../dead/<id>/requeue`,
+  `DELETE .../dead/<id>`); MCP `queue_enqueue`, `queue_claim`,
+  `queue_ack`, `queue_release`, `queue_extend`, `queue_stats`,
+  `queue_dead`. An ack after the claim lapsed answers `409 claim_lost`; a
+  full queue (10,000 items) `409 queue_full`. Queues live in their name's
+  slot: they move, back up and restore with it.
+- Shard migration 30 adds the `leases` and `queue_items` tables (logged
+  for backups, tracked for slot moves). Older code ignores them: after a
+  rollback the routes are gone, and a slot it moves leaves its leases and
+  queue items behind (unserved) on the source.
+- `specs/lease.spock` and `specs/queue.spock` model leases and queue
+  delivery; THREAT-MODEL.md has I27 and I28.
+
 - semguard's `no-await-in-transactionSync` saw only promise-returning
   methods declared in the file of the transaction: since the Shard and the
   Directory became class chains, `void this.scheduleAlarm()` in a
@@ -1314,6 +1344,12 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `strata.leases` (`acquire`, `renew`, `release`, `get`) and
+  `strata.queues` (`enqueue`, `claim`, `ack`, `release`, `extend`,
+  `stats`, `dead`, `requeue`, `deleteDead`), and a `fence` option on
+  `kv.put`, `kv.delete` and `transactions.commit`. `StrataErrorCode` has
+  `lease_held`, `lease_lost`, `claim_lost` and `queue_full`.
 
 - `StrataError` has `retryable` and `hint`, the server's guidance for its
   code, or `null` from a server that sends none. A 429 or 503 marked

@@ -1,0 +1,329 @@
+// Leases with fencing tokens (src/kv/leases.ts acquireLease, renewLease,
+// releaseLease, requireFence; the token from src/kv/keyed.ts nextSeq; a
+// promotion's adoptSlots and endLeases in src/shard/promotion.ts).
+//
+// Agents take a lease for a time; each grant gets a fencing token, the
+// slot's next commit sequence (the counter key versions come from), so
+// it only grows. A lease expires unless renewed; an expired lease's row
+// stays until a sweep deletes it, and a release deletes it at once. A
+// holder that may have lost its lease (it paused past the expiry, a
+// renewal was lost) fences its writes: the shard applies a fenced write
+// only if, in the write's own transaction, the lease is held now and with
+// exactly that token. The slot can also be restored from a backup and the
+// restored copy promoted in place of its shard: the copy's counter then
+// jumps past the source's (I20), and its leases are ended, since the
+// restored rows name grants the source has since replaced.
+//
+// What must hold:
+// - a token is never issued twice, through expiries, sweeps, releases and
+//   a promotion;
+// - a fenced write is applied only while its token holds the lease,
+//   unexpired;
+// - no write, renewal or release by a token older than the newest issued
+//   is accepted.
+//
+// Abstracted away: the lease name (one lease; leases are independent, the
+// counter they share is the slot's), idempotency keys and replays (a
+// replay answers what was done and changes nothing), other writes of the
+// slot (they only make the counter skip values), slot moves (the counter
+// and the rows move with the slot, as slot-moves.spock checks for rows),
+// several promotions, and wall clocks (one clock, in ticks of the time to
+// live).
+
+type Agent =
+    | A
+    | B
+
+const MAX_T: Int;
+const MAX_SEQ: Int;
+const TTL: Int;
+// The code as it is: the token from the slot's counter (else from the
+// lease's own row, which a sweep or a release deletes), a fence checks the
+// expiry, a promotion jumps the counter past the source's and ends the
+// leases.
+const TOKEN_FROM_SEQ: Bool;
+const FENCE_CHECKS_EXPIRY: Bool;
+const PROMOTION_JUMPS: Bool;
+const PROMOTION_ENDS_LEASES: Bool;
+
+struct Lease {
+    holder: Agent,
+    token: Int,
+    expires: Int,
+}
+
+// What a backup holds of the slot at its point.
+struct Snapshot {
+    seq: Int,
+    row: Option<Lease>,
+}
+
+struct State {
+    now: 0..=MAX_T,
+    // The slot's commit sequence, and the lease's row.
+    seq: 0..=MAX_SEQ,
+    row: Option<Lease>,
+    // The token each agent last got, which it fences its writes with.
+    known: Map<Agent, Option<Int>>,
+    // Ghosts: the newest token ever issued, and what went wrong.
+    newest: Int,
+    reissued: Bool,
+    outside_lease: Bool,
+    stale_accepted: Bool,
+    snapshot: Option<Snapshot>,
+    promoted: Bool,
+}
+
+fn later(a: Int, b: Int) -> Int {
+    if a < b { b } else { a }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            seq: 0,
+            row: None,
+            known: {a -> None for a: Agent},
+            newest: 0,
+            reissued: false,
+            outside_lease: false,
+            stale_accepted: false,
+            snapshot: None,
+            promoted: false,
+        }
+    }
+
+    fn held(self) -> Bool {
+        match self.row {
+            None => false,
+            Some(l) => l.expires > self.now,
+        }
+    }
+
+    // Whether `token` names the lease's row (expired or not).
+    fn names(self, token: Int) -> Bool {
+        match self.row {
+            None => false,
+            Some(l) => l.token == token,
+        }
+    }
+
+    action tick(self) -> State {
+        require self.now < MAX_T;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // acquireLease: a free or expired lease, with a new token.
+    action acquire(self, a: Agent) -> State {
+        require !self.held();
+        require self.seq < MAX_SEQ;
+        let issued = if TOKEN_FROM_SEQ {
+            self.seq + 1
+        } else {
+            match self.row {
+                None => 1,
+                Some(l) => l.token + 1,
+            }
+        };
+        Self {
+            ..self,
+            seq: self.seq + 1,
+            row: Some(Lease { holder: a, token: issued, expires: self.now + TTL }),
+            known: self.known.update(a, Some(issued)),
+            newest: later(self.newest, issued),
+            reissued: self.reissued || issued <= self.newest,
+        }
+    }
+
+    // renewLease: only while the token holds the lease, unexpired.
+    action renew(self, a: Agent) -> State {
+        match self.known[a] {
+            None => {
+                require false;
+                self
+            },
+            Some(t) => {
+                if self.names(t) && self.held() {
+                    Self {
+                        ..self,
+                        row: Some(Lease { holder: a, token: t, expires: self.now + TTL }),
+                        stale_accepted: self.stale_accepted || t < self.newest,
+                    }
+                } else {
+                    // lease_lost: the agent stops using the token.
+                    Self {
+                        ..self,
+                        known: self.known.update(a, None),
+                    }
+                }
+            },
+        }
+    }
+
+    // releaseLease: the token must name the row, expired or not.
+    action release(self, a: Agent) -> State {
+        match self.known[a] {
+            None => {
+                require false;
+                self
+            },
+            Some(t) => {
+                if self.names(t) {
+                    Self {
+                        ..self,
+                        row: None,
+                        known: self.known.update(a, None),
+                        stale_accepted: self.stale_accepted || t < self.newest,
+                    }
+                } else {
+                    Self {
+                        ..self,
+                        known: self.known.update(a, None),
+                    }
+                }
+            },
+        }
+    }
+
+    // A fenced write (requireFence, in the write's transaction).
+    action write(self, a: Agent) -> State {
+        match self.known[a] {
+            None => {
+                require false;
+                self
+            },
+            Some(t) => {
+                let accepted = self.names(t) && (self.held() || !FENCE_CHECKS_EXPIRY);
+                if accepted {
+                    Self {
+                        ..self,
+                        outside_lease: self.outside_lease || !self.held(),
+                        stale_accepted: self.stale_accepted || t < self.newest,
+                    }
+                } else {
+                    Self {
+                        ..self,
+                        known: self.known.update(a, None),
+                    }
+                }
+            },
+        }
+    }
+
+    // sweepLeases: an expired lease's row is deleted.
+    action sweep(self) -> State {
+        require self.row != None && !self.held();
+        Self {
+            ..self,
+            row: None,
+        }
+    }
+
+    // A backup's point: what a restore brings back.
+    action backup(self) -> State {
+        require self.snapshot == None;
+        Self {
+            ..self,
+            snapshot: Some(Snapshot { seq: self.seq, row: self.row }),
+        }
+    }
+
+    // The restored copy takes the slot over (adoptSlots, then endLeases).
+    action promote(self) -> State {
+        require !self.promoted;
+        match self.snapshot {
+            None => {
+                require false;
+                self
+            },
+            Some(s) => Self {
+                ..self,
+                seq: if PROMOTION_JUMPS { later(s.seq, self.seq) } else { s.seq },
+                row: if PROMOTION_ENDS_LEASES { None } else { s.row },
+                promoted: true,
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.sweep(),
+            self.backup(),
+            self.promote(),
+            any a: Agent { self.acquire(a), self.renew(a), self.release(a), self.write(a), },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn tokens_never_reissued(self) -> Bool {
+        !self.reissued
+    }
+
+    fn fenced_writes_inside_lease(self) -> Bool {
+        !self.outside_lease
+    }
+
+    fn no_stale_token_accepted(self) -> Bool {
+        !self.stale_accepted
+    }
+}
+
+model fixed {
+    const MAX_T = 4;
+    const MAX_SEQ = 5;
+    const TTL = 1;
+    const TOKEN_FROM_SEQ = true;
+    const FENCE_CHECKS_EXPIRY = true;
+    const PROMOTION_JUMPS = true;
+    const PROMOTION_ENDS_LEASES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::tokens_never_reissued,
+        State::fenced_writes_inside_lease,
+        State::no_stale_token_accepted,
+    ];
+    deadlock = false;
+}
+
+// A token counted per lease, from its row: a release, or the sweep of an
+// expired lease, deletes the row, and the next grant starts again at 1,
+// so a holder paused across it passes the fence with the new grant's
+// token.
+model token_reset_after_expiry {
+    ..fixed;
+    const TOKEN_FROM_SEQ = false;
+    expect = invariant(State::tokens_never_reissued);
+}
+
+// A fence that checks the token but not the expiry: a holder paused past
+// its lease's expiry still writes, while another agent may already
+// believe it free.
+model unfenced_write_after_expiry {
+    ..fixed;
+    const FENCE_CHECKS_EXPIRY = false;
+    expect = invariant(State::fenced_writes_inside_lease);
+}
+
+// A promotion that keeps the restored counter: the copy hands out again
+// the tokens the source issued after the backup's point.
+model promotion_reuses_tokens {
+    ..fixed;
+    const PROMOTION_JUMPS = false;
+    expect = invariant(State::tokens_never_reissued);
+}
+
+// A promotion that keeps the restored leases: the backup's grant holds
+// the lease again, and its holder's token, which the source had replaced,
+// passes the fence.
+model promotion_keeps_leases {
+    ..fixed;
+    const PROMOTION_ENDS_LEASES = false;
+    expect = invariant(State::no_stale_token_accepted);
+}

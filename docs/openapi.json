@@ -4,7 +4,7 @@
     "title": "stratadb",
     "version": "1",
     "summary": "Key-value storage, ACID transactions and a money-safe double-entry ledger on Cloudflare.",
-    "description": "The data routes of a stratadb deployment: key-value, batch reads, transactions, the ledger, `GET /whoami` and the MCP endpoint. docs/api.md is the reference this document follows, and has every rule in full; a test (test/repo/openapi.test.ts) keeps the two in step.\n\nThe operator routes below `/admin` are deliberately left out: they take only the admin token, which no data token can stand in for, and no application or agent should hold it. docs/api.md, \"Operations\", lists them.\n\nConventions:\n\n- Every route except `GET /health` needs `Authorization: Bearer <token>`: `API_TOKEN`, a per-client token (`sdb_<name>_<secret>`) or a Workers OIDC token. The admin token is refused (401) on every route here.\n- Every `GET` also answers `HEAD`, with the same status and headers and no body.\n- Every response carries `x-request-id` and `traceparent`; an incoming W3C `traceparent` is continued.\n- Every error answers the `Error` schema. Branch on `error`; act on `retryable` and `hint`. A 429 or 503 carries `Retry-After`.\n- A write whose outcome is unknown (any 5xx but `read_only`, `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`) must be retried with the same `Idempotency-Key`, never a new one.\n- Keys are 1 to 512 bytes of UTF-8 and may contain slashes. Put the whole key in the path as one percent-encoded segment (`encodeURIComponent(key)`, so `/` becomes `%2F`), as the TypeScript client does.\n- Calls over a service binding may name themselves in `x-stratadb-caller` (their rate limit budget); stratadb is never to be called from a browser and sends no CORS headers.",
+    "description": "The data routes of a stratadb deployment: key-value, batch reads, transactions, the ledger, leases and work queues, `GET /whoami` and the MCP endpoint. docs/api.md is the reference this document follows, and has every rule in full; a test (test/repo/openapi.test.ts) keeps the two in step.\n\nThe operator routes below `/admin` are deliberately left out: they take only the admin token, which no data token can stand in for, and no application or agent should hold it. docs/api.md, \"Operations\", lists them.\n\nConventions:\n\n- Every route except `GET /health` needs `Authorization: Bearer <token>`: `API_TOKEN`, a per-client token (`sdb_<name>_<secret>`) or a Workers OIDC token. The admin token is refused (401) on every route here.\n- Every `GET` also answers `HEAD`, with the same status and headers and no body.\n- Every response carries `x-request-id` and `traceparent`; an incoming W3C `traceparent` is continued.\n- Every error answers the `Error` schema. Branch on `error`; act on `retryable` and `hint`. A 429 or 503 carries `Retry-After`.\n- A write whose outcome is unknown (any 5xx but `read_only`, `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`) must be retried with the same `Idempotency-Key`, never a new one.\n- Keys are 1 to 512 bytes of UTF-8 and may contain slashes. Put the whole key in the path as one percent-encoded segment (`encodeURIComponent(key)`, so `/` becomes `%2F`), as the TypeScript client does.\n- Calls over a service binding may name themselves in `x-stratadb-caller` (their rate limit budget); stratadb is never to be called from a browser and sends no CORS headers.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -46,6 +46,14 @@
     {
       "name": "ledger",
       "description": "Accounts, entries and transfers"
+    },
+    {
+      "name": "leases",
+      "description": "Locks with fencing tokens, for agents that must not work on one thing at once"
+    },
+    {
+      "name": "queues",
+      "description": "Work queues: enqueue, claim, ack, with dead items"
     },
     {
       "name": "mcp",
@@ -304,6 +312,9 @@
               "minimum": 1,
               "maximum": 315360000
             }
+          },
+          {
+            "$ref": "#/components/parameters/Fence"
           }
         ],
         "requestBody": {
@@ -380,6 +391,9 @@
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
           "429": {
             "$ref": "#/components/responses/RateLimited"
           },
@@ -405,6 +419,9 @@
           },
           {
             "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/Fence"
           }
         ],
         "responses": {
@@ -430,6 +447,9 @@
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
@@ -780,6 +800,9 @@
             "schema": {
               "$ref": "#/components/schemas/Id"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Fence"
           }
         ],
         "requestBody": {
@@ -1162,6 +1185,1034 @@
         }
       }
     },
+    "/leases/{name}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LeaseName"
+        }
+      ],
+      "get": {
+        "tags": ["leases"],
+        "operationId": "leaseGet",
+        "summary": "Read a lease",
+        "description": "Whether it is held now, by whom, with which token, until when.",
+        "responses": {
+          "200": {
+            "description": "The lease",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Lease"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/leases/{name}/acquire": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LeaseName"
+        }
+      ],
+      "post": {
+        "tags": ["leases"],
+        "operationId": "leaseAcquire",
+        "summary": "Acquire a lease, with a new fencing token",
+        "description": "Succeeds when the lease is free or expired; 409 `lease_held` while another grant holds it. The token is the lease's slot's next commit sequence: it only grows and never repeats, across expiry, slot moves, restores and promotions. A retry under the same `Idempotency-Key` answers the same grant while it still holds the lease.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["holder", "ttlMs"],
+                "properties": {
+                  "holder": {
+                    "$ref": "#/components/schemas/Id"
+                  },
+                  "ttlMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 3600000,
+                    "description": "Milliseconds until the lease expires unless renewed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Acquired, or a replay (`Idempotent-Replayed: true`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaseGrant"
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/leases/{name}/renew": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LeaseName"
+        }
+      ],
+      "post": {
+        "tags": ["leases"],
+        "operationId": "leaseRenew",
+        "summary": "Move a held lease's expiry",
+        "description": "409 `lease_lost` unless the token holds the lease now (unexpired).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["token", "ttlMs"],
+                "properties": {
+                  "token": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The fencing token acquire returned"
+                  },
+                  "ttlMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 3600000,
+                    "description": "Milliseconds until the lease expires unless renewed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Renewed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaseGrant"
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/leases/{name}/release": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LeaseName"
+        }
+      ],
+      "post": {
+        "tags": ["leases"],
+        "operationId": "leaseRelease",
+        "summary": "End a held lease",
+        "description": "409 `lease_lost` unless the token holds it (an expired lease still named by its token is released all the same).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["token"],
+                "properties": {
+                  "token": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The fencing token acquire returned"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Released",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["name", "released"],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "released": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        }
+      ],
+      "get": {
+        "tags": ["queues"],
+        "operationId": "queueStats",
+        "summary": "Count a queue's items",
+        "responses": {
+          "200": {
+            "description": "The counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStats"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/items": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        }
+      ],
+      "post": {
+        "tags": ["queues"],
+        "operationId": "queueEnqueue",
+        "summary": "Add an item at the queue's tail",
+        "description": "At most once per `Idempotency-Key`: a retry answers the same id (200, `Idempotent-Replayed: true`) and adds nothing, even after the item was acked. 409 `queue_full` at 10,000 items.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["value"],
+                "properties": {
+                  "value": {
+                    "description": "Any JSON value, up to 65,536 bytes as JSON"
+                  },
+                  "delayMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400000,
+                    "description": "Milliseconds before the item is visible"
+                  },
+                  "maxAttempts": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 5
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A replay of an earlier enqueue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "201": {
+            "description": "Enqueued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["queue", "id"],
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/claim": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        }
+      ],
+      "post": {
+        "tags": ["queues"],
+        "operationId": "queueClaim",
+        "summary": "Claim visible items, oldest first",
+        "description": "Each claimed item gets this claim's token and one more attempt, and is invisible to other claims until its timeout; then it is delivered again, or, at its `maxAttempts`, dead. A retry under the same `Idempotency-Key` answers the items still claimed with that token and claims nothing more.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "max": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "default": 1
+                  },
+                  "visibilityTimeoutMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 43200000,
+                    "description": "Milliseconds the items stay invisible to other claims",
+                    "default": 30000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The items claimed; none when nothing is visible",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["queue", "items"],
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ClaimedItem"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/items/{id}/ack": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        },
+        {
+          "$ref": "#/components/parameters/ItemId"
+        }
+      ],
+      "post": {
+        "tags": ["queues"],
+        "operationId": "queueAck",
+        "summary": "Finish a claimed item: delete it",
+        "description": "409 `claim_lost` unless the item is claimed with the token now, its timeout not passed: a late ack after the item was claimed again is refused.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["claimToken"],
+                "properties": {
+                  "claimToken": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The claimToken the claim returned"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done, or a replay",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "integer"
+                    },
+                    "acked": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/items/{id}/release": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        },
+        {
+          "$ref": "#/components/parameters/ItemId"
+        }
+      ],
+      "post": {
+        "tags": ["queues"],
+        "operationId": "queueRelease",
+        "summary": "Give a claimed item back",
+        "description": "Visible again after `delayMs`, or dead when it has had its attempts. 409 `claim_lost` unless claimed with the token now.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["claimToken"],
+                "properties": {
+                  "claimToken": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The claimToken the claim returned"
+                  },
+                  "delayMs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400000,
+                    "description": "Milliseconds before the item is visible"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done, or a replay",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "integer"
+                    },
+                    "dead": {
+                      "type": "boolean"
+                    },
+                    "visibleAt": {
+                      "type": ["integer", "null"]
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/items/{id}/extend": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        },
+        {
+          "$ref": "#/components/parameters/ItemId"
+        }
+      ],
+      "post": {
+        "tags": ["queues"],
+        "operationId": "queueExtend",
+        "summary": "Move a claim's timeout",
+        "description": "409 `claim_lost` unless claimed with the token now.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["claimToken", "visibilityTimeoutMs"],
+                "properties": {
+                  "claimToken": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The claimToken the claim returned"
+                  },
+                  "visibilityTimeoutMs": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 43200000,
+                    "description": "Milliseconds the items stay invisible to other claims"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Done, or a replay",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "integer"
+                    },
+                    "claimExpiresAt": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            },
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/dead": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        }
+      ],
+      "get": {
+        "tags": ["queues"],
+        "operationId": "queueDead",
+        "summary": "List dead items, oldest first",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `next` of the previous page",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["queue", "items", "next"],
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DeadItem"
+                      }
+                    },
+                    "next": {
+                      "type": ["integer", "null"]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/dead/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        },
+        {
+          "$ref": "#/components/parameters/ItemId"
+        }
+      ],
+      "delete": {
+        "tags": ["queues"],
+        "operationId": "queueDeleteDead",
+        "summary": "Delete a dead item",
+        "description": "`deleted: false` for an item that is missing or not dead (which is left alone).",
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "integer"
+                    },
+                    "deleted": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{queue}/dead/{id}/requeue": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/QueueName"
+        },
+        {
+          "$ref": "#/components/parameters/ItemId"
+        }
+      ],
+      "post": {
+        "tags": ["queues"],
+        "operationId": "queueRequeueDead",
+        "summary": "Make a dead item visible again, with no attempts",
+        "description": "`requeued: false` for an item that is not dead; 404 when the queue has no such item.",
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queue": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "integer"
+                    },
+                    "requeued": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/mcp": {
       "post": {
         "tags": ["mcp"],
@@ -1294,6 +2345,43 @@
         "description": "`*`: create the key, never overwrite it; 412 if it exists.",
         "schema": {
           "const": "*"
+        }
+      },
+      "LeaseName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "The lease's name: a key (the same rules, scope and slot). Give it the hash tag of the keys it guards, so fenced writes to them are atomic. Encode it as one path segment.",
+        "schema": {
+          "$ref": "#/components/schemas/KeyString"
+        }
+      },
+      "QueueName": {
+        "name": "queue",
+        "in": "path",
+        "required": true,
+        "description": "The queue's name: a key (the same rules, scope and slot). A queue lives on one shard. Encode it as one path segment.",
+        "schema": {
+          "$ref": "#/components/schemas/KeyString"
+        }
+      },
+      "ItemId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "The item's id, from the enqueue or the claim.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "Fence": {
+        "name": "X-Stratadb-Fence",
+        "in": "header",
+        "description": "`<lease name, percent-encoded>=<fencing token>`: apply the write only while that lease is held with that token, checked atomically with the write (409 `lease_lost` otherwise). The lease shares the written keys' slot (their hash tag), or the write is refused with 422 `keys_not_colocated`. A retry of an applied write under its `Idempotency-Key` replays, even after the lease ended.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[^=\\s]+=[1-9][0-9]{0,15}$"
         }
       }
     },
@@ -1515,6 +2603,10 @@
               "restore_target_not_empty",
               "client_exists",
               "promotion_refused",
+              "lease_held",
+              "lease_lost",
+              "claim_lost",
+              "queue_full",
               "overloaded",
               "unavailable",
               "misconfigured",
@@ -2000,6 +3092,139 @@
                 "type": "string"
               }
             }
+          }
+        }
+      },
+      "Lease": {
+        "type": "object",
+        "required": ["name", "held", "holder", "token", "expiresAt"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "held": {
+            "type": "boolean"
+          },
+          "holder": {
+            "type": ["string", "null"]
+          },
+          "token": {
+            "type": ["integer", "null"]
+          },
+          "expiresAt": {
+            "type": ["integer", "null"],
+            "description": "Milliseconds since the epoch"
+          }
+        }
+      },
+      "LeaseGrant": {
+        "type": "object",
+        "required": ["name", "holder", "token", "expiresAt"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "holder": {
+            "type": "string"
+          },
+          "token": {
+            "type": "integer",
+            "description": "The fencing token: larger than every token the lease had before, never reused"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "description": "Milliseconds since the epoch"
+          }
+        }
+      },
+      "ClaimedItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "value",
+          "attempts",
+          "maxAttempts",
+          "claimToken",
+          "claimExpiresAt",
+          "enqueuedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "value": {
+            "description": "The JSON value enqueued"
+          },
+          "attempts": {
+            "type": "integer",
+            "description": "Claims so far, this one included"
+          },
+          "maxAttempts": {
+            "type": "integer"
+          },
+          "claimToken": {
+            "type": "integer"
+          },
+          "claimExpiresAt": {
+            "type": "integer"
+          },
+          "enqueuedAt": {
+            "type": "integer"
+          }
+        }
+      },
+      "DeadItem": {
+        "type": "object",
+        "required": ["id", "value", "attempts", "maxAttempts", "enqueuedAt"],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "value": {},
+          "attempts": {
+            "type": "integer"
+          },
+          "maxAttempts": {
+            "type": "integer"
+          },
+          "enqueuedAt": {
+            "type": "integer"
+          }
+        }
+      },
+      "QueueStats": {
+        "type": "object",
+        "required": [
+          "queue",
+          "ready",
+          "delayed",
+          "claimed",
+          "dead",
+          "total",
+          "oldestReadyEnqueuedAt"
+        ],
+        "properties": {
+          "queue": {
+            "type": "string"
+          },
+          "ready": {
+            "type": "integer"
+          },
+          "delayed": {
+            "type": "integer"
+          },
+          "claimed": {
+            "type": "integer"
+          },
+          "dead": {
+            "type": "integer"
+          },
+          "total": {
+            "type": "integer",
+            "maximum": 10000
+          },
+          "oldestReadyEnqueuedAt": {
+            "type": ["integer", "null"]
           }
         }
       }
