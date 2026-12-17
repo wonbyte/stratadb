@@ -44,10 +44,8 @@
  */
 
 import { findUnpairedTransfers } from "./audit";
-import {
-  type DirectoryStatus,
-  type PromotionReport,
-} from "../directory/directory";
+import type { PromotionReport } from "../directory/promotions";
+import type { DirectoryStatus } from "../directory/store";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import type { Hold, TransferLeg } from "../ledger/holds";
 import type { KvPartRef, PreparedPart } from "../kv/txn";

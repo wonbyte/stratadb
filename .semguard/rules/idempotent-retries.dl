@@ -3,7 +3,7 @@
 % `withRetry` (src/core/retry.ts) calls its operation again after a transient
 % failure, and so do the helpers built on it: `callOwner` and
 % `callSharedOwner` (src/cluster/router.ts) and the Directory's `callShard`
-% (src/directory/directory.ts). An attempt whose outcome is unknown may have been
+% (src/directory/store.ts). An attempt whose outcome is unknown may have been
 % applied, so a method called through them must be safe to run twice: a
 % read, or a write keyed by an idempotency key, a transfer or move id, or
 % a fence (THREAT-MODEL.md, W4, I13). Every method called on a stub inside

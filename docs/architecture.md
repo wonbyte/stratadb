@@ -693,7 +693,10 @@ The Durable Objects and what runs inside them:
 | `src/backup/export.ts`            | The opt-in export of the change log to a Pipelines stream      |
 | `src/coordinator/coordinator.ts`  | Coordinator Durable Object: two-phase commit of transfers      |
 | `src/coordinator/kv-commits.ts`   | Two-phase commit of multi-slot key-value transactions          |
-| `src/directory/directory.ts`      | Directory Durable Object: map authority, slot moves, promotion |
+| `src/directory/directory.ts`      | Directory Durable Object: the alarm, the orphan sweep          |
+| `src/directory/store.ts`          | Directory base class: tables, the map, KV publish, shard calls |
+| `src/directory/moves.ts`          | Directory: rebalancing and the slot-move state machine         |
+| `src/directory/promotions.ts`     | Directory: putting restored copies into service                |
 | `src/directory/orphan-sweep.ts`   | Trashing R2 objects no version references                      |
 | `src/operator/cluster-restore.ts` | Cluster-wide consistent restore and its promotion              |
 | `src/operator/restore-keys.ts`    | Copying single keys back from a restored copy                  |

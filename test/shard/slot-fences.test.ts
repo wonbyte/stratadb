@@ -10,12 +10,9 @@
 
 import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import {
-  ABORT_TARGET_MAX_FAILURES,
-  type Directory,
-  type Move,
-  type MoveState,
-} from "../../src/directory/directory";
+import type { Directory } from "../../src/directory/directory";
+import { ABORT_TARGET_MAX_FAILURES } from "../../src/directory/moves";
+import type { Move, MoveState } from "../../src/directory/store";
 import { unwrap } from "../../src/core/errors";
 import { slotOf } from "../../src/slots/partition";
 import { INITIAL_SHARD_COUNT, ownerOfSlot } from "../../src/cluster/shard-map";

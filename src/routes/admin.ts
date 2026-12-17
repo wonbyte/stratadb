@@ -35,11 +35,8 @@ import {
   promoteRestoredCluster,
   restoreCluster,
 } from "../operator/cluster-restore";
-import {
-  type AbortReport,
-  type Directory,
-  type RebalancePlan,
-} from "../directory/directory";
+import type { Directory } from "../directory/directory";
+import type { AbortReport, RebalancePlan } from "../directory/moves";
 import { unwrap, type Result } from "../core/errors";
 import {
   dispatch,

@@ -9,10 +9,6 @@
       "count": 4
     },
     {
-      "rule": "structure/long-files",
-      "bindings": {}
-    },
-    {
       "rule": "structure/utils-dumping-ground",
       "bindings": {
         "Name": "helpers.ts"
@@ -62,28 +58,28 @@
     {
       "rule": "typescript/nested-closures",
       "bindings": {
-        "F": "src/directory/directory.ts#Directory.abortMoves~f0~f0~f0",
-        "G": "src/directory/directory.ts#Directory.abortMoves~f0~f0",
-        "H": "src/directory/directory.ts#Directory.abortMoves~f0",
-        "I": "src/directory/directory.ts#Directory.abortMoves"
+        "F": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0~f0~f0",
+        "G": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0~f0",
+        "H": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0",
+        "I": "src/directory/moves.ts#DirectoryMoves.abortMoves"
       }
     },
     {
       "rule": "typescript/nested-closures",
       "bindings": {
-        "F": "src/directory/directory.ts#Directory.abortMoves~f0~f0~f1",
-        "G": "src/directory/directory.ts#Directory.abortMoves~f0~f0",
-        "H": "src/directory/directory.ts#Directory.abortMoves~f0",
-        "I": "src/directory/directory.ts#Directory.abortMoves"
+        "F": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0~f0~f1",
+        "G": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0~f0",
+        "H": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0",
+        "I": "src/directory/moves.ts#DirectoryMoves.abortMoves"
       }
     },
     {
       "rule": "typescript/nested-closures",
       "bindings": {
-        "F": "src/directory/directory.ts#Directory.abortMoves~f0~f0~f2",
-        "G": "src/directory/directory.ts#Directory.abortMoves~f0~f0",
-        "H": "src/directory/directory.ts#Directory.abortMoves~f0",
-        "I": "src/directory/directory.ts#Directory.abortMoves"
+        "F": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0~f0~f2",
+        "G": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0~f0",
+        "H": "src/directory/moves.ts#DirectoryMoves.abortMoves~f0",
+        "I": "src/directory/moves.ts#DirectoryMoves.abortMoves"
       }
     },
     {
@@ -180,43 +176,43 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/directory/directory.ts#Directory.readMap~e3",
-        "T": "src/directory/directory.ts#Directory.readMap~t1"
+        "E": "src/directory/store.ts#DirectoryStore.readMap~e3",
+        "T": "src/directory/store.ts#DirectoryStore.readMap~t1"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/directory/directory.ts#Directory.readPromotion~e13",
-        "T": "src/directory/directory.ts#Directory.readPromotion~t20"
+        "E": "src/directory/store.ts#DirectoryStore.readPromotion~e13",
+        "T": "src/directory/store.ts#DirectoryStore.readPromotion~t20"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/directory/directory.ts#Directory.readPromotion~e35",
-        "T": "src/directory/directory.ts#Directory.readPromotion~t22"
+        "E": "src/directory/store.ts#DirectoryStore.readPromotion~e35",
+        "T": "src/directory/store.ts#DirectoryStore.readPromotion~t22"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/directory/directory.ts#Directory.readPromotion~e50",
-        "T": "src/directory/directory.ts#Directory.readPromotion~t24"
+        "E": "src/directory/store.ts#DirectoryStore.readPromotion~e50",
+        "T": "src/directory/store.ts#DirectoryStore.readPromotion~t24"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/directory/directory.ts#Directory.readPromotion~e67",
-        "T": "src/directory/directory.ts#Directory.readPromotion~t26"
+        "E": "src/directory/store.ts#DirectoryStore.readPromotion~e67",
+        "T": "src/directory/store.ts#DirectoryStore.readPromotion~t26"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/directory/directory.ts#toMove~e19",
-        "T": "src/directory/directory.ts#toMove~t2"
+        "E": "src/directory/store.ts#toMove~e19",
+        "T": "src/directory/store.ts#toMove~t2"
       }
     },
     {
@@ -1561,7 +1557,7 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 2574
+        "N": 2576
       }
     },
     {
@@ -1645,13 +1641,13 @@
     {
       "rule": "typescript/sort-has-comparator",
       "bindings": {
-        "Call": "src/directory/directory.ts#Directory.promoteCluster~e16"
+        "Call": "src/directory/promotions.ts#DirectoryPromotions.promoteCluster~e16"
       }
     },
     {
       "rule": "typescript/sort-has-comparator",
       "bindings": {
-        "Call": "src/directory/directory.ts#Directory.promoteCluster~e4"
+        "Call": "src/directory/promotions.ts#DirectoryPromotions.promoteCluster~e4"
       }
     },
     {

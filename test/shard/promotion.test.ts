@@ -1,11 +1,9 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
-import {
-  isMissingMethod,
-  type Directory,
-  type Promotion,
-} from "../../src/directory/directory";
+import type { Directory } from "../../src/directory/directory";
+import { isMissingMethod } from "../../src/directory/promotions";
+import type { Promotion } from "../../src/directory/store";
 import {
   coordinatorFor,
   type Coordinator,

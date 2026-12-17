@@ -26,7 +26,7 @@ import type {
   RestoreTarget,
   SnapshotManifest,
 } from "../backup/backup";
-import type { PromotionReport } from "../directory/directory";
+import type { PromotionReport } from "../directory/promotions";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import {
   dispatch,

@@ -324,7 +324,7 @@ and the docs site do not ship in the Worker.
 
 - paths: `src/routes/admin.ts`, `src/routes/backup.ts`, `src/backup/backup.ts`, `src/operator/restore-keys.ts`,
   `src/operator/cluster-restore.ts`, `src/shard/promotion.ts`, `src/shard/slot-moves.ts`, `src/slots/ownership.ts`, `src/shard/slot-data.ts`,
-  `src/slots/partition.ts`, `src/directory/directory.ts`, `src/shard/shard.ts`, `src/backup/changelog.ts`, `src/core/digest.ts`,
+  `src/slots/partition.ts`, `src/directory/directory.ts` (and `store.ts`, `moves.ts`, `promotions.ts`), `src/shard/shard.ts`, `src/backup/changelog.ts`, `src/core/digest.ts`,
   `src/core/migrations.ts`, `src/directory/orphan-sweep.ts`, `src/backup/export.ts`
 - reached by: P5 (and internally by alarms and the hourly Cron Trigger)
 - input: shard names and suffixes, times, shard counts, config JSON, client names and scopes
@@ -349,7 +349,7 @@ and the docs site do not ship in the Worker.
     reopen, overwrite or activate anything once a later step or the abort reached the shard. An aborted
     move's source serves again even when its target is gone for good. Enforced: `src/slots/ownership.ts`
     `requireOwned`, `src/shard/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard/shard.ts` (the slot
-    calls), `src/directory/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`, the copy of
+    calls), `src/directory/moves.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`, the copy of
     holds across a rollback in `specs/holds-paging.spock`, and the alarm working through moves while one
     fails for good in `specs/move-alarm.spock`; that no
     fence, version or sequence number is taken from the clock is checked by semguard `clock-orders-nothing`.
@@ -373,7 +373,7 @@ and the docs site do not ship in the Worker.
     being abandoned, the Directory has the others forget the abandonment (`reopenPromotion`) and carries
     on, and a late retry of that abandonment's end (it carries the abandonment's round) is ignored. Enforced: `src/shard/promotion.ts`,
     `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `reopenPromotion`, `promoteCopy`,
-    `src/directory/directory.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
+    `src/directory/promotions.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
     `specs/promotion.spock`; checked by
     semguard `clock-orders-nothing` (no version from `Date.now()`).
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config, the

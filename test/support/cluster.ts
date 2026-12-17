@@ -10,11 +10,9 @@ import {
   runInDurableObject,
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import {
-  type Directory,
-  type DirectoryStatus,
-  type RebalancePlan,
-} from "../../src/directory/directory";
+import type { Directory } from "../../src/directory/directory";
+import type { RebalancePlan } from "../../src/directory/moves";
+import type { DirectoryStatus } from "../../src/directory/store";
 import type { Result } from "../../src/core/errors";
 import type { LedgerAudit } from "../../src/ledger/ledger";
 import {

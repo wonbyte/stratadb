@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { Move, MoveState } from "../../src/directory/directory";
+import type { Move, MoveState } from "../../src/directory/store";
 import { slotOf } from "../../src/slots/partition";
 import type { Shard } from "../../src/shard/shard";
 import { INITIAL_SHARD_COUNT, ownerOfSlot } from "../../src/cluster/shard-map";

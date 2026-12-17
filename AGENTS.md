@@ -98,8 +98,11 @@ Inside the Durable Objects:
   commit, and the Durable Object class) and
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
   inside it).
-- Directory (`src/directory/directory.ts`): the shard map, rebalancing,
-  promotion, the orphan sweep (`src/directory/orphan-sweep.ts`).
+- Directory (`src/directory/directory.ts`, the class bound; it extends,
+  one area per file, `promotions.ts` (promotion), `moves.ts`
+  (rebalancing, slot moves) and `store.ts` (tables, the map, KV publish,
+  shard calls), so the RPC surface stays one): the orphan sweep
+  (`src/directory/orphan-sweep.ts`) and the alarm.
 - Operator flows (`src/operator/`): `cluster-restore.ts`,
   `restore-keys.ts`, `audit.ts`.
 

@@ -42,7 +42,7 @@ found(File, Line, N) :-
 
 stub_maker(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/(cluster/router|coordinator/coordinator|directory/directory|shard/shard|index|routes/admin|routes/backup|operator/audit|operator/cluster-restore|operator/restore-keys|cluster/residency)\.ts$").
+  matchesRegex(File, "^src/(cluster/router|coordinator/coordinator|directory/store|shard/shard|index|routes/admin|routes/backup|operator/audit|operator/cluster-restore|operator/restore-keys|cluster/residency)\.ts$").
 found(File, Line, Helper) :-
   ts:expr(_, _, call, Helper, File, Line),
   startsWith(File, "src/"),

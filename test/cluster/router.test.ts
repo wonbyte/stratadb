@@ -1,7 +1,8 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Directory, Move } from "../../src/directory/directory";
+import type { Directory } from "../../src/directory/directory";
+import type { Move } from "../../src/directory/store";
 import type { Shard } from "../../src/shard/shard";
 import { DomainError } from "../../src/core/errors";
 import { slotOf } from "../../src/slots/partition";

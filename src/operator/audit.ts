@@ -17,7 +17,7 @@
  * exact.
  */
 
-import type { DirectoryStatus } from "../directory/directory";
+import type { DirectoryStatus } from "../directory/store";
 import {
   sumAuthoritativeBalances,
   type EntryLeg,
