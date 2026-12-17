@@ -45,6 +45,7 @@ import {
   markTransactionEnd,
   readBackupState,
   RESTORE_STATE_MIGRATION_STATEMENTS,
+  truncateLog,
   HOLDS_COLUMNS_AT_MIGRATION_6,
   KV_COMMITS_COLUMNS_AT_MIGRATION_10,
   KV_LOCKS_COLUMNS_AT_MIGRATION_14,
@@ -57,6 +58,19 @@ import {
   type TableDigest,
 } from "./changelog";
 import { capture, DomainError, type ErrorCode, type Result } from "./errors";
+import {
+  advanceExport,
+  capExportBacklog,
+  EXPORT_BACKLOG_ALERT_RECORDS,
+  EXPORT_MIGRATION_STATEMENTS,
+  exportBacklog,
+  exportBatch,
+  exportPendingCount,
+  readExportState,
+  setExportActive,
+  type ExportBatchReport,
+  type ExportSink,
+} from "./export";
 import {
   abortLeg,
   commitLeg,
@@ -144,7 +158,8 @@ import {
   type PreparedPart,
 } from "./kv-txn";
 import { blobObjectId, blobObjectKey, blobSize } from "./large-values";
-import { errorFields, log, logRef } from "./log";
+import { errorFields, errorNameFields, log, logRef } from "./log";
+import { recordExport } from "./observability";
 import { runMigrations, type Migration } from "./migrations";
 import type { LatestRead } from "./read-cache";
 import { sha256Hex } from "./digest";
@@ -394,6 +409,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "indexes for garbage collection, commit expiry and lock scans",
     statements: KV_GC_INDEX_MIGRATION_STATEMENTS,
   },
+  {
+    version: 25,
+    name: "the cursor of the export to a pipeline stream",
+    statements: EXPORT_MIGRATION_STATEMENTS,
+  },
 ];
 
 /**
@@ -455,6 +475,12 @@ export interface BackupStatus extends BackupState {
   readonly currentLsn: number;
   /** Change records not yet in R2. */
   readonly pendingRecords: number;
+  /** Whether the export to a pipeline stream is on (export.ts). */
+  readonly exportActive: boolean;
+  /** Every change record up to this LSN has been exported or skipped. */
+  readonly exportedLsn: number;
+  /** Change records not yet exported; 0 while the export is off. */
+  readonly exportPendingRecords: number;
 }
 
 /**
@@ -478,6 +504,15 @@ const BLOB_DELETES_PER_ALARM = 500;
  */
 export const BLOB_RETRY_MIN_MS = 15_000;
 export const BLOB_RETRY_MAX_MS = 10 * 60_000;
+/**
+ * How long a shard waits before sending to the export stream again after a
+ * send failed, doubling up to the maximum (export.ts). The records stay in
+ * the log meanwhile.
+ */
+export const EXPORT_RETRY_MIN_MS = 15_000;
+export const EXPORT_RETRY_MAX_MS = 10 * 60_000;
+/** Export batches one alarm run sends before yielding to a fresh run. */
+const EXPORT_BATCHES_PER_ALARM = 8;
 /** Promotions of promoted copies followed when asking who needs a value. */
 const MAX_BLOB_HEIR_DEPTH = 4;
 
@@ -562,6 +597,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   private blobRetryAt = 0;
   private blobRetryDelay = BLOB_RETRY_MIN_MS;
+  /** The same for the export stream (see EXPORT_RETRY_MIN_MS). */
+  private exportRetryAt = 0;
+  private exportRetryDelay = EXPORT_RETRY_MIN_MS;
 
   /**
    * Whether this instance is writing a snapshot. In memory only: after an
@@ -1001,6 +1039,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    *     asking its coordinator.
    *  2. Log shipping. Unshipped change records are copied to R2.
    *  3. A snapshot, when enough has changed since the last one.
+   *  4. The export, when a pipeline binding is configured (export.ts):
+   *     changes the stream has not taken yet are sent to it.
    *
    * One alarm per object, so the work lives in tables (holds, changelog)
    * and the alarm is pointed at whichever is due first.
@@ -1013,6 +1053,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     this.alarmAt = null;
     if (readBackupState(this.sql).restoredFrom !== null) {
       return; // An inert copy (see restoreFrom).
+    }
+    try {
+      this.syncExportActive();
+    } catch (error) {
+      log("error", "turning the export on or off failed", errorFields(error));
     }
     try {
       for (const hold of dueHolds(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
@@ -1057,6 +1102,27 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ...errorFields(error),
       });
     }
+    try {
+      await this.exportChanges();
+    } catch (error) {
+      log("error", "export to the pipeline stream failed", {
+        shard: this.shardName(),
+        ...errorNameFields(error),
+      });
+    }
+    if (readExportState(this.sql).active) {
+      const exportBacklogRecords: number = exportBacklog(this.sql);
+      if (exportBacklogRecords >= EXPORT_BACKLOG_ALERT_RECORDS) {
+        log(
+          "error",
+          "export backlog: change records are not reaching the stream",
+          {
+            shard: this.shardName(),
+            backlogRecords: exportBacklogRecords,
+          },
+        );
+      }
+    }
     const backlog: number = unshippedCount(this.sql);
     if (backlog >= BACKUP_BACKLOG_ALERT_RECORDS) {
       log("error", "backup backlog: change records are not reaching R2", {
@@ -1078,6 +1144,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       currentLsn: currentLsn(this.sql),
       pendingRecords: unshippedCount(this.sql),
       ...readBackupState(this.sql),
+      ...this.exportStatus(),
     };
   }
 
@@ -1643,6 +1710,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
                  restored_from = NULL, restored_lsn = NULL, restore_done = 0`,
             currentLsn(this.sql),
           );
+          // Nor are they exported: the export of a promoted copy starts
+          // here too (export.ts).
+          advanceExport(this.sql, currentLsn(this.sql));
           this.sql.exec(
             "INSERT INTO promotions (promotion_id, promoted_at) VALUES (?, ?)",
             plan.promotionId,
@@ -2650,6 +2720,126 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
   }
 
+  /**
+   * The export binding, when the export is configured; null otherwise.
+   * Read through here so that a test can hand the shard a fake one.
+   */
+  protected exportSink(): ExportSink | null {
+    return this.env.EXPORT ?? null;
+  }
+
+  /** The export's part of {@link backupStatus}. */
+  private exportStatus(): Pick<
+    BackupStatus,
+    "exportActive" | "exportedLsn" | "exportPendingRecords"
+  > {
+    const state = readExportState(this.sql);
+    return {
+      exportActive: state.active,
+      exportedLsn: state.exportedLsn,
+      exportPendingRecords: state.active ? exportPendingCount(this.sql) : 0,
+    };
+  }
+
+  /**
+   * Turns the export on when the binding is there and off when it is not,
+   * so that the log is kept for it only while it runs. Run before the log
+   * is shipped, so that turned on, the export starts with the records R2
+   * does not have yet.
+   */
+  private syncExportActive(): void {
+    const wanted = this.exportSink() !== null;
+    const wasActive = readExportState(this.sql).active;
+    if (!wanted) {
+      if (wasActive) {
+        this.ctx.storage.transactionSync(() => {
+          setExportActive(this.sql, false);
+          truncateLog(this.sql);
+        });
+        log("info", "export to the pipeline stream turned off", {
+          shard: this.shardName(),
+        });
+      }
+      return;
+    }
+    if (!wasActive) {
+      setExportActive(this.sql, true);
+      const fromLsn: number = readExportState(this.sql).exportedLsn + 1;
+      log("info", "export to the pipeline stream turned on", {
+        shard: this.shardName(),
+        fromLsn,
+      });
+    }
+  }
+
+  /**
+   * Sends committed changes to the export stream, a bounded number of
+   * batches per run (export.ts). A failed send waits before the next try,
+   * doubling up to EXPORT_RETRY_MAX_MS; the records stay in the log
+   * meanwhile.
+   */
+  private async exportChanges(): Promise<void> {
+    const sink = this.exportSink();
+    if (sink === null || !readExportState(this.sql).active) {
+      return;
+    }
+    const skipped = this.ctx.storage.transactionSync(() => {
+      const gap = capExportBacklog(this.sql);
+      if (gap !== null) {
+        truncateLog(this.sql);
+      }
+      return gap;
+    });
+    if (skipped !== null) {
+      const fromLsn: number = skipped.fromLsn;
+      const toLsn: number = skipped.toLsn;
+      // The R2 log segments of the range still hold every record.
+      log("error", "export backlog too large: change records skipped", {
+        shard: this.shardName(),
+        fromLsn,
+        toLsn,
+      });
+      recordExport(this.env.METRICS, "skipped", toLsn - fromLsn + 1);
+    }
+    const now = Date.now();
+    if (now < this.exportRetryAt) {
+      return;
+    }
+    for (let batch = 0; batch < EXPORT_BATCHES_PER_ALARM; batch++) {
+      let report: ExportBatchReport;
+      try {
+        report = await exportBatch(this.sql, sink, this.shardName(), (step) =>
+          this.ctx.storage.transactionSync(step),
+        );
+      } catch (error) {
+        this.exportRetryAt = Date.now() + this.exportRetryDelay;
+        this.exportRetryDelay = Math.min(
+          this.exportRetryDelay * 2,
+          EXPORT_RETRY_MAX_MS,
+        );
+        recordExport(this.env.METRICS, "failed", 0);
+        throw error;
+      }
+      if (report.gap !== null) {
+        const fromLsn: number = report.gap.fromLsn;
+        const toLsn: number = report.gap.toLsn;
+        log("error", "export found change records missing from the log", {
+          shard: this.shardName(),
+          fromLsn,
+          toLsn,
+        });
+      }
+      if (report.changes === 0) {
+        break;
+      }
+      if (report.sent > 0) {
+        recordExport(this.env.METRICS, "sent", report.sent);
+      }
+    }
+    this.exportRetryAt = 0;
+    this.exportRetryDelay = EXPORT_RETRY_MIN_MS;
+  }
+
   /** When the trash is next tried: its first due entry, after any wait. */
   private nextBlobTry(): number | null {
     const at = nextBlobDelete(this.sql);
@@ -2674,6 +2864,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ? []
         : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
+      ...(readExportState(this.sql).active && exportPendingCount(this.sql) > 0
+        ? [Math.max(this.exportRetryAt, now + LOG_SHIP_DELAY_MS)]
+        : []),
       ...[
         nextExpirySweep(this.sql),
         this.nextBlobTry(),

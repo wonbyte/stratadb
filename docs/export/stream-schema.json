@@ -1,0 +1,25 @@
+{
+  "fields": [
+    { "name": "v", "type": "int32", "required": true },
+    { "name": "shard", "type": "string", "required": true },
+    { "name": "lsn", "type": "int64", "required": true },
+    { "name": "at", "type": "int64", "required": true },
+    { "name": "tbl", "type": "string", "required": true },
+    { "name": "op", "type": "string", "required": true },
+    { "name": "key", "type": "string", "required": false },
+    { "name": "seq", "type": "int64", "required": false },
+    { "name": "slot", "type": "int32", "required": false },
+    { "name": "value", "type": "string", "required": false },
+    { "name": "written_at", "type": "int64", "required": false },
+    { "name": "expires_at", "type": "int64", "required": false },
+    { "name": "blob", "type": "bool", "required": false },
+    { "name": "account_id", "type": "string", "required": false },
+    { "name": "kind", "type": "string", "required": false },
+    { "name": "balance", "type": "int64", "required": false },
+    { "name": "version", "type": "int64", "required": false },
+    { "name": "transfer_id", "type": "string", "required": false },
+    { "name": "counterparty", "type": "string", "required": false },
+    { "name": "amount", "type": "int64", "required": false },
+    { "name": "balance_after", "type": "int64", "required": false }
+  ]
+}

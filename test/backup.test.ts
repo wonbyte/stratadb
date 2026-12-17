@@ -212,6 +212,8 @@ describe("change capture", () => {
           // R2 objects of large values waiting to be deleted (kv.ts).
           "blob_trash",
           "blob_heirs",
+          // The cursor of the export to a pipeline stream (export.ts).
+          "export_state",
         ]);
         const tables = sql
           .exec<{
