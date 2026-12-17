@@ -13,7 +13,7 @@ time.
 
 ## Develop
 
-You need Node.js 22.19 or newer (`.nvmrc`).
+You need Node.js 22.23 or newer (`.nvmrc`).
 
 ```sh
 npm ci
@@ -21,8 +21,9 @@ npm run check   # types, formatting, docs build, semguard, spock, then vitest
 npm run dev     # a local stratadb on http://localhost:8787 (creates .dev.vars)
 ```
 
-`npm run check` runs, in this order: `wrangler types --check` (the
-generated `worker-configuration.d.ts` matches `wrangler.jsonc`), `tsc`
+`npm run check` runs, in this order: `cf workers types` (regenerates
+`.cloudflare/types/index.d.ts`, the `Env` type, from `cloudflare.config.ts`;
+not committed), `tsc`
 for the Worker, the tests and the client, `prettier --check`, the
 documentation build (`scripts/build-docs.mjs`, which writes `site/` and
 fails on a broken link; open `site/index.html` to read it as
@@ -30,8 +31,8 @@ published), the semguard rules (`npm run semguard`), the spock specs'
 formatting and models (`npm run spock`) and, last, the test suite inside workerd
 (`vitest run`). It must pass before every commit; CI (GitHub Actions,
 `.github/workflows/ci.yml`) runs the same command on every pull request
-and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.19.
-After changing `wrangler.jsonc`, run `npm run types`. Working with a
+and every push to main, on the Node.js of `.nvmrc` and on Node.js 22.23.
+After changing `cloudflare.config.ts`, run `npm run types`. Working with a
 coding agent? [AGENTS.md](AGENTS.md) has the commands, a map of the
 repository and the invariants on one page.
 

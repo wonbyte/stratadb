@@ -9,7 +9,7 @@ a principal or an invariant updates this file in the same pull request. -->
 stratadb is a key-value store with multi-key transactions and a double-entry ledger, run as a Cloudflare
 Worker (`src/index.ts`) over SQLite Durable Objects (shards), with KV (shard map, runtime config), R2
 (backups, large values) and the Cache API (read cache). Each deployment is one Worker, deployed by hand
-with Wrangler from `wrangler.jsonc`, with a single operator, used by server-side applications. A
+with Cloudflare's `cf` CLI from `cloudflare.config.ts`, with a single operator, used by server-side applications. A
 deployment may restrict its Durable Objects to a jurisdiction (`JURISDICTION`: `eu`, `us`, `fedramp`; G10). The
 TypeScript client (`client/`) is published on npm from GitHub Actions (`client.yml`). Tests (`test/`), `scripts/` (operator tools)
 and the docs site do not ship in the Worker.
@@ -101,7 +101,7 @@ and the docs site do not ship in the Worker.
   the runtime configuration), Analytics Engine (route names, client and caller names, statuses) and
   Workers Logs are global. Reason: those products take no jurisdiction; no stored value or ledger entry is
   kept in them, and the read cache, which would keep values, is off. The bucket's jurisdiction is set in
-  `wrangler.jsonc`, which the Worker cannot check. Source: docs/deploying.md "Data residency".
+  `cloudflare.config.ts`, which the Worker cannot check. Source: docs/deploying.md "Data residency".
 
 ## Validation
 
@@ -396,7 +396,7 @@ and the docs site do not ship in the Worker.
     holding `id-token: write` installs without scripts is checked by `test/repo-config.test.ts`.
   - I22 A deploy by hand to a deployment that holds real data ends with the read-only smoke test only:
     the full smoke test, the load test and the README tour, which write data, run only against
-    `wrangler dev` or a throwaway deployment. Enforced: docs/deploying.md "Rules", docs/runbook.md
+    `npm run dev` or a throwaway deployment. Enforced: docs/deploying.md "Rules", docs/runbook.md
     "Deploying"; `scripts/load.mjs` (`LOAD_CONFIRM`) and `scripts/readme-tour.mjs` (`TOUR_CONFIRM`) refuse
     any host but a local one unless the variable repeats its host name: that confirmation is the guard.
 - sinks: none outside GitHub: the job's output and status.
@@ -405,12 +405,12 @@ and the docs site do not ship in the Worker.
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
   a fixed route name. Nor does the platform log them: Workers Logs' invocation logs (on by default, one per
-  request, with its URL and headers) and traces (which record URLs) are turned off in `wrangler.jsonc`
-  (`observability.logs.invocation_logs` and `observability.traces.enabled` false), as are real-time
+  request, with its URL and headers) and traces (which record URLs) are turned off in `cloudflare.config.ts`
+  (`observability.logs.invocationLogs` and `observability.traces.enabled` false), as are real-time
   Issues, query strings are redacted from any URL still recorded, and no Logpush job or Tail Worker
-  receives invocations (`logpush`, `tail_consumers`), checked by `test/repo-config.test.ts`; a Worker
+  receives invocations (`logpush`, `tailConsumers`), checked by `test/repo-config.test.ts`; a Worker
   deployed before that setting keeps writing them until it is deployed again, and lines already written
-  stay for Workers Logs' retention period (docs/deploying.md). `wrangler tail`, which an operator runs by
+  stay for Workers Logs' retention period (docs/deploying.md). `cf observability tail` or `wrangler tail`, which an operator runs by
   hand, does print each request's URL to the operator's terminal (docs/runbook.md, "Logs").
   Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
   `no-logged-secrets` (no path, prefix, `after` or `cursor`, nor a slot move's row key `pk`, is logged;

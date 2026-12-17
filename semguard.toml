@@ -12,7 +12,7 @@
 # types, the test runner's configuration (it ships nothing) and the rules'
 # own examples.
 exclude = [
-  "worker-configuration.d.ts",
+  ".cloudflare/**",
   "vitest.config.ts",
   ".semguard/fixture/**",
 ]

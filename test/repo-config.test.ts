@@ -1,110 +1,65 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, inject, it } from "vitest";
 import npmrcText from "../.npmrc?raw";
 import packageText from "../package.json?raw";
-import wranglerText from "../wrangler.jsonc?raw";
+import runbookText from "../docs/runbook.md?raw";
+
+declare module "vitest" {
+  interface ProvidedContext {
+    /** cloudflare.config.ts as cf parses it (vitest.config.ts). */
+    cloudflareConfig: { worker: Record<string, unknown> };
+  }
+}
 
 // Settings outside the code that a security invariant rests on, checked so
 // that removing one fails the suite instead of passing unnoticed.
 
-/**
- * Parses JSON with comments and trailing commas (wrangler.jsonc): strips
- * `//` and block comments outside strings, and a comma before a closing
- * bracket outside strings.
- */
-function parseJsonc(text: string): unknown {
-  let out = "";
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < text.length && text[j] !== '"') {
-        j += text[j] === "\\" ? 2 : 1;
-      }
-      out += text.slice(i, j + 1);
-      i = j + 1;
-    } else if (c === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-    } else if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end < 0 ? text.length : end + 2;
-    } else if (c === "}" || c === "]") {
-      // What is already out ends outside a string, and comments are gone,
-      // so a comma that ends it, before blanks, is a trailing one.
-      out = `${out.replace(/,(\s*)$/, "$1")}${c}`;
-      i++;
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return JSON.parse(out);
-}
-
-describe("parseJsonc", () => {
-  it("keeps strings that look like comments", () => {
-    expect(
-      parseJsonc('{ "a": "x // y", /* c */ "b": [1, 2,], // d\n }'),
-    ).toEqual({ a: "x // y", b: [1, 2] });
-  });
-
-  it("leaves commas inside strings alone", () => {
-    expect(parseJsonc('{"a":"x,]"}')).toEqual({ a: "x,]" });
-    expect(parseJsonc('{"a":"x, }", "b": ["y,]",], }')).toEqual({
-      a: "x, }",
-      b: ["y,]"],
-    });
-  });
-});
-
-describe("wrangler.jsonc", () => {
-  const config = parseJsonc(wranglerText) as {
+describe("cloudflare.config.ts", () => {
+  const worker = inject("cloudflareConfig").worker as {
     observability?: {
       enabled?: boolean;
-      redact_query_string?: boolean;
-      logs?: { enabled?: boolean; invocation_logs?: boolean };
+      redactQueryString?: boolean;
+      logs?: { enabled?: boolean; invocationLogs?: boolean };
       traces?: { enabled?: boolean };
       issues?: { enabled?: boolean };
     };
     logpush?: boolean;
-    tail_consumers?: unknown;
-    durable_objects?: {
-      code_update_strategy?: { mode?: string; max_delay?: number };
-    };
+    tailConsumers?: unknown;
+    durableObjects?: unknown;
   };
 
   // Invocation logs are on by default and record each request's URL (its
   // path: keys, account ids, prefixes, cursors) and headers; traces record
   // URLs too. No log line may carry those (THREAT-MODEL.md, G1).
   it("turns invocation logs and traces off and keeps console logs", () => {
-    expect(config.observability?.enabled).toBe(true);
-    expect(config.observability?.logs?.enabled).toBe(true);
-    expect(config.observability?.logs?.invocation_logs).toBe(false);
-    expect(config.observability?.traces?.enabled).toBe(false);
+    expect(worker.observability?.enabled).toBe(true);
+    expect(worker.observability?.logs?.enabled).toBe(true);
+    expect(worker.observability?.logs?.invocationLogs).toBe(false);
+    expect(worker.observability?.traces?.enabled).toBe(false);
   });
 
   // Real-time Issues keep the context of the invocation that raised one;
   // query strings hold prefixes and cursors.
   it("turns Issues off and redacts query strings", () => {
-    expect(config.observability?.issues?.enabled).toBe(false);
-    expect(config.observability?.redact_query_string).toBe(true);
+    expect(worker.observability?.issues?.enabled).toBe(false);
+    expect(worker.observability?.redactQueryString).toBe(true);
   });
 
   // Logpush and Tail Workers receive every invocation's trace event: its
   // request's URL and headers, the token among them.
   it("sends invocations to no Logpush job or Tail Worker", () => {
-    expect(config.logpush).not.toBe(true);
-    expect(config).not.toHaveProperty("tail_consumers");
+    expect(worker.logpush).not.toBe(true);
+    expect(worker).not.toHaveProperty("tailConsumers");
   });
 
-  // The longest a busy object keeps running the version it started on
-  // (a Coordinator, its two-phase commit): docs/runbook.md ("Deploying")
-  // gives operators this bound.
-  it("defers Durable Object code updates by at most 300 seconds", () => {
-    expect(config.durable_objects?.code_update_strategy).toEqual({
-      mode: "deferred",
-      max_delay: 300,
-    });
+  // The code update strategy is a deploy option (cloudflare.config.ts
+  // cannot hold it): Cloudflare's default, deferred for at most 300
+  // seconds, which docs/runbook.md ("Deploying") gives operators as the
+  // bound. Nothing here may pretend to set another.
+  it("leaves the Durable Object code update strategy to the deploy", () => {
+    expect(worker).not.toHaveProperty("durableObjects");
+    expect(runbookText).toContain(
+      "--durable-objects-code-update-mode deferred --durable-objects-code-update-max-delay 300",
+    );
   });
 });
 
@@ -156,6 +111,7 @@ function hasIdToken(text: string): boolean {
 const INSTALLED_BINS: Readonly<Record<string, string>> = {
   tsc: "typescript",
   wrangler: "wrangler",
+  cf: "cf",
   vitest: "vitest",
   prettier: "prettier",
 };

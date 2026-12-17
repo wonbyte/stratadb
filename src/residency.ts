@@ -1,7 +1,7 @@
 /**
  * Data residency: the jurisdiction the Durable Objects live in.
  *
- * A deployment may set the `JURISDICTION` var (wrangler.jsonc) to one of
+ * A deployment may set the `JURISDICTION` var (cloudflare.config.ts) to one of
  * {@link JURISDICTIONS}; empty or absent means none, Cloudflare's default
  * placement. Every Shard, Directory and Coordinator stub is taken here,
  * from the namespace restricted to that jurisdiction, so that no object of

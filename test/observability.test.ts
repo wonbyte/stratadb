@@ -504,7 +504,7 @@ describe("rate limiting", () => {
   });
 
   it("is enforced by the real binding as configured", async () => {
-    // The binding in wrangler.jsonc allows 600 requests per minute per
+    // The binding in cloudflare.config.ts allows 600 requests per minute per
     // key. Send more failed attempts than that from one address.
     const LIMIT = 600;
     const address = { "cf-connecting-ip": "198.51.100.77" };
@@ -542,7 +542,7 @@ describe("rate limiting", () => {
   });
 });
 
-/** The rate limit binding's period, as configured in wrangler.jsonc. */
+/** The rate limit binding's period, as configured in cloudflare.config.ts. */
 const RATE_LIMIT_PERIOD_MS = 60_000;
 
 /**

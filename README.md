@@ -69,7 +69,7 @@ secret.
 
 ## Quickstart
 
-You need Node.js 22.19 or newer.
+You need Node.js 22.23 or newer.
 
 ```bash
 git clone https://github.com/wonbyte/stratadb.git
@@ -321,13 +321,8 @@ cluster to a point in time. The [runbook](docs/runbook.md) walks through
 each of these, plus alerts and incident playbooks. To deploy your own
 copy on your own Cloudflare account, follow
 [Deploy to your own account](docs/deploying.md#deploy-to-your-own-account): about ten minutes,
-by hand with Wrangler. `npm run setup` checks your setup, makes the two
-tokens and prints the deploy command. Or deploy a copy in a few clicks:
-
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/wonbyte/stratadb)
-
-and replace both example tokens in its form with new random values
-([how](docs/deploying.md#with-the-deploy-to-cloudflare-button)).
+by hand with Cloudflare's `cf` CLI. `npm run setup` checks your setup,
+makes the two tokens and prints the deploy command.
 
 ## How it works, in one minute
 

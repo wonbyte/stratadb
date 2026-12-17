@@ -16,7 +16,9 @@ hint, runtime config, client token hashes), R2 (backups, large values),
 Analytics Engine (metrics) and the Cache API (read cache).
 
 This repository runs no deployment. Operators deploy it by hand to their
-own accounts. GitHub Actions only builds and tests (`ci.yml`) and
+own accounts with Cloudflare's `cf` CLI (`cloudflare.config.ts` is the
+configuration; Wrangler stays for secrets, `wrangler tail` and
+rollbacks, and is what `cf` bundles with). GitHub Actions only builds and tests (`ci.yml`) and
 publishes the client to npm (`client.yml`).
 
 ## Commands
@@ -34,7 +36,7 @@ SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
                            # rewrite .semguard/fixture/expected.txt after a rule change
 scripts/semguard.sh query '<datalog>'      # try a query
 scripts/semguard.sh facts --file src/x.ts  # what the rules see in a file
-npm run types              # after any change to wrangler.jsonc
+npm run types              # after any change to cloudflare.config.ts
 npm run format             # prettier --write .
 npm run docs               # build the docs site into site/
 npm run dev                # local Worker on http://localhost:8787 (creates .dev.vars if missing)
@@ -42,12 +44,18 @@ npm run setup              # before a first deploy: checks, tokens file, next co
 ```
 
 `npm run check` runs, in order, stopping at the first failure:
-`wrangler types --check` → `tsc` (Worker, `test/`, `client/`) →
+`cf workers types` (regenerates `.cloudflare/types/index.d.ts`) → `tsc` (Worker, `test/`, `client/`) →
 `prettier --check .` → docs build (`scripts/build-docs.mjs`, every link
 checked) → `npm run semguard` → `npm run spock` → `vitest run` (last,
 and the slowest). semguard and spock are pinned, checksummed release
 binaries that `scripts/tool.sh` downloads into `node_modules/.cache` on
 first use.
+
+To find a `cf` command, run `npx cf cli search "<the task>"`; for the
+platform docs, `npx cf docs search "<question>"`. Keep both queries
+anonymous: the action and resource type only, never a name, domain, id
+or token. Run `cf` and Wrangler with `CF_SEND_TELEMETRY=false` and
+`WRANGLER_SEND_METRICS=false`, as CI does.
 
 ## Repository map
 
@@ -226,7 +234,9 @@ invariant it models in THREAT-MODEL.md.
 
 ## Never
 
-- Deploy, or run `wrangler deploy`, `wrangler delete` or
+- Deploy, or run `cf deploy` (only `cf deploy --dry-run`, which uploads
+  nothing), `cf workers delete`, `cf workers secrets ...`,
+  `wrangler deploy`, `wrangler delete`, `wrangler rollback` or
   `wrangler secret ...`; touch secrets or tokens.
 - Run the smoke test, the load test, the README tour or the restore drill
   against a real deployment. Only `scripts/smoke.mjs --read-only` may run
@@ -235,7 +245,7 @@ invariant it models in THREAT-MODEL.md.
 - Turn dependency install scripts back on: no change to `.npmrc`'s
   `ignore-scripts=true` and no `--ignore-scripts=false` on an install
   (only the reviewed, by-name `npm rebuild <package>` above).
-- Edit `worker-configuration.d.ts` by hand: run `npm run types`.
+- Edit `.cloudflare/types/index.d.ts` by hand: run `npm run types`.
 - Add CORS headers, an outbound `fetch`, or logging of paths, keys,
   prefixes, values or tokens.
 - Silence a semguard rule without a `// semguard: -<rule> -- <reason>`
