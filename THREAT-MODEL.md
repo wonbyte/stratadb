@@ -135,9 +135,18 @@ and the docs site do not ship in the Worker.
     later replacing the earlier token; operators list the clients after creating one (docs/api.md). KV
     has no conditional write; an exact answer would need client records kept in a Durable Object's
     storage rather than KV. Enforced:
-    `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`; that only `src/clients.ts` and
-    `src/config.ts` write the CONFIG namespace (token hashes, runtime config), and only the Directory the
-    SHARD_MAP hint, is checked by semguard `kv-writers` and, by type, `kv-writers-typed`.
+    `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`; that only `src/clients.ts`,
+    `src/config.ts` and `src/oidc.ts` (I24) write the CONFIG namespace (token hashes, runtime config, OIDC
+    settings), and only the Directory the SHARD_MAP hint, is checked by semguard `kv-writers` and, by type,
+    `kv-writers-typed`.
+  - I24 A Workers OIDC token (prototype) opens only the data routes, as the client an operator bound its
+    exact subject to: ES256 under a pinned key (stratadb fetches no keys, G3), the pinned issuer (never the
+    `/federated` one) and audience, `iat` and `exp` present, at most an hour of lifetime and 60 seconds of
+    skew; a Preview's or local development's subject never matches, and a deleted client revokes it.
+    Enforced: `src/oidc.ts` `clientOfOidcToken`, called from `requireBearerToken` for `scope === "api"`
+    only, and only `src/oidc.ts` writes its settings (CONFIG `oidc`, `PUT /admin/oidc`); checked by
+    semguard `admin-token-routes` (looked up only for the data scope; the settings writes are operator
+    actions) and `kv-writers`, and by test/oidc.test.ts.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes

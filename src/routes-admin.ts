@@ -21,6 +21,10 @@
  *   GET  /admin/clients      named API clients (never their tokens)
  *   POST /admin/clients      create one: { "name": "..." } -> its token, once
  *   DELETE /admin/clients/<name>  revoke one
+ *   GET  /admin/oidc         Workers OIDC token settings (oidc.ts), or null
+ *   PUT  /admin/oidc         replace them: issuer, audience, pinned keys,
+ *                            subject bindings
+ *   DELETE /admin/oidc       turn OIDC tokens off
  *   ...  /admin/shards/<name>/...   backups of one shard (routes-backup.ts)
  */
 
@@ -53,6 +57,13 @@ import {
 } from "./clients";
 import { loadConfig, saveConfig, validateConfig } from "./config";
 import { log } from "./log";
+import {
+  deleteOidcSettings,
+  loadOidcSettings,
+  MAX_OIDC_BODY_BYTES,
+  saveOidcSettings,
+  validateOidcSettings,
+} from "./oidc";
 import type { OrphanSweepStatus } from "./orphan-sweep";
 import { withRetry } from "./retry";
 import { handleShardAdmin } from "./routes-backup";
@@ -173,6 +184,36 @@ async function putConfig(ctx: RequestContext): Promise<Response> {
   return jsonResponse(200, config);
 }
 
+async function getOidc(ctx: RequestContext): Promise<Response> {
+  return jsonResponse(200, { oidc: await loadOidcSettings(ctx.env) });
+}
+
+/**
+ * Replaces the OIDC settings. Other Workers pick the change up within
+ * about a minute, as for the configuration. Idempotent.
+ */
+async function putOidc(ctx: RequestContext): Promise<Response> {
+  const settings = await validateOidcSettings(
+    await readJsonObject(ctx.request, MAX_OIDC_BODY_BYTES),
+  );
+  await saveOidcSettings(ctx.env, settings);
+  // How many, not which: subjects name Workers, keys are public anyway.
+  const pinnedKeys: number = settings.keys.length;
+  const subjects: number = settings.subjects.length;
+  log("info", "oidc settings replaced", {
+    requestId: ctx.requestId,
+    pinnedKeys,
+    subjects,
+  });
+  return jsonResponse(200, { oidc: settings });
+}
+
+async function deleteOidc(ctx: RequestContext): Promise<Response> {
+  await deleteOidcSettings(ctx.env);
+  log("info", "oidc settings deleted", { requestId: ctx.requestId });
+  return new Response(null, { status: 204 });
+}
+
 async function getClients(ctx: RequestContext): Promise<Response> {
   const clients = await listClients(ctx.env);
   return jsonResponse(200, { clients });
@@ -261,6 +302,9 @@ export function handleAdmin(
   }
   if (segments[0] === "config") {
     return dispatch(ctx, { GET: getConfig, PUT: putConfig });
+  }
+  if (segments[0] === "oidc") {
+    return dispatch(ctx, { GET: getOidc, PUT: putOidc, DELETE: deleteOidc });
   }
   return null;
 }

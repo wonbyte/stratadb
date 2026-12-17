@@ -327,6 +327,42 @@ one token and one `409 client_exists`, but can both answer 201, leaving
 only the later token working: list the clients after creating one and
 check its `createdAt`.
 
+## Workers OIDC tokens
+
+A Worker with an [`oidc_tokens`
+binding](https://blog.cloudflare.com/oidc-workers-bindings) can call
+stratadb with the token it gets from `getToken()` instead of a client
+token (a prototype; [API reference](api.md#workers-oidc-tokens-prototype)).
+To set one up:
+
+1. Create the client it will act as (`POST /admin/clients`, with the
+   narrowest scope), and give the calling Worker an `oidc_tokens` binding
+   with an audience for this deployment. Its deploy prints its subject,
+   `worker:<WORKER_ID>`.
+2. Build the settings from Cloudflare's published keys, keeping the
+   bindings already stored:
+
+   ```sh
+   curl -s -H "$AUTH" "$URL/admin/oidc" > oidc-current.json
+   node scripts/oidc-keys.mjs --account=<ACCOUNT_ID> --audience=<aud> \
+     --settings=oidc-current.json > oidc.json
+   ```
+
+3. Add `{"subject":"worker:<WORKER_ID>","client":"<name>"}` to
+   `subjects` in `oidc.json`, review it, and store it:
+
+   ```sh
+   curl -s -X PUT -H "$AUTH" -H 'content-type: application/json' \
+     "$URL/admin/oidc" --data-binary @oidc.json
+   ```
+
+stratadb never fetches keys. When Cloudflare rotates them, tokens signed
+by the new key are refused and each is logged as `an OIDC token is signed
+by a key that is not pinned`: run steps 2 and 3 again (without adding a
+subject). Keep the client's token until OIDC tokens have worked through a
+rotation. `DELETE /admin/oidc` turns OIDC tokens off; deleting a client
+revokes the Worker bound to it as well.
+
 ## Runtime switches
 
 ```sh

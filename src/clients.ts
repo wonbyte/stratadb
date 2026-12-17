@@ -260,13 +260,29 @@ export async function clientOfToken(
 }
 
 /**
+ * The client of that name and its scope, or null when it has no record.
+ * For a caller already proven to be that client some other way (a Workers
+ * OIDC token, oidc.ts): the record's presence is what keeps a revoked
+ * client out.
+ */
+export async function clientByName(
+  env: Cloudflare.Env,
+  name: string,
+  beforeLookup?: () => Promise<void>,
+): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
+  const record = await readRecord(env, name, beforeLookup);
+  return record === null ? null : { name, scope: storedScope(record.scope) };
+}
+
+/**
  * Names the tokens of the deployment itself use: "default" for API_TOKEN,
  * "admin" for ADMIN_TOKEN. A client with one of them would share their rate
  * limit and their label in logs and metrics.
  */
 const RESERVED_NAMES: ReadonlySet<string> = new Set([DEFAULT_CLIENT, "admin"]);
 
-function validateName(name: unknown): string {
+/** A client name an operator may give: well formed and not reserved. */
+export function validateName(name: unknown): string {
   if (
     typeof name !== "string" ||
     !CLIENT_NAME_PATTERN.test(name) ||

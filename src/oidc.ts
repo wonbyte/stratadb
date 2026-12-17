@@ -1,0 +1,381 @@
+/**
+ * Workers OIDC tokens as client credentials (a prototype).
+ *
+ * A Worker with an `oidc_tokens` binding gets a short-lived JWT from
+ * `getToken()`, signed by Cloudflare: its issuer names the account
+ * (`https://oidc.cloudflare.com/accounts/<ACCOUNT_ID>`), its subject the
+ * Worker (`worker:<WORKER_ID>`), its audience what the binding was
+ * configured with. Such a Worker can send that token as its bearer token
+ * instead of a long-lived client token, and is then the client an operator
+ * bound its subject to.
+ *
+ * The signing keys are pinned: an operator puts them, with the issuer, the
+ * audience and the subject bindings, in the CONFIG namespace under `oidc`
+ * (PUT /admin/oidc). This Worker never fetches them, as it makes no
+ * outbound requests (THREAT-MODEL.md G3). A token signed by a key that is
+ * not pinned (Cloudflare rotated it) is refused and logged with its key id,
+ * so the operator knows to pin the new one; until then a caller can keep
+ * using its client token.
+ *
+ * A token is accepted only if all of these hold:
+ * - it is a compact JWS whose header says ES256 and names a pinned key,
+ *   with no `crit`, and its signature verifies with that key;
+ * - `iss` is the pinned issuer exactly (never the `/federated` issuer,
+ *   whose tokens a `federated_credentials` binding keeps out of Workers);
+ * - `aud` is, or includes, the pinned audience;
+ * - `iat` and `exp` are present, `exp` is not past, `iat` and `nbf` are
+ *   not in the future (each with `CLOCK_SKEW_SECONDS`), and the token lives
+ *   at most `MAX_LIFETIME_SECONDS`;
+ * - `sub` is a bound subject exactly: a Preview's
+ *   (`worker:<id>:preview:<id>`) or local development's (`worker:<id>:dev`)
+ *   never matches a production binding;
+ * - the bound client's record exists (deleting the client revokes it).
+ * The client's scope is its record's, as for its token.
+ */
+
+import { clientByName, validateName, type ClientScope } from "./clients";
+import { DomainError } from "./errors";
+import { log } from "./log";
+
+/** The CONFIG key of the settings. */
+const KV_KEY = "oidc";
+/** How long a Worker keeps the settings it read, in milliseconds. */
+const CACHE_TTL_MS = 30_000;
+/** Workers KV edge cache for the settings, in seconds (its minimum). */
+const KV_CACHE_TTL_SECONDS = 60;
+
+/** How far the clocks of signer and verifier may differ, in seconds. */
+export const CLOCK_SKEW_SECONDS = 60;
+/** The longest a token may live (`exp - iat`), in seconds. */
+export const MAX_LIFETIME_SECONDS = 3_600;
+/** The most keys pinned at once: current, next and some to spare. */
+export const MAX_PINNED_KEYS = 4;
+/** The most subjects bound at once. */
+export const MAX_SUBJECTS = 20;
+/** The largest body PUT /admin/oidc reads. */
+export const MAX_OIDC_BODY_BYTES = 16_384;
+
+/**
+ * A compact JWS: header and payload of bounded length and a 64-byte
+ * signature (ES256's r and s), each base64url without padding.
+ */
+const JWT_PATTERN =
+  /^([A-Za-z0-9_-]{1,512})\.([A-Za-z0-9_-]{1,3072})\.([A-Za-z0-9_-]{86})$/;
+/** Cloudflare's per-account OIDC issuer; never the `/federated` one. */
+const ISSUER_PATTERN =
+  /^https:\/\/oidc\.cloudflare\.com\/accounts\/[0-9a-f]{32}$/;
+/** A production Worker's subject: no `:preview:` or `:dev` suffix. */
+const SUBJECT_PATTERN = /^worker:[A-Za-z0-9-]{1,64}$/;
+const KEY_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/;
+/** A P-256 coordinate: 32 bytes, base64url. */
+const COORDINATE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const AUDIENCE_PATTERN = /^[\x21-\x7e]{1,256}$/;
+
+/** A pinned P-256 public key, as the issuer's JWKS lists it. */
+export interface PinnedKey {
+  readonly kid: string;
+  readonly x: string;
+  readonly y: string;
+}
+
+/** A Worker's subject and the client it acts as. */
+export interface SubjectBinding {
+  readonly subject: string;
+  readonly client: string;
+}
+
+export interface OidcSettings {
+  readonly issuer: string;
+  readonly audience: string;
+  readonly keys: readonly PinnedKey[];
+  readonly subjects: readonly SubjectBinding[];
+}
+
+/** Whether a presented bearer token has the shape of an ES256 JWT. */
+export function looksLikeJwt(presented: string): boolean {
+  return JWT_PATTERN.test(presented);
+}
+
+const invalid = (message: string) =>
+  new DomainError("invalid_request", message);
+
+function onlyFields(
+  raw: Record<string, unknown>,
+  allowed: readonly string[],
+  what: string,
+): void {
+  const extra = Object.keys(raw).filter((key) => !allowed.includes(key));
+  if (extra.length > 0) {
+    throw invalid(`${what} takes only ${allowed.join(", ")}`);
+  }
+}
+
+function isObject(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw);
+}
+
+function importKey(key: PinnedKey): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    "jwk",
+    { kty: "EC", crv: "P-256", x: key.x, y: key.y, ext: true },
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+}
+
+function validateKey(raw: unknown): PinnedKey {
+  if (!isObject(raw)) {
+    throw invalid("each key is a JWK object");
+  }
+  onlyFields(raw, ["kty", "crv", "kid", "x", "y", "alg", "use"], "a key");
+  const { kty, crv, kid, x, y, alg, use } = raw;
+  if (
+    kty !== "EC" ||
+    crv !== "P-256" ||
+    (alg !== undefined && alg !== "ES256") ||
+    (use !== undefined && use !== "sig")
+  ) {
+    throw invalid('each key is an EC P-256 signing key ("ES256")');
+  }
+  if (typeof kid !== "string" || !KEY_ID_PATTERN.test(kid)) {
+    throw invalid("each key needs a kid of 1 to 128 letters, digits and _.-");
+  }
+  if (
+    typeof x !== "string" ||
+    typeof y !== "string" ||
+    !COORDINATE_PATTERN.test(x) ||
+    !COORDINATE_PATTERN.test(y)
+  ) {
+    throw invalid("each key's x and y are 32 bytes in base64url");
+  }
+  return { kid, x, y };
+}
+
+/**
+ * The settings in a PUT /admin/oidc body, checked. Every key must import
+ * as a P-256 public key; a private key (a JWK with `d`) is refused.
+ */
+export async function validateOidcSettings(
+  raw: Record<string, unknown>,
+): Promise<OidcSettings> {
+  onlyFields(raw, ["issuer", "audience", "keys", "subjects"], "the settings");
+  const { issuer, audience, keys, subjects } = raw;
+  if (typeof issuer !== "string" || !ISSUER_PATTERN.test(issuer)) {
+    throw invalid(
+      "issuer must be https://oidc.cloudflare.com/accounts/<account id> (not the /federated issuer)",
+    );
+  }
+  if (typeof audience !== "string" || !AUDIENCE_PATTERN.test(audience)) {
+    throw invalid("audience must be 1 to 256 printable characters");
+  }
+  if (
+    !Array.isArray(keys) ||
+    keys.length === 0 ||
+    keys.length > MAX_PINNED_KEYS
+  ) {
+    throw invalid(`keys must list 1 to ${MAX_PINNED_KEYS} keys`);
+  }
+  const pinned = keys.map(validateKey);
+  if (new Set(pinned.map((key) => key.kid)).size !== pinned.length) {
+    throw invalid("each key's kid must be different");
+  }
+  try {
+    await Promise.all(pinned.map(importKey));
+  } catch {
+    throw invalid("a key is not a valid P-256 public key");
+  }
+  if (!Array.isArray(subjects) || subjects.length > MAX_SUBJECTS) {
+    throw invalid(`subjects must list at most ${MAX_SUBJECTS} bindings`);
+  }
+  const bound = subjects.map((one): SubjectBinding => {
+    if (!isObject(one)) {
+      throw invalid("each subject binding is an object");
+    }
+    onlyFields(one, ["subject", "client"], "a subject binding");
+    if (typeof one["subject"] !== "string") {
+      throw invalid("each binding needs a subject");
+    }
+    if (!SUBJECT_PATTERN.test(one["subject"])) {
+      throw invalid(
+        "a subject is worker:<WORKER_ID> (a production Worker, not a Preview or local development)",
+      );
+    }
+    return { subject: one["subject"], client: validateName(one["client"]) };
+  });
+  if (new Set(bound.map((one) => one.subject)).size !== bound.length) {
+    throw invalid("each subject may be bound once");
+  }
+  return { issuer, audience, keys: pinned, subjects: bound };
+}
+
+/** Per-isolate copy of the settings (null: none are stored). */
+let cached: {
+  readonly settings: OidcSettings | null;
+  readonly until: number;
+} | null = null;
+/** Imported keys, by their JWK's coordinates. */
+const importedKeys = new Map<string, Promise<CryptoKey>>();
+
+/** The stored settings, or null when OIDC tokens are not set up. */
+export async function loadOidcSettings(
+  env: Cloudflare.Env,
+): Promise<OidcSettings | null> {
+  const now = Date.now();
+  if (cached !== null && cached.until > now) {
+    return cached.settings;
+  }
+  const settings = await env.CONFIG.get<OidcSettings>(KV_KEY, {
+    type: "json",
+    cacheTtl: KV_CACHE_TTL_SECONDS,
+  });
+  cached = { settings, until: Date.now() + CACHE_TTL_MS };
+  return settings;
+}
+
+/** Replaces the settings. Other Workers see them within about a minute. */
+export async function saveOidcSettings(
+  env: Cloudflare.Env,
+  settings: OidcSettings,
+): Promise<void> {
+  await env.CONFIG.put(KV_KEY, JSON.stringify(settings));
+  cached = null;
+}
+
+/** Turns OIDC tokens off. Idempotent. */
+export async function deleteOidcSettings(env: Cloudflare.Env): Promise<void> {
+  await env.CONFIG.delete(KV_KEY);
+  cached = null;
+}
+
+function keyFor(key: PinnedKey): Promise<CryptoKey> {
+  const id = `${key.x}.${key.y}`;
+  let imported = importedKeys.get(id);
+  if (imported === undefined) {
+    imported = importKey(key);
+    // Bounded by what was ever pinned in this isolate's life; a failed
+    // import is not kept.
+    imported.catch(() => importedKeys.delete(id));
+    importedKeys.set(id, imported);
+  }
+  return imported;
+}
+
+function decodeBase64url(text: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(text.replaceAll("-", "+").replaceAll("_", "/"));
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+
+function decodeJson(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
+        decodeBase64url(text),
+      ),
+    );
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isTime(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+/** Whether the claims hold at `nowSeconds` (all but the subject). */
+export function claimsHold(
+  claims: Record<string, unknown>,
+  settings: Pick<OidcSettings, "issuer" | "audience">,
+  nowSeconds: number,
+): boolean {
+  const { iss, aud, iat, exp, nbf } = claims;
+  const audienceOk =
+    aud === settings.audience ||
+    (Array.isArray(aud) && aud.length <= 8 && aud.includes(settings.audience));
+  return (
+    iss === settings.issuer &&
+    audienceOk &&
+    isTime(iat) &&
+    isTime(exp) &&
+    exp > nowSeconds - CLOCK_SKEW_SECONDS &&
+    iat <= nowSeconds + CLOCK_SKEW_SECONDS &&
+    exp > iat &&
+    exp - iat <= MAX_LIFETIME_SECONDS &&
+    (nbf === undefined ||
+      (isTime(nbf) && nbf <= nowSeconds + CLOCK_SKEW_SECONDS))
+  );
+}
+
+/**
+ * The client a Workers OIDC token proves the caller to be, or null when it
+ * proves nothing: not set up, a key not pinned, a bad signature, a claim
+ * that does not hold, a subject not bound or a client deleted.
+ *
+ * `beforeLookup` runs before the client's record is read from KV (after
+ * the signature and claims are checked), as for a client token.
+ */
+export async function clientOfOidcToken(
+  env: Cloudflare.Env,
+  presented: string,
+  requestId: string,
+  beforeLookup?: () => Promise<void>,
+): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
+  const parts = JWT_PATTERN.exec(presented);
+  if (parts === null) {
+    return null;
+  }
+  const [, encodedHeader = "", encodedPayload = "", encodedSignature = ""] =
+    parts;
+  const settings = await loadOidcSettings(env);
+  if (settings === null) {
+    return null;
+  }
+  const header = decodeJson(encodedHeader);
+  if (
+    header === null ||
+    header["alg"] !== "ES256" ||
+    header["crit"] !== undefined ||
+    (header["typ"] !== undefined && header["typ"] !== "JWT")
+  ) {
+    return null;
+  }
+  const kid = header["kid"];
+  const key = settings.keys.find((one) => one.kid === kid);
+  if (key === undefined) {
+    // Not its key id, which the caller chose: the operator compares the
+    // issuer's JWKS with the pinned keys.
+    log(
+      "warn",
+      "an OIDC token is signed by a key that is not pinned; if Cloudflare rotated its keys, pin the new one (PUT /admin/oidc)",
+      { requestId },
+    );
+    return null;
+  }
+  const signature = decodeBase64url(encodedSignature);
+  if (signature.byteLength !== 64) {
+    return null;
+  }
+  const verified = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    await keyFor(key),
+    signature,
+    new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`),
+  );
+  if (!verified) {
+    return null;
+  }
+  const claims = decodeJson(encodedPayload);
+  if (
+    claims === null ||
+    !claimsHold(claims, settings, Math.floor(Date.now() / 1000))
+  ) {
+    return null;
+  }
+  const subject = claims["sub"];
+  const binding = settings.subjects.find((one) => one.subject === subject);
+  if (binding === undefined) {
+    return null;
+  }
+  return clientByName(env, binding.client, beforeLookup);
+}

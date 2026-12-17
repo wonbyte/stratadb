@@ -11,7 +11,8 @@
  * make it `API_TOKEN` and delete the `_NEXT` secret.
  *
  * Data routes also accept per-client tokens that an operator creates and
- * revokes at run time (see clients.ts). The shared `API_TOKEN` counts as
+ * revokes at run time (see clients.ts), and Workers OIDC tokens from a
+ * Worker bound to a client (see oidc.ts). The shared `API_TOKEN` counts as
  * the client "default".
  */
 
@@ -23,6 +24,7 @@ import {
 } from "./clients";
 import { DomainError } from "./errors";
 import { log } from "./log";
+import { clientOfOidcToken, looksLikeJwt } from "./oidc";
 
 /** Matches `Authorization: Bearer <token>`. The scheme is case-insensitive. */
 const BEARER_PATTERN = /^Bearer +(\S+)$/i;
@@ -211,7 +213,9 @@ export async function requireBearerToken(
   }
   const header = request.headers.get("authorization") ?? "";
   const presented = BEARER_PATTERN.exec(header)?.[1];
-  // All comparisons always run, so timing does not tell which matched.
+  // All comparisons always run, so timing does not tell which matched. A
+  // token shaped like a JWT is checked as a Workers OIDC token too (data
+  // routes only): no client token has that shape (`sdb_...`, no dots).
   const [current, upcoming, client] =
     presented === undefined
       ? [false, false, null]
@@ -219,7 +223,9 @@ export async function requireBearerToken(
           secretsMatch(presented, expected),
           next ? secretsMatch(presented, next) : Promise.resolve(false),
           scope === "api"
-            ? clientOfToken(env, presented, beforeLookup)
+            ? looksLikeJwt(presented)
+              ? clientOfOidcToken(env, presented, requestId, beforeLookup)
+              : clientOfToken(env, presented, beforeLookup)
             : Promise.resolve(null),
         ]);
   if (current || upcoming) {

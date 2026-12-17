@@ -10,6 +10,15 @@ changes.
 
 ### Unreleased
 
+- Workers OIDC tokens (prototype): a Worker with an `oidc_tokens` binding
+  can send its `getToken()` JWT instead of a client token, and is the
+  client an operator bound its `worker:<WORKER_ID>` subject to.
+  stratadb checks ES256 against keys the operator pins
+  (`GET`/`PUT`/`DELETE /admin/oidc`; it fetches none), the issuer,
+  audience, lifetime and exact subject. `scripts/oidc-keys.mjs` builds
+  the settings from Cloudflare's published keys. Off until settings are
+  stored; client tokens work as before.
+
 - Checks: semguard 0.11 (`scripts/tool.sh`, checksums from the release).
   Three new rules use its type facts (`ts:method_target`, from
   scip-typescript, now a pinned devDependency): `kv-writers-typed`,
