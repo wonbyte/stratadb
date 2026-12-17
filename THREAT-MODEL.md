@@ -137,7 +137,7 @@ and the docs site do not ship in the Worker.
     storage rather than KV. Enforced:
     `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`; that only `src/clients.ts` and
     `src/config.ts` write the CONFIG namespace (token hashes, runtime config), and only the Directory the
-    SHARD_MAP hint, is checked by semguard `kv-writers`.
+    SHARD_MAP hint, is checked by semguard `kv-writers` and, by type, `kv-writers-typed`.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes
@@ -182,7 +182,7 @@ and the docs site do not ship in the Worker.
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
     `specs/read-cache.spock`. That only `src/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
-    `cacheOrigin` and never the request's URL or Host, is checked by semguard `cache-namespace`.
+    `cacheOrigin` and never the request's URL or Host, is checked by semguard `cache-namespace` and, by type, `cache-namespace-typed`.
   - I23 Every value a request names is validated before it is used: path values, query parameters
     (`prefix` and `after` no longer than a key, numbers as numbers) and the `Idempotency-Key` (an id's length
     and alphabet). Enforced: `src/validation.ts`, the route modules; checked by semguard
@@ -290,7 +290,7 @@ and the docs site do not ship in the Worker.
     no input. Enforced: `src/orphan-sweep.ts`, `src/kv.ts` `blobIdInUse`, `trashOrphans`; modelled in
     `specs/large-values.spock` and `specs/orphan-sweep.spock`; that the sweep deletes nothing itself, and
     that only `src/backup.ts` and `src/large-values.ts` put R2 objects, and only `pruneBackups`,
-    `discardBlob` and `Shard.sweepExpired` (the trash) delete them, is checked by semguard `r2-writers`.
+    `discardBlob` and `Shard.sweepExpired` (the trash) delete them, is checked by semguard `r2-writers` and, by type, `r2-writers-typed`.
   - I17 During and after a slot move, at most one shard accepts writes for the slot, only the shard the
     Directory's map names does, and no acknowledged write is lost, whatever order the Directory's calls
     arrive in: every slot call carries the move's id and a fence, and a shard refuses one older than the

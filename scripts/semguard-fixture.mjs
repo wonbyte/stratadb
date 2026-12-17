@@ -8,6 +8,7 @@
 
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 
 const root = ".semguard/fixture";
 const expectedPath = `${root}/expected.txt`;
@@ -17,7 +18,16 @@ try {
   output = execFileSync(
     process.env["SEMGUARD"] ?? "semguard",
     ["check", "--no-server", "--no-cache", "--root", root],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      // The fixture has no node_modules: the *-typed rules' type facts come
+      // from the repository's scip-typescript.
+      env: {
+        ...process.env,
+        SEMGUARD_SCIP_TYPESCRIPT: resolve("node_modules/.bin/scip-typescript"),
+      },
+    },
   );
 } catch (error) {
   // Exit 1 is the violations this fixture exists to have.

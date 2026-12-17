@@ -1,0 +1,18 @@
+% Only src/read-cache.ts uses the Cache API, whatever name the cache has.
+%
+% cache-namespace.dl finds the name `caches` outside src/read-cache.ts;
+% this finds a call that resolves to Cache#match, #put or #delete, so a
+% cache handed on under another name (a parameter, a field, a cache from
+% `caches.open`) is found too. Every cache key is built in
+% src/read-cache.ts, under this deployment's origin (THREAT-MODEL.md, W5,
+% N6). It reads the project's type facts (`ts:method_target`, from
+% scip-typescript), so it is a rule of its own. CONTRIBUTING.md,
+% "Security rules".
+
+found(File, Line, Target) :-
+  ts:method_target(_, Target, File, Line),
+  matchesRegex(Target, "(^|/)Cache#(match|put|delete)$"),
+  startsWith(File, "src/"),
+  File != "src/read-cache.ts".
+
+found(File, Line, Target)

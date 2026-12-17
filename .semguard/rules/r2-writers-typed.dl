@@ -1,0 +1,36 @@
+% Only their owners write or delete R2 objects, whatever name the bucket has.
+%
+% r2-writers.dl finds a write on a member named BACKUPS or a name declared
+% an R2Bucket; this finds one by its type: any call that resolves to
+% R2Bucket#put, #delete or a multipart upload, so a bucket renamed,
+% destructured, returned or passed on is found too. The owners are
+% r2-writers.dl's: src/backup.ts, src/large-values.ts and
+% src/bucket-owner.ts put; only `pruneBackups`, `discardBlob` and
+% `Shard.sweepExpired` delete (so the orphan sweep deletes nothing
+% itself, I16); nothing starts a multipart upload. It reads the project's
+% type facts (`ts:method_target`, from scip-typescript), so it is a rule
+% of its own. CONTRIBUTING.md, "Security rules".
+
+owner("src/backup.ts").
+owner("src/large-values.ts").
+owner("src/bucket-owner.ts").
+deleter("src/backup.ts#pruneBackups").
+deleter("src/large-values.ts#discardBlob").
+deleter("src/shard.ts#Shard.sweepExpired").
+
+found(File, Line, Target) :-
+  ts:method_target(_, Target, File, Line),
+  matchesRegex(Target, "(^|/)R2Bucket#put$"),
+  startsWith(File, "src/"),
+  !owner(File).
+found(File, Line, Target) :-
+  ts:method_target(From, Target, File, Line),
+  matchesRegex(Target, "(^|/)R2Bucket#delete$"),
+  startsWith(File, "src/"),
+  !deleter(From).
+found(File, Line, Target) :-
+  ts:method_target(_, Target, File, Line),
+  matchesRegex(Target, "(^|/)R2Bucket#\\w*Multipart"),
+  startsWith(File, "src/").
+
+found(File, Line, Target)
