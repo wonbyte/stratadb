@@ -9,7 +9,7 @@
 // --min-requests requests broke its latency budget, or when more than
 // --max-5xx percent of all requests answered 5xx. Routes with fewer
 // requests are listed but not judged: one cold start decides the p99 of a
-// quiet hour. The dataset is the one in wrangler.jsonc
+// quiet hour. The dataset is the one in cloudflare.config.ts
 // (analytics_engine_datasets), stratadb_requests unless you renamed it.
 //
 // Needs CLOUDFLARE_ACCOUNT_ID and ANALYTICS_API_TOKEN, a token with only

@@ -1,15 +1,26 @@
 /**
- * Optional secrets and bindings, which `wrangler types` cannot know about
- * because they are not required (see wrangler.jsonc). The `_NEXT` tokens
- * are set only while a token is being rotated; see auth.ts.
+ * What `cf workers types` cannot infer from cloudflare.config.ts.
+ *
+ * The Durable Object bindings: the config names this Worker's own classes
+ * by string, which types a namespace without its class, so every stub
+ * would lose its RPC methods. Declared here with the class instead.
+ *
+ * Optional secrets and bindings, which the config does not declare because
+ * they are not required. The `_NEXT` tokens are set only while a token is
+ * being rotated; see auth.ts.
  */
 declare namespace Cloudflare {
   interface Env {
+    readonly SHARD: DurableObjectNamespace<import("./shard").Shard>;
+    readonly DIRECTORY: DurableObjectNamespace<import("./directory").Directory>;
+    readonly COORDINATOR: DurableObjectNamespace<
+      import("./coordinator").Coordinator
+    >;
     readonly API_TOKEN_NEXT?: string;
     readonly ADMIN_TOKEN_NEXT?: string;
     /**
      * The export to a Basin Pipelines stream (src/export.ts), present only
-     * when an operator adds the `pipelines` binding (wrangler.jsonc has a
+     * when an operator adds the pipeline binding (cloudflare.config.ts has a
      * commented example). Absent, nothing is exported.
      */
     readonly EXPORT?: import("cloudflare:pipelines").Pipeline<

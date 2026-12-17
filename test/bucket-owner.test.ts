@@ -81,7 +81,7 @@ describe("the backup bucket's owner", () => {
     ) as WorkerRequest;
     const response = await worker.fetch(
       request,
-      // DEPLOYMENT is typed as wrangler.jsonc's value; another deployment's
+      // DEPLOYMENT is typed as cloudflare.config.ts's value; another deployment's
       // is any other name.
       {
         ...env,

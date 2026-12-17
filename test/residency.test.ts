@@ -11,7 +11,7 @@
  * the real namespace, and everything else is the real one. That checks
  * that every stub the Worker takes goes through the jurisdiction, and runs
  * the real objects behind it. The objects themselves run with the env of
- * wrangler.jsonc (no jurisdiction), which reaches the same local objects.
+ * cloudflare.config.ts (no jurisdiction), which reaches the same local objects.
  */
 
 import { createExecutionContext, runInDurableObject } from "cloudflare:test";

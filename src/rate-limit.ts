@@ -2,7 +2,7 @@
  * Per-client rate limiting, using the Workers Rate Limiting binding.
  *
  * The limit itself (requests per period) is part of the binding in
- * wrangler.jsonc and changes with a deploy. Whether limiting is applied at
+ * cloudflare.config.ts and changes with a deploy. Whether limiting is applied at
  * all is a runtime setting (config.ts), so it can be switched off quickly.
  *
  * A request from the internet that authenticates is limited per client
@@ -20,7 +20,7 @@
  * A request without it did not come through Cloudflare's edge. In
  * production that means a call over a SERVICE BINDING from another Worker
  * in the same account (an application using stratadb as its database);
- * locally, a test or `wrangler dev`. All of such an application's users
+ * locally, a test or `npm run dev`. All of such an application's users
  * share one connection, so a per-address limit would throttle the whole
  * application at once, and limiting its own users is the application's
  * job. These calls get a separate, much larger budget per caller instead

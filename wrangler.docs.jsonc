@@ -6,7 +6,7 @@
   "name": "stratadb-docs",
   "compatibility_date": "2026-11-27",
   // Served on its workers.dev address, as stratadb itself is by default
-  // (wrangler.jsonc). For a host of your own, add
+  // (cloudflare.config.ts). For a host of your own, add
   // "routes": [{ "pattern": "<host>", "custom_domain": true }].
   "workers_dev": true,
   "assets": {

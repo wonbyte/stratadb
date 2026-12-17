@@ -1,12 +1,13 @@
+import { loadAndParseConfig } from "@cloudflare/config";
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 // Tests run inside workerd (the real Workers runtime) through the Cloudflare
 // Vitest plugin, so Durable Objects, SQLite storage and RPC behave as they do
-// in production. Bindings come from wrangler.jsonc.
+// in production. Bindings come from cloudflare.config.ts.
 //
-// API_TOKEN and ADMIN_TOKEN are required secrets (wrangler.jsonc, `secrets.required`). The
-// plugin resolves required secrets from .dev.vars, .env or the process
+// API_TOKEN and ADMIN_TOKEN are secrets (`bindings.secret()` in
+// cloudflare.config.ts). The plugin resolves required secrets from .dev.vars, .env or the process
 // environment; setting them here gives the tests fixed values on every
 // machine, including CI, without a secrets file. The bindings below set
 // them again, over a developer's .dev.vars, whose example values the
@@ -17,13 +18,20 @@ const TEST_TOKENS = {
 };
 Object.assign(process.env, TEST_TOKENS);
 
+// cloudflare.config.ts as cf reads it, for test/repo-config.test.ts: the
+// tests run inside workerd, which cannot load the config themselves.
+const { config: cloudflareConfig } = await loadAndParseConfig(
+  new URL("./cloudflare.config.ts", import.meta.url).pathname,
+  { mode: "production" },
+);
+
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      wrangler: { configPath: "./wrangler.jsonc" },
+      config: true,
       // The tests call the Worker directly, which counts as a service-
       // binding call with no caller name: thousands a minute, far beyond
-      // the production limit in wrangler.jsonc. Only this binding is
+      // the production limit in cloudflare.config.ts. Only this binding is
       // raised; RATE_LIMITER keeps its production value, which a test
       // checks.
       miniflare: {
@@ -39,6 +47,7 @@ export default defineConfig({
   ],
   test: {
     include: ["test/**/*.test.ts"],
+    provide: { cloudflareConfig: JSON.parse(JSON.stringify(cloudflareConfig)) },
     // Several tests drive hundreds of Durable Object round trips (a whole
     // rebalance, a crash matrix). The default of 5 seconds is too tight on
     // a small CI machine.

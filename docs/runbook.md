@@ -11,7 +11,7 @@ export AUTH="authorization: Bearer <ADMIN_TOKEN>"
 export DATA_AUTH="authorization: Bearer <API_TOKEN>"
 ```
 
-Worker names and datasets below are the defaults in `wrangler.jsonc`
+Worker names and datasets below are the defaults in `cloudflare.config.ts`
 (`stratadb`, `stratadb_requests`); use yours if you changed them. Serve
 a deployment with real data on a custom domain, not on its `workers.dev`
 address: the Cache
@@ -28,7 +28,7 @@ deployment closely, before real data depends on it.
 | Area                                     | Why it could not be verified locally            |
 | ---------------------------------------- | ----------------------------------------------- |
 | A deploy itself                          | needs a Cloudflare account                      |
-| Automatic creation of KV and R2          | happens on the first real `wrangler deploy`     |
+| Automatic creation of KV and R2          | happens on the first real `cf deploy`           |
 | KV propagation delay (shard map, config) | local KV is instantly consistent                |
 | Cache API across locations and its TTLs  | one local cache; simulator ignores fake timers  |
 | Analytics Engine data and queries        | local binding accepts writes but stores nothing |
@@ -105,10 +105,11 @@ Two in a row, or 5xx, warrant a look at the logs.
 
 ## Logs
 
-Every log line is one JSON object (Workers Logs, or `npx wrangler tail
-stratadb`). Useful fields are below.
+Every log line is one JSON object (Workers Logs, `npx cf observability
+tail --worker stratadb`, or `npx wrangler tail stratadb`). Useful fields
+are below.
 
-`wrangler tail` is not filtered like Workers Logs: it streams each
+Neither tail is filtered like Workers Logs: each can stream an
 invocation's trace event to your terminal, with the request's URL (its
 path names keys, account ids, prefixes and cursors), and with
 `--format json` its headers. Keep its output out of shared terminals,
@@ -155,7 +156,7 @@ failed`, `cache read failed; treated as a miss`, `rate limiter
 unavailable; request allowed`); a failed cache read is answered by the
 shard, as a miss. The platform's own per-request lines
 (Workers Logs invocation logs, which record the URL and headers) and
-traces are turned off in `wrangler.jsonc` for the same reason, so every
+traces are turned off in `cloudflare.config.ts` for the same reason, so every
 line in Workers Logs is one of the Worker's own.
 
 Messages worth alerting on:
@@ -187,7 +188,7 @@ Three views in the Cloudflare dashboard (**Workers & Pages** >
   `shard` name; a pooled coordinator's do not), then filter on it to see
   everything that object logged, across requests and alarm runs. The
   namespace's **Metrics** tab filters its charts the same way, by id or
-  by name (`shard-3`, `directory`). Traces stay off (`wrangler.jsonc`,
+  by name (`shard-3`, `directory`). Traces stay off (`cloudflare.config.ts`,
   G1 in THREAT-MODEL.md): do not turn them on to get per-instance spans,
   because their spans record request URLs, which name keys and account
   ids. The logs are enough.
@@ -210,7 +211,7 @@ Three views in the Cloudflare dashboard (**Workers & Pages** >
 
 ## Metrics
 
-The dataset in `wrangler.jsonc` (`stratadb_requests` by default), in Workers
+The dataset in `cloudflare.config.ts` (`stratadb_requests` by default), in Workers
 Analytics Engine.
 
 Request rate, errors and latency by route, last hour:
@@ -277,7 +278,7 @@ smoke test, and nothing else, against a deployment with real data
 
 ```sh
 git switch main && git pull --ff-only && npm ci && npm run check
-npx wrangler deploy
+npx cf deploy --durable-objects-code-update-mode deferred --durable-objects-code-update-max-delay 300
 SMOKE_URL=$URL SMOKE_API_TOKEN=... SMOKE_ADMIN_TOKEN=... \
   node scripts/smoke.mjs --read-only
 ```
@@ -286,9 +287,15 @@ Nothing exercises a new version on Cloudflare before the deployment gets
 it: review the change before deploying, because whoever deploys is the
 last check.
 
-- **Always `wrangler deploy`.** The configuration declares Durable Object
-  classes in `exports`; `wrangler versions upload` and gradual rollouts are
-  rejected.
+- **Always a whole `cf deploy`.** The configuration declares Durable
+  Object classes in `exports`; version uploads and gradual rollouts are
+  rejected. Never run a plain `wrangler deploy` here: Wrangler does not
+  read `cloudflare.config.ts`, finds no configuration of its own and
+  offers to set the directory up as a static site.
+- **Always pass the two code update flags** shown above. Durable Object
+  code updates are deploy options, not part of `cloudflare.config.ts`; a
+  deploy without them uses Cloudflare's default, which may differ from
+  the window described under "Old and new code side by side".
 - **A deploy that changes `exports` cannot be rolled back across.** Adding,
   renaming or removing a Durable Object class is one-way. Ship such a
   change on its own.
@@ -310,17 +317,19 @@ last check.
   know: it refuses the rows, and the move stalls until it is aborted or
   both shards run the same code. That cannot be fixed in the older code.
 - **Rolling back code** that did not change `exports`: revert the change
-  on `main` and deploy the revert by hand, or `npx wrangler rollback`. Data written by the newer code stays; that is what
+  on `main` and deploy the revert by hand (with the flags above), or
+  `npx wrangler rollback --name stratadb` (`cf` has no rollback command
+  yet; Wrangler stays installed for it). Data written by the newer code stays; that is what
   expand-then-contract is for.
 
 ### Old and new code side by side
 
 A deploy does not restart every Durable Object at once. One that is busy
 keeps running the old code for up to five minutes (`max_delay`, 300
-seconds, under `durable_objects.code_update_strategy` in
-`wrangler.jsonc`), then restarts on the new code; an idle one starts on
-the new code at its next request. So for up to five minutes after
-`wrangler deploy` returns, some shards, the Directory and some
+seconds, from the deploy's `--durable-objects-code-update-mode deferred
+--durable-objects-code-update-max-delay 300`), then restarts on the new
+code; an idle one starts on the new code at its next request. So for up
+to five minutes after `cf deploy` returns, some shards, the Directory and some
 coordinators run the old version and the rest the new one, and the
 Worker in front of them is already new. That is the window
 expand-then-contract is for, and it is why the rules above say to wait
@@ -337,19 +346,20 @@ a Durable Object), deploy with every object restarted on the new code
 at once:
 
 ```sh
-npx wrangler deploy --durable-objects-code-update-mode immediate
+npx cf deploy --durable-objects-code-update-mode immediate
 ```
 
 In-flight requests and two-phase commits are cut off; clients retry
 with the same idempotency key, and the recovery alarms finish what was
-in flight. The flag applies to that one deploy only. Use `wrangler
-deploy`, never `wrangler versions deploy`: the `exports` block rejects
-version uploads. The flag also works with `npx wrangler rollback`.
+in flight. The flag applies to that one deploy only. Use a whole
+`cf deploy`, never a version upload: the `exports` block rejects version
+uploads. The flag also works with `npx wrangler rollback --name
+stratadb`.
 
 ### Tokens
 
-There are two, both Wrangler secrets of the Worker (set with the first
-deploy's `--secrets-file` or `npx wrangler secret put`):
+There are two, both secrets of the Worker (set with the first deploy's
+`--secrets-file` or `npx wrangler secret put --name stratadb`):
 
 - `API_TOKEN` for applications: key-value, transactions and the ledger.
 - `ADMIN_TOKEN` for operators: everything below `/admin` (rebalancing,
@@ -357,10 +367,14 @@ deploy's `--secrets-file` or `npx wrangler secret put`):
 
 They must differ. To rotate one without cutting clients off, first add
 the new value as `API_TOKEN_NEXT` (or `ADMIN_TOKEN_NEXT`) with
-`npx wrangler secret put API_TOKEN_NEXT`, so that both are accepted; move
-every client to it; then set it as `API_TOKEN` with
-`npx wrangler secret put API_TOKEN` and remove the `_NEXT` secret with
-`npx wrangler secret delete API_TOKEN_NEXT`.
+`npx wrangler secret put API_TOKEN_NEXT --name stratadb`, so that both
+are accepted; move every client to it; then set it as `API_TOKEN` with
+`npx wrangler secret put API_TOKEN --name stratadb` and remove the `_NEXT`
+secret with `npx wrangler secret delete API_TOKEN_NEXT --name stratadb`.
+These stay Wrangler commands because `wrangler secret put` prompts for
+the value; `cf workers secrets update` takes it on the command line,
+where shell history keeps it. Wrangler does not read
+`cloudflare.config.ts`, so always pass `--name`.
 
 **Protect `/admin`.** If the deployment has a custom domain, put a
 Cloudflare Access application on `<host>/admin*` (service token for
@@ -460,7 +474,7 @@ or stop the applications).
 | stop rate limiting during an incident   | `rateLimitEnabled: false`   |
 | stop the orphan sweep (below)           | `orphanSweepEnabled: false` |
 
-The rate limits themselves are in `wrangler.jsonc` and change with a
+The rate limits themselves are in `cloudflare.config.ts` and change with a
 deploy: 600 requests per minute per client, the same number of failed
 authentications per client address (an IPv6 address counts by its /48
 network), and 6,000 per minute
@@ -582,7 +596,7 @@ mean to hand a bucket to a new deployment, such as one rebuilt under a new
 name after the old one is gone for good, overwrite that object with the
 new `DEPLOYMENT` (`npx wrangler r2 object put
 <bucket>/stratadb/deployment --pipe --remote` with the name on
-stdin) before the
+stdin, which needs no configuration) before the
 new deployment writes, and make sure the old one is no longer running.
 
 **Retention.** Every point of the last 30 days can be restored. After each
@@ -992,9 +1006,9 @@ accounts that can never be removed.
 To measure a real deployment, deploy the current code by hand as a
 separate, throwaway Worker with its own empty Durable Objects, KV
 namespaces and R2 bucket. Do it from a separate checkout whose
-`wrangler.jsonc` has a different `name` and `vars.DEPLOYMENT` (such as
-`stratadb-loadtest`), a different `bucket_name` and dataset, rate limit
-`namespace_id`s no other Worker uses and limits too high to trip (all the
+`cloudflare.config.ts` has a different `worker.name` and `env.DEPLOYMENT`
+(such as `stratadb-loadtest`), a different `env.BACKUPS` bucket and
+`env.METRICS` dataset, rate limit `namespace`s no other Worker uses and limits too high to trip (all the
 load comes from one machine). Never only `--name`: the bucket name and the
 rate limit counters would still be the real deployment's. Then:
 
@@ -1026,10 +1040,9 @@ Numbers from workers.dev err on the slow side: the read cache stores
 nothing there, so every read goes to a shard.
 
 Afterwards delete the throwaway Worker and its resources by hand:
-`npx wrangler delete` from that checkout, then its two KV namespaces
-(`npx wrangler kv namespace list`, then `npx wrangler kv namespace delete
---namespace-id <id>`) and its bucket (empty it, then
-`npx wrangler r2 bucket delete <name>`). Check every name twice before
+`npx cf workers delete <worker>`, then its two KV namespaces
+(`npx cf kv namespaces list`, then `npx cf kv namespaces delete <id>`)
+and its bucket (empty it, then `npx cf r2 buckets delete <name>`). Check every name twice before
 deleting: nothing stops these commands from deleting the real
 deployment's.
 
@@ -1065,23 +1078,23 @@ the README, not the tour.
 
 ## Limits
 
-| Limit                            | Value                  | Where                 |
-| -------------------------------- | ---------------------- | --------------------- |
-| Key size                         | 512 bytes              | `src/validation.ts`   |
-| Value size, in the shard         | 65,536 bytes           | `src/validation.ts`   |
-| Value size, in R2                | 25 MiB                 | `src/large-values.ts` |
-| Time-to-live                     | 1 second to 10 years   | `src/routes-kv.ts`    |
-| Keys per batch read              | 100                    | `src/routes-batch.ts` |
-| Keys per listing page            | 1,000                  | `src/kv.ts`           |
-| Account and transfer id          | 128 characters         | `src/validation.ts`   |
-| One transfer                     | 10^12 minor units      | `src/validation.ts`   |
-| An account balance               | 4 x 10^15 minor units  | `src/validation.ts`   |
-| Keys per transaction             | 64 read, 16 written    | `src/kv.ts`           |
-| Snapshot (old version) retention | 5 minutes              | `src/kv.ts`           |
-| Idempotency key retention        | 24 hours (client keys) | `src/kv.ts`           |
-| Shards                           | 64                     | `src/shard-map.ts`    |
-| Requests per client              | 600 per minute         | `wrangler.jsonc`      |
-| Deep audit                       | 200,000 ledger entries | `src/audit.ts`        |
+| Limit                            | Value                  | Where                  |
+| -------------------------------- | ---------------------- | ---------------------- |
+| Key size                         | 512 bytes              | `src/validation.ts`    |
+| Value size, in the shard         | 65,536 bytes           | `src/validation.ts`    |
+| Value size, in R2                | 25 MiB                 | `src/large-values.ts`  |
+| Time-to-live                     | 1 second to 10 years   | `src/routes-kv.ts`     |
+| Keys per batch read              | 100                    | `src/routes-batch.ts`  |
+| Keys per listing page            | 1,000                  | `src/kv.ts`            |
+| Account and transfer id          | 128 characters         | `src/validation.ts`    |
+| One transfer                     | 10^12 minor units      | `src/validation.ts`    |
+| An account balance               | 4 x 10^15 minor units  | `src/validation.ts`    |
+| Keys per transaction             | 64 read, 16 written    | `src/kv.ts`            |
+| Snapshot (old version) retention | 5 minutes              | `src/kv.ts`            |
+| Idempotency key retention        | 24 hours (client keys) | `src/kv.ts`            |
+| Shards                           | 64                     | `src/shard-map.ts`     |
+| Requests per client              | 600 per minute         | `cloudflare.config.ts` |
+| Deep audit                       | 200,000 ledger entries | `src/audit.ts`         |
 
 ## Known gaps
 

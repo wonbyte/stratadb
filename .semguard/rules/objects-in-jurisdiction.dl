@@ -1,6 +1,6 @@
 % Every Durable Object stub is taken in the deployment's jurisdiction.
 %
-% With `JURISDICTION` set (wrangler.jsonc), every Shard, Directory and
+% With `JURISDICTION` set (cloudflare.config.ts), every Shard, Directory and
 % Coordinator must live in that jurisdiction: an object made outside it
 % would hold data outside it, and, since the same name is a different
 % object in each jurisdiction, would be an empty twin of the real one.

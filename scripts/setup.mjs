@@ -5,13 +5,13 @@
 //       Creates .dev.vars from .dev.vars.example if it is missing (npm run
 //       dev runs this first), so a fresh clone works without a copy step.
 //   npm run setup [-- --secrets-file <path>]
-//       Before a first deploy: checks Node.js, the names in wrangler.jsonc
-//       and that Wrangler is logged in, writes two new random tokens
+//       Before a first deploy: checks Node.js, the names in
+//       cloudflare.config.ts and that cf is logged in, writes two new random tokens
 //       (API_TOKEN, ADMIN_TOKEN) to a secrets file only you can read
 //       (default ~/stratadb.secrets), and prints the commands to deploy.
 //
 // It never deploys, never changes anything on Cloudflare and never prints
-// a token: the tokens exist only in the secrets file, which Wrangler
+// a token: the tokens exist only in the secrets file, which `cf deploy`
 // uploads with the first deploy (docs/deploying.md).
 
 import { spawnSync } from "node:child_process";
@@ -23,41 +23,14 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** Names in wrangler.jsonc that a second deployment in one account must change. */
+/** Names in cloudflare.config.ts that a second deployment in one account must change. */
 const DEFAULTS = {
   name: "stratadb",
   bucket: "stratadb-backups",
   dataset: "stratadb_requests",
 };
 
-/**
- * JSONC to JSON: drops // and block comments and trailing commas, leaving
- * strings (which may hold "//", as URLs do) untouched.
- */
-export function stripJsonc(text) {
-  let out = "";
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-      out += text.slice(i, j + 1);
-      i = j + 1;
-    } else if (c === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-    } else if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end === -1 ? text.length : end + 2;
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out.replace(/,(\s*[}\]])/g, "$1");
-}
-
-/** Whether version `have` ("v22.19.0") is at least `want` ("22.19.0"). */
+/** Whether version `have` ("v22.23.0") is at least `want` ("22.23.0"). */
 export function atLeast(have, want) {
   const a = have.replace(/^v/, "").split(".").map(Number);
   const b = want.split(".").map(Number);
@@ -82,7 +55,7 @@ function fail(message) {
   process.exit(1);
 }
 
-function deploy(args) {
+async function deploy(args) {
   let secrets = join(homedir(), "stratadb.secrets");
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--secrets-file" && args[i + 1])
@@ -99,20 +72,25 @@ function deploy(args) {
   }
   console.log(`✓ Node.js ${process.version}`);
 
-  const config = JSON.parse(
-    stripJsonc(readFileSync(join(ROOT, "wrangler.jsonc"), "utf8")),
+  // Loaded the way cf loads it, which also checks it.
+  const { loadAndParseConfig } = await import("@cloudflare/config");
+  const { config } = await loadAndParseConfig(
+    join(ROOT, "cloudflare.config.ts"),
+    { mode: "production" },
   );
-  const name = config.name;
-  if (config.vars?.DEPLOYMENT !== name) {
+  const worker = config.worker;
+  const name = worker.name;
+  const env = worker.env ?? {};
+  if (env.DEPLOYMENT?.value !== name) {
     fail(
-      `wrangler.jsonc: vars.DEPLOYMENT (${config.vars?.DEPLOYMENT}) must ` +
+      `cloudflare.config.ts: env.DEPLOYMENT (${env.DEPLOYMENT?.value}) must ` +
         `equal name (${name}): it namespaces the read cache`,
     );
   }
-  const bucket = config.r2_buckets?.[0]?.bucket_name;
-  const dataset = config.analytics_engine_datasets?.[0]?.dataset;
+  const bucket = env.BACKUPS?.name;
+  const dataset = env.METRICS?.name;
   console.log(
-    `✓ wrangler.jsonc: Worker ${name}, bucket ${bucket}, dataset ${dataset}`,
+    `✓ cloudflare.config.ts: Worker ${name}, bucket ${bucket}, dataset ${dataset}`,
   );
   if (
     name === DEFAULTS.name ||
@@ -121,24 +99,37 @@ function deploy(args) {
   ) {
     console.log(
       "  The default names are fine for the first stratadb in an account; " +
-        "a second one must change name, vars.DEPLOYMENT, the bucket, the " +
-        "dataset and the rate limits' namespace_ids (docs/deploying.md).",
+        "a second one must change name, env.DEPLOYMENT, the bucket, the " +
+        "dataset and the rate limits' namespaces (docs/deploying.md).",
     );
   }
 
-  const wrangler = join(ROOT, "node_modules", ".bin", "wrangler");
-  if (!existsSync(wrangler))
-    fail("Wrangler is not installed: run npm ci first");
-  const who = spawnSync(wrangler, ["whoami"], { encoding: "utf8" });
-  if (who.status !== 0 || /not authenticated/i.test(who.stdout + who.stderr)) {
+  const cf = join(ROOT, "node_modules", ".bin", "cf");
+  if (!existsSync(cf)) fail("cf is not installed: run npm ci first");
+  const who = spawnSync(cf, ["auth", "whoami"], { encoding: "utf8" });
+  if (
+    who.status !== 0 ||
+    /not (authenticated|logged in)/i.test(who.stdout + who.stderr)
+  ) {
     fail(
-      "Wrangler is not logged in: run `npx wrangler login` (or export " +
+      "cf is not logged in: run `npx cf auth login` (or export " +
         "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID), then run this again",
     );
   }
-  console.log(
-    "✓ Wrangler is logged in (`npx wrangler whoami` shows the account)",
-  );
+  console.log("✓ cf is logged in (`npx cf auth whoami` shows the account)");
+
+  // `cf deploy --secrets-file` lets a variable of the same name in the
+  // environment override the file's value, which would upload a token
+  // nobody saved.
+  for (const name of ["API_TOKEN", "ADMIN_TOKEN"]) {
+    if (process.env[name] !== undefined) {
+      fail(
+        `${name} is set in this shell's environment, and \`cf deploy ` +
+          "--secrets-file` would upload it instead of the file's value: " +
+          `unset ${name}, then run this again`,
+      );
+    }
+  }
 
   if (existsSync(secrets)) {
     console.log(`✓ ${secrets} already exists: kept as it is, no new tokens`);
@@ -160,11 +151,14 @@ function deploy(args) {
 Next, from this directory:
 
   1. See what would be deployed, without deploying:
-       npx wrangler deploy --dry-run
+       npx cf deploy --dry-run
   2. Deploy, uploading both tokens with the code:
-       npx wrangler deploy --secrets-file ${secrets}
+       npx cf deploy --secrets-file ${secrets} \\
+         --durable-objects-code-update-mode deferred \\
+         --durable-objects-code-update-max-delay 300
   3. Save both tokens from ${secrets} in a password manager, then delete
-     the file. Later deploys are a plain \`npx wrangler deploy\`.
+     the file. Later deploys leave out --secrets-file (docs/runbook.md,
+     "Deploying").
   4. Check it, read-only:
        SMOKE_URL=https://<your address> SMOKE_API_TOKEN=... SMOKE_ADMIN_TOKEN=... \\
          node scripts/smoke.mjs --read-only
@@ -179,5 +173,5 @@ if (
 ) {
   const args = process.argv.slice(2);
   if (args[0] === "--dev") dev();
-  else deploy(args);
+  else await deploy(args);
 }

@@ -1,5 +1,5 @@
 /**
- * Authentication: bearer tokens supplied as Wrangler secrets (`.dev.vars`
+ * Authentication: bearer tokens supplied as Worker secrets (`.dev.vars`
  * locally). `API_TOKEN` opens the data routes; `ADMIN_TOKEN` opens the
  * operator routes below /admin. Each token opens only its own routes.
  *
@@ -187,7 +187,7 @@ export async function requireBearerToken(
     );
     throw new DomainError("unavailable", "authentication is misconfigured");
   }
-  // A request to a loopback address, as `wrangler dev` serves them, may use
+  // A request to a loopback address, as `npm run dev` serves them, may use
   // the example tokens. On Cloudflare a request is routed by its host name,
   // which is then the deployment's own; only a service binding's caller,
   // trusted as much as the admin token, could send another.

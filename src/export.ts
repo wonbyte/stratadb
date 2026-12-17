@@ -3,7 +3,7 @@
  *
  * Off by default
  *  The export runs only when the Worker has a pipeline binding named
- *  `EXPORT` (wrangler.jsonc has a commented example). Without one nothing
+ *  `EXPORT` (cloudflare.config.ts has a commented example). Without one nothing
  *  here runs, nothing is kept for it, and it costs nothing.
  *
  * Where records come from

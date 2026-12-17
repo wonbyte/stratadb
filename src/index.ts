@@ -287,7 +287,7 @@ async function respond(ctx: RequestContext): Promise<Response> {
 }
 
 /**
- * The Cron Trigger (wrangler.jsonc `triggers`): runs the orphan sweep for
+ * The Cron Trigger (cloudflare.config.ts `triggers`): runs the orphan sweep for
  * a bounded time (orphan-sweep.ts). The Directory checks read-only mode and
  * `orphanSweepEnabled` itself, so the admin route obeys them too; reading
  * the configuration here as well spares it a call when the sweep is off.

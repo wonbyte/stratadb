@@ -1,7 +1,7 @@
 /**
  * Which deployment the backup bucket belongs to.
  *
- * The bucket is named in wrangler.jsonc, not derived from the Worker's
+ * The bucket is named in cloudflare.config.ts, not derived from the Worker's
  * name, and its keys carry no deployment: change logs and snapshots are
  * `shards/<shard>/...` and every deployment names its shards `shard-<n>`,
  * large values are `blobs/<id>`. Two deployments given one bucket would
@@ -22,7 +22,7 @@ export const OWNER_KEY = "stratadb/deployment";
 export class BucketOwnedElsewhere extends Error {
   constructor() {
     super(
-      "the backup bucket belongs to another deployment: give this one a bucket of its own (wrangler.jsonc r2_buckets)",
+      "the backup bucket belongs to another deployment: give this one a bucket of its own (cloudflare.config.ts env.BACKUPS)",
     );
     this.name = "BucketOwnedElsewhere";
   }

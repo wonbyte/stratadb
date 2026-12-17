@@ -16,22 +16,24 @@
     }
   },
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=22.23.0"
   },
   "scripts": {
-    "dev": "node scripts/setup.mjs --dev && wrangler dev",
+    "dev": "node scripts/setup.mjs --dev && cf dev",
     "setup": "node scripts/setup.mjs",
-    "types": "wrangler types",
+    "types": "cf workers types",
     "docs": "node scripts/build-docs.mjs",
     "format": "prettier --write .",
     "test": "vitest run",
-    "check": "wrangler types --check && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && node scripts/build-docs.mjs && npm run semguard && npm run spock && vitest run",
+    "check": "cf workers types && tsc && tsc -p test && tsc -p client --noEmit && prettier --check . && node scripts/build-docs.mjs && npm run semguard && npm run spock && vitest run",
     "semguard": "scripts/semguard.sh check",
     "spock": "scripts/spock.sh"
   },
   "devDependencies": {
+    "@cloudflare/config": "1.2.0",
     "@cloudflare/vitest-plugin": "1.11.3",
     "@sourcegraph/scip-typescript": "0.6.2",
+    "cf": "1.1.0",
     "marked": "18.4.1",
     "prettier": "3.10.2",
     "typescript": "7.0.2",

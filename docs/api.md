@@ -23,7 +23,7 @@ Every `GET` route also answers `HEAD`, with the same status and headers
 and no body. `GET /health` answers
 `{ "status": "ok", "version": "<id>", "jurisdiction": null }`: the id of
 the Worker version that served it, or `null` where the runtime gives none
-(`wrangler dev`, or a Worker without the version metadata binding), and
+(`npm run dev`, or a Worker without the version metadata binding), and
 the jurisdiction its data is kept in (`"eu"`, `"us"`, `"fedramp"`, or
 `null` for none; [deploying](deploying.md#data-residency)). It answers 503
 with `"status": "misconfigured"` and a `reason` when the jurisdiction

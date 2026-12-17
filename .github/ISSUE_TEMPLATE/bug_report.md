@@ -16,6 +16,6 @@ The requests (method, path, headers, body), with tokens removed.
 
 - The `requestId` of a failing response, if you have one:
 - Client version, if you use `@wonbyte/stratadb-client`:
-- Local (`wrangler dev`) or deployed:
+- Local (`npm run dev`) or deployed:
 
 For security issues, please use SECURITY.md instead.

@@ -5,7 +5,7 @@ your own Cloudflare account by hand.
 
 ## Develop
 
-Requires Node.js 22.19 or newer (CI uses the version in `.nvmrc`).
+Requires Node.js 22.23 or newer (CI uses the version in `.nvmrc`).
 
 ```sh
 npm ci
@@ -21,10 +21,12 @@ name, `npm rebuild <package> --ignore-scripts=false`, rather than turning
 scripts back on.
 
 `npm run check` is the gate: it must pass before every commit. After changing
-`wrangler.jsonc`, run `npm run types` to regenerate
-`worker-configuration.d.ts` (never edit that file by hand).
+`cloudflare.config.ts`, run `npm run types` to regenerate
+`.cloudflare/types/index.d.ts`, the `Env` type inferred from it. The file
+is generated and not committed: `npm run check` regenerates it first, so
+never edit it by hand.
 
-`npm run check` runs, in order: `wrangler types --check`, `tsc` (the
+`npm run check` runs, in order: `cf workers types`, `tsc` (the
 Worker, the tests, the client), `prettier --check`, the docs build,
 `npm run semguard` (the security rules in `.semguard/rules`, see
 [CONTRIBUTING](../CONTRIBUTING.md#security-rules)), `npm run spock` and,
@@ -46,7 +48,7 @@ scripts/spock.sh check specs/transfer.spock --model no_attempts --ignore-expect
 GitHub Actions builds and tests stratadb and publishes the client; it
 never deploys. `.github/workflows/ci.yml` runs on every pull request and
 every push to `main`: **check** (`npm run check`, on the Node.js of
-`.nvmrc`) and **oldest-node** (the same check on Node.js 22.19, the oldest
+`.nvmrc`) and **oldest-node** (the same check on Node.js 22.23, the oldest
 that `package.json` allows). Both run on GitHub-hosted runners with a
 read-only `GITHUB_TOKEN`.
 
@@ -74,14 +76,15 @@ require approval for workflows from fork pull requests (Settings → Actions
 ## Deploy to your own account
 
 Every deployment, this repository's own included, is made by hand with
-Wrangler from `wrangler.jsonc` as it is: the file local development and
+Cloudflare's `cf` CLI (a pinned dev dependency, run as `npx cf`) from
+`cloudflare.config.ts` as it is: the file local development and
 the tests use is also the deployment's configuration, and nothing in it
 belongs to an account. stratadb runs on any Cloudflare account with R2
 enabled (Workers Paid is recommended for production: higher request, CPU
 and storage limits).
 
 **The short way.** After choosing the names (step 3), `npm run setup`
-checks Node.js, `wrangler.jsonc` and that Wrangler is logged in, writes
+checks Node.js, `cloudflare.config.ts` and that `cf` is logged in, writes
 two new random tokens to `~/stratadb.secrets` (mode 600; another path
 with `npm run setup -- --secrets-file <path>`) and prints the deploy
 command and what to do after. It never deploys, never prints a token and
@@ -90,48 +93,48 @@ checks and prints, in full.
 
 1. **Enable R2** once in the Cloudflare dashboard (R2 Object Storage)
    before the first bucket can be created. Without it the deploy fails.
-2. **Log in.** `npx wrangler login`, or export `CLOUDFLARE_API_TOKEN` (a
+2. **Log in.** `npx cf auth login`, or export `CLOUDFLARE_API_TOKEN` (a
    token from the "Edit Cloudflare Workers" template; for a custom domain
    it must also edit Workers Routes and DNS on that zone) and
    `CLOUDFLARE_ACCOUNT_ID`.
-3. **Choose the names** in `wrangler.jsonc`. The defaults work for a first
+3. **Choose the names** in `cloudflare.config.ts`. The defaults work for a first
    try; for a deployment you keep, look at each:
-   - `name` and `vars.DEPLOYMENT`: the Worker's name, unique in the
+   - `worker.name` and `env.DEPLOYMENT`: the Worker's name, unique in the
      account. Keep the two equal: `DEPLOYMENT` namespaces the read cache.
      A different name is a different deployment, with its own Durable
      Object data and KV namespaces, but not its own bucket, dataset or
      rate limits: those are the names below, and a second deployment in
      the same account must change each of them too.
-   - `r2_buckets[0].bucket_name`: the bucket for change logs, snapshots
-     and large values. The first deploy creates it if it does not exist
-     (or `npx wrangler r2 bucket create <name>` beforehand). One bucket
+   - `env.BACKUPS` (`bindings.r2({ name })`): the bucket for change logs,
+     snapshots and large values. The first deploy creates it if it does
+     not exist (or `npx cf r2 buckets create --name <name>` beforehand). One bucket
      per deployment: the first deployment to write claims it (an object
      `stratadb/deployment` holding its `DEPLOYMENT`), and another one
      given the same bucket fails every backup and large-value write
      (logged as `BucketOwnedElsewhere`) rather than overwrite the first
      one's backups or sweep its large values.
-   - `kv_namespaces`: without an `id` the first deploy creates both
-     namespaces and later deploys find them through the Worker. To bind
-     namespaces you created yourself (with `npx wrangler kv namespace
-create`), add each one's `"id"`, so a deleted and re-created Worker
-     still binds the same ones.
-   - `analytics_engine_datasets[0].dataset`: the request metrics dataset,
-     created on the first write.
-   - `ratelimits`: `simple.limit` is requests per minute per client, and
+   - `env.SHARD_MAP` and `env.CONFIG` (`bindings.kv({})`): without an `id`
+     the first deploy creates both namespaces and later deploys find them
+     through the Worker. To bind namespaces you created yourself, pass
+     each one's `{ id: "<namespace id>" }`, so a deleted and re-created
+     Worker still binds the same ones.
+   - `env.METRICS`: the request metrics dataset, created on the first
+     write.
+   - `env.RATE_LIMITER` and `env.CALLER_RATE_LIMITER`: `simple.limit` is requests per minute per client, and
      failed authentications per minute per address (an IPv6 address by
      its /48) (`RATE_LIMITER`), and service-binding calls per minute per
      caller name (`CALLER_RATE_LIMITER`, 6,000; size it at a few times
      your busiest caller's busiest minute; the tests raise it in
      `vitest.config.ts`). The caller name is whatever the calling Worker
      sends in `x-stratadb-caller`, so this limit catches runaway loops,
-     not a caller that changes its name. A `namespace_id` is a positive
+     not a caller that changes its name. A `namespace` is a positive
      integer no other Worker on the account uses: two Workers with the same
      id share one counter.
-   - For a custom domain, add a `routes` entry with your host as `pattern`
-     and `"custom_domain": true`, and set `"workers_dev": false`. On
+   - For a custom domain, add `domains: ["<host>"]` to `worker` and set
+     `workersDev: false`. On
      `workers.dev` everything works but the read cache: the Cache API
      stores nothing there, so every read goes to a shard.
-   - `vars.JURISDICTION`: empty (no jurisdiction) unless the data must
+   - `env.JURISDICTION`: empty (no jurisdiction) unless the data must
      stay in one; see [Data residency](#data-residency) before the first
      deploy, since it cannot be changed once the deployment holds data.
    - Give stratadb a zone of its own. The Cache API is shared by every
@@ -147,12 +150,15 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
 4. **Check what will be deployed**, without deploying anything:
 
    ```sh
-   npx wrangler deploy --dry-run
+   npx cf deploy --dry-run
    ```
+
+   It builds the Worker (with Wrangler's bundler, which `cf` calls) and
+   lists every binding, and uploads nothing.
 
 5. **Deploy with both secrets.** `API_TOKEN` (for applications) and
    `ADMIN_TOKEN` (for operators, on `/admin`) are required
-   (`secrets.required` in `wrangler.jsonc`) and must be different values:
+   (`bindings.secret()` in `cloudflare.config.ts`) and must be different values:
    if a data token (`API_TOKEN` or `API_TOKEN_NEXT`) equals an admin token
    (`ADMIN_TOKEN` or `ADMIN_TOKEN_NEXT`), every request answers 503 and the
    Worker logs why. The first deploy uploads them
@@ -161,14 +167,21 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
    ```sh
    umask 077
    printf 'API_TOKEN=%s\nADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/stratadb.secrets
-   npx wrangler deploy --secrets-file ~/stratadb.secrets
+   npx cf deploy --secrets-file ~/stratadb.secrets \
+     --durable-objects-code-update-mode deferred \
+     --durable-objects-code-update-max-delay 300
    ```
 
-   Keep both values in a password manager and delete the file. Secrets stay
-   on the Worker, so later deploys are a plain `npx wrangler deploy`. To set
-   or change one on a Worker that exists, use
-   `npx wrangler secret put API_TOKEN` (or `ADMIN_TOKEN`), which prompts
-   for the value.
+   A variable named `API_TOKEN` or `ADMIN_TOKEN` in the shell's environment
+   overrides the file's value, so unset both first (`npm run setup`
+   refuses to go on while either is set). Keep both values in a password
+   manager and delete the file. Secrets stay on the Worker, so later
+   deploys leave out `--secrets-file`; always keep the two code update
+   flags ([runbook](runbook.md#deploying)). To set or change one on a
+   Worker that exists, use `npx wrangler secret put API_TOKEN --name
+stratadb` (or `ADMIN_TOKEN`), which prompts for the value: Wrangler
+   stays installed for secrets, live logs and rollbacks, and since it does
+   not read `cloudflare.config.ts`, it needs `--name`.
 
 6. **Smoke test it, read-only:**
 
@@ -193,7 +206,7 @@ After the first deploy:
    `API_TOKEN` for yourself.
 2. Put Cloudflare Access in front of `/admin` if you can.
 3. Read the [runbook](runbook.md), at least "Daily checks", "Tokens" and
-   "Backup and restore". Its commands use the names in `wrangler.jsonc`
+   "Backup and restore". Its commands use the names in `cloudflare.config.ts`
    (the Worker `stratadb`, the dataset `stratadb_requests`) and `$URL` for
    your deployment's address; replace them if you changed them.
 
@@ -203,33 +216,26 @@ inside the real Workers runtime, and whoever deploys is the last check. A
 throwaway deployment (its own Worker name, bucket and namespaces) is the
 place for the full smoke test, the load test and the README tour.
 
-### With the Deploy to Cloudflare button
+### Workers Builds and the Deploy button
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/wonbyte/stratadb)
+There is no Deploy to Cloudflare button: it and Workers Builds read a
+Wrangler configuration file, and stratadb's configuration is
+`cloudflare.config.ts`, which only `cf` reads. A copy made with the button
+before this change, or any Worker connected to Workers Builds, must change
+its deploy command (the Worker's **Settings**, **Build**) to
 
-The button copies this repository into your GitHub or GitLab account,
-creates the Durable Objects, the KV namespaces and the R2 bucket named in
-`wrangler.jsonc`, and deploys with Workers Builds, which then deploys every
-push to your copy's main branch. Its form lets you rename the Worker and
-the resources, and asks for the two secrets:
+```sh
+npx cf deploy --durable-objects-code-update-mode deferred --durable-objects-code-update-max-delay 300
+```
 
-- **Replace both example tokens** with new random values
-  (`openssl rand -hex 32`, two different ones). The form offers the
-  values from `.dev.vars.example`, which are public: a deployment holding
-  one answers every request with 503 (`authentication is misconfigured`,
-  and the log says which), so it is never open to anyone who read them.
-  To fix one, set a new value with `npx wrangler secret put API_TOKEN` (or
-  `ADMIN_TOKEN`) and `--name <worker>`.
-- **If you renamed the Worker**, set `vars.DEPLOYMENT` in your copy's
-  `wrangler.jsonc` to the same name and push: it namespaces the read cache.
-- R2 must be enabled on the account first, as for a deploy by hand.
-
-Then check it as in step 6 above, and read "After the first deploy". Your
-copy's `client.yml` never publishes: its job runs only in this repository.
+Until it does, its builds fail and deploy nothing: the default
+`npx wrangler deploy` finds no configuration it can read. The build
+image's default Node.js (24) is one `cf` supports; a copy that pinned an
+older one with `NODE_VERSION` needs 22.23 or newer.
 
 ### Workers Logs
 
-`wrangler.jsonc` keeps the Worker's own log lines (its structured JSON
+`cloudflare.config.ts` keeps the Worker's own log lines (its structured JSON
 logs) in Workers Logs and turns the platform's invocation logs and traces
 off (`observability.logs.invocation_logs` and
 `observability.traces.enabled`, both `false`), as well as real-time
@@ -249,7 +255,8 @@ URL, path or headers. If one does, turn the Worker's logs off
 (`observability.logs.enabled: false`) until it is understood.
 
 A Worker deployed before this setting still writes invocation logs: an
-operator who deployed one should deploy again (`npx wrangler deploy`).
+operator who deployed one should deploy again (`npx cf deploy` with the
+code update flags above).
 The lines it already wrote stay in Workers Logs for the account's
 retention period; deploying does not remove them. Whoever can read the
 account's Workers Logs can read them until they expire.
@@ -273,11 +280,11 @@ kept for it, and it costs nothing.
    [docs/export/pipeline.sql](export/pipeline.sql), which routes key-value
    versions, account balances and ledger entries to a table each. Use a
    stream of its own for each deployment.
-2. Add the binding to `wrangler.jsonc` (it has the line, commented out)
-   with the stream's id, and deploy:
+2. Add the binding to `env` in `cloudflare.config.ts` (it has the line,
+   commented out) with the stream's id, and deploy:
 
-   ```jsonc
-   "pipelines": [{ "binding": "EXPORT", "stream": "<STREAM_ID>" }],
+   ```ts
+   EXPORT: bindings.pipeline({ streamId: "<STREAM_ID>" }),
    ```
 
    Each shard turns the export on in its next alarm run and starts with
@@ -285,7 +292,7 @@ kept for it, and it costs nothing.
    R2 backups, not in the stream. Remove the binding and deploy to turn it
    off: each shard then stops keeping its log for the export. With a
    [data-residency jurisdiction](#data-residency) set, the export is
-   refused unless `vars.EXPORT_LEAVES_JURISDICTION` repeats it: the stream
+   refused unless `env.EXPORT_LEAVES_JURISDICTION` (`bindings.text("eu")`) repeats it: the stream
    and its pipeline are not bound to the jurisdiction, and the records
    hold your keys, values and ledger entries.
 
@@ -367,15 +374,15 @@ version and ledger entry it stores, in one jurisdiction: `eu` (the
 European Union), `us` (the United States) or `fedramp` (FedRAMP-Moderate
 data centres). Choose it **before the first deploy**:
 
-1. Set `vars.JURISDICTION` in `wrangler.jsonc`, for example
-   `"vars": { "DEPLOYMENT": "stratadb", "JURISDICTION": "eu" }`. Every
+1. Set `env.JURISDICTION` in `cloudflare.config.ts`, for example
+   `JURISDICTION: bindings.text("eu")`. Every
    Shard, Directory and Coordinator is then created in that jurisdiction
    (`src/residency.ts`).
-2. Give the bucket the same jurisdiction: add `"jurisdiction": "eu"` to
-   `r2_buckets[0]`. It holds the change logs, the snapshots (the whole
+2. Give the bucket the same jurisdiction:
+   `BACKUPS: bindings.r2({ name: "<bucket>", jurisdiction: "eu" })`. It holds the change logs, the snapshots (the whole
    data) and the large values. A bucket's jurisdiction is fixed when it is
    created, so create a new one in it before deploying
-   (`npx wrangler r2 bucket create <name> --jurisdiction eu`, or the
+   (`npx cf r2 buckets create --name <name> --cf-r2-jurisdiction eu`, or the
    dashboard's "Specify jurisdiction") rather than reuse one made without.
    R2's FedRAMP jurisdiction is for Enterprise accounts. The Worker cannot
    see the bucket's jurisdiction: this step is yours to check, in the
@@ -408,10 +415,10 @@ With a jurisdiction set:
 - **The export to Basin is refused.** Basin Pipelines makes no promise
   about where a stream or a pipeline keeps or processes records, so a
   shard with a jurisdiction set exports nothing (and logs
-  `export refused`) unless you also set `vars.EXPORT_LEAVES_JURISDICTION`
+  `export refused`) unless you also set `env.EXPORT_LEAVES_JURISDICTION`
   to the same value (`"eu"`), saying that the exported keys, values and
   ledger entries may leave it. See "Export to Basin".
-- **`wrangler dev` and the tests** run with no jurisdiction: workerd does
+- **`npm run dev` and the tests** run with no jurisdiction: workerd does
   not implement them. Do not set `JURISDICTION` in `.dev.vars`.
 
 **Changing it later does not move the data.** The same name is a
@@ -430,8 +437,9 @@ invalid value (anything but empty, `eu`, `us` or `fedramp`) is refused
 the same way, and `/health` says so. The fix is to deploy again with the
 recorded jurisdiction. Only if the record itself is wrong or unreadable
 (the log says which), and you know where the data is, set it by hand:
-`npx wrangler kv key put --binding CONFIG --remote residency '{"jurisdiction":"eu"}'`
-(`"none"` for no jurisdiction); Workers see it within about a minute. Moving a deployment's data to another jurisdiction
+`npx cf kv keys put residency --namespace-id <CONFIG's id> --body '{"jurisdiction":"eu"}'`
+(`"none"` for no jurisdiction; `npx cf kv namespaces list` shows the
+CONFIG namespace's id); Workers see it within about a minute. Moving a deployment's data to another jurisdiction
 means a new deployment there (new Worker name, bucket and namespaces)
 and copying the data across through the API; there is no in-place move.
 
@@ -439,16 +447,18 @@ and copying the data across through the API; there is no in-place move.
 
 The Worker's secrets are the single source of truth for both tokens.
 Changing one cuts off every client that still uses the old value, so
-rotate without downtime, by hand with Wrangler:
+rotate without downtime, by hand with Wrangler (which prompts for a
+value, where `cf workers secrets update` takes it on the command line and
+leaves it in shell history):
 
-1. `npx wrangler secret put API_TOKEN_NEXT` with the new value; both are
-   now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
+1. `npx wrangler secret put API_TOKEN_NEXT --name stratadb` with the new
+   value; both are now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
 2. Move every client to the new value.
-3. `npx wrangler secret put API_TOKEN` with the new value, then
-   `npx wrangler secret delete API_TOKEN_NEXT`.
+3. `npx wrangler secret put API_TOKEN --name stratadb` with the new value,
+   then `npx wrangler secret delete API_TOKEN_NEXT --name stratadb`.
 
-Add `--name <worker>` to each command when you run it outside this
-repository or for a Worker named differently from `wrangler.jsonc`.
+Wrangler does not read `cloudflare.config.ts`, so `--name` is required;
+use your Worker's name if you changed it.
 
 ### The docs site
 
@@ -475,9 +485,11 @@ jsDelivr).
 
 ### Rules
 
-- Always deploy with `wrangler deploy`. The configuration
-  declares Durable Object classes in `exports`, so `wrangler versions upload`
-  and gradual rollouts are rejected by Cloudflare.
+- Always deploy with a whole `cf deploy`, with the two code update flags
+  ([runbook](runbook.md#deploying)). The configuration declares Durable
+  Object classes in `exports`, so version uploads and gradual rollouts are
+  rejected by Cloudflare. Never a plain `wrangler deploy`: Wrangler finds
+  no configuration of its own here.
 - A rollback cannot cross a deploy that changed the `exports` block. Treat
   such deploys as one-way and ship them on their own.
 - Schema and RPC changes must work with the previous code version (expand

@@ -8,7 +8,7 @@
 //   TOUR_CONFIRM=<host> node scripts/readme-tour.mjs
 //
 // The tour writes keys, accounts and money and rebalances the cluster, so
-// it is for a throwaway deployment or `wrangler dev` only. For any host but
+// it is for a throwaway deployment or `npm run dev` only. For any host but
 // a local one, TOUR_CONFIRM must repeat the host name: the guard against
 // pointing it at a deployment that holds real data.
 
