@@ -309,6 +309,17 @@ export const KV_GC_INDEX_MIGRATION_STATEMENTS: Migration["statements"] = [
 ];
 
 /**
+ * Shard migration 25: the versions of a slot in commit order, for the
+ * change feed (readChanges). The index holds the key too (the primary key
+ * of a WITHOUT ROWID table), so the feed tells which rows are under its
+ * prefix without reading them.
+ */
+export const KV_CHANGES_INDEX_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE INDEX IF NOT EXISTS kv_versions_by_slot_seq
+       ON kv_versions (slot, seq)`,
+];
+
+/**
  * Whether this shard still needs the R2 object `id`: a version it keeps
  * refers to it (current, superseded or past its time-to-live, in any slot
  * it holds rows for), or it waits out its grace period in the trash.
@@ -1044,8 +1055,12 @@ export function collectGarbage(
     if (row.blob !== null) {
       trashBlob(sql, row.blob, now);
     }
-    // Snapshots before the superseding commit needed this version.
-    floor = Math.max(floor, row.superseded_seq ?? 0);
+    // Snapshots before the superseding commit needed this version. A
+    // current one (a tombstone, a value past its time-to-live) was needed
+    // by the change feed from any cursor below its own commit (see
+    // readChanges): a key's only version, expired, has no predecessor
+    // whose collection raised the floor to it already.
+    floor = Math.max(floor, row.superseded_seq ?? row.seq);
   }
   if (floor > 0) {
     sql.exec(
@@ -1290,4 +1305,167 @@ export function commitKeys(
   );
   collectGarbage(sql, slot, now);
   return { snapshot: seq, replayed: false, existedBefore };
+}
+
+/** One committed change of a key, as the change feed reports it. */
+export interface KvChange {
+  readonly key: string;
+  /** The commit's sequence number in the slot: the key's new version. */
+  readonly version: number;
+  /**
+   * The value written; null for a delete. For a large value (see `blob`)
+   * the empty string, as in a read.
+   */
+  readonly value: string | null;
+  /** When the value written expires, in milliseconds; absent for never. */
+  readonly expiresAt?: number;
+  /** A large value's reference in R2 (see large-values.ts). */
+  readonly blob?: string;
+}
+
+/** One page of the change feed of a prefix. */
+export interface KvChangePage {
+  /** The slot the prefix lives in. */
+  readonly slot: number;
+  /**
+   * The slot sequence this page reaches: every change under the prefix at
+   * or below it has been returned, on this page or before it. Asked for
+   * again, it continues the feed.
+   */
+  readonly cursor: number;
+  /** In commit order (sequence, then key); whole commits only. */
+  readonly changes: readonly KvChange[];
+  /** True when the page stopped early: ask again at once for the rest. */
+  readonly more: boolean;
+}
+
+/** Most changes one page of the feed returns (a commit may overrun it). */
+export const MAX_CHANGES_LIMIT = 1_000;
+/**
+ * Most bytes of keys and values one page of the feed carries, before the
+ * commit that crosses it ends the page.
+ */
+export const CHANGES_PAGE_BYTES = SCAN_PAGE_BYTES;
+/**
+ * Most versions of the slot one page looks at, under the prefix or not: a
+ * slot holds the keys of many prefixes, and a page that skipped a long
+ * run of others' commits could otherwise keep the shard busy. At this
+ * many the page ends (at a whole commit), even empty, with `more`.
+ */
+export const CHANGES_MAX_ROWS = SCAN_MAX_ROWS;
+
+/**
+ * Reads one page of the changes committed under `prefix` (which must hold
+ * a whole hash tag, so its keys share one slot) after the slot sequence
+ * `from`: every version of the slot's keys with a sequence above it, in
+ * commit order, a commit's versions never split across pages. A version
+ * is in `kv_versions` only once its commit is: a multi-slot
+ * transaction's prepared writes wait in `kv_locks` and land here at the
+ * slot's next sequence when that slot's part commits (kv-txn.ts).
+ *
+ * A cursor is a snapshot of the slot: the feed from `from` is complete
+ * exactly when every version above `from` is still stored, which holds
+ * for `from` at or above the slot's snapshot floor (collectGarbage raises
+ * the floor to at least the sequence of every version it deletes). The
+ * sequence and the floor move with the slot, so a cursor stays good
+ * across a slot move; a promoted copy jumps both past the source's, so
+ * every older cursor is refused there.
+ *
+ * @param request `from` null asks for the slot's current sequence: a
+ *   cursor that starts the feed now, with no changes.
+ * @throws DomainError `invalid_request` for a bad prefix or limit,
+ *   `cursor_expired` when `from` is below the slot's snapshot floor or
+ *   above its sequence, and `stale_map` or `slot_migrating`.
+ */
+export function readChanges(
+  sql: SqlStorage,
+  request: {
+    readonly prefix: string;
+    readonly from: number | null;
+    readonly limit: number;
+  },
+  maxRows: number = CHANGES_MAX_ROWS,
+): KvChangePage {
+  const slot = prefixSlot(request.prefix);
+  if (
+    !Number.isSafeInteger(request.limit) ||
+    request.limit < 1 ||
+    request.limit > MAX_CHANGES_LIMIT
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `limit must be between 1 and ${MAX_CHANGES_LIMIT}`,
+    );
+  }
+  requireOwned(sql, slot);
+  const meta = readSlotMeta(sql, slot);
+  const from = request.from;
+  if (from === null) {
+    return { slot, cursor: meta.seq, changes: [], more: false };
+  }
+  if (!Number.isSafeInteger(from) || from < 0) {
+    throw new DomainError("invalid_request", "a cursor must be a sequence");
+  }
+  if (from < meta.snapshotFloor || from > meta.seq) {
+    throw new DomainError(
+      "cursor_expired",
+      from > meta.seq
+        ? "the cursor is ahead of this slot's history (it was restored); read the data again and start a new feed"
+        : "changes after the cursor have been collected; read the data again and start a new feed",
+    );
+  }
+  const changes: KvChange[] = [];
+  let bytes = 0;
+  let examined = 0;
+  let more = false;
+  // The last commit whose versions were all looked at.
+  let done = from;
+  let current: number | null = null;
+  // No await while the cursor is open, so stopping early is safe.
+  const rows = sql.exec<{ key: string; seq: number }>(
+    `SELECT key, seq FROM kv_versions
+     WHERE slot = ? AND seq > ?
+     ORDER BY seq, key`,
+    slot,
+    from,
+  );
+  for (const row of rows) {
+    if (row.seq !== current) {
+      if (current !== null) {
+        done = current;
+      }
+      if (
+        changes.length >= request.limit ||
+        bytes >= CHANGES_PAGE_BYTES ||
+        examined >= maxRows
+      ) {
+        more = true;
+        break;
+      }
+      current = row.seq;
+    }
+    examined += 1;
+    if (!row.key.startsWith(request.prefix)) {
+      continue;
+    }
+    const version = sql
+      .exec<VersionRow>(
+        "SELECT seq, value, expires_at, blob FROM kv_versions WHERE key = ? AND seq = ?",
+        row.key,
+        row.seq,
+      )
+      .one();
+    changes.push({
+      key: row.key,
+      version: row.seq,
+      value: version.value,
+      ...(version.expires_at === null ? {} : { expiresAt: version.expires_at }),
+      ...(version.blob === null ? {} : { blob: version.blob }),
+    });
+    bytes += row.key.length + (version.value?.length ?? 0);
+  }
+  // Every version above `from` was looked at: the page reaches the slot's
+  // sequence, past commits that left no version under the prefix (another
+  // prefix's, a delete of an absent key).
+  return { slot, cursor: more ? done : meta.seq, changes, more };
 }

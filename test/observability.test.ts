@@ -48,6 +48,8 @@ describe("routeNameOf", () => {
     ["/health", "/health"],
     ["/kv/some/secret/key", "/kv"],
     ["/kv/", "/kv"],
+    ["/kv-changes", "/kv-changes"],
+    ["/kv-changes/extra", "other"],
     ["/ledger/accounts/alice", "/ledger/accounts"],
     ["/ledger/accounts/alice/entries", "/ledger/accounts/entries"],
     ["/ledger/transfers", "/ledger/transfers"],

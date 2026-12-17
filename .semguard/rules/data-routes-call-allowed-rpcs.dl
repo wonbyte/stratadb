@@ -9,7 +9,7 @@
 % routes-admin.ts and routes-backup.ts, as data-routes-reach-objects-via-router),
 % the shard a `callOwner` / `callSharedOwner` callback is handed is used
 % only to call one of the data RPCs: `getValue`, `readLatest`, `putValue`,
-% `deleteValue`, `readKeys`, `readSlots`, `scanKeys`, `commitKeys`,
+% `deleteValue`, `readKeys`, `readSlots`, `scanKeys`, `kvChanges`, `commitKeys`,
 % `createAccount`, `getAccount`, `listEntries` and `transfer`; the
 % callback is a function written in place (whose parameter can be
 % followed); and `coordinatorFor(...)` is only ever the receiver of a
@@ -24,7 +24,7 @@ data_route(File) :-
 
 allowed("getValue"). allowed("readLatest"). allowed("putValue").
 allowed("deleteValue"). allowed("readKeys"). allowed("readSlots").
-allowed("scanKeys"). allowed("commitKeys"). allowed("createAccount").
+allowed("scanKeys"). allowed("kvChanges"). allowed("commitKeys"). allowed("createAccount").
 allowed("getAccount"). allowed("listEntries"). allowed("transfer").
 
 owner_call(C, File, Line) :-
