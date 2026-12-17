@@ -26,8 +26,8 @@ publishes the client to npm (`client.yml`).
 ```sh
 npm ci                     # install exactly package-lock.json, no install scripts (.npmrc)
 npm run check              # the gate; must pass before every commit
-npx vitest run test/retry.test.ts                  # one test file
-npx vitest run test/retry.test.ts -t "overloaded"  # tests whose name matches
+npx vitest run test/core/retry.test.ts                  # one test file
+npx vitest run test/core/retry.test.ts -t "overloaded"  # tests whose name matches
 scripts/spock.sh                                   # specs formatted, then every model
 scripts/spock.sh check specs/transfer.spock --model fixed   # one model
 scripts/spock.sh fmt specs                         # format the specs
@@ -59,42 +59,59 @@ or token. Run `cf` and Wrangler with `CF_SEND_TELEMETRY=false` and
 
 ## Repository map
 
+`src/` is grouped by component, and each folder imports only the folders
+before it in this order: `core/`, `slots/`, `cluster/`, `ledger/`, `kv/`,
+`backup/`, `coordinator/`, `shard/`, `directory/`, `worker/`, `operator/`,
+`routes/`; `src/index.ts` imports them all. A cycle between folders is
+reported by semguard (`structure/no-module-cycles`).
+
 A request's path:
 
 - `src/index.ts` `route`: `/health` without credentials; otherwise
-  `enforceRateLimit` (`src/rate-limit.ts`), `requireBearerToken`
-  (`src/auth.ts`, client tokens in `src/clients.ts`) and
-  `refuseWritesWhenReadOnly` (runtime config, `src/config.ts`), then the
-  route modules.
-- `src/routes-kv.ts`, `routes-batch.ts`, `routes-transactions.ts`,
-  `routes-ledger.ts` (data); `routes-admin.ts`, `routes-backup.ts`
-  (`/admin`, admin token only). Helpers: `src/http.ts` (`dispatch`,
-  bounded body reads, `errorResponse`), `src/validation.ts` (path and body
-  validators), `src/scope.ts` (a token's key and ledger scope).
-- `src/router.ts`: shard map cache, `callOwner` / `callSharedOwner`
-  (Shard RPC with retries, `src/retry.ts`); `src/read-cache.ts` (Cache
-  API); `src/large-values.ts` (R2 objects of large values).
+  `enforceRateLimit` (`src/worker/rate-limit.ts`), `requireBearerToken`
+  (`src/worker/auth.ts`, client tokens in `src/worker/clients.ts`, OIDC
+  tokens in `src/worker/oidc.ts`) and `refuseWritesWhenReadOnly` (runtime
+  config, `src/core/config.ts`), then the route modules.
+- `src/routes/`: `kv.ts`, `batch.ts`, `transactions.ts`, `ledger.ts`
+  (data); `admin.ts`, `backup.ts` (`/admin`, admin token only). Helpers:
+  `src/worker/http.ts` (`dispatch`, bounded body reads, `errorResponse`),
+  `src/core/validation.ts` (path and body validators), `src/worker/scope.ts`
+  (a token's key and ledger scope).
+- `src/cluster/`: `router.ts` (shard map cache, `callOwner` /
+  `callSharedOwner`: Shard RPC with retries, `src/core/retry.ts`),
+  `residency.ts` (every Durable Object stub, in the jurisdiction),
+  `shard-map.ts`. `src/kv/read-cache.ts` (Cache API);
+  `src/kv/large-values.ts` (R2 objects of large values).
 
 Inside the Durable Objects:
 
-- Shard (`src/shard.ts`, the RPC surface): `kv.ts` (MVCC key-value),
-  `kv-txn.ts` (multi-slot transaction parts), `ledger.ts` and `holds.ts`
-  (ledger, transfer legs), `slots.ts`, `slot-data.ts`, `slot-moves.ts`
-  (slot ownership and moves), `changelog.ts` and `backup.ts` (change log,
-  R2 backups, restore), `export.ts` (the opt-in export to a Basin
-  Pipelines stream), `promotion.ts`, `migrations.ts`, `digest.ts`.
-- Coordinators: `src/coordinator.ts` (transfers' two-phase commit, and the
-  Durable Object class) and `src/kv-coordinator.ts` (multi-slot key-value
-  commits, run inside it).
-- Directory (`src/directory.ts`): the shard map, rebalancing, promotion,
-  the orphan sweep (`src/orphan-sweep.ts`).
-- Operator flows: `src/cluster-restore.ts`, `src/restore-keys.ts`,
-  `src/audit.ts`.
+- Shard (`src/shard/shard.ts`, the RPC surface; `promotion.ts`,
+  `slot-data.ts`, `slot-moves.ts` beside it: promotion, slot copies and
+  moves): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
+  transaction parts), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
+  (ledger, transfer legs), `src/slots/ownership.ts` (slot ownership) and
+  `src/slots/partition.ts` (key to slot), `src/backup/changelog.ts` and
+  `src/backup/backup.ts` (change log, R2 backups, restore),
+  `src/backup/export.ts` (the opt-in export to a Basin Pipelines stream),
+  `src/core/migrations.ts`, `src/core/digest.ts`.
+- Coordinators: `src/coordinator/coordinator.ts` (transfers' two-phase
+  commit, and the Durable Object class) and
+  `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
+  inside it).
+- Directory (`src/directory/directory.ts`): the shard map, rebalancing,
+  promotion, the orphan sweep (`src/directory/orphan-sweep.ts`).
+- Operator flows (`src/operator/`): `cluster-restore.ts`,
+  `restore-keys.ts`, `audit.ts`.
 
 Around the code:
 
 - `client/`: the TypeScript client (`client/src/index.ts`, one file).
-- `test/`: vitest inside workerd; `specs/`: spock models of the protocols.
+- `test/`: vitest inside workerd, one folder per `src/` folder (a
+  component's tests in the folder of the same name), plus `test/e2e/`
+  (the client and the chaos verification against the whole Worker),
+  `test/repo/` (the repository's own configuration) and `test/support/`
+  (shared helpers, fault injection, the linearizability checker).
+  `specs/`: spock models of the protocols.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.
 - `scripts/`: `tool.sh`, `semguard.sh`, `semguard-fixture.mjs`,
@@ -134,7 +151,7 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
   input without quoting a caught error's message, which can hold the
   token (`client-errors-quote-no-input`).
 - No path, key, prefix, cursor, token or client address is logged, and
-  account and transfer ids only as `logRef(id)` (`src/log.ts`) [G1];
+  account and transfer ids only as `logRef(id)` (`src/core/log.ts`) [G1];
   `env`, a request and its context are never logged, serialized or spread
   whole; no CORS headers [G2]; no outbound network requests from `src/`
   [G3].
@@ -149,13 +166,13 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
 And in the code:
 
 - Domain failures cross Durable Object RPC as a `Result`, never thrown
-  (`src/errors.ts`): anything thrown out of a stub is infrastructure
+  (`src/core/errors.ts`): anything thrown out of a stub is infrastructure
   (semguard `domain-errors-not-thrown-over-rpc`).
 - Only idempotent RPCs are retried (`withRetry`, `callOwner`,
   `callSharedOwner`, `callShard`); the list is in
   `.semguard/rules/idempotent-retries.dl`.
-- A new error code goes in `ERROR_CODES` (`src/errors.ts`), gets a
-  `STATUS_BY_CODE` entry (`src/http.ts`), a row in the docs/api.md
+- A new error code goes in `ERROR_CODES` (`src/core/errors.ts`), gets a
+  `STATUS_BY_CODE` entry (`src/worker/http.ts`), a row in the docs/api.md
   "Errors" table, a place in the client's `StrataErrorCode`, and a line
   in `.semguard/rules/error-codes-complete.dl`.
 - No `await` inside a `transactionSync` callback (ledger, key-value and
@@ -164,17 +181,17 @@ And in the code:
 - `Date.now()` never orders anything: versions and commits are ordered by
   sequence numbers; the clock is for expiry, throttling and durations.
   One named exception: a transfer attempt's number (`nextAttempt`,
-  `src/coordinator.ts`) is `max(previous + 1, Date.now())`, so that it
+  `src/coordinator/coordinator.ts`) is `max(previous + 1, Date.now())`, so that it
   never repeats even after the coordinator purged the record and lost
   the counter; it only has to be new, and the `+ 1` keeps it increasing
   (semguard `clock-orders-nothing`, which marks it).
 - Keys, prefixes and cursors are ordered with `compareKeys`
-  (`src/kv.ts`), as SQLite orders them, never with `<` on strings, which
+  (`src/kv/kv.ts`), as SQLite orders them, never with `<` on strings, which
   orders UTF-16 code units, nor `.sort()` without a comparator or
   `localeCompare`; a sort of ASCII names carries an exception (semguard
   `keys-compared-in-sqlite-order`).
 - A key-value or transaction `Idempotency-Key` reaches a shard only
-  through `storedIdempotencyKey` (`src/scope.ts`), which gives key-scoped
+  through `storedIdempotencyKey` (`src/worker/scope.ts`), which gives key-scoped
   clients keys of their own; clients may not send keys starting with
   `auto:` or `@` (semguard `idempotency-keys-client-scoped`).
 - Schema and RPC changes are expand-then-contract: a rollback runs the old
@@ -186,14 +203,14 @@ And in the code:
 
 ## How to
 
-**Add a route.** Write the handler in the right `src/routes-*.ts`
+**Add a route.** Write the handler in the right `src/routes/*.ts`
 (`handle*` functions route; `dispatch(ctx, { GET, POST, ... })` picks the
 method). Validate every path value with a `validate*` call before using
 it, check the scope (`requireKeys`, `requirePrefix`, `requireLedger`,
 `requireAccounts`) before any shard call, read bodies only with
-`src/http.ts` helpers. Wire it in `route` (`src/index.ts`) after the
+`src/worker/http.ts` helpers. Wire it in `route` (`src/index.ts`) after the
 guards; give it a fixed metrics name in `routeNameOf`
-(`src/observability.ts`); if it is a `POST` that writes nothing, add it to
+(`src/core/observability.ts`); if it is a `POST` that writes nothing, add it to
 `READ_ONLY_POST_PATHS`. Document it in `docs/api.md`, add tests, and a
 line in `CHANGELOG.md` under "Unreleased".
 
@@ -227,9 +244,9 @@ invariant it models in THREAT-MODEL.md.
 - Tests run inside workerd with real Durable Objects, KV, R2 and the Cache
   API (`vitest.config.ts`); tokens are fixed there, no `.dev.vars` needed.
 - Storage is shared by every test in a file: give each test its own key,
-  account or shard name with `unique()` (`test/helpers.ts`).
+  account or shard name with `unique()` (`test/support/helpers.ts`).
 - Inject time, randomness and sleeps (`RetryPolicy`, `ReadDeps`) instead
-  of waiting; `test/chaos.ts` injects faults, `test/linearizability.ts`
+  of waiting; `test/support/chaos.ts` injects faults, `test/support/linearizability.ts`
   checks histories.
 - A bug fix comes with a test that fails without it.
 

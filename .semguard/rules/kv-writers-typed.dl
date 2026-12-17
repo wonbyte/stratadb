@@ -4,19 +4,19 @@
 % SHARD_MAP; this finds one by its type: any call that resolves to
 % KVNamespace#put or #delete, so a namespace renamed, destructured or
 % passed on as a parameter is found too. Only the owners write KV:
-% src/clients.ts, src/config.ts, src/oidc.ts and src/residency.ts (CONFIG:
+% src/worker/clients.ts, src/core/config.ts, src/worker/oidc.ts and src/cluster/residency.ts (CONFIG:
 % client token hashes, the runtime configuration, the OIDC keys and
-% subject bindings, the recorded jurisdiction) and src/directory.ts
+% subject bindings, the recorded jurisdiction) and src/directory/directory.ts
 % (SHARD_MAP, the routing hint). (THREAT-MODEL.md, I4) It reads the project's type facts
 % (`ts:method_target`, from scip-typescript), so it is a rule of its own,
 % apart from kv-writers.dl, which reads files one at a time.
 % CONTRIBUTING.md, "Security rules".
 
-writer("src/clients.ts").
-writer("src/config.ts").
-writer("src/oidc.ts").
-writer("src/residency.ts").
-writer("src/directory.ts").
+writer("src/worker/clients.ts").
+writer("src/core/config.ts").
+writer("src/worker/oidc.ts").
+writer("src/cluster/residency.ts").
+writer("src/directory/directory.ts").
 
 found(File, Line, Target) :-
   ts:method_target(_, Target, File, Line),

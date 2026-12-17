@@ -1,6 +1,6 @@
 // A cluster-wide consistent restore of cross-shard transfers
-// (src/cluster-restore.ts restoreCluster: closeCut, then settling the
-// restored holds; the transfers' two-phase commit in src/coordinator.ts).
+// (src/operator/cluster-restore.ts restoreCluster: closeCut, then settling the
+// restored holds; the transfers' two-phase commit in src/coordinator/coordinator.ts).
 //
 // Live, each transfer prepares a hold on each of its two shards (or a
 // shard refuses), the coordinator decides, and each shard then turns its

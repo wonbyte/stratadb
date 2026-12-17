@@ -4,7 +4,7 @@
 //     [--budget=/kv:p99:1500,/ledger/transfers:p99:2000] [--max-5xx=1]
 //     [--dataset=stratadb_requests]
 //
-// Reads the request metrics the Worker writes (src/observability.ts) for
+// Reads the request metrics the Worker writes (src/core/observability.ts) for
 // the last --window minutes and fails when a route that served at least
 // --min-requests requests broke its latency budget, or when more than
 // --max-5xx percent of all requests answered 5xx. Routes with fewer

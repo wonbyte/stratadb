@@ -3,7 +3,7 @@
 % A token's key prefixes bound what it may read and write (THREAT-MODEL.md,
 % I5). A prefix with a lone surrogate has no UTF-8, so no key could ever
 % be addressed under it, and its length would be measured on the U+FFFD
-% put in its place; `validatePrefix` (src/validation.ts) refuses one, and
+% put in its place; `validatePrefix` (src/core/validation.ts) refuses one, and
 % one longer than a key, for a request's prefix. A scope's prefixes were
 % once measured by hand and took a lone surrogate (found in review). So in
 % src/, every scope's `keys` comes from prefixes that went through
@@ -101,7 +101,7 @@ root(A, B) :- ts:expr(A, _, call, "String", _, _), ts:argument(A, 0, X), root(X,
 checked(B) :-
   ts:expr(C, _, call, validatePrefix, _, _),
   ts:operand(C, 0, Callee),
-  ts:names(Callee, "src/validation.ts#validatePrefix"),
+  ts:names(Callee, "src/core/validation.ts#validatePrefix"),
   ts:argument(C, 0, A),
   root(A, B).
 % `for (const prefix of keys) validatePrefix(prefix)` validates `keys`: the

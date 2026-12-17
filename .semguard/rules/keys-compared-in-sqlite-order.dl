@@ -8,7 +8,7 @@
 % disagree with the shard's own order at those characters: a page that
 % skips or repeats keys, a range check that lets a key through
 % (THREAT-MODEL.md, I5).
-% `compareKeys` (src/kv.ts) compares in SQLite's order. So in src/, no
+% `compareKeys` (src/kv/kv.ts) compares in SQLite's order. So in src/, no
 % `<`, `<=`, `>` or `>=` has an operand that is a name or member called
 % key, after, prefix, upTo, cursor or next (in any case), outside
 % `compareKeys`; one compared with a number literal, or a name declared
@@ -46,7 +46,7 @@ found(File, Line, Name) :-
   ts:expr(C, W, binary, Op, File, Line),
   order(Op),
   startsWith(File, "src/"),
-  W != "src/kv.ts#compareKeys",
+  W != "src/kv/kv.ts#compareKeys",
   ts:operand(C, _, X),
   keyish(X),
   ts:expr(X, _, _, Name, _, _),

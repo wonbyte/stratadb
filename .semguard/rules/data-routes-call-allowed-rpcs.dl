@@ -5,8 +5,8 @@
 % restores, promotions, purges), and the Coordinator its recovery and
 % purge calls, none of which checks a token itself. A data route that
 % called one, even with a scope check before it, would hand a data token an
-% operator's power. So in the data routes (every src/routes-*.ts but
-% routes-admin.ts and routes-backup.ts, as data-routes-reach-objects-via-router),
+% operator's power. So in the data routes (every src/routes/*.ts but
+% routes/admin.ts and routes/backup.ts, as data-routes-reach-objects-via-router),
 % the shard a `callOwner` / `callSharedOwner` callback is handed is used
 % only to call one of the data RPCs: `getValue`, `readLatest`, `putValue`,
 % `deleteValue`, `readKeys`, `readSlots`, `scanKeys`, `kvChanges`, `commitKeys`,
@@ -19,8 +19,8 @@
 
 data_route(File) :-
   ts:file(File),
-  startsWith(File, "src/routes-"),
-  notMatchesRegex(File, "^src/routes-(admin|backup)\.ts$").
+  startsWith(File, "src/routes/"),
+  notMatchesRegex(File, "^src/routes/(admin|backup)\.ts$").
 
 allowed("getValue"). allowed("readLatest"). allowed("putValue").
 allowed("deleteValue"). allowed("readKeys"). allowed("readSlots").
@@ -32,7 +32,7 @@ owner_call(C, File, Line) :-
   data_route(File),
   ts:operand(C, 0, Callee),
   ts:names(Callee, D),
-  matchesRegex(D, "^src/router\.ts#(callOwner|callSharedOwner)$").
+  matchesRegex(D, "^src/cluster/router\.ts#(callOwner|callSharedOwner)$").
 
 inline_function(F) :- ts:expr(F, _, function, _, _, _).
 found(File, Line, "shard callback not written in place") :-
@@ -59,7 +59,7 @@ coordinator_call(C, File, Line) :-
   ts:expr(C, _, call, _, File, Line),
   data_route(File),
   ts:operand(C, 0, Callee),
-  ts:names(Callee, "src/coordinator.ts#coordinatorFor").
+  ts:names(Callee, "src/coordinator/coordinator.ts#coordinatorFor").
 run_receiver(C) :-
   ts:expr(M, _, member, P, _, _),
   ts:operand(M, 0, C),

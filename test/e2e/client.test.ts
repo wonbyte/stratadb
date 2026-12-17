@@ -1,0 +1,1259 @@
+/**
+ * The TypeScript client (client/src), against the real Worker.
+ */
+import { env, exports } from "cloudflare:workers";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  LIMITS,
+  type KvChange,
+  MAX_RESPONSE_BYTES,
+  Strata,
+  StrataError,
+} from "@wonbyte/stratadb-client";
+import { resetCluster } from "../support/cluster";
+import { callJson, present, unique, uniqueOnShard } from "../support/helpers";
+import { compareKeys } from "../../src/kv/kv";
+import { slotOf } from "../../src/slots/partition";
+import { encodeChangeCursor } from "../../src/routes/kv";
+
+function worker(request: Request): Promise<Response> {
+  return exports.default.fetch(request);
+}
+
+function client(
+  options: Partial<ConstructorParameters<typeof Strata>[0]> = {},
+): Strata {
+  return new Strata({
+    url: "https://stratadb.test",
+    token: env.API_TOKEN,
+    fetch: worker,
+    retryBaseMs: 1,
+    ...options,
+  });
+}
+
+beforeEach(async () => {
+  await resetCluster();
+});
+
+/** `error`, which the test expects to be an Error. */
+function asError(error: unknown): Error {
+  if (!(error instanceof Error)) {
+    throw new Error(`expected an Error, got ${String(error)}`);
+  }
+  return error;
+}
+
+/** `error`, which the test expects to be a StrataError. */
+function asStrataError(error: unknown): StrataError {
+  if (!(error instanceof StrataError)) {
+    throw new Error(`expected a StrataError, got ${String(error)}`);
+  }
+  return error;
+}
+
+describe("client: key-value", () => {
+  it("writes, reads, updates conditionally and deletes", async () => {
+    const db = client();
+    const key = unique("client/a b");
+    expect(await db.kv.get(key)).toBeNull();
+
+    const created = await db.kv.put(key, "one", { ifAbsent: true });
+    expect(created).toMatchObject({ key, created: true, replayed: false });
+    const read = await db.kv.get(key);
+    expect(read).toMatchObject({ value: "one", version: created.version });
+    expect(read?.snapshot).toBeGreaterThan(0);
+
+    const updated = await db.kv.put(key, "two", {
+      ifVersion: created.version,
+    });
+    expect(updated.created).toBe(false);
+    const stale = await db.kv
+      .put(key, "three", { ifVersion: created.version })
+      .catch((error: unknown) => error);
+    expect(stale).toBeInstanceOf(StrataError);
+    expect(stale).toMatchObject({ status: 412, code: "precondition_failed" });
+
+    await db.kv.delete(key, { ifVersion: updated.version });
+    expect(await db.kv.get(key)).toBeNull();
+    // Deleting again still succeeds.
+    await db.kv.delete(key);
+  });
+
+  it("addresses keys with slashes, encoded slashes and dots exactly", async () => {
+    const db = client();
+    const base = unique("client-path");
+    for (const key of [`${base}/a/b`, `${base}%2Fx`, `${base}/..x/.y`]) {
+      await db.kv.put(key, key);
+      expect((await db.kv.get(key))?.value).toBe(key);
+      await db.kv.delete(key);
+      expect(await db.kv.get(key)).toBeNull();
+    }
+  });
+
+  it('refuses a key or account id of "." or "..", which would change the route', async () => {
+    const db = client();
+    for (const id of [".", ".."]) {
+      for (const attempt of [
+        () => db.kv.get(id),
+        () => db.kv.put(id, "x"),
+        () => db.kv.delete(id),
+        () => db.ledger.openAccount(id),
+        () => db.ledger.account(id),
+        () => db.ledger.entries(id),
+      ]) {
+        await expect(attempt()).rejects.toThrow(TypeError);
+      }
+    }
+  });
+
+  it("round-trips bytes and JSON, and expiring keys", async () => {
+    const db = client();
+    const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]);
+    const key = unique("client-bytes");
+    await db.kv.put(key, bytes);
+    expect((await db.kv.getBytes(key))?.value).toEqual(bytes);
+
+    const doc = unique("client-json");
+    await db.kv.putJson(doc, { items: [1, 2] }, { ttlSeconds: 60 });
+    const read = await db.kv.getJson<{ items: number[] }>(doc);
+    expect(read?.value.items).toEqual([1, 2]);
+    expect(read?.expiresAt).toBeGreaterThan(Date.now());
+  });
+
+  it("replays a write sent again with the same idempotency key", async () => {
+    const db = client();
+    const key = unique("client-idem");
+    const first = await db.kv.put(key, "v", { idempotencyKey: "same" });
+    const again = await db.kv.put(key, "v", { idempotencyKey: "same" });
+    expect(again).toMatchObject({ version: first.version, replayed: true });
+  });
+
+  it("lists every key under a tag, page by page, and reads many", async () => {
+    const db = client();
+    const tag = `{${unique("client-list")}}`;
+    const keys = Array.from({ length: 7 }, (_, i) => `${tag}:${i}`);
+    for (const key of keys) {
+      await db.kv.put(key, `value ${key}`);
+    }
+    const page = await db.kv.list(`${tag}:`, { limit: 3 });
+    expect(page.items.map((item) => item.key)).toEqual(keys.slice(0, 3));
+    expect(page.next).toBe(keys[2]);
+
+    const all: string[] = [];
+    for await (const item of db.kv.listAll(`${tag}:`, { limit: 2 })) {
+      all.push(item.key);
+    }
+    expect(all).toEqual(keys);
+
+    const batch = await db.kv.getMany([
+      present(keys[0], "key 0"),
+      "client-missing",
+    ]);
+    expect(batch.items).toEqual([
+      expect.objectContaining({ key: keys[0], value: `value ${keys[0]}` }),
+      { key: "client-missing", value: null, version: null },
+    ]);
+  });
+});
+
+describe("client: change feed", () => {
+  it("watches a prefix from now, and resumes from a batch's cursor", async () => {
+    const db = client();
+    const prefix = `{${unique("watch")}}:`;
+    const watch = db.kv.watchPrefix(prefix, { waitSeconds: 5 });
+    // The first batch is the cursor of now, with no changes.
+    const start = await watch.next();
+    expect(start.done).toBe(false);
+    expect(start.value?.changes).toEqual([]);
+    const cursor = present(start.value?.cursor, "a cursor");
+
+    await db.kv.put(`${prefix}a`, "1");
+    const first = await watch.next();
+    expect(
+      first.value?.changes.map((change: KvChange) => change.value),
+    ).toEqual(["1"]);
+    await watch.return(undefined);
+
+    await db.kv.delete(`${prefix}a`);
+    const resumed = db.kv.watchPrefix(prefix, { cursor, waitSeconds: 0 });
+    const replay = await resumed.next();
+    expect(replay.value?.changes).toEqual([
+      expect.objectContaining({ key: `${prefix}a`, value: "1" }),
+      expect.objectContaining({ key: `${prefix}a`, deleted: true }),
+    ]);
+    await resumed.return(undefined);
+    const page = await db.kv.changes(prefix, { cursor });
+    expect(page.changes).toHaveLength(2);
+    expect(page.more).toBe(false);
+  });
+
+  it("retries a request that got no answer with the same cursor", async () => {
+    const prefix = `{${unique("watch-retry")}}:`;
+    const cursors: (string | null)[] = [];
+    let failures = 0;
+    const db = client({
+      retries: 0,
+      fetch: (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === "/kv-changes") {
+          cursors.push(url.searchParams.get("cursor"));
+          if (cursors.length === 2 && failures < 2) {
+            failures += 1;
+            cursors.pop();
+            return Promise.reject(new Error("connection reset"));
+          }
+        }
+        return worker(request);
+      },
+    });
+    const watch = db.kv.watchPrefix(prefix, { waitSeconds: 0 });
+    const start = await watch.next();
+    await db.kv.put(`${prefix}k`, "v");
+    const next = await watch.next();
+    expect(failures).toBe(2);
+    expect(next.value?.changes.map((change: KvChange) => change.key)).toEqual([
+      `${prefix}k`,
+    ]);
+    expect(cursors[1]).toBe(start.value?.cursor);
+    await watch.return(undefined);
+  });
+
+  it("throws cursor_expired for a cursor the feed cannot serve", async () => {
+    const db = client();
+    const prefix = `{${unique("watch-expired")}}:`;
+    const ahead = encodeChangeCursor(slotOf(prefix), 1_000_000);
+    const watch = db.kv.watchPrefix(prefix, { cursor: ahead });
+    const error = await watch.next().catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 410, code: "cursor_expired" });
+  });
+
+  it("stops when the caller's signal aborts", async () => {
+    const db = client();
+    const prefix = `{${unique("watch-stop")}}:`;
+    const stop = new AbortController();
+    const watch = db.kv.watchPrefix(prefix, {
+      waitSeconds: 5,
+      signal: stop.signal,
+    });
+    await watch.next();
+    const waiting = watch.next().catch((thrown: unknown) => thrown);
+    stop.abort(new Error("stopped"));
+    expect(await waiting).toMatchObject({ message: "stopped" });
+  });
+
+  // With a wait of 0 (given, or from a timeoutMs under 3 seconds) a
+  // quiet prefix was asked again at once, without end, until rate limited.
+  it.each([
+    ["waitSeconds: 0", { waitSeconds: 0 }, {}],
+    ["timeoutMs: 2_000", {}, { timeoutMs: 2_000 }],
+  ] as const)(
+    "pauses between empty pages that did not wait (%s)",
+    async (_name, watchOptions, clientOptions) => {
+      const prefix = `{${unique("watch-idle")}}:`;
+      let requests = 0;
+      const stop = new AbortController();
+      const db = client({
+        ...clientOptions,
+        fetch: (request) => {
+          if (new URL(request.url).pathname === "/kv-changes") {
+            requests += 1;
+            // A loop that does not pause may never let a timer run.
+            if (requests > 20) {
+              stop.abort(new Error("stopped"));
+            }
+          }
+          return worker(request);
+        },
+      });
+      const watch = db.kv.watchPrefix(prefix, {
+        ...watchOptions,
+        signal: stop.signal,
+      });
+      await watch.next();
+      const waiting = watch.next().catch((thrown: unknown) => thrown);
+      // What is checked is that nothing is asked for half a second: there
+      // is no event to wait on, and the client takes no clock or sleep.
+      // semguard: -typescript/no-sleep-in-tests -- the test asserts the absence of a request over a real interval; the client's pause is a real timer it cannot be handed
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      stop.abort(new Error("stopped"));
+      expect(await waiting).toMatchObject({ message: "stopped" });
+      // The first request, the empty one after it, and no more: the
+      // pause is at least a second.
+      expect(requests).toBeLessThanOrEqual(2);
+    },
+  );
+
+  // A wait at or above the attempt's time limit made every attempt time
+  // out instead of answering an empty page.
+  it("gives a long poll the time limit plus its wait", async () => {
+    const db = client({ timeoutMs: 1_000, retries: 0 });
+    const prefix = `{${unique("changes-wait")}}:`;
+    const start = await db.kv.changes(prefix);
+    const began = Date.now();
+    const page = await db.kv.changes(prefix, {
+      cursor: start.cursor,
+      waitSeconds: 2,
+    });
+    expect(page.changes).toEqual([]);
+    expect(page.cursor).toBe(start.cursor);
+    // The server held it for the wait: the attempt outlived timeoutMs.
+    expect(Date.now() - began).toBeGreaterThanOrEqual(1_000);
+  });
+
+  it("waits no longer than its attempts' time limit allows", () => {
+    expect(client({ timeoutMs: 10_000 }).longPollSeconds()).toBe(8);
+    expect(client({ timeoutMs: 0 }).longPollSeconds()).toBe(20);
+    expect(client({ timeoutMs: 60_000 }).longPollSeconds()).toBe(20);
+    expect(client({ timeoutMs: 1_000 }).longPollSeconds()).toBe(0);
+  });
+});
+
+describe("client: more", () => {
+  it("splits a batch read above 100 keys", async () => {
+    const db = client();
+    const tag = `{${unique("client-many")}}`;
+    const keys = Array.from({ length: 150 }, (_, i) => `${tag}:${i}`);
+    await db.kv.put(present(keys[149], "key 149"), "last");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items).toHaveLength(150);
+    expect(batch.items[149]).toMatchObject({ value: "last" });
+  });
+
+  it("cancels a call with its signal, without another attempt", async () => {
+    let calls = 0;
+    const controller = new AbortController();
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return new Promise((_, reject) =>
+          request.signal.addEventListener("abort", () =>
+            reject(request.signal.reason),
+          ),
+        );
+      },
+    });
+    const pending = db.kv.get("k", { signal: controller.signal });
+    controller.abort(new Error("stop"));
+    await expect(pending).rejects.toThrow("stop");
+    expect(calls).toBe(1);
+  });
+
+  it("reports no answer as a StrataError whose outcome is unknown", async () => {
+    const db = client({
+      retries: 0,
+      fetch: () => Promise.reject(new Error("connection reset")),
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 0, code: "network" });
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
+    const readOnly = new StrataError(503, "read_only", "r", null, 1);
+    expect(readOnly.outcomeUnknown).toBe(false);
+  });
+
+  it("counts every 5xx that may follow an applied write as outcome unknown", () => {
+    for (const [status, code] of [
+      [503, "transfer_in_progress"],
+      [503, "overloaded"],
+      [500, "internal"],
+      [500, "transaction_not_prepared"],
+      [500, "http_error"],
+      [502, "http_error"],
+      [504, "http_error"],
+      [524, "http_error"],
+      [200, "bad_response"],
+    ] as const) {
+      const error = new StrataError(status, code, "r", null, null);
+      expect(error.outcomeUnknown, `${status} ${code}`).toBe(true);
+    }
+    for (const [status, code] of [
+      [503, "read_only"],
+      [503, "key_locked"],
+      [503, "stale_map"],
+      [503, "slot_migrating"],
+      [503, "misconfigured"],
+      [429, "rate_limited"],
+      [409, "transaction_conflict"],
+      [404, "http_error"],
+      [0, "invalid_request"],
+    ] as const) {
+      const error = new StrataError(status, code, "r", null, null);
+      expect(error.outcomeUnknown, `${status} ${code}`).toBe(false);
+    }
+  });
+
+  it("reports a gateway's HTML error page as outcome unknown", async () => {
+    const db = client({
+      retries: 0,
+      fetch: () =>
+        Promise.resolve(
+          new Response("<html>bad gateway</html>", {
+            status: 502,
+            headers: { "content-type": "text/html" },
+          }),
+        ),
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 502, code: "http_error" });
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
+  });
+
+  it("reports a success that is not JSON as a StrataError, not a SyntaxError", async () => {
+    const db = client({
+      fetch: () =>
+        Promise.resolve(
+          new Response("<html>captive portal</html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          }),
+        ),
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 200, code: "bad_response" });
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
+  });
+
+  it("keeps the outcome unknown when a retry of a lost write is refused", async () => {
+    // Before, a write whose first attempt got no answer and whose retry
+    // got a 429 or a read_only 503 ended with outcomeUnknown false, so a
+    // caller would send it again under a new key and apply it twice
+    // (found by the security audit).
+    for (const [status, code] of [
+      [429, "rate_limited"],
+      [503, "read_only"],
+    ] as const) {
+      let calls = 0;
+      const db = client({
+        retries: 1,
+        fetch: () => {
+          calls += 1;
+          return calls === 1
+            ? Promise.reject(new TypeError("connection reset"))
+            : Promise.resolve(
+                Response.json(
+                  { error: code, reason: "refused" },
+                  { status, headers: { "retry-after": "3600" } },
+                ),
+              );
+        },
+      });
+      const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(StrataError);
+      expect(error).toMatchObject({
+        status,
+        code,
+        earlierOutcomeUnknown: true,
+      });
+      expect(asStrataError(error).outcomeUnknown, code).toBe(true);
+      expect(calls).toBe(2);
+    }
+  });
+
+  it("refuses a fetch with a binding but no url", () => {
+    // Before, it sent the token over the network to stratadb.internal, a
+    // host the application never named (found by the security audit).
+    expect(
+      () =>
+        new Strata({
+          binding: { fetch: worker },
+          fetch: worker,
+          token: env.API_TOKEN,
+        }),
+    ).toThrow(/url/);
+  });
+
+  it("refuses a request it cannot build, without sending or retrying it", async () => {
+    // Before, the Headers TypeError was retried and reported as a network
+    // error of unknown outcome (found in review).
+    let calls = 0;
+    const db = client({
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(Response.json({}));
+      },
+    });
+    for (const idempotencyKey of ["bad\nkey", "nul\u0000key"]) {
+      const error = await db.kv
+        .put("k", "v", { idempotencyKey })
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(StrataError);
+      expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+      expect(asStrataError(error).outcomeUnknown).toBe(false);
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("leaves no abort listener behind on a long-lived signal", async () => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const add = vi.spyOn(signal, "addEventListener");
+    const remove = vi.spyOn(signal, "removeEventListener");
+    const listening = (): number =>
+      add.mock.calls.length - remove.mock.calls.length;
+    const db = client({
+      fetch: () => Promise.resolve(new Response("x", { status: 200 })),
+    });
+    for (let call = 0; call < 50; call++) {
+      await db.kv.get("k", { signal });
+    }
+    expect(listening()).toBe(0);
+    // Where AbortSignal.any is missing, the listener is removed after
+    // each attempt instead.
+    add.mockClear();
+    remove.mockClear();
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Object.defineProperty(AbortSignal, "any", {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      for (let call = 0; call < 50; call++) {
+        await db.kv.get("k", { signal });
+      }
+    } finally {
+      if (any !== undefined) {
+        Object.defineProperty(AbortSignal, "any", any);
+      }
+    }
+    expect(add).toHaveBeenCalledTimes(50);
+    expect(listening()).toBe(0);
+  });
+
+  it("keeps at most four batch reads in flight", async () => {
+    let inFlight = 0;
+    let most = 0;
+    // The first four reads are held until the fourth arrives, so all
+    // four are in flight at once; a fifth sent while they are held would
+    // make `most` 5. (With fewer than four allowed it would never arrive,
+    // and the test would time out.)
+    let release = (): void => undefined;
+    const fourInFlight = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = 0;
+    const db = client({
+      fetch: async (request) => {
+        inFlight += 1;
+        most = Math.max(most, inFlight);
+        if (new URL(request.url).pathname === "/batch/get") {
+          started += 1;
+          if (started === 4) {
+            release();
+          }
+          if (started <= 4) {
+            await fourInFlight;
+          }
+        }
+        const response = await worker(request);
+        inFlight -= 1;
+        return response;
+      },
+    });
+    const tag = `{${unique("client-concurrency")}}`;
+    const keys = Array.from({ length: 1_000 }, (_, i) => `${tag}:${i}`);
+    await db.kv.put(present(keys[999], "key 999"), "last");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items).toHaveLength(1_000);
+    expect(batch.items[999]).toMatchObject({ value: "last" });
+    expect(batch.items[0]).toMatchObject({ key: keys[0] });
+    expect(most).toBe(4);
+  });
+
+  it("keeps each slot's keys in one batch request", async () => {
+    // Splitting at every 100th key read one slot's keys at two snapshots
+    // (found in review).
+    const sent: string[][] = [];
+    const db = client({
+      fetch: async (request) => {
+        if (new URL(request.url).pathname === "/batch/get") {
+          sent.push((await request.clone().json<{ keys: string[] }>()).keys);
+        }
+        return worker(request);
+      },
+    });
+    const tags: string[] = [];
+    while (tags.length < 3) {
+      const tag = `{${unique("client-slot")}}`;
+      if (!tags.some((other) => slotOf(other) === slotOf(tag))) {
+        tags.push(tag);
+      }
+    }
+    // 60 keys of each tag, interleaved: the first 100 keys hold some of
+    // every tag.
+    const keys = Array.from(
+      { length: 180 },
+      (_, i) => `${tags[i % 3]}:${Math.floor(i / 3)}`,
+    );
+    await db.kv.put(present(keys[100], "key 100"), "there");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items.map((item) => item.key)).toEqual(keys);
+    expect(batch.items[100]).toMatchObject({ value: "there" });
+    expect(sent.length).toBe(3);
+    for (const tag of tags) {
+      const slot = slotOf(`${tag}:0`);
+      expect(
+        sent.filter((chunk) => chunk.some((key) => slotOf(key) === slot)),
+      ).toHaveLength(1);
+    }
+    expect(new Set(Object.keys(batch.snapshots))).toEqual(
+      new Set(tags.map((tag) => String(slotOf(`${tag}:0`)))),
+    );
+  });
+
+  it("splits a batch read whose body would pass the server's limit", async () => {
+    // 100 keys of control characters, six bytes each as JSON, made a body
+    // the server refuses (413) with only the key count checked (found in
+    // review).
+    const sent: number[] = [];
+    const db = client({
+      fetch: async (request) => {
+        if (new URL(request.url).pathname === "/batch/get") {
+          sent.push((await request.clone().arrayBuffer()).byteLength);
+        }
+        return worker(request);
+      },
+    });
+    const tag = `{${unique("client-bytes")}}`;
+    const keys = Array.from({ length: 100 }, (_, i) =>
+      `${tag}:${i}:`.padEnd(400, "\u0001"),
+    );
+    await db.kv.put(present(keys[99], "key 99"), "last");
+    const batch = await db.kv.getMany(keys);
+    expect(batch.items).toHaveLength(100);
+    expect(batch.items[99]).toMatchObject({ value: "last" });
+    expect(sent.length).toBeGreaterThan(1);
+    for (const bytes of sent) {
+      expect(bytes).toBeLessThanOrEqual(LIMITS.batchBodyBytes);
+    }
+  });
+
+  it("stops a batch read's other requests after one fails", async () => {
+    let calls = 0;
+    let aborted = 0;
+    const db = client({
+      fetch: async (request) => {
+        calls += 1;
+        if (calls === 1) {
+          return Response.json(
+            { error: "forbidden", reason: "no", requestId: "r" },
+            { status: 403 },
+          );
+        }
+        // Answered only when aborted: the failure must abort the others.
+        return new Promise<Response>((_resolve, reject) => {
+          request.signal.addEventListener("abort", () => {
+            aborted += 1;
+            reject(request.signal.reason);
+          });
+        });
+      },
+    });
+    const keys = Array.from(
+      { length: 1_000 },
+      (_, i) => `{${unique("client-stop")}}:${i}`,
+    );
+    const failed = await db.kv.getMany(keys).catch((error: unknown) => error);
+    expect(failed).toMatchObject({ status: 403, code: "forbidden" });
+    expect(calls).toBe(4);
+    expect(aborted).toBe(3);
+  });
+
+  it("names a default transfer id under the debited account", async () => {
+    const created = await callJson("POST", "/admin/clients", {
+      name: unique("client-tenant").toLowerCase().slice(0, 32),
+      scope: { ledger: "write", accounts: ["tenant:"] },
+    });
+    expect(created.status).toBe(201);
+    const { token } = await created.json<{ token: string }>();
+    const operator = client();
+    const tenant = client({ token });
+    const bank = unique("client-bank");
+    const from = unique("tenant:from");
+    const to = unique("other:to");
+    await operator.ledger.openAccount(bank, "system");
+    await tenant.ledger.openAccount(from);
+    await operator.ledger.openAccount(to);
+    await operator.ledger.transfer({ from: bank, to: from, amount: 10 });
+    const sent = await tenant.ledger.transfer({ from, to, amount: 3 });
+    expect(sent.transferId.startsWith(`${from}.`)).toBe(true);
+    // An account id too long for `<from>.<uuid>` keeps as much of itself
+    // as fits, which still starts with the prefix; a bare UUID, which it
+    // fell back to, was refused 403 (found in review).
+    const long = `tenant:${unique("long")}`.padEnd(128, "x");
+    await tenant.ledger.openAccount(long);
+    await operator.ledger.transfer({ from: bank, to: long, amount: 5 });
+    const fromLong = await tenant.ledger.transfer({
+      from: long,
+      to,
+      amount: 2,
+    });
+    expect(fromLong.transferId).toHaveLength(128);
+    expect(fromLong.transferId.startsWith(`${long.slice(0, 91)}.`)).toBe(true);
+  });
+
+  it("passes a signal through transactions and the ledger", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("stopped"));
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    const signal = controller.signal;
+    for (const attempt of [
+      () => db.transactions.read(["k"], { signal }),
+      () => db.transactions.update(["k"], () => [], { signal }),
+      () => db.ledger.openAccount("a", "user", { signal }),
+      () => db.ledger.account("a", { signal }),
+      () => db.ledger.entries("a", { signal }),
+      () => db.ledger.transfer({ from: "a", to: "b", amount: 1 }, { signal }),
+    ]) {
+      await expect(attempt()).rejects.toThrow("stopped");
+    }
+    expect(calls).toBe(0);
+  });
+
+  it("names every written key's version, in one slot too", async () => {
+    const db = client();
+    const tag = `{${unique("client-ver")}}`;
+    const result = await db.transactions.commit({
+      writes: [
+        { key: `${tag}:a`, value: "1" },
+        { key: `${tag}:b`, value: "2" },
+      ],
+    });
+    expect(result.versions[`${tag}:a`]).toBe(result.snapshot);
+    expect((await db.kv.get(`${tag}:a`))?.version).toBe(
+      result.versions[`${tag}:a`],
+    );
+  });
+});
+
+describe("client: transactions", () => {
+  it("commits across slots and retries an update after a conflict", async () => {
+    const db = client();
+    const a = `{${unique("ta")}}:n`;
+    const b = `{${unique("tb")}}:n`;
+    const committed = await db.transactions.commit({
+      writes: [
+        { key: a, value: "1" },
+        { key: b, value: "1" },
+      ],
+    });
+    expect(Object.keys(committed.versions).sort(compareKeys)).toEqual(
+      [a, b].sort(compareKeys),
+    );
+
+    // A counter under one tag, with a competing write the first time round.
+    const counter = `{${unique("tc")}}:count`;
+    await db.kv.put(counter, "0");
+    let runs = 0;
+    const result = await db.transactions.update([counter], async (items) => {
+      runs += 1;
+      const current = Number(items.get(counter)?.value ?? 0);
+      if (runs === 1) {
+        await db.kv.put(counter, "10");
+      }
+      return [{ key: counter, value: String(current + 1) }];
+    });
+    expect(runs).toBe(2);
+    expect(result.snapshot).toBeGreaterThan(0);
+    expect((await db.kv.get(counter))?.value).toBe("11");
+  });
+});
+
+describe("client: ledger", () => {
+  it("opens accounts, moves money once and pages history", async () => {
+    const db = client();
+    const bank = uniqueOnShard("client-bank", "shard-0");
+    const alice = uniqueOnShard("client-alice", "shard-1");
+    await db.ledger.openAccount(bank, "system");
+    await db.ledger.openAccount(alice);
+    expect(await db.ledger.account(unique("nobody"))).toBeNull();
+
+    const id = unique("order");
+    const first = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 500,
+      id,
+    });
+    const again = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 500,
+      id,
+    });
+    expect(first).toMatchObject({ transferId: id, replayed: false });
+    expect(again.replayed).toBe(true);
+    expect((await db.ledger.account(alice))?.balance).toBe(500);
+
+    const history = await db.ledger.entries(alice);
+    expect(history.entries).toEqual([
+      expect.objectContaining({ transferId: id, amount: 500 }),
+    ]);
+
+    const broke = await db.ledger
+      .transfer({ from: alice, to: bank, amount: 10_000 })
+      .catch((error: unknown) => error);
+    expect(broke).toMatchObject({ status: 422, code: "insufficient_funds" });
+  });
+});
+
+describe("client: retries", () => {
+  it("retries a 503 with the same idempotency key", async () => {
+    const seen: (string | null)[] = [];
+    let failures = 1;
+    const db = client({
+      fetch: async (request) => {
+        seen.push(request.headers.get("idempotency-key"));
+        if (failures > 0) {
+          failures -= 1;
+          // The write goes through, but the answer is lost.
+          await worker(request.clone()).then((r) => r.body?.cancel());
+          return Response.json(
+            { error: "unavailable", reason: "try again", requestId: "r" },
+            { status: 503, headers: { "retry-after": "0" } },
+          );
+        }
+        return worker(request);
+      },
+    });
+    const key = unique("client-retry");
+    const result = await db.kv.put(key, "once");
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toBe(seen[1]);
+    expect(result.replayed).toBe(true);
+  });
+
+  it("retries network errors, then gives up with the last error", async () => {
+    let calls = 0;
+    const db = client({
+      retries: 2,
+      fetch: () => {
+        calls += 1;
+        return Promise.reject(new TypeError("network down"));
+      },
+    });
+    await expect(db.kv.get("anything")).rejects.toThrow(
+      "the request failed (TypeError)",
+    );
+    expect(calls).toBe(3);
+  });
+
+  it("gives up a stalled attempt and sends it again", async () => {
+    let calls = 0;
+    const db = client({
+      timeoutMs: 50,
+      fetch: (request) => {
+        calls += 1;
+        if (calls === 1) {
+          // Never answers: only the attempt's time limit ends it.
+          return new Promise((_, reject) =>
+            request.signal.addEventListener("abort", () =>
+              reject(request.signal.reason),
+            ),
+          );
+        }
+        return worker(request);
+      },
+    });
+    const key = unique("client-stall");
+    await db.kv.put(key, "v");
+    expect(calls).toBe(2);
+    expect((await db.kv.get(key))?.value).toBe("v");
+  });
+
+  it("does not wait out a long Retry-After, or retry a spent Worker", async () => {
+    let calls = 0;
+    const busy = client({
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(
+          Response.json(
+            { error: "unavailable", reason: "read-only", requestId: "r" },
+            { status: 503, headers: { "retry-after": "120" } },
+          ),
+        );
+      },
+    });
+    const error = await busy.kv.get("k").catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 503, retryAfter: 120 });
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const spent = client({
+      fetch: () => {
+        calls += 1;
+        return Promise.reject(new Error("Too many subrequests."));
+      },
+    });
+    await expect(spent.kv.get("k")).rejects.toThrow("too many subrequests");
+    expect(calls).toBe(1);
+  });
+
+  it("does not retry a definite error, and reports it typed", async () => {
+    let calls = 0;
+    const db = client({
+      token: "wrong",
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    const error = await db.kv.get("k").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 401, code: "unauthorized" });
+    expect(asStrataError(error).requestId).toBeTruthy();
+    expect(calls).toBe(1);
+  });
+
+  it("reports a body that breaks off as a StrataError, and retries it under the same key", async () => {
+    // Before, a body that broke off after the status reached the caller as
+    // a raw TypeError: no outcomeUnknown to test, and a caller retrying a
+    // transfer without its own id would have moved money twice (found in
+    // review).
+    const broken = (status: number) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"key":'));
+            controller.error(new TypeError("connection reset"));
+          },
+        }),
+        { status, headers: { "content-type": "application/json" } },
+      );
+    for (const status of [201, 503, 404]) {
+      const db = client({
+        retries: 0,
+        fetch: () => Promise.resolve(broken(status)),
+      });
+      for (const call of [
+        () => db.kv.put("k", "v"),
+        () => db.kv.get("k"),
+        () => db.kv.getBytes("k"),
+        () => db.ledger.transfer({ from: "a", to: "b", amount: 1 }),
+      ]) {
+        const error = await call().catch((e: unknown) => e);
+        expect(error, String(status)).toBeInstanceOf(StrataError);
+        expect(error).toMatchObject({ status, code: "network" });
+        expect(asStrataError(error).outcomeUnknown).toBe(true);
+      }
+    }
+
+    const ids: (string | null)[] = [];
+    let breakNext = false;
+    const db = client({
+      fetch: async (request) => {
+        ids.push(request.headers.get("idempotency-key"));
+        const answer = await worker(request);
+        if (breakNext) {
+          breakNext = false;
+          await answer.body?.cancel();
+          return broken(answer.status);
+        }
+        return answer;
+      },
+    });
+    const from = unique("client-body:a");
+    const to = unique("client-body:b");
+    await db.ledger.openAccount(from, "system");
+    await db.ledger.openAccount(to);
+    ids.length = 0;
+    breakNext = true;
+    const moved = await db.ledger.transfer({ from, to, amount: 5 });
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBe(ids[1]);
+    expect(moved.replayed).toBe(true);
+    expect((await db.ledger.account(to))?.balance).toBe(5);
+  });
+
+  it("gives up a body that stalls once the attempt's time is up", async () => {
+    // The time limit stopped at the headers: a body that never ended hung
+    // the call for good, and was never retried (found in review).
+    const stalled = (status: number) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"err'));
+          },
+        }),
+        { status, headers: { "content-type": "application/json" } },
+      );
+    for (const status of [503, 200]) {
+      let calls = 0;
+      const db = client({
+        timeoutMs: 30,
+        retries: 1,
+        fetch: () => {
+          calls += 1;
+          return Promise.resolve(stalled(status));
+        },
+      });
+      for (const call of [() => db.kv.put("k", "v"), () => db.kv.get("k")]) {
+        calls = 0;
+        const error = await call().catch((e: unknown) => e);
+        expect(error, String(status)).toBeInstanceOf(StrataError);
+        expect(error).toMatchObject({ status, code: "timeout" });
+        expect(asStrataError(error).outcomeUnknown).toBe(true);
+        expect(calls).toBe(2);
+      }
+    }
+  });
+
+  it("refuses a key, prefix or value with a lone surrogate before sending anything", async () => {
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    for (const call of [
+      () => db.kv.get("a\ud800"),
+      () => db.kv.put("\udc00", "v"),
+      () => db.kv.delete("a\ud800b"),
+      () => db.kv.getMany(["ok", "a\ud800"]),
+      () => db.ledger.account("a\ud800"),
+      () => db.kv.put("k", "x\ud800y"),
+      () => db.kv.list("{t}:\ud800"),
+      () => db.kv.list("{t}:", { after: "{t}:\udc00" }),
+      () => db.transactions.read(["{t}:\ud800"]),
+      () =>
+        db.transactions.commit({ writes: [{ key: "{t}:\ud800", value: "v" }] }),
+      () =>
+        db.transactions.commit({
+          writes: [{ key: "{t}:a", value: "x\ud800" }],
+        }),
+      () =>
+        db.transactions.commit({
+          reads: [{ key: "{t}:\ud800", version: null }],
+          writes: [{ key: "{t}:a", delete: true }],
+        }),
+    ]) {
+      const error = await call().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(StrataError);
+      expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+      expect(asStrataError(error).outcomeUnknown).toBe(false);
+    }
+    expect(calls).toBe(0);
+    // A whole pair is fine.
+    const key = unique("client-pair:\ud83d\ude00");
+    await db.kv.put(key, "v");
+    expect((await db.kv.get(key))?.value).toBe("v");
+  });
+
+  it("refuses a key no batch request could carry, instead of sending an empty one", async () => {
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        return worker(request);
+      },
+    });
+    const huge = "k".repeat(LIMITS.batchBodyBytes);
+    const error = await db.kv.getMany(["a", huge]).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+    expect(calls).toBe(0);
+  });
+
+  it("checks health and sends the caller name", async () => {
+    const callers: (string | null)[] = [];
+    const db = client({
+      caller: "client-test",
+      fetch: (request) => {
+        callers.push(request.headers.get("x-stratadb-caller"));
+        return worker(request);
+      },
+    });
+    expect(await db.health()).toBe(true);
+    await db.kv.get(unique("k"));
+    expect(callers).toEqual(["client-test", "client-test"]);
+    expect(() => new Strata({ token: "t" })).toThrow(TypeError);
+  });
+});
+
+describe("client: what it refuses", () => {
+  // Built at run time, so that no literal here looks like a credential.
+  const secret = ["not", "a", "real", "secret", crypto.randomUUID()].join("-");
+
+  function thrown(make: () => unknown): unknown {
+    try {
+      make();
+    } catch (error) {
+      return error;
+    }
+    return null;
+  }
+
+  it("names a bad token, caller or url without quoting it", () => {
+    for (const options of [
+      { url: "https://stratadb.test", token: `${secret}\n` },
+      { url: "https://stratadb.test", token: `${secret} x` },
+      { url: "https://stratadb.test", token: "t", caller: `${secret}\r\n` },
+      { url: `https://user:${secret}@stratadb.test`, token: "t" },
+      { url: `https://${secret}@stratadb.test`, token: "t" },
+      { url: `not a url ${secret}`, token: "t" },
+      { url: `ftp://stratadb.test/${secret}`, token: "t" },
+    ]) {
+      const error = thrown(() => new Strata(options));
+      expect(error, JSON.stringify(options)).toBeInstanceOf(TypeError);
+      expect(asError(error).message).not.toContain(secret);
+    }
+  });
+
+  it("refuses plain http but to this machine", () => {
+    const error = thrown(
+      () => new Strata({ url: "http://stratadb.test", token: "t" }),
+    );
+    expect(error).toBeInstanceOf(TypeError);
+    for (const url of [
+      "http://localhost:8787",
+      "http://127.0.0.1:8787/",
+      "http://[::1]:8787",
+      "https://stratadb.test",
+    ]) {
+      expect(() => new Strata({ url, token: "t" }), url).not.toThrow();
+    }
+    // Through a binding, the URL only fills in request URLs.
+    expect(
+      () =>
+        new Strata({
+          url: "http://stratadb",
+          token: "t",
+          binding: { fetch: worker },
+        }),
+    ).not.toThrow();
+    // A fetch given as well sends the requests itself, binding or not.
+    expect(
+      thrown(
+        () =>
+          new Strata({
+            url: "http://stratadb.test",
+            token: "t",
+            binding: { fetch: worker },
+            fetch: worker,
+          }),
+      ),
+    ).toBeInstanceOf(TypeError);
+  });
+
+  it("names a transport failure without quoting its message", async () => {
+    for (const fetch of [
+      () => Promise.reject(new TypeError(`cannot reach /kv/${secret}`)),
+      () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              pull: (controller) =>
+                controller.error(new TypeError(`broke off ${secret}`)),
+            }),
+          ),
+        ),
+    ]) {
+      const db = client({ retries: 0, fetch });
+      const error = await db.kv.get("k").catch((e: unknown) => e);
+      expect(error).toMatchObject({ code: "network" });
+      expect(asError(error).message).toContain("TypeError");
+      expect(asError(error).message).not.toContain(secret);
+      expect(String(asError(error).stack)).not.toContain(secret);
+    }
+  });
+
+  it("names a bad header value without quoting it", async () => {
+    const db = client({ fetch: () => Promise.resolve(Response.json({})) });
+    const error = await db.kv
+      .put("k", "v", { idempotencyKey: `${secret}\n` })
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 0, code: "invalid_request" });
+    expect(asError(error).message).toContain("idempotency-key");
+    expect(asError(error).message).not.toContain(secret);
+  });
+
+  it("follows no redirect and does not retry one", async () => {
+    const modes: string[] = [];
+    let calls = 0;
+    const db = client({
+      fetch: (request) => {
+        calls += 1;
+        modes.push(request.redirect);
+        return Promise.resolve(
+          new Response(null, {
+            status: 307,
+            headers: { location: "https://elsewhere.test/kv/k" },
+          }),
+        );
+      },
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 307, code: "bad_response" });
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
+    expect(calls).toBe(1);
+    expect(modes).toEqual(["manual"]);
+    // A 304 is no redirect.
+    expect(
+      await client({
+        fetch: () => Promise.resolve(new Response(null, { status: 304 })),
+      }).health(),
+    ).toBe(false);
+  });
+
+  it("reads no answer larger than MAX_RESPONSE_BYTES", async () => {
+    expect(MAX_RESPONSE_BYTES).toBeGreaterThan(LIMITS.valueBytes);
+    const chunk = new Uint8Array(1024 * 1024);
+    let calls = 0;
+    const db = client({
+      fetch: () => {
+        calls += 1;
+        let sent = 0;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            sent += chunk.byteLength;
+            controller.enqueue(chunk);
+            if (sent > MAX_RESPONSE_BYTES + chunk.byteLength) {
+              controller.close();
+            }
+          },
+        });
+        return Promise.resolve(new Response(body, { status: 200 }));
+      },
+    });
+    const error = await db.kv.getBytes("k").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 200, code: "bad_response" });
+    expect(asError(error).message).toContain("larger than");
+    expect(calls).toBe(1);
+  });
+
+  it("reads no answer that says it is larger", async () => {
+    let pulled = 0;
+    const db = client({
+      fetch: () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            controller.enqueue(new Uint8Array(16));
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(body, {
+            headers: { "content-length": String(MAX_RESPONSE_BYTES + 1) },
+          }),
+        );
+      },
+    });
+    const error = await db.kv.getBytes("k").catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: "bad_response" });
+    expect(asError(error).message).toContain("larger than");
+    expect(pulled).toBeLessThanOrEqual(1);
+  });
+});

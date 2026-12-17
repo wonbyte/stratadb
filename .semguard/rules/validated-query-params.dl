@@ -6,8 +6,8 @@
 % or through a name bound to them: `const params = ctx.url.searchParams`,
 % `const { searchParams } = ctx.url`, or a `new URLSearchParams(...)`)
 % is, where it is read, compared (`=== "true"`) or handed straight to a
-% checker (one of the validators of src/validation.ts and
-% src/cluster-restore.ts, `optionalInteger`, `integerParam`, a regular
+% checker (one of the validators of src/core/validation.ts and
+% src/operator/cluster-restore.ts, `optionalInteger`, `integerParam`, a regular
 % expression's `test`: by name, so a made-up `validateAnything` is not
 % one), or bound to a name that goes to such a checker before it goes to
 % any other call. The parameters themselves are only read one at a time

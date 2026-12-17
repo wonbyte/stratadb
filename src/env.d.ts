@@ -11,25 +11,27 @@
  */
 declare namespace Cloudflare {
   interface Env {
-    readonly SHARD: DurableObjectNamespace<import("./shard").Shard>;
-    readonly DIRECTORY: DurableObjectNamespace<import("./directory").Directory>;
+    readonly SHARD: DurableObjectNamespace<import("./shard/shard").Shard>;
+    readonly DIRECTORY: DurableObjectNamespace<
+      import("./directory/directory").Directory
+    >;
     readonly COORDINATOR: DurableObjectNamespace<
-      import("./coordinator").Coordinator
+      import("./coordinator/coordinator").Coordinator
     >;
     readonly API_TOKEN_NEXT?: string;
     readonly ADMIN_TOKEN_NEXT?: string;
     /**
-     * The export to a Basin Pipelines stream (src/export.ts), present only
+     * The export to a Basin Pipelines stream (src/backup/export.ts), present only
      * when an operator adds the pipeline binding (cloudflare.config.ts has a
      * commented example). Absent, nothing is exported.
      */
     readonly EXPORT?: import("cloudflare:pipelines").Pipeline<
-      import("./export").ExportRecord
+      import("./backup/export").ExportRecord
     >;
     /**
      * Allows the export while a jurisdiction is set, when it repeats the
      * `JURISDICTION` value: Basin Pipelines makes no residency promise, so
-     * the exported data may leave it (src/export.ts, `exportRefusal`).
+     * the exported data may leave it (src/backup/export.ts, `exportRefusal`).
      */
     readonly EXPORT_LEAVES_JURISDICTION?: string;
   }

@@ -393,7 +393,7 @@ data centres). Choose it **before the first deploy**:
 1. Set `env.JURISDICTION` in `cloudflare.config.ts`, for example
    `JURISDICTION: bindings.text("eu")`. Every
    Shard, Directory and Coordinator is then created in that jurisdiction
-   (`src/residency.ts`).
+   (`src/cluster/residency.ts`).
 2. Give the bucket the same jurisdiction:
    `BACKUPS: bindings.r2({ name: "<bucket>", jurisdiction: "eu" })`. It holds the change logs, the snapshots (the whole
    data) and the large values. A bucket's jurisdiction is fixed when it is

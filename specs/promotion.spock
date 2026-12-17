@@ -1,6 +1,6 @@
 // Promoting a restored copy in place of the shard it was restored from
-// (src/promotion.ts fenceSlots, slotSequences, adoptSlots; the steps in
-// src/directory.ts promote; Shard.fenceForPromotion and promoteCopy).
+// (src/shard/promotion.ts fenceSlots, slotSequences, adoptSlots; the steps in
+// src/directory/directory.ts promote; Shard.fenceForPromotion and promoteCopy).
 //
 // A copy is restored from the old shard's backup as of some point; the
 // old shard goes on serving and issuing versions after it. A version is

@@ -3,7 +3,7 @@
 //   node scripts/oidc-keys.mjs --account=<ACCOUNT_ID> --audience=<aud>
 //     [--settings=current.json] [--jwks=keys.json] > body.json
 //
-// stratadb pins the keys that sign Workers OIDC tokens (src/oidc.ts): the
+// stratadb pins the keys that sign Workers OIDC tokens (src/worker/oidc.ts): the
 // Worker makes no outbound requests, so it never fetches them. This
 // script does, for the operator: it reads the issuer's discovery document
 // (https://oidc.cloudflare.com/accounts/<ACCOUNT_ID>/.well-known/

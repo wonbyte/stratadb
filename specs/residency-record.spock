@@ -1,4 +1,4 @@
-// The data residency record (src/residency.ts requireResidency, run by src/index.ts before any
+// The data residency record (src/cluster/residency.ts requireResidency, run by src/index.ts before any
 // request reaches a Durable Object): the jurisdiction a deployment first ran with, kept in
 // Workers KV (CONFIG, key `residency`), against which every later request checks the configured
 // one (`JURISDICTION`).

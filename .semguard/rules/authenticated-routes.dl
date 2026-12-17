@@ -1,9 +1,9 @@
 % Every route but /health authenticates before it is routed.
 %
-% `route` (src/index.ts) calls `requireBearerToken` (src/auth.ts),
-% `enforceRateLimit` (src/rate-limit.ts) and `refuseWritesWhenReadOnly`
+% `route` (src/index.ts) calls `requireBearerToken` (src/worker/auth.ts),
+% `enforceRateLimit` (src/worker/rate-limit.ts) and `refuseWritesWhenReadOnly`
 % before it hands a request to a route's handler (`handle*`,
-% src/routes-*.ts) or answers it with `dispatch`: an anonymous caller
+% src/routes/*.ts) or answers it with `dispatch`: an anonymous caller
 % reaches no handler, cannot probe which paths exist, and guesses tokens
 % only as fast as the rate limit allows (THREAT-MODEL.md, I1); and while
 % the runtime configuration says read-only, no data write reaches a
@@ -65,10 +65,10 @@ found(File, Line, Guard) :-
 found(File, Line, Target) :-
   ts:expr(Call, W, call, _, File, Line),
   startsWith(File, "src/"),
-  notMatchesRegex(File, "^src/routes-[a-z-]+\.ts$"),
+  notMatchesRegex(File, "^src/routes/[a-z-]+\.ts$"),
   ts:operand(Call, 0, Callee),
   ts:names(Callee, Target),
-  matchesRegex(Target, "^src/routes-[a-z-]+\.ts#handle"),
+  matchesRegex(Target, "^src/routes/[a-z-]+\.ts#handle"),
   !router(W).
 
 found(File, Line, Problem)

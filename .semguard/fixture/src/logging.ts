@@ -1,8 +1,8 @@
 // Examples for .semguard/rules/no-logged-secrets.dl: a function named
 // bad... is caught, one named good... is not. Every `console` call here
-// is caught by console-only-in-log, which allows it only in src/log.ts.
+// is caught by console-only-in-log, which allows it only in src/core/log.ts.
 
-import { log, logRef, logRefs } from "./log";
+import { log, logRef, logRefs } from "./core/log";
 
 const BLOB_KEY_PREFIX = "blobs/";
 

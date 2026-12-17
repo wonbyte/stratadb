@@ -3,7 +3,7 @@
 % A transfer's Server-Timing header says whether its two accounts share a
 % shard ("local" or "2pc") and how long the coordinator's phases took: it
 % describes the cluster's layout and load, which a tenant need not learn
-% about other tenants' accounts. `postTransfer` (src/routes-ledger.ts)
+% about other tenants' accounts. `postTransfer` (src/routes/ledger.ts)
 % sets it only for `API_TOKEN` (the client `DEFAULT_CLIENT`: the load
 % test, an operator) (THREAT-MODEL.md, I21). In src/, the header's name
 % (a "server-timing" string, in any case, or a constant of the file set

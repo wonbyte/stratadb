@@ -1,7 +1,7 @@
 // Multi-slot key-value transactions across the expiry of their commit
-// records and the purge of their coordinator record (src/kv-txn.ts
-// prepareKvPart, commitKvPart and findCommitted; src/kv.ts
-// dropExpiredRecord and collectGarbage; src/kv-coordinator.ts finish and
+// records and the purge of their coordinator record (src/kv/txn.ts
+// prepareKvPart, commitKvPart and findCommitted; src/kv/kv.ts
+// dropExpiredRecord and collectGarbage; src/coordinator/kv-commits.ts finish and
 // recover).
 //
 // Each part of a committed transaction leaves a commit record in its slot
@@ -69,7 +69,7 @@
 // committed there have aged. What must hold then too (`once`): no slot
 // applies the same attempt twice. The fix: a prepare of an attempt older
 // than a commit record lives is refused (AGE_GUARD, PREPARE_HORIZON_MS
-// in kv-txn.ts); without it, a late prepare of a committed attempt whose
+// in kv/txn.ts); without it, a late prepare of a committed attempt whose
 // record expired makes a fresh part, and its in-doubt check, told the
 // attempt committed, applies it again.
 //
@@ -77,7 +77,7 @@
 // to before what came after it. So a coordinator run that lost the race to
 // decide aborts its parts only when the record says its own attempt is
 // aborting or aborted, never when a newer attempt superseded it
-// (OWN_ABORTS, prepare in kv-coordinator.ts): its attempt may have
+// (OWN_ABORTS, prepare in coordinator/kv-commits.ts): its attempt may have
 // committed (the newer one being the transaction sent again after a
 // purge). And a promotion marks the parts it restored (adopted_from =
 // attempt, also kept by a part an abort gave back): an abort message only

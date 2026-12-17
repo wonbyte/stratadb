@@ -1,6 +1,6 @@
 // Idempotency keys shared by single-slot writes and multi-slot key-value
-// transactions (src/kv.ts commitKeys, src/kv-txn.ts prepareKvPart,
-// commitKvPart and abortKvPart, driven by src/kv-coordinator.ts).
+// transactions (src/kv/kv.ts commitKeys, src/kv/txn.ts prepareKvPart,
+// commitKvPart and abortKvPart, driven by src/coordinator/kv-commits.ts).
 //
 // A multi-slot transaction's id is the client's Idempotency-Key, and each
 // slot's part records its commit under that key (kv_commits), as a

@@ -2,16 +2,16 @@
 %
 % `caches.default` is shared by every Worker on the zone and keyed by URL,
 % so what a cache key holds decides whose entries a read sees
-% (THREAT-MODEL.md, W5, N6). Only src/read-cache.ts names `caches`. Its
+% (THREAT-MODEL.md, W5, N6). Only src/kv/read-cache.ts names `caches`. Its
 % entries are keyed by `pointerUrl` and `valueUrl`, under the `origin` a
 % read is given, and that origin comes from `cacheOrigin`
-% (src/routes-kv.ts): a fixed host and the deployment's name, never the
+% (src/routes/kv.ts): a fixed host and the deployment's name, never the
 % request's URL or Host header, so a caller cannot pick another
-% deployment's entries or plant its own. In src/read-cache.ts a URL handed
+% deployment's entries or plant its own. In src/kv/read-cache.ts a URL handed
 % to the store (`match`, `put`, `putInBackground`) is a `pointerUrl` or
 % `valueUrl` call or a parameter passing one on; every `origin:` property
 % in src/ is a `cacheOrigin(...)` call; and `cacheOrigin` reads no
-% request, URL or header. Outside src/read-cache.ts, a `match`, `put` or
+% request, URL or header. Outside src/kv/read-cache.ts, a `match`, `put` or
 % `delete` taken off a name declared a Cache without a call
 % (`cache.put.bind(cache)`, `.call`, passed on as a value), which a
 % type-resolved call (cache-namespace-typed.dl) does not see, is found too
@@ -20,9 +20,9 @@
 found(File, Line, "caches") :-
   ts:expr(_, _, name, caches, File, Line),
   startsWith(File, "src/"),
-  File != "src/read-cache.ts".
+  File != "src/kv/read-cache.ts".
 
-% The URL argument of a store call in src/read-cache.ts.
+% The URL argument of a store call in src/kv/read-cache.ts.
 url_argument(match, 0). url_argument(put, 0). url_argument(putInBackground, 1).
 cache_url(E) :-
   ts:expr(E, _, call, N, _, _),
@@ -33,7 +33,7 @@ cache_url(E) :-
   ts:param(W, _, B).
 found(File, Line, Method) :-
   ts:expr(Call, _, call, Method, File, Line),
-  File = "src/read-cache.ts",
+  File = "src/kv/read-cache.ts",
   url_argument(Method, I),
   ts:argument(Call, I, U),
   !cache_url(U).
@@ -64,7 +64,7 @@ found(File, Line, Method) :-
   ts:expr(M, _, member, Method, File, Line),
   matchesRegex(Method, "^(match|put|delete)$"),
   startsWith(File, "src/"),
-  File != "src/read-cache.ts",
+  File != "src/kv/read-cache.ts",
   ts:operand(M, 0, Target),
   cache_value(Target),
   !callee(M).

@@ -1,10 +1,10 @@
 % A path parameter is validated before it is used.
 %
-% A route handler (`handle*`, src/routes-*.ts) gets the decoded path: a
+% A route handler (`handle*`, src/routes/*.ts) gets the decoded path: a
 % key (`handleKv`), segments (`handleLedger`, `handleAdmin`, ...) or a
 % name taken from them (`handleShardAdmin`). Before such a value is passed
 % to anything, toward a shard, a Durable Object's name or storage, it goes
-% through a validator (`validateKey`, `validateId`, ...: src/validation.ts)
+% through a validator (`validateKey`, `validateId`, ...: src/core/validation.ts)
 % earlier in the handler. A value bound out of a `segments` parameter, or a
 % handler's parameter after `ctx`, counts, and so does a use in a closure
 % written in the handler (the `dispatch` callbacks). Handing it on to
@@ -14,7 +14,7 @@
 
 handler(W) :-
   ts:binding(W, _, function, Name, File, _),
-  matchesRegex(File, "^src/routes-[a-z-]+\.ts$"),
+  matchesRegex(File, "^src/routes/[a-z-]+\.ts$"),
   matchesRegex(Name, "^handle[A-Z]\w*$").
 
 % Path values: bound out of `segments`, or a handler's later parameters.

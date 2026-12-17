@@ -1,8 +1,8 @@
 // Examples for .semguard/rules/authenticated-routes.dl: a function named
 // bad... is caught, one named good... is not.
 
-import { handleAdmin } from "./routes-admin";
-import { handleKv } from "./routes-kv";
+import { handleAdmin } from "./routes/admin";
+import { handleKv } from "./routes/kv";
 
 declare function requireBearerToken(
   r: Request,

@@ -19,7 +19,7 @@
 % an object handed to one, nor spread (`...env`). Nor is a local name set
 % to one (`const e = env`), or an array or object literal holding one at
 % any depth (`JSON.stringify([env])`, `{ a: { env } }`). Nor are they put
-% in a response (`Response.json`, `jsonResponse` of src/http.ts, `new
+% in a response (`Response.json`, `jsonResponse` of src/worker/http.ts, `new
 % Response`) or copied by `Array.from`; a whole value's `.entries()`,
 % `.keys()` and `.values()` are whole too. And none is handed to a function
 % but the project's own that take one (the route handlers, `dispatch`, the

@@ -1,6 +1,6 @@
 // Cross-shard transfers: the two-phase commit of the ledger
-// (src/coordinator.ts, the participant side in src/holds.ts, the in-doubt
-// check in src/shard.ts resolveHold).
+// (src/coordinator/coordinator.ts, the participant side in src/ledger/holds.ts, the in-doubt
+// check in src/shard/shard.ts resolveHold).
 //
 // One transfer id, used by a client for one or more attempts. Every account
 // lives on its own shard. A Coordinator record moves through preparing,

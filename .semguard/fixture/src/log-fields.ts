@@ -1,9 +1,9 @@
 // Examples for .semguard/rules/log-fields-flat.dl: a function named
 // bad... is caught, one named good... is not.
 
-import { errorFields, errorNameFields, log, logRef } from "./log";
-import * as L from "./log";
-import { log as emit } from "./log";
+import { errorFields, errorNameFields, log, logRef } from "./core/log";
+import * as L from "./core/log";
+import { log as emit } from "./core/log";
 
 const SAFE_LABEL = "label";
 
@@ -140,7 +140,7 @@ export function goodFields(
 }
 export function goodException(report: { rows: number; lsn: number }) {
   log("info", "restored", {
-    // semguard: -log-fields-flat -- a report of counts, as src/shard.ts logs one
+    // semguard: -log-fields-flat -- a report of counts, as src/shard/shard.ts logs one
     ...report,
   });
 }

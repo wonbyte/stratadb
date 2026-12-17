@@ -9,7 +9,7 @@
 % "Invariants not to break"). In src/ no binding, property or assignment
 % whose name says seq, version, lsn, fence or attempt is set from an
 % expression that calls `Date.now()`, and no function so named returns
-% one. The one exception is `nextAttempt` (src/coordinator.ts), whose
+% one. The one exception is `nextAttempt` (src/coordinator/coordinator.ts), whose
 % numbers must never repeat even after the counter is purged, and which
 % keeps them increasing with `Math.max(previous + 1, ...)`.
 % CONTRIBUTING.md, "Security rules".

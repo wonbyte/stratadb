@@ -1,7 +1,7 @@
 // A transfer id run by both paths: the coordinator's two-phase commit
-// (src/coordinator.ts, src/holds.ts prepareLeg, commitLegOrRecordLost)
+// (src/coordinator/coordinator.ts, src/ledger/holds.ts prepareLeg, commitLegOrRecordLost)
 // while its accounts are on different shards, and the one-shard path
-// (src/ledger.ts applyTransfer) once a rebalance put them on one shard.
+// (src/ledger/ledger.ts applyTransfer) once a rebalance put them on one shard.
 //
 // A promotion may rewind a leg's shard to before its prepare: the hold is
 // gone, and the coordinator's commit finds the leg neither held nor

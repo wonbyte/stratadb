@@ -1,9 +1,9 @@
 % A data route checks the token's scope before it reaches a shard.
 %
 % A per-client token may hold a scope: key prefixes and a ledger level
-% (src/clients.ts). The data routes (src/routes-kv.ts, routes-batch.ts,
-% routes-transactions.ts, routes-ledger.ts) check it with `requireKeys`,
-% `requirePrefix` or `requireLedger` (src/scope.ts) before any shard,
+% (src/worker/clients.ts). The data routes (src/routes/kv.ts, routes/batch.ts,
+% routes/transactions.ts, routes/ledger.ts) check it with `requireKeys`,
+% `requirePrefix` or `requireLedger` (src/worker/scope.ts) before any shard,
 % coordinator, read cache or R2 object is reached, so a refused request
 % changes nothing and reveals nothing (THREAT-MODEL.md, I5, I7, I9).
 % Followed from each route handler (`handle*`) through the functions of
@@ -20,21 +20,21 @@
 
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes-(kv|batch|transactions|ledger)\.ts$").
+  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger)\.ts$").
 
-scope_check("src/scope.ts#requireKeys").
-scope_check("src/scope.ts#requirePrefix").
-scope_check("src/scope.ts#requireLedger").
+scope_check("src/worker/scope.ts#requireKeys").
+scope_check("src/worker/scope.ts#requirePrefix").
+scope_check("src/worker/scope.ts#requireLedger").
 
-sink("src/router.ts#callOwner").
-sink("src/router.ts#callSharedOwner").
-sink("src/router.ts#groupByOwner").
-sink("src/coordinator.ts#coordinatorFor").
-sink("src/read-cache.ts#readThroughCache").
-sink("src/large-values.ts#readBlob").
-sink("src/large-values.ts#uploadBlob").
-sink("src/large-values.ts#discardBlob").
-sink("src/bucket-owner.ts#ownedBucket").
+sink("src/cluster/router.ts#callOwner").
+sink("src/cluster/router.ts#callSharedOwner").
+sink("src/cluster/router.ts#groupByOwner").
+sink("src/coordinator/coordinator.ts#coordinatorFor").
+sink("src/kv/read-cache.ts#readThroughCache").
+sink("src/kv/large-values.ts#readBlob").
+sink("src/kv/large-values.ts#uploadBlob").
+sink("src/kv/large-values.ts#discardBlob").
+sink("src/core/bucket-owner.ts#ownedBucket").
 
 % The first line of a function that checks the scope.
 checked_at(F, min(Line)) :-

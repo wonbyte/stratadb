@@ -1,7 +1,7 @@
 // Examples for .semguard/rules/scope-prefixes-validated.dl: a function
 // named bad... is caught, one named good... is not.
 
-import { validatePrefix } from "./validation";
+import { validatePrefix } from "./core/validation";
 
 export const EVERYTHING = { keys: null, ledger: "system", accounts: null };
 

@@ -1,0 +1,409 @@
+/**
+ * Worker-side routing: find the shard that owns a key and call it.
+ *
+ * The Worker's knowledge of the shard map is always possibly stale. It has
+ * three sources, from fastest and least trustworthy to slowest and
+ * authoritative:
+ *
+ *   1. a copy in this isolate's memory, kept for a short time;
+ *   2. the copy in Workers KV, which is eventually consistent and can lag
+ *      the truth by a minute or more;
+ *   3. the Directory Durable Object, which is always right.
+ *
+ * Routing with a stale map is safe because the shard has the final word: it
+ * rejects a request for a slot it does not own with a typed error. The
+ * Worker then fetches the map from the Directory and tries again, a bounded
+ * number of times.
+ */
+
+import { DomainError, type Result } from "../core/errors";
+import { errorFields, log } from "../core/log";
+import { slotOf } from "../slots/partition";
+import { directoryStub, shardStub, type ShardStub } from "./residency";
+import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
+import {
+  ownerOfSlot,
+  parseShardMap,
+  SHARD_MAP_KV_KEY,
+  type ShardMap,
+} from "./shard-map";
+
+/** Where shard maps come from. Injectable so tests can serve stale maps. */
+export interface MapSource {
+  /** A fast, possibly stale copy, or null when there is none. */
+  readHint(): Promise<ShardMap | null>;
+  /** The current map, straight from the Directory. */
+  readAuthoritative(): Promise<ShardMap>;
+}
+
+/**
+ * How long an isolate trusts its in-memory copy before re-reading the hint.
+ * A stale copy is cheap: shards check ownership on every call, so the first
+ * request that reaches a moved slot is bounced, fetches the authoritative
+ * map once for the whole isolate, and continues. Reading the hint, on the
+ * other hand, is a KV read on the request path, slow in a quiet location.
+ */
+export const MAP_CACHE_TTL_MS = 5 * 60_000;
+
+/**
+ * How long KV's edge keeps the hint, in seconds. Stale hints are harmless
+ * for the same reason; the default (60 s) is shorter than an isolate's
+ * copy lives, so a quiet location would read KV centrally every time.
+ */
+const HINT_KV_CACHE_TTL_SECONDS = 300;
+
+/**
+ * How many times one request is routed before giving up. The first attempt
+ * uses the cached map; every later attempt uses the authoritative one.
+ */
+export const MAX_ROUTING_ATTEMPTS = 4;
+
+/**
+ * How many times one call waits for a key a multi-slot transaction is
+ * committing (`key_locked`), with growing pauses: up to a few seconds in
+ * all, comfortably more than a healthy two-phase commit takes.
+ */
+export const MAX_LOCK_WAITS = 7;
+
+/** The production map source: KV for the hint, the Directory for the truth. */
+export function mapSourceFor(env: Cloudflare.Env): MapSource {
+  return {
+    async readHint() {
+      return parseShardMap(
+        await env.SHARD_MAP.get(SHARD_MAP_KV_KEY, {
+          type: "json",
+          cacheTtl: HINT_KV_CACHE_TTL_SECONDS,
+        }),
+      );
+    },
+    readAuthoritative() {
+      // Reading the map is idempotent, so it may be retried.
+      return withRetry(() => directoryStub(env).getMap());
+    },
+  };
+}
+
+/**
+ * The isolate-wide map cache. Module state is shared by all requests the
+ * isolate handles, and lost whenever the isolate is recycled, which is fine:
+ * it is only a cache.
+ */
+let cached: { map: ShardMap; loadedAt: number } | null = null;
+
+/** Forgets the cached map. For tests that simulate a cold isolate. */
+export function clearMapCache(): void {
+  cached = null;
+}
+
+/**
+ * Stores a map in the cache unless a newer one is already there. Versions
+ * only move forward, so an old hint can never replace fresher knowledge.
+ */
+function remember(map: ShardMap): ShardMap {
+  if (cached === null || map.version >= cached.map.version) {
+    cached = { map, loadedAt: Date.now() };
+  } else {
+    // What we hold is still the newest known: keep it for another TTL
+    // instead of reading the (older) source again on every request.
+    cached.loadedAt = Date.now();
+  }
+  return cached.map;
+}
+
+/** Returns the best map available without asking the Directory if possible. */
+/**
+ * Reads the hint, treating a failure like a missing hint. The hint only
+ * saves a Directory call; a KV error must never fail the request it was
+ * meant to speed up.
+ */
+async function readHintSafely(source: MapSource): Promise<ShardMap | null> {
+  try {
+    return await source.readHint();
+  } catch (error) {
+    log("warn", "shard map hint unavailable; asking the Directory", {
+      ...errorFields(error),
+    });
+    return null;
+  }
+}
+
+/** Whether this isolate's copy of the map is young enough to use. */
+function cacheIsFresh(): boolean {
+  // Date.now() is used for cache expiry only, never for ordering.
+  return cached !== null && Date.now() - cached.loadedAt < MAP_CACHE_TTL_MS;
+}
+
+/** Returns the best map available without asking the Directory if possible. */
+async function hintedMap(
+  source: MapSource,
+  readAuthoritative: () => Promise<ShardMap>,
+): Promise<ShardMap> {
+  if (cached !== null && cacheIsFresh()) {
+    return cached.map;
+  }
+  return remember(
+    (await readHintSafely(source)) ?? (await readAuthoritative()),
+  );
+}
+
+/**
+ * Starts loading the shard map into this isolate's cache if its copy has
+ * expired, without making the request wait. The Worker calls this as soon
+ * as it knows a request will need the map, so that the KV read overlaps
+ * the rest of the request's work (the cache lookup, say) instead of
+ * following it. Kept alive with `waitUntil`; never fails (routing reports
+ * errors itself).
+ *
+ * Nothing is shared between requests: a promise left behind by a request
+ * that has ended can never settle, and anything awaiting it would hang.
+ */
+export function warmShardMap(
+  env: Cloudflare.Env,
+  waitUntil: (work: Promise<unknown>) => void,
+): void {
+  if (cacheIsFresh()) {
+    return;
+  }
+  const source = mapSourceFor(env);
+  waitUntil(
+    readHintSafely(source).then(
+      (hint) => (hint === null ? undefined : remember(hint)),
+      () => undefined,
+    ),
+  );
+}
+
+/**
+ * How long a request waits on a Directory read that another request
+ * started before it starts its own. A read normally takes milliseconds.
+ */
+export const SHARED_READ_WAIT_MS = 2_000;
+
+/**
+ * The Directory read in flight in this isolate, shared by every request
+ * that needs one at the same moment. The Directory is a single Durable
+ * Object; after a slot moves, every request that hits the old owner needs
+ * the new map, and without this each of them would ask separately.
+ *
+ * Sharing breaks the rule above (nothing shared between requests): if the
+ * request that started the read is cancelled, its promise may never
+ * settle. So a request waits on someone else's read for at most
+ * SHARED_READ_WAIT_MS, then reads for itself, and a read older than that
+ * is no longer joined at all.
+ */
+let authoritativeInFlight: {
+  readonly promise: Promise<ShardMap>;
+  readonly startedAt: number;
+} | null = null;
+
+/** Exported for tests. */
+export function sharedAuthoritativeRead(
+  source: MapSource,
+  waitMs = SHARED_READ_WAIT_MS,
+): Promise<ShardMap> {
+  const now = Date.now();
+  const joined = authoritativeInFlight;
+  if (joined === null || now - joined.startedAt >= waitMs) {
+    const entry = { promise: source.readAuthoritative(), startedAt: now };
+    authoritativeInFlight = entry;
+    entry.promise
+      .finally(() => {
+        if (authoritativeInFlight === entry) {
+          authoritativeInFlight = null;
+        }
+      })
+      .catch(() => undefined);
+    return entry.promise;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let startedOwn = false;
+  const runOwn = (
+    resolve: (map: ShardMap) => void,
+    reject: (reason: unknown) => void,
+  ) => {
+    if (startedOwn) {
+      return;
+    }
+    startedOwn = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    source.readAuthoritative().then(resolve).catch(reject);
+  };
+  return new Promise<ShardMap>((resolve, reject) => {
+    timer = setTimeout(
+      () => runOwn(resolve, reject),
+      Math.max(0, waitMs - (now - joined.startedAt)),
+    );
+    joined.promise
+      .then((map) => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(map);
+      })
+      .catch(() => runOwn(resolve, reject));
+  });
+}
+
+/** Forgets a shared Directory read. For tests. */
+export function clearSharedRead(): void {
+  authoritativeInFlight = null;
+}
+
+/**
+ * Returned by {@link callSharedOwner} when the keys do not all live on one
+ * shard, so no single shard can serve the request.
+ */
+export const NOT_COLOCATED = Symbol("not colocated");
+
+/**
+ * Returns the one shard that owns all of `keys` according to `map`, or null
+ * when they are spread over several shards.
+ */
+function sharedOwner(map: ShardMap, keys: readonly string[]): string | null {
+  const owners = new Set(keys.map((key) => ownerOfSlot(map, slotOf(key))));
+  const [owner, ...others] = owners;
+  return owner === undefined || others.length > 0 ? null : owner;
+}
+
+/** Options for {@link callOwner}; the defaults are right outside tests. */
+export interface RoutingOptions {
+  readonly source?: MapSource;
+  /** Waits between attempts while a slot is mid-move. */
+  readonly sleep?: (delayMs: number) => Promise<void>;
+}
+
+/**
+ * Calls an IDEMPOTENT method on the shard that owns ALL of `keys`, and
+ * unwraps its Result. Returns {@link NOT_COLOCATED} without calling
+ * anything when the keys live on different shards.
+ *
+ * `call` gets a brand-new stub on every attempt (a stub may be broken after
+ * an exception). Infrastructure failures go through the shared retry policy.
+ * Routing failures are handled here:
+ *
+ *  - `stale_map`: the shard does not own the slot. Fetch the authoritative
+ *    map and try again at once.
+ *  - `slot_migrating`: the slot is frozen while it moves. Back off, then try
+ *    again with the authoritative map, read again once before the last
+ *    attempt (the move may have finished in the meantime).
+ *
+ * @throws DomainError for domain failures; `unavailable` (a 503) when the
+ *   slot was still not reachable after {@link MAX_ROUTING_ATTEMPTS}.
+ * @throws OverloadedError, RetriesExhaustedError for infrastructure faults.
+ */
+export async function callSharedOwner<T>(
+  env: Cloudflare.Env,
+  keys: readonly string[],
+  call: (shard: ShardStub) => Promise<Result<T>>,
+  options: RoutingOptions = {},
+): Promise<T | typeof NOT_COLOCATED> {
+  const source = options.source ?? mapSourceFor(env);
+  const sleep = options.sleep ?? DEFAULT_RETRY_POLICY.sleep;
+  // Coalescing applies to the production source only: an injected test
+  // source must see exactly the reads its test makes.
+  const readAuthoritative = (): Promise<ShardMap> =>
+    options.source === undefined
+      ? sharedAuthoritativeRead(source)
+      : source.readAuthoritative();
+
+  let map = await hintedMap(source, readAuthoritative);
+  // Authoritative reads made during THIS call.
+  let freshReads = 0;
+  // Pauses for a key a transaction holds, during THIS call.
+  let lockWaits = 0;
+  for (let attempt = 1; attempt <= MAX_ROUTING_ATTEMPTS; attempt++) {
+    const shardName = sharedOwner(map, keys);
+    if (shardName === null) {
+      return NOT_COLOCATED;
+    }
+    // semguard: -typescript/no-await-in-loop -- routing attempts are sequential: each uses the map the previous attempt refreshed
+    const result = await withRetry(() => call(shardStub(env, shardName)));
+    if (result.ok) {
+      return result.value;
+    }
+    if (result.error.code === "key_locked") {
+      // A multi-slot transaction holds the key for a moment. The refused
+      // call changed nothing, so it is simply sent again after a pause.
+      // Waits have their own budget: they are not routing failures.
+      lockWaits += 1;
+      if (lockWaits > MAX_LOCK_WAITS) {
+        throw new DomainError(result.error.code, result.error.reason);
+      }
+      // semguard: -typescript/no-await-in-loop -- retries wait between attempts while a transaction holds the key
+      await sleep(backoffDelayMs(lockWaits, DEFAULT_RETRY_POLICY));
+      attempt -= 1;
+      continue;
+    }
+    if (result.error.code === "slot_migrating") {
+      // The slot is frozen while it moves. Wait, then ask the Directory
+      // if this map did not come from it. If it did, ask once more, before
+      // the last attempt only: the move may have committed meanwhile and the
+      // slot be served by its new owner, but asking on every attempt would
+      // flood the single Directory while a large slot is copied.
+      // semguard: -typescript/no-await-in-loop -- retries wait between attempts while the slot moves
+      await sleep(backoffDelayMs(attempt, DEFAULT_RETRY_POLICY));
+      const lastChance = attempt === MAX_ROUTING_ATTEMPTS - 1;
+      if (freshReads >= 2 || (freshReads === 1 && !lastChance)) {
+        continue;
+      }
+    } else if (result.error.code !== "stale_map") {
+      throw new DomainError(result.error.code, result.error.reason);
+    }
+    if (attempt < MAX_ROUTING_ATTEMPTS) {
+      // semguard: -typescript/no-await-in-loop -- the map is read again only after the previous attempt found it stale
+      map = remember(await readAuthoritative());
+      freshReads += 1;
+    }
+  }
+  throw new DomainError(
+    "unavailable",
+    "the data is being moved between shards; retry shortly",
+  );
+}
+
+/**
+ * Groups keys by the shard that owns them according to the best map at
+ * hand, for spreading a batch over as few calls as possible. Only a plan:
+ * each group is then sent with {@link callSharedOwner}, which checks
+ * ownership again, so a stale map costs a retry, never a wrong answer.
+ */
+export async function groupByOwner(
+  env: Cloudflare.Env,
+  keys: readonly string[],
+): Promise<string[][]> {
+  const source = mapSourceFor(env);
+  const map = await hintedMap(source, () => sharedAuthoritativeRead(source));
+  const groups = new Map<string, string[]>();
+  for (const key of keys) {
+    const owner = ownerOfSlot(map, slotOf(key));
+    const group = groups.get(owner);
+    if (group === undefined) {
+      groups.set(owner, [key]);
+    } else {
+      group.push(key);
+    }
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Calls an IDEMPOTENT method on the shard that owns `key` and unwraps its
+ * Result. See {@link callSharedOwner} for retries and errors.
+ */
+export async function callOwner<T>(
+  env: Cloudflare.Env,
+  keys: readonly [string],
+  call: (shard: ShardStub) => Promise<Result<T>>,
+  options: RoutingOptions = {},
+): Promise<T> {
+  const value = await callSharedOwner(env, keys, call, options);
+  if (value === NOT_COLOCATED) {
+    // Unreachable: one key always has exactly one owner.
+    throw new Error("a single key cannot span shards");
+  }
+  return value;
+}

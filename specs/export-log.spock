@@ -1,5 +1,5 @@
-// One shard's change log and its three readers (src/changelog.ts, src/backup.ts shipLog,
-// src/export.ts, src/shard.ts alarm, syncExportActive, exportChanges, flushLog, and the
+// One shard's change log and its three readers (src/backup/changelog.ts, src/backup/backup.ts shipLog,
+// src/backup/export.ts, src/shard/shard.ts alarm, syncExportActive, exportChanges, flushLog, and the
 // promotion of a restored copy, promoteCopy): shipping to R2, the opt-in export to a Basin
 // Pipelines stream, and trimming the log.
 //

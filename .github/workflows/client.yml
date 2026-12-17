@@ -54,7 +54,7 @@ jobs:
       # the one in .nvmrc. npm 11.5 or later (Node.js 24+) authenticates by
       # trusted publishing on its own. No `cache`: the npm cache is written
       # by ci.yml's jobs, which run install scripts, and this job holds
-      # id-token (test/repo-config.test.ts checks it).
+      # id-token (test/repo/repo-config.test.ts checks it).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -62,10 +62,10 @@ jobs:
       # No install scripts: this job holds id-token, which can publish the
       # client, and a dependency's install script would run with it. The
       # job only needs tsc, which installs as plain files. A test
-      # (test/repo-config.test.ts) fails if a job with id-token drops this.
+      # (test/repo/repo-config.test.ts) fails if a job with id-token drops this.
       - run: npm ci --ignore-scripts
 
-      # The client's own tests run in the main suite (test/client.test.ts),
+      # The client's own tests run in the main suite (test/e2e/client.test.ts),
       # and `npm run check` type-checks it: the check job above. Here it is
       # built.
       - run: npx tsc -p client

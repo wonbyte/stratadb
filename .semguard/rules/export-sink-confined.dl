@@ -1,16 +1,16 @@
 % The export's pipeline binding is reached through one door.
 %
-% The optional export (src/export.ts) sends every committed version, key
+% The optional export (src/backup/export.ts) sends every committed version, key
 % and value, and every balance and entry to the operator's Basin
 % Pipelines stream (THREAT-MODEL.md, A7). It is not an outbound request
 % (G3) only because the binding is the operator's, its destination is
 % fixed by the configuration, and nothing a request sends can name
 % another or put records on it. So: the `EXPORT` binding is read only in
-% `Shard.exportBinding` (src/shard.ts), a member `env.EXPORT`, a
+% `Shard.exportBinding` (src/shard/shard.ts), a member `env.EXPORT`, a
 % destructured or declared name `EXPORT`, or a string "EXPORT"
 % (`env["EXPORT"]`) anywhere else in src/ is found, so no route module or
 % Worker file names it; the stream's `send` is reached only in
-% `exportBatch` (src/export.ts), which sends change-log records after the
+% `exportBatch` (src/backup/export.ts), which sends change-log records after the
 % commit: a member `send`, called or taken as a value
 % (`sink.send.bind(sink)`), or a name `send` destructured from an
 % object (`const { send } = sink`), anywhere else in src/ is found (src/ has no other `send`; a WebSocket's
@@ -19,9 +19,9 @@
 % `Shard.exportChanges`, run from the alarm. CONTRIBUTING.md,
 % "Security rules".
 
-binding_reader("src/shard.ts#Shard.exportBinding").
-sender("src/export.ts#exportBatch").
-batch_caller("src/shard.ts#Shard.exportChanges").
+binding_reader("src/shard/shard.ts#Shard.exportBinding").
+sender("src/backup/export.ts#exportBatch").
+batch_caller("src/shard/shard.ts#Shard.exportChanges").
 
 found(File, Line, "EXPORT") :-
   ts:expr(_, W, member, "EXPORT", File, Line),
@@ -47,7 +47,7 @@ found(File, Line, "send") :-
 
 found(File, Line, "exportBatch") :-
   ts:expr(X, W, _, _, File, Line),
-  ts:names(X, "src/export.ts#exportBatch"),
+  ts:names(X, "src/backup/export.ts#exportBatch"),
   startsWith(File, "src/"),
   !batch_caller(W).
 
