@@ -374,11 +374,16 @@ curl -s -X PUT -H "$AUTH" -H 'content-type: application/json' "$URL/admin/config
 The body replaces the whole configuration. Changes take up to about 90
 seconds to reach every location (KV's edge cache of 60 seconds plus each
 isolate's copy of 30). They are operator conveniences, never a
-guarantee: do not rely on `readOnly` to mean "no write is in flight".
+guarantee: do not rely on `readOnly` to mean "no write is in flight". An
+isolate that cannot read KV keeps the configuration it last read, but a
+new isolate that never read it uses the defaults, and those have
+`readOnly` off: during a KV outage some writes can get through. To be sure
+that nothing writes, also stop the callers (revoke or rotate their tokens,
+or stop the applications).
 
 | To...                                   | Set                         |
 | --------------------------------------- | --------------------------- |
-| stop writes for maintenance             | `readOnly: true`            |
+| refuse writes (best effort, see above)  | `readOnly: true`            |
 | take the Cache API out of the read path | `cacheEnabled: false`       |
 | forbid stale reads                      | `maxStaleSeconds: 0`        |
 | stop rate limiting during an incident   | `rateLimitEnabled: false`   |
@@ -485,7 +490,8 @@ namespace and use a fresh id per transfer.
 **The audit reports `unpairedTransfers`.** If `pendingHolds` is also
 non-zero, a transfer is between its two commits: run the audit again in a
 minute. If `pendingHolds` is zero and transfers remain unpaired, treat it
-as data corruption: set `readOnly`, keep the audit output, and restore the
+as data corruption: set `readOnly` (and stop the callers if writes must not
+get through at all, as above), keep the audit output, and restore the
 affected shards from backup into new shards to compare.
 
 ## Backup and restore

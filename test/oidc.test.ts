@@ -1,11 +1,17 @@
 import { env } from "cloudflare:workers";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   claimsHold,
   CLOCK_SKEW_SECONDS,
+  deleteOidcSettings,
+  loadOidcSettings,
   MAX_LIFETIME_SECONDS,
   MAX_PINNED_KEYS,
+  saveOidcSettings,
+  UNPINNED_WARNING_INTERVAL_MS,
   validateOidcSettings,
+  warnOfUnpinnedKey,
+  type OidcSettings,
 } from "../src/oidc";
 import { DomainError } from "../src/errors";
 import {
@@ -352,5 +358,72 @@ describe("OIDC claims", () => {
 describe("OIDC settings storage", () => {
   it("is in the CONFIG namespace under oidc", async () => {
     expect(await env.CONFIG.get("oidc")).not.toBeNull();
+  });
+});
+
+describe("OIDC warnings", () => {
+  it("warns of a key that is not pinned at most once a minute", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      // Far ahead of the real clock, so no earlier warning counts.
+      const t0 = Date.now() + 365 * 24 * 3600 * 1000;
+      expect(warnOfUnpinnedKey("r1", t0)).toBe(true);
+      expect(warnOfUnpinnedKey("r2", t0 + 1)).toBe(false);
+      expect(
+        warnOfUnpinnedKey("r3", t0 + UNPINNED_WARNING_INTERVAL_MS - 1),
+      ).toBe(false);
+      expect(warnOfUnpinnedKey("r4", t0 + UNPINNED_WARNING_INTERVAL_MS)).toBe(
+        true,
+      );
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("OIDC settings cache", () => {
+  it("does not keep settings read before a change", async () => {
+    const before = { issuer: "before" } as unknown as OidcSettings;
+    const after = { issuer: "after" } as unknown as OidcSettings;
+    let stored: OidcSettings | null = before;
+    let release: (() => void) | undefined;
+    let reads = 0;
+    // A CONFIG namespace whose first read answers only when released, with
+    // what was stored when it started.
+    const fake = {
+      CONFIG: {
+        get: async () => {
+          reads += 1;
+          const seen = stored;
+          if (reads === 1) {
+            await new Promise<void>((resolve) => {
+              release = resolve;
+            });
+          }
+          return seen;
+        },
+        put: async (_key: string, value: string) => {
+          stored = JSON.parse(value) as OidcSettings;
+        },
+        delete: async () => {
+          stored = null;
+        },
+      },
+    } as unknown as Cloudflare.Env;
+    try {
+      await deleteOidcSettings(fake);
+      stored = before;
+      const slow = loadOidcSettings(fake);
+      await saveOidcSettings(fake, after);
+      release?.();
+      expect(await slow).toEqual(before);
+      // The slow read's answer was not cached: this one reads anew.
+      expect(await loadOidcSettings(fake)).toEqual(after);
+      expect(reads).toBe(2);
+    } finally {
+      // Leaves no fake settings cached for the other tests.
+      await deleteOidcSettings(fake);
+    }
   });
 });

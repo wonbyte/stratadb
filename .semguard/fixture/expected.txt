@@ -256,6 +256,11 @@ src/logging.ts:92 log-fields-flat
 src/logging.ts:92 no-logged-secrets
 src/logging.ts:93 log-fields-flat
 src/logging.ts:93 no-logged-secrets
+src/method-values.ts:11 kv-writers
+src/method-values.ts:14 r2-writers
+src/method-values.ts:17 r2-writers
+src/method-values.ts:20 cache-namespace
+src/method-values.ts:8 kv-writers
 src/orphan-sweep.ts:6 r2-writers
 src/orphan-sweep.ts:6 r2-writers-typed
 src/orphan-sweep.ts:9 r2-writers

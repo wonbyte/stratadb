@@ -13,9 +13,10 @@
  * audience and the subject bindings, in the CONFIG namespace under `oidc`
  * (PUT /admin/oidc). This Worker never fetches them, as it makes no
  * outbound requests (THREAT-MODEL.md G3). A token signed by a key that is
- * not pinned (Cloudflare rotated it) is refused and logged with its key id,
- * so the operator knows to pin the new one; until then a caller can keep
- * using its client token.
+ * not pinned (Cloudflare rotated it) is refused, and a warning is logged
+ * (at most once a minute per isolate, without the key id, which the caller
+ * chose), so the operator knows to compare the issuer's keys with the
+ * pinned ones; until then a caller can keep using its client token.
  *
  * A token is accepted only if all of these hold:
  * - it is a compact JWS whose header says ES256 and names a pinned key,
@@ -214,6 +215,11 @@ let cached: {
   readonly settings: OidcSettings | null;
   readonly until: number;
 } | null = null;
+/**
+ * Bumped by every change of the settings here. A load that started before
+ * a change does not cache what it read, which may be the old settings.
+ */
+let generation = 0;
 /** Imported keys, by their JWK's coordinates. */
 const importedKeys = new Map<string, Promise<CryptoKey>>();
 
@@ -225,26 +231,34 @@ export async function loadOidcSettings(
   if (cached !== null && cached.until > now) {
     return cached.settings;
   }
+  const started = generation;
   const settings = await env.CONFIG.get<OidcSettings>(KV_KEY, {
     type: "json",
     cacheTtl: KV_CACHE_TTL_SECONDS,
   });
-  cached = { settings, until: Date.now() + CACHE_TTL_MS };
+  if (generation === started) {
+    cached = { settings, until: Date.now() + CACHE_TTL_MS };
+  }
   return settings;
 }
 
-/** Replaces the settings. Other Workers see them within about a minute. */
+/**
+ * Replaces the settings. This isolate uses them at once; other isolates
+ * within about 90 seconds (KV's own cache, then this module's).
+ */
 export async function saveOidcSettings(
   env: Cloudflare.Env,
   settings: OidcSettings,
 ): Promise<void> {
   await env.CONFIG.put(KV_KEY, JSON.stringify(settings));
+  generation += 1;
   cached = null;
 }
 
 /** Turns OIDC tokens off. Idempotent. */
 export async function deleteOidcSettings(env: Cloudflare.Env): Promise<void> {
   await env.CONFIG.delete(KV_KEY);
+  generation += 1;
   cached = null;
 }
 
@@ -307,6 +321,35 @@ export function claimsHold(
   );
 }
 
+/** How often, at most, an isolate warns of a key that is not pinned. */
+export const UNPINNED_WARNING_INTERVAL_MS = 60_000;
+/** When this isolate may warn of a key that is not pinned again. */
+let nextUnpinnedWarning = 0;
+
+/**
+ * Warns that a token named a key that is not pinned, at most once per
+ * `UNPINNED_WARNING_INTERVAL_MS`: anyone can send such a token, so one
+ * warning per request would let them flood the logs. Not its key id,
+ * which the caller chose: the operator compares the issuer's JWKS with
+ * the pinned keys.
+ * @returns whether it logged.
+ */
+export function warnOfUnpinnedKey(
+  requestId: string,
+  now = Date.now(),
+): boolean {
+  if (now < nextUnpinnedWarning) {
+    return false;
+  }
+  nextUnpinnedWarning = now + UNPINNED_WARNING_INTERVAL_MS;
+  log(
+    "warn",
+    "an OIDC token is signed by a key that is not pinned; if Cloudflare rotated its keys, pin the new one (PUT /admin/oidc)",
+    { requestId },
+  );
+  return true;
+}
+
 /**
  * The client a Workers OIDC token proves the caller to be, or null when it
  * proves nothing: not set up, a key not pinned, a bad signature, a claim
@@ -343,13 +386,7 @@ export async function clientOfOidcToken(
   const kid = header["kid"];
   const key = settings.keys.find((one) => one.kid === kid);
   if (key === undefined) {
-    // Not its key id, which the caller chose: the operator compares the
-    // issuer's JWKS with the pinned keys.
-    log(
-      "warn",
-      "an OIDC token is signed by a key that is not pinned; if Cloudflare rotated its keys, pin the new one (PUT /admin/oidc)",
-      { requestId },
-    );
+    warnOfUnpinnedKey(requestId);
     return null;
   }
   const signature = decodeBase64url(encodedSignature);
