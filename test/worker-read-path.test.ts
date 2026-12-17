@@ -11,6 +11,7 @@ import { cacheOrigin } from "../src/routes-kv";
 import {
   call,
   callJson,
+  present,
   unique,
   uniqueOnShard,
   type ErrorBody,
@@ -106,7 +107,7 @@ describe("cached key-value reads", () => {
     const key = unique("k");
     await put(key, "v");
     const first = await call(kvPath(key));
-    const etag = first.headers.get("etag") as string;
+    const etag = present(first.headers.get("etag"), "an ETag");
     await first.body?.cancel();
 
     const unchanged = await call(kvPath(key), {
@@ -134,7 +135,7 @@ describe("cached key-value reads", () => {
       const key = unique("k");
       await put(key, "v");
       const first = await call(kvPath(key));
-      const etag = first.headers.get("etag") as string;
+      const etag = present(first.headers.get("etag"), "an ETag");
       await first.body?.cancel();
       const unchanged = await call(kvPath(key), {
         headers: { "if-none-match": header(etag) },

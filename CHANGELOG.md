@@ -10,6 +10,16 @@ changes.
 
 ### Unreleased
 
+- semguard's warnings are down from 222 to 6. Casts became checks: a
+  change log row that is not an array of column values is now an error, not
+  a value taken on trust. A cluster restore's read-only gathers (slot lists,
+  restored holds and key-value parts, log marks) run in parallel, one call
+  per copy, and `listSnapshots` reads manifests eight at a time. Each loop
+  that has to stay sequential says why in a `// semguard:` comment. Tests no
+  longer sleep: they wait for a waiting reader or the clock instead. The 6
+  left are structural (the Shard and Directory classes, shard.ts's length,
+  flat `src/` and `test/`) and the client tests' import of the client's
+  source; the baseline lost 8 entries that matched nothing.
 - The Durable Object bindings in `cloudflare.config.ts` named their Worker
   as `"stratadb"`, so a second deployment that changed only `name` (as
   docs/deploying.md says) bound the first one's Shard, Directory and

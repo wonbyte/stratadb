@@ -237,6 +237,26 @@ const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.filter(
 /** A value SQLite can hand back for the column types this schema uses. */
 export type ColumnValue = string | number | null;
 
+/**
+ * A logged row's column values, which the triggers write as a JSON array.
+ * @throws Error if the stored text is not such an array: a corrupt log.
+ */
+function parseColumnValues(text: string): ColumnValue[] {
+  const parsed: unknown = JSON.parse(text);
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.every(
+      (value): value is ColumnValue =>
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "number",
+    )
+  ) {
+    throw new Error("a change log row is not an array of column values");
+  }
+  return parsed;
+}
+
 /** One change, as stored in the log and in R2. */
 export interface ChangeRecord {
   readonly lsn: number;
@@ -482,8 +502,7 @@ export function readLogAfter(
       at: row.at,
       table: row.tbl,
       op: row.op === "del" ? "del" : "put",
-      // Written by the triggers as a JSON array of column values.
-      row: JSON.parse(row.row) as ColumnValue[],
+      row: parseColumnValues(row.row),
       ...(row.txn_end === 0 ? { txnEnd: false as const } : {}),
     });
   }

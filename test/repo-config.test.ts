@@ -68,11 +68,11 @@ describe("cloudflare.config.ts", () => {
     const objects = Object.entries(worker.env ?? {}).filter(
       ([, binding]) => binding.type === "durable-object",
     );
-    expect(objects.map(([name]) => name).sort()).toEqual([
-      "COORDINATOR",
-      "DIRECTORY",
-      "SHARD",
-    ]);
+    expect(
+      objects
+        .map(([name]) => name)
+        .sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)),
+    ).toEqual(["COORDINATOR", "DIRECTORY", "SHARD"]);
     for (const [name, binding] of objects) {
       expect(binding.worker, name).toBe(worker.name);
     }
@@ -111,9 +111,11 @@ function workflowJobs(text: string): {
       const name = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line)?.[1];
       if (name !== undefined) {
         jobs.push({ name, text: "" });
-      } else if (jobs.length > 0) {
-        const job = jobs[jobs.length - 1]!;
-        job.text += `${line}\n`;
+      } else {
+        const job = jobs.at(-1);
+        if (job !== undefined) {
+          job.text += `${line}\n`;
+        }
       }
     }
   }

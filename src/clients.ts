@@ -477,6 +477,7 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
   const clients: ClientInfo[] = [];
   let cursor: string | undefined;
   do {
+    // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page
     const page = await env.CONFIG.list<ClientMetadata>({
       prefix: KV_PREFIX,
       ...(cursor === undefined ? {} : { cursor }),
@@ -487,6 +488,7 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
     const fetched = new Map<string, Partial<ClientScope> | undefined>();
     for (let i = 0; i < missing.length; i += LIST_CONCURRENCY) {
       const batch = missing.slice(i, i + LIST_CONCURRENCY);
+      // semguard: -typescript/no-await-in-loop -- one bounded batch of LIST_CONCURRENCY record reads at a time
       const records = await Promise.all(
         batch.map((key) =>
           env.CONFIG.get<ClientRecord>(key.name, { type: "json" }),

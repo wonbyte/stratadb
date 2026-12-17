@@ -20,10 +20,12 @@ import { directory, resetCluster, shardStub } from "./cluster";
 import {
   ALL_SLOTS,
   autoKey,
+  byCodeUnits,
   call,
   freshShard,
   initialOwner,
   moveSlot,
+  present,
   unassignedShard,
   unique,
 } from "./helpers";
@@ -58,23 +60,12 @@ class FakeSink implements ExportSink {
   }
 }
 
-/** The parts of a shard instance these tests reach into. */
-interface ShardInternals {
-  exportBinding: () => ExportSink | null;
-  exportResidency: () => { jurisdiction: unknown; acknowledged: unknown };
-  exportRetryAt: number;
-}
-
-function internals(instance: Shard): ShardInternals {
-  // A test seam: the shard reads its binding through exportBinding().
-  return instance as unknown as ShardInternals;
-}
-
 /** Hands the shard a binding (or takes it away with null). */
 async function bind(shard: ShardStub, sink: ExportSink | null): Promise<void> {
   await runInDurableObject(shard, (instance: Shard) => {
-    internals(instance).exportBinding = () => sink;
-    internals(instance).exportRetryAt = 0;
+    // A test seam: the shard reads its binding through exportBinding().
+    instance["exportBinding"] = () => sink;
+    instance["exportRetryAt"] = 0;
   });
 }
 
@@ -110,15 +101,23 @@ function counting(sql: SqlStorage): {
   rowsRead: () => number;
 } {
   const cursors: { readonly rowsRead: number }[] = [];
-  const proxy = {
-    exec(query: string, ...bindings: unknown[]) {
-      const cursor = sql.exec(query, ...bindings);
-      cursors.push(cursor);
-      return cursor;
-    },
+  const exec = (query: string, ...bindings: unknown[]) => {
+    const cursor = sql.exec(query, ...bindings);
+    cursors.push(cursor);
+    return cursor;
   };
+  // Every other member is the real one.
+  const proxy = new Proxy(sql, {
+    get(target, property) {
+      if (property === "exec") {
+        return exec;
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   return {
-    sql: proxy as unknown as SqlStorage,
+    sql: proxy,
     rowsRead: () => cursors.reduce((n, cursor) => n + cursor.rowsRead, 0),
   };
 }
@@ -239,7 +238,7 @@ describe("export to a pipeline stream", () => {
     // The failure set a wait before the next try.
     const waiting = await runInDurableObject(
       shard,
-      (instance: Shard) => internals(instance).exportRetryAt,
+      (instance: Shard) => instance["exportRetryAt"],
     );
     expect(waiting).toBeGreaterThan(Date.now());
 
@@ -436,12 +435,14 @@ describe("export to a pipeline stream", () => {
     expect(await logRows(target)).toBe(0);
     const kv = sink.records.filter((record) => record.tbl === "kv_versions");
     // Every commit made on the target, once.
-    expect(kv.map((record) => [record.key, record.value]).sort()).toEqual(
+    expect(
+      kv.map((record) => [record.key, record.value]).sort(byCodeUnits),
+    ).toEqual(
       [
         [before, "b"],
         ...during.map((key) => [key, "d"]),
         [moved, "after"],
-      ].sort(),
+      ].sort(byCodeUnits),
     );
   });
 });
@@ -466,9 +467,7 @@ describe("export of a promoted copy", () => {
     const copy = shardStub(COPY);
     const sink = new FakeSink();
     await bind(copy, sink);
-    await runInDurableObject(copy, (instance: Shard) =>
-      (instance as unknown as { alarm(): Promise<void> }).alarm(),
-    );
+    await runInDurableObject(copy, (instance: Shard) => instance.alarm());
     expect((await copy.backupStatus()).exportActive).toBe(true);
 
     valueOf(await copy.restoreFrom(SOURCE, {}));
@@ -487,7 +486,7 @@ describe("export of a promoted copy", () => {
     expect(promoted.exportPendingRecords).toBe(0);
 
     // What the copy commits from here on is exported, and only that.
-    const after = keys[0] as string;
+    const after = present(keys[0], "a key on the source");
     valueOf(await copy.putValue(after, "promoted", ANY, autoKey()));
     await bind(copy, sink);
     await runDurableObjectAlarm(copy);
@@ -535,7 +534,7 @@ describe("export under a data-residency jurisdiction", () => {
     acknowledged: string | undefined,
   ): Promise<void> {
     await runInDurableObject(shard, (instance: Shard) => {
-      internals(instance).exportResidency = () => ({
+      instance["exportResidency"] = () => ({
         jurisdiction,
         acknowledged,
       });

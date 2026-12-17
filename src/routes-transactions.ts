@@ -173,7 +173,10 @@ async function postRead(ctx: RequestContext): Promise<Response> {
   requireKeys(ctx, keys);
   // Checked here as well as in the shard: it decides where to route.
   commonSlot(keys);
-  const [routingKey] = keys as [string, ...string[]];
+  const [routingKey] = keys;
+  if (routingKey === undefined) {
+    throw invalid("at least one key is required");
+  }
   const view = await callOwner(ctx.env, [routingKey], (shard) =>
     shard.readKeys(keys, snapshot),
   );
@@ -241,7 +244,10 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
     return postMultiSlotCommit(ctx, commit);
   }
   commonSlot(keys);
-  const [routingKey] = keys as [string, ...string[]];
+  const [routingKey] = keys;
+  if (routingKey === undefined) {
+    throw invalid("at least one key is required");
+  }
   const outcome = await callOwner(ctx.env, [routingKey], (shard) =>
     shard.commitKeys(commit, ctx.requestId),
   );

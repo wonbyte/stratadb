@@ -39,6 +39,7 @@
 import { clientByName, validateName, type ClientScope } from "./clients";
 import { DomainError } from "./errors";
 import { log } from "./log";
+import { isObject } from "./validation";
 
 /** The CONFIG key of the settings. */
 const KV_KEY = "oidc";
@@ -118,10 +119,6 @@ function onlyFields(
   if (extra.length > 0) {
     throw invalid(`${what} takes only ${allowed.join(", ")}`);
   }
-}
-
-function isObject(raw: unknown): raw is Record<string, unknown> {
-  return typeof raw === "object" && raw !== null && !Array.isArray(raw);
 }
 
 function importKey(key: PinnedKey): Promise<CryptoKey> {

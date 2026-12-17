@@ -35,11 +35,12 @@ import {
   STRANDED_SHORT_DELAY_MS,
   STRANDED_SINCE_KEY,
 } from "../src/residency";
+import type { Coordinator } from "../src/coordinator";
+import type { Directory } from "../src/directory";
 import { clearMapCache } from "../src/router";
+import type { Shard } from "../src/shard";
 import { SHARD_MAP_KV_KEY } from "../src/shard-map";
-import { unique, uniqueOnShard } from "./helpers";
-
-type WorkerRequest = Parameters<typeof worker.fetch>[0];
+import { envWith, unique, uniqueOnShard } from "./helpers";
 
 /** The jurisdictions each namespace double was asked for. */
 interface Asked {
@@ -49,10 +50,7 @@ interface Asked {
 }
 
 /** A namespace whose `jurisdiction(j)` records `j` and returns itself. */
-function recording<T extends DurableObjectNamespace<never>>(
-  namespace: T,
-  asked: string[],
-): T {
+function recording<T extends object>(namespace: T, asked: string[]): T {
   return new Proxy(namespace, {
     get(target, property) {
       if (property === "jurisdiction") {
@@ -72,13 +70,12 @@ function envIn(jurisdiction: string): { env: Cloudflare.Env; asked: Asked } {
   const asked: Asked = { SHARD: [], DIRECTORY: [], COORDINATOR: [] };
   return {
     asked,
-    env: {
-      ...env,
+    env: envWith({
       JURISDICTION: jurisdiction,
-      SHARD: recording(env.SHARD as never, asked.SHARD),
-      DIRECTORY: recording(env.DIRECTORY as never, asked.DIRECTORY),
-      COORDINATOR: recording(env.COORDINATOR as never, asked.COORDINATOR),
-    } as unknown as Cloudflare.Env,
+      SHARD: recording(env.SHARD, asked.SHARD),
+      DIRECTORY: recording(env.DIRECTORY, asked.DIRECTORY),
+      COORDINATOR: recording(env.COORDINATOR, asked.COORDINATOR),
+    }),
   };
 }
 
@@ -86,17 +83,17 @@ function envIn(jurisdiction: string): { env: Cloudflare.Env; asked: Asked } {
 async function send(
   workerEnv: Cloudflare.Env,
   path: string,
-  init: RequestInit = {},
+  init: RequestInit<IncomingRequestCfProperties> = {},
   token: string | null = env.API_TOKEN,
 ): Promise<Response> {
   const headers = new Headers(init.headers);
   if (token !== null) {
     headers.set("authorization", `Bearer ${token}`);
   }
-  const request = new Request(`https://stratadb.test${path}`, {
-    ...init,
-    headers,
-  }) as WorkerRequest;
+  const request = new Request<unknown, IncomingRequestCfProperties>(
+    `https://stratadb.test${path}`,
+    { ...init, headers },
+  );
   return worker.fetch(request, workerEnv, createExecutionContext());
 }
 
@@ -146,7 +143,9 @@ describe("the JURISDICTION setting", () => {
       try {
         parseJurisdiction(value);
       } catch (error) {
-        expect((error as DomainError).code).toBe("misconfigured");
+        expect(error instanceof DomainError && error.code).toBe(
+          "misconfigured",
+        );
       }
     },
   );
@@ -371,16 +370,18 @@ describe("a change of jurisdiction", () => {
     return {
       asked,
       puts: () => puts,
-      env: {
-        ...base,
-        CONFIG: {
-          get: () => Promise.resolve(null),
-          put: () => {
-            puts++;
-            return Promise.reject(new Error("KV PUT failed: 429"));
+      env: envWith(
+        {
+          CONFIG: {
+            get: () => Promise.resolve(null),
+            put: () => {
+              puts++;
+              return Promise.reject(new Error("KV PUT failed: 429"));
+            },
           },
         },
-      } as unknown as Cloudflare.Env,
+        base,
+      ),
     };
   }
 
@@ -428,13 +429,12 @@ describe("a change of jurisdiction", () => {
   });
 
   it("fails closed when the record cannot be read", async () => {
-    const broken = {
-      ...env,
+    const broken = envWith({
       CONFIG: {
         get: () => Promise.reject(new Error("KV is down")),
         put: () => Promise.reject(new Error("KV is down")),
       },
-    } as unknown as Cloudflare.Env;
+    });
     await expect(requireResidency(broken)).rejects.toMatchObject({
       code: "unavailable",
     });
@@ -456,25 +456,17 @@ describe("an invalid jurisdiction", () => {
 });
 
 /** A DurableObjectId double: its name and its place, told apart by key. */
-interface IdDouble {
-  readonly name?: string | undefined;
-  readonly jurisdiction?: string | undefined;
-  readonly key: string;
-  equals(other: IdDouble): boolean;
-}
-
 function idDouble(
   key: string,
   name?: string,
   jurisdiction?: string,
 ): DurableObjectId {
-  const id: IdDouble = {
-    name,
-    jurisdiction,
-    key,
-    equals: (other) => other.key === key,
+  return {
+    ...(name === undefined ? {} : { name }),
+    ...(jurisdiction === undefined ? {} : { jurisdiction }),
+    toString: () => key,
+    equals: (other) => other.toString() === key,
   };
-  return id as unknown as DurableObjectId;
 }
 
 /**
@@ -509,6 +501,7 @@ function stateDouble(id: DurableObjectId): {
     delete: (key: string) => Promise.resolve(stored.delete(key)),
   };
   return {
+    // semguard: -typescript/no-as-cast -- a double of the four DurableObjectStorage methods holdIfStranded calls, over a Map; the interface's overloaded get, put and delete (single keys and arrays) cannot be met by it
     ctx: { id, storage } as unknown as DurableObjectState,
     alarms,
     stored,
@@ -596,7 +589,9 @@ describe("an object outside the configured jurisdiction", () => {
 
   /** env.SHARD and the others as namespaces whose ids differ by place. */
   function placedEnv(jurisdiction: string): Cloudflare.Env {
-    const placed = <T extends DurableObjectNamespace<never>>(namespace: T): T =>
+    const placed = <T extends Pick<DurableObjectNamespace, "idFromName">>(
+      namespace: T,
+    ): T =>
       new Proxy(namespace, {
         get(target, property) {
           if (property === "jurisdiction") {
@@ -608,32 +603,34 @@ describe("an object outside the configured jurisdiction", () => {
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
-    return {
-      ...env,
+    return envWith({
       JURISDICTION: jurisdiction,
-      SHARD: placed(env.SHARD as never),
-      DIRECTORY: placed(env.DIRECTORY as never),
-      COORDINATOR: placed(env.COORDINATOR as never),
-    } as unknown as Cloudflare.Env;
+      SHARD: placed(env.SHARD),
+      DIRECTORY: placed(env.DIRECTORY),
+      COORDINATOR: placed(env.COORDINATOR),
+    });
   }
 
   it.each(["SHARD", "DIRECTORY", "COORDINATOR"] as const)(
     "%s holds its alarm",
     async (binding) => {
       const stub = env[binding].getByName(unique(`stranded-${binding}`));
-      await runInDurableObject(stub, async (instance, state) => {
-        // The object runs with an env that names a jurisdiction its id
-        // (none, in workerd) is not in.
-        Object.defineProperty(instance, "env", { value: placedEnv("eu") });
-        const before = Date.now();
-        await (instance as unknown as { alarm(): Promise<void> }).alarm();
-        expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(
-          before + STRANDED_SHORT_DELAY_MS,
-        );
-        expect(await state.storage.get(STRANDED_SINCE_KEY)).toBeTypeOf(
-          "number",
-        );
-      });
+      await runInDurableObject(
+        stub,
+        async (instance: Shard | Directory | Coordinator, state) => {
+          // The object runs with an env that names a jurisdiction its id
+          // (none, in workerd) is not in.
+          Object.defineProperty(instance, "env", { value: placedEnv("eu") });
+          const before = Date.now();
+          await instance.alarm();
+          expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(
+            before + STRANDED_SHORT_DELAY_MS,
+          );
+          expect(await state.storage.get(STRANDED_SINCE_KEY)).toBeTypeOf(
+            "number",
+          );
+        },
+      );
     },
   );
 

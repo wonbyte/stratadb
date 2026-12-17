@@ -362,7 +362,7 @@ describe("the orphan sweep", () => {
     await finishRebalance();
     await runInDurableObject(owner, async (instance: Shard, state) => {
       // As if the wait were over.
-      (instance as unknown as { blobRetryAt: number }).blobRetryAt = 0;
+      instance["blobRetryAt"] = 0;
       await state.storage.setAlarm(Date.now());
     });
     await runDurableObjectAlarm(owner);

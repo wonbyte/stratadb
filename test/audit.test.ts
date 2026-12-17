@@ -6,7 +6,7 @@ import { auditCopies } from "../src/cluster-restore";
 import { CLIENT_KEY_RETENTION_MS } from "../src/kv";
 import type { EntryLeg, EntryLegPage } from "../src/ledger";
 import type { Shard } from "../src/shard";
-import { ALL_SLOTS, unique } from "./helpers";
+import { ALL_SLOTS, envWith, unique } from "./helpers";
 
 /**
  * An environment whose shards answer `listEntryLegs` from `pages`, one page
@@ -25,7 +25,7 @@ function shardsWith(pages: Record<string, EntryLegPage[]>): Cloudflare.Env {
     }),
   };
   // A stand-in for the namespace: only the one method the audit calls.
-  return { ...env, SHARD } as unknown as Cloudflare.Env;
+  return envWith({ SHARD });
 }
 
 /** `count` legs, both halves of `count / 2` paired transfers. */

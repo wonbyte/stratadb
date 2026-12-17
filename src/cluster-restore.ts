@@ -224,6 +224,7 @@ export async function restoreCluster(
   for (const { copy } of pairs) {
     const slots = held.get(copy) ?? [];
     unwrap(
+      // semguard: -typescript/no-await-in-loop -- copies are trimmed one at a time, so the first failure stops the restore before another copy is changed
       await withRetry(
         async (): Promise<Result<void>> =>
           await shard(env, copy).trimRestoredCopy(slots),
@@ -232,18 +233,20 @@ export async function restoreCluster(
   }
 
   // 4. Settle: commit a hold whose counterpart leg committed before the cut.
-  const holdsByCopy = new Map<string, Hold[]>();
-  for (const { copy } of pairs) {
-    holdsByCopy.set(
-      copy,
+  // Read in parallel, like the restores: each copy reports only its own.
+  const restoredHolds = await Promise.all(
+    pairs.map(async ({ copy }) =>
       unwrap(
         await withRetry(
           async (): Promise<Result<Hold[]>> =>
             await shard(env, copy).restoredHolds(),
         ),
       ),
-    );
-  }
+    ),
+  );
+  const holdsByCopy = new Map<string, Hold[]>(
+    pairs.map(({ copy }, index) => [copy, restoredHolds[index] ?? []]),
+  );
   const lookups = new Map<string, Hold[]>();
   for (const holds of holdsByCopy.values()) {
     for (const hold of holds) {
@@ -261,6 +264,7 @@ export async function restoreCluster(
     if (copy === "") {
       continue;
     }
+    // semguard: -typescript/no-await-in-loop -- one copy's lookups at a time, each in batches of RPC_BATCH_SIZE, so no copy gets a burst of RPCs
     const legs = await restoredEntriesChunked(
       shard(env, copy),
       holds.map((hold) => ({
@@ -295,6 +299,7 @@ export async function restoreCluster(
       commit: committed.has(hold),
     }));
     unwrap(
+      // semguard: -typescript/no-await-in-loop -- holds are settled one copy at a time, so the first failure stops the restore before another copy is changed
       await withRetry(
         async (): Promise<Result<void>> =>
           await shard(env, copy).settleRestoredHolds(decisions),
@@ -366,10 +371,13 @@ async function holders(
     () => undefined,
   );
   const held = new Map<string, number[]>();
-  for (const { copy } of pairs) {
-    const records: SlotRecord[] = await withRetry(() =>
-      shard(env, copy).listSlots(),
-    );
+  // Read in parallel (each copy lists only its own slots), then checked in
+  // the order of the pairs.
+  const listed: SlotRecord[][] = await Promise.all(
+    pairs.map(({ copy }) => withRetry(() => shard(env, copy).listSlots())),
+  );
+  for (const [index, { copy }] of pairs.entries()) {
+    const records = listed[index] ?? [];
     const slots: number[] = [];
     for (const record of records) {
       if (record.state !== "owned" && record.state !== "exporting") {
@@ -425,15 +433,26 @@ async function closeCut(
   const advanced = new Map<string, AdvancedCopy>();
   let truncated = false;
   for (let round = 0; round < MAX_CLOSURE_ROUNDS; round++) {
+    // semguard: -typescript/no-await-in-loop -- each closure round reads the slots after the copies the previous round advanced
     const { holder } = await holders(env, pairs);
     const marksByCopy = new Map<string, readonly LogMark[]>();
-    for (const { source, copy } of pairs) {
-      const found = await findLogMarks(
-        env.BACKUPS,
-        source,
-        restoredLsns.get(copy) ?? 0,
-        time + MAX_CLOCK_SKEW_MS,
-      );
+    // In parallel, like the restores: each reads only its own source's log.
+    // semguard: -typescript/no-await-in-loop -- each closure round reads the logs from where the previous round left each copy
+    const allFound = await Promise.all(
+      pairs.map(({ source, copy }) =>
+        findLogMarks(
+          env.BACKUPS,
+          source,
+          restoredLsns.get(copy) ?? 0,
+          time + MAX_CLOCK_SKEW_MS,
+        ),
+      ),
+    );
+    for (const [index, { copy }] of pairs.entries()) {
+      const found = allFound[index];
+      if (found === undefined) {
+        continue;
+      }
       if (found.truncated) {
         truncated = true;
       }
@@ -466,6 +485,7 @@ async function closeCut(
     }
     const committedLegs = new Set<string>();
     for (const [copy, keys] of legsByCopy) {
+      // semguard: -typescript/no-await-in-loop -- one copy's lookups at a time, each in batches of RPC_BATCH_SIZE, so no copy gets a burst of RPCs
       const legs = await restoredEntriesChunked(shard(env, copy), keys);
       keys.forEach((key, index) => {
         if (legs[index] !== null && legs[index] !== undefined) {
@@ -487,6 +507,7 @@ async function closeCut(
     const committedTxns = new Set<string>();
     if (txns.size > 0) {
       for (const { copy } of pairs) {
+        // semguard: -typescript/no-await-in-loop -- one copy's lookups at a time, each in batches of RPC_BATCH_SIZE, so no copy gets a burst of RPCs
         for (const txn of await kvCommitsOn(shard(env, copy), [
           ...txns.values(),
         ])) {
@@ -524,6 +545,7 @@ async function closeCut(
       if (earliest.size > 0) {
         // A later round can find the entry that commits a side whose hold
         // an earlier round brought in: that side is there already.
+        // semguard: -typescript/no-await-in-loop -- a copy is advanced right after it is checked for the sides it already has; copies are advanced one at a time
         for (const side of await sidesPresent(env, copy, earliest.keys())) {
           earliest.delete(side);
         }
@@ -532,6 +554,7 @@ async function closeCut(
       if (target === from) {
         continue;
       }
+      // semguard: -typescript/no-await-in-loop -- copies are advanced one at a time, so the first failure stops the round before another copy is changed
       const result: Result<RestoreReport> = await shard(
         env,
         copy,
@@ -648,18 +671,20 @@ async function settleKvParts(
   env: Cloudflare.Env,
   copies: readonly string[],
 ): Promise<{ committed: number; aborted: number }> {
-  const partsByCopy = new Map<string, PreparedPart[]>();
-  for (const copy of copies) {
-    partsByCopy.set(
-      copy,
+  // Read in parallel, like the restores: each copy reports only its own.
+  const restoredParts = await Promise.all(
+    copies.map(async (copy) =>
       unwrap(
         await withRetry(
           async (): Promise<Result<PreparedPart[]>> =>
             await shard(env, copy).restoredKvParts(),
         ),
       ),
-    );
-  }
+    ),
+  );
+  const partsByCopy = new Map<string, PreparedPart[]>(
+    copies.map((copy, index) => [copy, restoredParts[index] ?? []]),
+  );
   // Each transaction once, with its fingerprint: a commit record under the
   // same id from a single-key write is not this transaction's.
   // (kv_parts.fingerprint is NOT NULL; a part without one is asked about
@@ -693,6 +718,7 @@ async function settleKvParts(
     for (let i = 0; i < bareIds.length; i += RPC_BATCH_SIZE) {
       const batch = bareIds.slice(i, i + RPC_BATCH_SIZE);
       const found = unwrap(
+        // semguard: -typescript/no-await-in-loop -- one batch of RPC_BATCH_SIZE lookups at a time against one copy, then the next copy
         await withRetry(
           async (): Promise<Result<string[]>> =>
             await shard(env, copy).restoredKvCommits(batch),
@@ -700,6 +726,7 @@ async function settleKvParts(
       );
       found.forEach((txnId) => decided.add(`${txnId}\u0000`));
     }
+    // semguard: -typescript/no-await-in-loop -- one copy's lookups at a time, each in batches of RPC_BATCH_SIZE, so no copy gets a burst of RPCs
     for (const txn of await kvCommitsOn(shard(env, copy), withFingerprint)) {
       decided.add(txnKey(txn));
     }
@@ -727,6 +754,7 @@ async function settleKvParts(
       return { part: ref, commit };
     });
     unwrap(
+      // semguard: -typescript/no-await-in-loop -- parts are settled one copy at a time, so the first failure stops the restore before another copy is changed
       await withRetry(
         async (): Promise<Result<void>> =>
           await shard(env, copy).settleRestoredKvParts(decisions),
@@ -764,6 +792,7 @@ export async function auditCopies(
   let latestWrite: number | null = null;
   for (const copy of copies) {
     // A new stub per attempt: one that threw may be broken.
+    // semguard: -typescript/no-await-in-loop -- one copy's full ledger and key-value audit at a time
     const [ledger, kv] = await Promise.all([
       withRetry(() => shard(env, copy).auditLedger()),
       withRetry(() => shard(env, copy).auditKv()),
@@ -900,12 +929,15 @@ export async function discardRestoredCluster(
 ): Promise<string[]> {
   validateSuffix(suffix);
   const deleted: string[] = [];
-  for (const { copy } of await plan(env, suffix)) {
+  const pairs = await plan(env, suffix);
+  for (const { copy } of pairs) {
+    // semguard: -typescript/no-await-in-loop -- a copy is checked to be a restored copy right before it is deleted
     const status = await withRetry(() => shard(env, copy).backupStatus());
     if (status.restoredFrom === null) {
       continue;
     }
     unwrap(
+      // semguard: -typescript/no-await-in-loop -- copies are deleted one at a time, so the first failure stops before another is deleted
       await (async (): Promise<Result<void>> =>
         await shard(env, copy).discardCopy())(),
     );
@@ -953,6 +985,7 @@ async function kvCommitsOn(
     for (let i = 0; i < roundValues.length; i += RPC_BATCH_SIZE) {
       const batch = roundValues.slice(i, i + RPC_BATCH_SIZE);
       const matched = unwrap(
+        // semguard: -typescript/no-await-in-loop -- a round's ids are asked in batches of RPC_BATCH_SIZE, one at a time against one copy; the next round waits for this one
         await withRetry(
           async (): Promise<Result<string[]>> =>
             await copy.restoredKvCommits(batch),
@@ -974,6 +1007,7 @@ async function restoredEntriesChunked(
   for (let i = 0; i < keys.length; i += RPC_BATCH_SIZE) {
     const batch = keys.slice(i, i + RPC_BATCH_SIZE);
     const legs = unwrap(
+      // semguard: -typescript/no-await-in-loop -- batches of RPC_BATCH_SIZE go one at a time, so one copy gets one RPC at a time
       await withRetry(
         async (): Promise<Result<(TransferLeg | null)[]>> =>
           await copy.restoredEntries(batch),

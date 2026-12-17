@@ -229,23 +229,22 @@ export function sharedAuthoritativeRead(
       clearTimeout(timer);
       timer = null;
     }
-    source.readAuthoritative().then(resolve, reject);
+    source.readAuthoritative().then(resolve).catch(reject);
   };
   return new Promise<ShardMap>((resolve, reject) => {
     timer = setTimeout(
       () => runOwn(resolve, reject),
       Math.max(0, waitMs - (now - joined.startedAt)),
     );
-    joined.promise.then(
-      (map) => {
+    joined.promise
+      .then((map) => {
         if (timer !== null) {
           clearTimeout(timer);
           timer = null;
         }
         resolve(map);
-      },
-      () => runOwn(resolve, reject),
-    );
+      })
+      .catch(() => runOwn(resolve, reject));
   });
 }
 
@@ -321,6 +320,7 @@ export async function callSharedOwner<T>(
     if (shardName === null) {
       return NOT_COLOCATED;
     }
+    // semguard: -typescript/no-await-in-loop -- routing attempts are sequential: each uses the map the previous attempt refreshed
     const result = await withRetry(() => call(shardStub(env, shardName)));
     if (result.ok) {
       return result.value;
@@ -333,6 +333,7 @@ export async function callSharedOwner<T>(
       if (lockWaits > MAX_LOCK_WAITS) {
         throw new DomainError(result.error.code, result.error.reason);
       }
+      // semguard: -typescript/no-await-in-loop -- retries wait between attempts while a transaction holds the key
       await sleep(backoffDelayMs(lockWaits, DEFAULT_RETRY_POLICY));
       attempt -= 1;
       continue;
@@ -343,6 +344,7 @@ export async function callSharedOwner<T>(
       // the last attempt only: the move may have committed meanwhile and the
       // slot be served by its new owner, but asking on every attempt would
       // flood the single Directory while a large slot is copied.
+      // semguard: -typescript/no-await-in-loop -- retries wait between attempts while the slot moves
       await sleep(backoffDelayMs(attempt, DEFAULT_RETRY_POLICY));
       const lastChance = attempt === MAX_ROUTING_ATTEMPTS - 1;
       if (freshReads >= 2 || (freshReads === 1 && !lastChance)) {
@@ -352,6 +354,7 @@ export async function callSharedOwner<T>(
       throw new DomainError(result.error.code, result.error.reason);
     }
     if (attempt < MAX_ROUTING_ATTEMPTS) {
+      // semguard: -typescript/no-await-in-loop -- the map is read again only after the previous attempt found it stale
       map = remember(await readAuthoritative());
       freshReads += 1;
     }

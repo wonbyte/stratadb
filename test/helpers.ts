@@ -6,7 +6,9 @@
  * key or account id (see `unique`).
  */
 
+import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
+import { expect, vi } from "vitest";
 import { unwrap, type Result } from "../src/errors";
 import { SLOT_COUNT, slotOf } from "../src/partition";
 import type { PutOutcome, Shard } from "../src/shard";
@@ -262,4 +264,65 @@ export async function moveSlot(
   unwrap(await target.activateSlot(slot, version, moveId, fence(5)));
   unwrap(await source.releaseSlot(slot, version, moveId, fence(6)));
   return pages;
+}
+
+/**
+ * `value`, which the test knows is there (an array item, a header): fails
+ * the test, naming `what`, when it is null or undefined.
+ */
+export function present<T>(value: T | null | undefined, what: string): T {
+  if (value === null || value === undefined) {
+    throw new Error(`expected ${what}`);
+  }
+  return value;
+}
+
+/**
+ * The order `.sort()` without a comparator gives: by UTF-16 code units of
+ * each item as a string. For names and test data, not keys (`compareKeys`).
+ */
+export function byCodeUnits(a: unknown, b: unknown): number {
+  const x = String(a);
+  const y = String(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/**
+ * A copy of `base` (the test env) with some bindings replaced by test
+ * doubles, as `{ ...base, ...overrides }` makes it. A double implements
+ * only what the code under test calls, so it is not type-checked against
+ * the binding it stands in for.
+ */
+export function envWith(
+  overrides: { readonly [K in keyof Cloudflare.Env]?: unknown },
+  base: Cloudflare.Env = env,
+): Cloudflare.Env {
+  return Object.assign({}, base, overrides);
+}
+
+/**
+ * Resolves once a read is waiting on `shard` for its next write (a
+ * long-polling kvChanges), so a test can write after the wait began.
+ */
+export async function waitingForWrite(
+  shard: DurableObjectStub<Shard>,
+): Promise<void> {
+  await vi.waitFor(
+    () =>
+      runInDurableObject(shard, (instance: Shard) => {
+        expect(instance["writeWaiters"].size).toBeGreaterThan(0);
+      }),
+    { timeout: 10_000, interval: 5 },
+  );
+}
+
+/**
+ * Resolves once `Date.now()` is past `time`. workerd moves its clock only
+ * across I/O, so each turn reads a KV key that is not there.
+ */
+export async function clockPast(time: number): Promise<void> {
+  const probe = unique("clock-probe");
+  while (Date.now() <= time) {
+    await env.CONFIG.get(probe);
+  }
 }

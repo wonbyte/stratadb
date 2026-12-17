@@ -23,27 +23,6 @@
       "bindings": {}
     },
     {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c123",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c125",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c86",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
       "rule": "typescript/comment-change-narration",
       "bindings": {
         "C": "src/kv.ts~c19",
@@ -277,13 +256,6 @@
       "bindings": {
         "E": "src/restore-keys.ts#isLive~e8",
         "T": "src/restore-keys.ts#isLive~t3"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/restore-keys.ts#parse~e142",
-        "T": "src/restore-keys.ts#parse~t4"
       }
     },
     {
@@ -527,13 +499,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/backup.test.ts~f2~f5~e50",
-        "T": "test/backup.test.ts~f2~f5~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "test/backup.test.ts~f4~f9~f0~f0~f2~e1",
         "T": "test/backup.test.ts~f4~f9~f0~f0~f2~t1"
       }
@@ -613,13 +578,6 @@
       "bindings": {
         "E": "test/chaos.ts#chaoticWorker~f1~e11",
         "T": "test/chaos.ts#chaoticWorker~f1~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f0~f5~e77",
-        "T": "test/client.test.ts~f0~f5~t2"
       }
     },
     {
@@ -1367,13 +1325,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/worker-read-path.test.ts~f0~f3~e14",
-        "T": "test/worker-read-path.test.ts~f0~f3~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "test/worker-read-path.test.ts~f2~f3~e20",
         "T": "test/worker-read-path.test.ts~f2~f3~t0"
       }
@@ -1489,12 +1440,6 @@
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 1577
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1658
       }
     },
     {

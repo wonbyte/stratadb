@@ -18,6 +18,7 @@ import {
   get,
   keysInSlot,
   moveSlot,
+  present,
   put,
   TEST_MOVE,
   unassignedShard,
@@ -955,9 +956,12 @@ describe("fences", () => {
 describe("paging holds", () => {
   it("ends a page where an account ends, unless one account fills it", async () => {
     const source = await freshShard();
-    const [a, b, c] = keysInSlot(SLOT, 3, "acct").toSorted((x, y) =>
+    const sorted = keysInSlot(SLOT, 3, "acct").toSorted((x, y) =>
       x < y ? -1 : x > y ? 1 : 0,
-    ) as [string, string, string];
+    );
+    const a = present(sorted[0], "a first account");
+    const b = present(sorted[1], "a second account");
+    const c = present(sorted[2], "a third account");
     // a and b do not fit one page together; c alone does not fit one.
     const counts = new Map([
       [a, EXPORT_PAGE_ROWS - 5],
