@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { ClusterRestoreReport } from "../../src/operator/cluster-restore";
+import {
+  closeCut,
+  LOG_MARK_READ_CONCURRENCY,
+  type ClusterRestoreReport,
+} from "../../src/operator/cluster-restore";
 import type { Result } from "../../src/core/errors";
 import type { TransferLeg } from "../../src/ledger/holds";
 import type { Account } from "../../src/ledger/ledger";
@@ -14,7 +18,16 @@ import {
   shardStub,
   status,
 } from "../support/cluster";
-import { call, callJson, uniqueOnShard } from "../support/helpers";
+import {
+  ALL_SLOTS,
+  call,
+  callJson,
+  envWith,
+  present,
+  unique,
+  uniqueOnShard,
+} from "../support/helpers";
+import { env } from "cloudflare:workers";
 
 function valueOf<T>(result: Result<T>): T {
   if (!result.ok) {
@@ -551,5 +564,48 @@ describe("cluster-wide consistent restore", () => {
     });
     expect(noTime.status).toBe(400);
     await noTime.body?.cancel();
+  });
+});
+
+describe("closing the cut", () => {
+  it("reads a few sources' logs at a time, however many shards there are", async () => {
+    const pairs = Array.from(
+      { length: LOG_MARK_READ_CONCURRENCY * 2 + 3 },
+      () => {
+        const source = unique("cut-source");
+        return { source, copy: `${source}-copy` };
+      },
+    );
+    // One copy holds every slot, as the cut needs; the rest hold none.
+    await shardStub(present(pairs[0], "a pair").copy).assignSlots(ALL_SLOTS, 1);
+    let reading = 0;
+    let most = 0;
+    const listed: string[] = [];
+    const bucket = {
+      async list(options: R2ListOptions): Promise<R2Objects> {
+        reading += 1;
+        most = Math.max(most, reading);
+        listed.push(options.prefix ?? "");
+        try {
+          await pause(5);
+          return await env.BACKUPS.list(options);
+        } finally {
+          reading -= 1;
+        }
+      },
+      get: (key: string) => env.BACKUPS.get(key),
+    };
+    const restoredLsns = new Map(pairs.map(({ copy }) => [copy, 0]));
+    const closed = await closeCut(
+      envWith({ BACKUPS: bucket }),
+      pairs,
+      restoredLsns,
+      Date.now(),
+    );
+    expect(closed.advanced).toEqual([]);
+    // Every source's log was looked at, in pair order, a batch at a time.
+    expect(listed).toEqual(pairs.map(({ source }) => `shards/${source}/log/`));
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(LOG_MARK_READ_CONCURRENCY);
   });
 });

@@ -46,7 +46,13 @@ import {
 import {
   capExportBacklog,
   EXPORT_BACKLOG_ALERT_RECORDS,
+  EXPORT_BACKLOG_MAX_BYTES,
+  EXPORT_BACKLOG_MAX_RECORDS,
+  EXPORT_MAX_BATCHES_PER_ALARM,
+  EXPORT_RECORDS_PER_ALARM,
   exportBacklog,
+  hasExportPending,
+  logBytesBetween,
   exportRefusal,
   exportBatch,
   readExportState,
@@ -100,8 +106,6 @@ export const BLOB_RETRY_MAX_MS = 10 * 60_000;
  */
 export const EXPORT_RETRY_MIN_MS = 15_000;
 export const EXPORT_RETRY_MAX_MS = 10 * 60_000;
-/** Export batches one alarm run sends before yielding to a fresh run. */
-const EXPORT_BATCHES_PER_ALARM = 8;
 /** Expired tombstones of lost legs one alarm run deletes. */
 const LOST_LEG_SWEEP_BATCH = 500;
 
@@ -119,6 +123,16 @@ export class Shard extends ShardPromotion {
   private exportRetryDelay = EXPORT_RETRY_MIN_MS;
   /** Whether this instance logged that the residency rule refused the export. */
   private exportRefusalLogged = false;
+  /**
+   * The bytes of the export's backlog counted so far (exportBacklogBytes):
+   * of the records in `(exportedLsn, countedTo]`. In memory; counted again
+   * after an eviction, or once the cursor moved.
+   */
+  private exportBytesCounted: {
+    readonly exportedLsn: number;
+    readonly countedTo: number;
+    readonly bytes: number;
+  } | null = null;
 
   /**
    * The shard's one alarm does all of its background work, in order:
@@ -371,7 +385,7 @@ export class Shard extends ShardPromotion {
    * The export binding when the export may run: configured, and allowed
    * by the residency rule. Logs a refusal once per instance.
    */
-  private exportSink(): ExportSink | null {
+  protected override exportSink(): ExportSink | null {
     const binding = this.exportBinding();
     if (binding === null) {
       return null;
@@ -430,39 +444,112 @@ export class Shard extends ShardPromotion {
   }
 
   /**
-   * Sends committed changes to the export stream, a bounded number of
-   * batches per run (export.ts). A failed send waits before the next try,
-   * doubling up to EXPORT_RETRY_MAX_MS; the records stay in the log
-   * meanwhile.
+   * The export's bounds: the backlog a failing stream may leave in the
+   * log, and the work of one run (export.ts). A method so that a test can
+   * make them small.
+   */
+  protected exportLimits(): {
+    readonly backlogRecords: number;
+    readonly backlogBytes: number;
+    readonly recordsPerRun: number;
+    readonly batchesPerRun: number;
+  } {
+    return {
+      backlogRecords: EXPORT_BACKLOG_MAX_RECORDS,
+      backlogBytes: EXPORT_BACKLOG_MAX_BYTES,
+      recordsPerRun: EXPORT_RECORDS_PER_ALARM,
+      batchesPerRun: EXPORT_MAX_BATCHES_PER_ALARM,
+    };
+  }
+
+  /**
+   * The bytes of the export's backlog (export.ts logBytesBetween), up to
+   * just past `limit`. Adds the records shipped since the last count to
+   * a running total, so a failing stream's backlog is read once, not on
+   * every run.
+   */
+  private exportBacklogBytes(limit: number): number {
+    const { exportedLsn } = readExportState(this.sql);
+    const shipped = readBackupState(this.sql).shippedLsn;
+    let counted = this.exportBytesCounted;
+    if (
+      counted === null ||
+      counted.exportedLsn !== exportedLsn ||
+      counted.countedTo > shipped
+    ) {
+      counted = { exportedLsn, countedTo: exportedLsn, bytes: 0 };
+    }
+    if (shipped > counted.countedTo && counted.bytes <= limit) {
+      counted = {
+        exportedLsn,
+        countedTo: shipped,
+        bytes:
+          counted.bytes +
+          logBytesBetween(
+            this.sql,
+            counted.countedTo,
+            shipped,
+            limit - counted.bytes,
+          ),
+      };
+    }
+    this.exportBytesCounted = counted;
+    return counted.bytes;
+  }
+
+  /**
+   * Sends committed changes to the export stream, up to a budget per run
+   * (twice what a run ships, export.ts EXPORT_RECORDS_PER_ALARM); one that
+   * stops at its budget with records left has the alarm come back at once
+   * (exportBehind). A failed send waits before the next try, doubling up
+   * to EXPORT_RETRY_MAX_MS; the records stay in the log meanwhile, and
+   * only while the stream fails like that is the backlog capped.
    */
   private async exportChanges(): Promise<void> {
+    this.exportBehind = false;
     const sink = this.exportSink();
     if (sink === null || !readExportState(this.sql).active) {
       return;
     }
-    const skipped = this.ctx.storage.transactionSync(() => {
-      const gap = capExportBacklog(this.sql);
-      if (gap !== null) {
-        truncateLog(this.sql);
-      }
-      return gap;
-    });
-    if (skipped !== null) {
-      const fromLsn: number = skipped.fromLsn;
-      const toLsn: number = skipped.toLsn;
-      // The R2 log segments of the range still hold every record.
-      log("error", "export backlog too large: change records skipped", {
-        shard: this.shardName(),
-        fromLsn,
-        toLsn,
+    const limits = this.exportLimits();
+    // Only for a stream whose last send failed: a stream that takes every
+    // send keeps up with shipping and is never skipped for.
+    if (this.exportRetryAt > 0) {
+      const bytes = this.exportBacklogBytes(limits.backlogBytes);
+      const skipped = this.ctx.storage.transactionSync(() => {
+        const gap = capExportBacklog(
+          this.sql,
+          limits.backlogRecords,
+          bytes,
+          limits.backlogBytes,
+        );
+        if (gap !== null) {
+          truncateLog(this.sql);
+        }
+        return gap;
       });
-      recordExport(this.env.METRICS, "skipped", toLsn - fromLsn + 1);
+      if (skipped !== null) {
+        const fromLsn: number = skipped.fromLsn;
+        const toLsn: number = skipped.toLsn;
+        // The R2 log segments of the range still hold every record.
+        log("error", "export backlog too large: change records skipped", {
+          shard: this.shardName(),
+          fromLsn,
+          toLsn,
+        });
+        recordExport(this.env.METRICS, "skipped", toLsn - fromLsn + 1);
+      }
     }
     const now = Date.now();
     if (now < this.exportRetryAt) {
       return;
     }
-    for (let batch = 0; batch < EXPORT_BATCHES_PER_ALARM; batch++) {
+    let changes = 0;
+    let caughtUp = false;
+    for (let batch = 0; batch < limits.batchesPerRun; batch++) {
+      if (changes >= limits.recordsPerRun) {
+        break;
+      }
       let report: ExportBatchReport;
       try {
         // semguard: -typescript/no-await-in-loop -- export batches go in order: each starts at the cursor the previous one stored
@@ -487,14 +574,18 @@ export class Shard extends ShardPromotion {
           toLsn,
         });
       }
-      if (report.changes === 0) {
+      if (report.changes === 0 && report.sent === 0) {
+        caughtUp = true;
         break;
       }
+      changes += report.changes;
       if (report.sent > 0) {
         recordExport(this.env.METRICS, "sent", report.sent);
       }
     }
     this.exportRetryAt = 0;
     this.exportRetryDelay = EXPORT_RETRY_MIN_MS;
+    this.exportBytesCounted = null;
+    this.exportBehind = !caughtUp && hasExportPending(this.sql);
   }
 }

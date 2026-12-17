@@ -4,7 +4,11 @@
 
 import { currentLsn, readBackupState } from "../backup/changelog";
 import { capture, type Result } from "../core/errors";
-import { advanceExport } from "../backup/export";
+import {
+  recordMarker,
+  startPromotedExport,
+  type ExportSink,
+} from "../backup/export";
 import { markRestoredHolds } from "../ledger/holds";
 import { blobIdInUse, trashOrphans } from "../kv/kv";
 import { markRestoredKvParts, requireNoParts } from "../kv/txn";
@@ -12,6 +16,7 @@ import { blobObjectId } from "../kv/large-values";
 import { errorFields, log } from "../core/log";
 import {
   adoptSlots,
+  COPY_TAKEOVER_MS,
   fenceSlots,
   matchesPlan,
   forgetEnded,
@@ -21,6 +26,7 @@ import {
   recordEnded,
   requireNotEnded,
   slotSequences,
+  staleCopyRefusal,
   unfenceSlots,
   type PromotionPlan,
 } from "./promotion";
@@ -42,6 +48,13 @@ function refuse(reason: string): Result<void> {
  * orphan sweep ask. One class of the Shard's chain (see shard.ts).
  */
 export abstract class ShardPromotion extends ShardBackup {
+  /**
+   * The export binding when the export may run (shard.ts): a promoted copy
+   * starts its export, and a superseded source marks its stream, only
+   * then.
+   */
+  protected abstract exportSink(): ExportSink | null;
+
   // Promotion of a restored copy. Driven by the Directory; see
   // promotion.ts. Every method is idempotent.
 
@@ -177,12 +190,44 @@ export abstract class ShardPromotion extends ShardBackup {
    * Old shard, once the copy serves: delete the rows of a slot it gave up.
    * Records the promotion (when named) as ended: a late fence of it finds
    * nothing to do.
+   *
+   * `superseded` (absent from a Directory from before it) names the copy
+   * restored from this shard and its restore point: the records this
+   * shard exported of the slot (of every slot, for a cluster promotion,
+   * once) after that point are history the promotion discarded, and the
+   * export stream gets a `superseded` marker saying so (export.ts
+   * PromotionMarkerRecord), at an LSN past every one of them: the slot
+   * was fenced before.
    */
-  purgeAfterPromotion(slot: number, promotionId?: string): Result<void> {
+  purgeAfterPromotion(
+    slot: number,
+    promotionId?: string,
+    superseded?: {
+      readonly copy: string;
+      readonly restoredLsn: number;
+      readonly everySlot: boolean;
+    },
+  ): Result<void> {
     return capture(() =>
       this.write(() => {
+        const first =
+          promotionId !== undefined && !hasEnded(this.sql, promotionId);
         purgeFencedSlot(this.sql, slot);
         if (promotionId !== undefined) {
+          if (superseded !== undefined && (first || !superseded.everySlot)) {
+            recordMarker(
+              this.sql,
+              {
+                tbl: "superseded",
+                promotion: promotionId,
+                source: this.shardName(),
+                copy: superseded.copy,
+                restored_lsn: superseded.restoredLsn,
+                slot: superseded.everySlot ? null : slot,
+              },
+              Date.now(),
+            );
+          }
           recordEnded(this.sql, promotionId, Date.now());
         }
       }),
@@ -264,6 +309,18 @@ export abstract class ShardPromotion extends ShardBackup {
           `shard ${this.shardName()} is no longer the restored copy the promotion was planned for`,
         );
       }
+      // Too old: large values it refers to may be gone from R2. The
+      // Directory checks the same before any copy takes over
+      // (checkCopies), so that a refusal here abandons the promotion.
+      const stale = staleCopyRefusal(
+        this.shardName(),
+        state,
+        Date.now(),
+        COPY_TAKEOVER_MS,
+      );
+      if (stale !== null) {
+        return refuse(stale);
+      }
       return null;
     };
     if (!isDone()) {
@@ -290,10 +347,22 @@ export abstract class ShardPromotion extends ShardBackup {
       if (late !== null) {
         return late;
       }
+      const exporting = this.exportSink() !== null;
       const adopted = capture(() =>
         this.ctx.storage.transactionSync(() => {
           // Abandoned meanwhile: endPromotion reached this copy first.
           requireNotEnded(this.sql, plan.promotionId);
+          const { restoredFrom, restoredLsn } = readBackupState(this.sql);
+          const before = currentLsn(this.sql);
+          // What the copy's log holds now: the changes a cluster restore
+          // made settling it (backup-rpcs.ts onRestoredCopy). Data the
+          // copy has and its source never exported.
+          const settled =
+            this.sql
+              .exec<{
+                lsn: number | null;
+              }>("SELECT MIN(lsn) AS lsn FROM changelog")
+              .one().lsn ?? before + 1;
           adoptSlots(this.sql, plan);
           // A late abort message must not drop a hold it restored: on the
           // shard as it was, a later attempt may have committed its leg.
@@ -303,17 +372,36 @@ export abstract class ShardPromotion extends ShardBackup {
           // committed there (kv/txn.ts abortKvPart).
           markRestoredKvParts(this.sql);
           // Its own history starts here; the snapshot below covers all of
-          // it, so the records of this very transaction need not ship.
-          this.sql.exec("DELETE FROM changelog");
+          // it, so the records of this very transaction need not ship, nor
+          // be exported. The settling's records need not ship either, but
+          // are kept for the export, which starts with them (export.ts
+          // startPromotedExport); without the export they go too.
+          this.sql.exec(
+            "DELETE FROM changelog WHERE lsn > ?",
+            exporting ? before : 0,
+          );
           this.sql.exec(
             `UPDATE backup_state
              SET shipped_lsn = ?, snapshot_lsn = 0, snapshot_at = 0,
-                 restored_from = NULL, restored_lsn = NULL, restore_done = 0`,
+                 restored_from = NULL, restored_lsn = NULL, restore_done = 0,
+                 restored_replaced_at = NULL`,
             currentLsn(this.sql),
           );
-          // Nor are they exported: the export of a promoted copy starts
-          // here too (export.ts).
-          advanceExport(this.sql, currentLsn(this.sql));
+          startPromotedExport(this.sql, settled - 1, before + 1, exporting);
+          if (restoredFrom !== null && restoredLsn !== null) {
+            recordMarker(
+              this.sql,
+              {
+                tbl: "promoted",
+                promotion: plan.promotionId,
+                source: restoredFrom,
+                copy: this.shardName(),
+                restored_lsn: restoredLsn,
+                slot: null,
+              },
+              Date.now(),
+            );
+          }
           this.sql.exec(
             "INSERT INTO promotions (promotion_id, promoted_at) VALUES (?, ?)",
             plan.promotionId,

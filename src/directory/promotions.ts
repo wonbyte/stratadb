@@ -6,7 +6,13 @@
 import { capture, DomainError, unwrap, type Result } from "../core/errors";
 import { errorFields, log } from "../core/log";
 import { SLOT_COUNT } from "../slots/partition";
-import { matchesPlan, requireSlotsPresent } from "../shard/promotion";
+import {
+  COPY_PROMOTABLE_MS,
+  COPY_TAKEOVER_MS,
+  matchesPlan,
+  requireSlotsPresent,
+  staleCopyRefusal,
+} from "../shard/promotion";
 import type { SlotRecord } from "../slots/ownership";
 import { withRetry } from "../core/retry";
 import { slotsByShard } from "../cluster/shard-map";
@@ -18,10 +24,18 @@ import {
   type PromotionState,
 } from "./store";
 
+/** What the Directory reads of a copy's backup status. */
+type RestoredState = {
+  readonly restoredFrom: string | null;
+  readonly restoredLsn: number | null;
+  /** Absent from a shard on code from before it (see staleCopyRefusal). */
+  readonly restoredReplacedAt?: number | null;
+};
+
 /** What promoteCluster learns about each copy before planning. */
 interface CopyFacts {
   readonly copy: string;
-  readonly backup: { restoredFrom: string | null; restoredLsn: number | null };
+  readonly backup: RestoredState;
   readonly records: readonly SlotRecord[];
   readonly pendingHolds: number;
 }
@@ -42,6 +56,31 @@ const PURGE_CONCURRENCY = 8;
 const MAX_RECORDED_PROMOTION_OUTCOMES = 64;
 
 type PromotionOutcome = "committed" | "abandoned" | "in_progress";
+
+/**
+ * What a source tells its export stream when it gives up its slots in a
+ * committed promotion (Shard.purgeAfterPromotion): the copy restored from
+ * it and the restore point, past which its records are discarded history.
+ * For one copy taking over from one source, slot by slot (the source's
+ * records of slots it handed on by a move after the restore point are
+ * not discarded: the shard they moved to has them); for a cluster, every
+ * slot (the whole cluster goes back). Null when no copy was restored from
+ * `source`, or the plan predates the restore facts.
+ */
+export function supersededBy(
+  promotion: Pick<Promotion, "copies" | "sources">,
+  source: string,
+): { copy: string; restoredLsn: number; everySlot: boolean } | null {
+  const copy = promotion.copies.find((part) => part.restoredFrom === source);
+  if (copy?.restoredLsn === undefined) {
+    return null;
+  }
+  return {
+    copy: copy.shard,
+    restoredLsn: copy.restoredLsn,
+    everySlot: promotion.copies.length > 1 || promotion.sources.length > 1,
+  };
+}
 
 /**
  * Whether a Durable Object call failed because the object runs code that
@@ -284,7 +323,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
         ok: false,
         error: {
           code: "promotion_refused",
-          reason: `${promotion.copy} is no longer a restored copy; the promotion was abandoned and ${promotion.source} serves its slots again`,
+          reason: `${promotion.copy} is no longer a restored copy that can take over (discarded, restored again, or too old: see GET /admin/shards/<copy>/backup); the promotion was abandoned and ${promotion.source} serves its slots again`,
         },
       };
     }
@@ -354,6 +393,15 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
     for (const { copy, backup, records, pendingHolds } of facts) {
       if (backup.restoredFrom === null || backup.restoredLsn === null) {
         return refuse(`${copy} is not a finished restored copy`);
+      }
+      const stale = staleCopyRefusal(
+        copy,
+        backup,
+        Date.now(),
+        COPY_PROMOTABLE_MS,
+      );
+      if (stale !== null) {
+        return refuse(stale);
       }
       if (map.slots.includes(copy)) {
         return refuse(`${copy} is already in the shard map`);
@@ -440,7 +488,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
   /** Synchronous: checks the preconditions and persists the plan. */
   private planPromotion(
     copy: string,
-    backup: { restoredFrom: string | null; restoredLsn: number | null },
+    backup: RestoredState,
     records: readonly SlotRecord[],
   ): Promotion {
     const refuse = (reason: string): never => {
@@ -460,6 +508,15 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
     }
     if (backup.restoredLsn === null) {
       return refuse(`the restore into ${copy} has not finished`);
+    }
+    const stale = staleCopyRefusal(
+      copy,
+      backup,
+      Date.now(),
+      COPY_PROMOTABLE_MS,
+    );
+    if (stale !== null) {
+      return refuse(stale);
     }
     if (map.slots.includes(copy)) {
       return refuse(`${copy} is already in the shard map`);
@@ -664,11 +721,14 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
           const batch = pending.slice(offset, offset + PURGE_CONCURRENCY);
           // semguard: -typescript/no-await-in-loop -- purges at most PURGE_CONCURRENCY slots at once; the next batch waits for this one
           const results = await Promise.allSettled(
-            batch.map(({ shard, slot }) =>
-              this.callShard(shard, (stub) =>
-                stub.purgeAfterPromotion(slot, promotion.id),
-              ),
-            ),
+            batch.map(({ shard, slot }) => {
+              const superseded = supersededBy(promotion, shard);
+              return this.callShard(shard, (stub) =>
+                superseded === null
+                  ? stub.purgeAfterPromotion(slot, promotion.id)
+                  : stub.purgeAfterPromotion(slot, promotion.id, superseded),
+              );
+            }),
           );
           let firstError: unknown;
           let failed = false;
@@ -729,7 +789,12 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       );
       if (done) {
         tookOver = true;
-      } else if (!matchesPlan(backup, copy)) {
+      } else if (
+        !matchesPlan(backup, copy) ||
+        // Too old to take over now (see Shard.promoteCopy, which refuses).
+        staleCopyRefusal(copy.shard, backup, Date.now(), COPY_TAKEOVER_MS) !==
+          null
+      ) {
         unfit ??= copy.shard;
       }
     }

@@ -13,15 +13,23 @@
 //
 // The alarm, in order: turns the export on or off from whether the binding is there
 // (syncExportActive; turned on, exported_lsn = max(exported_lsn, shipped_lsn)), ships, then
-// exports: first the backlog cap (capExportBacklog: more than CAP records that R2 has and the
-// stream has not, and the cursor skips to shipped_lsn, logging the range skipped), then up to
-// BATCHES batches; a failed send ends the run. An operator's flushLog, and a snapshot's shipping
+// exports: first, only while the stream fails (its last send in this instance failed:
+// exportRetryAt, in memory, so an eviction forgets it), the backlog cap (capExportBacklog: more
+// than CAP records that R2 has and the stream has not, and the cursor skips to shipped_lsn, logging
+// the range skipped), then up to BATCHES batches; a failed send ends the run. A stream that takes
+// every send is never skipped for, however far behind it is: the export keeps up with shipping
+// (twice its budget per run, and the alarm back at once while records remain). An operator's flushLog, and a snapshot's shipping
 // (writeSnapshot, in the alarm or takeSnapshot), ship at any time, serialized with the alarm's
 // shipping by the shipping lock (the model's `flush`). A deploy may add or remove the
 // binding between alarm runs. A restored copy is inert (its alarm returns at once, its restore
 // keeps no log of its own) until it is promoted, which empties its log, sets shipped_lsn to the
 // current LSN and advances the export's cursor to it: its history before the promotion is the
-// source's, in the source's R2 log and the snapshot taken right after.
+// source's, in the source's R2 log and the snapshot taken right after. One exception: what a
+// cluster restore's settling changed on the copy (committed or aborted holds and parts) is data its
+// source never exported, so the copy keeps those records in its log, and when promoted with the
+// binding there it turns its export on at once with its cursor just below them (startPromotedExport),
+// so they are exported first. (The source's discarded history after the restore point is marked on
+// its own stream by a `superseded` marker at its purge: a matter between two shards, left out here.)
 //
 // A slot that moves onto the shard arrives in import transactions (Shard.importSlotPage), whose
 // records the shard that committed the rows exported already. While the export is on, each import
@@ -43,6 +51,10 @@
 // - imports_not_sent: no record of a recorded import range is sent to the stream;
 // - cap_for_commits: the cap skips a range only when the backlog of records outside import ranges
 //   is past CAP: an import, however large, never makes it skip the commits around it;
+// - cap_only_when_failing: the cap skips a range only while the stream fails;
+// - settled_exported: while the export is on, a record a cluster restore's settling logged on the
+//   copy is sent, unless the cap skipped it (or the export was turned off meanwhile, which gives it
+//   up like any other record);
 // - cursor_forward (a step property): the cursor never moves backwards;
 // - no_gap_found: the export never finds records missing from the log above its cursor
 //   (exportBatch's "missing from the log" error is for a rollback to code from before the
@@ -72,12 +84,23 @@
 //   ImportsInBacklog      the backlog counts an import's records: two imported records, shipped
 //                         before the export passed them, take it past a CAP of one, and the cap
 //                         skips with no commit behind (cap_for_commits).
+//   CapWhenHealthy        the cap applies whether or not the stream fails (the code before
+//                         2026-12-17): records shipped before the export's next run take the
+//                         backlog past CAP, and a stream that took every send loses them
+//                         (cap_only_when_failing).
+//   SettleDropped         the promotion drops the copy's log and moves the cursor past it, leaving
+//                         the export to be turned on later from shipped_lsn: the settling's records
+//                         never reach the stream (settled_exported).
 //
 // Abstracted away: row contents and which tables a record belongs to (every record is exported;
 // internal tables and physical removals only move the cursor further, like a sent record),
-// transactions (one record each), byte budgets (a batch is up to BATCH records), the R2 segments
-// per alarm run (one; more repeats it), snapshots and pruning (backup-restore.spock), the export's
-// retry backoff (it only delays the next try), metrics and log lines other than the skipped range,
+// transactions (one record each), byte budgets (a batch is up to BATCH records; the cap's byte
+// bound is a second way past CAP, with the same rule), the R2 segments per alarm run (one; more
+// repeats it), the export's per-run budget and the prompt re-arm (they change how soon, not what,
+// is sent), snapshots and pruning (backup-restore.spock), the promotion's own records (the export
+// passes over them as over an import), promotion markers (records sent with the batch that reaches
+// their LSN), the export's retry backoff (it only delays the next try; a failure in this instance
+// is what the cap checks), metrics and log lines other than the skipped range,
 // a residency hold (an alarm held by holdIfStranded does nothing), and a rollback to code from
 // before the export. An eviction may cut a run short after a put or a send succeeded and before
 // its bookkeeping: R2 or the stream gets the records again later (at least once; the stream's
@@ -96,6 +119,8 @@ const FAULTS: Int;
 const DEPLOYS: Int;
 // LSNs a restore into the shard takes (0: no restore).
 const RESTORED: Int;
+// Records a cluster restore's settling logs on the copy, in all.
+const SETTLES: Int;
 // Import transactions (one record each), in all.
 const IMPORTS: Int;
 const VARIANT: Variant;
@@ -108,6 +133,8 @@ type Variant =
     | PromotionKeepsCursor
     | ImportsExported
     | ImportsInBacklog
+    | CapWhenHealthy
+    | SettleDropped
 
 type Lsn = 1..=MAX_LSN;
 
@@ -140,6 +167,13 @@ struct State {
     ever_imported: Set<Int>,
     imports: Int,
     capped_for_imports: Bool,
+    // Whether the last send in this instance failed (exportRetryAt), and whether the cap ever
+    // skipped while it had not.
+    failing: Bool,
+    capped_healthy: Bool,
+    // The records a cluster restore's settling logged on the copy, still owed to the stream.
+    settled: Set<Int>,
+    settles: Int,
     gap_found: Bool,
     pc: Pc,
     // A flushLog's put under the shipping lock.
@@ -181,6 +215,10 @@ impl State {
             ever_imported: {},
             imports: 0,
             capped_for_imports: false,
+            failing: false,
+            capped_healthy: false,
+            settled: {},
+            settles: 0,
             gap_found: false,
             pc: Idle,
             flush: None,
@@ -219,6 +257,7 @@ impl State {
                 ..self,
                 active: false,
                 imported: {},
+                settled: {},
             }.truncate()
         } else if self.binding && !self.active {
             Self {
@@ -268,8 +307,8 @@ impl State {
 
     // flushLog: one segment under the shipping lock...
     action flush_start(self) -> State {
-        // (A copy's log is empty: no segment to put.)
-        require self.flush == None;
+        // (flushLog ships nothing from a copy: what its log holds is the settling's.)
+        require self.flush == None && !self.copy;
         require match self.pc {
             Putting(_) => false,
             _ => true,
@@ -317,19 +356,43 @@ impl State {
         }
     }
 
-    // promoteCopy's transactionSync.
-    action promote(self) -> State {
-        require self.copy;
+    // A cluster restore settles a hold on the copy: a record kept in its log (onRestoredCopy).
+    action settle(self) -> State {
+        require self.copy && self.lsn < MAX_LSN && self.settles < SETTLES;
+        let r = self.lsn + 1;
         Self {
             ..self,
-            log: {},
+            lsn: r,
+            log: self.log | {r},
+            settled: self.settled | {r},
+            settles: self.settles + 1,
+        }
+    }
+
+    // promoteCopy's transactionSync. The snapshot taken right after covers the settling's records
+    // (in R2 from here on). With the binding there, the export is turned on, its cursor just below
+    // the settling's records (or at the promotion without any), and the log keeps them; without
+    // it, the export is off and the log is emptied.
+    action promote(self) -> State {
+        require self.copy;
+        let keep = self.binding && VARIANT != SettleDropped;
+        let cursor = if VARIANT == PromotionKeepsCursor {
+            self.exported
+        } else if keep && self.settled != {} {
+            max(self.exported, self.settled.min() - 1)
+        } else {
+            max(self.exported, self.lsn)
+        };
+        Self {
+            ..self,
+            log: if keep { self.log } else { {} },
+            r2: self.r2 | self.settled,
             shipped: self.lsn,
-            exported:
-                if VARIANT == PromotionKeepsCursor {
-                    self.exported
-                } else {
-                    max(self.exported, self.lsn)
-                },
+            active: if VARIANT == SettleDropped { self.active } else { self.binding },
+            exported: cursor,
+            // Without the binding the export is off, and gives them up like any other record.
+            excused: if self.binding { self.excused } else { self.excused | self.settled },
+            settled: if self.binding { self.settled } else { {} },
             copy: false,
         }
     }
@@ -394,6 +457,7 @@ impl State {
                     ..self,
                     r2: self.r2 | b,
                     faults: self.faults + 1,
+                    failing: false,
                     pc: Idle,
                 }
             },
@@ -414,10 +478,12 @@ impl State {
             let behind = {r for r: Lsn if self.exported < r && r <= self.shipped};
             let commits = {r for r in behind if !(r in self.imported)};
             let backlog = if VARIANT == ImportsInBacklog { behind } else { commits };
-            let capped = if n == 0 && backlog.len() > CAP {
+            let applies = self.failing || VARIANT == CapWhenHealthy;
+            let capped = if n == 0 && applies && backlog.len() > CAP {
                 Self {
                     ..self,
                     capped_for_imports: self.capped_for_imports || commits.len() <= CAP,
+                    capped_healthy: self.capped_healthy || !self.failing,
                     skipped:
                         self.skipped | {r for r: Lsn if self.exported < r && r <= self.shipped},
                     exported: max(self.exported, self.shipped),
@@ -477,6 +543,7 @@ impl State {
             Self {
                 ..got,
                 exported: max(got.exported, b.max()),
+                failing: false,
                 pc: Export(n + 1),
             }.truncate(),
             {
@@ -484,14 +551,17 @@ impl State {
                 Self {
                     ..self,
                     faults: self.faults + 1,
+                    failing: true,
                     pc: Finish,
                 }
             },
             {
+                // Evicted: the instance's memory goes, `failing` with it.
                 require self.faults < FAULTS;
                 Self {
                     ..got,
                     faults: self.faults + 1,
+                    failing: false,
                     pc: Idle,
                 }
             },
@@ -525,6 +595,7 @@ impl State {
             self.flush_start(),
             self.flush_done(),
             self.restore(),
+            self.settle(),
             self.promote(),
         }
     }
@@ -570,6 +641,17 @@ impl State {
         !self.capped_for_imports
     }
 
+    fn cap_only_when_failing(self) -> Bool {
+        !self.capped_healthy
+    }
+
+    fn settled_exported(self) -> Bool {
+        self.active
+        ==> all r: Lsn {
+            (r in self.settled && self.missed(r)) ==> r in self.skipped
+        }
+    }
+
     fn cursor_forward(self, next: State) -> Bool {
         next.exported >= self.exported
     }
@@ -612,7 +694,7 @@ impl State {
 
 // Three LSNs, batches and segments of one, two batches a run, a cap of one record, one fault, two
 // deploys, the binding there or not at first; the shard written to (and one slot-move import), or
-// restored from a backup (one LSN) and then promoted.
+// restored from a backup (one LSN), settled by a cluster restore (one record) and then promoted.
 model fixed {
     const MAX_LSN = 3;
     const BATCH = 1;
@@ -621,6 +703,7 @@ model fixed {
     const FAULTS = 1;
     const DEPLOYS = 2;
     const RESTORED = 1;
+    const SETTLES = 1;
     const IMPORTS = 1;
     const VARIANT = Fixed;
     init = State::init;
@@ -632,6 +715,8 @@ model fixed {
         State::no_gap_found,
         State::imports_not_sent,
         State::cap_for_commits,
+        State::cap_only_when_failing,
+        State::settled_exported,
     ];
     step_properties = [State::cursor_forward];
     properties = [
@@ -718,4 +803,23 @@ model imports_in_backlog {
     invariants = [State::cap_for_commits];
     properties = [];
     expect = invariant(State::cap_for_commits);
+}
+
+// The cap applied to a stream that takes every send: two records shipped before the export's
+// next run are past a CAP of one, and skipped.
+model cap_when_healthy {
+    ..fixed;
+    const VARIANT = CapWhenHealthy;
+    invariants = [State::cap_only_when_failing];
+    properties = [];
+    expect = invariant(State::cap_only_when_failing);
+}
+
+// The promotion drops the copy's log: the settled hold's record never reaches the stream.
+model settle_dropped {
+    ..fixed;
+    const VARIANT = SettleDropped;
+    invariants = [State::settled_exported];
+    properties = [];
+    expect = invariant(State::settled_exported);
 }

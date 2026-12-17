@@ -127,6 +127,11 @@ export const MAX_CLOCK_SKEW_MS = 60_000;
 
 /** Rounds of advancing copies before giving up on closing the cut. */
 const MAX_CLOSURE_ROUNDS = 8;
+/**
+ * Sources whose logs closeCut reads at once (like listSnapshots'
+ * MANIFEST_READ_CONCURRENCY, src/backup/backup.ts).
+ */
+export const LOG_MARK_READ_CONCURRENCY = 8;
 
 /** Most unpaired transfers listed in a report. */
 const MAX_REPORTED_TRANSFERS = 100;
@@ -429,7 +434,7 @@ async function holders(
  * @param restoredLsns each copy's LSN; updated as copies advance.
  * @returns the copies advanced, with the LSNs they moved between.
  */
-async function closeCut(
+export async function closeCut(
   env: Cloudflare.Env,
   pairs: readonly { source: string; copy: string }[],
   restoredLsns: Map<string, number>,
@@ -441,18 +446,31 @@ async function closeCut(
     // semguard: -typescript/no-await-in-loop -- each closure round reads the slots after the copies the previous round advanced
     const { holder } = await holders(env, pairs);
     const marksByCopy = new Map<string, readonly LogMark[]>();
-    // In parallel, like the restores: each reads only its own source's log.
-    // semguard: -typescript/no-await-in-loop -- each closure round reads the logs from where the previous round left each copy
-    const allFound = await Promise.all(
-      pairs.map(({ source, copy }) =>
-        findLogMarks(
-          env.BACKUPS,
-          source,
-          restoredLsns.get(copy) ?? 0,
-          time + MAX_CLOCK_SKEW_MS,
-        ),
-      ),
-    );
+    // A few at a time, each reading only its own source's log: every
+    // read holds up to a segment (BACKUP_OBJECT_BYTES) in this Worker's
+    // memory, so all of a large cluster's at once could exhaust it.
+    // Results stay in pair order.
+    const allFound: Awaited<ReturnType<typeof findLogMarks>>[] = [];
+    for (
+      let offset = 0;
+      offset < pairs.length;
+      offset += LOG_MARK_READ_CONCURRENCY
+    ) {
+      // semguard: -typescript/no-await-in-loop -- one bounded batch of log reads at a time, so a large cluster does not hold every source's segment in memory at once
+      const found = await Promise.all(
+        pairs
+          .slice(offset, offset + LOG_MARK_READ_CONCURRENCY)
+          .map(({ source, copy }) =>
+            findLogMarks(
+              env.BACKUPS,
+              source,
+              restoredLsns.get(copy) ?? 0,
+              time + MAX_CLOCK_SKEW_MS,
+            ),
+          ),
+      );
+      allFound.push(...found);
+    }
     for (const [index, { copy }] of pairs.entries()) {
       const found = allFound[index];
       if (found === undefined) {
