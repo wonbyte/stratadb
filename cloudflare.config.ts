@@ -96,6 +96,16 @@ export default defineConfig({
       // METRICS (Analytics Engine): one data point per request and
       // transfer.
       METRICS: bindings.analyticsEngineDataset({ name: "stratadb_requests" }),
+      // EXPORT (optional, off unless added): every committed key-value
+      // version and ledger change, sent to a Basin Pipelines stream of your
+      // own, which writes it to Iceberg tables in your R2 (src/export.ts;
+      // docs/deploying.md, "Export to Basin"). Create the stream first, then
+      // uncomment this and put in its id:
+      // EXPORT: bindings.pipeline({ streamId: "<STREAM_ID>" }),
+      // With a JURISDICTION set, the export is refused unless
+      // EXPORT_LEAVES_JURISDICTION repeats it (the stream is not bound to
+      // the jurisdiction):
+      // EXPORT_LEAVES_JURISDICTION: bindings.text("eu"),
       // SHARD_MAP: the shard map is published here as a routing hint.
       // CONFIG: runtime settings an operator can change without a deploy.
       // No KV `id`: each namespace is created on the first deploy

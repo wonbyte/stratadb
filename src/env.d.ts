@@ -5,8 +5,9 @@
  * by string, which types a namespace without its class, so every stub
  * would lose its RPC methods. Declared here with the class instead.
  *
- * Optional secrets, which the config does not declare because they are not
- * required. Set only while a token is being rotated; see auth.ts.
+ * Optional secrets and bindings, which the config does not declare because
+ * they are not required. The `_NEXT` tokens are set only while a token is
+ * being rotated; see auth.ts.
  */
 declare namespace Cloudflare {
   interface Env {
@@ -17,5 +18,19 @@ declare namespace Cloudflare {
     >;
     readonly API_TOKEN_NEXT?: string;
     readonly ADMIN_TOKEN_NEXT?: string;
+    /**
+     * The export to a Basin Pipelines stream (src/export.ts), present only
+     * when an operator adds the pipeline binding (cloudflare.config.ts has a
+     * commented example). Absent, nothing is exported.
+     */
+    readonly EXPORT?: import("cloudflare:pipelines").Pipeline<
+      import("./export").ExportRecord
+    >;
+    /**
+     * Allows the export while a jurisdiction is set, when it repeats the
+     * `JURISDICTION` value: Basin Pipelines makes no residency promise, so
+     * the exported data may leave it (src/export.ts, `exportRefusal`).
+     */
+    readonly EXPORT_LEAVES_JURISDICTION?: string;
   }
 }

@@ -46,6 +46,14 @@ and the docs site do not ship in the Worker.
 - A5 The right to publish the client on npm. CI holds no Cloudflare credentials and no npm token:
   `client.yml` publishes by npm's trusted publishing (OIDC), from `main` only.
 - A6 Availability and integrity of the shard map during slot moves.
+- A7 The optional export stream (`src/export.ts`): when the operator adds a `pipelines` binding named
+  `EXPORT`, every committed key-value version (keys and values, not large values' contents or object
+  names) and every account balance and ledger entry leave the shards for the operator's own Basin
+  Pipelines stream and the R2 bucket its sink writes to, and stay there for as long as the operator keeps
+  them. Whoever can read that stream's tables reads A1 and A2. It is the operator's choice, made in
+  `cloudflare.config.ts`, off by default; no request can turn it on or choose where records go. The log lines
+  and metrics of the export carry LSNs and counts only (G1), and a failed send is logged by the error's
+  name alone (its message could quote a record).
 
 ## Wanted
 
@@ -101,7 +109,10 @@ and the docs site do not ship in the Worker.
   the runtime configuration), Analytics Engine (route names, client and caller names, statuses) and
   Workers Logs are global. Reason: those products take no jurisdiction; no stored value or ledger entry is
   kept in them, and the read cache, which would keep values, is off. The bucket's jurisdiction is set in
-  `cloudflare.config.ts`, which the Worker cannot check. Source: docs/deploying.md "Data residency".
+  `cloudflare.config.ts`, which the Worker cannot check. The optional export stream (A7), which keeps values and
+  ledger entries, makes no residency promise: with a jurisdiction set a shard refuses to export unless
+  `EXPORT_LEAVES_JURISDICTION` repeats it (`src/export.ts` `exportRefusal`, test/export.test.ts), and
+  with it the exported data may leave the jurisdiction. Source: docs/deploying.md "Data residency".
 
 ## Validation
 
@@ -303,7 +314,7 @@ and the docs site do not ship in the Worker.
 - paths: `src/routes-admin.ts`, `src/routes-backup.ts`, `src/backup.ts`, `src/restore-keys.ts`,
   `src/cluster-restore.ts`, `src/promotion.ts`, `src/slot-moves.ts`, `src/slots.ts`, `src/slot-data.ts`,
   `src/partition.ts`, `src/directory.ts`, `src/shard.ts`, `src/changelog.ts`, `src/digest.ts`,
-  `src/migrations.ts`, `src/orphan-sweep.ts`
+  `src/migrations.ts`, `src/orphan-sweep.ts`, `src/export.ts`
 - reached by: P5 (and internally by alarms and the hourly Cron Trigger)
 - input: shard names and suffixes, times, shard counts, config JSON, client names and scopes
 - invariants:
@@ -354,7 +365,8 @@ and the docs site do not ship in the Worker.
     `src/directory.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
     `specs/promotion.spock`; checked by
     semguard `clock-orders-nothing` (no version from `Date.now()`).
-- sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config.
+- sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config, the
+  optional export stream (A7).
 
 ### S6 TypeScript client
 
@@ -461,7 +473,10 @@ and the docs site do not ship in the Worker.
 - G3 The Worker and its Durable Objects make no outbound network requests (no `fetch`, socket or WebSocket):
   nothing a request names can make the service call a URL. Enforced: absence in `src/`; checked by semguard
   `no-outbound-requests` (also no `globalThis[...]`/`self[...]` by a computed name and no `Reflect.*` on
-  them, which could reach `fetch` by a name built at run time).
+  them, which could reach `fetch` by a name built at run time). The export's pipeline binding (A7) is not
+  an outbound request in this sense: like R2 or Analytics Engine, it is a binding the operator configures
+  to a stream in their own account, its destination is fixed by `cloudflare.config.ts`, and nothing a request
+  sends can name another; `send` is the only call made on it (`src/export.ts`), from the shard's alarm.
 - G4 Domain failures cross Durable Object RPC as a `Result`, never thrown, so the Worker never takes one
   for an infrastructure failure to retry. Enforced: `src/errors.ts` (`capture`, `unwrap`), the Shard,
   Coordinator and Directory methods; checked by semguard `domain-errors-not-thrown-over-rpc` (a method
