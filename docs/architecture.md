@@ -229,7 +229,7 @@ storage in commit order instead of key order. A prefix holds a whole hash
 tag, so it lives in one slot, and a cursor is a snapshot of that slot: its
 commit sequence. A page is every version of the slot with a sequence
 above the cursor whose key is under the prefix (`readChanges`,
-`src/kv.ts`, by an index on `(slot, seq)` added in shard migration 25),
+`src/kv/kv.ts`, by an index on `(slot, seq)` added in shard migration 25),
 whole commits only, and its new cursor is the last commit it returned,
 or the slot's sequence when it returned all there was.
 
@@ -294,7 +294,7 @@ are kept wherever the read was served.
 
 A deployment may set `JURISDICTION` (`eu`, `us` or `fedramp`) to keep its
 Durable Objects in one jurisdiction. Every stub of a Shard, the Directory
-or a Coordinator is taken by `src/residency.ts`, from the namespace
+or a Coordinator is taken by `src/cluster/residency.ts`, from the namespace
 restricted to that jurisdiction (`env.SHARD.jurisdiction("eu")`); nothing
 else in `src/` calls a namespace's methods (semguard
 `objects-in-jurisdiction`). The bucket is put in the same jurisdiction in
@@ -311,7 +311,7 @@ jurisdiction know it from their own id (`ctx.id.jurisdiction`) and hold
 their alarms rather than call the new ones. workerd implements no
 jurisdictions, so the tests run the Worker with namespace doubles that
 record the jurisdiction asked for and return the local objects
-(`test/residency.test.ts`).
+(`test/cluster/residency.test.ts`).
 
 ### Cross-shard transfers: two-phase commit
 
@@ -422,7 +422,7 @@ ever reused.
 
 With a `pipelines` binding named `EXPORT` (docs/deploying.md, "Export to
 Basin"), each shard also sends its changes to a Basin Pipelines stream,
-from the same change log that feeds the backups (`src/export.ts`). The
+from the same change log that feeds the backups (`src/backup/export.ts`). The
 export has a cursor of its own, `exported_lsn`, beside `shipped_lsn`. The
 alarm reads the records above it in batches of up to 500 records or 1 MB,
 keeps those of `kv_versions`, `accounts` and `entries` (internal tables
@@ -476,7 +476,7 @@ and commit, the request gave up after outcomes it could not know, or it was
 refused after a retry (an earlier attempt may have been applied, so it
 keeps its upload). A promotion drops what the old shard took in after the
 copy's restore point, objects included. The **orphan sweep** collects
-these (`src/orphan-sweep.ts`). It runs in the Directory, the one object
+these (`src/directory/orphan-sweep.ts`). It runs in the Directory, the one object
 that knows every shard and every slot move, driven by an hourly Cron
 Trigger, and works through `blobs/` a bounded number of pages per run,
 saving its place after each page:
@@ -548,16 +548,16 @@ flowchart LR
     gate --> spock["spock: every behavior of<br/>small models of the protocols"]
 ```
 
-| What                    | Where                           | Checks                                                         |
-| ----------------------- | ------------------------------- | -------------------------------------------------------------- |
-| Invariant checker       | `GET /admin/audit?deep=true`    | money conserved, every transfer whole, each slot has one owner |
-| Fault injection         | `test/chaos.ts`                 | dropped requests and replies, duplicates, overload, evictions  |
-| Linearizability checker | `test/linearizability.ts`       | concurrent histories of one key against a register model       |
-| Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
-| Eviction tests          | `test/eviction.test.ts`         | objects dropped from memory mid-work finish from storage alone |
-| Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
-| Models                  | `specs/*.spock`                 | every interleaving of the riskiest protocols, at a small size  |
-| Security rules          | `.semguard/rules/*.dl`          | the security invariants, over the code's syntax                |
+| What                    | Where                             | Checks                                                         |
+| ----------------------- | --------------------------------- | -------------------------------------------------------------- |
+| Invariant checker       | `GET /admin/audit?deep=true`      | money conserved, every transfer whole, each slot has one owner |
+| Fault injection         | `test/support/chaos.ts`           | dropped requests and replies, duplicates, overload, evictions  |
+| Linearizability checker | `test/support/linearizability.ts` | concurrent histories of one key against a register model       |
+| Crash matrices          | coordinator and directory tests   | every durable step of 2PC and of a slot move                   |
+| Eviction tests          | `test/shard/eviction.test.ts`     | objects dropped from memory mid-work finish from storage alone |
+| Load test               | `scripts/load.mjs`                | throughput and latency, then balances, counters and the audit  |
+| Models                  | `specs/*.spock`                   | every interleaving of the riskiest protocols, at a small size  |
+| Security rules          | `.semguard/rules/*.dl`            | the security invariants, over the code's syntax                |
 
 The rules in `.semguard/rules` are checked by
 [semguard](https://github.com/leostera/semguard): each is a small Datalog
@@ -629,60 +629,84 @@ requests failed.
 
 ## Code layout
 
-The request path, in the order a request meets it:
+`src/` holds one folder per component. Each folder imports only the ones
+before it in this order, so there is no cycle between them: `core/`,
+`slots/`, `cluster/`, `ledger/`, `kv/`, `backup/`, `coordinator/`,
+`shard/`, `directory/`, `worker/`, `operator/`, `routes/`. `test/` has a
+folder of the same name for each, plus `e2e/`, `repo/` and `support/`.
+
+The Worker's entry and the request path, in the order a request meets it:
 
 | File                         | Purpose                                                                   |
 | ---------------------------- | ------------------------------------------------------------------------- |
 | `src/index.ts`               | Worker entry: routing, request ids, access log, Cron Trigger              |
-| `src/auth.ts`                | Bearer-token authentication                                               |
-| `src/clients.ts`             | Per-client data tokens: create, check, revoke                             |
-| `src/rate-limit.ts`          | Per-client, per-address and per-caller rate limiting                      |
-| `src/config.ts`              | Runtime configuration in Workers KV                                       |
-| `src/http.ts`                | Responses, error-to-HTTP mapping, bounded bodies                          |
-| `src/scope.ts`               | A token's scope: key prefixes, ledger level, account prefixes             |
-| `src/validation.ts`          | Limits and validators shared by Worker and shard                          |
-| `src/routes-kv.ts`           | Key-value routes                                                          |
-| `src/routes-batch.ts`        | `POST /batch/get`: keys from any slots in one request                     |
-| `src/routes-transactions.ts` | Multi-key read and commit routes                                          |
-| `src/routes-ledger.ts`       | Ledger routes                                                             |
-| `src/routes-admin.ts`        | Operator routes                                                           |
-| `src/routes-backup.ts`       | Backup and restore operator routes                                        |
-| `src/read-cache.ts`          | Cached read path over the Cache API                                       |
-| `src/router.ts`              | Shard map cache, routing and stale-map retry                              |
-| `src/residency.ts`           | The jurisdiction: every Durable Object stub, the recorded check           |
-| `src/retry.ts`               | The one retry policy (backoff, jitter, no overload)                       |
-| `src/partition.ts`           | Key to slot hashing                                                       |
-| `src/shard-map.ts`           | Shard map type, validation and rebalance planning                         |
-| `src/observability.ts`       | Trace context and Analytics Engine metrics                                |
-| `src/log.ts`                 | Structured JSON logs                                                      |
-| `src/errors.ts`              | Error codes, `Result`, `DomainError`                                      |
 | `src/env.d.ts`               | Typed Durable Object bindings and optional secrets for `cf workers types` |
+| `src/worker/rate-limit.ts`   | Per-client, per-address and per-caller rate limiting                      |
+| `src/worker/auth.ts`         | Bearer-token authentication                                               |
+| `src/worker/clients.ts`      | Per-client data tokens: create, check, revoke                             |
+| `src/worker/oidc.ts`         | Workers OIDC tokens as client credentials                                 |
+| `src/worker/http.ts`         | Responses, error-to-HTTP mapping, bounded bodies                          |
+| `src/worker/scope.ts`        | A token's scope: key prefixes, ledger level, account prefixes             |
+| `src/routes/kv.ts`           | Key-value routes                                                          |
+| `src/routes/batch.ts`        | `POST /batch/get`: keys from any slots in one request                     |
+| `src/routes/transactions.ts` | Multi-key read and commit routes                                          |
+| `src/routes/ledger.ts`       | Ledger routes                                                             |
+| `src/routes/admin.ts`        | Operator routes                                                           |
+| `src/routes/backup.ts`       | Backup and restore operator routes                                        |
+
+What the Worker and the Durable Objects share:
+
+| File                        | Purpose                                                         |
+| --------------------------- | --------------------------------------------------------------- |
+| `src/core/errors.ts`        | Error codes, `Result`, `DomainError`                            |
+| `src/core/log.ts`           | Structured JSON logs                                            |
+| `src/core/observability.ts` | Trace context and Analytics Engine metrics                      |
+| `src/core/retry.ts`         | The one retry policy (backoff, jitter, no overload)             |
+| `src/core/validation.ts`    | Limits and validators shared by Worker and shard                |
+| `src/core/config.ts`        | Runtime configuration in Workers KV                             |
+| `src/core/digest.ts`        | SHA-256 fingerprints of requests and values                     |
+| `src/core/migrations.ts`    | Numbered, forward-only schema migrations                        |
+| `src/core/jurisdiction.ts`  | The `JURISDICTION` setting and how it is read                   |
+| `src/core/bucket-owner.ts`  | Which deployment the backup bucket belongs to                   |
+| `src/slots/partition.ts`    | Key to slot hashing                                             |
+| `src/slots/ownership.ts`    | Per-shard slot ownership states                                 |
+| `src/cluster/shard-map.ts`  | Shard map type, validation and rebalance planning               |
+| `src/cluster/residency.ts`  | The jurisdiction: every Durable Object stub, the recorded check |
+| `src/cluster/router.ts`     | Shard map cache, routing and stale-map retry                    |
+| `src/kv/read-cache.ts`      | Cached read path over the Cache API                             |
+| `src/kv/large-values.ts`    | Large values in R2: upload, read, discard                       |
 
 The Durable Objects and what runs inside them:
 
-| File                     | Purpose                                                        |
-| ------------------------ | -------------------------------------------------------------- |
-| `src/shard.ts`           | Shard Durable Object: RPC surface over SQLite                  |
-| `src/kv.ts`              | Versioned key-value store: commits, snapshots, GC              |
-| `src/kv-txn.ts`          | Participant side of multi-slot key-value transactions          |
-| `src/ledger.ts`          | Double-entry ledger logic and audit                            |
-| `src/holds.ts`           | Participant side of transfers: prepare, commit, abort          |
-| `src/large-values.ts`    | Large values in R2: upload, read, discard                      |
-| `src/digest.ts`          | SHA-256 fingerprints of requests and values                    |
-| `src/slots.ts`           | Per-shard slot ownership states                                |
-| `src/slot-data.ts`       | Paged export, import and purge of a slot                       |
-| `src/slot-moves.ts`      | Move ids and change tracking for live slot copies              |
-| `src/changelog.ts`       | Trigger-based change log, replay, digests                      |
-| `src/backup.ts`          | Log shipping, snapshots and restore with R2                    |
-| `src/promotion.ts`       | Putting a restored copy into service: shard side               |
-| `src/migrations.ts`      | Numbered, forward-only schema migrations                       |
-| `src/coordinator.ts`     | Coordinator Durable Object: two-phase commit of transfers      |
-| `src/kv-coordinator.ts`  | Two-phase commit of multi-slot key-value transactions          |
-| `src/directory.ts`       | Directory Durable Object: map authority, slot moves, promotion |
-| `src/orphan-sweep.ts`    | Trashing R2 objects no version references                      |
-| `src/cluster-restore.ts` | Cluster-wide consistent restore and its promotion              |
-| `src/restore-keys.ts`    | Copying single keys back from a restored copy                  |
-| `src/audit.ts`           | Cluster-wide invariant checker                                 |
+| File                              | Purpose                                                        |
+| --------------------------------- | -------------------------------------------------------------- |
+| `src/shard/shard.ts`              | Shard Durable Object: the class bound; alarm, sweeps, export   |
+| `src/shard/base.ts`               | Shard storage, write path and alarm scheduling                 |
+| `src/shard/data-rpcs.ts`          | Shard RPCs: key-value, ledger, two-phase commit parts, audits  |
+| `src/shard/slot-rpcs.ts`          | Shard RPCs: slot ownership and moves                           |
+| `src/shard/backup-rpcs.ts`        | Shard RPCs: backups, restores, restored copies                 |
+| `src/shard/promotion-rpcs.ts`     | Shard RPCs: promotion of a restored copy, large values' heirs  |
+| `src/shard/schema.ts`             | The Shard's schema migrations                                  |
+| `src/shard/slot-data.ts`          | Paged export, import and purge of a slot                       |
+| `src/shard/slot-moves.ts`         | Move ids and change tracking for live slot copies              |
+| `src/shard/promotion.ts`          | Putting a restored copy into service: shard side               |
+| `src/kv/kv.ts`                    | Versioned key-value store: commits, snapshots, GC              |
+| `src/kv/txn.ts`                   | Participant side of multi-slot key-value transactions          |
+| `src/ledger/ledger.ts`            | Double-entry ledger logic and audit                            |
+| `src/ledger/holds.ts`             | Participant side of transfers: prepare, commit, abort          |
+| `src/backup/changelog.ts`         | Trigger-based change log, replay, digests                      |
+| `src/backup/backup.ts`            | Log shipping, snapshots and restore with R2                    |
+| `src/backup/export.ts`            | The opt-in export of the change log to a Pipelines stream      |
+| `src/coordinator/coordinator.ts`  | Coordinator Durable Object: two-phase commit of transfers      |
+| `src/coordinator/kv-commits.ts`   | Two-phase commit of multi-slot key-value transactions          |
+| `src/directory/directory.ts`      | Directory Durable Object: the alarm, the orphan sweep          |
+| `src/directory/store.ts`          | Directory base class: tables, the map, KV publish, shard calls |
+| `src/directory/moves.ts`          | Directory: rebalancing and the slot-move state machine         |
+| `src/directory/promotions.ts`     | Directory: putting restored copies into service                |
+| `src/directory/orphan-sweep.ts`   | Trashing R2 objects no version references                      |
+| `src/operator/cluster-restore.ts` | Cluster-wide consistent restore and its promotion              |
+| `src/operator/restore-keys.ts`    | Copying single keys back from a restored copy                  |
+| `src/operator/audit.ts`           | Cluster-wide invariant checker                                 |
 
 Around the code:
 

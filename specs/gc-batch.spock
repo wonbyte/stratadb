@@ -1,5 +1,5 @@
 // The order garbage collection takes a slot's rows in, a batch at a time
-// (src/kv.ts collectGarbage, GC_BATCH_ROWS).
+// (src/kv/kv.ts collectGarbage, GC_BATCH_ROWS).
 //
 // Every write of a key adds a version and marks the one before it
 // superseded at the write's time; a delete adds a tombstone. Collection

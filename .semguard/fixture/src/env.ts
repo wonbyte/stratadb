@@ -1,7 +1,7 @@
 // Examples for .semguard/rules/env-never-whole.dl: a function named
 // bad... is caught, one named good... is not.
 
-import { log } from "./log";
+import { log } from "./core/log";
 
 interface Ctx {
   env: Record<string, string>;

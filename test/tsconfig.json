@@ -4,7 +4,9 @@
     // `esnext.disposable` types the `using` declarations that keep RPC
     // stubs from leaking in tests.
     "lib": ["es2024", "esnext.disposable"],
-    "types": ["@cloudflare/vitest-plugin/types"]
+    "types": ["@cloudflare/vitest-plugin/types"],
+    // As vitest.config.ts's alias: the client by name, from its source.
+    "paths": { "@wonbyte/stratadb-client": ["../client/src/index.ts"] }
   },
   "include": [".", "../src", "../client/src", "../.cloudflare/types/index.d.ts"]
 }

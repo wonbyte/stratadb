@@ -1,4 +1,4 @@
-% Only src/export.ts writes the export's cursor, or the import ranges it
+% Only src/backup/export.ts writes the export's cursor, or the import ranges it
 % passes over.
 %
 % The `export_state` row holds `exported_lsn`, the cursor below which
@@ -13,7 +13,7 @@
 % into, updates or deletes from `export_state` (`INSERT [OR ...] INTO`,
 % `REPLACE INTO`, `UPDATE [OR ...]`, `DELETE FROM`, `CREATE TABLE`,
 % `ALTER TABLE`, `DROP TABLE` followed by the table's name, in any
-% case), are all in src/export.ts: its migration creates the table, and
+% case), are all in src/backup/export.ts: its migration creates the table, and
 % `setExportActive`, `advanceExport` (and `capExportBacklog` through it)
 % write it. Everyone else calls those. The same holds for
 % `export_imports`, the LSN ranges of slot-move imports that the export
@@ -27,7 +27,7 @@
 % constants, so a write cannot be assembled out of sight of this rule.
 % CONTRIBUTING.md, "Security rules".
 
-owner("src/export.ts").
+owner("src/backup/export.ts").
 
 sql_text(Text, File, Line) :-
   ts:expr(_, _, string, Text, File, Line),

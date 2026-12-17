@@ -1,15 +1,15 @@
 % An error a client sees never carries a caught exception's text.
 %
 % What reaches a client is a code and a reason written for it
-% (`errorResponse`, src/http.ts; a `DomainError`'s reason is safe to show,
-% src/errors.ts). An exception caught from SQLite, R2, KV, a stub or the
+% (`errorResponse`, src/worker/http.ts; a `DomainError`'s reason is safe to show,
+% src/core/errors.ts). An exception caught from SQLite, R2, KV, a stub or the
 % runtime says how the service is built: table and column names, object
 % names, stack frames. So inside a `catch`, no argument of `errorResponse`,
 % `jsonResponse` or `new DomainError(...)` reads the caught value's
 % `.message` or `.stack`, `String(...)` of it, or puts it in a template,
 % unless it is under an `if` that tested `<it> instanceof DomainError`
 % (then the reason is one of ours, passed on). Log the exception
-% (`errorFields`, src/log.ts) and give the client a fixed reason.
+% (`errorFields`, src/core/log.ts) and give the client a fixed reason.
 % (THREAT-MODEL.md, G8) CONTRIBUTING.md, "Security rules".
 
 caught(B) :- ts:binding(B, _, catch, _, File, _), startsWith(File, "src/").

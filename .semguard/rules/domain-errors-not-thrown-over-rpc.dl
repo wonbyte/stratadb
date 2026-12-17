@@ -1,11 +1,13 @@
 % A Durable Object method that answers a Result throws nothing itself.
 %
-% A domain failure crosses Durable Object RPC as a `Result` (src/errors.ts):
+% A domain failure crosses Durable Object RPC as a `Result` (src/core/errors.ts):
 % an exception thrown out of a stub loses its class and code, so the
 % Worker would take "insufficient funds" for an infrastructure failure,
 % retry it and answer 503 or 500 (THREAT-MODEL.md, G4; AGENTS.md, "And in
-% the code"). So a method of the Shard, the Coordinator or the Directory
-% (src/shard.ts, coordinator.ts, directory.ts) declared to return a
+% the code"). So a method of the Shard (any class of its chain in
+% src/shard/: shard.ts, base.ts, *-rpcs.ts), the Coordinator
+% (coordinator.ts) or the Directory (any class of its chain in
+% src/directory/: directory.ts, store.ts, moves.ts, promotions.ts) declared to return a
 % `Result` or a `Promise<Result>` has no `throw` statement of its own: it
 % returns `{ ok: false, error }`, or runs the work in `capture(...)`.
 % Throws in functions it calls or closures it writes are theirs (`capture`
@@ -21,8 +23,8 @@ result_type(T) :-
 
 rpc_method(M) :-
   ts:binding(M, _, method, _, File, _),
-  matchesRegex(File, "^src/(shard|coordinator|directory)\.ts$"),
-  matchesRegex(M, "#(Shard|Coordinator|Directory)\.\w+$"),
+  matchesRegex(File, "^src/(shard/(shard|base|[a-z]+-rpcs)|coordinator/coordinator|directory/(directory|store|moves|promotions))\.ts$"),
+  matchesRegex(M, "#(Shard[A-Za-z]*|Coordinator|Directory[A-Za-z]*)\.\w+$"),
   ts:returns(M, T),
   result_type(T).
 

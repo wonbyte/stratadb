@@ -339,7 +339,7 @@ minutes after it returned (or once the namespaces' Deployments tabs
 in the middle of a two-phase commit usually finishes it on the code that
 started it instead of leaving it to its recovery alarm. The deferral is
 best effort: Cloudflare may still restart an object earlier, which every
-object survives (test/eviction.test.ts).
+object survives (test/shard/eviction.test.ts).
 
 For an urgent fix that must not wait (a correctness or security bug in
 a Durable Object), deploy with every object restarted on the new code
@@ -622,7 +622,7 @@ commits it. A write that dies in between, or ends without knowing whether
 it applied, leaves an object under `blobs/` that no version references; so
 does a promotion, for the values the old shard took in after the copy's
 restore point. Every hour a Cron Trigger has the Directory carry on a pass
-over `blobs/` (src/orphan-sweep.ts): at most ten pages of 1,000 objects, or
+over `blobs/` (src/directory/orphan-sweep.ts): at most ten pages of 1,000 objects, or
 30 seconds, a run, continuing where the last run stopped; a new pass starts
 a day after the last one finished. An object is put in a shard's trash
 only when it was uploaded more than a day ago and no shard of the map
@@ -909,7 +909,7 @@ If the request is cut off, run it again with the same suffix after
 deleting the copies.
 
 Step 1 touches no live shard. It restores each shard, then makes the set
-consistent (`src/cluster-restore.ts`):
+consistent (`src/operator/cluster-restore.ts`):
 
 - A slot that was moving at that time is in two copies, complete in its
   source's and partial in its target's; each copy keeps only the slots it
@@ -1081,23 +1081,23 @@ the README, not the tour.
 
 ## Limits
 
-| Limit                            | Value                  | Where                  |
-| -------------------------------- | ---------------------- | ---------------------- |
-| Key size                         | 512 bytes              | `src/validation.ts`    |
-| Value size, in the shard         | 65,536 bytes           | `src/validation.ts`    |
-| Value size, in R2                | 25 MiB                 | `src/large-values.ts`  |
-| Time-to-live                     | 1 second to 10 years   | `src/routes-kv.ts`     |
-| Keys per batch read              | 100                    | `src/routes-batch.ts`  |
-| Keys per listing page            | 1,000                  | `src/kv.ts`            |
-| Account and transfer id          | 128 characters         | `src/validation.ts`    |
-| One transfer                     | 10^12 minor units      | `src/validation.ts`    |
-| An account balance               | 4 x 10^15 minor units  | `src/validation.ts`    |
-| Keys per transaction             | 64 read, 16 written    | `src/kv.ts`            |
-| Snapshot (old version) retention | 5 minutes              | `src/kv.ts`            |
-| Idempotency key retention        | 24 hours (client keys) | `src/kv.ts`            |
-| Shards                           | 64                     | `src/shard-map.ts`     |
-| Requests per client              | 600 per minute         | `cloudflare.config.ts` |
-| Deep audit                       | 200,000 ledger entries | `src/audit.ts`         |
+| Limit                            | Value                  | Where                      |
+| -------------------------------- | ---------------------- | -------------------------- |
+| Key size                         | 512 bytes              | `src/core/validation.ts`   |
+| Value size, in the shard         | 65,536 bytes           | `src/core/validation.ts`   |
+| Value size, in R2                | 25 MiB                 | `src/kv/large-values.ts`   |
+| Time-to-live                     | 1 second to 10 years   | `src/routes/kv.ts`         |
+| Keys per batch read              | 100                    | `src/routes/batch.ts`      |
+| Keys per listing page            | 1,000                  | `src/kv/kv.ts`             |
+| Account and transfer id          | 128 characters         | `src/core/validation.ts`   |
+| One transfer                     | 10^12 minor units      | `src/core/validation.ts`   |
+| An account balance               | 4 x 10^15 minor units  | `src/core/validation.ts`   |
+| Keys per transaction             | 64 read, 16 written    | `src/kv/kv.ts`             |
+| Snapshot (old version) retention | 5 minutes              | `src/kv/kv.ts`             |
+| Idempotency key retention        | 24 hours (client keys) | `src/kv/kv.ts`             |
+| Shards                           | 64                     | `src/cluster/shard-map.ts` |
+| Requests per client              | 600 per minute         | `cloudflare.config.ts`     |
+| Deep audit                       | 200,000 ledger entries | `src/operator/audit.ts`    |
 
 ## Known gaps
 

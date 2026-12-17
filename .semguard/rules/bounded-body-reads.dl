@@ -1,11 +1,11 @@
-% A request body is read only through src/http.ts, with a limit.
+% A request body is read only through src/worker/http.ts, with a limit.
 %
 % `request.json()`, `.text()`, `.arrayBuffer()`, `.blob()` and
 % `.formData()` buffer a body of any size, so a caller could make the
-% Worker hold as much as it sends. src/http.ts reads bodies instead
+% Worker hold as much as it sends. src/worker/http.ts reads bodies instead
 % (`readBodyBytes`, `readBodyText`, `readJsonObject`): it checks
 % Content-Length, counts the stream as it reads and cancels it past the
-% limit (`payload_too_large`). Outside src/http.ts nothing calls those
+% limit (`payload_too_large`). Outside src/worker/http.ts nothing calls those
 % methods on a request, or names a request's `body` at all (no
 % `body.getReader()`, no stream handed on); and every call of
 % `readBodyBytes` or `readBodyText` passes its limit. A request is a name
@@ -31,7 +31,7 @@ request(E) :-
   ts:operand(M, 0, X),
   request(X).
 
-outside(File) :- ts:file(File), startsWith(File, "src/"), File != "src/http.ts".
+outside(File) :- ts:file(File), startsWith(File, "src/"), File != "src/worker/http.ts".
 
 found(File, Line, Method) :-
   ts:expr(Call, _, call, Method, File, Line),

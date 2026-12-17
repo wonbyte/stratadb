@@ -4,19 +4,19 @@
 % an R2Bucket; this finds one by its type: any call that resolves to
 % R2Bucket#put, #delete or a multipart upload, so a bucket renamed,
 % destructured, returned or passed on is found too. The owners are
-% r2-writers.dl's: src/backup.ts, src/large-values.ts and
-% src/bucket-owner.ts put; only `pruneBackups`, `discardBlob` and
+% r2-writers.dl's: src/backup/backup.ts, src/kv/large-values.ts and
+% src/core/bucket-owner.ts put; only `pruneBackups`, `discardBlob` and
 % `Shard.sweepExpired` delete (so the orphan sweep deletes nothing
 % itself, I16); nothing starts a multipart upload. It reads the project's
 % type facts (`ts:method_target`, from scip-typescript), so it is a rule
 % of its own. CONTRIBUTING.md, "Security rules".
 
-owner("src/backup.ts").
-owner("src/large-values.ts").
-owner("src/bucket-owner.ts").
-deleter("src/backup.ts#pruneBackups").
-deleter("src/large-values.ts#discardBlob").
-deleter("src/shard.ts#Shard.sweepExpired").
+owner("src/backup/backup.ts").
+owner("src/kv/large-values.ts").
+owner("src/core/bucket-owner.ts").
+deleter("src/backup/backup.ts#pruneBackups").
+deleter("src/kv/large-values.ts#discardBlob").
+deleter("src/shard/shard.ts#Shard.sweepExpired").
 
 found(File, Line, Target) :-
   ts:method_target(_, Target, File, Line),

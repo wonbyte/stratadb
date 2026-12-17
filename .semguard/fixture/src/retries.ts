@@ -1,7 +1,7 @@
 // Examples for .semguard/rules/idempotent-retries.dl: a function named
 // bad... is caught, one named good... is not.
 
-import { callOwner } from "./router";
+import { callOwner } from "./cluster/router";
 
 interface Stub {
   getValue(key: string): Promise<string>;

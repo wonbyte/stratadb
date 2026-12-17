@@ -1,10 +1,10 @@
 // Slot moves (resharding): the Directory's move state machine
-// (src/directory.ts startCopy, copyPage, freeze, activate, release,
-// abortMoves and abortMove), the slot states of each shard (src/slots.ts),
-// the shard side of a move (src/shard.ts beginSlotImport ...
+// (src/directory/directory.ts startCopy, copyPage, freeze, activate, release,
+// abortMoves and abortMove), the slot states of each shard (src/slots/ownership.ts),
+// the shard side of a move (src/shard/slot-rpcs.ts beginSlotImport ...
 // abortSlotExport, with the move ids and change tracking of
-// src/slot-moves.ts and the pages of src/slot-data.ts), and the ownership
-// check every data operation runs first (requireOwned in src/slots.ts).
+// src/shard/slot-moves.ts and the pages of src/shard/slot-data.ts), and the ownership
+// check every data operation runs first (requireOwned in src/slots/ownership.ts).
 //
 // One slot, two shards, and up to MOVES moves of the slot, one after
 // another, each from the shard the map names to the other one, each with

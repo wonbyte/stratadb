@@ -1,7 +1,7 @@
-// Large-value objects on retried writes (src/routes-kv.ts putValue, the
-// same in src/restore-keys.ts writeKey; Shard.putValue in src/shard.ts; the
-// object's lifetime in src/large-values.ts and src/kv.ts collectGarbage),
-// and the orphan sweep that runs beside them (src/orphan-sweep.ts).
+// Large-value objects on retried writes (src/routes/kv.ts putValue, the
+// same in src/operator/restore-keys.ts writeKey; Shard.putValue in src/shard/data-rpcs.ts; the
+// object's lifetime in src/kv/large-values.ts and src/kv/kv.ts collectGarbage),
+// and the orphan sweep that runs beside them (src/directory/orphan-sweep.ts).
 //
 // A write of a large value uploads it to R2 under a name of its own, then
 // asks the key's shard to commit a version referencing it, under an

@@ -2,12 +2,12 @@
 %
 % Idempotency records are kept per slot, keyed by the key alone. A client
 % with key prefixes gets keys of its own: `storedIdempotencyKey`
-% (src/scope.ts) turns what it sent into `@<client>:<key>` (or a digest),
+% (src/worker/scope.ts) turns what it sent into `@<client>:<key>` (or a digest),
 % so that no other client can take a key it will use, answer it
 % `idempotency_conflict`, or learn that it used one (THREAT-MODEL.md, I6).
 % A route that handed the header's value to a shard as sent would undo
-% that for every key-scoped client. So in src/routes-kv.ts and
-% src/routes-transactions.ts a name bound to the `Idempotency-Key` header
+% that for every key-scoped client. So in src/routes/kv.ts and
+% src/routes/transactions.ts a name bound to the `Idempotency-Key` header
 % (`IDEMPOTENCY_KEY_HEADER`, or "idempotency-key") goes to
 % `storedIdempotencyKey`, and otherwise only to a validator
 % (`validateClientIdempotencyKey`, `validateId`) or a comparison
@@ -21,8 +21,8 @@
 % (`"idempotency" + "-key"`, a template) could be the header unseen.
 % CONTRIBUTING.md, "Security rules".
 
-scoped_file("src/routes-kv.ts").
-scoped_file("src/routes-transactions.ts").
+scoped_file("src/routes/kv.ts").
+scoped_file("src/routes/transactions.ts").
 
 header_name(H) :- ts:expr(H, _, name, "IDEMPOTENCY_KEY_HEADER", _, _).
 header_name(H) :- ts:expr(H, _, string, N, _, _), matchesRegex(N, "(?i)^idempotency-key$").

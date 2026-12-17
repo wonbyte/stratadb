@@ -5,11 +5,11 @@
 % guessed or collide. Ids and tokens come from `crypto.randomUUID()` and
 % `crypto.getRandomValues()`. `Math.random` is used, as a value or a call,
 % only for backoff jitter, where predictability costs nothing: in
-% src/retry.ts (`DEFAULT_RETRY_POLICY.random`) and in the client
+% src/core/retry.ts (`DEFAULT_RETRY_POLICY.random`) and in the client
 % (client/src/index.ts, its retry backoff). (THREAT-MODEL.md, G7) CONTRIBUTING.md, "Security
 % rules".
 
-jitter("src/retry.ts"). jitter("client/src/index.ts").
+jitter("src/core/retry.ts"). jitter("client/src/index.ts").
 
 found(File, Line, "Math.random") :-
   ts:expr(M, _, member, random, File, Line),

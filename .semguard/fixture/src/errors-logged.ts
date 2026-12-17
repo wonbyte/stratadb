@@ -1,7 +1,7 @@
 // Examples for .semguard/rules/domain-errors-logged-by-code.dl: a
 // function named bad... is caught, one named good... is not.
 
-import { log } from "./log";
+import { log } from "./core/log";
 
 declare class DomainError extends Error {
   readonly code: string;

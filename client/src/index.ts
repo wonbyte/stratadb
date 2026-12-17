@@ -1390,7 +1390,7 @@ function defaultTransferId(request: TransferRequest): string {
 }
 
 /**
- * The slot of a key: the server's `slotOf` (src/partition.ts), which never
+ * The slot of a key: the server's `slotOf` (src/slots/partition.ts), which never
  * changes. FNV-1a over the UTF-8 bytes of the key's hash tag (the text
  * between its first "{" and the next "}", when not empty) or of the key.
  */

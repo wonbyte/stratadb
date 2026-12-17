@@ -1,0 +1,244 @@
+/**
+ * Authentication: bearer tokens supplied as Worker secrets (`.dev.vars`
+ * locally). `API_TOKEN` opens the data routes; `ADMIN_TOKEN` opens the
+ * operator routes below /admin. Each token opens only its own routes.
+ *
+ * This is deliberately the simplest scheme that keeps the API closed.
+ * Every route except /health requires one of the two.
+ *
+ * Rotation without downtime: set the new value as `API_TOKEN_NEXT` (or
+ * `ADMIN_TOKEN_NEXT`), so both are accepted; move every client to it; then
+ * make it `API_TOKEN` and delete the `_NEXT` secret.
+ *
+ * Data routes also accept per-client tokens that an operator creates and
+ * revokes at run time (see clients.ts), and Workers OIDC tokens from a
+ * Worker bound to a client (see oidc.ts). The shared `API_TOKEN` counts as
+ * the client "default".
+ */
+
+import {
+  clientOfToken,
+  DEFAULT_CLIENT,
+  FULL_SCOPE,
+  type ClientScope,
+} from "./clients";
+import { DomainError } from "../core/errors";
+import { log } from "../core/log";
+import { clientOfOidcToken, looksLikeJwt } from "./oidc";
+
+/** Matches `Authorization: Bearer <token>`. The scheme is case-insensitive. */
+const BEARER_PATTERN = /^Bearer +(\S+)$/i;
+
+const encoder = new TextEncoder();
+
+function sha256(text: string): Promise<ArrayBuffer> {
+  return crypto.subtle.digest("SHA-256", encoder.encode(text));
+}
+
+/**
+ * Compares two secrets without leaking, through timing, how many leading
+ * characters match.
+ *
+ * `timingSafeEqual` requires inputs of equal length, and comparing lengths
+ * first would itself leak the token's length. Hashing both sides gives two
+ * 32-byte values whatever the inputs were, so there is nothing to leak.
+ */
+async function secretsMatch(
+  presented: string,
+  expected: string,
+): Promise<boolean> {
+  const [presentedHash, expectedHash] = await Promise.all([
+    sha256(presented),
+    sha256(expected),
+  ]);
+  return crypto.subtle.timingSafeEqual(presentedHash, expectedHash);
+}
+
+/** Which secret a route is protected by. */
+export type TokenScope = "api" | "admin";
+
+/**
+ * The secret each scope requires. Data routes and operator routes use
+ * different tokens, so that a client application, which only ever needs to
+ * read and write data, holds no credential that can rebalance the cluster,
+ * change the runtime configuration or restore shards.
+ */
+function secretFor(
+  env: Cloudflare.Env,
+  scope: TokenScope,
+): {
+  name: "ADMIN_TOKEN" | "API_TOKEN";
+  value: string | undefined;
+  next: string | undefined;
+} {
+  return scope === "admin"
+    ? {
+        name: "ADMIN_TOKEN",
+        value: env.ADMIN_TOKEN,
+        next: env.ADMIN_TOKEN_NEXT,
+      }
+    : { name: "API_TOKEN", value: env.API_TOKEN, next: env.API_TOKEN_NEXT };
+}
+
+/**
+ * Whether the data tokens and the admin tokens are all different. One
+ * value set as both would open the admin routes to every application
+ * holding the data token, so a deployment like that is refused outright.
+ * Remembered per environment object once known: the secrets cannot change
+ * under it. Only the answer is shared, never the promise of one, so no
+ * request waits on a comparison that an ended request started (a promise
+ * left behind by a request that has ended can never settle); until one
+ * finishes, each request compares for itself.
+ */
+const tokensChecked = new WeakMap<object, boolean>();
+
+async function tokensAreDistinct(env: Cloudflare.Env): Promise<boolean> {
+  const known = tokensChecked.get(env);
+  if (known !== undefined) return known;
+  const distinct = await compareTokens(env);
+  tokensChecked.set(env, distinct);
+  return distinct;
+}
+
+async function compareTokens(env: Cloudflare.Env): Promise<boolean> {
+  const [api, operator] = [secretFor(env, "api"), secretFor(env, "admin")];
+  const data = [api.value, api.next].filter(isSet);
+  const admin = [operator.value, operator.next].filter(isSet);
+  const matches = await Promise.all(
+    data.flatMap((one) => admin.map((other) => secretsMatch(one, other))),
+  );
+  return !matches.includes(true);
+}
+
+/**
+ * The tokens in `.dev.vars.example`, public in this repository. They are
+ * for `npm run dev` alone; a deployment set up with them, as the Deploy to
+ * Cloudflare button's form offers them as defaults, would let anyone who
+ * reads the repository in.
+ */
+export const EXAMPLE_TOKENS: readonly string[] = [
+  "local-dev-token",
+  "local-admin-token",
+];
+
+/** Host names a request can carry only on the machine running the Worker. */
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Whether no secret is one of `EXAMPLE_TOKENS`, compared like a presented
+ * token. Remembered per environment object, as in `tokensAreDistinct`.
+ */
+const examplesChecked = new WeakMap<object, boolean>();
+
+async function noneIsExample(
+  secrets: (string | undefined)[],
+): Promise<boolean> {
+  const matches = await Promise.all(
+    secrets
+      .filter(isSet)
+      .flatMap((one) =>
+        EXAMPLE_TOKENS.map((example) => secretsMatch(one, example)),
+      ),
+  );
+  return !matches.includes(true);
+}
+
+function isSet(secret: string | undefined): secret is string {
+  return secret !== undefined && secret !== "";
+}
+
+/**
+ * Rejects the request unless it carries the bearer token of `scope`.
+ *
+ * Fails closed: if that secret is missing from the environment, a data
+ * token and an admin token are equal, or (except on a loopback address,
+ * for `npm run dev`) a token is one of `EXAMPLE_TOKENS`, every request
+ * needing it is refused (503) instead of being let through.
+ *
+ * `beforeLookup` runs before a client token's record is read from KV (not
+ * when it is cached), and may throw to refuse the request instead.
+ *
+ * @returns the client the token belongs to: "admin" for the admin token,
+ *   "default" for `API_TOKEN`, or a client's name.
+ * @throws DomainError `unauthorized` for a missing or wrong token.
+ * @throws DomainError `unavailable` when the Worker has no such secret, or
+ *   a data token equals an admin token.
+ */
+export async function requireBearerToken(
+  request: Request,
+  env: Cloudflare.Env,
+  scope: TokenScope,
+  requestId: string,
+  beforeLookup?: () => Promise<void>,
+): Promise<{ readonly client: string; readonly scope: ClientScope }> {
+  const secret = secretFor(env, scope);
+  const name: "ADMIN_TOKEN" | "API_TOKEN" = secret.name;
+  const { value: expected, next } = secret;
+  if (!expected) {
+    log("error", `${name} secret is not configured`, { requestId });
+    throw new DomainError("unavailable", "authentication is not configured");
+  }
+  if (!(await tokensAreDistinct(env))) {
+    // The values are never logged.
+    log(
+      "error",
+      "a data token and an admin token have the same value; every request is refused until they differ",
+      { requestId },
+    );
+    throw new DomainError("unavailable", "authentication is misconfigured");
+  }
+  // A request to a loopback address, as `npm run dev` serves them, may use
+  // the example tokens. On Cloudflare a request is routed by its host name,
+  // which is then the deployment's own; only a service binding's caller,
+  // trusted as much as the admin token, could send another.
+  const loopback = LOOPBACK_HOSTS.has(new URL(request.url).hostname);
+  let noExample = examplesChecked.get(env);
+  if (!loopback && noExample === undefined) {
+    const [api, admin] = [secretFor(env, "api"), secretFor(env, "admin")];
+    noExample = await noneIsExample([
+      api.value,
+      api.next,
+      admin.value,
+      admin.next,
+    ]);
+    examplesChecked.set(env, noExample);
+  }
+  if (!loopback && !noExample) {
+    log(
+      "error",
+      "a token is a public example value from .dev.vars.example; every request is refused until it is replaced",
+      { requestId },
+    );
+    throw new DomainError("unavailable", "authentication is misconfigured");
+  }
+  const header = request.headers.get("authorization") ?? "";
+  const presented = BEARER_PATTERN.exec(header)?.[1];
+  // All comparisons always run, so timing does not tell which matched. A
+  // token shaped like a JWT is checked as a Workers OIDC token too (data
+  // routes only): no client token has that shape (`sdb_...`, no dots).
+  const [current, upcoming, client] =
+    presented === undefined
+      ? [false, false, null]
+      : await Promise.all([
+          secretsMatch(presented, expected),
+          next ? secretsMatch(presented, next) : Promise.resolve(false),
+          scope === "api"
+            ? looksLikeJwt(presented)
+              ? clientOfOidcToken(env, presented, requestId, beforeLookup)
+              : clientOfToken(env, presented, beforeLookup)
+            : Promise.resolve(null),
+        ]);
+  if (current || upcoming) {
+    return {
+      client: scope === "admin" ? "admin" : DEFAULT_CLIENT,
+      scope: FULL_SCOPE,
+    };
+  }
+  if (client !== null) {
+    return { client: client.name, scope: client.scope };
+  }
+  throw new DomainError(
+    "unauthorized",
+    "a valid bearer token is required in the Authorization header",
+  );
+}

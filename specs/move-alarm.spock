@@ -1,4 +1,4 @@
-// The Directory's alarm working through slot moves (src/directory.ts
+// The Directory's alarm working through slot moves (src/directory/directory.ts
 // alarm, stepMoves, selectNextMove, nextMoveRetry and the per-move
 // backoff, moveBackoffs), when one move can never make progress.
 //

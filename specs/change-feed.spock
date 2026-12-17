@@ -1,10 +1,10 @@
 // The key-value change feed (GET /kv-changes): the shard's page of changes
-// (src/kv.ts readChanges, src/shard.ts kvChanges), the cursor it hands
+// (src/kv/kv.ts readChanges, src/shard/data-rpcs.ts kvChanges), the cursor it hands
 // back, and what moves under it: single-slot commits (commitKeys), the
-// parts of a two-slot transaction (src/kv-txn.ts prepareKvPart,
+// parts of a two-slot transaction (src/kv/txn.ts prepareKvPart,
 // commitKvPart), garbage collection raising a slot's snapshot floor
-// (collectGarbage), and a slot move (src/slot-data.ts pages, the slot
-// states of src/slots.ts and the ownership check, requireOwned).
+// (collectGarbage), and a slot move (src/shard/slot-data.ts pages, the slot
+// states of src/slots/ownership.ts and the ownership check, requireOwned).
 //
 // Two slots on two shards: slot 1 starts on A and may move to B; slot 2
 // lives on B. One reader follows both slots, each with its own cursor (a

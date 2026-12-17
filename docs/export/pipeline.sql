@@ -1,4 +1,4 @@
--- A pipeline for stratadb's export stream (src/export.ts): one stream,
+-- A pipeline for stratadb's export stream (src/backup/export.ts): one stream,
 -- three Iceberg tables, one per kind of record. Replace the names with
 -- yours: `stratadb_export` is the stream, the three `*_sink` names are
 -- sinks created with `npx wrangler basin pipelines sinks create`.

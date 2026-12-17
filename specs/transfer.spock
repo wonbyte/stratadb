@@ -1,6 +1,6 @@
 // Cross-shard transfers: the two-phase commit of the ledger
-// (src/coordinator.ts, the participant side in src/holds.ts, the in-doubt
-// check in src/shard.ts resolveHold).
+// (src/coordinator/coordinator.ts, the participant side in src/ledger/holds.ts, the in-doubt
+// check in src/shard/data-rpcs.ts resolveHold).
 //
 // One transfer id, used by a client for one or more attempts. Every account
 // lives on its own shard. A Coordinator record moves through preparing,
@@ -779,7 +779,7 @@ impl State {
                 // records the leg as lost and finishes (finish in
                 // coordinator.ts). Unreachable otherwise.
                 // With TOMBSTONES, a leg neither held nor applied leaves
-                // its tombstone (commitTransfer in shard.ts).
+                // its tombstone (commitTransfer in data-rpcs.ts).
                 None => if self.rewound {
                     let x = l.account;
                     let none = self.hold[x] == None && self.entry[x] == None;

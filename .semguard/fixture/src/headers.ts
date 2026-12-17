@@ -1,7 +1,7 @@
 // Examples for .semguard/rules/header-reads-by-constant.dl: a function
 // named bad... is caught, one named good... is not.
 
-import { IMPORTED_HEADER } from "./config";
+import { IMPORTED_HEADER } from "./core/config";
 
 const TTL_HEADER = "x-stratadb-ttl";
 const ALIAS = TTL_HEADER;

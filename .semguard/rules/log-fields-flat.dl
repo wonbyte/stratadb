@@ -6,7 +6,7 @@
 % cursor (a key, an account id, an idempotency key or a transfer id),
 % `transactionId: commit.idempotencyKey` a client's idempotency key, and
 % `scope: created.scope` a client's key prefixes (THREAT-MODEL.md, G1).
-% So in src/, the fields of a `log(...)` call (src/log.ts) are an object
+% So in src/, the fields of a `log(...)` call (src/core/log.ts) are an object
 % literal, or `errorFields(...)` (which logs a domain error by its code)
 % or `errorNameFields(...)` (an error's name alone),
 % and in that literal:
@@ -43,7 +43,7 @@
 % argument is spread (`log(...args)`); and `log` is only ever called by
 % its name: taken as a value (aliased, `.call`, `Reflect.apply`, a
 % namespace import's `L.log`) the calls above would not see it. Calls are
-% found by what they name, and src/log.ts's functions are never imported
+% found by what they name, and src/core/log.ts's functions are never imported
 % under another name (`log as emit`), through a re-export or as a
 % namespace.
 % Anything else (an object logged whole or spread, a renamed key, a
@@ -55,7 +55,7 @@ log_call(Call, File, Line) :-
   ts:expr(Call, _, call, _, File, Line),
   startsWith(File, "src/"),
   ts:operand(Call, 0, Callee),
-  ts:names(Callee, "src/log.ts#log").
+  ts:names(Callee, "src/core/log.ts#log").
 
 fields_of(Call, A) :- log_call(Call, _, _), ts:argument(Call, 2, A).
 
@@ -63,7 +63,7 @@ error_fields(X) :-
   ts:expr(X, _, call, _, _, _),
   ts:operand(X, 0, Callee),
   ts:names(Callee, D),
-  matchesRegex(D, "^src/log\.ts#(errorFields|errorNameFields)$").
+  matchesRegex(D, "^src/core/log\.ts#(errorFields|errorNameFields)$").
 
 % The fields are a literal or errorFields(...).
 found(File, Line, "fields not an object literal") :-
@@ -92,10 +92,10 @@ found(File, Line, "arguments spread into log") :-
 
 % `log` taken as a value, not called by its name.
 found(File, Line, "log not called directly") :-
-  ref(_, "src/log.ts#log", "value", File, Line),
+  ref(_, "src/core/log.ts#log", "value", File, Line),
   startsWith(File, "src/").
-% src/log.ts's functions imported under another name (`log as emit`),
-% from anywhere but src/log.ts (a re-export), or as a namespace: every
+% src/core/log.ts's functions imported under another name (`log as emit`),
+% from anywhere but src/core/log.ts (a re-export), or as a namespace: every
 % rule that reads log lines finds them by these names.
 found(File, Line, "log function renamed on import") :-
   ts:import(File, Local, From, Imported, Line),
@@ -106,9 +106,9 @@ found(File, Line, "log function renamed on import") :-
   ts:import(File, Local, From, Imported, Line),
   startsWith(File, "src/"),
   matchesRegex(Local, "^(log|errorFields|errorNameFields|logRef|logRefs)$"),
-  From != "src/log.ts".
-found(File, Line, "src/log.ts imported as a namespace") :-
-  ts:import(File, _, "src/log.ts", "*", Line),
+  From != "src/core/log.ts".
+found(File, Line, "src/core/log.ts imported as a namespace") :-
+  ts:import(File, _, "src/core/log.ts", "*", Line),
   startsWith(File, "src/").
 
 % errorFields(...) of what is not a caught error: a string, a new Error
@@ -186,7 +186,7 @@ literal(V) :-
   ts:expr(V, _, call, _, _, _),
   ts:operand(V, 0, Callee),
   ts:names(Callee, D),
-  matchesRegex(D, "^src/log\.ts#logRefs?$").
+  matchesRegex(D, "^src/core/log\.ts#logRefs?$").
 literal(V) :- ts:expr(V, _, member, N, _, _), matchesRegex(N, "^(length|size)$").
 literal(V) :-
   ts:expr(V, _, binary, Op, _, _),
@@ -294,7 +294,7 @@ sourced(V) :-
   ts:operand(I, 0, C),
   ts:expr(C, _, _, "ctx", _, _).
 % The shard's name (`this.shardName()`), and a client's request id, which
-% clientRequestIdOf (src/http.ts) returns only when it matches its pattern.
+% clientRequestIdOf (src/worker/http.ts) returns only when it matches its pattern.
 sourced(V) :-
   ts:expr(V, _, call, "shardName", _, _),
   ts:operand(V, 0, M),
@@ -303,7 +303,7 @@ sourced(V) :-
 sourced(V) :-
   ts:expr(V, _, call, "clientRequestIdOf", _, _),
   ts:operand(V, 0, C),
-  ts:names(C, "src/http.ts#clientRequestIdOf").
+  ts:names(C, "src/worker/http.ts#clientRequestIdOf").
 % A domain error's code: `failure.code`, `result.error.code`.
 sourced(V) :-
   ts:expr(V, _, member, "code", _, _),

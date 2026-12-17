@@ -1,5 +1,5 @@
 // The orphan sweep's questions to several shards while a slot moves
-// (src/orphan-sweep.ts sweepPage; the move in src/directory.ts).
+// (src/directory/orphan-sweep.ts sweepPage; the move in src/directory/directory.ts).
 //
 // An object old enough for the sweep can gain no new reference (see
 // specs/large-values.spock, the age guard), but its reference can move:

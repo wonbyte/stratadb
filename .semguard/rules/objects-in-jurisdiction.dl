@@ -4,7 +4,7 @@
 % Coordinator must live in that jurisdiction: an object made outside it
 % would hold data outside it, and, since the same name is a different
 % object in each jurisdiction, would be an empty twin of the real one.
-% src/residency.ts takes every stub (`shardStub`, `directoryStub`,
+% src/cluster/residency.ts takes every stub (`shardStub`, `directoryStub`,
 % `coordinatorStub`) from the namespace restricted to the jurisdiction,
 % and fails closed on an invalid setting. So nothing else in src/ takes an
 % id or a stub from a namespace: no `getByName`, `idFromName`,
@@ -14,7 +14,7 @@
 % `DurableObjectNamespace` method by its type, however the namespace is
 % reached. (THREAT-MODEL.md, G10) CONTRIBUTING.md, "Security rules".
 
-helper("src/residency.ts").
+helper("src/cluster/residency.ts").
 
 found(File, Line, Method) :-
   ts:expr(C, _, call, Method, File, Line),

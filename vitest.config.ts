@@ -11,14 +11,14 @@ import { defineConfig } from "vitest/config";
 // environment; setting them here gives the tests fixed values on every
 // machine, including CI, without a secrets file. The bindings below set
 // them again, over a developer's .dev.vars, whose example values the
-// Worker refuses on any address but a loopback one (src/auth.ts).
+// Worker refuses on any address but a loopback one (src/worker/auth.ts).
 const TEST_TOKENS = {
   API_TOKEN: "test-api-token",
   ADMIN_TOKEN: "test-admin-token",
 };
 Object.assign(process.env, TEST_TOKENS);
 
-// cloudflare.config.ts as cf reads it, for test/repo-config.test.ts: the
+// cloudflare.config.ts as cf reads it, for test/repo/repo-config.test.ts: the
 // tests run inside workerd, which cannot load the config themselves.
 const { config: cloudflareConfig } = await loadAndParseConfig(
   new URL("./cloudflare.config.ts", import.meta.url).pathname,
@@ -26,6 +26,18 @@ const { config: cloudflareConfig } = await loadAndParseConfig(
 );
 
 export default defineConfig({
+  // The client's tests import it by its package name, as an app does, but
+  // run its source: the package's `exports` point at a build (dist/) that
+  // a test run would otherwise have to make first. test/tsconfig.json maps
+  // the name the same way for tsc.
+  resolve: {
+    alias: {
+      "@wonbyte/stratadb-client": new URL(
+        "./client/src/index.ts",
+        import.meta.url,
+      ).pathname,
+    },
+  },
   plugins: [
     cloudflareTest({
       config: true,

@@ -1,5 +1,5 @@
 // Garbage collection of a key's versions when values expire
-// (src/kv.ts writeVersion and collectGarbage; slotsWithExpiredKeys and
+// (src/kv/kv.ts writeVersion and collectGarbage; slotsWithExpiredKeys and
 // nextExpirySweep pick when the alarm collects).
 //
 // Every write of a key adds a version and marks the one before it

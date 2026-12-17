@@ -1,4 +1,4 @@
-// The read cache of one key (src/read-cache.ts readThroughCache).
+// The read cache of one key (src/kv/read-cache.ts readThroughCache).
 //
 // The Cache API has no compare-and-set, may store nothing on a put, drops
 // entries when it likes (and after their TTL), and is shared by every

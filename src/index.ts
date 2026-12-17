@@ -6,10 +6,10 @@
  * and all transactional logic live in the Shard Durable Object.
  */
 
-import { NO_SCOPE } from "./clients";
-import { requireBearerToken } from "./auth";
-import { loadConfig, type RuntimeConfig } from "./config";
-import { DomainError } from "./errors";
+import { NO_SCOPE } from "./worker/clients";
+import { requireBearerToken } from "./worker/auth";
+import { loadConfig, type RuntimeConfig } from "./core/config";
+import { DomainError } from "./core/errors";
 import {
   dispatch,
   jsonResponse,
@@ -19,8 +19,8 @@ import {
   requestIdFor,
   toErrorResponse,
   type RequestContext,
-} from "./http";
-import { errorFields, log } from "./log";
+} from "./worker/http";
+import { errorFields, log } from "./core/log";
 import {
   recordRequest,
   routeNameOf,
@@ -28,25 +28,29 @@ import {
   TRACEPARENT_HEADER,
   traceparentOf,
   type Trace,
-} from "./observability";
-import { enforceRateLimit, fromEdge, recentlyThrottled } from "./rate-limit";
-import { jurisdictionOf, type Jurisdiction } from "./jurisdiction";
+} from "./core/observability";
+import {
+  enforceRateLimit,
+  fromEdge,
+  recentlyThrottled,
+} from "./worker/rate-limit";
+import { jurisdictionOf, type Jurisdiction } from "./core/jurisdiction";
 import {
   directoryStub,
   knownResidencyRefusal,
   requireResidency,
-} from "./residency";
-import { warmShardMap } from "./router";
-import { handleAdmin } from "./routes-admin";
-import { handleKv, handleKvChanges, handleKvCollection } from "./routes-kv";
-import { handleBatch } from "./routes-batch";
-import { handleLedger } from "./routes-ledger";
-import { handleTransactions } from "./routes-transactions";
+} from "./cluster/residency";
+import { warmShardMap } from "./cluster/router";
+import { handleAdmin } from "./routes/admin";
+import { handleKv, handleKvChanges, handleKvCollection } from "./routes/kv";
+import { handleBatch } from "./routes/batch";
+import { handleLedger } from "./routes/ledger";
+import { handleTransactions } from "./routes/transactions";
 
 // Durable Object classes must be exported from the Worker's entry module.
-export { Coordinator } from "./coordinator";
-export { Directory } from "./directory";
-export { Shard } from "./shard";
+export { Coordinator } from "./coordinator/coordinator";
+export { Directory } from "./directory/directory";
+export { Shard } from "./shard/shard";
 
 const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";

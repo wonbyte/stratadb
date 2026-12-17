@@ -2,17 +2,17 @@
 %
 % The BACKUPS bucket holds every shard's change log and snapshots (the
 % only copy of history beyond the live shard, THREAT-MODEL.md A4) and the
-% bytes of large values. Objects are put only by src/backup.ts (log
-% segments, snapshot parts, manifests) and src/large-values.ts
+% bytes of large values. Objects are put only by src/backup/backup.ts (log
+% segments, snapshot parts, manifests) and src/kv/large-values.ts
 % (`uploadBlob`, under a fresh random id), and the one object that names
-% the bucket's deployment by src/bucket-owner.ts (`claimBucket`, under a
+% the bucket's deployment by src/core/bucket-owner.ts (`claimBucket`, under a
 % fixed name, only if absent), and deleted only by three
-% functions: `pruneBackups` (src/backup.ts, history past retention),
-% `discardBlob` (src/large-values.ts, an upload no version kept) and
-% `Shard.sweepExpired` (src/shard.ts, a large value's object once its
+% functions: `pruneBackups` (src/backup/backup.ts, history past retention),
+% `discardBlob` (src/kv/large-values.ts, an upload no version kept) and
+% `Shard.sweepExpired` (src/shard/shard.ts, a large value's object once its
 % trash grace period is over and no heir of a promotion still uses it).
 % Everyone else goes through those functions. So the orphan sweep
-% (src/orphan-sweep.ts) deletes nothing itself, it only puts objects in a
+% (src/directory/orphan-sweep.ts) deletes nothing itself, it only puts objects in a
 % shard's trash (I16), and no route writes an object under a name a
 % request chose. The bucket is seen as a member named BACKUPS, or a name
 % whose declared type is R2Bucket. A write method taken off a bucket
@@ -21,12 +21,12 @@
 % see, is held to the same owners (found in review).
 % CONTRIBUTING.md, "Security rules".
 
-owner(put, "src/backup.ts").
-owner(put, "src/large-values.ts").
-owner(put, "src/bucket-owner.ts").
-deleter("src/backup.ts#pruneBackups").
-deleter("src/large-values.ts#discardBlob").
-deleter("src/shard.ts#Shard.sweepExpired").
+owner(put, "src/backup/backup.ts").
+owner(put, "src/kv/large-values.ts").
+owner(put, "src/core/bucket-owner.ts").
+deleter("src/backup/backup.ts#pruneBackups").
+deleter("src/kv/large-values.ts#discardBlob").
+deleter("src/shard/shard.ts#Shard.sweepExpired").
 
 r2_method(M) :- ts:expr(_, _, call, M, _, _), matchesRegex(M, "^(put|delete|createMultipartUpload|resumeMultipartUpload)$").
 

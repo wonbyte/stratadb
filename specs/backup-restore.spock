@@ -1,4 +1,4 @@
-// One shard's backups in R2 and a restore from them (src/backup.ts:
+// One shard's backups in R2 and a restore from them (src/backup/backup.ts:
 // shipLog, writeSnapshot, pruneBackups, chooseSnapshot,
 // restoreFromBackup).
 //

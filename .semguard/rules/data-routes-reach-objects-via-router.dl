@@ -1,23 +1,23 @@
 % Data routes reach the Durable Objects only through their helpers.
 %
 % A data route's shard call goes through `callOwner` / `callSharedOwner`
-% (src/router.ts), which route by the shard map and retry only the
+% (src/cluster/router.ts), which route by the shard map and retry only the
 % idempotent RPCs (idempotent-retries), and a transfer's coordinator is
-% `coordinatorFor` (src/coordinator.ts), named by the transfer id. The
+% `coordinatorFor` (src/coordinator/coordinator.ts), named by the transfer id. The
 % rules that hold a scope check before any shard call (scoped-data-routes,
 % ledger-account-scope, transfer-id-scoped) know those helpers as the ways
 % in. A stub taken in the route itself (`ctx.env.SHARD.getByName(...)`,
 % `env.COORDINATOR.getByName("pool#1").run(...)`) would bypass the map,
 % the retry list and the coordinator's naming, and be one more way in for
 % those rules to know (THREAT-MODEL.md, I5, I7, I21). So the data
-% routes (every src/routes-*.ts but routes-admin.ts and routes-backup.ts,
+% routes (every src/routes/*.ts but routes/admin.ts and routes/backup.ts,
 % the /admin ones) never name the SHARD, COORDINATOR or DIRECTORY
 % namespace: as a member (`env.SHARD`, `env["SHARD"]`) or a destructured
-% or local name. Every stub comes from src/residency.ts (`shardStub`,
+% or local name. Every stub comes from src/cluster/residency.ts (`shardStub`,
 % `directoryStub`, `coordinatorStub`; objects-in-jurisdiction), and those
 % are called only in the modules that own the objects or run operator
 % flows: router, coordinator, directory, shard, the scheduled sweep in
-% index, and the /admin modules (routes-admin, routes-backup, audit,
+% index, and the /admin modules (routes/admin, routes/backup, audit,
 % cluster-restore, restore-keys); a new one is added here, where a
 % reviewer sees it. A data route destructures nothing out
 % of `env`. And nothing in src/ reads `env` (or a name declared `Env`, or
@@ -27,8 +27,8 @@
 
 data_route(File) :-
   ts:file(File),
-  startsWith(File, "src/routes-"),
-  notMatchesRegex(File, "^src/routes-(admin|backup)\.ts$").
+  startsWith(File, "src/routes/"),
+  notMatchesRegex(File, "^src/routes/(admin|backup)\.ts$").
 
 found(File, Line, N) :-
   ts:expr(_, _, Kind, N, File, Line),
@@ -42,7 +42,7 @@ found(File, Line, N) :-
 
 stub_maker(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/(router|coordinator|directory|shard|index|routes-admin|routes-backup|audit|cluster-restore|restore-keys|residency)\.ts$").
+  matchesRegex(File, "^src/(cluster/router|coordinator/coordinator|directory/store|shard/(shard|data-rpcs|backup-rpcs|promotion-rpcs)|index|routes/admin|routes/backup|operator/audit|operator/cluster-restore|operator/restore-keys|cluster/residency)\.ts$").
 found(File, Line, Helper) :-
   ts:expr(_, _, call, Helper, File, Line),
   startsWith(File, "src/"),

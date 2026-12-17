@@ -13,7 +13,7 @@
 % or a template whose every substitution is SQL text: a string literal, an
 % UPPER_CASE constant (`HOLD_COLUMNS`), a `const` set to SQL text (`where`,
 % `columns`), a conditional or `??` / `||` of SQL text, `placeholders(n)`
-% (src/changelog.ts's, of a number literal, a `.length` or a name declared
+% (src/backup/changelog.ts's, of a number literal, a `.length` or a name declared
 % `number`), or a table spec's `.name`, `.columns` or `.primaryKey` (a
 % `const` named `spec`, which by convention holds one of the module's
 % table specs: `LOGGED_TABLES`, `specOf`, `trackedSpec`, never a
@@ -113,12 +113,12 @@ bad(X) :-
 bad(X) :-
   ts:expr(X, _, call, Method, _, _),
   notMatchesRegex(Method, "^(placeholders|slice|map|join)$").
-% `placeholders(n)` is src/changelog.ts's (question marks only), of a
+% `placeholders(n)` is src/backup/changelog.ts's (question marks only), of a
 % count: a number literal, a `.length`, or a name declared `number`.
 placeholders_call(X) :-
   ts:expr(X, _, call, placeholders, _, _),
   ts:operand(X, 0, F),
-  ts:names(F, "src/changelog.ts#placeholders").
+  ts:names(F, "src/backup/changelog.ts#placeholders").
 count(A) :- ts:expr(A, _, number, _, _, _).
 count(A) :- ts:expr(A, _, member, length, _, _).
 count(A) :-

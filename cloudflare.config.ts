@@ -14,7 +14,7 @@ import * as entrypoint from "./src/index" with { type: "cf-worker" };
 // namespaces are named here, not derived from the Worker's name: a second
 // deployment in the same account that changes only NAME shares them.
 // Give each deployment its own: the first deployment to write to a bucket
-// claims it under its DEPLOYMENT (src/bucket-owner.ts, which is NAME), and
+// claims it under its DEPLOYMENT (src/core/bucket-owner.ts, which is NAME), and
 // one with another DEPLOYMENT is refused every backup and large value until
 // it has a bucket of its own.
 //
@@ -32,7 +32,7 @@ import * as entrypoint from "./src/index" with { type: "cf-worker" };
 // Object bindings, which name the Worker that exports their classes. A
 // binding left naming another Worker would bind that Worker's objects and
 // read and write its data: change the name here only.
-// test/repo-config.test.ts and `npm run setup` check the three bindings.
+// test/repo/repo-config.test.ts and `npm run setup` check the three bindings.
 const NAME = "stratadb";
 
 export default defineConfig({
@@ -55,7 +55,7 @@ export default defineConfig({
     // reason: their spans record URLs. Real-time Issues are off too: an
     // issue keeps the context of the invocation that raised it. Query
     // strings (prefixes, cursors) are redacted from whatever URL is still
-    // recorded. test/repo-config.test.ts fails if any of these is turned
+    // recorded. test/repo/repo-config.test.ts fails if any of these is turned
     // back on.
     observability: {
       enabled: true,
@@ -72,7 +72,7 @@ export default defineConfig({
       },
     },
     // Cron Trigger: the orphan sweep of large-value objects in R2 runs for a
-    // bounded time every hour (src/orphan-sweep.ts; `scheduled` in
+    // bounded time every hour (src/directory/orphan-sweep.ts; `scheduled` in
     // src/index.ts). A pass over every object is due once a day; the hourly
     // runs carry it on from where the last one stopped.
     triggers: [triggers.scheduled({ schedule: "23 * * * *" })],
@@ -85,7 +85,7 @@ export default defineConfig({
       // JURISDICTION: data residency (docs/deploying.md, "Data residency").
       // Empty: none, Cloudflare places the Durable Objects anywhere. Set to
       // "eu", "us" or "fedramp" to create every Shard, Directory and
-      // Coordinator in that jurisdiction (src/residency.ts), and give the
+      // Coordinator in that jurisdiction (src/cluster/residency.ts), and give the
       // bucket the same one: `bindings.r2({ name: "...", jurisdiction:
       // "eu" })`. Choose it before the first deploy: a deployment that
       // holds data refuses every request once its jurisdiction changes,
@@ -104,7 +104,7 @@ export default defineConfig({
       METRICS: bindings.analyticsEngineDataset({ name: "stratadb_requests" }),
       // EXPORT (optional, off unless added): every committed key-value
       // version and ledger change, sent to a Basin Pipelines stream of your
-      // own, which writes it to Iceberg tables in your R2 (src/export.ts;
+      // own, which writes it to Iceberg tables in your R2 (src/backup/export.ts;
       // docs/deploying.md, "Export to Basin"). Create the stream first, then
       // uncomment this and put in its id:
       // EXPORT: bindings.pipeline({ streamId: "<STREAM_ID>" }),
@@ -142,7 +142,7 @@ export default defineConfig({
       // RATE_LIMITER: requests from the internet, per client for an
       // authenticated request (the client its token names, "default" for
       // API_TOKEN) and per client address for one that failed
-      // authentication (src/rate-limit.ts). The limit is set here and
+      // authentication (src/worker/rate-limit.ts). The limit is set here and
       // changes with a deploy. A namespace must be unique in the account,
       // or two Workers share one counter.
       RATE_LIMITER: bindings.rateLimit({

@@ -2,7 +2,7 @@
 // named bad... is caught, one named good... is not.
 
 declare const sql: { exec(query: string, ...values: unknown[]): unknown };
-import { placeholders } from "./changelog";
+import { placeholders } from "./backup/changelog";
 
 const COLUMNS = "key, value";
 const spec = { name: "kv", columns: ["key", "value"], primaryKey: ["key"] };

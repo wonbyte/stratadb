@@ -1,6 +1,6 @@
 % Every error code is known to the rules, and the client names each one.
 %
-% A domain error crosses the API as its code (src/errors.ts, `ERROR_CODES`;
+% A domain error crosses the API as its code (src/core/errors.ts, `ERROR_CODES`;
 % docs/api.md, "Errors"), and applications branch on it through the
 % client's `StrataErrorCode` (client/src/index.ts), which decides, with
 % `outcomeUnknown`, whether a write may be retried with a new key: a code
@@ -9,7 +9,7 @@
 % `ERROR_CODES` is on the list, every code on the list is in
 % `ERROR_CODES`, and every code on the list is a member of the client's
 % `StrataErrorCode` union. A new code is added here, in `ERROR_CODES`, in
-% `STATUS_BY_CODE` (src/http.ts, which the compiler checks), in the
+% `STATUS_BY_CODE` (src/worker/http.ts, which the compiler checks), in the
 % docs/api.md "Errors" section and in `StrataErrorCode` (the tests check the
 % docs). semguard reads one file at a time, so the list here is what ties
 % the server's codes to the client's. CONTRIBUTING.md, "Security rules".
@@ -52,7 +52,7 @@ code("internal", "\"internal\"").
 
 % The strings of the `ERROR_CODES` array.
 error_code(C, File, Line) :-
-  ts:binding_init("src/errors.ts#ERROR_CODES", A),
+  ts:binding_init("src/core/errors.ts#ERROR_CODES", A),
   ts:operand(A, 0, Arr),
   ts:expr_node(Arr, P),
   ts:parent(Id, P),
@@ -63,7 +63,7 @@ listed(C) :- code(C, _).
 
 found(File, Line, C) :- error_code(C, File, Line), !listed(C).
 found(File, Line, C) :-
-  ts:binding("src/errors.ts#ERROR_CODES", _, _, _, File, Line),
+  ts:binding("src/core/errors.ts#ERROR_CODES", _, _, _, File, Line),
   code(C, _),
   !in_errors(C).
 

@@ -2,7 +2,7 @@
 %
 % What the export stream's `send` throws may quote what it was sent: a
 % record, so a key, a value, an account id (THREAT-MODEL.md, A7, and
-% G1). `errorFields` (src/log.ts) logs an error's message and stack;
+% G1). `errorFields` (src/core/log.ts) logs an error's message and stack;
 % `errorNameFields` logs its name only. So in the `catch` of a `try`
 % whose block calls the export (`exportChanges` or `exportBatch`, as a
 % function or a method), `errorFields` is never called, and the caught

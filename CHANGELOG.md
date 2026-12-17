@@ -10,6 +10,24 @@ changes.
 
 ### Unreleased
 
+- The source and the tests are grouped by component instead of flat:
+  `src/` has `core/`, `slots/`, `cluster/`, `ledger/`, `kv/`, `backup/`,
+  `coordinator/`, `shard/`, `directory/`, `worker/`, `operator/` and
+  `routes/` (`routes-kv.ts` is now `routes/kv.ts`, `slots.ts`
+  `slots/ownership.ts`, `kv-txn.ts` `kv/txn.ts`, `kv-coordinator.ts`
+  `coordinator/kv-commits.ts`), with no import cycle between folders;
+  `test/` mirrors it, with its helpers in `test/support/`. The Worker's
+  entry stays `src/index.ts`. No behaviour changed; the semguard rules,
+  their fixture and baseline follow the new paths.
+- The Shard's code is split by area into a chain of classes, one file each
+  in `src/shard/` (`base.ts`, `data-rpcs.ts`, `slot-rpcs.ts`,
+  `backup-rpcs.ts`, `promotion-rpcs.ts`, ending in `Shard` in `shard.ts`),
+  and its migrations moved to `schema.ts`; the Directory's likewise, in
+  `src/directory/` (`store.ts`, `moves.ts`, `promotions.ts`, ending in
+  `Directory` in `directory.ts`). Their RPC surfaces are unchanged: the
+  same methods, served from the same classes. With the client tests now
+  importing `@wonbyte/stratadb-client` by name, semguard reports no
+  warning outside its baseline.
 - semguard's warnings are down from 222 to 6. Casts became checks: a
   change log row that is not an array of column values is now an error, not
   a value taken on trust. A cluster restore's read-only gathers (slot lists,
