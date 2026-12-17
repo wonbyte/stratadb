@@ -24,7 +24,8 @@ export function goodStorage(ctx: { storage: { sql: object } }) {
 // Examples for storage-deleteAll-sanctioned.dl, domain-errors-not-thrown-
 // over-rpc.dl, clock-orders-nothing.dl and r2-writers.dl (deletes):
 // a method named bad... is caught, one named good... (or the one
-// sanctioned method) is not.
+// sanctioned method) is not. The sanctioned deleteAll is in
+// backup-rpcs.ts, as in src/shard/.
 type Result<T> = { ok: true; value: T } | { ok: false; error: object };
 declare function capture<T>(fn: () => T): Result<T>;
 declare function apply(): number;
@@ -35,10 +36,6 @@ export class Shard {
     private readonly env: { BACKUPS: R2Bucket; EXPORT?: ExportSink },
   ) {}
 
-  async discardCopy(): Promise<Result<void>> {
-    await this.ctx.storage.deleteAll();
-    return { ok: true, value: undefined };
-  }
   async badWipe(): Promise<Result<void>> {
     await this.ctx.storage.deleteAll();
     return { ok: true, value: undefined };

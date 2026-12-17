@@ -680,7 +680,13 @@ The Durable Objects and what runs inside them:
 
 | File                              | Purpose                                                        |
 | --------------------------------- | -------------------------------------------------------------- |
-| `src/shard/shard.ts`              | Shard Durable Object: RPC surface over SQLite                  |
+| `src/shard/shard.ts`              | Shard Durable Object: the class bound; alarm, sweeps, export   |
+| `src/shard/base.ts`               | Shard storage, write path and alarm scheduling                 |
+| `src/shard/data-rpcs.ts`          | Shard RPCs: key-value, ledger, two-phase commit parts, audits  |
+| `src/shard/slot-rpcs.ts`          | Shard RPCs: slot ownership and moves                           |
+| `src/shard/backup-rpcs.ts`        | Shard RPCs: backups, restores, restored copies                 |
+| `src/shard/promotion-rpcs.ts`     | Shard RPCs: promotion of a restored copy, large values' heirs  |
+| `src/shard/schema.ts`             | The Shard's schema migrations                                  |
 | `src/shard/slot-data.ts`          | Paged export, import and purge of a slot                       |
 | `src/shard/slot-moves.ts`         | Move ids and change tracking for live slot copies              |
 | `src/shard/promotion.ts`          | Putting a restored copy into service: shard side               |

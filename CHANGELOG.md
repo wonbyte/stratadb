@@ -19,6 +19,11 @@ changes.
   `test/` mirrors it, with its helpers in `test/support/`. The Worker's
   entry stays `src/index.ts`. No behaviour changed; the semguard rules,
   their fixture and baseline follow the new paths.
+- The Shard's code is split by area into a chain of classes, one file each
+  in `src/shard/` (`base.ts`, `data-rpcs.ts`, `slot-rpcs.ts`,
+  `backup-rpcs.ts`, `promotion-rpcs.ts`, ending in `Shard` in `shard.ts`),
+  and its migrations moved to `schema.ts`. Its RPC surface is unchanged:
+  the same methods, served from the same class.
 - semguard's warnings are down from 222 to 6. Casts became checks: a
   change log row that is not an array of column values is now an error, not
   a value taken on trust. A cluster restore's read-only gathers (slot lists,

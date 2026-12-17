@@ -11,7 +11,8 @@ import { env, exports } from "cloudflare:workers";
 import { expect, vi } from "vitest";
 import { unwrap, type Result } from "../../src/core/errors";
 import { SLOT_COUNT, slotOf } from "../../src/slots/partition";
-import type { PutOutcome, Shard } from "../../src/shard/shard";
+import type { PutOutcome } from "../../src/shard/data-rpcs";
+import type { Shard } from "../../src/shard/shard";
 import {
   FIRST_DELTA_CURSOR,
   FIRST_SLOT_CURSOR,

@@ -1,5 +1,5 @@
 // The key-value change feed (GET /kv-changes): the shard's page of changes
-// (src/kv/kv.ts readChanges, src/shard/shard.ts kvChanges), the cursor it hands
+// (src/kv/kv.ts readChanges, src/shard/data-rpcs.ts kvChanges), the cursor it hands
 // back, and what moves under it: single-slot commits (commitKeys), the
 // parts of a two-slot transaction (src/kv/txn.ts prepareKvPart,
 // commitKvPart), garbage collection raising a slot's snapshot floor

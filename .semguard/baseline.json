@@ -267,15 +267,15 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/shard/shard.ts#Shard.getValue~f0~e11",
-        "T": "src/shard/shard.ts#Shard.getValue~f0~t0"
+        "E": "src/shard/data-rpcs.ts#ShardData.getValue~f0~e11",
+        "T": "src/shard/data-rpcs.ts#ShardData.getValue~f0~t0"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/shard/shard.ts#Shard.readLatest~f0~e11",
-        "T": "src/shard/shard.ts#Shard.readLatest~f0~t0"
+        "E": "src/shard/data-rpcs.ts#ShardData.readLatest~f0~e11",
+        "T": "src/shard/data-rpcs.ts#ShardData.readLatest~f0~t0"
       }
     },
     {
