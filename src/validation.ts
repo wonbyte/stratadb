@@ -15,6 +15,9 @@ import { DomainError } from "./errors";
 /** Longest allowed key-value key, in UTF-8 bytes. */
 export const MAX_KEY_BYTES = 512;
 
+/** Most keys one batch read may name (POST /batch/get, Shard.batchGet). */
+export const MAX_BATCH_KEYS = 100;
+
 /**
  * Largest allowed key-value value, in UTF-8 bytes. Far below the 8 MB
  * SQLite row limit of a Durable Object on purpose: small rows keep a shard

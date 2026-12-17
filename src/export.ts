@@ -55,7 +55,7 @@ import {
   type ChangeRecord,
   type ColumnValue,
 } from "./changelog";
-import { parseJurisdiction } from "./residency";
+import { parseJurisdiction } from "./jurisdiction";
 
 /** What the export needs of a pipeline binding (`cloudflare:pipelines`). */
 export interface ExportSink {

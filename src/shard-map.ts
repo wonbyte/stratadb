@@ -26,6 +26,9 @@ export interface SlotMove {
   readonly to: string;
 }
 
+/** The name of the one Directory instance (directory.ts). */
+export const DIRECTORY_NAME = "directory";
+
 /** The KV key under which the Directory publishes the map. */
 export const SHARD_MAP_KV_KEY = "shard-map";
 

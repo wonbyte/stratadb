@@ -2,6 +2,8 @@
 // and worker-holds-no-storage.dl: a function named bad... is caught, one
 // named good... is not.
 
+import { exportBatch, type ExportSink } from "./export";
+import { errorFields, errorNameFields, log } from "./log";
 import { handleKv } from "./routes-kv";
 
 declare const env: {
@@ -30,7 +32,7 @@ declare function apply(): number;
 export class Shard {
   constructor(
     private readonly ctx: { storage: { deleteAll(): Promise<void> } },
-    private readonly env: { BACKUPS: R2Bucket },
+    private readonly env: { BACKUPS: R2Bucket; EXPORT?: ExportSink },
   ) {}
 
   async discardCopy(): Promise<Result<void>> {
@@ -96,4 +98,57 @@ export class Shard {
   nextAttempt(previous: number): number {
     return Math.max(previous + 1, Date.now());
   }
+
+  // Examples for export-sink-confined.dl and export-errors-logged-by-
+  // name.dl: the binding is read in exportBinding, exportBatch is called
+  // from exportChanges, and a failed export is logged by its name.
+  exportBinding(): ExportSink | null {
+    return this.env.EXPORT ?? null;
+  }
+  badExportBinding(): ExportSink | null {
+    return this.env.EXPORT ?? null;
+  }
+  async exportChanges(sink: ExportSink): Promise<void> {
+    try {
+      await exportBatch(sink, ["record"]);
+    } catch (error) {
+      if (apply() < 0) {
+        log("warn", "export failed", errorNameFields(error));
+      }
+      throw error;
+    }
+  }
+  async badExportPath(sink: ExportSink): Promise<void> {
+    await exportBatch(sink, ["record"]);
+  }
+  async goodExportLogged(sink: ExportSink): Promise<void> {
+    try {
+      await this.exportChanges(sink);
+    } catch (error) {
+      log("error", "export failed", { ...errorNameFields(error) });
+    }
+  }
+  async badExportLogged(sink: ExportSink): Promise<void> {
+    try {
+      await this.exportChanges(sink);
+    } catch (error) {
+      log("error", "export failed", { ...errorFields(error) });
+    }
+  }
+  async badExportHandedOn(sink: ExportSink): Promise<void> {
+    try {
+      await exportBatch(sink, []);
+    } catch (failure) {
+      log("error", "export failed", describe(failure));
+    }
+  }
+  async goodOtherCatch(): Promise<void> {
+    try {
+      await this.sweepExpired([]);
+    } catch (error) {
+      log("error", "sweep failed", errorFields(error));
+    }
+  }
 }
+
+declare function describe(error: unknown): object;

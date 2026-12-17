@@ -24,9 +24,10 @@ packs = ["typescript", "structure"]
 dir = ".semguard/rules"
 # Rules whose violations are reported but don't fail `semguard check`, rules
 # that fail it, and rules that aren't run. A pack's rule is `<pack>/<rule>`.
-# The Durable Objects' modules import each other (the router names the
-# Directory, the Directory types its Shard stubs, the Shard calls its
-# Coordinator, which routes): a structural matter, not a security one.
+# Module cycles are reported, not denied: a structural matter, not a
+# security one. None is left in src/: residency.ts and router.ts name the
+# Durable Object classes through the env's types (env.d.ts), not by
+# importing their modules, and shared constants live in leaf modules.
 warn = ["structure/no-module-cycles"]
 deny = []
 off = []

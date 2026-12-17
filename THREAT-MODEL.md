@@ -53,7 +53,11 @@ and the docs site do not ship in the Worker.
   them. Whoever can read that stream's tables reads A1 and A2. It is the operator's choice, made in
   `cloudflare.config.ts`, off by default; no request can turn it on or choose where records go. The log lines
   and metrics of the export carry LSNs and counts only (G1), and a failed send is logged by the error's
-  name alone (its message could quote a record).
+  name alone (its message could quote a record); checked by semguard `export-errors-logged-by-name`. The
+  binding is read only in `Shard.exportBinding`, its `send` is called only in `exportBatch`, which only
+  `Shard.exportChanges` calls, and no route or Worker file names `EXPORT` (checked by semguard
+  `export-sink-confined`); only `src/export.ts` writes the export's cursor, `export_state` (checked by
+  semguard `export-cursor-writers`).
 
 ## Wanted
 
@@ -476,7 +480,8 @@ and the docs site do not ship in the Worker.
   them, which could reach `fetch` by a name built at run time). The export's pipeline binding (A7) is not
   an outbound request in this sense: like R2 or Analytics Engine, it is a binding the operator configures
   to a stream in their own account, its destination is fixed by `cloudflare.config.ts`, and nothing a request
-  sends can name another; `send` is the only call made on it (`src/export.ts`), from the shard's alarm.
+  sends can name another; `send` is the only call made on it (`src/export.ts`), from the shard's alarm
+  (checked by semguard `export-sink-confined`).
 - G4 Domain failures cross Durable Object RPC as a `Result`, never thrown, so the Worker never takes one
   for an infrastructure failure to retry. Enforced: `src/errors.ts` (`capture`, `unwrap`), the Shard,
   Coordinator and Directory methods; checked by semguard `domain-errors-not-thrown-over-rpc` (a method

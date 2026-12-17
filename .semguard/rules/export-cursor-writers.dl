@@ -1,0 +1,38 @@
+% Only src/export.ts writes the export's cursor.
+%
+% The `export_state` row holds `exported_lsn`, the cursor below which
+% every change record has been sent to the export stream, and `active`,
+% while which the change log keeps what the stream has not taken
+% (changelog.ts `truncateLog`). A write elsewhere could move the cursor
+% past records never sent (data silently missing from the stream), or
+% back over records already sent, or turn the export off behind the
+% shard's back so that the log drops what the stream still needs
+% (THREAT-MODEL.md, A7). So the statements that write the table, a
+% string or template in src/ whose SQL creates, alters, drops, inserts
+% into, updates or deletes from `export_state` (`INSERT [OR ...] INTO`,
+% `REPLACE INTO`, `UPDATE [OR ...]`, `DELETE FROM`, `CREATE TABLE`,
+% `ALTER TABLE`, `DROP TABLE` followed by the table's name, in any
+% case), are all in src/export.ts: its migration creates the table, and
+% `setExportActive`, `advanceExport` (and `capExportBacklog` through it)
+% write it. Everyone else calls those. Reading the table is not writing
+% it: changelog.ts's `DELETE FROM changelog ... FROM export_state` reads
+% the cursor, and is not found, since the table written is named right
+% after the verb. sql-text-from-constants keeps SQL text to literals and
+% constants, so a write cannot be assembled out of sight of this rule.
+% CONTRIBUTING.md, "Security rules".
+
+owner("src/export.ts").
+
+sql_text(Text, File, Line) :-
+  ts:expr(_, _, string, Text, File, Line),
+  startsWith(File, "src/").
+sql_text(Text, File, Line) :-
+  ts:expr(_, _, template, Text, File, Line),
+  startsWith(File, "src/").
+
+found(File, Line, "export_state") :-
+  sql_text(Text, File, Line),
+  matchesRegex(Text, "(?i)\b(INSERT(\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(\s+OR\s+\w+)?|DELETE\s+FROM|CREATE\s+TABLE(\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE|DROP\s+TABLE(\s+IF\s+EXISTS)?)\s+[\"`\[]?export_state\b"),
+  !owner(File).
+
+found(File, Line, What)

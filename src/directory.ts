@@ -115,8 +115,7 @@ import {
   type SlotCursor,
 } from "./slot-data";
 
-/** The name of the one Directory instance. */
-export const DIRECTORY_NAME = "directory";
+// The name of the one Directory instance, DIRECTORY_NAME, is in shard-map.ts.
 
 /** The stages of one slot move. See the module comment. */
 export type MoveState =

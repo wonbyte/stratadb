@@ -2,7 +2,7 @@
  * Data residency: the jurisdiction the Durable Objects live in.
  *
  * A deployment may set the `JURISDICTION` var (cloudflare.config.ts) to one of
- * {@link JURISDICTIONS}; empty or absent means none, Cloudflare's default
+ * `JURISDICTIONS` (jurisdiction.ts); empty or absent means none, Cloudflare's default
  * placement. Every Shard, Directory and Coordinator stub is taken here,
  * from the namespace restricted to that jurisdiction, so that no object of
  * the deployment is ever created outside it (semguard
@@ -19,7 +19,7 @@
  * the new, empty objects: such an object holds its alarm instead
  * ({@link holdIfStranded}), knowing its own jurisdiction from its id.
  *
- * An invalid `JURISDICTION` fails closed: {@link jurisdictionOf} throws
+ * An invalid `JURISDICTION` fails closed: `jurisdictionOf` (jurisdiction.ts) throws
  * `misconfigured`, so every request but /health is refused, /health
  * answers 503, and no stub is ever taken in some other place.
  *
@@ -28,55 +28,30 @@
  * is set (routes-kv.ts).
  */
 
-import type { Coordinator } from "./coordinator";
-import { DIRECTORY_NAME, type Directory } from "./directory";
 import { DomainError } from "./errors";
+import {
+  JURISDICTIONS,
+  jurisdictionOf,
+  type Jurisdiction,
+} from "./jurisdiction";
 import { errorNameFields, log } from "./log";
-import type { Shard } from "./shard";
-import { SHARD_MAP_KV_KEY } from "./shard-map";
+import { DIRECTORY_NAME, SHARD_MAP_KV_KEY } from "./shard-map";
 
 /**
- * The jurisdictions a deployment may choose: those Durable Objects
- * document (docs: Durable Objects, "Data location"). The Workers types
- * also name `fedramp-high`, which the documentation does not list for
- * Durable Objects, so it is not offered.
+ * A stub of the objects in a namespace of the Worker's env. The classes
+ * are named through the env's types (env.d.ts), not imported, so that
+ * this module imports none of the objects' modules, which all import it.
  */
-export const JURISDICTIONS = [
-  "eu",
-  "us",
-  "fedramp",
-] as const satisfies readonly DurableObjectJurisdiction[];
-
-/** A jurisdiction a deployment may choose. */
-export type Jurisdiction = (typeof JURISDICTIONS)[number];
+type StubOf<K extends "SHARD" | "DIRECTORY" | "COORDINATOR"> =
+  Cloudflare.Env[K] extends DurableObjectNamespace<infer T>
+    ? DurableObjectStub<T>
+    : never;
 
 /**
- * Interprets the `JURISDICTION` var: null for none (absent or empty).
- * @throws DomainError `misconfigured` for any other value. The value is
- *   not quoted: the reason is sent to clients.
+ * A Shard's stub, for modules that call shards but must not import
+ * shard.ts (router.ts: the Shard imports the router).
  */
-export function parseJurisdiction(raw: unknown): Jurisdiction | null {
-  if (raw === undefined || raw === null || raw === "") {
-    return null;
-  }
-  for (const jurisdiction of JURISDICTIONS) {
-    if (raw === jurisdiction) {
-      return jurisdiction;
-    }
-  }
-  throw new DomainError(
-    "misconfigured",
-    `the JURISDICTION setting is invalid: it must be empty or one of ${JURISDICTIONS.join(", ")}`,
-  );
-}
-
-/**
- * The deployment's jurisdiction, or null for none.
- * @throws DomainError `misconfigured` when `JURISDICTION` is invalid.
- */
-export function jurisdictionOf(env: Cloudflare.Env): Jurisdiction | null {
-  return parseJurisdiction(env.JURISDICTION);
-}
+export type ShardStub = StubOf<"SHARD">;
 
 /** The namespace restricted to the deployment's jurisdiction, if any. */
 function scoped<T extends Rpc.DurableObjectBranded | undefined>(
@@ -90,17 +65,12 @@ function scoped<T extends Rpc.DurableObjectBranded | undefined>(
 }
 
 /** A stub for the shard named `name`, in the deployment's jurisdiction. */
-export function shardStub(
-  env: Cloudflare.Env,
-  name: string,
-): DurableObjectStub<Shard> {
+export function shardStub(env: Cloudflare.Env, name: string): ShardStub {
   return scoped(env, env.SHARD).getByName(name);
 }
 
 /** A stub for the Directory, in the deployment's jurisdiction. */
-export function directoryStub(
-  env: Cloudflare.Env,
-): DurableObjectStub<Directory> {
+export function directoryStub(env: Cloudflare.Env): StubOf<"DIRECTORY"> {
   return scoped(env, env.DIRECTORY).getByName(DIRECTORY_NAME);
 }
 
@@ -112,7 +82,7 @@ export function directoryStub(
 export function coordinatorStub(
   env: Cloudflare.Env,
   name: string,
-): DurableObjectStub<Coordinator> {
+): StubOf<"COORDINATOR"> {
   return scoped(env, env.COORDINATOR).getByName(name);
 }
 

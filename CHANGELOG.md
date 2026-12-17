@@ -38,6 +38,19 @@ changes.
   - `npm run setup` refuses to go on while `API_TOKEN` or `ADMIN_TOKEN`
     is set in the shell, because `cf deploy --secrets-file` lets the
     environment override the file.
+- Checks: three semguard rules for the export. `export-sink-confined`:
+  only `Shard.exportBinding` reads the `EXPORT` binding, only
+  `exportBatch` calls its `send`, and only `Shard.exportChanges` calls
+  `exportBatch`. `export-errors-logged-by-name`: a failed export is
+  logged with `errorNameFields`, never `errorFields`.
+  `export-cursor-writers`: only `src/export.ts` writes `export_state`. A
+  test checks that a promoted copy's export starts at its current LSN.
+  No module cycles are left in `src/`: the `JURISDICTION` parsing moved
+  to a leaf `src/jurisdiction.ts`, `DIRECTORY_NAME` to `src/shard-map.ts`,
+  `MAX_BATCH_KEYS` to `src/validation.ts`, and `src/residency.ts` and
+  `src/router.ts` type stubs through the env instead of importing the
+  objects' modules (no change in behaviour). The semguard baseline drops
+  the entries that no longer match anything.
 - Export to Basin (opt-in): with a pipeline binding named `EXPORT`
   (commented out in `cloudflare.config.ts`), every shard streams its committed
   key-value versions, account balances and ledger entries to a Basin
