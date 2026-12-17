@@ -59,6 +59,12 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
   protected blobRetryAt = 0;
   /** The same for the export stream (see EXPORT_RETRY_MIN_MS, shard.ts). */
   protected exportRetryAt = 0;
+  /**
+   * Whether the last export run stopped at its budget with records left
+   * (shard.ts exportChanges): the alarm then comes back at once. In
+   * memory: an eviction only waits the shipping delay once.
+   */
+  protected exportBehind = false;
 
   /**
    * Change-feed reads waiting for a write (`kvChanges`). In memory only:
@@ -171,7 +177,12 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
         : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
       ...(readExportState(this.sql).active && hasExportPending(this.sql)
-        ? [Math.max(this.exportRetryAt, now + LOG_SHIP_DELAY_MS)]
+        ? [
+            Math.max(
+              this.exportRetryAt,
+              this.exportBehind ? now : now + LOG_SHIP_DELAY_MS,
+            ),
+          ]
         : []),
       ...[
         nextExpirySweep(this.sql),

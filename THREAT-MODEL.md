@@ -64,7 +64,8 @@ and the docs site do not ship in the Worker.
   the cursor advances only past records sent, logged as skipped or imported by a slot move (exported
   by the shard that committed them); the stream misses only a range logged as skipped, an import, or
   what R2 had before the export was turned on; imports never count towards the backlog that makes the
-  export skip a range.
+  export skip a range, and a range is skipped only while the stream's sends fail; what a cluster
+  restore's settling changed on a copy is exported once it is promoted.
 
 ## Wanted
 
@@ -384,7 +385,16 @@ and the docs site do not ship in the Worker.
     `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `reopenPromotion`, `promoteCopy`,
     `src/directory/promotions.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
     `specs/promotion.spock`; checked by
-    semguard `clock-orders-nothing` (no version from `Date.now()`).
+    semguard `clock-orders-nothing` (no version from `Date.now()`). A copy is promoted only while the state it
+    holds is younger than the retention window, counted from when its source replaced it
+    (`restoredReplacedAt`, recorded at the restore): a live shard deletes a large value's R2 object
+    `BLOB_GRACE_MS` after replacing it without asking the inert copy, so an older copy could serve keys whose
+    bytes are gone. The Directory refuses to plan such a promotion, and a copy refuses to take over a day
+    later, a day before the first deletion (`src/shard/promotion.ts` `staleCopyRefusal`, `Shard.promoteCopy`,
+    `checkCopies`); a copy restored by code from before the time was recorded is refused. With the export
+    on (A7), the source marks the history the promotion discarded on its stream (a `superseded` record
+    per slot, or for every slot in a cluster promotion, at an LSN above all of it), so a consumer that drops
+    it rebuilds the promoted state.
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config, the
   optional export stream (A7).
 

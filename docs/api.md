@@ -515,7 +515,14 @@ rebuilt shard is a copy, outside the shard map: compare its digest with the
 original (`.../backup?digest=true`) and decide what to do with it.
 `promote` hands the copy every slot of the shard it was restored from;
 whatever that shard took in after the restore point is dropped (see the
-runbook first).
+runbook first). A restore's answer includes `replacedAt`: when the source
+replaced the restored state (its first change after the restore point, in
+milliseconds), or null when R2 had none yet. A finished copy's `backup`
+status shows `restoredReplacedAt` (that time, or the time of the restore
+when it was null): promotion is refused with 409 `promotion_refused` once
+it is 30 days old or more, since the R2 objects of large values the copy
+may refer to are then about to be deleted, and for a copy restored by a
+version from before the field (null).
 
 Things to know:
 

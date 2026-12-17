@@ -7,6 +7,7 @@ import { SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS } from "../backup/backup";
 import {
   CHANGELOG_MIGRATION_STATEMENTS,
   CHANGELOG_TXN_MIGRATION_STATEMENTS,
+  RESTORE_REPLACED_AT_MIGRATION_STATEMENTS,
   RESTORE_STATE_MIGRATION_STATEMENTS,
   HOLDS_COLUMNS_AT_MIGRATION_6,
   KV_COMMITS_COLUMNS_AT_MIGRATION_10,
@@ -18,6 +19,7 @@ import {
 } from "../backup/changelog";
 import {
   EXPORT_IMPORTS_MIGRATION_STATEMENTS,
+  EXPORT_MARKERS_MIGRATION_STATEMENTS,
   EXPORT_MIGRATION_STATEMENTS,
 } from "../backup/export";
 import {
@@ -248,5 +250,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 27,
     name: "slot-move imports the export passes over",
     statements: EXPORT_IMPORTS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 28,
+    name: "when a restored copy's state was replaced on its source",
+    statements: RESTORE_REPLACED_AT_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 29,
+    name: "promotion markers waiting for the export",
+    statements: EXPORT_MARKERS_MIGRATION_STATEMENTS,
   },
 ];

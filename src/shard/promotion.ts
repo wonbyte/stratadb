@@ -38,6 +38,7 @@
  * history.
  */
 
+import { BACKUP_RETENTION_MS } from "../backup/backup";
 import { DomainError } from "../core/errors";
 import { readSlotMeta, writeSlotMeta } from "../kv/kv";
 import { endTracking } from "./slot-moves";
@@ -332,6 +333,54 @@ export function matchesPlan(
       plan.restoredFrom === state.restoredFrom) &&
     (plan.restoredLsn === undefined || plan.restoredLsn === state.restoredLsn)
   );
+}
+
+/** A day, in milliseconds. */
+const DAY_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * How long after its source replaced the state it holds a restored copy
+ * may still be planned for promotion: BACKUP_RETENTION_MS, the bound a
+ * restore itself checks (backup.ts `restoreFromBackup`).
+ *
+ * Why there is a bound at all. A large value's R2 object is deleted
+ * BLOB_GRACE_MS (32 days, src/kv/kv.ts) after the version that referred
+ * to it was replaced. Live shards ask only the map's shards and the heirs
+ * of a promotion whether a value is still in use (shard.ts
+ * `sweepExpired`); an inert copy is neither, so a value only it still
+ * refers to is deleted on schedule while it waits. Promoted later, it
+ * would serve 500s ("a large value's bytes are missing") for those keys.
+ */
+export const COPY_PROMOTABLE_MS = BACKUP_RETENTION_MS;
+/**
+ * ...and how long a copy may still take over once a promotion was
+ * planned in time: a day more, so that a promotion planned just inside
+ * the bound can finish, and still a day before the first object it may
+ * need can be deleted (BLOB_GRACE_MS).
+ */
+export const COPY_TAKEOVER_MS = COPY_PROMOTABLE_MS + DAY_MS;
+
+/**
+ * Why a finished restored copy may not be promoted because of its age, or
+ * null when it may: refused once its source replaced the state it holds
+ * `bound` or more ago (see COPY_PROMOTABLE_MS), and refused for a copy
+ * restored by code from before that time was recorded (whose age is not
+ * known), or one whose status lacks it (a shard on older code).
+ */
+export function staleCopyRefusal(
+  copy: string,
+  state: { readonly restoredReplacedAt?: number | null },
+  now: number,
+  bound: number,
+): string | null {
+  const replacedAt = state.restoredReplacedAt ?? null;
+  if (replacedAt === null) {
+    return `${copy} was restored by an earlier version of stratadb, which did not record how old its state is; restore it again to promote it`;
+  }
+  if (replacedAt <= now - bound) {
+    return `the state ${copy} was restored to was replaced on its source more than ${Math.floor(bound / DAY_MS)} days ago, so large values it refers to may be gone from R2; restore it again from a later point`;
+  }
+  return null;
 }
 
 /**

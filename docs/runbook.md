@@ -687,9 +687,13 @@ doubling up to 10 minutes. Meanwhile it keeps the records the stream has
 not taken, even once R2 has them: past 10,000 such records (not counting
 a slot move's imports, which it passes over without sending) it logs
 `export backlog: change records are not reaching the stream` on every run,
-and past 200,000 it gives them up (`export backlog too large: change
-records skipped`, with `fromLsn` and `toLsn`), so that a broken stream
-cannot fill the shard. The records of a skipped range are in the backup's
+and while its sends keep failing, past 200,000 records or 256 MiB it
+gives them up (`export backlog too large: change records skipped`, with
+`fromLsn` and `toLsn`), so that a broken stream cannot fill the shard. A
+stream that takes every send is never skipped for: each alarm run exports
+up to twice what it ships to R2, and comes back at once while records
+remain, so a healthy stream's backlog shrinks on its own however busy
+the shard. The records of a skipped range are in the backup's
 log segments in R2 (`shards/<shard>/log/`, named by LSN range): to fill
 the gap, read them and send the `kv_versions`, `accounts` and `entries`
 records to the stream yourself. `export found change records missing from
@@ -820,6 +824,23 @@ What to know before promoting:
   in-doubt check nor by a late copy of its prepare and commit (the commit
   leaves a tombstone on the shard, kept for a week, that refuses the
   prepare). Sending the transfer again, as above, applies it.
+- **Promote promptly after restoring.** A copy waiting to be promoted is
+  not a live shard, so its source does not keep large values for it: the
+  R2 object of a large value is deleted 32 days after the version that
+  referred to it was replaced. So promotion is refused (409
+  `promotion_refused`, "replaced on its source more than 30 days ago")
+  once the state the copy holds was replaced on its source 30 days ago or
+  more; the restore itself is refused past the same bound. The time
+  counts from the source's first change after the restore point, not from
+  the restore: a copy restored to a point 25 days back has 5 days left.
+  `GET /admin/shards/<copy>/backup` shows it as `restoredReplacedAt`
+  (milliseconds). A copy refused for this, or one restored by a version of
+  stratadb from before it recorded the time (`restoredReplacedAt: null`,
+  "restore it again"), is discarded and restored again
+  (`DELETE /admin/shards/<copy>/restore`, then restore), to a later point
+  if the first is too old. A promotion that started in time may still
+  finish for a day past the bound; after that it is abandoned (the source
+  serves its slots again).
 - Promotion is refused while slots are being moved, and a rebalance is
   refused while a promotion runs. It is also refused when a slot the
   source owns now moved onto it after the restore point: the copy has no

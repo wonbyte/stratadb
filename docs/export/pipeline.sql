@@ -1,13 +1,23 @@
 -- A pipeline for stratadb's export stream (src/backup/export.ts): one stream,
--- three Iceberg tables, one per kind of record. Replace the names with
--- yours: `stratadb_export` is the stream, the three `*_sink` names are
+-- four Iceberg tables, one per kind of record. Replace the names with
+-- yours: `stratadb_export` is the stream, the four `*_sink` names are
 -- sinks created with `npx wrangler basin pipelines sinks create`.
 --
--- Records arrive at least once: keep the duplicates out when you query,
--- by the natural keys below alone (GROUP BY them, or a MERGE on them).
---   kv_versions: (key, seq)
---   accounts:    (account_id, version)
---   entries:     (account_id, version)
+-- Records arrive at least once. Two steps when you query:
+--
+-- 1. Drop the history a promotion discarded (docs/deploying.md, "Export
+--    to Basin"): a `superseded` row in the promotions table says that its
+--    shard's records of `slot` (of every slot when `slot` is null) with
+--    `restored_lsn < lsn <= ` the marker's `lsn` were replaced by the
+--    copy's history. A row of a data table is dropped when such a marker
+--    matches its `shard`, `slot` and `lsn`.
+-- 2. Keep the duplicates out by the natural keys below alone (GROUP BY
+--    them, or a MERGE on them):
+--      kv_versions: (key, seq)
+--      accounts:    (account_id, version)
+--      entries:     (account_id, version)
+--      promotions:  (tbl, promotion, shard, slot)
+--
 -- `(shard, lsn)` names one change on one shard. `committed_at` (the
 -- record's `at`) is when that shard logged the change: a redelivery
 -- carries the same one, but a copy of the same row from another change
@@ -57,3 +67,17 @@ SELECT
   balance_after
 FROM stratadb_export
 WHERE tbl = 'entries';
+
+INSERT INTO stratadb_promotions_sink
+SELECT
+  shard,
+  lsn,
+  to_timestamp_millis(at) AS committed_at,
+  tbl,
+  promotion,
+  source,
+  copy,
+  restored_lsn,
+  slot
+FROM stratadb_export
+WHERE tbl IN ('superseded', 'promoted');

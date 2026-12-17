@@ -283,8 +283,11 @@ kept for it, and it costs nothing.
    (`npx wrangler basin pipelines streams create stratadb_export --schema-file docs/export/stream-schema.json`),
    create an Iceberg sink per table you want, and a pipeline from
    [docs/export/pipeline.sql](export/pipeline.sql), which routes key-value
-   versions, account balances and ledger entries to a table each. Use a
-   stream of its own for each deployment.
+   versions, account balances, ledger entries and promotion markers to a
+   table each. Use a stream of its own for each deployment. (A stream
+   created from the schema before 2026-12-17 lacks the markers' fields
+   `promotion`, `source`, `copy` and `restored_lsn`: create a new stream
+   from the current schema, or the markers reach the tables without them.)
 2. Add the binding to `env` in `cloudflare.config.ts` (it has the line,
    commented out) with the stream's id, and deploy:
 
@@ -310,15 +313,39 @@ kept for it, and it costs nothing.
    budget a little over the bytes written. Check
    [Pipelines pricing](https://developers.cloudflare.com/basin-pipelines/platform/pricing/)
    for the current figures.
-4. Query. Records arrive at least once, so drop duplicates by each
+4. Query. First drop the history a promotion discarded. Promoting a
+   restored copy (runbook, "Putting a restored copy into service") throws
+   away what its source committed after the restore point, but the stream
+   has those records already, and the copy's new history reuses their
+   natural keys (ledger versions carry on from the restore point). So when
+   the source gives up a slot to the copy, its stream gets a `superseded`
+   record: the source's records of that `slot` (every slot when `slot` is
+   null: a cluster promotion) with an LSN above `restored_lsn` and at or
+   below the marker's own `lsn` are discarded history. Drop those (the
+   examples below do it in `live_*` views); a stream with no promotion in
+   it has nothing to drop.
+
+   ```sql
+   CREATE VIEW stratadb.live_entries AS
+   SELECT e.* FROM stratadb.entries e
+   WHERE NOT EXISTS (
+     SELECT 1 FROM stratadb.promotions m
+     WHERE m.tbl = 'superseded' AND m.shard = e.shard
+       AND (m.slot IS NULL OR m.slot = e.slot)
+       AND e.lsn > m.restored_lsn AND e.lsn <= m.lsn);
+   -- the same for kv_versions and accounts
+   ```
+
+   Then, since records arrive at least once, drop duplicates by each
    table's natural key alone: `(key, seq)` for a key-value version,
    `(account_id, version)` for an account or an entry. Not by `shard`,
    `lsn` or `committed_at` (the record's `at`): a copy of the same row can
    carry other ones (an older version of stratadb exported a version again
    when it was superseded, and a moved slot again from its new shard).
    The examples name the tables `kv_versions`, `accounts` and `entries` in
-   a namespace `stratadb`; use the names your sinks write to. A key's
-   history, timed by the version's own `written_at`:
+   a namespace `stratadb`, and leave the first step out; use the names
+   your sinks write to, and the `live_*` views. A key's history, timed by
+   the version's own `written_at`:
 
    ```sql
    SELECT DISTINCT key, seq, op, value, written_at
@@ -359,11 +386,12 @@ What a record holds, every field of which is in the stream schema:
 | `v`                                                                                       | all       | The schema version, 1. A breaking change gets a new number.                                          |
 | `shard`, `lsn`                                                                            | all       | The shard that logged the change and its log sequence number: one change.                            |
 | `at`                                                                                      | all       | When the shard logged the change (its transaction committed), in ms since the epoch. Orders nothing. |
-| `tbl`                                                                                     | all       | `kv_versions`, `accounts` or `entries`.                                                              |
+| `tbl`                                                                                     | all       | `kv_versions`, `accounts` or `entries`; `superseded` or `promoted` for a promotion's marker.         |
 | `op`                                                                                      | all       | `put`, or `del` for a key-value delete (a version without a value).                                  |
 | `key`, `seq`, `slot`, `value`, `written_at`, `expires_at`, `blob`                         | key-value | A key's version: `seq` orders a key's versions; `value` is null for a delete and for a large value.  |
 | `account_id`, `slot`, `kind`, `balance`, `version`                                        | accounts  | An account's balance after its `version`-th entry (0: created).                                      |
 | `account_id`, `version`, `slot`, `transfer_id`, `counterparty`, `amount`, `balance_after` | entries   | One ledger entry; `amount` is signed, in minor units.                                                |
+| `promotion`, `source`, `copy`, `restored_lsn`, `slot`                                     | markers   | A promotion: the copy restored from `source` at `restored_lsn` took over `slot` (null: every slot).  |
 
 Not exported: internal state (slot ownership, idempotency records, locks
 and parts of transactions in progress, holds of transfers not yet
@@ -379,6 +407,15 @@ move made while the export was off there, or by a server from before
 bucket you chose: whoever can read them reads keys, values and ledger
 entries (THREAT-MODEL.md, A7).
 
+A promoted copy exports what a cluster restore's settling changed on it
+(holds and transaction parts committed at the cut) before its own
+commits: its source never exported those as committed.
+
+Each alarm run exports up to twice what it ships to R2 and, with records
+left, runs again at once, so a stream that takes every send keeps up with
+the busiest shard. Only while sends keep failing does a shard give up the
+records the stream has not taken (past 200,000 records or 256 MiB that R2
+already has), so that a broken stream cannot fill its storage.
 `GET /admin/shards/<name>/backup` reports `exportActive`, `exportedLsn`
 and `exportPendingRecords` for a shard; the runbook's "Backup and restore"
 says what to do when the export falls behind.

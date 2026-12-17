@@ -172,9 +172,15 @@ export abstract class ShardBackup extends ShardSlots {
 
   /**
    * Ships every pending change record to R2 now, instead of waiting for
-   * the alarm. For operators before maintenance, and for tests.
+   * the alarm. For operators before maintenance, and for tests. Ships
+   * nothing from a restored copy: it is inert, and what its log holds
+   * (a cluster restore's settling, kept for the export) is covered by the
+   * snapshot it takes when promoted.
    */
   async flushLog(): Promise<BackupStatus> {
+    if (readBackupState(this.sql).restoredFrom !== null) {
+      return this.backupStatus();
+    }
     const targetLsn = currentLsn(this.sql);
     const bucket = await this.ownedBucket();
     await this.withShippingLock(async () => {
@@ -349,7 +355,8 @@ export abstract class ShardBackup extends ShardSlots {
         this.sql.exec("DELETE FROM changelog");
         this.sql.exec(
           `UPDATE backup_state
-           SET restored_from = ?, restored_lsn = NULL, restore_done = 0`,
+           SET restored_from = ?, restored_lsn = NULL, restore_done = 0,
+               restored_replaced_at = NULL`,
           sourceShard,
         );
       });
@@ -365,14 +372,11 @@ export abstract class ShardBackup extends ShardSlots {
           }),
         target,
       );
-      this.sql.exec(
-        "UPDATE backup_state SET restored_lsn = ?, restore_done = 1",
-        report.restoredLsn,
-      );
+      this.recordRestored(report);
       log("info", "shard restored from backup", {
         shard: this.shardName(),
         sourceShard,
-        // semguard: -log-fields-flat -- a RestoreReport: LSNs and row counts
+        // semguard: -log-fields-flat -- a RestoreReport: LSNs, row counts and a time
         ...report,
       });
       return { ok: true, value: report };
@@ -501,10 +505,7 @@ export abstract class ShardBackup extends ShardSlots {
         { lsn },
         state.restoredLsn,
       );
-      this.sql.exec(
-        "UPDATE backup_state SET restored_lsn = ?, restore_done = 1",
-        report.restoredLsn,
-      );
+      this.recordRestored(report);
       const fromLsn: number = state.restoredLsn;
       const toLsn: number = report.restoredLsn;
       const sourceShard: string = source;
@@ -527,6 +528,23 @@ export abstract class ShardBackup extends ShardSlots {
     } finally {
       this.restoring = false;
     }
+  }
+
+  /**
+   * Marks a restore finished at `report.restoredLsn`, with when the source
+   * replaced that state (see BackupState.restoredReplacedAt): the time R2
+   * gives, or, when R2 had no change after it yet, now. A change the
+   * source made before now but had not shipped yet is at most a shipping
+   * delay older; the bounds a promotion checks leave days for that
+   * (staleCopyRefusal, src/shard/promotion.ts).
+   */
+  private recordRestored(report: RestoreReport): void {
+    this.sql.exec(
+      `UPDATE backup_state
+       SET restored_lsn = ?, restore_done = 1, restored_replaced_at = ?`,
+      report.restoredLsn,
+      report.replacedAt ?? Date.now(),
+    );
   }
 
   /** Fingerprints this shard's data, to compare a rebuilt copy with it. */
@@ -582,15 +600,19 @@ export abstract class ShardBackup extends ShardSlots {
   settleRestoredHolds(
     decisions: readonly { leg: TransferLeg; commit: boolean }[],
   ): Result<void> {
-    return this.onRestoredCopy(() => {
-      for (const { leg, commit } of decisions) {
-        if (commit) {
-          commitLeg(this.sql, leg);
-        } else {
-          abortLeg(this.sql, leg, null);
+    return this.onRestoredCopy(
+      () => {
+        for (const { leg, commit } of decisions) {
+          if (commit) {
+            commitLeg(this.sql, leg);
+          } else {
+            abortLeg(this.sql, leg, null);
+          }
         }
-      }
-    }, true);
+      },
+      true,
+      true,
+    );
   }
 
   /** Copy: every multi-slot transaction part it restored as prepared. */
@@ -685,22 +707,37 @@ export abstract class ShardBackup extends ShardSlots {
   settleRestoredKvParts(
     decisions: readonly { part: KvPartRef; commit: boolean }[],
   ): Result<void> {
-    return this.onRestoredCopy(() => {
-      for (const { part, commit } of decisions) {
-        if (commit) {
-          commitKvPart(this.sql, part, Date.now());
-        } else {
-          abortKvPart(this.sql, part, null);
+    return this.onRestoredCopy(
+      () => {
+        for (const { part, commit } of decisions) {
+          if (commit) {
+            commitKvPart(this.sql, part, Date.now());
+          } else {
+            abortKvPart(this.sql, part, null);
+          }
         }
-      }
-    }, true);
+      },
+      true,
+      true,
+    );
   }
 
   /**
    * Runs `apply` in one transaction on a finished restored copy, keeping
-   * the copy's change log empty like the restore itself does.
+   * what it logs out of the copy's change log like the restore itself
+   * does; with `keepLog`, what it logs stays there instead, for the
+   * export: a cluster restore's settling commits holds and transaction
+   * parts the copies' sources may never have exported as committed (or
+   * exported after the restore point, which the promotion discards), so
+   * a promoted copy exports these changes first (promotion-rpcs.ts
+   * promoteCopy). Nothing else adds to a copy's log, and nothing ships
+   * it: the snapshot taken at promotion covers them.
    */
-  private onRestoredCopy<T>(apply: () => T, changes = false): Result<T> {
+  private onRestoredCopy<T>(
+    apply: () => T,
+    changes = false,
+    keepLog = false,
+  ): Result<T> {
     const state = readBackupState(this.sql);
     if (
       state.restoredFrom === null ||
@@ -717,8 +754,11 @@ export abstract class ShardBackup extends ShardSlots {
     }
     return capture(() =>
       this.ctx.storage.transactionSync(() => {
+        const before = currentLsn(this.sql);
         const value = apply();
-        this.sql.exec("DELETE FROM changelog");
+        if (!keepLog) {
+          this.sql.exec("DELETE FROM changelog WHERE lsn > ?", before);
+        }
         if (changes) {
           this.sql.exec("UPDATE backup_state SET restore_done = 2");
         }
