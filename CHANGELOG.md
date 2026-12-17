@@ -10,6 +10,20 @@ changes.
 
 ### Unreleased
 
+- Fixes from a third review:
+  - A shard whose large-value trash is due no longer wakes about once a
+    second while slots move (or while a check keeps failing), each time
+    asking the Directory for its status: it waits 15 seconds, doubling
+    up to 10 minutes, before trying the trash again.
+  - OIDC: a subject binding records its client's `createdAt`, and
+    `PUT /admin/oidc` refuses a binding to a client that does not exist.
+    Deleting a client now revokes its Worker for good: a client created
+    again under the name is not bound by the old binding.
+  - semguard `scoped-data-routes` also counts a call on the `BACKUPS`
+    bucket itself, `discardBlob` and `ownedBucket` as reaching R2.
+  - The runbook and API reference say that unpinned-key warnings are
+    logged at most once a minute per isolate.
+
 - Fixes from a review:
   - The expiry alarm no longer fires about once a second during a slot
     move: the next sweep is worked out from owned slots only, as the sweep

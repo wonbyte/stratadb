@@ -349,7 +349,8 @@ To set one up:
    ```
 
 3. Add `{"subject":"worker:<WORKER_ID>","client":"<name>"}` to
-   `subjects` in `oidc.json`, review it, and store it:
+   `subjects` in `oidc.json`, review it, and store it (the client must
+   exist; stratadb records its `createdAt` in the binding):
 
    ```sh
    curl -s -X PUT -H "$AUTH" -H 'content-type: application/json' \
@@ -357,11 +358,15 @@ To set one up:
    ```
 
 stratadb never fetches keys. When Cloudflare rotates them, tokens signed
-by the new key are refused and each is logged as `an OIDC token is signed
-by a key that is not pinned`: run steps 2 and 3 again (without adding a
-subject). Keep the client's token until OIDC tokens have worked through a
-rotation. `DELETE /admin/oidc` turns OIDC tokens off; deleting a client
-revokes the Worker bound to it as well.
+by the new key are refused, and a warning is logged at most once a minute
+per isolate (`an OIDC token is signed by a key that is not pinned`), so
+count failed requests, not log lines: run steps 2 and 3 again (without
+adding a subject). Keep the client's token until OIDC tokens have worked
+through a rotation. `DELETE /admin/oidc` turns OIDC tokens off; deleting a
+client revokes the Worker bound to it for good. If a client of the same
+name is created later, the old binding does not apply to it: saving the
+settings back refuses that binding until you remove it, or remove its
+`createdAt` to bind the Worker to the new client.
 
 ## Runtime switches
 

@@ -25,6 +25,7 @@ import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
 import { INITIAL_SHARD_COUNT, ownerOfSlot, shardNames } from "../src/shard-map";
 import worker from "../src/index";
+import { BLOB_RETRY_MIN_MS } from "../src/shard";
 import { MAX_VALUE_BYTES } from "../src/validation";
 import {
   directory,
@@ -329,6 +330,48 @@ describe("the orphan sweep", () => {
     expect(await trashed()).toEqual([lost]);
     expect(await objectIds()).toEqual(ordered([kept, lost]));
     expect(await read(key)).toBe(big("m"));
+  });
+
+  it("waits, without asking the Directory each second, while slots move", async () => {
+    const key = uniqueOn("trash-wait", "shard-0");
+    const owner = shardStub("shard-0");
+    await put(key, big("t"));
+    const id = await newObject([]);
+    await runInDurableObject(owner, (_i: Shard, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO blob_trash (blob, delete_after) VALUES (?, 0)",
+        `1:${id}x`,
+      );
+    });
+    expect((await planRebalance(5)).ok).toBe(true);
+    const asked = Date.now();
+    await runInDurableObject(owner, (_i: Shard, state) =>
+      state.storage.setAlarm(asked),
+    );
+    await runDurableObjectAlarm(owner);
+    await runInDurableObject(owner, async (_i: Shard, state) => {
+      // Deferred: the entry stays, and the next try waits.
+      expect(
+        state.storage.sql.exec("SELECT 1 FROM blob_trash").toArray(),
+      ).toHaveLength(1);
+      expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(
+        asked + BLOB_RETRY_MIN_MS,
+      );
+    });
+
+    await finishRebalance();
+    await runInDurableObject(owner, async (instance: Shard, state) => {
+      // As if the wait were over.
+      (instance as unknown as { blobRetryAt: number }).blobRetryAt = 0;
+      await state.storage.setAlarm(Date.now());
+    });
+    await runDurableObjectAlarm(owner);
+    await runInDurableObject(owner, (_i: Shard, state) => {
+      expect(
+        state.storage.sql.exec("SELECT 1 FROM blob_trash").toArray(),
+      ).toHaveLength(0);
+    });
+    expect(await read(key)).toBe(big("t"));
   });
 
   it("after a promotion, trashes the values it dropped and keeps the copy's", async () => {

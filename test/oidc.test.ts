@@ -125,15 +125,18 @@ describe("Workers OIDC tokens", () => {
   const orphanWorker = "worker:cccc3333";
   let client: string;
   let scopedClient: string;
+  let goneClient: string;
 
   beforeAll(async () => {
     pinned = await signingKey("key-1");
     unpinned = await signingKey("key-2");
     client = clientName("oidc");
     scopedClient = clientName("oidcscoped");
+    goneClient = clientName("gone");
     for (const [name, scope] of [
       [client, undefined],
       [scopedClient, { keys: ["scoped/"] }],
+      [goneClient, undefined],
     ] as const) {
       const created = await callJson("POST", "/admin/clients", { name, scope });
       expect(await status(created)).toBe(201);
@@ -145,10 +148,15 @@ describe("Workers OIDC tokens", () => {
       subjects: [
         { subject: worker, client },
         { subject: scopedWorker, client: scopedClient },
-        { subject: orphanWorker, client: clientName("gone") },
+        { subject: orphanWorker, client: goneClient },
       ],
     });
     expect(await status(put)).toBe(200);
+    const deleted = await call(`/admin/clients/${goneClient}`, {
+      method: "DELETE",
+    });
+    expect(deleted.status).toBeLessThan(300);
+    await deleted.body?.cancel();
   });
 
   it("opens the data routes as the bound client", async () => {
@@ -238,6 +246,65 @@ describe("Workers OIDC tokens", () => {
     const [header, , signature] = token.split(".");
     const forged = `${header}.${encodeJson(claimsFor(worker))}.${signature}`;
     expect(await status(await withBearer("/", forged))).toBe(401);
+  });
+
+  it("does not let a client created again under the name take a binding", async () => {
+    // The name is free again; whoever creates it now is another client.
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    const again = await callJson("POST", "/admin/clients", {
+      name: goneClient,
+    });
+    expect(await status(again)).toBe(201);
+    const token = await sign(pinned, claimsFor(orphanWorker));
+    expect(await status(await withBearer("/", token))).toBe(401);
+    // Saving the stored settings back (a key rotation) keeps it so.
+    const current = await (
+      await call("/admin/oidc")
+    ).json<{
+      oidc: Record<string, unknown>;
+    }>();
+    // As scripts/oidc-keys.mjs builds it: fresh keys, the stored subjects.
+    const resaved = await callJson("PUT", "/admin/oidc", {
+      ...current.oidc,
+      keys: [{ ...pinned.jwk, alg: "ES256", use: "sig" }],
+    });
+    expect(resaved.status).toBe(400);
+    expect((await resaved.json<ErrorBody>()).reason).toMatch(/created again/);
+    expect(await status(await withBearer("/", token))).toBe(401);
+  });
+
+  it("keeps the other bindings when the stored settings are saved back", async () => {
+    const current = await (
+      await call("/admin/oidc")
+    ).json<{
+      oidc: { subjects: { subject: string }[] } & Record<string, unknown>;
+    }>();
+    const kept = {
+      ...current.oidc,
+      keys: [{ ...pinned.jwk, alg: "ES256", use: "sig" }],
+      subjects: current.oidc.subjects.filter(
+        (one) => one.subject !== orphanWorker,
+      ),
+    };
+    const saved = await callJson("PUT", "/admin/oidc", kept);
+    expect(saved.status, await saved.clone().text()).toBe(200);
+    await saved.body?.cancel();
+    const token = await sign(pinned, claimsFor(worker));
+    expect(await status(await withBearer("/", token))).toBe(200);
+  });
+
+  it("refuses a binding to a client that does not exist", async () => {
+    const put = await callJson("PUT", "/admin/oidc", {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      keys: [{ ...pinned.jwk, alg: "ES256", use: "sig" }],
+      subjects: [{ subject: worker, client: clientName("nobody") }],
+    });
+    expect(put.status).toBe(400);
+    expect((await put.json<ErrorBody>()).error).toBe("invalid_request");
+    // The settings stored before still hold.
+    const token = await sign(pinned, claimsFor(worker));
+    expect(await status(await withBearer("/", token))).toBe(200);
   });
 
   it("answers the settings to the admin token, and refuses bad ones", async () => {
@@ -385,7 +452,7 @@ describe("OIDC warnings", () => {
 describe("OIDC settings cache", () => {
   it("does not keep settings read before a change", async () => {
     const before = { issuer: "before" } as unknown as OidcSettings;
-    const after = { issuer: "after" } as unknown as OidcSettings;
+    const after = { issuer: "after", subjects: [] } as unknown as OidcSettings;
     let stored: OidcSettings | null = before;
     let release: (() => void) | undefined;
     let reads = 0;

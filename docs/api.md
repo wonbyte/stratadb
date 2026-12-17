@@ -122,12 +122,19 @@ scope. It is accepted only when:
 - `sub` is a bound `worker:<WORKER_ID>` exactly: a Preview's
   (`...:preview:<id>`) or local development's (`...:dev`) token never
   matches;
-- the bound client exists: deleting the client revokes its Worker too.
+- the bound client exists and is the one bound: `PUT /admin/oidc` refuses
+  a binding to a client that does not exist, and records the client's
+  `createdAt` in it. Deleting the client revokes its Worker for good: a
+  client created again under the same name is not bound until the
+  binding is saved again without `createdAt`. A binding sent back with
+  the `createdAt` that `GET /admin/oidc` gave must still match the
+  client.
 
-Anything else is `401 unauthorized`, as for a wrong token. A token signed
-by a key that is not pinned is logged (`an OIDC token is signed by a key
-that is not pinned`): Cloudflare has rotated its keys, and the operator
-pins the new one (see the [runbook](runbook.md#workers-oidc-tokens)).
+Anything else is `401 unauthorized`, as for a wrong token. Tokens signed by
+a key that is not pinned are logged, at most once a minute per isolate
+(`an OIDC token is signed by a key that is not pinned`): Cloudflare has
+rotated its keys, and the operator pins the new one (see the
+[runbook](runbook.md#workers-oidc-tokens)).
 
 ### Key-value
 

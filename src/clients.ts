@@ -260,18 +260,24 @@ export async function clientOfToken(
 }
 
 /**
- * The client of that name and its scope, or null when it has no record.
- * For a caller already proven to be that client some other way (a Workers
- * OIDC token, oidc.ts): the record's presence is what keeps a revoked
- * client out.
+ * The client of that name, its scope and when it was created, or null
+ * when it has no record. For a caller already proven to be that client
+ * some other way (a Workers OIDC token, oidc.ts): the record's presence,
+ * and its creation time, are what keep a revoked client out.
  */
 export async function clientByName(
   env: Cloudflare.Env,
   name: string,
   beforeLookup?: () => Promise<void>,
-): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
+): Promise<{
+  readonly name: string;
+  readonly scope: ClientScope;
+  readonly createdAt: number;
+} | null> {
   const record = await readRecord(env, name, beforeLookup);
-  return record === null ? null : { name, scope: storedScope(record.scope) };
+  return record === null
+    ? null
+    : { name, scope: storedScope(record.scope), createdAt: record.createdAt };
 }
 
 /**

@@ -170,3 +170,20 @@ export function badNamespaces(ctx: { env: Record<string, object> }) {
 export function goodHelper(ctx: { env: object }) {
   return coordinatorFor(ctx.env, "from.5");
 }
+
+// For scoped-data-routes (found in review): a call on the bucket itself
+// before the scope check is caught; after it, allowed.
+declare const objects: {
+  BACKUPS: { head(key: string): Promise<object | null> };
+};
+export async function handleBadObject(ctx: object, key: string) {
+  validateId(key);
+  const head = await objects.BACKUPS.head(key);
+  requireKeys(ctx, [key]);
+  return head;
+}
+export async function handleGoodObject(ctx: object, key: string) {
+  validateId(key);
+  requireKeys(ctx, [key]);
+  return objects.BACKUPS.head(key);
+}

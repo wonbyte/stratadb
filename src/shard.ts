@@ -469,6 +469,15 @@ const IN_DOUBT_RETRY_DELAY_MS = 10_000;
 const EXPIRY_SLOTS_PER_ALARM = 16;
 /** R2 objects of large values one alarm run deletes (one batch call). */
 const BLOB_DELETES_PER_ALARM = 500;
+/**
+ * How long a shard waits before trying the trash again after a pass that
+ * deleted nothing (slots were moving, or a check failed), doubling up to
+ * the maximum. Without it the alarm would come back every second, each
+ * time asking the Directory for its status, for as long as a rebalance
+ * runs.
+ */
+export const BLOB_RETRY_MIN_MS = 15_000;
+export const BLOB_RETRY_MAX_MS = 10 * 60_000;
 /** Promotions of promoted copies followed when asking who needs a value. */
 const MAX_BLOB_HEIR_DEPTH = 4;
 
@@ -546,6 +555,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * (see `armShipping`); never relied on for correctness.
    */
   private alarmAt: number | null = null;
+  /**
+   * Not before when the trash is tried again, and the next wait, after a
+   * pass that did not finish (see BLOB_RETRY_MIN_MS). In memory: an
+   * eviction only brings the next try forward.
+   */
+  private blobRetryAt = 0;
+  private blobRetryDelay = BLOB_RETRY_MIN_MS;
 
   /**
    * Whether this instance is writing a snapshot. In memory only: after an
@@ -2544,7 +2560,16 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       )
       .toArray()
       .map((row) => row.blob);
-    if (due.length > 0) {
+    // An alarm that came for something else (shipping the log, say) does
+    // not try the trash again before its wait is over.
+    if (due.length > 0 && now >= this.blobRetryAt) {
+      // Pushed back now, so that any return or throw below waits; cleared
+      // once the pass has gone through.
+      this.blobRetryAt = now + this.blobRetryDelay;
+      this.blobRetryDelay = Math.min(
+        this.blobRetryDelay * 2,
+        BLOB_RETRY_MAX_MS,
+      );
       // Resolve bucket ownership before liveness checks so we never do
       // cluster-wide RPCs or delete from a bucket owned by another deployment.
       const bucket = await this.ownedBucket();
@@ -2619,7 +2644,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       for (const blob of due) {
         this.sql.exec("DELETE FROM blob_trash WHERE blob = ?", blob);
       }
+      this.blobRetryAt = 0;
+      this.blobRetryDelay = BLOB_RETRY_MIN_MS;
     }
+  }
+
+  /** When the trash is next tried: its first due entry, after any wait. */
+  private nextBlobTry(): number | null {
+    const at = nextBlobDelete(this.sql);
+    return at === null ? null : Math.max(at, this.blobRetryAt);
   }
 
   /**
@@ -2642,7 +2675,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
       ...[
         nextExpirySweep(this.sql),
-        nextBlobDelete(this.sql),
+        this.nextBlobTry(),
         nextLostLegExpiry(this.sql),
       ]
         .filter((at): at is number => at !== null)

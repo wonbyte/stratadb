@@ -30,7 +30,9 @@
  * - `sub` is a bound subject exactly: a Preview's
  *   (`worker:<id>:preview:<id>`) or local development's (`worker:<id>:dev`)
  *   never matches a production binding;
- * - the bound client's record exists (deleting the client revokes it).
+ * - the bound client's record exists and is the one bound: created when
+ *   it was when the binding was saved (deleting the client revokes it for
+ *   good; a client created again under its name is not bound).
  * The client's scope is its record's, as for its token.
  */
 
@@ -79,10 +81,17 @@ export interface PinnedKey {
   readonly y: string;
 }
 
-/** A Worker's subject and the client it acts as. */
+/**
+ * A Worker's subject and the client it acts as. `createdAt` is the
+ * client's, read when the binding was saved: a client deleted and created
+ * again under the same name is another client, which the binding does not
+ * name (until the operator saves it again).
+ */
 export interface SubjectBinding {
   readonly subject: string;
   readonly client: string;
+  /** Set by `saveOidcSettings`; a binding without it matches no client. */
+  readonly createdAt?: number;
 }
 
 export interface OidcSettings {
@@ -193,7 +202,7 @@ export async function validateOidcSettings(
     if (!isObject(one)) {
       throw invalid("each subject binding is an object");
     }
-    onlyFields(one, ["subject", "client"], "a subject binding");
+    onlyFields(one, ["subject", "client", "createdAt"], "a subject binding");
     if (typeof one["subject"] !== "string") {
       throw invalid("each binding needs a subject");
     }
@@ -202,7 +211,18 @@ export async function validateOidcSettings(
         "a subject is worker:<WORKER_ID> (a production Worker, not a Preview or local development)",
       );
     }
-    return { subject: one["subject"], client: validateName(one["client"]) };
+    const createdAt = one["createdAt"];
+    if (
+      createdAt !== undefined &&
+      (typeof createdAt !== "number" || !Number.isSafeInteger(createdAt))
+    ) {
+      throw invalid("a binding's createdAt is the one GET /admin/oidc gave");
+    }
+    return {
+      subject: one["subject"],
+      client: validateName(one["client"]),
+      ...(createdAt === undefined ? {} : { createdAt }),
+    };
   });
   if (new Set(bound.map((one) => one.subject)).size !== bound.length) {
     throw invalid("each subject may be bound once");
@@ -243,16 +263,48 @@ export async function loadOidcSettings(
 }
 
 /**
- * Replaces the settings. This isolate uses them at once; other isolates
+ * Replaces the settings, binding each subject to its client as it is now
+ * (its creation time). This isolate uses them at once; other isolates
  * within about 90 seconds (KV's own cache, then this module's).
+ * @returns the settings as stored.
+ * @throws DomainError `invalid_request` when a bound client does not
+ *   exist: a binding is never made for a client created later.
  */
 export async function saveOidcSettings(
   env: Cloudflare.Env,
-  settings: OidcSettings,
-): Promise<void> {
+  validated: OidcSettings,
+): Promise<OidcSettings> {
+  const subjects = await Promise.all(
+    validated.subjects.map(async (binding): Promise<SubjectBinding> => {
+      const client = await clientByName(env, binding.client);
+      if (client === null) {
+        throw invalid(
+          `client ${binding.client} does not exist: create it before binding a Worker to it`,
+        );
+      }
+      // A binding carried over from GET names the client it was made for:
+      // one created again since then is not bound without the operator
+      // saying so (by leaving createdAt out).
+      if (
+        binding.createdAt !== undefined &&
+        binding.createdAt !== client.createdAt
+      ) {
+        throw invalid(
+          `client ${binding.client} was created again after this binding was made: leave out its createdAt to bind the new client`,
+        );
+      }
+      return {
+        subject: binding.subject,
+        client: binding.client,
+        createdAt: client.createdAt,
+      };
+    }),
+  );
+  const settings: OidcSettings = { ...validated, subjects };
   await env.CONFIG.put(KV_KEY, JSON.stringify(settings));
   generation += 1;
   cached = null;
+  return settings;
 }
 
 /** Turns OIDC tokens off. Idempotent. */
@@ -414,5 +466,9 @@ export async function clientOfOidcToken(
   if (binding === undefined) {
     return null;
   }
-  return clientByName(env, binding.client, beforeLookup);
+  const client = await clientByName(env, binding.client, beforeLookup);
+  if (client === null || client.createdAt !== binding.createdAt) {
+    return null;
+  }
+  return { name: client.name, scope: client.scope };
 }
