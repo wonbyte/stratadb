@@ -68,13 +68,14 @@ export const TEXT_TYPE = "text/plain; charset=utf-8";
 export const BINARY_TYPE = "application/octet-stream";
 
 /**
- * Uploads a large value to R2 (or a binary one, of any size).
+ * The reference and digest a large value would be committed with, without
+ * uploading it: what a dry run of its write sends (the digest is what the
+ * request is fingerprinted by; the reference, unique as always, names no
+ * object and is never kept).
  * @throws DomainError `payload_too_large` above MAX_LARGE_VALUE_BYTES.
  */
-export async function uploadBlob(
-  bucket: R2Bucket,
+export async function describeBlob(
   bytes: ArrayBuffer | Uint8Array,
-  binary = false,
 ): Promise<UploadedBlob> {
   if (bytes.byteLength > MAX_LARGE_VALUE_BYTES) {
     throw new DomainError(
@@ -86,10 +87,23 @@ export async function uploadBlob(
   const digest = await sha256Hex(
     bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
   );
-  await bucket.put(blobObjectKey(blob), bytes, {
+  return { blob, digest: `blob:${digest}` };
+}
+
+/**
+ * Uploads a large value to R2 (or a binary one, of any size).
+ * @throws DomainError `payload_too_large` above MAX_LARGE_VALUE_BYTES.
+ */
+export async function uploadBlob(
+  bucket: R2Bucket,
+  bytes: ArrayBuffer | Uint8Array,
+  binary = false,
+): Promise<UploadedBlob> {
+  const described = await describeBlob(bytes);
+  await bucket.put(blobObjectKey(described.blob), bytes, {
     httpMetadata: { contentType: binary ? BINARY_TYPE : TEXT_TYPE },
   });
-  return { blob, digest: `blob:${digest}` };
+  return described;
 }
 
 /** Deletes an uploaded object a write did not keep. Never throws. */

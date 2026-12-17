@@ -311,11 +311,14 @@ export function errorResponse(
   reason: string,
   requestId: string,
   headers: Record<string, string> = {},
+  details: Readonly<Record<string, unknown>> = {},
 ): Response {
   const guidance: ErrorGuidance = ERROR_GUIDANCE[code];
   return jsonResponse(
     STATUS_BY_CODE[code],
     {
+      // Before the standard fields, which always win.
+      ...details,
       error: code,
       reason,
       requestId,
@@ -365,6 +368,7 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
       error.message,
       requestId,
       domainErrorHeaders(error.code, retryAfter),
+      error.details,
     );
   }
   if (error instanceof OverloadedError) {

@@ -33,6 +33,11 @@ idempotent(restoredKvParts). idempotent(restoredScan). idempotent(scanKeys).
 idempotent(kvChanges).
 idempotent(status). idempotent(promotionOf). idempotent(committedLeg).
 idempotent(hasPromotion). idempotent(endPromotion). idempotent(reopenPromotion).
+% Dry runs: each rehearses a write in a transaction it rolls back
+% (src/shard/base.ts `rehearse`), so it changes nothing, like a read.
+idempotent(dryRunPut). idempotent(dryRunDelete). idempotent(dryRunCommit).
+idempotent(dryRunKvPart). idempotent(dryRunCreateAccount). idempotent(dryRunTransfer).
+idempotent(dryRunPrepareTransfer).
 % Writes keyed by an idempotency key or a transfer or transaction id.
 idempotent(commitKeys). idempotent(createAccount). idempotent(deleteValue).
 idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).

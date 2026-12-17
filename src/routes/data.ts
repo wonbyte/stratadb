@@ -16,7 +16,9 @@ import type { RuntimeConfig } from "../core/config";
 import { DomainError } from "../core/errors";
 import { dispatch, jsonResponse, type RequestContext } from "../worker/http";
 import { warmShardMap } from "../cluster/router";
+import { dryRunOf } from "../worker/dry-run";
 import { handleKv, handleKvChanges, handleKvCollection } from "./kv";
+import { handleKvUndo } from "./undo";
 import { handleBatch } from "./batch";
 import { handleLedger } from "./ledger";
 import { handleTransactions } from "./transactions";
@@ -77,12 +79,22 @@ const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
  * it calls: routes/mcp.ts checks each tool call's own request with this
  * same function before it reaches a data route, so a write tool is
  * refused and a read tool answered.
+ *
+ * A dry run (worker/dry-run.ts) of a route that has one writes nothing
+ * and is let through: a read-only client and a deployment in maintenance
+ * may rehearse a write. Its route calls only the Shard's `dryRun*` RPCs,
+ * which roll back whatever they did; a request asking for a dry run of a
+ * route without one is refused here (400), for every token and path, so
+ * that no route ever runs for real a request meant as a rehearsal.
  */
 export function refuseWritesWhenReadOnly(
   ctx: RequestContext,
   config: RuntimeConfig,
 ): void {
   const path = ctx.url.pathname;
+  if (dryRunOf(ctx.request.method, path, ctx.request)) {
+    return;
+  }
   if (
     READ_METHODS.has(ctx.request.method) ||
     path.startsWith(ADMIN_PREFIX) ||
@@ -122,6 +134,7 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
     path.startsWith(KV_PREFIX) ||
     path === "/kv" ||
     path === "/kv-changes" ||
+    path === "/kv-undo" ||
     path.startsWith(TRANSACTIONS_PREFIX) ||
     path.startsWith(BATCH_PREFIX)
   ) {
@@ -140,6 +153,9 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
   }
   if (path === "/kv-changes") {
     return handleKvChanges(ctx);
+  }
+  if (path === "/kv-undo") {
+    return handleKvUndo(ctx);
   }
   if (path.startsWith(BATCH_PREFIX)) {
     const segments = path.slice(BATCH_PREFIX.length).split("/");

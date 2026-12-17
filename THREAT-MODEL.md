@@ -476,7 +476,7 @@ and the docs site do not ship in the Worker.
     401, I2), and one MCP request is one tool call, counted once by the rate limit. A tool call becomes a
     request for an existing data route (method, path with each key or id percent-encoded, query, body,
     and only the headers that route reads: the caller's `Authorization`, the content type and the tool's
-    own `Idempotency-Key`, conditions and TTL; none of the caller's other headers), answered in-process by
+    own `Idempotency-Key`, conditions, TTL and dry-run header; none of the caller's other headers), answered in-process by
     `handleData` with the caller's client and scope, after `refuseWritesWhenReadOnly` checked that request
     (so read-only mode refuses a write tool and answers a read tool). So every validation and scope check
     (I5, I7, I9, I21, I23) is the data route's own, there is no `fetch` (G3), no path to `/admin` (I11)
@@ -489,6 +489,63 @@ and the docs site do not ship in the Worker.
     else but `route`, and routes neither `/admin` nor `/mcp`), `admin-token-routes` (neither module reaches an
     operator action), `authenticated-routes`, and by test/routes/mcp.test.ts.
 - sinks: the data routes (S2, S3, S4), through `handleData`.
+
+### S9 Dry runs, attribution and undo
+
+- paths: `src/worker/dry-run.ts`, `src/shard/base.ts` (`rehearse`), `src/shard/data-rpcs.ts` (`dryRun*`),
+  `src/routes/data.ts` (`refuseWritesWhenReadOnly`), `src/routes/undo.ts`, `src/routes/kv.ts`
+  (`listChanges`), `src/worker/clients.ts` (`validateClientName`), the write paths of S2 to S4
+- reached by: P2, P3
+- input: the `X-Stratadb-Dry-Run` header; `GET /kv-changes?by=`; `POST /kv-undo` (cursors, a prefix
+  and a client name, or keys)
+- invariants:
+  - I27 A dry run writes nothing and checks everything the write checks. A data route with a dry run
+    (`hasDryRun`: `PUT`/`DELETE /kv/<key>`, `POST /transactions/commit`, `PUT /ledger/accounts/<id>`,
+    `POST /ledger/transfers`, `POST /kv-undo`) calls, on a dry run, only the Shard's `dryRun*` RPCs, which
+    run the write's own code in a transaction they roll back (`rehearse`: no row, no change-log record,
+    no idempotency record, no hold or prepared part, no alarm armed, no waiter woken); it uploads no R2
+    object, calls no coordinator and invalidates no cache entry. The header picks the RPC; the RPC, not
+    the header, is what writes nothing, so a read-only client or read-only mode may dry-run (I25): those
+    are let through `refuseWritesWhenReadOnly` only for a route with a dry run. A dry-run header on any
+    other route, or a value other than `true`/`false`, is refused 400 for every token before routing, so
+    no route that does not know the header ever runs a rehearsal for real; an old shard without the RPCs
+    answers an infrastructure error, never a write (expand-then-contract). Auth, rate limit, scope and
+    validation run as for the write. A dry run is a check at one moment, not a reservation; one across
+    shards or slots checks each side without the two-phase commit, so it misses only a refusal the
+    coordinator alone would give (a transfer id reused for other accounts while its record lives).
+    Enforced: `src/worker/dry-run.ts` `dryRunOf`, `src/routes/data.ts` `refuseWritesWhenReadOnly`,
+    `src/shard/base.ts` `rehearse`; checked by semguard `dry-runs-write-nothing` (every `dryRun*` method of
+    the Shard rehearses, and neither it nor its closures call `write`, `transactionSync`, the alarm, the
+    waiters, the router, a coordinator or storage `put`/`delete`), `data-routes-call-allowed-rpcs` and
+    `idempotent-retries` (the `dryRun*` RPCs are listed), and by test/shard/dry-run.test.ts (every table and
+    the alarm unchanged) and test/routes/dry-run.test.ts (a dry run answers what the write then does, for a
+    table of writes).
+  - I28 Every change names the client that made it, from authentication alone: the client name
+    (`ctx.client`; `default` for `API_TOKEN`, `admin` for an operator's restore) is passed by the Worker
+    as an RPC argument, never read from a request's body or headers, and recorded in the same transaction
+    as the change: `written_by` on key-value versions, prepared parts, holds and ledger entries,
+    `created_by` on accounts (migration 30, nullable: rows from before it, and from old code during a
+    rollout, have none), carried by slot moves, the change log, backups, restores and the export stream.
+    It is shown in the change feed (`by`), ledger entries (`by`) and accounts (`createdBy`). The feed's
+    `?by=` filter is validated as a client name and only narrows a prefix the token may already read
+    (I5): a scoped client sees other clients' names only on changes under its own prefixes. Enforced:
+    `src/routes/kv.ts`, `src/routes/transactions.ts`, `src/routes/ledger.ts`, `src/coordinator/coordinator.ts`,
+    `src/shard/data-rpcs.ts`; checked by semguard `validated-query-params` (`by`) and by
+    test/routes/attribution.test.ts and test/slots/attribution.test.ts.
+  - I29 An undo never overwrites a later write and reaches only what the token may write. `POST /kv-undo`
+    checks the token's scope over its prefix or every key before any shard call (I5, I7), needs an
+    `Idempotency-Key` (stored per client, I6) and is refused for a read-only client or in read-only mode
+    unless it is a dry run (I25, I27). It plans each key's value at the feed cursor (the point) and its
+    version now, then applies the plan as ONE commit of the existing kind (single slot, or the
+    coordinator's two-phase commit, I8) whose reads are every planned key at the version planned: if any
+    changed meanwhile nothing is undone and the answer lists those keys. It is not a new protocol, so no
+    spock model of its own; `specs/` model the commit it reuses. It reaches back only as far as versions
+    are kept (five minutes; `cursor_expired` past that), at most 16 keys a request, never a ledger entry;
+    a large value comes back as a fresh copy of its R2 object (a reference belongs to one version), or the
+    key is refused when the object is gone. Enforced: `src/routes/undo.ts`; checked by semguard
+    `scoped-data-routes`, `data-routes-call-allowed-rpcs`, `idempotency-keys-client-scoped`, and by
+    test/routes/undo.test.ts.
+- sinks: shard SQL through the existing write paths; R2 (an undo's copies of large values).
 
 ## Global invariants
 

@@ -265,6 +265,51 @@ marked, not inlined; and every write on a shard wakes every waiting feed
 on it, each a small indexed read, so a shard holding thousands of
 waiting feeds and many writes a second spends noticeable time on them.
 
+### Dry runs, attribution and undo
+
+Three features let an AI agent write with a safety net.
+
+**Dry runs** rehearse the write's own code. A route asked for a dry run
+(`X-Stratadb-Dry-Run: true`, `src/worker/dry-run.ts`) calls the Shard's
+`dryRun*` RPC instead of the write: the same function body, run inside
+`transactionSync` by `rehearse` (`src/shard/base.ts`), which throws at the
+end so SQLite rolls everything back: the rows, the change-log rows the
+triggers wrote, the idempotency record, a hold or prepared part. Nothing
+outside SQLite is touched (no shipping alarm, no waiter woken), and the
+route uploads no R2 object and calls no coordinator. Since the answer
+comes from the write's own checks, a dry run cannot drift from the
+write. A commit across slots and a transfer across shards rehearse each
+part's prepare on its own shard instead of running the two-phase commit:
+a check of each side at that moment, not a reservation. New RPC names
+keep a rolling deploy safe: a Worker of the new code that reaches a
+shard of the old one gets "no such method", never a write.
+
+**Attribution** is a nullable column (migration 30) on every row a
+change writes: `written_by` on key-value versions, prepared parts, holds
+and ledger entries, `created_by` on accounts, set in the same
+transaction from the client name the Worker passes as an RPC argument.
+The change-log triggers were recreated with the column, so backups,
+restores, slot moves and the export stream carry it; a multi-slot commit
+carries it in its parts, a cross-shard transfer in its legs and the
+coordinator's record (coordinator migration 8). Older rows, and rows
+written by old code mid-rollout, read `null`. The feed's `by` filter is
+applied by the shard (the cursor still moves past other clients'
+changes) and again by the Worker, for a shard of older code that ignores
+it. A list of one client's changes across the whole deployment would
+scan every slot, so there is none: the filter is per prefix.
+
+**Undo** (`POST /kv-undo`, `src/routes/undo.ts`) is a plan and then an
+existing commit. It finds the keys (the prefix's feed after the cursor,
+filtered by `by`, or the keys named), reads each at the cursor's
+sequence (a snapshot read, within the five minutes versions are kept)
+and now, and commits, as one transaction (two-phase across slots), the
+old value of each key that changed, or its delete, with every planned key
+in `reads` at the version the plan saw. A write that lands between the
+plan and the commit fails the commit's condition, so the undo never
+overwrites it; the refusal lists the keys. A large value is restored as a
+fresh copy of its R2 object, since a reference belongs to the one version
+that wrote it and goes with that version's collection.
+
 ### The cached read path
 
 Values are cached under **immutable `(key, version)` entries**, plus a small
@@ -612,6 +657,13 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/export-log.spock`       | One shard's change log shared by shipping to R2 (the alarm's, flushLog's, a snapshot's), the opt-in export to a pipeline stream and trimming, with writes during every await, failed and cut-short puts and sends, the backlog cap (only while the stream fails), the binding added and removed between alarm runs, slot-move imports, a restored copy settled by a cluster restore and promoted: every record in R2 before it leaves the log; the cursor never moves back nor past a record not sent, logged as skipped or imported; an import is never sent, and never counts towards the cap; the stream misses only skipped ranges, imports and what R2 had before the export was turned on; the alarm ends, and R2 and the stream catch up | The log trimmed to `shipped_lsn` while the export is on; the cursor advanced before the send; the export turned on after shipping; a promotion that leaves the cursor behind (a false "missing from the log" error, no record lost); an import's records sent again; an import counted in the backlog (the cap skips commits); the cap applied to a stream that takes every send; a promotion that drops the settling's records                                                                                    |
 | `specs/residency-record.spock` | The data residency record in KV across two locations with stale reads, a deploy that changes `JURISDICTION` with both versions live, a deployment from before the record, first writes of the record that fail: data created in one jurisdiction only, when the jurisdiction changes only once the record is everywhere                                                                                                                                                                                                                                                                                                                                                                                                                         | A change within KV's propagation window after the first record, or before any request while the first version serves (both create data in two jurisdictions: the documented assumption is needed); no shard map check for a deployment from before the record; a request served after its first write of the record failed with a jurisdiction configured                                                                                                                                                          |
 
+Dry runs, attribution and undo add no protocol of their own, so no
+model: a dry run is the write's code rolled back (`semguard`
+`dry-runs-write-nothing` checks that the `dryRun*` methods only
+rehearse), attribution is a column written with each row, and an undo is
+reads followed by the conditional commit that `specs/kv-idempotency.spock`
+and `specs/kv-commit-expiry.spock` already model.
+
 In `specs/slot-moves.spock` a call sent by a Directory step that crashed
 may arrive at any later time, after the calls of the steps that followed,
 and a target may stop answering for good. The fences keep every property
@@ -664,12 +716,14 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/worker/oidc.ts`         | Workers OIDC tokens as client credentials                                 |
 | `src/worker/http.ts`         | Responses, error-to-HTTP mapping, bounded bodies                          |
 | `src/worker/scope.ts`        | A token's scope: key prefixes, ledger level, account prefixes             |
+| `src/worker/dry-run.ts`      | The dry-run header, and which routes have a dry run                       |
 | `src/routes/data.ts`         | The data routes behind the guards (`handleData`), and the read-only gate  |
 | `src/routes/mcp.ts`          | `POST /mcp`: MCP server whose tools are in-process data-route requests    |
 | `src/routes/kv.ts`           | Key-value routes                                                          |
 | `src/routes/batch.ts`        | `POST /batch/get`: keys from any slots in one request                     |
 | `src/routes/transactions.ts` | Multi-key read and commit routes                                          |
 | `src/routes/ledger.ts`       | Ledger routes                                                             |
+| `src/routes/undo.ts`         | `POST /kv-undo`: keys back to a feed cursor, as one conditional commit    |
 | `src/routes/admin.ts`        | Operator routes                                                           |
 | `src/routes/backup.ts`       | Backup and restore operator routes                                        |
 

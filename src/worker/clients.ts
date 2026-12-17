@@ -48,6 +48,12 @@ export const CLIENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const DEFAULT_CLIENT = "default";
 
 /**
+ * The client name of ADMIN_TOKEN: what attribution records for the keys an
+ * operator puts back (`POST /admin/restore-keys`).
+ */
+export const ADMIN_CLIENT = "admin";
+
+/**
  * An account id prefix: the characters of an account id (validation.ts),
  * ending in a separator (`:` `.` `@` `_` `-`), so that it names whole
  * segments: "shop:" covers "shop:till-1" but not "shopify:till-1", which a
@@ -311,7 +317,10 @@ export async function clientByName(
  * "admin" for ADMIN_TOKEN. A client with one of them would share their rate
  * limit and their label in logs and metrics.
  */
-const RESERVED_NAMES: ReadonlySet<string> = new Set([DEFAULT_CLIENT, "admin"]);
+const RESERVED_NAMES: ReadonlySet<string> = new Set([
+  DEFAULT_CLIENT,
+  ADMIN_CLIENT,
+]);
 
 /** A client name an operator may give: well formed and not reserved. */
 export function validateName(name: unknown): string {
@@ -326,6 +335,19 @@ export function validateName(name: unknown): string {
     );
   }
   return name;
+}
+
+/**
+ * A client name as attribution records it (`by` of a change, an entry,
+ * an account): "default" (API_TOKEN), "admin" (an operator's restore of
+ * keys) or a client's own. For filters (`GET /kv-changes?by=`, an undo).
+ * @throws DomainError `invalid_request` for anything else.
+ */
+export function validateClientName(name: unknown): string {
+  if (name === DEFAULT_CLIENT || name === ADMIN_CLIENT) {
+    return name;
+  }
+  return validateName(name);
 }
 
 /**

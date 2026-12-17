@@ -10,7 +10,11 @@
 % the shard a `callOwner` / `callSharedOwner` callback is handed is used
 % only to call one of the data RPCs: `getValue`, `readLatest`, `putValue`,
 % `deleteValue`, `readKeys`, `readSlots`, `scanKeys`, `kvChanges`, `commitKeys`,
-% `createAccount`, `getAccount`, `listEntries` and `transfer`; the
+% `createAccount`, `getAccount`, `listEntries` and `transfer`, and the
+% dry runs, which write nothing (src/shard/base.ts `rehearse`, semguard
+% dry-runs-write-nothing): `dryRunPut`, `dryRunDelete`, `dryRunCommit`,
+% `dryRunKvPart`, `dryRunCreateAccount`, `dryRunTransfer` and
+% `dryRunPrepareTransfer` (THREAT-MODEL.md, I27); the
 % callback is a function written in place (whose parameter can be
 % followed); and `coordinatorFor(...)` is only ever the receiver of a
 % `.run(...)` (a transfer) or `.runKv(...)` (a multi-slot commit) call. A
@@ -26,6 +30,9 @@ allowed("getValue"). allowed("readLatest"). allowed("putValue").
 allowed("deleteValue"). allowed("readKeys"). allowed("readSlots").
 allowed("scanKeys"). allowed("kvChanges"). allowed("commitKeys"). allowed("createAccount").
 allowed("getAccount"). allowed("listEntries"). allowed("transfer").
+allowed("dryRunPut"). allowed("dryRunDelete"). allowed("dryRunCommit").
+allowed("dryRunKvPart"). allowed("dryRunCreateAccount"). allowed("dryRunTransfer").
+allowed("dryRunPrepareTransfer").
 
 owner_call(C, File, Line) :-
   ts:expr(C, _, call, _, File, Line),

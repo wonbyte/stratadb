@@ -37,6 +37,8 @@ export interface KvRecord {
   /** Absent from older senders: no expiry, no large value. */
   readonly expiresAt?: number | null;
   readonly blob?: string | null;
+  /** The client that wrote it (attribution). Absent from older senders. */
+  readonly writtenBy?: string | null;
 }
 
 /** The idempotency record of a key-value commit in transit. */
@@ -57,6 +59,8 @@ export interface AccountRecord {
   readonly kind: AccountKind;
   readonly balance: number;
   readonly version: number;
+  /** The client that opened it (attribution). Absent from older senders. */
+  readonly createdBy?: string | null;
 }
 
 /** A ledger entry row in transit. */
@@ -67,6 +71,8 @@ export interface EntryRecord {
   readonly counterparty: string;
   readonly amount: number;
   readonly balanceAfter: number;
+  /** The client that sent the transfer. Absent from older senders. */
+  readonly writtenBy?: string | null;
 }
 
 /** A prepared, undecided transfer leg in transit (see holds.ts). */
@@ -79,6 +85,8 @@ export interface HoldRecord {
   readonly attempt: number;
   /** See holds.ts Hold. Absent from a source that predates it: null. */
   readonly adoptedFrom?: number | null;
+  /** The client that sent the transfer. Absent from older senders. */
+  readonly writtenBy?: string | null;
 }
 
 /** A tombstone of a lost transfer leg in transit (see holds.ts). */
@@ -196,9 +204,10 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
     superseded_at: number | null;
     expires_at: number | null;
     blob: string | null;
+    written_by: string | null;
   }>(
     `SELECT key, seq, value, written_at, superseded_seq, superseded_at,
-            expires_at, blob
+            expires_at, blob, written_by
      FROM kv_versions
      WHERE slot = ? AND (key, seq) > (?, ?)
      ORDER BY key, seq LIMIT ?`,
@@ -220,6 +229,7 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
       supersededAt: row.superseded_at,
       expiresAt: row.expires_at,
       blob: row.blob,
+      writtenBy: row.written_by,
     });
     // String length undercounts multi-byte text, which is fine for a budget.
     bytes += row.key.length + (row.value?.length ?? 0);
@@ -243,8 +253,9 @@ function exportAccounts(
       kind: string;
       balance: number;
       version: number;
+      created_by: string | null;
     }>(
-      `SELECT account_id, kind, balance, version FROM accounts
+      `SELECT account_id, kind, balance, version, created_by FROM accounts
        WHERE slot = ? AND account_id > ? ORDER BY account_id LIMIT ?`,
       slot,
       cursor.key,
@@ -256,6 +267,7 @@ function exportAccounts(
     kind: row.kind === "system" ? "system" : "user",
     balance: row.balance,
     version: row.version,
+    createdBy: row.created_by,
   }));
   const last = accounts.at(-1);
   const next: SlotCursor =
@@ -279,8 +291,10 @@ function exportEntries(
       counterparty: string;
       amount: number;
       balance_after: number;
+      written_by: string | null;
     }>(
-      `SELECT account_id, version, transfer_id, counterparty, amount, balance_after
+      `SELECT account_id, version, transfer_id, counterparty, amount, balance_after,
+              written_by
        FROM entries
        WHERE slot = ? AND (account_id, version) > (?, ?)
        ORDER BY account_id, version LIMIT ?`,
@@ -297,6 +311,7 @@ function exportEntries(
     counterparty: row.counterparty,
     amount: row.amount,
     balanceAfter: row.balance_after,
+    writtenBy: row.written_by,
   }));
   const last = entries.at(-1);
   const next: SlotCursor =
@@ -331,9 +346,10 @@ function exportHolds(
     check_at: number;
     attempt: number;
     adopted_from: number | null;
+    written_by: string | null;
   }>(
     `SELECT account_id, transfer_id, counterparty, amount, check_at, attempt,
-            adopted_from
+            adopted_from, written_by
      FROM holds
      WHERE slot = ? AND (account_id > ? OR
                          (account_id = ? AND ? IS NOT NULL AND transfer_id > ?))
@@ -357,6 +373,7 @@ function exportHolds(
       checkAt: row.check_at,
       attempt: row.attempt,
       adoptedFrom: row.adopted_from,
+      writtenBy: row.written_by,
     });
     bytes +=
       row.account_id.length +
@@ -620,8 +637,8 @@ export function importSlotPage(
     sql.exec(
       `INSERT OR REPLACE INTO kv_versions
          (key, seq, slot, value, written_at, superseded_seq, superseded_at,
-          expires_at, blob)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          expires_at, blob, written_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.key,
       row.seq,
       slot,
@@ -631,6 +648,7 @@ export function importSlotPage(
       row.supersededAt,
       row.expiresAt ?? null,
       row.blob ?? null,
+      row.writtenBy ?? null,
     );
   }
   for (const row of page.commits) {
@@ -649,19 +667,23 @@ export function importSlotPage(
   }
   for (const row of page.accounts) {
     sql.exec(
-      "INSERT OR REPLACE INTO accounts (account_id, slot, kind, balance, version) VALUES (?, ?, ?, ?, ?)",
+      `INSERT OR REPLACE INTO accounts
+         (account_id, slot, kind, balance, version, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       row.accountId,
       slot,
       row.kind,
       row.balance,
       row.version,
+      row.createdBy ?? null,
     );
   }
   for (const row of page.entries) {
     sql.exec(
       `INSERT OR REPLACE INTO entries
-         (account_id, version, slot, transfer_id, counterparty, amount, balance_after)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (account_id, version, slot, transfer_id, counterparty, amount,
+          balance_after, written_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       row.accountId,
       row.version,
       slot,
@@ -669,14 +691,15 @@ export function importSlotPage(
       row.counterparty,
       row.amount,
       row.balanceAfter,
+      row.writtenBy ?? null,
     );
   }
   for (const row of page.holds) {
     sql.exec(
       `INSERT OR REPLACE INTO holds
          (account_id, transfer_id, slot, counterparty, amount, check_at, attempt,
-          adopted_from)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          adopted_from, written_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.accountId,
       row.transferId,
       slot,
@@ -685,6 +708,7 @@ export function importSlotPage(
       row.checkAt,
       row.attempt,
       row.adoptedFrom ?? null,
+      row.writtenBy ?? null,
     );
   }
   for (const row of page.lostLegs ?? []) {

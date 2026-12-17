@@ -69,6 +69,11 @@ export interface Account {
   readonly balance: number;
   /** Incremented on every balance change. Starts at 0. */
   readonly version: number;
+  /**
+   * The client that opened the account (attribution, THREAT-MODEL.md
+   * I28); null for an account opened before it was recorded.
+   */
+  readonly createdBy: string | null;
 }
 
 /** What a client asks for when moving money. */
@@ -124,6 +129,11 @@ export interface Entry {
   readonly amount: number;
   /** The account's balance right after this entry. */
   readonly balanceAfter: number;
+  /**
+   * The client that sent the transfer (attribution); null for an entry
+   * made before it was recorded.
+   */
+  readonly by: string | null;
 }
 
 /** One page of an account's history. */
@@ -211,6 +221,7 @@ type AccountRow = {
   kind: string;
   balance: number;
   version: number;
+  created_by: string | null;
 };
 
 type EntryRow = {
@@ -219,6 +230,7 @@ type EntryRow = {
   counterparty: string;
   amount: number;
   balance_after: number;
+  written_by: string | null;
 };
 
 function toAccount(row: AccountRow): Account {
@@ -228,6 +240,7 @@ function toAccount(row: AccountRow): Account {
     kind: row.kind === "system" ? "system" : "user",
     balance: row.balance,
     version: row.version,
+    createdBy: row.created_by,
   };
 }
 
@@ -238,6 +251,7 @@ function toEntry(row: EntryRow): Entry {
     counterparty: row.counterparty,
     amount: row.amount,
     balanceAfter: row.balance_after,
+    by: row.written_by,
   };
 }
 
@@ -245,7 +259,7 @@ function toEntry(row: EntryRow): Entry {
 function findAccount(sql: SqlStorage, accountId: string): Account | null {
   const rows = sql
     .exec<AccountRow>(
-      "SELECT account_id, kind, balance, version FROM accounts WHERE account_id = ?",
+      "SELECT account_id, kind, balance, version, created_by FROM accounts WHERE account_id = ?",
       accountId,
     )
     .toArray();
@@ -276,7 +290,8 @@ export function findEntry(
 ): Entry | null {
   const row = sql
     .exec<EntryRow>(
-      `SELECT version, transfer_id, counterparty, amount, balance_after
+      `SELECT version, transfer_id, counterparty, amount, balance_after,
+              written_by
        FROM entries WHERE account_id = ? AND transfer_id = ?`,
       accountId,
       transferId,
@@ -303,6 +318,7 @@ export function ownedAccountSlot(sql: SqlStorage, accountId: string): number {
  * succeeds and reports `created: false`, so a retry after an unknown outcome
  * is harmless.
  *
+ * @param by the client opening it (attribution), or null.
  * @throws DomainError `account_conflict` if it exists with a different kind;
  *   `stale_map` or `slot_migrating` if this shard cannot serve the account.
  */
@@ -310,6 +326,7 @@ export function createAccount(
   sql: SqlStorage,
   accountId: string,
   kind: AccountKind,
+  by: string | null,
 ): CreateAccountOutcome {
   const slot = ownedAccountSlot(sql, accountId);
   const existing = findAccount(sql, accountId);
@@ -323,13 +340,14 @@ export function createAccount(
     return { account: existing, created: false };
   }
   sql.exec(
-    "INSERT INTO accounts (account_id, slot, kind, balance, version) VALUES (?, ?, ?, 0, 0)",
+    "INSERT INTO accounts (account_id, slot, kind, balance, version, created_by) VALUES (?, ?, ?, 0, 0, ?)",
     accountId,
     slot,
     kind,
+    by,
   );
   return {
-    account: { accountId, kind, balance: 0, version: 0 },
+    account: { accountId, kind, balance: 0, version: 0, createdBy: by },
     created: true,
   };
 }
@@ -490,7 +508,10 @@ export function assertCanCredit(
   }
 }
 
-/** Sets a new balance, bumps the version and appends the history entry. */
+/**
+ * Sets a new balance, bumps the version and appends the history entry,
+ * recording `by`, the client that sent the transfer (null for none known).
+ */
 export function postEntry(
   sql: SqlStorage,
   account: Account,
@@ -498,6 +519,7 @@ export function postEntry(
   transferId: string,
   counterparty: string,
   signedAmount: number,
+  by: string | null,
 ): void {
   const balanceAfter = account.balance + signedAmount;
   const version = account.version + 1;
@@ -509,8 +531,9 @@ export function postEntry(
   );
   sql.exec(
     `INSERT INTO entries
-       (account_id, version, slot, transfer_id, counterparty, amount, balance_after)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       (account_id, version, slot, transfer_id, counterparty, amount,
+        balance_after, written_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     account.accountId,
     version,
     slot,
@@ -518,6 +541,7 @@ export function postEntry(
     counterparty,
     signedAmount,
     balanceAfter,
+    by,
   );
 }
 
@@ -536,10 +560,12 @@ export function postEntry(
  *   `insufficient_funds`, `balance_limit_exceeded`, `idempotency_conflict`,
  *   `transfer_in_progress`, and `stale_map` or `slot_migrating` if either
  *   account's slot is not owned by this shard.
+ * @param by the client that sent it (attribution), or null.
  */
 export function applyTransfer(
   sql: SqlStorage,
   request: TransferRequest,
+  by: string | null,
 ): TransferOutcome {
   validateTransferRequest(request);
   const fromSlot = ownedAccountSlot(sql, request.fromAccount);
@@ -584,10 +610,10 @@ export function applyTransfer(
   }
 
   if (applied !== "debit") {
-    postEntry(sql, from, fromSlot, transferId, to.accountId, -amount);
+    postEntry(sql, from, fromSlot, transferId, to.accountId, -amount, by);
   }
   if (applied !== "credit") {
-    postEntry(sql, to, toSlot, transferId, from.accountId, amount);
+    postEntry(sql, to, toSlot, transferId, from.accountId, amount, by);
   }
   return { transfer: request, replayed: false };
 }
@@ -629,7 +655,8 @@ export function listEntries(
   // second query.
   const rows = sql
     .exec<EntryRow>(
-      `SELECT version, transfer_id, counterparty, amount, balance_after
+      `SELECT version, transfer_id, counterparty, amount, balance_after,
+              written_by
        FROM entries WHERE account_id = ? AND version > ?
        ORDER BY version LIMIT ?`,
       accountId,

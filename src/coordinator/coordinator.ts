@@ -120,6 +120,11 @@ export interface TxnRecord {
    * Never applied later: an in-doubt hold of one is told to abort.
    */
   readonly lostAccounts: readonly string[];
+  /**
+   * The client that sent the attempt (attribution), handed on with its
+   * legs; null for a record from before it was kept.
+   */
+  readonly by: string | null;
 }
 
 /**
@@ -294,6 +299,14 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     name: "remembered key-value transactions without a rowid",
     statements: KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
   },
+  {
+    version: 8,
+    name: "the client that sent each transfer",
+    // Attribution (THREAT-MODEL.md, I28): handed to both legs' prepares,
+    // and so to the entries their commits make. NULL for a record from
+    // before: its legs record no client.
+    statements: ["ALTER TABLE txns ADD COLUMN written_by TEXT"],
+  },
 ];
 
 type TxnRow = {
@@ -311,6 +324,7 @@ type TxnRow = {
   attempt: number;
   known_since: number | null;
   lost_accounts: string | null;
+  written_by: string | null;
 };
 
 function toRecord(row: TxnRow): TxnRecord {
@@ -332,6 +346,7 @@ function toRecord(row: TxnRow): TxnRecord {
     attempt: row.attempt,
     knownSince: row.known_since ?? 0,
     lostAccounts: row.lost_accounts === null ? [] : parseIds(row.lost_accounts),
+    by: row.written_by,
   };
 }
 
@@ -359,7 +374,7 @@ function sameTransfer(a: TransferRequest, b: TransferRequest): boolean {
 /** The two legs of an attempt: the debit first, then the credit. */
 function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
   const { transferId, fromAccount, toAccount, amount } = record.transfer;
-  const { attempt } = record;
+  const { attempt, by } = record;
   return [
     {
       transferId,
@@ -367,6 +382,7 @@ function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
       counterparty: toAccount,
       amount: -amount,
       attempt,
+      by,
     },
     {
       transferId,
@@ -374,6 +390,7 @@ function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
       counterparty: fromAccount,
       amount,
       attempt,
+      by,
     },
   ];
 }
@@ -471,12 +488,15 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   async run(
     request: TransferRequest,
     requestId: string,
+    by: string | null = null,
   ): Promise<Result<TransferOutcome>> {
     // Date.now() inside a Durable Object only moves on across I/O, which is
     // exactly the granularity wanted here: each phase is I/O.
     const startedAt = Date.now();
     const begun = capture(() =>
-      this.ctx.storage.transactionSync(() => this.begin(request, requestId)),
+      this.ctx.storage.transactionSync(() =>
+        this.begin(request, requestId, by),
+      ),
     );
     if (!begun.ok) {
       return begun;
@@ -646,7 +666,11 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    *
    * @throws DomainError `invalid_request`, `idempotency_conflict`.
    */
-  begin(request: TransferRequest, requestId: string): TxnRecord {
+  begin(
+    request: TransferRequest,
+    requestId: string,
+    by: string | null = null,
+  ): TxnRecord {
     this.ensureSchema();
     validateId(request.transferId, "transferId");
     validateId(request.fromAccount, "fromAccount");
@@ -676,8 +700,8 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     this.sql.exec(
       `INSERT OR REPLACE INTO txns
          (transfer_id, from_account, to_account, amount, state, request_id,
-          attempt, due_at, known_since)
-       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?, ?)`,
+          attempt, due_at, known_since, written_by)
+       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?)`,
       request.transferId,
       request.fromAccount,
       request.toAccount,
@@ -686,6 +710,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       attempt,
       Date.now() + RECOVERY_DELAY_MS,
       existing === null ? attempt : existing.knownSince,
+      by,
     );
     return this.require(request.transferId);
   }
@@ -1164,7 +1189,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
           `SELECT transfer_id, from_account, to_account, amount, state,
                   failure_code, failure_reason, replayed, request_id,
                   recovery_attempts, purge_at, attempt, known_since,
-                  lost_accounts
+                  lost_accounts, written_by
            FROM txns WHERE transfer_id = ?`,
           transferId,
         )

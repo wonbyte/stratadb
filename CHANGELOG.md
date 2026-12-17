@@ -10,6 +10,43 @@ changes.
 
 ### Unreleased
 
+- Dry runs: every write (`PUT` and `DELETE /kv/<key>`, `POST
+/transactions/commit`, `PUT /ledger/accounts/<id>`, `POST
+/ledger/transfers`, `POST /kv-undo`) takes `X-Stratadb-Dry-Run: true`,
+  and then runs every check the write would and answers 200 with
+  `dryRun: true` and the `outcome` it would have (or the write's own
+  error), writing nothing. The Shard's new `dryRun*` RPCs run the write's
+  own code in a transaction they roll back (`rehearse`,
+  `src/shard/base.ts`); a dry run uploads no R2 object and calls no
+  coordinator (a commit across slots and a transfer across shards are
+  checked on each shard). A read-only client and read-only mode may
+  dry-run; the header on a route without a dry run, or a value other than
+  `true`/`false`, answers 400. MCP write tools take `dry_run`. A new
+  semguard rule, `dry-runs-write-nothing`, checks that every `dryRun*`
+  method rehearses and writes nothing. THREAT-MODEL.md I27.
+- Attribution: every change records the client whose token made it.
+  Shard migration 30 adds nullable `written_by` to key-value versions,
+  prepared parts, holds and ledger entries and `created_by` to accounts
+  (and recreates their change-log triggers); coordinator migration 8 adds
+  it to transfer records. It is shown as `by` in the change feed and in
+  ledger entries, `createdBy` on accounts, and `written_by` /
+  `created_by` in export stream records (docs/export: add the columns to
+  an existing sink's schema). `GET /kv-changes?by=<client>` follows one
+  client's changes; `kv_changes` takes `by`. An operator's restore of keys
+  is recorded as `admin`. Rows from before, and from old code during a
+  rollout, read null. THREAT-MODEL.md I28.
+- `POST /kv-undo` puts keys (a prefix's changes since a feed cursor,
+  optionally only one client's, or listed keys) back as they were at the
+  cursor, as one conditional commit that never overwrites a later write:
+  409 `transaction_conflict` lists the keys that changed (`changed`).
+  Keys created since are deleted, deleted keys come back, large values
+  are restored as copies of their R2 objects. At most 16 keys (400 with
+  `changedKeys` beyond), within the five minutes of history
+  (`cursor_expired` past them); ledger entries are never undone. It needs
+  an `Idempotency-Key`, respects scope and read-only, and takes a dry
+  run. MCP tool `kv_undo`. Not a new protocol: no spock model. THREAT-MODEL.md I29.
+- Error bodies may carry fields of their own beside the standard ones
+  (an undo's `changed`, `changedKeys`, `unrestorableKeys`, `largeKeys`).
 - semguard's `no-await-in-transactionSync` saw only promise-returning
   methods declared in the file of the transaction: since the Shard and the
   Directory became class chains, `void this.scheduleAlarm()` in a
@@ -1315,6 +1352,14 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- `dryRun: true` on `kv.put`, `kv.delete`, `transactions.commit`,
+  `ledger.openAccount`, `ledger.transfer` and `kv.undo` checks the write
+  and writes nothing; results carry `dryRun` (`kv.delete` and
+  `ledger.openAccount` answer a `DeleteDryRun` / `AccountDryRun`).
+- `kv.undo({ cursors, prefix, by } | { cursors, keys })` (`POST /kv-undo`).
+- `KvChange.by`, `Entry.by`, `Account.createdBy`, and a `by` filter on
+  `kv.changes` and `kv.watchPrefix`.
+- `StrataError.details`: an error body's fields beside the standard ones.
 - `StrataError` has `retryable` and `hint`, the server's guidance for its
   code, or `null` from a server that sends none. A 429 or 503 marked
   `retryable: false` (such as `misconfigured`) is no longer retried; the

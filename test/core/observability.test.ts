@@ -57,6 +57,8 @@ describe("routeNameOf", () => {
     ["/kv/some/secret/key", "/kv"],
     ["/kv/", "/kv"],
     ["/kv-changes", "/kv-changes"],
+    ["/kv-undo", "/kv-undo"],
+    ["/kv-undo/x", "other"],
     ["/kv-changes/extra", "other"],
     ["/whoami", "/whoami"],
     ["/whoami/extra", "other"],

@@ -56,6 +56,7 @@ import {
 } from "./kv";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
 import { MAX_COMMIT_BODY_BYTES } from "./transactions";
+import { DRY_RUN_HEADER } from "../worker/dry-run";
 
 /** The MCP versions served, newest first: the first is offered by default. */
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
@@ -104,6 +105,8 @@ const INSTRUCTIONS = [
   "Writes are applied at most once per idempotency key. Each write tool returns the `idempotencyKey` it used (generated when you pass none); if a write fails with an outcome that may be unknown (`unavailable`, `overloaded`, `transfer_in_progress`, `internal`, or no answer at all), retry it with that same `idempotency_key` (for a transfer, the same `transfer_id`), never a new one. `read_only`, `rate_limited`, `key_locked`, `stale_map` and `slot_migrating` changed nothing: wait `retryAfter` seconds and retry.",
   "Avoid lost updates: read with `kv_get`, then write with `if_version`, or commit with `transaction_commit` listing every key you read; `precondition_failed` and `transaction_conflict` mean re-read and try again.",
   "Keys that are listed, followed or read in one transaction share a {hash tag}, such as `{order:42}:lines`. Ledger amounts are integers in minor units.",
+  "Every write tool takes `dry_run: true`: it runs every check the write would (scope, conditions, balances, the idempotency key's earlier use) and answers `dryRun: true` with the `outcome` it would have, writing nothing. It is a check at one moment, not a reservation: the real write may still be refused.",
+  "Every change is recorded with the client that made it (`by` in kv_changes and ledger entries). `kv_undo` puts keys back as they were at a kv_changes cursor, as one conditional commit that never overwrites a later write; it reaches back five minutes at most and never undoes ledger entries.",
   "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
 ].join(" ");
 
@@ -168,6 +171,7 @@ type McpToolName =
   | "ledger_get_account"
   | "ledger_list_entries"
   | "ledger_transfer"
+  | "kv_undo"
   | "whoami";
 
 interface Tool {
@@ -228,6 +232,11 @@ const IDEMPOTENCY_KEY: Schema = {
   description:
     "Makes the write safe to retry: the same key replays the first result instead of writing again (kept 24 hours). Must not start with `auto:` or `@`. Leave it out and one is generated and returned as `idempotencyKey`: pass that back when retrying after an unknown outcome.",
 };
+const DRY_RUN: Schema = {
+  type: "boolean",
+  description:
+    "true checks the write and answers what it would do (`dryRun: true`, `outcome`) without writing anything; a check at this moment, not a reservation.",
+};
 const VERSION: Schema = {
   type: "integer",
   minimum: 0,
@@ -271,6 +280,11 @@ function encode(part: string): string {
 function idempotencyKeyOf(args: Args): string {
   const supplied = args["idempotency_key"];
   return typeof supplied === "string" ? supplied : `mcp-${crypto.randomUUID()}`;
+}
+
+/** The dry-run header, when the call asks for one. */
+function dryRunHeaders(args: Args): Record<string, string> {
+  return args["dry_run"] === true ? { [DRY_RUN_HEADER]: "true" } : {};
 }
 
 /** A write condition as the key-value routes take it. */
@@ -409,12 +423,17 @@ const TOOLS: readonly Tool[] = [
           description: "Create the key only if it does not exist.",
         },
         idempotency_key: IDEMPOTENCY_KEY,
+        dry_run: DRY_RUN,
       },
       ["key", "value"],
     ),
     outputSchema: output({
       key: { type: "string" },
-      outcome: { type: "string", enum: ["created", "updated"] },
+      outcome: {
+        type: "string",
+        enum: ["created", "updated", "would_replay"],
+      },
+      dryRun: { type: "boolean" },
       version: { type: "integer" },
       replayed: { type: "boolean" },
       idempotencyKey: { type: "string" },
@@ -431,6 +450,7 @@ const TOOLS: readonly Tool[] = [
           ...(args["ttl"] === undefined
             ? {}
             : { [TTL_HEADER]: String(args["ttl"]) }),
+          ...dryRunHeaders(args),
           [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
         },
         idempotencyKey,
@@ -445,14 +465,21 @@ const TOOLS: readonly Tool[] = [
     name: "kv_delete",
     title: "Delete a key",
     description:
-      "Deletes a key. Succeeds whether or not it existed. `if_version` deletes only if the key is still at that version. Returns the `idempotencyKey` used: retry an unknown outcome with it.",
+      "Deletes a key. Succeeds whether or not it existed. `if_version` deletes only if the key is still at that version. Returns the `idempotencyKey` used: retry an unknown outcome with it. With `dry_run`, answers `outcome` (deleted, absent or would_replay) and deletes nothing.",
     inputSchema: object(
-      { key: KEY, if_version: VERSION, idempotency_key: IDEMPOTENCY_KEY },
+      {
+        key: KEY,
+        if_version: VERSION,
+        idempotency_key: IDEMPOTENCY_KEY,
+        dry_run: DRY_RUN,
+      },
       ["key"],
     ),
     outputSchema: output({
       key: { type: "string" },
       deleted: { type: "boolean" },
+      dryRun: { type: "boolean" },
+      outcome: { type: "string", enum: ["deleted", "absent", "would_replay"] },
       snapshot: { type: ["integer", "null"] },
       idempotencyKey: { type: "string" },
     }),
@@ -464,12 +491,16 @@ const TOOLS: readonly Tool[] = [
         path: `/kv/${encode(str(args, "key"))}`,
         headers: {
           ...conditionHeaders(args),
+          ...dryRunHeaders(args),
           [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
         },
         idempotencyKey,
       };
     },
     read: async (response, args) => {
+      if (args["dry_run"] === true) {
+        return { ok: true, value: await jsonBody(response) };
+      }
       await response.body?.cancel();
       return {
         ok: true,
@@ -564,6 +595,13 @@ const TOOLS: readonly Tool[] = [
           minimum: 0,
           maximum: MAX_CHANGES_WAIT_SECONDS,
         },
+        by: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_ID_BYTES,
+          description:
+            "Only the changes this client made (a client name, as whoami shows it); the cursor still moves past the others.",
+        },
       },
       ["prefix"],
     ),
@@ -582,6 +620,7 @@ const TOOLS: readonly Tool[] = [
         cursor: opt(args, "cursor"),
         limit: opt(args, "limit"),
         wait: opt(args, "wait"),
+        by: opt(args, "by"),
       },
     }),
   },
@@ -648,10 +687,13 @@ const TOOLS: readonly Tool[] = [
           ),
         },
         idempotency_key: IDEMPOTENCY_KEY,
+        dry_run: DRY_RUN,
       },
       ["writes"],
     ),
     outputSchema: output({
+      dryRun: { type: "boolean" },
+      outcome: { type: "string", enum: ["committed", "would_replay"] },
       snapshots: { type: "object" },
       versions: { type: "object" },
       replayed: { type: "boolean" },
@@ -664,7 +706,10 @@ const TOOLS: readonly Tool[] = [
         method: "POST",
         path: "/transactions/commit",
         json: { reads: args["reads"] ?? [], writes: args["writes"] },
-        headers: { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey },
+        headers: {
+          ...dryRunHeaders(args),
+          [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
+        },
         idempotencyKey,
       };
     },
@@ -682,10 +727,14 @@ const TOOLS: readonly Tool[] = [
       {
         account_id: ID,
         kind: { type: "string", enum: ["user", "system"] },
+        dry_run: DRY_RUN,
       },
       ["account_id"],
     ),
     outputSchema: output({
+      dryRun: { type: "boolean" },
+      outcome: { type: "string", enum: ["created", "existed"] },
+      account: { type: "object" },
       accountId: { type: "string" },
       kind: { type: "string" },
       balance: { type: "integer" },
@@ -696,14 +745,18 @@ const TOOLS: readonly Tool[] = [
       method: "PUT",
       path: `/ledger/accounts/${encode(str(args, "account_id"))}`,
       json: args["kind"] === undefined ? {} : { kind: args["kind"] },
+      headers: dryRunHeaders(args),
     }),
-    read: async (response) => ({
-      ok: true,
-      value: {
-        ...(await jsonBody(response)),
-        created: response.status === 201,
-      },
-    }),
+    read: async (response, args) => {
+      const body = await jsonBody(response);
+      return {
+        ok: true,
+        value:
+          args["dry_run"] === true
+            ? body
+            : { ...body, created: response.status === 201 },
+      };
+    },
   },
   {
     name: "ledger_get_account",
@@ -759,6 +812,11 @@ const TOOLS: readonly Tool[] = [
         from_account: ID,
         to_account: ID,
         amount: { type: "integer", minimum: 1 },
+        dry_run: {
+          ...DRY_RUN,
+          description:
+            "true checks the transfer (scope, accounts, funds, the transfer id's earlier use) on each account's shard and moves nothing; a check at this moment, not a reservation of the funds.",
+        },
       },
       ["transfer_id", "from_account", "to_account", "amount"],
     ),
@@ -771,9 +829,81 @@ const TOOLS: readonly Tool[] = [
         toAccount: args["to_account"],
         amount: args["amount"],
       },
-      headers: { [IDEMPOTENCY_KEY_HEADER]: str(args, "transfer_id") },
+      headers: {
+        ...dryRunHeaders(args),
+        [IDEMPOTENCY_KEY_HEADER]: str(args, "transfer_id"),
+      },
       idempotencyKey: str(args, "transfer_id"),
     }),
+    read: async (response) => ({
+      ok: true,
+      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "kv_undo",
+    title: "Undo changes to keys",
+    description: `Puts keys back as they were at a kv_changes \`cursor\` (one per slot): with \`prefix\` (and one cursor), every key under it that changed since, only those changed by client \`by\` when given; or the listed \`keys\`. Keys that did not exist then are deleted, deleted ones come back. Applied as one commit that fails with \`transaction_conflict\` (listing the keys in \`changed\`) if any of them changed meanwhile: it never overwrites a later write. At most ${MAX_TXN_WRITES} keys: with more, \`invalid_request\` lists them in \`changedKeys\`; undo them by \`keys\` a page at a time. Only within five minutes (\`cursor_expired\` past that). Ledger entries are never undone: reverse a transfer with a new one. \`dry_run\` answers the plan and writes nothing.`,
+    inputSchema: object(
+      {
+        cursors: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          minItems: 1,
+          maxItems: MAX_TXN_WRITES,
+          description:
+            "The point to go back to: a kv_changes cursor for each slot of the keys (one for a prefix).",
+        },
+        prefix: PREFIX,
+        by: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_ID_BYTES,
+          description:
+            "With prefix: only the keys this client changed (a client name).",
+        },
+        keys: {
+          type: "array",
+          items: KEY,
+          minItems: 1,
+          maxItems: MAX_TXN_WRITES,
+          description: "The keys to put back, instead of a prefix.",
+        },
+        idempotency_key: IDEMPOTENCY_KEY,
+        dry_run: DRY_RUN,
+      },
+      ["cursors"],
+    ),
+    outputSchema: output({
+      dryRun: { type: "boolean" },
+      outcome: {
+        type: "string",
+        enum: ["undone", "nothing_to_undo", "would_replay"],
+      },
+      keys: { type: "array" },
+      snapshots: { type: "object" },
+      replayed: { type: "boolean" },
+      idempotencyKey: { type: "string" },
+    }),
+    annotations: write(true, true),
+    build: (args) => {
+      const idempotencyKey = idempotencyKeyOf(args);
+      return {
+        method: "POST",
+        path: "/kv-undo",
+        json: {
+          cursors: args["cursors"],
+          ...(args["prefix"] === undefined ? {} : { prefix: args["prefix"] }),
+          ...(args["by"] === undefined ? {} : { by: args["by"] }),
+          ...(args["keys"] === undefined ? {} : { keys: args["keys"] }),
+        },
+        headers: {
+          ...dryRunHeaders(args),
+          [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
+        },
+        idempotencyKey,
+      };
+    },
     read: async (response) => ({
       ok: true,
       value: { ...(await jsonBody(response)), replayed: replayed(response) },

@@ -1,0 +1,562 @@
+/**
+ * POST /kv-undo: puts keys back as they were at a point of the change
+ * feed, as one conditional commit.
+ *
+ *   { "cursors": ["1.16.j"], "prefix": "{user:42}:", "by": "agent" }
+ *   { "cursors": ["1.16.j", "1.2a.k"], "keys": ["{a}x", "{b}y"] }
+ *
+ * The point is a change-feed cursor per slot (GET /kv-changes gives one,
+ * and `x-stratadb-snapshot` is the same number for one key): the undo
+ * restores each key to what a snapshot read at that point sees. With a
+ * `prefix` (one slot, one cursor) the keys are those the feed shows
+ * changed after the cursor, by the client `by` only when it is given;
+ * with `keys`, those keys (every key's slot needs its cursor).
+ *
+ * The plan: for each key, its value at the point and its version now. A
+ * key whose version is unchanged is left alone; one that did not exist
+ * then is deleted; one that did gets that value back (its time-to-live
+ * as it was, a large value as a copy of its R2 object, which must still
+ * exist), as a new version. The plan is applied as ONE commit
+ * (routes/transactions.ts runCommit: one slot on its shard, several by
+ * the coordinator's two-phase commit) whose reads are every planned key
+ * at the version the plan saw: if any changed since, nothing is undone,
+ * and the answer (409 `transaction_conflict`) lists which, so a later
+ * write by anyone is never overwritten (THREAT-MODEL.md, I29). It is the
+ * existing multi-slot commit with conditions, not a new protocol.
+ *
+ * Limits: at most MAX_TXN_WRITES keys (the commit's limit); a prefix with
+ * more changed keys is refused with their list, to undo by `keys` a page
+ * at a time. Only within the history the shards keep: superseded versions
+ * live five minutes (VERSION_RETENTION_MS, kv.ts), and a point older than
+ * that is `cursor_expired`. Ledger entries are never undone: money moves
+ * only by transfers, and a transfer is reversed by a new one.
+ *
+ * Like every write: scope before any shard call (every key undone must be
+ * one the token may write), an Idempotency-Key (stored per client as a
+ * commit's), refused for read-only clients and in maintenance, and a dry
+ * run (`X-Stratadb-Dry-Run: true`) that plans, checks and writes nothing.
+ */
+
+import { ownedBucket } from "../core/bucket-owner";
+import { sha256Hex } from "../core/digest";
+import { DomainError } from "../core/errors";
+import { maxJsonArray, maxJsonString, MAX_KEY_BYTES } from "../core/validation";
+import { validateKey, validatePrefix } from "../core/validation";
+import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
+import {
+  compareKeys,
+  MAX_CHANGES_LIMIT,
+  MAX_TXN_WRITES,
+  prefixSlot,
+  validateClientIdempotencyKey,
+  type KvItem,
+  type KvRead,
+  type KvWrite,
+} from "../kv/kv";
+import {
+  BINARY_TYPE,
+  blobObjectKey,
+  discardBlob,
+  uploadBlob,
+} from "../kv/large-values";
+import { slotOf } from "../slots/partition";
+import { validateClientName } from "../worker/clients";
+import { isDryRun } from "../worker/dry-run";
+import {
+  dispatch,
+  jsonResponse,
+  readJsonObject,
+  type RequestContext,
+} from "../worker/http";
+import {
+  requireKeys,
+  requirePrefix,
+  storedIdempotencyKey,
+} from "../worker/scope";
+import { CHANGE_CURSOR_PATTERN, decodeChangeCursor, dryRunAnswer } from "./kv";
+import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { runCommit } from "./transactions";
+
+/** Most cursors (slots) one undo names: one per key at most. */
+const MAX_UNDO_CURSORS = MAX_TXN_WRITES;
+
+/** A change-feed cursor's longest form ("1." + 2 + "." + 11). */
+const MAX_CURSOR_LENGTH = 16;
+
+/**
+ * Largest undo body: the most keys of the longest length with every byte
+ * JSON-escaped, a prefix as long, the cursors, a client name, and 1 KiB
+ * for the field names and punctuation.
+ */
+export const MAX_UNDO_BODY_BYTES =
+  1024 +
+  maxJsonArray(MAX_TXN_WRITES, MAX_KEY_BYTES) +
+  maxJsonString(MAX_KEY_BYTES) +
+  maxJsonArray(MAX_UNDO_CURSORS, MAX_CURSOR_LENGTH);
+
+/**
+ * Most change-feed pages an undo of a prefix reads to find its keys: each
+ * is a bounded look at the slot (MAX_CHANGES_LIMIT changes, 10,000
+ * versions), and five minutes of a busy slot's history fits in far fewer.
+ */
+const MAX_FEED_PAGES = 20;
+
+/** Most changed keys a refusal lists, for the caller to page by `keys`. */
+const MAX_LISTED_KEYS = 200;
+
+/** What happens to one key. */
+type Action = "restored" | "deleted" | "unchanged";
+
+/** One key of the plan. */
+interface PlannedKey {
+  readonly key: string;
+  /** Its value at the point; version null when it did not exist then. */
+  readonly then: KvItem;
+  /** Its version now (null: absent), which the commit is conditioned on. */
+  readonly now: number | null;
+  readonly action: Action;
+}
+
+function invalid(
+  reason: string,
+  details?: Readonly<Record<string, unknown>>,
+): DomainError {
+  return new DomainError("invalid_request", reason, details);
+}
+
+/** The slot a cursor is of, for a cursor that matched the pattern. */
+function cursorSlot(cursor: string): number {
+  return parseInt(cursor.split(".")[1] ?? "", 36);
+}
+
+/** The parsed request. */
+interface UndoRequest {
+  /** Per slot, the sequence to go back to. */
+  readonly points: ReadonlyMap<number, number>;
+  readonly prefix: string | null;
+  readonly by: string | null;
+  readonly keys: readonly string[] | null;
+}
+
+/**
+ * Parses and validates the body, and checks the token's scope over every
+ * key or the prefix before anything else is done.
+ * @throws DomainError `invalid_request`, `forbidden`.
+ */
+function parseUndo(
+  ctx: RequestContext,
+  body: Record<string, unknown>,
+): UndoRequest {
+  const rawCursors = body["cursors"];
+  if (
+    !Array.isArray(rawCursors) ||
+    rawCursors.length === 0 ||
+    rawCursors.length > MAX_UNDO_CURSORS ||
+    !rawCursors.every(
+      (cursor): cursor is string =>
+        typeof cursor === "string" && CHANGE_CURSOR_PATTERN.test(cursor),
+    )
+  ) {
+    throw invalid(
+      `cursors must be 1 to ${MAX_UNDO_CURSORS} change-feed cursors, one per slot`,
+    );
+  }
+  const points = new Map<number, number>();
+  for (const cursor of rawCursors) {
+    const slot = cursorSlot(cursor);
+    if (points.has(slot)) {
+      throw invalid("cursors names one slot twice");
+    }
+    points.set(slot, decodeChangeCursor(cursor, slot));
+  }
+  const prefix = body["prefix"] ?? null;
+  const rawKeys = body["keys"] ?? null;
+  const rawBy = body["by"] ?? null;
+  const by = rawBy === null ? null : validateClientName(rawBy);
+  if ((prefix === null) === (rawKeys === null)) {
+    throw invalid("send either prefix or keys");
+  }
+  if (prefix !== null) {
+    if (typeof prefix !== "string") {
+      throw invalid("prefix must be a string");
+    }
+    validatePrefix(prefix);
+    requirePrefix(ctx, prefix);
+    const slot = prefixSlot(prefix);
+    if (points.size !== 1 || !points.has(slot)) {
+      throw invalid("an undo of a prefix takes one cursor, of its slot");
+    }
+    return { points, prefix, by, keys: null };
+  }
+  if (by !== null) {
+    throw invalid("by goes with prefix; with keys, every key named is undone");
+  }
+  if (
+    !Array.isArray(rawKeys) ||
+    rawKeys.length === 0 ||
+    rawKeys.length > MAX_TXN_WRITES ||
+    !rawKeys.every((key): key is string => typeof key === "string")
+  ) {
+    throw invalid(`keys must be 1 to ${MAX_TXN_WRITES} keys`);
+  }
+  rawKeys.forEach(validateKey);
+  if (new Set(rawKeys).size !== rawKeys.length) {
+    throw invalid("keys names a key twice");
+  }
+  requireKeys(ctx, rawKeys);
+  const slots = new Set(rawKeys.map(slotOf));
+  if (
+    [...slots].some((slot) => !points.has(slot)) ||
+    points.size !== slots.size
+  ) {
+    throw invalid("cursors must name exactly the slots of the keys, one each");
+  }
+  return { points, prefix: null, by: null, keys: rawKeys };
+}
+
+/**
+ * The keys a prefix's feed shows changed after the point (by `by` when
+ * given), in key order.
+ * @throws DomainError `cursor_expired` past the history kept;
+ *   `invalid_request`, with the keys, when more than an undo may take.
+ */
+async function changedKeys(
+  ctx: RequestContext,
+  prefix: string,
+  from: number,
+  by: string | null,
+): Promise<string[]> {
+  const keys = new Set<string>();
+  let cursor = from;
+  for (let page = 0; ; page++) {
+    if (page === MAX_FEED_PAGES) {
+      throw invalid(
+        "too much has changed under the prefix since the cursor to plan an undo; undo by keys",
+      );
+    }
+    // semguard: -typescript/no-await-in-loop -- the feed's pages follow one another: each starts at the cursor the last returned
+    const changes = await callSharedOwner(ctx.env, [prefix], (shard) =>
+      shard.kvChanges({
+        prefix,
+        from: cursor,
+        limit: MAX_CHANGES_LIMIT,
+        waitMs: 0,
+        by,
+      }),
+    );
+    if (changes === NOT_COLOCATED) {
+      throw new Error("a prefix lives in one slot");
+    }
+    for (const change of changes.changes) {
+      // Filtered here too: a shard from before the filter sends all.
+      if (by === null || change.by === by) {
+        keys.add(change.key);
+      }
+    }
+    cursor = changes.cursor;
+    if (!changes.more) {
+      break;
+    }
+  }
+  const sorted = [...keys].sort(compareKeys);
+  if (sorted.length > MAX_TXN_WRITES) {
+    throw invalid(
+      `${sorted.length} keys changed under the prefix since the cursor; an undo takes at most ${MAX_TXN_WRITES}: undo them by keys, a page at a time`,
+      { changedKeys: sorted.slice(0, MAX_LISTED_KEYS) },
+    );
+  }
+  return sorted;
+}
+
+/**
+ * Reads the keys of one slot at the point and now, and plans each.
+ * @throws DomainError `cursor_expired` when the point's versions are gone.
+ */
+async function planSlot(
+  ctx: RequestContext,
+  keys: readonly string[],
+  point: number,
+): Promise<PlannedKey[]> {
+  const [first] = keys;
+  if (first === undefined) {
+    return [];
+  }
+  let then;
+  try {
+    then = await callOwner(ctx.env, [first], (shard) =>
+      shard.readKeys(keys, point),
+    );
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "snapshot_expired") {
+      throw new DomainError(
+        "cursor_expired",
+        "the history back to that cursor is gone (versions are kept five minutes): nothing was undone",
+      );
+    }
+    throw error;
+  }
+  const now = await callOwner(ctx.env, [first], (shard) =>
+    shard.readKeys(keys, null),
+  );
+  return keys.map((key, index) => {
+    const before = then.items[index];
+    const current = now.items[index];
+    if (before === undefined || current === undefined) {
+      throw new Error("a shard answered a read of keys with fewer items");
+    }
+    const action: Action =
+      before.version === current.version
+        ? "unchanged"
+        : before.version === null
+          ? "deleted"
+          : "restored";
+    return { key, then: before, now: current.version, action };
+  });
+}
+
+/** A fingerprint of the request (not the plan, which a retry redoes). */
+function fingerprintOf(undo: UndoRequest): Promise<string> {
+  return sha256Hex(
+    JSON.stringify([
+      "kv-undo",
+      [...undo.points].sort(([a], [b]) => a - b),
+      undo.prefix,
+      undo.by,
+      undo.keys,
+    ]),
+  );
+}
+
+/**
+ * The writes of the plan. A large value is restored as a copy of its R2
+ * object (references are one write's own, large-values.ts), uploaded
+ * here; a dry run only checks that the object is there.
+ * @throws DomainError `invalid_request` naming the keys whose large value
+ *   is gone, or when large values would need a commit across slots (only
+ *   a commit of one slot carries them).
+ */
+async function writesOf(
+  ctx: RequestContext,
+  plan: readonly PlannedKey[],
+  dryRun: boolean,
+  slots: number,
+): Promise<{ writes: KvWrite[]; uploads: string[] }> {
+  const restored = plan.filter((item) => item.action !== "unchanged");
+  const large = restored.flatMap((item) => {
+    const blob = item.then.blob ?? null;
+    return item.action === "restored" && blob !== null ? [{ item, blob }] : [];
+  });
+  if (large.length > 0 && slots > 1) {
+    throw invalid(
+      "large values are undone only by an undo of keys of one slot; undo them separately",
+      { largeKeys: large.map(({ item }) => item.key) },
+    );
+  }
+  const objects = await Promise.all(
+    large.map(async ({ item, blob }) => {
+      const key = blobObjectKey(blob);
+      return dryRun
+        ? { item, object: await ctx.env.BACKUPS.head(key), bytes: null }
+        : await ctx.env.BACKUPS.get(key).then(async (object) => ({
+            item,
+            object,
+            bytes: object === null ? null : await object.arrayBuffer(),
+          }));
+    }),
+  );
+  const gone = objects.filter((entry) => entry.object === null);
+  if (gone.length > 0) {
+    throw invalid(
+      "a large value to restore is no longer stored; leave its key out of the undo",
+      { unrestorableKeys: gone.map((entry) => entry.item.key) },
+    );
+  }
+  const copies = new Map<string, string>();
+  const uploads: string[] = [];
+  if (!dryRun) {
+    const bucket =
+      objects.length === 0
+        ? null
+        : await ownedBucket(ctx.env.BACKUPS, ctx.env.DEPLOYMENT);
+    for (const entry of objects) {
+      if (bucket === null || entry.bytes === null || entry.object === null) {
+        continue;
+      }
+      // semguard: -typescript/no-await-in-loop -- a few uploads at most (one slot's large values), each recorded for clean-up as it lands
+      const copy = await uploadBlob(
+        bucket,
+        entry.bytes,
+        entry.object.httpMetadata?.contentType === BINARY_TYPE,
+      );
+      uploads.push(copy.blob);
+      copies.set(entry.item.key, copy.blob);
+    }
+  }
+  const writes = restored.map((item): KvWrite => {
+    if (item.action === "deleted") {
+      return { key: item.key, value: null };
+    }
+    const blob = item.then.blob ?? null;
+    return {
+      key: item.key,
+      value: blob === null ? item.then.value : "",
+      expiresAt: item.then.expiresAt ?? null,
+      // A dry run names the version's own object: nothing is kept.
+      ...(blob === null ? {} : { blob: copies.get(item.key) ?? blob }),
+    };
+  });
+  return { writes, uploads };
+}
+
+/** The keys that changed since the plan read them, for a conflict. */
+async function changedSince(
+  ctx: RequestContext,
+  plan: readonly PlannedKey[],
+): Promise<{ key: string; planned: number | null; now: number | null }[]> {
+  const bySlot = new Map<number, PlannedKey[]>();
+  for (const item of plan) {
+    const slot = slotOf(item.key);
+    bySlot.set(slot, [...(bySlot.get(slot) ?? []), item]);
+  }
+  const reads = await Promise.all(
+    [...bySlot.values()].map(async (items) => {
+      const first = items[0];
+      if (first === undefined) {
+        return [];
+      }
+      const keys = items.map((item) => item.key);
+      const view = await callOwner(ctx.env, [first.key], (shard) =>
+        shard.readKeys(keys, null),
+      );
+      return items.map((item, index) => ({
+        key: item.key,
+        planned: item.now,
+        now: view.items[index]?.version ?? null,
+      }));
+    }),
+  );
+  return reads.flat().filter((item) => item.planned !== item.now);
+}
+
+async function postUndo(ctx: RequestContext): Promise<Response> {
+  const dryRun = isDryRun(ctx.request);
+  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) {
+    throw invalid("the Idempotency-Key header is required");
+  }
+  validateClientIdempotencyKey(supplied);
+  const idempotencyKey = await storedIdempotencyKey(ctx, supplied);
+  const body = await readJsonObject(ctx.request, MAX_UNDO_BODY_BYTES);
+  // Scope is checked in here (before a malformed request's other
+  // refusals), and again below where the rules see it: before any shard
+  // call (THREAT-MODEL.md, I5).
+  const undo = parseUndo(ctx, body);
+  if (undo.prefix !== null) {
+    requirePrefix(ctx, undo.prefix);
+  } else {
+    requireKeys(ctx, undo.keys ?? []);
+  }
+  let keys: readonly string[];
+  if (undo.prefix !== null) {
+    const from = [...undo.points.values()][0] ?? 0;
+    keys = await changedKeys(ctx, undo.prefix, from, undo.by);
+    // Under the prefix, and so in scope; checked again all the same.
+    requireKeys(ctx, keys);
+  } else {
+    keys = undo.keys ?? [];
+  }
+  const bySlot = new Map<number, string[]>();
+  for (const key of keys) {
+    const slot = slotOf(key);
+    bySlot.set(slot, [...(bySlot.get(slot) ?? []), key]);
+  }
+  const plan = (
+    await Promise.all(
+      [...bySlot].map(([slot, slotKeys]) =>
+        planSlot(ctx, slotKeys, undo.points.get(slot) ?? 0),
+      ),
+    )
+  ).flat();
+  const { writes, uploads } = await writesOf(ctx, plan, dryRun, bySlot.size);
+  const summary = plan.map((item) => ({
+    key: item.key,
+    action: item.action,
+    restoredVersion: item.then.version,
+    fromVersion: item.now,
+  }));
+  if (writes.length === 0) {
+    const body = { outcome: "nothing_to_undo", keys: summary };
+    return dryRun ? dryRunAnswer(body) : jsonResponse(200, body);
+  }
+  // Every key of the plan is read at the version the plan saw, the
+  // unchanged ones too, so that the commit spans the same slots on a
+  // retry, and nothing anyone wrote since is overwritten.
+  const reads: KvRead[] = plan.map((item) => ({
+    key: item.key,
+    version: item.now,
+  }));
+  let result;
+  try {
+    result = await runCommit(
+      ctx,
+      {
+        reads,
+        writes,
+        idempotencyKey,
+        fingerprint: await fingerprintOf(undo),
+      },
+      dryRun,
+    );
+  } catch (error) {
+    if (
+      uploads.length > 0 &&
+      error instanceof DomainError &&
+      error.code !== "unavailable"
+    ) {
+      // Refused: no version kept these copies.
+      for (const upload of uploads) {
+        ctx.waitUntil(discardBlob(ctx.env.BACKUPS, upload));
+      }
+    }
+    if (error instanceof DomainError && error.code === "transaction_conflict") {
+      throw new DomainError(
+        "transaction_conflict",
+        "keys changed since the undo read them, so nothing was undone; nothing written since is overwritten",
+        { changed: await changedSince(ctx, plan) },
+      );
+    }
+    throw error;
+  }
+  if (result.replayed) {
+    // The first attempt's commit, with its own copies: these are unused.
+    for (const upload of uploads) {
+      ctx.waitUntil(discardBlob(ctx.env.BACKUPS, upload));
+    }
+  }
+  const answer = {
+    outcome: dryRun && result.replayed ? "would_replay" : "undone",
+    keys: summary.map((item) => ({
+      ...item,
+      version:
+        item.action === "unchanged"
+          ? item.fromVersion
+          : (result.versions[item.key] ?? null),
+    })),
+    snapshots: result.snapshots,
+  };
+  if (dryRun) {
+    return dryRunAnswer(answer);
+  }
+  return jsonResponse(
+    200,
+    answer,
+    result.replayed ? { [REPLAYED_HEADER]: "true" } : {},
+  );
+}
+
+/** Handles /kv-undo. */
+export function handleKvUndo(
+  ctx: RequestContext,
+): Promise<Response> | Response {
+  return dispatch(ctx, { POST: postUndo });
+}

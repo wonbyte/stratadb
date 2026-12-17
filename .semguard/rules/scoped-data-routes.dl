@@ -2,7 +2,7 @@
 %
 % A per-client token may hold a scope: key prefixes and a ledger level
 % (src/worker/clients.ts). The data routes (src/routes/kv.ts, routes/batch.ts,
-% routes/transactions.ts, routes/ledger.ts) check it with `requireKeys`,
+% routes/transactions.ts, routes/ledger.ts, routes/undo.ts) check it with `requireKeys`,
 % `requirePrefix` or `requireLedger` (src/worker/scope.ts) before any shard,
 % coordinator, read cache or R2 object is reached, so a refused request
 % changes nothing and reveals nothing (THREAT-MODEL.md, I5, I7, I9).
@@ -20,7 +20,7 @@
 
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger)\.ts$").
+  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|undo)\.ts$").
 
 scope_check("src/worker/scope.ts#requireKeys").
 scope_check("src/worker/scope.ts#requirePrefix").

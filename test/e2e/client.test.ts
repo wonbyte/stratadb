@@ -961,6 +961,103 @@ describe("client: ledger", () => {
   });
 });
 
+describe("client: dry runs, attribution and undo", () => {
+  it("dry-runs writes, writing nothing", async () => {
+    const db = client();
+    const key = `{${unique("cdry")}}:k`;
+    const rehearsed = await db.kv.put(key, "v", { dryRun: true });
+    expect(rehearsed).toMatchObject({
+      key,
+      created: true,
+      dryRun: true,
+      replayed: false,
+    });
+    expect(await db.kv.get(key)).toBeNull();
+    const written = await db.kv.put(key, "v", { idempotencyKey: "ck-1" });
+    expect(written.dryRun).toBe(false);
+    expect(
+      await db.kv.put(key, "v", { idempotencyKey: "ck-1", dryRun: true }),
+    ).toMatchObject({ replayed: true, dryRun: true });
+    expect(await db.kv.delete(key, { dryRun: true })).toEqual({
+      dryRun: true,
+      key,
+      outcome: "deleted",
+    });
+    expect(await db.kv.delete(key)).toBeUndefined();
+    const commit = await db.transactions.commit(
+      { writes: [{ key, value: "c" }] },
+      { dryRun: true },
+    );
+    expect(commit.dryRun).toBe(true);
+    expect(await db.kv.get(key)).toBeNull();
+
+    const bank = uniqueOnShard("cdry-bank", "shard-0");
+    const alice = uniqueOnShard("cdry-alice", "shard-1");
+    expect(
+      await db.ledger.openAccount(bank, "system", { dryRun: true }),
+    ).toMatchObject({ dryRun: true, outcome: "created" });
+    expect(await db.ledger.account(bank)).toBeNull();
+    await db.ledger.openAccount(bank, "system");
+    const opened = await db.ledger.openAccount(alice);
+    expect(opened.createdBy).toBe("default");
+    const transfer = await db.ledger.transfer(
+      { from: bank, to: alice, amount: 5 },
+      { dryRun: true },
+    );
+    expect(transfer).toMatchObject({ dryRun: true, replayed: false });
+    expect((await db.ledger.account(alice))?.balance).toBe(0);
+  });
+
+  it("reads who wrote, and undoes, keeping the error's details", async () => {
+    const db = client();
+    const prefix = `{${unique("cund")}}:`;
+    await db.kv.put(`${prefix}a`, "0");
+    const point = (await db.kv.changes(prefix)).cursor;
+    await db.kv.put(`${prefix}a`, "1");
+    await db.kv.put(`${prefix}b`, "1");
+    const changes = await db.kv.changes(prefix, {
+      cursor: point,
+      by: "default",
+    });
+    expect(changes.changes.map((change) => change.by)).toEqual([
+      "default",
+      "default",
+    ]);
+    const planned = await db.kv.undo(
+      { cursors: [point], prefix, by: "default" },
+      { dryRun: true },
+    );
+    expect(planned).toMatchObject({ dryRun: true, outcome: "undone" });
+    const undone = await db.kv.undo({ cursors: [point], prefix });
+    expect(undone).toMatchObject({ dryRun: false, outcome: "undone" });
+    expect(undone.keys.map((key) => key.action)).toEqual([
+      "restored",
+      "deleted",
+    ]);
+    expect((await db.kv.get(`${prefix}a`))?.value).toBe("0");
+    expect(await db.kv.get(`${prefix}b`)).toBeNull();
+
+    const many = `{${unique("cmany")}}:`;
+    const from = (await db.kv.changes(many)).cursor;
+    for (let batch = 0; batch < 2; batch++) {
+      await db.transactions.commit({
+        writes: Array.from({ length: 9 }, (_, index) => ({
+          key: `${many}${batch}-${index}`,
+          value: "v",
+        })),
+      });
+    }
+    const refused = asStrataError(
+      await db.kv.undo({ cursors: [from], prefix: many }).then(
+        () => null,
+        (error: unknown) => error,
+      ),
+    );
+    expect(refused.code).toBe("invalid_request");
+    expect(refused.details["changedKeys"]).toHaveLength(18);
+  });
+});
+
 describe("client: retries", () => {
   it("retries a 503 with the same idempotency key", async () => {
     const seen: (string | null)[] = [];

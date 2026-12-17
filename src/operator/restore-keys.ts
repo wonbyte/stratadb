@@ -25,6 +25,7 @@
  * send it as `after` to go on.
  */
 
+import { ADMIN_CLIENT } from "../worker/clients";
 import { ownedBucket } from "../core/bucket-owner";
 import { DomainError } from "../core/errors";
 import { readJsonObject, type RequestContext } from "../worker/http";
@@ -432,6 +433,8 @@ async function writeKey(
         { kind: "any" },
         idempotencyKey,
         {
+          // Attribution: an operator's restore.
+          by: ADMIN_CLIENT,
           ...(expiresAt === null
             ? {}
             : { ttlMs: Math.max(1, expiresAt - now) }),
@@ -447,6 +450,8 @@ async function writeKey(
 async function deleteKey(ctx: RequestContext, key: string): Promise<void> {
   const idempotencyKey = `restore:${crypto.randomUUID()}`;
   await callOwner(ctx.env, [key], (shard) =>
-    shard.deleteValue(key, { kind: "any" }, idempotencyKey),
+    shard.deleteValue(key, { kind: "any" }, idempotencyKey, {
+      by: ADMIN_CLIENT,
+    }),
   );
 }
