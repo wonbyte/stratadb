@@ -192,3 +192,30 @@ export function recordTransfer(
     log("warn", "metric not recorded", errorFields(error));
   }
 }
+
+/**
+ * Writes one data point for the export to a pipeline stream (export.ts).
+ *
+ *   index1   "export"
+ *   blob1    "export"       blob2  outcome: "sent" (a batch the stream
+ *            took), "failed" (a send that failed; retried later) or
+ *            "skipped" (records given up past the backlog limit)
+ *   double1  records sent or skipped (0 for "failed")
+ *
+ * Never throws: losing a metric must not stop the export.
+ */
+export function recordExport(
+  metrics: AnalyticsEngineDataset,
+  outcome: "sent" | "failed" | "skipped",
+  records: number,
+): void {
+  try {
+    metrics.writeDataPoint({
+      indexes: ["export"],
+      blobs: ["export", outcome],
+      doubles: [records],
+    });
+  } catch (error) {
+    log("warn", "metric not recorded", errorFields(error));
+  }
+}

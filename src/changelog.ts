@@ -448,11 +448,12 @@ export const SNAPSHOT_TIME_MIGRATION_STATEMENTS: readonly string[] = [
 ];
 
 /**
- * Reads the oldest unshipped records, up to a row and a byte budget.
- * Records leave the table only after R2 has them (see {@link markShipped}).
+ * Reads the oldest records after `afterLsn`, in LSN order, up to a row and
+ * a byte budget (at least one record is read whatever its size).
  */
-export function readUnshipped(
+export function readLogAfter(
   sql: SqlStorage,
+  afterLsn: number,
   maxRows: number,
   maxBytes: number,
 ): ChangeRecord[] {
@@ -467,7 +468,9 @@ export function readUnshipped(
     row: string;
     txn_end: number;
   }>(
-    "SELECT lsn, at, tbl, op, row, txn_end FROM changelog ORDER BY lsn LIMIT ?",
+    `SELECT lsn, at, tbl, op, row, txn_end FROM changelog
+     WHERE lsn > ? ORDER BY lsn LIMIT ?`,
+    afterLsn,
     maxRows,
   )) {
     if (records.length > 0 && bytes + row.row.length > maxBytes) {
@@ -488,17 +491,53 @@ export function readUnshipped(
 }
 
 /**
- * Drops records up to `lsn` now that they are safely in R2, and remembers
- * how far shipping got. One synchronous step, so the two cannot disagree.
+ * Reads the oldest unshipped records, up to a row and a byte budget.
+ * Records leave the table only after R2 has them (see {@link markShipped}),
+ * and, while the export is on, after the export stream has them too
+ * (export.ts): records at or below `shipped_lsn` can still be in the table,
+ * and are skipped here.
+ */
+export function readUnshipped(
+  sql: SqlStorage,
+  maxRows: number,
+  maxBytes: number,
+): ChangeRecord[] {
+  return readLogAfter(sql, readBackupState(sql).shippedLsn, maxRows, maxBytes);
+}
+
+/**
+ * Drops the records every reader of the log is done with: those R2 has
+ * (`shipped_lsn`) and, while the export is on, the export stream has too
+ * (`exported_lsn`, export.ts). Synchronous.
+ */
+export function truncateLog(sql: SqlStorage): void {
+  sql.exec(
+    `DELETE FROM changelog WHERE lsn <= (
+       SELECT CASE WHEN e.active = 1
+                   THEN MIN(b.shipped_lsn, e.exported_lsn)
+                   ELSE b.shipped_lsn END
+       FROM backup_state AS b, export_state AS e)`,
+  );
+}
+
+/**
+ * Remembers that every record up to `lsn` is safely in R2, and drops the
+ * records no reader needs any more (see {@link truncateLog}). One
+ * synchronous step, so the two cannot disagree.
  */
 export function markShipped(sql: SqlStorage, lsn: number): void {
-  sql.exec("DELETE FROM changelog WHERE lsn <= ?", lsn);
   sql.exec("UPDATE backup_state SET shipped_lsn = MAX(shipped_lsn, ?)", lsn);
+  truncateLog(sql);
 }
 
 /** How many records are waiting to be shipped. */
 export function unshippedCount(sql: SqlStorage): number {
-  return sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM changelog").one().n;
+  return sql
+    .exec<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM changelog
+       WHERE lsn > (SELECT shipped_lsn FROM backup_state)`,
+    )
+    .one().n;
 }
 
 function specOf(table: string): TableSpec {

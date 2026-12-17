@@ -10,6 +10,25 @@ changes.
 
 ### Unreleased
 
+- Export to Basin (opt-in): with a `pipelines` binding named `EXPORT`
+  (commented out in `wrangler.jsonc`), every shard streams its committed
+  key-value versions, account balances and ledger entries to a Basin
+  Pipelines stream, at least once, with a natural key on every record for
+  dropping duplicates (`src/export.ts`; docs/deploying.md, "Export to
+  Basin", with a stream schema and pipeline SQL in `docs/export/`). The
+  export has its own cursor in the change log (shard migration 26, a new
+  `export_state` table), so the log is truncated only once both R2 and the
+  stream have a record; a failed send backs off, and a backlog the stream
+  does not take is capped at 200,000 records and then skipped (the range
+  logged; R2 still has it). The backup status reports `exportActive`,
+  `exportedLsn` and `exportPendingRecords`, and Analytics Engine gets an
+  `export` data point per batch. Off by default, with no change without
+  the binding. `readUnshipped` and `unshippedCount` now count only records
+  above `shipped_lsn`, since shipped records can stay in the log for the
+  export. With a `JURISDICTION` set the export is refused unless
+  `EXPORT_LEAVES_JURISDICTION` repeats it (Pipelines makes no residency
+  promise).
+
 - Data residency (opt-in): set `vars.JURISDICTION` in `wrangler.jsonc` to
   `eu`, `us` or `fedramp` to create every Shard, Directory and Coordinator
   in that jurisdiction (`src/residency.ts`), and give the bucket the same

@@ -82,6 +82,14 @@
   "analytics_engine_datasets": [
     { "binding": "METRICS", "dataset": "stratadb_requests" }
   ],
+  // EXPORT (optional, off unless added): every committed key-value version
+  // and ledger change, sent to a Basin Pipelines stream of your own, which
+  // writes it to Iceberg tables in your R2 (src/export.ts; docs/deploying.md,
+  // "Export to Basin"). Create the stream first, then uncomment this and
+  // put in its id:
+  // "pipelines": [{ "binding": "EXPORT", "stream": "<STREAM_ID>" }],
+  // With a JURISDICTION set, the export is refused unless the var
+  // EXPORT_LEAVES_JURISDICTION repeats it: the stream is not bound to it.
   "ratelimits": [
     {
       "name": "RATE_LIMITER",

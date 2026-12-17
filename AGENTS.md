@@ -73,7 +73,8 @@ Inside the Durable Objects:
   `kv-txn.ts` (multi-slot transaction parts), `ledger.ts` and `holds.ts`
   (ledger, transfer legs), `slots.ts`, `slot-data.ts`, `slot-moves.ts`
   (slot ownership and moves), `changelog.ts` and `backup.ts` (change log,
-  R2 backups, restore), `promotion.ts`, `migrations.ts`, `digest.ts`.
+  R2 backups, restore), `export.ts` (the opt-in export to a Basin
+  Pipelines stream), `promotion.ts`, `migrations.ts`, `digest.ts`.
 - Coordinators: `src/coordinator.ts` (transfers' two-phase commit, and the
   Durable Object class) and `src/kv-coordinator.ts` (multi-slot key-value
   commits, run inside it).

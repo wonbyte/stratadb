@@ -254,6 +254,112 @@ The lines it already wrote stay in Workers Logs for the account's
 retention period; deploying does not remove them. Whoever can read the
 account's Workers Logs can read them until they expire.
 
+### Export to Basin
+
+stratadb can stream every committed key-value version and every ledger
+change to a [Basin Pipelines](https://developers.cloudflare.com/basin-pipelines/)
+stream of your own, which writes them as Apache Iceberg tables to an R2
+bucket of yours, to query with Basin SQL, DuckDB or Spark. It is off
+unless you add the binding: without it nothing is exported, nothing is
+kept for it, and it costs nothing.
+
+1. Create a stream, a sink and a pipeline. The quickest way is
+   `npx wrangler basin pipelines setup`, which asks for each and can
+   create the bucket and its catalog. To create them one by one, give the
+   stream the structured schema in
+   [docs/export/stream-schema.json](export/stream-schema.json)
+   (`npx wrangler basin pipelines streams create stratadb_export --schema-file docs/export/stream-schema.json`),
+   create an Iceberg sink per table you want, and a pipeline from
+   [docs/export/pipeline.sql](export/pipeline.sql), which routes key-value
+   versions, account balances and ledger entries to a table each. Use a
+   stream of its own for each deployment.
+2. Add the binding to `wrangler.jsonc` (it has the line, commented out)
+   with the stream's id, and deploy:
+
+   ```jsonc
+   "pipelines": [{ "binding": "EXPORT", "stream": "<STREAM_ID>" }],
+   ```
+
+   Each shard turns the export on in its next alarm run and starts with
+   the changes not yet shipped to R2; changes from before that are in the
+   R2 backups, not in the stream. Remove the binding and deploy to turn it
+   off: each shard then stops keeping its log for the export. With a
+   [data-residency jurisdiction](#data-residency) set, the export is
+   refused unless `vars.EXPORT_LEAVES_JURISDICTION` repeats it: the stream
+   and its pipeline are not bound to the jurisdiction, and the records
+   hold your keys, values and ledger entries.
+
+3. Costs. Ingress into a stream is free. A pipeline's SQL is billed as a
+   transform, about $0.04 per GB, and delivery to a sink about $0.03 per
+   GB as JSON and $0.06 per GB as Parquet or Iceberg, each beyond the 50 GB
+   a month included with Workers Paid (1 GB on Workers Free); R2 storage
+   and operations are billed as usual. A key-value record repeats its
+   value and adds about 200 bytes; changing a key exports the new version
+   and, when the old one is marked superseded, that one again (dropped as a
+   duplicate when you query). So budget about twice the bytes written, as
+   for the backups. Check
+   [Pipelines pricing](https://developers.cloudflare.com/basin-pipelines/platform/pricing/)
+   for the current figures.
+4. Query. Records arrive at least once, so drop duplicates by each
+   table's natural key. The examples name the tables `kv_versions`,
+   `accounts` and `entries` in a namespace `stratadb`; use the names your
+   sinks write to. A key's history:
+
+   ```sql
+   SELECT DISTINCT key, seq, op, value, committed_at
+   FROM stratadb.kv_versions
+   WHERE key = 'user:42'
+   ORDER BY seq;
+   ```
+
+   An account's balance over time (one row per version):
+
+   ```sql
+   SELECT DISTINCT account_id, version, balance, committed_at
+   FROM stratadb.accounts
+   WHERE account_id = 'alice'
+   ORDER BY version;
+   ```
+
+   Money moved per day:
+
+   ```sql
+   SELECT date_trunc('day', committed_at) AS day,
+          sum(amount) AS credited
+   FROM (SELECT DISTINCT account_id, version, amount, committed_at
+         FROM stratadb.entries)
+   WHERE amount > 0
+   GROUP BY 1
+   ORDER BY 1;
+   ```
+
+What a record holds, every field of which is in the stream schema:
+
+| Field                                                                                     | In        | Meaning                                                                                             |
+| ----------------------------------------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------- |
+| `v`                                                                                       | all       | The schema version, 1. A breaking change gets a new number.                                         |
+| `shard`, `lsn`                                                                            | all       | The shard that logged the change and its log sequence number: one change.                           |
+| `at`                                                                                      | all       | When the change committed, in milliseconds since the epoch.                                         |
+| `tbl`                                                                                     | all       | `kv_versions`, `accounts` or `entries`.                                                             |
+| `op`                                                                                      | all       | `put`, or `del` for a key-value delete (a version without a value).                                 |
+| `key`, `seq`, `slot`, `value`, `written_at`, `expires_at`, `blob`                         | key-value | A key's version: `seq` orders a key's versions; `value` is null for a delete and for a large value. |
+| `account_id`, `slot`, `kind`, `balance`, `version`                                        | accounts  | An account's balance after its `version`-th entry (0: created).                                     |
+| `account_id`, `version`, `slot`, `transfer_id`, `counterparty`, `amount`, `balance_after` | entries   | One ledger entry; `amount` is signed, in minor units.                                               |
+
+Not exported: internal state (slot ownership, idempotency records, locks
+and parts of transactions in progress, holds of transfers not yet
+decided), the removal of old versions by garbage collection or of a slot's
+rows after it moved, and the content of large values (stored in R2; the
+record says `blob: true` but not the object's name). A slot that moves to
+another shard is exported again by the shard it moved to, with the same
+natural keys. The exported data leaves the shards for the stream and the
+bucket you chose: whoever can read them reads keys, values and ledger
+entries (THREAT-MODEL.md, A7).
+
+`GET /admin/shards/<name>/backup` reports `exportActive`, `exportedLsn`
+and `exportPendingRecords` for a shard; the runbook's "Backup and restore"
+says what to do when the export falls behind.
+
 ### Data residency
 
 A deployment can keep its Durable Objects, and so every key, value,
@@ -299,6 +405,12 @@ With a jurisdiction set:
   centre receives a request and handles its values there on their way to
   or from a shard. Keeping processing in a region too takes Cloudflare's
   Regional Services (Data Localization Suite), outside this repository.
+- **The export to Basin is refused.** Basin Pipelines makes no promise
+  about where a stream or a pipeline keeps or processes records, so a
+  shard with a jurisdiction set exports nothing (and logs
+  `export refused`) unless you also set `vars.EXPORT_LEAVES_JURISDICTION`
+  to the same value (`"eu"`), saying that the exported keys, values and
+  ledger entries may leave it. See "Export to Basin".
 - **`wrangler dev` and the tests** run with no jurisdiction: workerd does
   not implement them. Do not set `JURISDICTION` in `.dev.vars`.
 

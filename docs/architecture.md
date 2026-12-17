@@ -418,6 +418,44 @@ shard it was restored from, which is fenced off first and emptied after,
 and its version numbers start above the old shard's so that no version is
 ever reused.
 
+### Export to Basin (optional)
+
+With a `pipelines` binding named `EXPORT` (docs/deploying.md, "Export to
+Basin"), each shard also sends its changes to a Basin Pipelines stream,
+from the same change log that feeds the backups (`src/export.ts`). The
+export has a cursor of its own, `exported_lsn`, beside `shipped_lsn`. The
+alarm reads the records above it in batches of up to 500 records or 1 MB,
+keeps those of `kv_versions`, `accounts` and `entries` (internal tables
+and physical removals are skipped), sends them, and only then advances the
+cursor, in a transaction of its own. While the export is on, the log keeps
+every record above `min(shipped_lsn, exported_lsn)`, so neither reader
+loses a record to the other; the commit path is unchanged and never waits
+for the export.
+
+Delivery is at least once: a send whose cursor update was lost (an
+eviction in between) is sent again. Every record names its change
+(`shard`, `lsn`) and its row (`(key, seq)` for a key-value version,
+`(account_id, version)` for an account or an entry), so a query drops the
+repeats. A version marked superseded is logged again and exports exactly
+as it did the first time; a slot moved to another shard is exported again
+by its new owner, under the same natural keys, and not marked as an
+import: the change log does not say where a row came from, and dedupe by
+natural key already makes the copy harmless. A restored copy exports
+nothing (its alarm does no work); a promoted copy starts its export at its
+promotion, as its backup history does, and does not export the restored
+rows, which its source exported up to the restore point.
+
+A failed send backs off from 15 seconds to 10 minutes. The records the
+stream has not taken stay in the shard, so their number is bounded: past
+200,000 records that R2 already has, the export skips ahead to
+`shipped_lsn` and logs the range, which the R2 log segments still hold.
+Turning the export off (removing the binding) lets the log go as far as R2
+has it. The export runs only in the alarm, a bounded number of batches per
+run, like shipping.
+With a data-residency jurisdiction set, the export is refused unless
+`EXPORT_LEAVES_JURISDICTION` repeats it, since Basin Pipelines is not bound
+to a jurisdiction.
+
 ### Large values and the orphan sweep
 
 A value over 64 KiB, or one that is not text, is uploaded to R2 under

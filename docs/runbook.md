@@ -661,6 +661,24 @@ the bucket binding is wrong; writes continue and the backlog is shipped
 when R2 is back. Unshipped records stay in the shard and count against its
 10 GB, which is why a backlog over 10,000 records is logged as an error.
 
+**Check the export** (only with an `EXPORT` binding; docs/deploying.md,
+"Export to Basin"): the same status has `exportActive: true`,
+`exportPendingRecords` small and `exportedLsn` close to `currentLsn`. A
+send that fails is logged as `export to the pipeline stream failed` (by the
+error's name) and a data point with `blob2 = 'failed'` goes to Analytics
+Engine (`index1 = 'export'`); the shard tries again after 15 seconds,
+doubling up to 10 minutes. Meanwhile it keeps the records the stream has
+not taken, even once R2 has them: past 10,000 such records it logs
+`export backlog: change records are not reaching the stream` on every run,
+and past 200,000 it gives them up (`export backlog too large: change
+records skipped`, with `fromLsn` and `toLsn`), so that a broken stream
+cannot fill the shard. The records of a skipped range are in the backup's
+log segments in R2 (`shards/<shard>/log/`, named by LSN range): to fill
+the gap, read them and send the `kv_versions`, `accounts` and `entries`
+records to the stream yourself. `export found change records missing from
+the log` means records left the log before the export had them (an older
+version ran for a while, a rollback): the same range is in R2.
+
 **Take a snapshot now** (before risky maintenance):
 
 ```sh
