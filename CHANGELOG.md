@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Two new spock models: `specs/export-log.spock` (the change log shared by
+  R2 shipping, the export stream and trimming) and
+  `specs/residency-record.spock` (the data residency record in KV). The
+  latter shows that changing `JURISDICTION` within about a minute of a
+  fresh deployment's first request, or before its first request while the
+  first version still serves, can create data in two jurisdictions; the
+  documented rule (choose it before the first deploy) is what rules it out.
+  No code changed.
 - Deploys use Cloudflare's `cf` CLI (`cf` 1.1.0, pinned; open beta).
   `wrangler.jsonc` is replaced by `cloudflare.config.ts` (the same
   bindings, names and settings; a test checks the logging settings

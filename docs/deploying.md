@@ -421,6 +421,17 @@ With a jurisdiction set:
 - **`npm run dev` and the tests** run with no jurisdiction: workerd does
   not implement them. Do not set `JURISDICTION` in `.dev.vars`.
 
+**Do not change it in a new deployment's first minutes either.** The
+first request records the jurisdiction in KV, which takes up to a minute
+to reach every location and has no compare-and-set. A location that has
+not seen the record yet, running a version with a different
+`JURISDICTION` (a deploy that changed it, or the rollout of the first
+deploy still serving both versions), records its own and creates objects
+there: two clusters, one in each jurisdiction
+(`specs/residency-record.spock`, models `change_in_window` and
+`change_in_rollout`). Choose it once, before the first deploy, and let
+the deployment serve requests for a few minutes before any change.
+
 **Changing it later does not move the data.** The same name is a
 different object in each jurisdiction, so a deployment whose
 `JURISDICTION` changed would find empty objects and start a second, empty

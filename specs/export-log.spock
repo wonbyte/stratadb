@@ -1,0 +1,609 @@
+// One shard's change log and its three readers (src/changelog.ts, src/backup.ts shipLog,
+// src/export.ts, src/shard.ts alarm, syncExportActive, exportChanges, flushLog, and the
+// promotion of a restored copy, promoteCopy): shipping to R2, the opt-in export to a Basin
+// Pipelines stream, and trimming the log.
+//
+// Writes append records, one LSN each, at any time, also while a put to R2 or a send to the
+// stream is awaited (input gates let them in). Shipping reads the oldest records above
+// `shipped_lsn`, puts them to R2, and only then marks them shipped and trims the log
+// (markShipped), in one synchronous step. The export reads the oldest records above its cursor
+// `exported_lsn`, sends them, and only once the send has succeeded advances the cursor and trims
+// the log, in one transactionSync (exportBatch). Trimming (truncateLog) deletes the records up
+// to min(shipped_lsn, exported_lsn) while the export is active, else up to shipped_lsn.
+//
+// The alarm, in order: turns the export on or off from whether the binding is there
+// (syncExportActive; turned on, exported_lsn = max(exported_lsn, shipped_lsn)), ships, then
+// exports: first the backlog cap (capExportBacklog: more than CAP records that R2 has and the
+// stream has not, and the cursor skips to shipped_lsn, logging the range skipped), then up to
+// BATCHES batches; a failed send ends the run. An operator's flushLog, and a snapshot's shipping
+// (writeSnapshot, in the alarm or takeSnapshot), ship at any time, serialized with the alarm's
+// shipping by the shipping lock (the model's `flush`). A deploy may add or remove the
+// binding between alarm runs. A restored copy is inert (its alarm returns at once, its restore
+// keeps no log of its own) until it is promoted, which empties its log, sets shipped_lsn to the
+// current LSN and advances the export's cursor to it: its history before the promotion is the
+// source's, in the source's R2 log and the snapshot taken right after.
+//
+// What must hold:
+// - in_r2_first: every record is in R2 before it leaves the log;
+// - stream_complete: while the export is on, every record the stream misses (not sent, and
+//   behind the cursor or gone from the log) lies in a range logged as skipped, or is excused:
+//   R2 had it when the alarm run that turned the export on began (the export starts with the
+//   oldest record R2 does not have yet: what was written while it was off and already shipped,
+//   and what it had not sent when it was turned off, are given up), or it is a restored copy's
+//   history from before its promotion;
+// - cursor_honest: the cursor never passes a record that was not sent, skipped or excused;
+// - cursor_forward (a step property): the cursor never moves backwards;
+// - no_gap_found: the export never finds records missing from the log above its cursor
+//   (exportBatch's "missing from the log" error is for a rollback to code from before the
+//   export, which the model leaves out);
+// - alarm_ends: an alarm run ends; catches_up: once writes, faults and deploys stop, R2 and the
+//   stream (while its binding is there) catch up with the log.
+//
+// The variants:
+//   Fixed                 the code.
+//   TruncateToShipped     the log is trimmed to shipped_lsn while the export is active: a record
+//                         R2 has but the stream does not leaves the log unsent.
+//   AdvanceBeforeSend     the cursor advances (and the log is trimmed) before the send: it passes
+//                         records not sent yet, and a send that fails leaves them never sent.
+//   OnAfterShipping       the alarm turns the export on after it ships: the records shipped in
+//                         that run, which R2 did not have when the run began, are trimmed before
+//                         the export starts, and it starts past them.
+//   PromotionKeepsCursor  the promotion does not advance the cursor. On a copy whose export was
+//                         never turned on (the usual case: its alarm returns at once while it is
+//                         a copy) this changes nothing, since turning the export on raises the
+//                         cursor to shipped_lsn, the promotion's LSN; nor does it cause
+//                         duplicates (the copy's log is empty). Only when the export was already
+//                         on in the empty shard before the restore does it show: the first batch
+//                         after the promotion finds the restored LSNs missing above its cursor, logs
+//                         a false "missing from the log" error (no_gap_found). No record is lost.
+//
+// Abstracted away: row contents and which tables a record belongs to (every record is exported;
+// internal tables and physical removals only move the cursor further, like a sent record),
+// transactions (one record each), byte budgets (a batch is up to BATCH records), the R2 segments
+// per alarm run (one; more repeats it), snapshots and pruning (backup-restore.spock), the export's
+// retry backoff (it only delays the next try), metrics and log lines other than the skipped range,
+// a residency hold (an alarm held by holdIfStranded does nothing), and a rollback to code from
+// before the export. An eviction may cut a run short after a put or a send succeeded and before
+// its bookkeeping: R2 or the stream gets the records again later (at least once; the stream's
+// records carry a natural key for that).
+
+const MAX_LSN: Int;
+// Records per R2 segment and per send.
+const BATCH: Int;
+// EXPORT_BATCHES_PER_ALARM.
+const BATCHES: Int;
+// EXPORT_BACKLOG_MAX_RECORDS.
+const CAP: Int;
+// Failed or cut-short puts and sends, in all.
+const FAULTS: Int;
+// Deploys that add or remove the binding.
+const DEPLOYS: Int;
+// LSNs a restore into the shard takes (0: no restore).
+const RESTORED: Int;
+const VARIANT: Variant;
+
+type Variant =
+    | Fixed
+    | TruncateToShipped
+    | AdvanceBeforeSend
+    | OnAfterShipping
+    | PromotionKeepsCursor
+
+type Lsn = 1..=MAX_LSN;
+
+// Where the alarm's run stands.
+type Pc =
+    | Idle
+    | Ship
+    | Putting(Set<Int>)
+    | Export(Int)
+    | Sending(Set<Int>, Int)
+    | Finish
+
+struct State {
+    lsn: Int,
+    // The records in the changelog table.
+    log: Set<Int>,
+    shipped: Int,
+    r2: Set<Int>,
+    // The pipeline binding is configured, and the export is on (export_state.active).
+    binding: Bool,
+    active: Bool,
+    exported: Int,
+    // What the stream got, the ranges logged as skipped, and what the export was excused from.
+    sent: Set<Int>,
+    skipped: Set<Int>,
+    excused: Set<Int>,
+    gap_found: Bool,
+    pc: Pc,
+    // A flushLog's put under the shipping lock.
+    flush: Option<Set<Int>>,
+    faults: Int,
+    deploys: Int,
+    copy: Bool,
+}
+
+fn max(a: Int, b: Int) -> Int {
+    if a > b { a } else { b }
+}
+
+fn min(a: Int, b: Int) -> Int {
+    if a < b { a } else { b }
+}
+
+// The oldest `BATCH` records of `s` above `after` (readLogAfter).
+fn first_after(s: Set<Int>, after: Int) -> Set<Int> {
+    let above = {r for r in s if r > after};
+    {r for r in above if {q for q in above if q < r}.len() < BATCH}
+}
+
+impl State {
+    action init() -> State {
+        let binding = one_of({true, false});
+        State {
+            lsn: 0,
+            log: {},
+            shipped: 0,
+            r2: {},
+            binding,
+            active: false,
+            exported: 0,
+            sent: {},
+            skipped: {},
+            excused: {},
+            gap_found: false,
+            pc: Idle,
+            flush: None,
+            faults: 0,
+            deploys: 0,
+            copy: false,
+        }
+    }
+
+    // truncateLog.
+    fn truncate(self) -> State {
+        let bound = if self.active && VARIANT != TruncateToShipped {
+            min(self.shipped, self.exported)
+        } else {
+            self.shipped
+        };
+        Self {
+            ..self,
+            log: {r for r in self.log if r > bound},
+        }
+    }
+
+    // markShipped.
+    fn mark_shipped(self, b: Set<Int>) -> State {
+        Self {
+            ..self,
+            shipped: max(self.shipped, b.max()),
+            r2: self.r2 | b,
+        }.truncate()
+    }
+
+    // syncExportActive.
+    fn sync(self) -> State {
+        if !self.binding && self.active {
+            Self {
+                ..self,
+                active: false,
+            }.truncate()
+        } else if self.binding && !self.active {
+            Self {
+                ..self,
+                active: true,
+                exported: max(self.exported, self.shipped),
+            }
+        } else {
+            self
+        }
+    }
+
+    // ---- Writes, the operator and deploys -------------------------------------------------------
+
+    action write(self) -> State {
+        require !self.copy && self.lsn < MAX_LSN;
+        Self {
+            ..self,
+            lsn: self.lsn + 1,
+            log: self.log | {self.lsn + 1},
+        }
+    }
+
+    // A deploy that adds or removes the binding, between alarm runs.
+    action deploy(self) -> State {
+        require self.pc == Idle && self.deploys < DEPLOYS;
+        Self {
+            ..self,
+            binding: !self.binding,
+            deploys: self.deploys + 1,
+        }
+    }
+
+    // flushLog: one segment under the shipping lock...
+    action flush_start(self) -> State {
+        // (A copy's log is empty: no segment to put.)
+        require self.flush == None;
+        require match self.pc {
+            Putting(_) => false,
+            _ => true,
+        };
+        let b = first_after(self.log, self.shipped);
+        require b != {};
+        Self {
+            ..self,
+            flush: Some(b),
+        }
+    }
+
+    // ...put to R2: marked shipped, or the put failed.
+    action flush_done(self) -> State {
+        require let Some(b) = self.flush;
+        let done = Self {
+            ..self,
+            flush: None,
+        };
+        any {
+            done.mark_shipped(b),
+            {
+                require self.faults < FAULTS;
+                Self {
+                    ..done,
+                    faults: self.faults + 1,
+                }
+            },
+        }
+    }
+
+    // restoreFrom into this shard while it is untouched (no LSN taken yet): the restored rows'
+    // LSNs leave no log behind. They are the source's history: in its R2 log, and in the snapshot
+    // the copy takes when promoted.
+    action restore(self) -> State {
+        // (lsn == 0 also keeps flushLog out: it needs a record.)
+        require RESTORED > 0 && self.lsn == 0 && self.pc == Idle;
+        let history = {r for r: Lsn if r <= RESTORED};
+        Self {
+            ..self,
+            lsn: RESTORED,
+            r2: self.r2 | history,
+            excused: self.excused | history,
+            copy: true,
+        }
+    }
+
+    // promoteCopy's transactionSync.
+    action promote(self) -> State {
+        require self.copy;
+        Self {
+            ..self,
+            log: {},
+            shipped: self.lsn,
+            exported:
+                if VARIANT == PromotionKeepsCursor {
+                    self.exported
+                } else {
+                    max(self.exported, self.lsn)
+                },
+            copy: false,
+        }
+    }
+
+    // ---- The alarm ------------------------------------------------------------------------------
+
+    // The run begins (a copy's alarm returns at once: no step). The export starts with what R2
+    // does not have now, if the binding is there and the export was off: the rest is excused.
+    action alarm_start(self) -> State {
+        require self.pc == Idle && !self.copy;
+        let excused = if self.binding && !self.active {
+            self.excused | {r for r: Lsn if r <= self.shipped}
+        } else {
+            self.excused
+        };
+        let begun = Self {
+            ..self,
+            excused,
+            pc: Ship,
+        };
+        if VARIANT == OnAfterShipping { begun } else { begun.sync() }
+    }
+
+    fn to_export(self) -> State {
+        let next = Self {
+            ..self,
+            pc: Export(0),
+        };
+        if VARIANT == OnAfterShipping { next.sync() } else { next }
+    }
+
+    // shipLog: reads a segment, once the shipping lock is free.
+    action ship_read(self) -> State {
+        require self.pc == Ship && self.flush == None;
+        let b = first_after(self.log, self.shipped);
+        if b == {} {
+            self.to_export()
+        } else {
+            Self {
+                ..self,
+                pc: Putting(b),
+            }
+        }
+    }
+
+    // The put: marked shipped; failed (logged, the run goes on to the export); or the object
+    // evicted after the put landed (R2 gets the segment again later).
+    action ship_done(self) -> State {
+        require let Putting(b) = self.pc;
+        any {
+            self.mark_shipped(b).to_export(),
+            {
+                require self.faults < FAULTS;
+                Self {
+                    ..self,
+                    faults: self.faults + 1,
+                }.to_export()
+            },
+            {
+                require self.faults < FAULTS;
+                Self {
+                    ..self,
+                    r2: self.r2 | b,
+                    faults: self.faults + 1,
+                    pc: Idle,
+                }
+            },
+        }
+    }
+
+    // exportChanges, up to the send: the backlog cap (first batch only), then exportBatch reads
+    // the next batch, all in one synchronous stretch.
+    action export_step(self) -> State {
+        require let Export(n) = self.pc;
+        if !self.binding || !self.active {
+            Self {
+                ..self,
+                pc: Finish,
+            }
+        } else {
+            let backlog = {r for r in self.log if self.exported < r && r <= self.shipped};
+            let capped = if n == 0 && backlog.len() > CAP {
+                Self {
+                    ..self,
+                    skipped:
+                        self.skipped | {r for r: Lsn if self.exported < r && r <= self.shipped},
+                    exported: max(self.exported, self.shipped),
+                }.truncate()
+            } else {
+                self
+            };
+            let b = first_after(capped.log, capped.exported);
+            if n >= BATCHES || b == {} {
+                Self {
+                    ..capped,
+                    pc: Finish,
+                }
+            } else {
+                let found = Self {
+                    ..capped,
+                    gap_found: capped.gap_found || b.min() > capped.exported + 1,
+                    pc: Sending(b, n),
+                };
+                if VARIANT == AdvanceBeforeSend {
+                    Self {
+                        ..found,
+                        exported: max(found.exported, b.max()),
+                    }.truncate()
+                } else {
+                    found
+                }
+            }
+        }
+    }
+
+    // The send: the cursor advances and the log is trimmed; or it failed (the run ends, the
+    // cursor where it was); or the object was evicted after the stream took the records.
+    action send_done(self) -> State {
+        require let Sending(b, n) = self.pc;
+        let got = Self {
+            ..self,
+            sent: self.sent | b,
+        };
+        any {
+            // (With AdvanceBeforeSend the cursor is there already.)
+            Self {
+                ..got,
+                exported: max(got.exported, b.max()),
+                pc: Export(n + 1),
+            }.truncate(),
+            {
+                require self.faults < FAULTS;
+                Self {
+                    ..self,
+                    faults: self.faults + 1,
+                    pc: Finish,
+                }
+            },
+            {
+                require self.faults < FAULTS;
+                Self {
+                    ..got,
+                    faults: self.faults + 1,
+                    pc: Idle,
+                }
+            },
+        }
+    }
+
+    action alarm_end(self) -> State {
+        require self.pc == Finish;
+        Self {
+            ..self,
+            pc: Idle,
+        }
+    }
+
+    action alarm(self) -> State {
+        any {
+            self.alarm_start(),
+            self.ship_read(),
+            self.ship_done(),
+            self.export_step(),
+            self.send_done(),
+            self.alarm_end(),
+        }
+    }
+
+    action others(self) -> State {
+        any {
+            self.write(),
+            self.deploy(),
+            self.flush_start(),
+            self.flush_done(),
+            self.restore(),
+            self.promote(),
+        }
+    }
+
+    action next(self) -> State {
+        any { self.alarm(), self.others(), }
+    }
+
+    // ---- What must hold -------------------------------------------------------------------------
+
+    fn in_r2_first(self) -> Bool {
+        all r: Lsn {
+            r <= self.lsn ==> (r in self.log || r in self.r2)
+        }
+    }
+
+    fn missed(self, r: Int) -> Bool {
+        r <= self.lsn && !(r in self.sent) && (r <= self.exported || !(r in self.log))
+    }
+
+    fn stream_complete(self) -> Bool {
+        self.active
+        ==> all r: Lsn {
+            self.missed(r) ==> (r in self.skipped || r in self.excused)
+        }
+    }
+
+    fn cursor_honest(self) -> Bool {
+        all r: Lsn {
+            r <= self.exported ==> (r in self.sent || r in self.skipped || r in self.excused)
+        }
+    }
+
+    fn cursor_forward(self, next: State) -> Bool {
+        next.exported >= self.exported
+    }
+
+    fn no_gap_found(self) -> Bool {
+        !self.gap_found
+    }
+
+    fn running(self) -> Bool {
+        self.pc != Idle
+    }
+
+    fn idle(self) -> Bool {
+        self.pc == Idle
+    }
+
+    fn alarm_ends() -> Temporal {
+        leads_to(State::running, State::idle)
+    }
+
+    fn settled(self) -> Bool {
+        self.copy
+        || (
+            self.pc == Idle
+            && self.flush == None
+            && self.shipped == self.lsn
+            && self.active == self.binding
+            && (!self.active || self.exported == self.lsn)
+        )
+    }
+
+    fn behind(self) -> Bool {
+        !self.settled()
+    }
+
+    fn catches_up() -> Temporal {
+        leads_to(State::behind, State::settled)
+    }
+}
+
+// Three LSNs, batches and segments of one, two batches a run, a cap of one record, one fault, two
+// deploys, the binding there or not at first; the shard written to, or restored from a backup (one
+// LSN) and then promoted.
+model fixed {
+    const MAX_LSN = 3;
+    const BATCH = 1;
+    const BATCHES = 2;
+    const CAP = 1;
+    const FAULTS = 1;
+    const DEPLOYS = 2;
+    const RESTORED = 1;
+    const VARIANT = Fixed;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::in_r2_first,
+        State::stream_complete,
+        State::cursor_honest,
+        State::no_gap_found,
+    ];
+    step_properties = [State::cursor_forward];
+    properties = [
+        State::alarm_ends,
+        State::catches_up,
+    ];
+    fairness = [
+        weakly_fair(fn(s: State) { s.alarm() }),
+        weakly_fair(fn(s: State) { s.flush_done() }),
+    ];
+    deadlock = false;
+}
+
+// Batches and segments of two: a batch read while a write lands behind it.
+model fixed_batch_two {
+    ..fixed;
+    const BATCH = 2;
+}
+
+// Trimmed to shipped_lsn while the export is on: a record shipped while its send failed is gone.
+model truncate_to_shipped {
+    ..fixed;
+    const VARIANT = TruncateToShipped;
+    invariants = [State::stream_complete];
+    properties = [];
+    expect = invariant(State::stream_complete);
+}
+
+// The cursor moved before the send: past a record not sent yet (and never, if the send fails).
+model advance_before_send {
+    ..fixed;
+    const VARIANT = AdvanceBeforeSend;
+    invariants = [State::cursor_honest];
+    properties = [];
+    expect = invariant(State::cursor_honest);
+}
+
+// Turned on after shipping: the records shipped in that run are trimmed first, and missed.
+model on_after_shipping {
+    ..fixed;
+    const VARIANT = OnAfterShipping;
+    invariants = [State::stream_complete];
+    properties = [];
+    expect = invariant(State::stream_complete);
+}
+
+// The export turned on in the empty shard, a restore, and a promotion that leaves the cursor at
+// 0: the first batch after it finds the restored LSN missing below it.
+model promotion_keeps_cursor {
+    ..fixed;
+    const VARIANT = PromotionKeepsCursor;
+    invariants = [State::no_gap_found];
+    properties = [];
+    expect = invariant(State::no_gap_found);
+}
