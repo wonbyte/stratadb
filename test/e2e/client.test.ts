@@ -8,6 +8,7 @@ import {
   type KvChange,
   MAX_RESPONSE_BYTES,
   Strata,
+  // semguard: -typescript/no-deep-package-imports -- imported by its package name; vitest.config.ts and test/tsconfig.json map that name to the source on purpose, so the tests run the client as written, not a build (semguard reports the import on its last name)
   StrataError,
 } from "@wonbyte/stratadb-client";
 import { resetCluster } from "../support/cluster";
