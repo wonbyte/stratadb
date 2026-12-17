@@ -46,6 +46,7 @@ import { handleKv, handleKvChanges, handleKvCollection } from "./routes/kv";
 import { handleBatch } from "./routes/batch";
 import { handleLedger } from "./routes/ledger";
 import { handleTransactions } from "./routes/transactions";
+import { handleWhoami } from "./routes/whoami";
 
 // Durable Object classes must be exported from the Worker's entry module.
 export { Coordinator } from "./coordinator/coordinator";
@@ -87,9 +88,17 @@ const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Enforces the operator's maintenance switch (config.ts): while it is on,
- * requests that would change data are refused with 503. Admin routes stay
- * usable, otherwise the switch could not be turned off again.
+ * Refuses, before any route, a request that could change data when its
+ * caller or the deployment may only read:
+ *
+ *  - a read-only client (`scope.readOnly`, clients.ts) is refused with
+ *    403 `forbidden`, whatever route it names: it may only read
+ *    (THREAT-MODEL.md, I5);
+ *  - while the operator's maintenance switch (config.ts) is on, every
+ *    such request is refused with 503 `read_only`.
+ *
+ * Admin routes are not data writes and stay usable (the admin token is
+ * never read-only), otherwise the switch could not be turned off again.
  */
 function refuseWritesWhenReadOnly(
   ctx: RequestContext,
@@ -104,6 +113,12 @@ function refuseWritesWhenReadOnly(
     READ_ONLY_POST_PATHS.has(decodePath(path))
   ) {
     return;
+  }
+  if (ctx.scope.readOnly) {
+    throw new DomainError(
+      "forbidden",
+      "this token is read-only: it may only read",
+    );
   }
   if (config.readOnly) {
     throw new DomainError(
@@ -211,6 +226,7 @@ async function route(ctx: RequestContext): Promise<Response> {
     );
   }
   ctx.client = caller.client;
+  ctx.auth = caller.auth;
   ctx.scope = caller.scope;
   if (
     path.startsWith(ADMIN_PREFIX) &&
@@ -247,6 +263,9 @@ async function route(ctx: RequestContext): Promise<Response> {
     return dispatch(ctx, {
       GET: () => jsonResponse(200, { service: "stratadb" }),
     });
+  }
+  if (path === "/whoami") {
+    return handleWhoami(ctx);
   }
   if (path === "/kv") {
     return handleKvCollection(ctx);
@@ -325,6 +344,7 @@ export default {
       requestId: requestIdFor(request),
       waitUntil: (work) => executionContext.waitUntil(work),
       client: "",
+      auth: null,
       scope: NO_SCOPE,
     };
     const trace: Trace = traceOf(request);

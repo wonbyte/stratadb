@@ -190,6 +190,19 @@ export class StrataError extends Error {
      * may have been applied) and a retry then got this answer.
      */
     readonly earlierOutcomeUnknown = false,
+    /**
+     * The server's `retryable`: true when sending the same request again
+     * (a write with the same idempotency key) after `retryAfter` can
+     * succeed, false when something must change first. Null when the
+     * server sent none (an older stratadb, a proxy's error page) or no
+     * answer came; then go by `code`, and by `outcomeUnknown` for a write.
+     */
+    readonly retryable: boolean | null = null,
+    /**
+     * The server's `hint`: one sentence on what to do next, the same for
+     * every error of its code. Null when the server sent none.
+     */
+    readonly hint: string | null = null,
   ) {
     super(`${status} ${code}: ${reason}`);
   }
@@ -457,6 +470,28 @@ export interface Transfer {
   readonly replayed: boolean;
 }
 
+/** What the calling token may do (`whoami`). */
+export interface Whoami {
+  /** "default" for `API_TOKEN`, otherwise the client's name. */
+  readonly client: string;
+  /** Which kind of credential the request authenticated with. */
+  readonly auth: "api-token" | "client-token" | "oidc" | (string & {});
+  readonly scope: {
+    /** Key prefixes it may read and write; null for every key. */
+    readonly keys: readonly string[] | null;
+    /** "none", "read", "write" or "system". */
+    readonly ledger: "none" | "read" | "write" | "system" | (string & {});
+    /** Ledger account id prefixes; null for every account. */
+    readonly accounts: readonly string[] | null;
+    /** True when it may only read: every write answers 403 `forbidden`. */
+    readonly readOnly: boolean;
+  };
+  /** The size and count limits requests are checked against. */
+  readonly limits: Readonly<Record<string, number>>;
+  /** True while the deployment is in maintenance mode: writes answer 503. */
+  readonly readOnly: boolean;
+}
+
 const DEFAULT_ORIGIN = "https://stratadb.internal";
 /** Batch requests `getMany` keeps in flight at once. */
 const GET_MANY_CONCURRENCY = 4;
@@ -572,6 +607,21 @@ export class Strata {
   }
 
   /**
+   * What this client's token may do: its client name, the kind of
+   * credential, its scope (key and account prefixes, ledger access, and
+   * whether it is read-only), the request limits, and whether the
+   * deployment is in read-only maintenance mode. Reads nothing stored.
+   */
+  async whoami(options: CallOptions = {}): Promise<Whoami> {
+    const response = await this.send({
+      method: "GET",
+      path: "/whoami",
+      signal: options.signal,
+    });
+    return json<Whoami>(response);
+  }
+
+  /**
    * @internal Sends one request, retrying what is safe to retry, and
    * reads its answer to the end.
    */
@@ -619,8 +669,13 @@ export class Strata {
         return response;
       }
       const failure = errorOf(response);
+      // Retried only on a 429 or 503, as before; the server's
+      // `retryable: false` (a 503 that needs an operator, say) only ever
+      // stops a retry, never adds one, and the idempotency key stays the
+      // same for every attempt.
       if (
         !RETRYABLE.has(response.status) ||
+        failure.retryable === false ||
         attempt >= retries ||
         (failure.retryAfter ?? 0) * 1_000 >
           (this.#options.maxRetryAfterMs ?? 30_000)
@@ -1540,15 +1595,22 @@ function errorOf(response: Answer): StrataError {
   let code = "http_error";
   let reason = response.statusText;
   let requestId = response.headers.get("x-request-id");
+  let retryable: boolean | null = null;
+  let hint: string | null = null;
   try {
     const body = json<{
       error?: string;
       reason?: string;
       requestId?: string;
+      retryable?: unknown;
+      hint?: unknown;
     }>(response);
     code = body.error ?? code;
     reason = body.reason ?? reason;
     requestId = body.requestId ?? requestId;
+    // Taken only when well formed: an older server sends neither.
+    retryable = typeof body.retryable === "boolean" ? body.retryable : null;
+    hint = typeof body.hint === "string" ? body.hint : null;
   } catch {
     // Not JSON (a proxy's error page, say): keep the status text.
   }
@@ -1560,6 +1622,9 @@ function errorOf(response: Answer): StrataError {
     retryAfter === null || Number.isNaN(Number(retryAfter))
       ? null
       : Number(retryAfter),
+    false,
+    retryable,
+    hint,
   );
 }
 
@@ -1575,6 +1640,8 @@ function afterUnknown(error: StrataError): StrataError {
     error.requestId,
     error.retryAfter,
     true,
+    error.retryable,
+    error.hint,
   );
 }
 

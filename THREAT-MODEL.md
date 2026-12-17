@@ -183,6 +183,17 @@ and the docs site do not ship in the Worker.
     only, and only `src/worker/oidc.ts` writes its settings (CONFIG `oidc`, `PUT /admin/oidc`); checked by
     semguard `admin-token-routes` (looked up only for the data scope; the settings writes are operator
     actions) and `kv-writers`, and by test/worker/oidc.test.ts.
+  - I25 A read-only client (its scope's `readOnly`, set when an operator creates it) changes nothing: every
+    request it sends but `GET`/`HEAD`/`OPTIONS` and the POST routes that only read (`READ_ONLY_POST_PATHS`) is
+    refused 403 `forbidden` before it is routed, whatever its path, so no data route has to check it; a
+    Workers OIDC token carries its bound client's flag (I24). A record without the flag is read-write
+    (expand-then-contract); a rollback to code from before the flag makes read-only clients read-write, so
+    they are deleted first. `GET /whoami` answers a data token its own client name, credential kind, scope
+    and the request limits, never a token or hash, and is a data route (I1, I2).
+    Enforced: `src/index.ts` `refuseWritesWhenReadOnly`, `src/worker/clients.ts` `storedScope`,
+    `validateScope`, `src/routes/whoami.ts`; checked by semguard `authenticated-routes` (the function runs
+    before any routing), and by test/worker/auth.test.ts ("read-only clients") and
+    test/routes/whoami.test.ts.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes

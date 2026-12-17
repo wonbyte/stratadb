@@ -18,7 +18,8 @@
  * `API_TOKEN` keeps working alongside these, as the client "default".
  *
  * A client may be scoped (see ClientScope): to keys under some prefixes,
- * to a level of ledger access, and to ledger accounts under some prefixes. A client created without a scope may
+ * to a level of ledger access, to ledger accounts under some prefixes, and
+ * to reads only (`readOnly`). A client created without a scope may
  * use every key and the ledger, except creating system accounts (which
  * mint money): only the default token, and clients given ledger "system",
  * may do that.
@@ -77,6 +78,14 @@ const KV_CACHE_TTL_SECONDS = 60;
 export const LEDGER_ACCESS = ["none", "read", "write", "system"] as const;
 export type LedgerAccess = (typeof LEDGER_ACCESS)[number];
 
+/**
+ * Which credential a request authenticated with: `API_TOKEN` (or its
+ * `_NEXT`), a client token (`sdb_...`), a Workers OIDC token (oidc.ts), or
+ * `ADMIN_TOKEN`, which opens only /admin.
+ */
+export type CredentialKind =
+  "api-token" | "client-token" | "oidc" | "admin-token";
+
 /** What a token may touch. */
 export interface ClientScope {
   /** Key prefixes it may read and write; null for every key. */
@@ -88,6 +97,13 @@ export interface ClientScope {
    * means every account.
    */
   readonly accounts: readonly string[] | null;
+  /**
+   * Whether it may only read: GET (and HEAD) routes and the POST routes
+   * that write nothing. Any other request is refused, 403 `forbidden`,
+   * before it is routed (`refuseWritesWhenReadOnly`, src/index.ts).
+   * Absent in records from before read-only clients, which means false.
+   */
+  readonly readOnly: boolean;
 }
 
 /** The default token's, and the admin token's: everything. */
@@ -95,14 +111,21 @@ export const FULL_SCOPE: ClientScope = {
   keys: null,
   ledger: "system",
   accounts: null,
+  readOnly: false,
 };
 /** Before authentication: nothing. */
-export const NO_SCOPE: ClientScope = { keys: [], ledger: "none", accounts: [] };
+export const NO_SCOPE: ClientScope = {
+  keys: [],
+  ledger: "none",
+  accounts: [],
+  readOnly: true,
+};
 /** A client created without a scope (and every client from before scopes). */
 export const UNSCOPED_CLIENT: ClientScope = {
   keys: null,
   ledger: "write",
   accounts: null,
+  readOnly: false,
 };
 
 /** Most key prefixes, or account id prefixes, one client may be given. */
@@ -128,6 +151,9 @@ function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {
     keys: scope?.keys ?? UNSCOPED_CLIENT.keys,
     ledger: scope?.ledger ?? UNSCOPED_CLIENT.ledger,
     accounts: scope?.accounts ?? null,
+    // Only `true` makes a client read-only; a record from before the flag
+    // has none and stays read-write (expand-then-contract).
+    readOnly: scope?.readOnly === true,
   };
 }
 
@@ -388,11 +414,20 @@ function validateScope(raw: unknown): ClientScope {
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new DomainError("invalid_request", "scope must be an object");
   }
-  const { keys, ledger, accounts, ...rest } = raw as Record<string, unknown>;
+  const { keys, ledger, accounts, readOnly, ...rest } = raw as Record<
+    string,
+    unknown
+  >;
   if (Object.keys(rest).length > 0) {
     throw new DomainError(
       "invalid_request",
-      `scope takes only keys, ledger and accounts, not ${Object.keys(rest).join(", ")}`,
+      `scope takes only keys, ledger, accounts and readOnly, not ${Object.keys(rest).join(", ")}`,
+    );
+  }
+  if (readOnly !== undefined && typeof readOnly !== "boolean") {
+    throw new DomainError(
+      "invalid_request",
+      "scope.readOnly must be true or false",
     );
   }
   if (
@@ -451,6 +486,7 @@ function validateScope(raw: unknown): ClientScope {
       accounts === undefined || accounts === null
         ? null
         : [...(accounts as string[])],
+    readOnly: readOnly === true,
   };
 }
 

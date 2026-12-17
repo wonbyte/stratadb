@@ -121,6 +121,10 @@ export interface ErrorBody {
   error: string;
   reason: string;
   requestId: string;
+  /** Whether the same request, sent again, can succeed (ERROR_GUIDANCE). */
+  retryable: boolean;
+  /** What to do next, the same for every error of the code. */
+  hint: string;
 }
 
 /**
