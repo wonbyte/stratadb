@@ -18,6 +18,8 @@ export function badCursorWrites(): void {
   sql.exec(`insert or replace into "export_state" (id) values (1)`);
   sql.exec("DELETE FROM export_state WHERE id = 1");
   sql.exec("DROP TABLE IF EXISTS export_state");
+  sql.exec("DELETE FROM export_imports WHERE to_lsn <= 0");
+  sql.exec("INSERT INTO export_imports (from_lsn, to_lsn) VALUES (1, 9)");
 }
 export function badSinkRead(env: Record<string, unknown>): unknown {
   return env["EXPORT"];

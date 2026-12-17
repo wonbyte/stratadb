@@ -23,15 +23,26 @@
 // current LSN and advances the export's cursor to it: its history before the promotion is the
 // source's, in the source's R2 log and the snapshot taken right after.
 //
+// A slot that moves onto the shard arrives in import transactions (Shard.importSlotPage), whose
+// records the shard that committed the rows exported already. While the export is on, each import
+// transaction records its own LSN range (recordImport, table export_imports); the export passes
+// over those records without sending them, and the backlog that the cap compares with CAP leaves
+// them out (exportBacklog). Turning the export off forgets the ranges (setExportActive): turned on
+// again, it sends what R2 does not have yet, imports included, as before ranges existed.
+//
 // What must hold:
 // - in_r2_first: every record is in R2 before it leaves the log;
 // - stream_complete: while the export is on, every record the stream misses (not sent, and
-//   behind the cursor or gone from the log) lies in a range logged as skipped, or is excused:
+//   behind the cursor or gone from the log) lies in a range logged as skipped, was imported, or is
+//   excused:
 //   R2 had it when the alarm run that turned the export on began (the export starts with the
 //   oldest record R2 does not have yet: what was written while it was off and already shipped,
 //   and what it had not sent when it was turned off, are given up), or it is a restored copy's
 //   history from before its promotion;
-// - cursor_honest: the cursor never passes a record that was not sent, skipped or excused;
+// - cursor_honest: the cursor never passes a record that was not sent, skipped, excused or imported;
+// - imports_not_sent: no record of a recorded import range is sent to the stream;
+// - cap_for_commits: the cap skips a range only when the backlog of records outside import ranges
+//   is past CAP: an import, however large, never makes it skip the commits around it;
 // - cursor_forward (a step property): the cursor never moves backwards;
 // - no_gap_found: the export never finds records missing from the log above its cursor
 //   (exportBatch's "missing from the log" error is for a rollback to code from before the
@@ -56,6 +67,11 @@
 //                         on in the empty shard before the restore does it show: the first batch
 //                         after the promotion finds the restored LSNs missing above its cursor, logs
 //                         a false "missing from the log" error (no_gap_found). No record is lost.
+//   ImportsExported       the export sends an import's records like any others: the moved rows are
+//                         exported a second time (imports_not_sent).
+//   ImportsInBacklog      the backlog counts an import's records: two imported records, shipped
+//                         before the export passed them, take it past a CAP of one, and the cap
+//                         skips with no commit behind (cap_for_commits).
 //
 // Abstracted away: row contents and which tables a record belongs to (every record is exported;
 // internal tables and physical removals only move the cursor further, like a sent record),
@@ -80,6 +96,8 @@ const FAULTS: Int;
 const DEPLOYS: Int;
 // LSNs a restore into the shard takes (0: no restore).
 const RESTORED: Int;
+// Import transactions (one record each), in all.
+const IMPORTS: Int;
 const VARIANT: Variant;
 
 type Variant =
@@ -88,6 +106,8 @@ type Variant =
     | AdvanceBeforeSend
     | OnAfterShipping
     | PromotionKeepsCursor
+    | ImportsExported
+    | ImportsInBacklog
 
 type Lsn = 1..=MAX_LSN;
 
@@ -114,6 +134,12 @@ struct State {
     sent: Set<Int>,
     skipped: Set<Int>,
     excused: Set<Int>,
+    // The import ranges recorded (export_imports), every record ever imported, and whether the cap
+    // ever skipped with no more than CAP records outside import ranges behind the cursor.
+    imported: Set<Int>,
+    ever_imported: Set<Int>,
+    imports: Int,
+    capped_for_imports: Bool,
     gap_found: Bool,
     pc: Pc,
     // A flushLog's put under the shipping lock.
@@ -151,6 +177,10 @@ impl State {
             sent: {},
             skipped: {},
             excused: {},
+            imported: {},
+            ever_imported: {},
+            imports: 0,
+            capped_for_imports: false,
             gap_found: false,
             pc: Idle,
             flush: None,
@@ -188,6 +218,7 @@ impl State {
             Self {
                 ..self,
                 active: false,
+                imported: {},
             }.truncate()
         } else if self.binding && !self.active {
             Self {
@@ -208,6 +239,20 @@ impl State {
             ..self,
             lsn: self.lsn + 1,
             log: self.log | {self.lsn + 1},
+        }
+    }
+
+    // An import transaction of a slot move: its range recorded only while the export is on.
+    action import(self) -> State {
+        require !self.copy && self.lsn < MAX_LSN && self.imports < IMPORTS;
+        let r = self.lsn + 1;
+        Self {
+            ..self,
+            lsn: r,
+            log: self.log | {r},
+            imported: if self.active { self.imported | {r} } else { self.imported },
+            ever_imported: self.ever_imported | {r},
+            imports: self.imports + 1,
         }
     }
 
@@ -365,10 +410,14 @@ impl State {
                 pc: Finish,
             }
         } else {
-            let backlog = {r for r in self.log if self.exported < r && r <= self.shipped};
+            // exportBacklog: from the cursors, less the import ranges.
+            let behind = {r for r: Lsn if self.exported < r && r <= self.shipped};
+            let commits = {r for r in behind if !(r in self.imported)};
+            let backlog = if VARIANT == ImportsInBacklog { behind } else { commits };
             let capped = if n == 0 && backlog.len() > CAP {
                 Self {
                     ..self,
+                    capped_for_imports: self.capped_for_imports || commits.len() <= CAP,
                     skipped:
                         self.skipped | {r for r: Lsn if self.exported < r && r <= self.shipped},
                     exported: max(self.exported, self.shipped),
@@ -382,6 +431,15 @@ impl State {
                     ..capped,
                     pc: Finish,
                 }
+            } else if VARIANT != ImportsExported
+            && {r for r in b if !(r in capped.imported)} == {} {
+                // A batch of imports only: nothing to send, the cursor passes it.
+                Self {
+                    ..capped,
+                    gap_found: capped.gap_found || b.min() > capped.exported + 1,
+                    exported: max(capped.exported, b.max()),
+                    pc: Export(n + 1),
+                }.truncate()
             } else {
                 let found = Self {
                     ..capped,
@@ -404,9 +462,15 @@ impl State {
     // cursor where it was); or the object was evicted after the stream took the records.
     action send_done(self) -> State {
         require let Sending(b, n) = self.pc;
+        // exportBatch sends the batch less its imports.
+        let sends = if VARIANT == ImportsExported {
+            b
+        } else {
+            {r for r in b if !(r in self.imported)}
+        };
         let got = Self {
             ..self,
-            sent: self.sent | b,
+            sent: self.sent | sends,
         };
         any {
             // (With AdvanceBeforeSend the cursor is there already.)
@@ -456,6 +520,7 @@ impl State {
     action others(self) -> State {
         any {
             self.write(),
+            self.import(),
             self.deploy(),
             self.flush_start(),
             self.flush_done(),
@@ -483,14 +548,26 @@ impl State {
     fn stream_complete(self) -> Bool {
         self.active
         ==> all r: Lsn {
-            self.missed(r) ==> (r in self.skipped || r in self.excused)
+            self.missed(r) ==> (r in self.skipped || r in self.excused || r in self.ever_imported)
         }
     }
 
     fn cursor_honest(self) -> Bool {
         all r: Lsn {
-            r <= self.exported ==> (r in self.sent || r in self.skipped || r in self.excused)
+            r <= self.exported
+            ==> (
+                r in self.sent || r in self.skipped || r in self.excused
+                || r in self.ever_imported
+            )
         }
+    }
+
+    fn imports_not_sent(self) -> Bool {
+        {r for r in self.imported if r in self.sent} == {}
+    }
+
+    fn cap_for_commits(self) -> Bool {
+        !self.capped_for_imports
     }
 
     fn cursor_forward(self, next: State) -> Bool {
@@ -534,8 +611,8 @@ impl State {
 }
 
 // Three LSNs, batches and segments of one, two batches a run, a cap of one record, one fault, two
-// deploys, the binding there or not at first; the shard written to, or restored from a backup (one
-// LSN) and then promoted.
+// deploys, the binding there or not at first; the shard written to (and one slot-move import), or
+// restored from a backup (one LSN) and then promoted.
 model fixed {
     const MAX_LSN = 3;
     const BATCH = 1;
@@ -544,6 +621,7 @@ model fixed {
     const FAULTS = 1;
     const DEPLOYS = 2;
     const RESTORED = 1;
+    const IMPORTS = 1;
     const VARIANT = Fixed;
     init = State::init;
     next = State::next;
@@ -552,6 +630,8 @@ model fixed {
         State::stream_complete,
         State::cursor_honest,
         State::no_gap_found,
+        State::imports_not_sent,
+        State::cap_for_commits,
     ];
     step_properties = [State::cursor_forward];
     properties = [
@@ -568,6 +648,20 @@ model fixed {
 // Batches and segments of two: a batch read while a write lands behind it.
 model fixed_batch_two {
     ..fixed;
+    const BATCH = 2;
+}
+
+// Two slot-move imports among the writes (an import takes an LSN, so it and a restore exclude each
+// other in a run; `fixed` has both): passed over, never sent, never capped for.
+model fixed_imports {
+    ..fixed;
+    const IMPORTS = 2;
+    const RESTORED = 0;
+}
+
+// The same with batches of two: a batch that holds a commit and an import sends the commit alone.
+model fixed_imports_batch_two {
+    ..fixed_imports;
     const BATCH = 2;
 }
 
@@ -606,4 +700,22 @@ model promotion_keeps_cursor {
     invariants = [State::no_gap_found];
     properties = [];
     expect = invariant(State::no_gap_found);
+}
+
+// An import's records sent like any others: the moved rows reach the stream a second time.
+model imports_exported {
+    ..fixed_imports;
+    const VARIANT = ImportsExported;
+    invariants = [State::imports_not_sent];
+    properties = [];
+    expect = invariant(State::imports_not_sent);
+}
+
+// An import's records counted in the backlog: the cap skips with no commit behind the cursor.
+model imports_in_backlog {
+    ..fixed_imports;
+    const VARIANT = ImportsInBacklog;
+    invariants = [State::cap_for_commits];
+    properties = [];
+    expect = invariant(State::cap_for_commits);
 }

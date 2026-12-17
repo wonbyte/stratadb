@@ -677,12 +677,15 @@ when R2 is back. Unshipped records stay in the shard and count against its
 
 **Check the export** (only with an `EXPORT` binding; docs/deploying.md,
 "Export to Basin"): the same status has `exportActive: true`,
-`exportPendingRecords` small and `exportedLsn` close to `currentLsn`. A
+`exportPendingRecords` (`currentLsn - exportedLsn`: the records the
+export has still to send or pass over) small and `exportedLsn` close to
+`currentLsn`. A
 send that fails is logged as `export to the pipeline stream failed` (by the
 error's name) and a data point with `blob2 = 'failed'` goes to Analytics
 Engine (`index1 = 'export'`); the shard tries again after 15 seconds,
 doubling up to 10 minutes. Meanwhile it keeps the records the stream has
-not taken, even once R2 has them: past 10,000 such records it logs
+not taken, even once R2 has them: past 10,000 such records (not counting
+a slot move's imports, which it passes over without sending) it logs
 `export backlog: change records are not reaching the stream` on every run,
 and past 200,000 it gives them up (`export backlog too large: change
 records skipped`, with `fromLsn` and `toLsn`), so that a broken stream

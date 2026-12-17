@@ -30,7 +30,17 @@
  *  log): garbage collection of superseded or expired versions, and the
  *  removal of a slot's rows after it moved to another shard, are storage
  *  housekeeping, not changes to the data. A key-value delete is a new
- *  version without a value, exported as `op: "del"`.
+ *  version without a value, exported as `op: "del"`. Two kinds of "put"
+ *  are skipped too, so that each version is exported once, by the shard
+ *  that committed it:
+ *   - a version being superseded, logged again with its `superseded_seq`
+ *     set: the version itself is unchanged (see {@link toExportRecord});
+ *   - the rows a shard receives when a slot moves to it (slot-data.ts
+ *     `importSlotPage`): every one of them was exported by the shard that
+ *     committed it. The import's own transaction records its LSN range
+ *     ({@link recordImport}), and the export passes over the range
+ *     without sending it. A transaction runs synchronously, so nothing
+ *     but the import is logged in its range: no commit can be skipped.
  *
  * Never in the way of a commit
  *  Only the alarm exports, after the commit it describes. A stream that
@@ -50,6 +60,7 @@
  */
 
 import {
+  currentLsn,
   readLogAfter,
   truncateLog,
   type ChangeRecord,
@@ -73,7 +84,13 @@ type ExportRecordBase = {
   readonly shard: string;
   /** Its log sequence number there. `(shard, lsn)` names one change. */
   readonly lsn: number;
-  /** When it committed, in milliseconds since the epoch. Orders nothing. */
+  /**
+   * When the shard logged the change (its transaction committed), in
+   * milliseconds since the epoch. Orders nothing. A record delivered twice
+   * carries the same `at`; a copy of the same natural key from another
+   * change (a version exported by code from before the skips described in
+   * the module comment) carries its own: deduplicate by the natural key.
+   */
   readonly at: number;
 };
 
@@ -174,6 +191,22 @@ export const EXPORT_MIGRATION_STATEMENTS: readonly string[] = [
 ];
 
 /**
+ * The LSN ranges of slot-move imports the export passes over without
+ * sending them (see the module comment), one row per range, coalesced
+ * when one import transaction follows another directly. Kept only while
+ * the export is on, and only above its cursor. Not a logged table.
+ *
+ * Expand-only. Code from before it ignores the table, and exports an
+ * import's rows again, as it always did.
+ */
+export const EXPORT_IMPORTS_MIGRATION_STATEMENTS: readonly string[] = [
+  `CREATE TABLE export_imports (
+     from_lsn INTEGER PRIMARY KEY,
+     to_lsn INTEGER NOT NULL
+   )`,
+];
+
+/**
  * Why the export may not run under these settings, or null when it may.
  * With a jurisdiction set, it runs only if `acknowledged` repeats it: an
  * acknowledgement given for one jurisdiction does not carry over to
@@ -227,9 +260,19 @@ export function setExportActive(sql: SqlStorage, active: boolean): void {
                               (SELECT shipped_lsn FROM backup_state))
        WHERE active = 0`,
     );
+    pruneImports(sql);
   } else {
     sql.exec("UPDATE export_state SET active = 0 WHERE active = 1");
+    sql.exec("DELETE FROM export_imports");
   }
+}
+
+/** Forgets the import ranges the cursor has passed. */
+function pruneImports(sql: SqlStorage): void {
+  sql.exec(
+    `DELETE FROM export_imports
+     WHERE to_lsn <= (SELECT exported_lsn FROM export_state)`,
+  );
 }
 
 /**
@@ -238,30 +281,97 @@ export function setExportActive(sql: SqlStorage, active: boolean): void {
  */
 export function advanceExport(sql: SqlStorage, lsn: number): void {
   sql.exec("UPDATE export_state SET exported_lsn = MAX(exported_lsn, ?)", lsn);
+  pruneImports(sql);
 }
 
-/** Change records still to be exported (all of them, shipped or not). */
-export function exportPendingCount(sql: SqlStorage): number {
+/**
+ * Records that the change records after `before`, up to the current LSN,
+ * were logged by a slot-move import, so that the export passes over them
+ * (see the module comment). Must run inside the import's own transaction,
+ * at its end, with `before` the LSN from its start: then the range holds
+ * the import's records and nothing else. Does nothing while the export is
+ * off: turned on, it starts with what R2 does not have yet, and an import
+ * logged just before that is exported again, as it was before this
+ * existed.
+ */
+export function recordImport(sql: SqlStorage, before: number): void {
+  const after = currentLsn(sql);
+  if (after <= before || !readExportState(sql).active) {
+    return;
+  }
+  const extended = sql
+    .exec(
+      "UPDATE export_imports SET to_lsn = ? WHERE to_lsn = ? RETURNING from_lsn",
+      after,
+      before,
+    )
+    .toArray();
+  if (extended.length === 0) {
+    sql.exec(
+      "INSERT INTO export_imports (from_lsn, to_lsn) VALUES (?, ?)",
+      before + 1,
+      after,
+    );
+  }
+}
+
+/** How many LSNs in `(after, upTo]` belong to import ranges. */
+function importedBetween(sql: SqlStorage, after: number, upTo: number): number {
+  if (upTo <= after) {
+    return 0;
+  }
   return sql
     .exec<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM changelog
-       WHERE lsn > (SELECT exported_lsn FROM export_state)`,
+      `SELECT COALESCE(SUM(MIN(to_lsn, ?) - MAX(from_lsn - 1, ?)), 0) AS n
+       FROM export_imports WHERE to_lsn > ? AND from_lsn <= ?`,
+      upTo,
+      after,
+      after,
+      upTo,
     )
     .one().n;
 }
 
 /**
+ * Change records above the cursor: still to be exported, or passed over
+ * (internal tables, imports). Counted from the LSNs, which are dense (see
+ * changelog.ts "Ordering"), not by reading the log: exact, but after a
+ * rollback to code from before the export (which may drop records the
+ * export had not taken) it counts those records too.
+ */
+export function exportPendingCount(sql: SqlStorage): number {
+  return Math.max(0, currentLsn(sql) - readExportState(sql).exportedLsn);
+}
+
+/** Whether the log holds any record above the cursor. One row read at most. */
+export function hasExportPending(sql: SqlStorage): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM changelog
+         WHERE lsn > (SELECT exported_lsn FROM export_state) LIMIT 1`,
+      )
+      .toArray().length > 0
+  );
+}
+
+/**
  * Change records kept only for the export: R2 has them, the stream does
- * not. What a stream that refuses records costs the shard.
+ * not. What a stream that refuses records costs the shard. Counted from
+ * the cursors, as {@link exportPendingCount} is, less the import ranges
+ * in between: the export passes over those without the stream, so they
+ * are no sign of a stream that refuses records, and must never make
+ * {@link capExportBacklog} skip the commits around them.
  */
 export function exportBacklog(sql: SqlStorage): number {
-  return sql
-    .exec<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM changelog
-       WHERE lsn > (SELECT exported_lsn FROM export_state)
-         AND lsn <= (SELECT shipped_lsn FROM backup_state)`,
-    )
-    .one().n;
+  const exported = readExportState(sql).exportedLsn;
+  const shipped = sql
+    .exec<{ shipped_lsn: number }>("SELECT shipped_lsn FROM backup_state")
+    .one().shipped_lsn;
+  return Math.max(
+    0,
+    shipped - exported - importedBetween(sql, exported, shipped),
+  );
 }
 
 /** A skipped range of the log, for the error log line. */
@@ -334,9 +444,15 @@ export function toExportRecord(
   switch (record.table) {
     case "kv_versions": {
       // key, seq, slot, value, written_at, superseded_seq, superseded_at,
-      // expires_at, blob. The superseded columns are left out: a version
-      // being superseded is logged as a second "put" of the same row,
-      // which then exports exactly as the first did.
+      // expires_at, blob. A commit inserts a version with superseded_seq
+      // null (kv.ts), and the only update of a version sets it, when a
+      // later version supersedes it: a "put" with it set is that update,
+      // the version itself unchanged and exported already. (A slot
+      // move's import inserts versions with it set, but imports are
+      // passed over before this; a restore runs on an inert copy.)
+      if (row[5] !== null && row[5] !== undefined) {
+        return null;
+      }
       const blob = row[8] !== null && row[8] !== undefined;
       const value = row[3];
       return {
@@ -416,22 +532,58 @@ export async function exportBatch(
   commit: (step: () => void) => void,
 ): Promise<ExportBatchReport> {
   const { exportedLsn } = readExportState(sql);
+  // Imports right above the cursor are passed over without reading them.
+  let from = exportedLsn;
+  for (;;) {
+    const range = sql
+      .exec<{ to_lsn: number }>(
+        `SELECT to_lsn FROM export_imports
+         WHERE from_lsn <= ? AND to_lsn > ? ORDER BY from_lsn DESC LIMIT 1`,
+        from + 1,
+        from,
+      )
+      .toArray()[0];
+    if (range === undefined) {
+      break;
+    }
+    from = range.to_lsn;
+  }
+  const passed = from - exportedLsn;
   const batch = readLogAfter(
     sql,
-    exportedLsn,
+    from,
     EXPORT_BATCH_RECORDS,
     EXPORT_BATCH_BYTES,
   );
   const first = batch[0];
   const last = batch.at(-1);
   if (first === undefined || last === undefined) {
-    return { changes: 0, sent: 0, gap: null };
+    if (passed > 0) {
+      commit(() => {
+        advanceExport(sql, from);
+        truncateLog(sql);
+      });
+    }
+    return { changes: passed, sent: 0, gap: null };
   }
   const gap =
-    first.lsn > exportedLsn + 1
-      ? { fromLsn: exportedLsn + 1, toLsn: first.lsn - 1 }
-      : null;
+    first.lsn > from + 1 ? { fromLsn: from + 1, toLsn: first.lsn - 1 } : null;
+  // Imports further into the batch (behind the commits before them).
+  const imports = sql
+    .exec<{ from_lsn: number; to_lsn: number }>(
+      `SELECT from_lsn, to_lsn FROM export_imports
+       WHERE to_lsn > ? AND from_lsn <= ?`,
+      from,
+      last.lsn,
+    )
+    .toArray();
   const records = batch
+    .filter(
+      (record) =>
+        !imports.some(
+          (range) => range.from_lsn <= record.lsn && record.lsn <= range.to_lsn,
+        ),
+    )
     .map((record) => toExportRecord(shard, record))
     .filter((record): record is ExportRecord => record !== null);
   if (records.length > 0) {
@@ -441,5 +593,5 @@ export async function exportBatch(
     advanceExport(sql, last.lsn);
     truncateLog(sql);
   });
-  return { changes: batch.length, sent: records.length, gap };
+  return { changes: passed + batch.length, sent: records.length, gap };
 }
