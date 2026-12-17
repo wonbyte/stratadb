@@ -53,7 +53,10 @@ and the docs site do not ship in the Worker.
   them. Whoever can read that stream's tables reads A1 and A2. It is the operator's choice, made in
   `cloudflare.config.ts`, off by default; no request can turn it on or choose where records go. The log lines
   and metrics of the export carry LSNs and counts only (G1), and a failed send is logged by the error's
-  name alone (its message could quote a record).
+  name alone (its message could quote a record). What the stream gets is modelled in
+  `specs/export-log.spock`: the log keeps every record R2 or, while the export is on, the stream lacks;
+  the cursor advances only past records sent or logged as skipped; the stream misses only a range logged
+  as skipped or what R2 had before the export was turned on.
 
 ## Wanted
 
@@ -476,7 +479,8 @@ and the docs site do not ship in the Worker.
   them, which could reach `fetch` by a name built at run time). The export's pipeline binding (A7) is not
   an outbound request in this sense: like R2 or Analytics Engine, it is a binding the operator configures
   to a stream in their own account, its destination is fixed by `cloudflare.config.ts`, and nothing a request
-  sends can name another; `send` is the only call made on it (`src/export.ts`), from the shard's alarm.
+  sends can name another; `send` is the only call made on it (`src/export.ts`), from the shard's alarm
+  (`specs/export-log.spock` models the alarm's order of shipping, sending and trimming the log).
 - G4 Domain failures cross Durable Object RPC as a `Result`, never thrown, so the Worker never takes one
   for an infrastructure failure to retry. Enforced: `src/errors.ts` (`capture`, `unwrap`), the Shard,
   Coordinator and Directory methods; checked by semguard `domain-errors-not-thrown-over-rpc` (a method
@@ -514,4 +518,8 @@ and the docs site do not ship in the Worker.
   `coordinatorStub`, `requireResidency`, `holdIfStranded`), `src/index.ts` `route` and `scheduled`,
   `src/routes-kv.ts` `readLatest`; checked by semguard `objects-in-jurisdiction` and, by type,
   `objects-in-jurisdiction-typed` (no namespace method is called outside `src/residency.ts`), and by
-  test/residency.test.ts.
+  test/residency.test.ts. The record is modelled in `specs/residency-record.spock`: data is created in
+  one jurisdiction only as long as `JURISDICTION` is not changed before the record has reached every
+  location (docs/deploying.md, "Data residency": chosen before the first deploy); a change within KV's
+  propagation window, or while the first version still serves before any request, can create data in
+  both (models `change_in_window`, `change_in_rollout`).
