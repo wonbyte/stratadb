@@ -33,7 +33,7 @@ import {
 import { enforceRateLimit, fromEdge, recentlyThrottled } from "./rate-limit";
 import { warmShardMap } from "./router";
 import { handleAdmin } from "./routes-admin";
-import { handleKv, handleKvCollection } from "./routes-kv";
+import { handleKv, handleKvChanges, handleKvCollection } from "./routes-kv";
 import { handleBatch } from "./routes-batch";
 import { handleLedger } from "./routes-ledger";
 import { handleTransactions } from "./routes-transactions";
@@ -202,6 +202,7 @@ async function route(ctx: RequestContext): Promise<Response> {
   if (
     path.startsWith(KV_PREFIX) ||
     path === "/kv" ||
+    path === "/kv-changes" ||
     path.startsWith(TRANSACTIONS_PREFIX) ||
     path.startsWith(BATCH_PREFIX)
   ) {
@@ -214,6 +215,9 @@ async function route(ctx: RequestContext): Promise<Response> {
   }
   if (path === "/kv") {
     return handleKvCollection(ctx);
+  }
+  if (path === "/kv-changes") {
+    return handleKvChanges(ctx);
   }
   if (path.startsWith(BATCH_PREFIX)) {
     const segments = path.slice(BATCH_PREFIX.length).split("/");

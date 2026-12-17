@@ -30,6 +30,7 @@ export const ERROR_CODES = [
   "transaction_not_prepared",
   "keys_not_colocated",
   "snapshot_expired",
+  "cursor_expired",
   "transfer_in_progress",
   "transfer_not_prepared",
   "rebalance_in_progress",

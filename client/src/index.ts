@@ -77,6 +77,10 @@ export const LIMITS = {
   batchBodyBytes: 131_072,
   /** Items in one listing page. */
   listItems: 1_000,
+  /** Changes in one page of the change feed (a commit may overrun it). */
+  changeItems: 1_000,
+  /** Seconds one change-feed request may wait for a change. */
+  changesWaitSeconds: 25,
   /** Keys a transaction may read, and write. */
   transactionReads: 64,
   transactionWrites: 16,
@@ -108,6 +112,7 @@ export type StrataErrorCode =
   | "transaction_not_prepared"
   | "keys_not_colocated"
   | "snapshot_expired"
+  | "cursor_expired"
   | "transfer_in_progress"
   | "transfer_not_prepared"
   | "rebalance_in_progress"
@@ -293,6 +298,70 @@ export interface ListPage {
    * stops after looking at so many deleted keys): page until it is null.
    */
   readonly next: string | null;
+}
+
+/**
+ * One committed change under a prefix: a put (`value`, or `large` with
+ * its `size` for a value above 64 KiB, read with `get`) or a delete
+ * (`deleted`). A key that expires by its time-to-live has no change: it
+ * just reads as absent after `expiresAt`.
+ */
+export interface KvChange {
+  readonly key: string;
+  /** The commit's version: shared by every key of one commit. */
+  readonly version: number;
+  readonly value?: string;
+  readonly deleted?: true;
+  readonly large?: true;
+  readonly size?: number;
+  readonly expiresAt?: number;
+}
+
+export interface ChangesOptions extends CallOptions {
+  /**
+   * Where to go on from: a `cursor` an earlier page or batch gave.
+   * Without one the feed starts now: no changes, and the cursor of now.
+   */
+  readonly cursor?: string;
+  /** Changes per page, 1 to 1,000. Default 100. */
+  readonly limit?: number;
+  /**
+   * When nothing is new, wait up to this many seconds (0 to 25) for a
+   * change before answering. Default 0.
+   */
+  readonly waitSeconds?: number;
+}
+
+export interface ChangesPage {
+  readonly slot: number;
+  /** In commit order. A commit is never split across pages. */
+  readonly changes: readonly KvChange[];
+  /** Pass back as `cursor` to go on after these changes. Opaque. */
+  readonly cursor: string;
+  /** True when the page stopped early: ask again at once. */
+  readonly more: boolean;
+}
+
+export interface WatchOptions extends CallOptions {
+  /** Where to go on from (a batch's `cursor`); default: from now. */
+  readonly cursor?: string;
+  /** Changes per page, 1 to 1,000. Default 100. */
+  readonly limit?: number;
+  /**
+   * How long each request waits for a change, in seconds. Default: 20,
+   * or less to stay inside `timeoutMs` (two seconds under it).
+   */
+  readonly waitSeconds?: number;
+}
+
+/** What `watchPrefix` yields: the changes of one page, and where they end. */
+export interface KvChangeBatch {
+  readonly changes: readonly KvChange[];
+  /**
+   * Store it once the changes are handled: passed back as
+   * `options.cursor`, it resumes the watch right after them.
+   */
+  readonly cursor: string;
 }
 
 export interface BatchResult {
@@ -673,6 +742,18 @@ export class Strata {
     return fetch(request, { redirect: REDIRECT });
   }
 
+  /**
+   * @internal How long a long poll may wait, in seconds: 20, or two
+   * seconds under the attempt's time limit.
+   */
+  longPollSeconds(): number {
+    const timeoutMs = this.#options.timeoutMs ?? 10_000;
+    if (timeoutMs <= 0) {
+      return 20;
+    }
+    return Math.max(0, Math.min(20, Math.floor(timeoutMs / 1_000) - 2));
+  }
+
   /** @internal How long to wait before retry number `attempt` + 1. */
   backoffMs(attempt: number): number {
     return this.#backoff(attempt, null);
@@ -834,6 +915,105 @@ export class KvApi {
         after: page.next,
         snapshot: page.snapshot,
       });
+    }
+  }
+
+  /**
+   * One page of the change feed of `prefix` (which must contain a whole
+   * hash tag): the changes committed under it after `options.cursor`.
+   * @throws StrataError `cursor_expired` (410) when the history after the
+   *   cursor is gone (kept about five minutes after it is superseded):
+   *   read the data again (`listAll`), and start a new feed.
+   */
+  async changes(
+    prefix: string,
+    options: ChangesOptions = {},
+  ): Promise<ChangesPage> {
+    return this.#changes(
+      prefix,
+      options.cursor,
+      options.limit,
+      options.waitSeconds,
+      options.signal,
+    );
+  }
+
+  async #changes(
+    prefix: string,
+    cursor: string | undefined,
+    limit: number | undefined,
+    waitSeconds: number | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<ChangesPage> {
+    // A query string carries UTF-8, where a lone surrogate would become
+    // U+FFFD and follow another prefix.
+    wellFormed(prefix, "prefix");
+    const response = await this.client.send({
+      method: "GET",
+      path: "/kv-changes",
+      query: { prefix, cursor, limit, wait: waitSeconds },
+      signal,
+    });
+    return json<ChangesPage>(response);
+  }
+
+  /**
+   * Follows every change committed under `prefix`, for as long as the
+   * caller iterates (stop with `break` or `options.signal`). Each batch
+   * is one page of changes, in commit order, with the cursor to resume
+   * after it; a batch with no changes only moves the cursor on. Requests
+   * long-poll, so a quiet prefix costs one request every `waitSeconds`.
+   *
+   * A request that gets no answer, or a 429 or 503, is sent again with
+   * the same cursor (reading the feed changes nothing), with backoff,
+   * however often that happens.
+   * @throws StrataError `cursor_expired` when history after the cursor
+   *   is gone: read the data again (`listAll`) and watch from a new
+   *   cursor. Any other error that a retry cannot fix (a 4xx) as well.
+   */
+  async *watchPrefix(
+    prefix: string,
+    options: WatchOptions = {},
+  ): AsyncGenerator<KvChangeBatch> {
+    const wait = Math.min(
+      options.waitSeconds ?? this.client.longPollSeconds(),
+      LIMITS.changesWaitSeconds,
+    );
+    let cursor = options.cursor;
+    let more = false;
+    let failures = 0;
+    for (;;) {
+      let page: ChangesPage;
+      try {
+        page = await this.#changes(
+          prefix,
+          cursor,
+          options.limit,
+          more || cursor === undefined ? 0 : wait,
+          options.signal,
+        );
+      } catch (error) {
+        // Sent again: one that got no answer, or a 429 or 503, once
+        // `send` has used up its own retries.
+        const again =
+          error instanceof StrataError &&
+          (error.code === "network" ||
+            error.code === "timeout" ||
+            error.status === 429 ||
+            error.status === 503);
+        if (!again) {
+          throw error;
+        }
+        await sleep(this.client.backoffMs(failures), options.signal);
+        failures += 1;
+        continue;
+      }
+      failures = 0;
+      more = page.more;
+      if (page.changes.length > 0 || page.cursor !== cursor) {
+        cursor = page.cursor;
+        yield { changes: page.changes, cursor };
+      }
     }
   }
 

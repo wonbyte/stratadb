@@ -10,6 +10,19 @@ changes.
 
 ### Unreleased
 
+- **Change feed.** `GET /kv-changes?prefix=<p>&cursor=<c>` answers the
+  changes committed under a prefix (puts, deletes, transaction writes) in
+  commit order, a page at a time, with an opaque cursor that resumes after
+  them, across slot moves too; `wait=<seconds>` (up to 25) long-polls.
+  History past the five minutes kept answers the new error code
+  `cursor_expired` (410), never a silent gap. A new shard RPC,
+  `kvChanges`, and shard migration 25 (an index of versions by slot and
+  sequence). Collection now raises a slot's snapshot floor to the
+  sequence of a current version it deletes (a tombstone, an expired
+  value) too, so a key's only version, expired and collected, makes older
+  cursors and snapshots expire instead of vanishing from the feed. Modelled
+  in `specs/change-feed.spock`.
+
 - Fixes from a third review:
   - A shard whose large-value trash is due no longer wakes about once a
     second while slots move (or while a check keeps failing), each time
@@ -1011,6 +1024,16 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### Unreleased
+
+- `kv.changes(prefix, { cursor, limit, waitSeconds })` reads one page of
+  the change feed, and `kv.watchPrefix(prefix, { cursor, signal })`
+  follows it as an async iterator of `{ changes, cursor }` batches,
+  long-polling within the attempt time limit and retrying network errors,
+  429s and 503s with the same cursor. `cursor_expired` is a new
+  `StrataErrorCode`; `LIMITS` gains `changeItems` and
+  `changesWaitSeconds`.
 
 ### 0.4.0
 

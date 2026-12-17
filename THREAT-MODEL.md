@@ -158,8 +158,10 @@ and the docs site do not ship in the Worker.
 - reached by: P2, P3 (with P4 strings inside)
 - input: key (path), prefix and paging parameters, `If-Match`/`If-None-Match`, TTL, idempotency key, body
 - invariants:
-  - I5 Every key named by a request, and every listing prefix, is checked against the token's prefixes
-    before any shard is called. Enforced: `src/scope.ts` `requireKeys`, `requirePrefix`; checked by semguard
+  - I5 Every key named by a request, and every listing and change-feed prefix, is checked against the
+    token's prefixes before any shard is called (`GET /kv-changes` like `GET /kv`; a feed's cursor names
+    only a slot and a sequence, and is refused for another slot than its prefix's, so it reaches no other
+    prefix's changes). Enforced: `src/scope.ts` `requireKeys`, `requirePrefix`; checked by semguard
     `scoped-data-routes` (a check runs before any shard, coordinator, read cache or R2 call on every path from
     a data route handler; which keys it names is left to review and tests), and `data-routes-reach-objects-via-router`
     (the data routes name no Durable Object namespace, take no stub and read no `env` binding by a computed
@@ -189,6 +191,14 @@ and the docs site do not ship in the Worker.
     `specs/kv-idempotency.spock`. Collecting expired and superseded versions never changes what a reader
     sees, so an overwritten value never comes back (`src/kv.ts` `writeVersion`, `collectGarbage`);
     modelled in `specs/ttl-gc.spock`, and the order a batch takes rows in, in `specs/gc-batch.spock`.
+  - The change feed (`GET /kv-changes`) shows only committed versions, each once, in commit order, and
+    never skips one silently: its cursor moves only past versions it returned (or commits with nothing
+    under the prefix), and a cursor whose history is gone (below the slot's snapshot floor, which
+    collection raises to at least every version it deletes) or ahead of the slot answers
+    `cursor_expired`. The cursor means the same on a slot's new owner: the target serves only once the move
+    is activated. Enforced: `src/kv.ts` `readChanges`, `collectGarbage`, `src/shard.ts` `kvChanges`;
+    modelled in `specs/change-feed.spock`; `kvChanges` is listed in semguard `idempotent-retries` (a read)
+    and `data-routes-call-allowed-rpcs`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
@@ -405,7 +415,7 @@ and the docs site do not ship in the Worker.
   stay for Workers Logs' retention period (docs/deploying.md). `wrangler tail`, which an operator runs by
   hand, does print each request's URL to the operator's terminal (docs/runbook.md, "Logs").
   Enforced: `src/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
-  `no-logged-secrets` (no path, prefix, `after` or `cursor`, nor a slot move's row key `pk`, is logged;
+  `no-logged-secrets` (no path, prefix, `after` or `cursor` (a listing's or the change feed's), nor a slot move's row key `pk`, is logged;
   the /admin audit line, which logs an operator's path, is its one marked exception) and
   `console-only-in-log` (every line goes through `src/log.ts`). Since a field named otherwise slips past a
   rule of names, every log line is flat: its fields are an object literal with no spread but

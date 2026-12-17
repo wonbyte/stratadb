@@ -222,6 +222,49 @@ decision is made, and the others are then either applied or still
 locked, so a reader that has seen any part of a transaction can never
 afterwards read a key of another part from before it.
 
+### The change feed
+
+`GET /kv-changes` ([API](api.md#key-value)) reads the same versioned
+storage in commit order instead of key order. A prefix holds a whole hash
+tag, so it lives in one slot, and a cursor is a snapshot of that slot: its
+commit sequence. A page is every version of the slot with a sequence
+above the cursor whose key is under the prefix (`readChanges`,
+`src/kv.ts`, by an index on `(slot, seq)` added in shard migration 25),
+whole commits only, and its new cursor is the last commit it returned,
+or the slot's sequence when it returned all there was.
+
+- **Nothing uncommitted.** A version reaches `kv_versions` only in the
+  `transactionSync` that commits it, with the sequence bump. A multi-slot
+  transaction's prepared writes wait in `kv_locks` and land at the slot's
+  next sequence when that slot's part commits.
+- **Nothing skipped silently.** Collection raises the slot's snapshot
+  floor to at least the sequence of every version it deletes (a version
+  superseded at `s` raises it to `s`; a tombstone or a value past its
+  time-to-live, which nothing superseded, to its own commit), in the same
+  transaction. A cursor below the floor, or above the slot's sequence,
+  answers `cursor_expired`.
+- **Across moves and promotions.** The sequence, the floor and every
+  version move with the slot, and the target serves the slot only once it
+  is activated, with the frozen source's last changes in, so a cursor
+  means the same on the new owner. A promoted copy's sequence and floor
+  jump past the fenced source's, so every older cursor answers
+  `cursor_expired` there.
+- **Long poll.** `Shard.kvChanges` reads; when the page is empty it waits
+  for the shard's next write (every `write` wakes every waiter, which
+  reads again) or its deadline, at most 25 seconds. The waiters live in
+  memory: an eviction or deploy ends the wait early, the call fails, and
+  the Worker (or the client) sends it again with the same cursor. The
+  Worker passes each routing attempt what is left of the wait, so a slot
+  that moves mid-wait is followed to its new owner.
+
+Limits: one feed is one prefix of one hash tag (no feed of the whole key
+space, nor of a prefix across tags); a feed reaches back only as far as
+the five minutes of retained history, after which a consumer resyncs from
+a listing; expiry by time-to-live is not a change; large values are
+marked, not inlined; and every write on a shard wakes every waiting feed
+on it, each a small indexed read, so a shard holding thousands of
+waiting feeds and many writes a second spends noticeable time on them.
+
 ### The cached read path
 
 Values are cached under **immutable `(key, version)` entries**, plus a small
@@ -478,6 +521,7 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/ttl-gc.spock`           | Collecting a key's versions when values expire, a write committed after its own expiry included: a reader never sees a collected-away value come back                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | An expired version collected from its expiry, not its write                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `specs/gc-batch.spock`         | Collection a batch at a time across several keys: a batch that ends between a tombstone and the version it deleted never brings the value back                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Tombstones taken before the versions they superseded                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `specs/kv-commit-expiry.spock` | Multi-slot transactions across the expiry of their parts' commit records and the purge of their coordinator record, and commits routed to a former owner: applied whole on a retry, committed only once every part applied; a committing transaction ends. Aborts, attempts, in-doubt checks and a slot rewound by a promotion to holding an earlier attempt's part or a purged transaction's part: all or nothing at quiescence, also with aborts that arrive late; prepares that arrive late, a day on: no slot applies an attempt twice; the key reused for another transaction after a purge                             | An expired record counted until collected; finish repeating `transaction_not_prepared`; ownership checked after the part; an earlier attempt's part aborted; a purged committed transaction forgotten; a rewound part dropped by a resent attempt's prepare; a late prepare of a committed attempt applied again; a superseded run aborting a committed attempt's parts; a late abort dropping a restored part a later attempt committed; a reused key's prepare dropping a restored part of a committed attempt   |
+| `specs/change-feed.spock`      | The change feed of two slots on two shards: single-slot commits, the parts of a two-slot transaction, collection raising the snapshot floor, a slot move with its live and frozen copies, pages of one and two changes: every committed change at or below the cursor delivered, once, or `cursor_expired`; no prepared write delivered                                                                                                                                                                                                                                                                                      | The cursor moved to the head past a page cut by `limit`; reads served by the move's target before its data landed; collection without raising the floor to the version (the code before the feed, for a key's only version past its time-to-live); a prepared part shown                                                                                                                                                                                                                                           |
 | `specs/read-cache.spock`       | The read cache of one key: value and pointer entries, puts without compare-and-set (a slow put replacing a newer pointer), lost puts and evictions, planted value entries, the digest check, `max-stale` and `minSnapshot`                                                                                                                                                                                                                                                                                                                                                                                                   | No digest check; no `minSnapshot` check; a pointer stamped when its put lands                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 In `specs/slot-moves.spock` a call sent by a Directory step that crashed

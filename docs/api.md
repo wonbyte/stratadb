@@ -138,13 +138,14 @@ rotated its keys, and the operator pins the new one (see the
 
 ### Key-value
 
-| Request              | Success                 | Notes                                     |
-| -------------------- | ----------------------- | ----------------------------------------- |
-| `GET /kv/<key>`      | 200, the value as text  | 404 when missing; `?snapshot=n`           |
-| `PUT /kv/<key>`      | 201 created, 200 update | body is the value, at most 25 MiB         |
-| `DELETE /kv/<key>`   | 204                     | idempotent: 204 even if missing           |
-| `GET /kv?prefix=<p>` | 200, a page of keys     | `after`, `limit`, `snapshot`, `values`    |
-| `POST /batch/get`    | 200                     | `{ "keys": [...] }`, up to 100, any slots |
+| Request                      | Success                 | Notes                                     |
+| ---------------------------- | ----------------------- | ----------------------------------------- |
+| `GET /kv/<key>`              | 200, the value as text  | 404 when missing; `?snapshot=n`           |
+| `PUT /kv/<key>`              | 201 created, 200 update | body is the value, at most 25 MiB         |
+| `DELETE /kv/<key>`           | 204                     | idempotent: 204 even if missing           |
+| `GET /kv?prefix=<p>`         | 200, a page of keys     | `after`, `limit`, `snapshot`, `values`    |
+| `GET /kv-changes?prefix=<p>` | 200, a page of changes  | `cursor`, `limit`, `wait`                 |
+| `POST /batch/get`            | 200                     | `{ "keys": [...] }`, up to 100, any slots |
 
 A `PUT` answers `{ "key", "outcome": "created" | "updated", "version" }`
 with the version also in `ETag` and the slot snapshot in
@@ -196,6 +197,67 @@ items than `limit`, or none, and still have a `next`: keep going until
 `next` is null. `next` is not always the last item's key. `values=false` lists keys
 and versions only. A `prefix` longer than a key may be, or an `after`
 that is not a valid key, answers 400.
+
+**Change feed.** `GET /kv-changes?prefix=<p>` follows every change
+committed under `p`: puts, deletes, and the writes of transactions,
+single- and multi-slot. As for a listing, the prefix must contain a whole
+hash tag, so that its keys share one slot and the feed is that slot's
+history. Without `cursor` it answers the cursor of now and no changes:
+take it, read the data you need (`GET /kv?prefix=...`, with the snapshot
+the listing answers if you page), and follow the feed from there. With
+`cursor=<c>` it answers
+
+```json
+{
+  "slot": 42,
+  "changes": [
+    { "key": "{user:42}:a", "version": 17, "value": "1" },
+    { "key": "{user:42}:b", "version": 18, "deleted": true },
+    { "key": "{user:42}:c", "version": 19, "large": true, "size": 70000 },
+    {
+      "key": "{user:42}:d",
+      "version": 19,
+      "value": "x",
+      "expiresAt": 1797000000000
+    }
+  ],
+  "cursor": "1.16.j",
+  "more": false
+}
+```
+
+in commit order: by version (the slot's commit sequence, the key's new
+version, shared by every key of one commit), then key. Send `cursor` back
+to go on after them. A page holds at most `limit` changes (default 100,
+at most 1,000) or about 1 MiB of keys and values, but never splits a
+commit, so its last commit can take it past either; it also stops after
+looking at 10,000 versions of the slot (other prefixes' included), even
+empty. `more: true` means ask again at once. The cursor only ever moves
+past changes the page returned, or past commits with nothing under `p`.
+It is opaque, valid for this prefix's slot only (another slot's answers
+400), and stays valid across slot moves: the slot's history and sequence
+move with it. A large value is marked `large` with its `size`, as in
+listings: read it with `GET /kv/<key>?snapshot=<version>`, within five
+minutes, or the latest. `wait=<seconds>` (0 to 25, default 0) makes the
+request a long poll: when nothing is new it waits for a commit in the
+slot, up to that long, then answers (with the same cursor, or one moved
+past other prefixes' commits).
+
+What the feed does not show: a key's expiry by its time-to-live is not a
+change (the put shows `expiresAt`; the key then reads as absent), and a
+delete of a key that does not exist changes nothing. A prepared
+multi-slot transaction shows nothing until its part in this slot commits;
+each slot's part then appears in that slot's feed.
+
+History is kept for five minutes after it is superseded (as snapshots
+are). A cursor older than what is kept answers `410 cursor_expired`, and
+so does one ahead of the slot's history (after an operator promoted a
+restored copy, every older cursor is refused: the slot's history was
+rewound). Never a silent gap: read the data again and start from a new
+cursor. The TypeScript client's `kv.watchPrefix(prefix, { cursor })`
+follows a feed as an async iterator, long-polling, retrying network
+errors and 503s with the same cursor, and throws a `StrataError` with
+code `cursor_expired`.
 
 **Batch reads.** `POST /batch/get` with `{ "keys": [...] }` reads up to 100
 keys in one request, from any slots, asking each shard once, in parallel.
@@ -524,6 +586,7 @@ one. Reads never change anything, so for a read every error is "known".
 | `client_exists`            | 409    | no                          | operator: that client name is taken                         |
 | `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason` |
 | `snapshot_expired`         | 410    | no, read without `snapshot` | that snapshot is older than five minutes                    |
+| `cursor_expired`           | 410    | no, read again, new cursor  | the change feed's history after that cursor is gone         |
 | `precondition_failed`      | 412    | after re-reading            | `If-Match` / `If-None-Match` failed; nothing was written    |
 | `payload_too_large`        | 413    | no                          | over a size limit                                           |
 | `insufficient_funds`       | 422    | no                          | a user account would go negative; nothing moved             |
