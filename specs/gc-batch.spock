@@ -1,0 +1,275 @@
+// The order garbage collection takes a slot's rows in, a batch at a time
+// (src/kv.ts collectGarbage, GC_BATCH_ROWS).
+//
+// Every write of a key adds a version and marks the one before it
+// superseded at the write's time; a delete adds a tombstone. Collection
+// deletes, per call, at most BATCH rows of those past retention: superseded
+// versions (superseded before the cutoff) and current tombstones (written
+// before the cutoff). A tombstone and the version it superseded become
+// collectable at the same moment (the tombstone's write is the other's
+// supersession). If a batch takes the tombstone and leaves the version
+// before it, a reader sees that version again: a deleted value comes back.
+//
+// What must hold (`reads_unchanged`): collection never changes what a
+// reader of the latest state sees, for any key, after any batch.
+//
+// The orders:
+//   SupersededFirst  the code: superseded versions across the slot, oldest
+//                    supersession first, and current tombstones only once
+//                    every collectable superseded version is in the batch
+//                    (the indexes of shard migration 24).
+//   KeySeq           the code before 83be5c5: by key, then sequence, so a
+//                    key's versions go oldest first.
+//   TombstonesFirst  the bug either order rules out (`tombstones_first`).
+//
+// Abstracted away: values (a version is a value or a tombstone), versions
+// that expire (ttl-gc.spock: an expired current version is collected like
+// a tombstone, from the later of its expiry and its write, which is no
+// earlier than its predecessor's supersession), the retention time (the
+// cutoff is the present: what matters is which rows are collectable
+// together), snapshot reads and the snapshot floor, and other slots.
+
+const KEYS: Int;
+const WRITES: Int;
+const MAX_T: Int;
+const BATCH: Int;
+
+type Key = 1..=KEYS;
+
+type Nth = 1..=WRITES;
+
+type Time = 0..=MAX_T;
+
+type Order =
+    | SupersededFirst
+    | KeySeq
+    | TombstonesFirst
+
+const ORDER: Order;
+
+struct Version {
+    tomb: Bool,
+    written: Time,
+    superseded: Option<Time>,
+}
+
+struct Row {
+    key: Key,
+    nth: Nth,
+}
+
+struct State {
+    now: Time,
+    writes: Map<Key, Int>,
+    // The versions stored, and every version ever written (never
+    // collected).
+    stored: Map<Key, Map<Nth, Option<Version>>>,
+    history: Map<Key, Map<Nth, Option<Version>>>,
+}
+
+fn row(k: Key, n: Nth) -> Row {
+    Row { key: k, nth: n }
+}
+
+// What a reader sees: whether the newest version left is a value.
+fn reads(versions: Map<Nth, Option<Version>>) -> Bool {
+    let left = {n for n: Nth if versions[n] != None};
+    if left == {} {
+        false
+    } else {
+        match versions[left.max()] {
+            Some(v) => !v.tomb,
+            None => false,
+        }
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            writes: {k -> 0 for k: Key},
+            stored: {k -> {n -> None for n: Nth} for k: Key},
+            history: {k -> {n -> None for n: Nth} for k: Key},
+        }
+    }
+
+    // A put (a value) or a delete (a tombstone) of key k, now.
+    action write(self, k: Key, tomb: Bool) -> State {
+        require self.writes[k] < WRITES;
+        let n = self.writes[k] + 1;
+        let v = Version { tomb, written: self.now, superseded: None };
+        Self {
+            ..self,
+            writes: self.writes.update(k, n),
+            stored: self.stored.update(k, self.put(self.stored[k], n, v)),
+            history: self.history.update(k, self.put(self.history[k], n, v)),
+        }
+    }
+
+    // Adds version n and marks the one before it, if still there,
+    // superseded now.
+    fn put(self, versions: Map<Nth, Option<Version>>, n: Int, v: Version) -> Map<
+        Nth,
+        Option<Version>> {
+        let marked = if n > 1 {
+            match versions[n - 1] {
+                Some(p) => versions.update(
+                    n - 1,
+                    Some(Version {
+                        ..p,
+                        superseded: Some(self.now),
+                    })
+                ),
+                None => versions,
+            }
+        } else {
+            versions
+        };
+        marked.update(n, Some(v))
+    }
+
+    action tick(self) -> State {
+        require self.now < MAX_T;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // ---- Collection ---------------------------------------------------------
+
+    fn version(self, r: Row) -> Option<Version> {
+        self.stored[r.key][r.nth]
+    }
+
+    fn superseded_due(self, r: Row) -> Bool {
+        match self.version(r) {
+            Some(v) => match v.superseded {
+                Some(t) => t < self.now,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    fn tombstone_due(self, r: Row) -> Bool {
+        match self.version(r) {
+            Some(v) => v.tomb && v.superseded == None && v.written < self.now,
+            None => false,
+        }
+    }
+
+    fn due(self, r: Row) -> Bool {
+        self.superseded_due(r) || self.tombstone_due(r)
+    }
+
+    // When a superseded version was superseded. (Asked only of a row that
+    // superseded_due holds of, so the two `None` arms cannot be taken.)
+    fn superseded_at(self, r: Row) -> Int {
+        match self.version(r) {
+            Some(v) => match v.superseded {
+                Some(t) => t,
+                None => 0,
+            },
+            None => 0,
+        }
+    }
+
+    // Whether row a comes before row b in the order (both due). Ties in
+    // supersession time are broken by key and sequence here; SQLite may
+    // break them any way, which only reorders superseded versions among
+    // themselves.
+    fn before(self, a: Row, b: Row) -> Bool {
+        let by_key = a.key < b.key || (a.key == b.key && a.nth < b.nth);
+        match ORDER {
+            KeySeq => by_key,
+            SupersededFirst => {
+                let sa = self.superseded_due(a);
+                let sb = self.superseded_due(b);
+                if sa && sb {
+                    self.superseded_at(a) < self.superseded_at(b)
+                    || (self.superseded_at(a) == self.superseded_at(b) && by_key)
+                } else if sa != sb {
+                    sa
+                } else {
+                    by_key
+                }
+            },
+            TombstonesFirst => {
+                let ta = self.tombstone_due(a);
+                let tb = self.tombstone_due(b);
+                if ta != tb { ta } else { by_key }
+            },
+        }
+    }
+
+    // One call of collectGarbage: the first BATCH due rows in the order.
+    action collect(self) -> State {
+        let due = {row(k, n) for k: Key, n: Nth if self.due(row(k, n))};
+        require due != {};
+        let batch = {r for r in due if {x for x in due if self.before(x, r)}.len() < BATCH};
+        Self {
+            ..self,
+            stored:
+                {
+                    k -> {
+                        n -> if row(k, n) in batch { None } else { self.stored[k][n] } for n: Nth
+                    } for k: Key
+                },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.collect(),
+            any k: Key,
+            tomb: Bool {
+                self.write(k, tomb)
+            },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn reads_unchanged(self) -> Bool {
+        all k: Key {
+            reads(self.stored[k]) == reads(self.history[k])
+        }
+    }
+}
+
+// Two keys, two writes each over three ticks, one row a batch: a batch
+// always ends between a key's rows when two are due together.
+model fixed {
+    const KEYS = 2;
+    const WRITES = 2;
+    const MAX_T = 3;
+    const BATCH = 1;
+    const ORDER = SupersededFirst;
+    init = State::init;
+    next = State::next;
+    invariants = [State::reads_unchanged];
+    deadlock = false;
+}
+
+// A larger batch: rows of both keys in one call.
+model fixed_batch_two {
+    ..fixed;
+    const BATCH = 2;
+}
+
+// The order before 83be5c5 holds too.
+model key_seq {
+    ..fixed;
+    const ORDER = KeySeq;
+}
+
+// Tombstones first: a value is put, then deleted; both rows become due
+// together, the batch takes the tombstone alone, and the value is back.
+model tombstones_first {
+    ..fixed;
+    const ORDER = TombstonesFirst;
+    expect = invariant(State::reads_unchanged);
+}

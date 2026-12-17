@@ -1,0 +1,263 @@
+// The Directory's alarm working through slot moves (src/directory.ts
+// alarm, stepMoves, selectNextMove, nextMoveRetry and the per-move
+// backoff, moveBackoffs), when one move can never make progress.
+//
+// Several moves are pending at once, each of its own slot. stepMoves takes
+// the next move: the first in line (lowest slot) of those not backed off,
+// or, when every move is backed off, one of them anyway. A step that
+// throws backs that move off: it is not ready until its delay has passed,
+// a delay that doubles with each failure of that move. A step that
+// succeeds clears its backoff. The alarm runs up to MAX_RUN steps, then
+// sets itself again at once; with no move left it stops.
+//
+// One move, STUCK, is first in line and every step of it fails for good
+// (its source or target no longer answers, and nobody has aborted it
+// yet). The other moves need STEPS steps each, and their steps may also
+// fail now and then (FAULTS in all).
+//
+// What must hold (`finishes`): every move but STUCK ends, while the alarm
+// keeps firing. STUCK may stay; an operator aborts it (slot-moves.spock
+// models the abort).
+//
+// The fix (KEEP_GOING): after a failed step the run goes on with the moves
+// that are ready, and once none is, sets the alarm for the first backed-off
+// one. Without it (`stops_at_failure`, the code of 83be5c5), the run stops
+// at the first failure and sets the alarm for the failed move's delay, so
+// that the failed move is ready again when the alarm fires; being first in
+// line it is taken again, fails again, and the others never get a step.
+//
+// Abstracted away: what a step does (slot-moves.spock), promotions and
+// publishing the map (a failure there backs off the whole run, which only
+// delays it), the size of the delays (a move's delay has passed or not;
+// any other backed-off move's delay may have passed by the time the alarm
+// fires, `elapse`, and every delay passes in the end), and timing.
+
+type Move;
+
+// The move whose steps all fail; it is first in line.
+const STUCK: Move;
+// Steps each other move needs.
+const STEPS: Int;
+// Failures of the other moves' steps, at most.
+const FAULTS: Int;
+// Steps per alarm run.
+const MAX_RUN: Int;
+// The fix: a failed step does not end the run.
+const KEEP_GOING: Bool;
+
+struct State {
+    // Steps each move still needs; 0 once it has ended.
+    left: Map<Move, Int>,
+    // Moves not backed off.
+    ready: Set<Move>,
+    // The alarm is set, and for which backed-off moves (they are ready
+    // when it fires).
+    armed: Bool,
+    due: Set<Move>,
+    // An alarm run is under way, and its steps so far.
+    running: Bool,
+    steps: Int,
+    faults: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            left: {m -> if m == STUCK { 1 } else { STEPS } for m: Move},
+            ready: {m for m: Move},
+            armed: true,
+            due: {},
+            running: false,
+            steps: 0,
+            faults: 0,
+        }
+    }
+
+    fn pending(self, m: Move) -> Bool {
+        self.left[m] > 0
+    }
+
+    fn any_ready(self) -> Bool {
+        exists m: Move {
+            self.pending(m) && m in self.ready
+        }
+    }
+
+    // selectNextMove: STUCK if it is ready (first in line), else another
+    // ready move. (Its last resort, any pending move when none is ready,
+    // is for a step an operator asks for: the alarm takes a step only when
+    // a move is ready, with the fix, and without it fires when the failed
+    // move is due.)
+    fn selectable(self, m: Move) -> Bool {
+        self.pending(m)
+        && m in self.ready
+        && (!(self.pending(STUCK) && STUCK in self.ready) || m == STUCK)
+    }
+
+    // ---- The alarm ------------------------------------------------------------
+
+    action fire(self) -> State {
+        require self.armed && !self.running;
+        Self {
+            ..self,
+            armed: false,
+            running: true,
+            steps: 0,
+            ready: self.ready | self.due,
+            due: {},
+        }
+    }
+
+    // Time passes: a backed-off move's delay is over, maybe before the
+    // alarm set for another fires (the alarm is set for the earliest, and
+    // STUCK's delay keeps doubling while the others' do not).
+    action elapse(self, m: Move) -> State {
+        require !self.running && self.pending(m) && !(m in self.ready);
+        Self {
+            ..self,
+            ready: self.ready | {m},
+        }
+    }
+
+    // The run ends: MAX_RUN steps taken (set again at once), or, with the
+    // fix, only backed-off moves left (set for one of them). (The run with
+    // no move left, which sets no alarm, does not come here: STUCK never
+    // ends.)
+    action stop(self, m: Move) -> State {
+        require self.running;
+        if self.steps >= MAX_RUN {
+            Self {
+                ..self,
+                running: false,
+                armed: true,
+            }
+        } else {
+            require KEEP_GOING && !self.any_ready();
+            require self.pending(m) && !(m in self.ready);
+            Self {
+                ..self,
+                running: false,
+                armed: true,
+                due: {m},
+            }
+        }
+    }
+
+    // One step of the move stepMoves takes.
+    action step_move(self, m: Move) -> State {
+        require self.running && self.steps < MAX_RUN;
+        require !KEEP_GOING || self.any_ready();
+        require self.selectable(m);
+        let fails = m == STUCK;
+        if fails {
+            self.failed(m)
+        } else {
+            any {
+                Self {
+                    ..self,
+                    steps: self.steps + 1,
+                    left: self.left.update(m, self.left[m] - 1),
+                    ready: self.ready | {m},
+                },
+                {
+                    require self.faults < FAULTS;
+                    Self {
+                        ..self.failed(m),
+                        faults: self.faults + 1,
+                    }
+                },
+            }
+        }
+    }
+
+    // A step threw: the move is backed off. With the fix the run goes on;
+    // without it, it ends with the alarm set for the move's delay.
+    fn failed(self, m: Move) -> State {
+        let backed = Self {
+            ..self,
+            steps: self.steps + 1,
+            ready: self.ready - {m},
+        };
+        if KEEP_GOING {
+            backed
+        } else {
+            Self {
+                ..backed,
+                running: false,
+                armed: true,
+                due: {m},
+            }
+        }
+    }
+
+    // Every delay so far has passed. Time passes between alarm runs: a run
+    // takes milliseconds, a delay seconds. Enabled on and off (STUCK is ready
+    // again each time the alarm set for it fires), hence strong fairness.
+    action tick(self) -> State {
+        require !self.running;
+        require exists m: Move {
+            self.pending(m) && !(m in self.ready)
+        };
+        Self {
+            ..self,
+            ready: self.ready | {m for m: Move},
+        }
+    }
+
+    action work(self) -> State {
+        any { self.fire(), any m: Move { self.step_move(m), self.stop(m) }, }
+    }
+
+    action next(self) -> State {
+        any {
+            self.work(),
+            self.tick(),
+            any m: Move {
+                self.elapse(m)
+            },
+        }
+    }
+
+    // ---- What must hold -------------------------------------------------------
+
+    fn others_pending(self) -> Bool {
+        exists m: Move {
+            m != STUCK && self.pending(m)
+        }
+    }
+
+    fn others_done(self) -> Bool {
+        !self.others_pending()
+    }
+
+    fn others_end() -> Temporal {
+        leads_to(State::others_pending, State::others_done)
+    }
+}
+
+// Three moves, the first stuck for good, the others two steps each with
+// one failure between them; the alarm takes at most three steps a run.
+model finishes {
+    type Move = {s, m1, m2};
+    const STUCK = s;
+    const STEPS = 2;
+    const FAULTS = 1;
+    const MAX_RUN = 3;
+    const KEEP_GOING = true;
+    init = State::init;
+    next = State::next;
+    properties = [State::others_end];
+    fairness = [
+        weakly_fair(fn(st: State) { st.work() }),
+        strongly_fair(fn(st: State) { st.tick() }),
+    ];
+    deadlock = false;
+}
+
+// The code of 83be5c5: a failed step ends the run, and the alarm set for
+// that move's delay finds it ready, first in line, every time.
+model stops_at_failure {
+    ..finishes;
+    const KEEP_GOING = false;
+    expect = property(State::others_end);
+}
