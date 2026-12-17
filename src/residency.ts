@@ -142,10 +142,16 @@ function parseRecord(text: string): Jurisdiction | "none" | "unreadable" {
 
 /**
  * This isolate's verdict for one configured jurisdiction: agreement, or a
- * refusal with its reason until a time.
+ * refusal with its reason until a time. Agreement given while the first
+ * record could not be written ({@link requireResidency}) holds until
+ * `recheckAt`, when the record is read, and written, again.
  */
 let verdict:
-  | { readonly configured: string; readonly ok: true }
+  | {
+      readonly configured: string;
+      readonly ok: true;
+      readonly recheckAt?: number;
+    }
   | {
       readonly configured: string;
       readonly ok: false;
@@ -227,9 +233,22 @@ function refuse(
  *    arrives, within about a minute.
  *  - A record that differs from the configured jurisdiction: refused.
  *
+ * Writing the first record can fail: KV takes about one write a second to
+ * a key, and on the upgrade of a busy deployment every isolate finds no
+ * record and writes one at once (each keeps seeing none for up to a
+ * minute). With no jurisdiction configured the request is served anyway,
+ * and this isolate writes the record again after
+ * {@link RESIDENCY_RECHECK_MS}: a missing "none" record refuses everything
+ * a "none" record does, since a published map with no record is taken for
+ * data with no jurisdiction (`specs/residency-record.spock`, models
+ * `fixed_failed_write` and `failed_write_served_anywhere`). With a
+ * jurisdiction configured it is refused: objects created in it before the
+ * record exists would later be taken for data with none.
+ *
  * @throws DomainError `misconfigured` when refused or when `JURISDICTION`
- *   is invalid; `unavailable` when KV cannot be read or the first record
- *   cannot be written (nothing may be created before it is).
+ *   is invalid; `unavailable` when KV cannot be read, or the first record
+ *   cannot be written while a jurisdiction is configured (nothing may be
+ *   created in it before the record is).
  */
 export async function requireResidency(env: Cloudflare.Env): Promise<void> {
   const configured = recordName(jurisdictionOf(env));
@@ -238,9 +257,10 @@ export async function requireResidency(env: Cloudflare.Env): Promise<void> {
   const now = Date.now();
   if (verdict !== null && verdict.configured === key) {
     if (verdict.ok) {
-      return;
-    }
-    if (now < verdict.until) {
+      if (verdict.recheckAt === undefined || now < verdict.recheckAt) {
+        return;
+      }
+    } else if (now < verdict.until) {
       throw new DomainError("misconfigured", verdict.reason);
     }
   }
@@ -250,13 +270,32 @@ export async function requireResidency(env: Cloudflare.Env): Promise<void> {
     if (stored !== null) {
       recorded = parseRecord(stored);
     } else {
-      const holdsData =
-        (await env.SHARD_MAP.get(SHARD_MAP_KV_KEY, "text")) !== null;
-      if (holdsData && configured !== "none") {
+      // Only a configured jurisdiction is refused for a published map.
+      if (
+        configured !== "none" &&
+        (await env.SHARD_MAP.get(SHARD_MAP_KV_KEY, "text")) !== null
+      ) {
         refuse(key, configured, "none", now);
       }
       const record: ResidencyRecord = { jurisdiction: configured };
-      await env.CONFIG.put(RESIDENCY_KV_KEY, JSON.stringify(record));
+      try {
+        await env.CONFIG.put(RESIDENCY_KV_KEY, JSON.stringify(record));
+      } catch (error) {
+        if (configured !== "none") {
+          throw error;
+        }
+        log(
+          "warn",
+          "data residency record not written: served, written again later",
+          errorNameFields(error),
+        );
+        verdict = {
+          configured: key,
+          ok: true,
+          recheckAt: now + RESIDENCY_RECHECK_MS,
+        };
+        return;
+      }
       recorded = configured;
     }
   } catch (error) {
@@ -281,46 +320,147 @@ export async function requireResidency(env: Cloudflare.Env): Promise<void> {
 
 /**
  * How long an object outside the configured jurisdiction waits before its
- * alarm looks again, in milliseconds. The alarm is kept, not dropped, so
- * that the object carries on (a half-finished move, say) if the operator
- * sets the jurisdiction back.
+ * alarm looks again once it has stayed outside for
+ * {@link STRANDED_GRACE_MS}, in milliseconds. The alarm is kept, not
+ * dropped, so that the object carries on (a half-finished move, say) if
+ * the operator sets the jurisdiction back.
  */
 export const STRANDED_ALARM_DELAY_MS = 60 * 60_000;
 
 /**
- * Whether an object whose id is in `own` may act under the configured
- * jurisdiction. An invalid configuration matches nothing.
+ * How long such an object waits in its first {@link STRANDED_GRACE_MS}
+ * outside, and whenever `JURISDICTION` is invalid, in milliseconds: a
+ * mistaken deploy that is reverted soon holds transfers, moves and backups
+ * for about this long, not an hour.
  */
-export function inConfiguredJurisdiction(
-  env: Cloudflare.Env,
-  own: string | undefined,
-): boolean {
-  let configured: Jurisdiction | null;
-  try {
-    configured = jurisdictionOf(env);
-  } catch {
-    return false;
+export const STRANDED_SHORT_DELAY_MS = 60_000;
+
+/** How long an object is held at the short delay before the long one. */
+export const STRANDED_GRACE_MS = 15 * 60_000;
+
+/**
+ * The object's storage key holding when it was first held (milliseconds),
+ * while it is; deleted once it acts again.
+ */
+export const STRANDED_SINCE_KEY = "residency:held-since";
+
+/**
+ * Where an object stands against the configured jurisdiction, from its own
+ * id: "in" or "out" of the `configured` one, or "unknown".
+ *
+ *  - `ctx.id.jurisdiction`, when the platform gives it, is compared.
+ *  - Otherwise the id the object would have in the configured
+ *    jurisdiction, `idFromName` of its own name in the namespace restricted
+ *    to it, is compared with its own id: the same name is a different id
+ *    in each jurisdiction, so this tells the object's place without
+ *    relying on `ctx.id.jurisdiction`, which workerd cannot show.
+ *  - With neither its jurisdiction nor its name it cannot tell: "unknown",
+ *    and it is not held (every object here is reached by name, so this is
+ *    not expected; docs/deploying.md, "Data residency").
+ */
+function placeOf(
+  id: DurableObjectId,
+  configured: Jurisdiction | null,
+  namespace: ObjectIds,
+): "in" | "out" | "unknown" {
+  if (id.jurisdiction !== undefined) {
+    return id.jurisdiction === configured ? "in" : "out";
   }
-  return (own ?? null) === configured;
+  if (id.name === undefined) {
+    return "unknown";
+  }
+  const scopedNamespace =
+    configured === null ? namespace : namespace.jurisdiction(configured);
+  return scopedNamespace.idFromName(id.name).equals(id) ? "in" : "out";
 }
 
 /**
+ * What `placeOf` needs of an object's namespace: its ids by name, and the
+ * namespace restricted to a jurisdiction.
+ */
+export interface ObjectIds {
+  idFromName(name: string): DurableObjectId;
+  jurisdiction(jurisdiction: DurableObjectJurisdiction): ObjectIds;
+}
+
+/** Storages that have no hold marker left (one delete per instance). */
+const unheld = new WeakSet<object>();
+
+/** Whether this isolate has logged an object that cannot tell its place. */
+let unknownLogged = false;
+
+/**
  * For an object's alarm: when the object is outside the configured
- * jurisdiction (it belongs to the deployment's earlier one), sets the
- * alarm again for later and returns its time, so that the caller does
- * nothing now; returns null when the object may go on. The object knows
- * its jurisdiction from its own id (`ctx.id.jurisdiction`).
+ * jurisdiction (it belongs to the deployment's earlier one), or
+ * `JURISDICTION` is invalid, sets the alarm again for later and returns
+ * its time, so that the caller does nothing now; returns null when the
+ * object may go on. `namespace` is the object's own (env.SHARD,
+ * env.DIRECTORY or env.COORDINATOR); its place is found by `placeOf`.
+ *
+ * The alarm looks again after {@link STRANDED_SHORT_DELAY_MS} while the
+ * setting is invalid and for the object's first {@link STRANDED_GRACE_MS}
+ * outside (kept in its storage under {@link STRANDED_SINCE_KEY}), then
+ * after {@link STRANDED_ALARM_DELAY_MS}.
  */
 export async function holdIfStranded(
   ctx: Pick<DurableObjectState, "id" | "storage">,
   env: Cloudflare.Env,
+  namespace: ObjectIds,
 ): Promise<number | null> {
-  if (inConfiguredJurisdiction(env, ctx.id.jurisdiction)) {
+  // Date.now() schedules the next look and dates the hold; it orders
+  // nothing.
+  const now = Date.now();
+  let configured: Jurisdiction | null | "invalid";
+  try {
+    configured = jurisdictionOf(env);
+  } catch {
+    configured = "invalid";
+  }
+  let place: "in" | "out" | "invalid" | "unknown";
+  try {
+    place =
+      configured === "invalid"
+        ? "invalid"
+        : placeOf(ctx.id, configured, namespace);
+  } catch (error) {
+    // Its place could not be worked out: looked at again soon.
+    log(
+      "error",
+      "object jurisdiction unknown: alarm held",
+      errorNameFields(error),
+    );
+    const at = now + STRANDED_SHORT_DELAY_MS;
+    await ctx.storage.setAlarm(at);
+    return at;
+  }
+  if (place === "unknown") {
+    if (!unknownLogged) {
+      unknownLogged = true;
+      log("warn", "object jurisdiction unknown: alarm not held");
+    }
     return null;
   }
-  log("error", "object outside the configured jurisdiction: alarm held");
-  // Date.now() schedules the next look; it orders nothing.
-  const at = Date.now() + STRANDED_ALARM_DELAY_MS;
+  if (place === "in") {
+    if (!unheld.has(ctx.storage)) {
+      await ctx.storage.delete(STRANDED_SINCE_KEY);
+      unheld.add(ctx.storage);
+    }
+    return null;
+  }
+  unheld.delete(ctx.storage);
+  let delay = STRANDED_SHORT_DELAY_MS;
+  if (place === "invalid") {
+    log("error", "JURISDICTION invalid: alarm held");
+  } else {
+    log("error", "object outside the configured jurisdiction: alarm held");
+    const since = await ctx.storage.get<number>(STRANDED_SINCE_KEY);
+    if (since === undefined) {
+      await ctx.storage.put(STRANDED_SINCE_KEY, now);
+    } else if (now - since >= STRANDED_GRACE_MS) {
+      delay = STRANDED_ALARM_DELAY_MS;
+    }
+  }
+  const at = now + delay;
   await ctx.storage.setAlarm(at);
   return at;
 }

@@ -223,6 +223,62 @@ describe("client: change feed", () => {
     expect(await waiting).toMatchObject({ message: "stopped" });
   });
 
+  // With a wait of 0 (given, or from a timeoutMs under 3 seconds) a
+  // quiet prefix was asked again at once, without end, until rate limited.
+  it.each([
+    ["waitSeconds: 0", { waitSeconds: 0 }, {}],
+    ["timeoutMs: 2_000", {}, { timeoutMs: 2_000 }],
+  ] as const)(
+    "pauses between empty pages that did not wait (%s)",
+    async (_name, watchOptions, clientOptions) => {
+      const prefix = `{${unique("watch-idle")}}:`;
+      let requests = 0;
+      const stop = new AbortController();
+      const db = client({
+        ...clientOptions,
+        fetch: (request) => {
+          if (new URL(request.url).pathname === "/kv-changes") {
+            requests += 1;
+            // A loop that does not pause may never let a timer run.
+            if (requests > 20) {
+              stop.abort(new Error("stopped"));
+            }
+          }
+          return worker(request);
+        },
+      });
+      const watch = db.kv.watchPrefix(prefix, {
+        ...watchOptions,
+        signal: stop.signal,
+      });
+      await watch.next();
+      const waiting = watch.next().catch((thrown: unknown) => thrown);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      stop.abort(new Error("stopped"));
+      expect(await waiting).toMatchObject({ message: "stopped" });
+      // The first request, the empty one after it, and no more: the
+      // pause is at least a second.
+      expect(requests).toBeLessThanOrEqual(2);
+    },
+  );
+
+  // A wait at or above the attempt's time limit made every attempt time
+  // out instead of answering an empty page.
+  it("gives a long poll the time limit plus its wait", async () => {
+    const db = client({ timeoutMs: 1_000, retries: 0 });
+    const prefix = `{${unique("changes-wait")}}:`;
+    const start = await db.kv.changes(prefix);
+    const began = Date.now();
+    const page = await db.kv.changes(prefix, {
+      cursor: start.cursor,
+      waitSeconds: 2,
+    });
+    expect(page.changes).toEqual([]);
+    expect(page.cursor).toBe(start.cursor);
+    // The server held it for the wait: the attempt outlived timeoutMs.
+    expect(Date.now() - began).toBeGreaterThanOrEqual(1_000);
+  });
+
   it("waits no longer than its attempts' time limit allows", () => {
     expect(client({ timeoutMs: 10_000 }).longPollSeconds()).toBe(8);
     expect(client({ timeoutMs: 0 }).longPollSeconds()).toBe(20);

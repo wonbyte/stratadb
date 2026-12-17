@@ -803,7 +803,9 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   override async alarm(): Promise<void> {
     // An object of the deployment's earlier jurisdiction (residency.ts)
     // takes no step: its shards are not the ones it would call.
-    if ((await holdIfStranded(this.ctx, this.env)) !== null) {
+    if (
+      (await holdIfStranded(this.ctx, this.env, this.env.DIRECTORY)) !== null
+    ) {
       return;
     }
     // A failed move step backs off that move alone (moveBackoffs) and the

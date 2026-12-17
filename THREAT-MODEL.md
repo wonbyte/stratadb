@@ -438,7 +438,7 @@ and the docs site do not ship in the Worker.
   request, with its URL and headers) and traces (which record URLs) are turned off in `cloudflare.config.ts`
   (`observability.logs.invocationLogs` and `observability.traces.enabled` false), as are real-time
   Issues, query strings are redacted from any URL still recorded, and no Logpush job or Tail Worker
-  receives invocations (`logpush`, `tailConsumers`), checked by `test/repo-config.test.ts`; a Worker
+  receives invocations (`logpush`, `tailConsumers`, `experimental.streamingTailConsumers`), checked by `test/repo-config.test.ts`; a Worker
   deployed before that setting keeps writing them until it is deployed again, and lines already written
   stay for Workers Logs' retention period (docs/deploying.md). `cf observability tail` or `wrangler tail`, which an operator runs by
   hand, does print each request's URL to the operator's terminal (docs/runbook.md, "Logs").
@@ -513,11 +513,16 @@ and the docs site do not ship in the Worker.
   stub is taken by `src/residency.ts` from the namespace restricted to the jurisdiction; an invalid
   setting refuses every request but /health (503 `misconfigured`, reported by /health) and takes no stub.
   The jurisdiction first used is recorded in CONFIG (`residency`, written only when absent and no shard
-  map is published, or none is configured for a map published before the record existed); while the
+  map is published, or none is configured for a map published before the record existed; with none
+  configured, a request whose first write of the record fails is served and the record written again
+  later, since a missing record refuses a configured jurisdiction just as "none" does); while the
   configured one differs, every request but /health is refused (503 `misconfigured`) before any object
-  is reached, and the hourly sweep does not run. An object of the earlier jurisdiction (its own
-  `ctx.id.jurisdiction` differs) holds its alarm for an hour instead of calling the new jurisdiction's
-  objects. The read cache is off while a jurisdiction is set (N7). Accepted: KV is eventually consistent,
+  is reached, and the hourly sweep does not run. An object of the earlier jurisdiction holds its alarm
+  instead of calling the new jurisdiction's objects: for a minute at a time in its first 15 minutes
+  outside (and while the setting is invalid), then for an hour. It knows its place from its own id:
+  `ctx.id.jurisdiction` when the platform gives it, else whether its id equals `idFromName` of its own
+  name in the namespace restricted to the configured jurisdiction; an object with neither its
+  jurisdiction nor its name is not held (logged once; every object is reached by name). The read cache is off while a jurisdiction is set (N7). Accepted: KV is eventually consistent,
   so a location that does not yet see a new deployment's record but sees its published map refuses for
   up to about a minute; and workerd implements no jurisdictions, so the tests check the jurisdiction asked
   for with namespace doubles. Enforced: `src/residency.ts` (`shardStub`, `directoryStub`,

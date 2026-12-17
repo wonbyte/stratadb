@@ -24,7 +24,13 @@ describe("cloudflare.config.ts", () => {
     };
     logpush?: boolean;
     tailConsumers?: unknown;
+    experimental?: { streamingTailConsumers?: unknown };
     durableObjects?: unknown;
+    name?: string;
+    env?: Record<
+      string,
+      { type?: string; worker?: unknown; exportName?: string; value?: unknown }
+    >;
   };
 
   // Invocation logs are on by default and record each request's URL (its
@@ -44,11 +50,33 @@ describe("cloudflare.config.ts", () => {
     expect(worker.observability?.redactQueryString).toBe(true);
   });
 
-  // Logpush and Tail Workers receive every invocation's trace event: its
-  // request's URL and headers, the token among them.
+  // Logpush and Tail Workers (streaming ones too) receive every
+  // invocation's trace event: its request's URL and headers, the token
+  // among them.
   it("sends invocations to no Logpush job or Tail Worker", () => {
     expect(worker.logpush).not.toBe(true);
     expect(worker).not.toHaveProperty("tailConsumers");
+    expect(worker.experimental ?? {}).not.toHaveProperty(
+      "streamingTailConsumers",
+    );
+  });
+
+  // A Durable Object binding names the Worker that exports its class. One
+  // left naming the first deployment after a second one is renamed would
+  // bind the first one's objects and read and write its data.
+  it("binds the Durable Objects of this Worker, under its own name", () => {
+    const objects = Object.entries(worker.env ?? {}).filter(
+      ([, binding]) => binding.type === "durable-object",
+    );
+    expect(objects.map(([name]) => name).sort()).toEqual([
+      "COORDINATOR",
+      "DIRECTORY",
+      "SHARD",
+    ]);
+    for (const [name, binding] of objects) {
+      expect(binding.worker, name).toBe(worker.name);
+    }
+    expect(worker.env?.DEPLOYMENT?.value).toBe(worker.name);
   });
 
   // The code update strategy is a deploy option (cloudflare.config.ts

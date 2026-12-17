@@ -10,6 +10,34 @@ changes.
 
 ### Unreleased
 
+- The Durable Object bindings in `cloudflare.config.ts` named their Worker
+  as `"stratadb"`, so a second deployment that changed only `name` (as
+  docs/deploying.md says) bound the first one's Shard, Directory and
+  Coordinator and read and wrote its data. The name is now one constant,
+  `NAME`, used for `name`, `DEPLOYMENT` and the three bindings;
+  `test/repo-config.test.ts` and `npm run setup` fail if a binding names
+  another Worker. **For operators:** change `NAME`, not `worker.name`.
+- On the upgrade of a busy deployment with no data residency record and no
+  `JURISDICTION`, every isolate wrote the first record at once and KV
+  refused most of the writes, each answered 503 `unavailable`. Such a
+  request is now served, and the record written again 30 seconds later;
+  with a jurisdiction configured a failed first write still refuses
+  (`specs/residency-record.spock`, models `fixed_failed_write` and
+  `failed_write_served_anywhere`).
+- An object outside the configured jurisdiction, or with `JURISDICTION`
+  invalid, held its alarm for an hour, so a mistaken deploy reverted at
+  once stalled transfers, moves and backups for up to an hour. It now
+  looks again every minute while the setting is invalid and for its
+  first 15 minutes outside, then every hour.
+- An object no longer relies on `ctx.id.jurisdiction` alone to know where
+  it is: without it, it compares its id with the one its name has in the
+  configured jurisdiction, so an object in that jurisdiction whose id
+  does not carry it is not held forever. One that knows neither is not
+  held, and logs `object jurisdiction unknown: alarm not held`.
+- `test/repo-config.test.ts` also checks that no streaming Tail Worker
+  (`experimental.streamingTailConsumers`) receives invocations
+  (THREAT-MODEL.md, G1).
+
 - Two new spock models: `specs/export-log.spock` (the change log shared by
   R2 shipping, the export stream and trimming) and
   `specs/residency-record.spock` (the data residency record in KV). The
@@ -1128,6 +1156,13 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- `kv.watchPrefix` with a wait of 0 (`waitSeconds: 0`, or a `timeoutMs`
+  under 3,000) asked a quiet prefix again at once, without end, until it
+  was rate limited. An empty page that did not wait is now followed by a
+  pause (the retry backoff, at least a second).
+- `kv.changes` with a `waitSeconds` at or above `timeoutMs` timed out on
+  every attempt instead of answering an empty page. A long poll's attempt
+  now has `timeoutMs` plus its wait as its time limit.
 - `misconfigured` (503: the deployment's settings are invalid; nothing
   was done) is a `StrataErrorCode`, and `outcomeUnknown` is false after
   it.

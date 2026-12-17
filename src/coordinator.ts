@@ -733,7 +733,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   override async alarm(): Promise<void> {
     this.alarmAt = null;
     // An object of the deployment's earlier jurisdiction (residency.ts).
-    const held = await holdIfStranded(this.ctx, this.env);
+    const held = await holdIfStranded(this.ctx, this.env, this.env.COORDINATOR);
     if (held !== null) {
       this.alarmAt = held;
       return;

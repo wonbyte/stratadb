@@ -99,9 +99,14 @@ checks and prints, in full.
    `CLOUDFLARE_ACCOUNT_ID`.
 3. **Choose the names** in `cloudflare.config.ts`. The defaults work for a first
    try; for a deployment you keep, look at each:
-   - `worker.name` and `env.DEPLOYMENT`: the Worker's name, unique in the
-     account. Keep the two equal: `DEPLOYMENT` namespaces the read cache.
-     A different name is a different deployment, with its own Durable
+   - `NAME`, the constant at the top: the Worker's name, unique in the
+     account. It is `worker.name`, `env.DEPLOYMENT` (which namespaces the
+     read cache) and the `worker` of the three Durable Object bindings
+     (`SHARD`, `DIRECTORY`, `COORDINATOR`), which name the Worker that
+     exports their classes: a binding left naming another Worker would bind
+     that Worker's objects and read and write its data. Change the
+     constant, not one of its uses; `npm run setup` and the tests fail if
+     a binding or `DEPLOYMENT` differs from the name. A different name is a different deployment, with its own Durable
      Object data and KV namespaces, but not its own bucket, dataset or
      rate limits: those are the names below, and a second deployment in
      the same account must change each of them too.
@@ -421,6 +426,14 @@ With a jurisdiction set:
 - **`npm run dev` and the tests** run with no jurisdiction: workerd does
   not implement them. Do not set `JURISDICTION` in `.dev.vars`.
 
+On the upgrade of a deployment that holds data and has no record yet,
+with no jurisdiction set, every isolate writes the record at once, and
+KV refuses most of those writes (about one a second to a key): a request
+whose write failed is served anyway, the isolate writes again 30 seconds
+later, and the log says `data residency record not written: served,
+written again later`. With a jurisdiction set, a failed first write
+refuses the request (503 `unavailable`); retry it.
+
 **Do not change it in a new deployment's first minutes either.** The
 first request records the jurisdiction in KV, which takes up to a minute
 to reach every location and has no compare-and-set. A location that has
@@ -443,9 +456,21 @@ configured jurisdiction differs from the recorded one, every request but
 isolate has seen it, the hourly orphan sweep does not run, the log says
 `data residency mismatch: requests refused` once per isolate, and objects
 of the earlier jurisdiction hold their alarms (`object outside the
-configured jurisdiction: alarm held`) rather than act on the new ones. An
-invalid value (anything but empty, `eu`, `us` or `fedramp`) is refused
-the same way, and `/health` says so. The fix is to deploy again with the
+configured jurisdiction: alarm held`) rather than act on the new ones:
+they look again every minute for their first 15 minutes outside, then
+every hour, so a mistaken deploy reverted within those minutes holds
+transfers, moves and backups for about a minute more. An object tells its
+jurisdiction from its id (`ctx.id.jurisdiction`, or, where the platform
+leaves that out, by comparing its id with the one its name has in the
+configured jurisdiction). One that knows neither its jurisdiction nor its
+name is not held, and logs `object jurisdiction unknown: alarm not held`
+once per isolate: every object here is reached by name, so this is not
+expected, but if the log shows it after a change, its alarms may call the
+new jurisdiction's objects; deploy the recorded jurisdiction again at
+once. An invalid value (anything but empty, `eu`, `us` or `fedramp`) is
+refused the same way, and `/health` says so; objects hold their alarms
+for a minute at a time while it lasts (`JURISDICTION invalid: alarm
+held`). The fix is to deploy again with the
 recorded jurisdiction. Only if the record itself is wrong or unreadable
 (the log says which), and you know where the data is, set it by hand:
 `npx cf kv keys put residency --namespace-id <CONFIG's id> --body '{"jurisdiction":"eu"}'`

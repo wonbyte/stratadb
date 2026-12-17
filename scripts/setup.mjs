@@ -87,6 +87,17 @@ async function deploy(args) {
         `equal name (${name}): it namespaces the read cache`,
     );
   }
+  // A Durable Object binding names the Worker that exports its class: one
+  // naming another Worker binds that Worker's objects and data.
+  for (const [binding, value] of Object.entries(env)) {
+    if (value?.type === "durable-object" && value.worker !== name) {
+      fail(
+        `cloudflare.config.ts: env.${binding} binds the Durable Objects of ` +
+          `Worker ${value.worker}, not of this one (${name}): it would read ` +
+          `and write that Worker's data`,
+      );
+    }
+  }
   const bucket = env.BACKUPS?.name;
   const dataset = env.METRICS?.name;
   console.log(
@@ -99,7 +110,7 @@ async function deploy(args) {
   ) {
     console.log(
       "  The default names are fine for the first stratadb in an account; " +
-        "a second one must change name, env.DEPLOYMENT, the bucket, the " +
+        "a second one must change NAME (the Worker's name), the bucket, the " +
         "dataset and the rate limits' namespaces (docs/deploying.md).",
     );
   }
