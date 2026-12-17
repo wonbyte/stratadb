@@ -142,7 +142,9 @@ and the docs site do not ship in the Worker.
   - I24 A Workers OIDC token (prototype) opens only the data routes, as the client an operator bound its
     exact subject to: ES256 under a pinned key (stratadb fetches no keys, G3), the pinned issuer (never the
     `/federated` one) and audience, `iat` and `exp` present, at most an hour of lifetime and 60 seconds of
-    skew; a Preview's or local development's subject never matches, and a deleted client revokes it.
+    skew; a Preview's or local development's subject never matches, and a deleted client revokes it for
+    good (a binding names the client's `createdAt`, so a client created again under the name is not
+    bound; a binding to a client that does not exist is refused).
     Enforced: `src/oidc.ts` `clientOfOidcToken`, called from `requireBearerToken` for `scope === "api"`
     only, and only `src/oidc.ts` writes its settings (CONFIG `oidc`, `PUT /admin/oidc`); checked by
     semguard `admin-token-routes` (looked up only for the data scope; the settings writes are operator

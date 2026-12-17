@@ -12,7 +12,9 @@
 % after that line, and what it reaches that way. A call to a shard
 % (`callOwner`, `callSharedOwner`, `groupByOwner`, `coordinatorFor`, a
 % stub's `getByName`), to the read cache (`readThroughCache`) or to an R2
-% object (`readBlob`, `uploadBlob`) that no check covers is a finding.
+% object (`readBlob`, `uploadBlob`, `discardBlob`, `ownedBucket`, or any
+% method called on the BACKUPS bucket itself, as `ctx.env.BACKUPS.head`;
+% found in review) that no check covers is a finding.
 % Which keys a check names is for review and the tests to judge: the rule
 % sees that one runs first. CONTRIBUTING.md, "Security rules".
 
@@ -31,6 +33,8 @@ sink("src/coordinator.ts#coordinatorFor").
 sink("src/read-cache.ts#readThroughCache").
 sink("src/large-values.ts#readBlob").
 sink("src/large-values.ts#uploadBlob").
+sink("src/large-values.ts#discardBlob").
+sink("src/bucket-owner.ts#ownedBucket").
 
 % The first line of a function that checks the scope.
 checked_at(F, min(Line)) :-
@@ -74,6 +78,16 @@ found(File, Line, "getByName") :-
   exposed(F),
   top(W, F),
   ts:expr(_, W, call, getByName, File, Line),
+  !covered(F, Line).
+
+% A method called on the bucket itself: `ctx.env.BACKUPS.head(...)`.
+found(File, Line, "BACKUPS") :-
+  exposed(F),
+  top(W, F),
+  ts:expr(C, W, call, _, File, Line),
+  ts:operand(C, 0, Method),
+  ts:operand(Method, 0, Bucket),
+  ts:expr(Bucket, _, member, "BACKUPS", _, _),
   !covered(F, Line).
 
 found(File, Line, What)

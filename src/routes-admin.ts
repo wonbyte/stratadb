@@ -189,14 +189,17 @@ async function getOidc(ctx: RequestContext): Promise<Response> {
 }
 
 /**
- * Replaces the OIDC settings. Other Workers pick the change up within
- * about a minute, as for the configuration. Idempotent.
+ * Replaces the OIDC settings, binding each subject to its client as it is
+ * now (a client must exist first). Other Workers pick the change up within
+ * about 90 seconds, as for the configuration. Idempotent.
  */
 async function putOidc(ctx: RequestContext): Promise<Response> {
-  const settings = await validateOidcSettings(
-    await readJsonObject(ctx.request, MAX_OIDC_BODY_BYTES),
+  const settings = await saveOidcSettings(
+    ctx.env,
+    await validateOidcSettings(
+      await readJsonObject(ctx.request, MAX_OIDC_BODY_BYTES),
+    ),
   );
-  await saveOidcSettings(ctx.env, settings);
   // How many, not which: subjects name Workers, keys are public anyway.
   const pinnedKeys: number = settings.keys.length;
   const subjects: number = settings.subjects.length;
