@@ -217,6 +217,8 @@ describe("change capture", () => {
           "export_state",
           // Slot-move imports the export passes over (export.ts).
           "export_imports",
+          // Promotion markers waiting for the export (export.ts).
+          "export_markers",
         ]);
         const tables = sql
           .exec<{
@@ -511,6 +513,7 @@ describe("rebuilding a shard from R2 alone", () => {
       snapshotRows: 0,
       replayedRecords: 0,
       restoredLsn: 0,
+      replacedAt: null,
     });
   });
 });

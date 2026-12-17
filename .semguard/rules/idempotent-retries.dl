@@ -8,9 +8,11 @@
 % read, or a write keyed by an idempotency key, a transfer or move id, or
 % a fence (THREAT-MODEL.md, W4, I13). Every method called on a stub inside
 % a function handed to one of them, directly or in a closure written in
-% it, is on the list below. A stub is a call of `getByName`, `shard`,
-% `directory` or `coordinatorFor`, a name bound to one, or the helper's
-% callback parameter (`(shard) => shard.getValue(...)`). A method that
+% it, is on the list below. A stub is a call of `getByName`, of
+% src/cluster/residency.ts's `shardStub`, `directoryStub` or
+% `coordinatorStub` (where every stub is made), or of the helpers over
+% them, `shard`, `directory` and `coordinatorFor`; a name bound to one;
+% or the helper's callback parameter (`(shard) => shard.getValue(...)`). A method that
 % refuses or misbehaves when repeated (`takeSnapshot`, `restoreFrom`,
 % `discardCopy`, `sweepOrphans`, ...) is called once, outside them. Adding
 % a method to the list says that it is idempotent: review it as such.
@@ -59,7 +61,7 @@ in_retried(G, F) :- in_retried(P, F), ts:function(G, P, _, _, _).
 
 stub_call(E) :-
   ts:expr(E, _, call, N, _, _),
-  matchesRegex(N, "^(getByName|shard|directory|coordinatorFor)$").
+  matchesRegex(N, "^(getByName|shardStub|directoryStub|coordinatorStub|shard|directory|coordinatorFor)$").
 stub(E, F) :- in_retried(W, F), ts:expr(E, W, _, _, _, _), stub_call(E).
 stub(E, F) :-
   in_retried(W, F),

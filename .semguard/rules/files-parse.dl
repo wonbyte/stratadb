@@ -1,0 +1,14 @@
+% Every file the rules read parses.
+%
+% semguard reads a TypeScript file it cannot parse as a file with no
+% syntax: every rule that reads syntax finds nothing in it, and
+% `semguard check` would report no violation for a file that holds any.
+% So the security rules are only a gate when every file parses
+% (THREAT-MODEL.md, V3): a parse error is a violation of its own,
+% reported where the parser stopped.
+% CONTRIBUTING.md, "Security rules".
+
+found(File, Line, Message) :-
+  ts:parse_error(File, Line, Message).
+
+found(File, Line, Message)

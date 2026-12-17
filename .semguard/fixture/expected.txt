@@ -40,6 +40,7 @@ src/admin.ts:6 secrets-only-in-secretFor
 src/aliases.ts:10 r2-writers-typed
 src/aliases.ts:13 cache-namespace-typed
 src/aliases.ts:6 kv-writers-typed
+src/backup/backup.ts:18 no-await-in-transactionSync
 src/backup/changelog.ts:17 export-cursor-writers
 src/backup/changelog.ts:18 export-cursor-writers
 src/backup/changelog.ts:19 export-cursor-writers
@@ -47,9 +48,10 @@ src/backup/changelog.ts:20 export-cursor-writers
 src/backup/changelog.ts:21 export-cursor-writers
 src/backup/changelog.ts:22 export-cursor-writers
 src/backup/changelog.ts:25 export-sink-confined
-src/backup/export.ts:19 export-sink-confined
-src/backup/export.ts:22 export-sink-confined
-src/backup/export.ts:25 export-sink-confined
+src/backup/export.ts:23 no-await-in-transactionSync
+src/backup/export.ts:27 export-sink-confined
+src/backup/export.ts:30 export-sink-confined
+src/backup/export.ts:33 export-sink-confined
 src/body-reads.ts:13 bounded-body-reads
 src/body-reads.ts:14 bounded-body-reads
 src/body-reads.ts:15 bounded-body-reads
@@ -271,6 +273,10 @@ src/method-values.ts:14 r2-writers
 src/method-values.ts:17 r2-writers
 src/method-values.ts:20 cache-namespace
 src/method-values.ts:8 kv-writers
+src/operator/audit.ts:29 idempotent-retries
+src/operator/audit.ts:30 idempotent-retries
+src/operator/audit.ts:31 idempotent-retries
+src/operator/audit.ts:32 idempotent-retries
 src/outbound.ts:15 no-cors-headers
 src/outbound.ts:19 no-cors-headers
 src/outbound.ts:27 no-outbound-requests
@@ -339,9 +345,10 @@ src/routes/ledger.ts:143 server-timing-api-token-only
 src/routes/ledger.ts:145 server-timing-api-token-only
 src/routes/ledger.ts:150 server-timing-api-token-only
 src/routes/ledger.ts:153 server-timing-api-token-only
-src/routes/ledger.ts:167 data-routes-reach-objects-via-router
-src/routes/ledger.ts:168 data-routes-reach-objects-via-router
-src/routes/ledger.ts:181 scoped-data-routes
+src/routes/ledger.ts:161 server-timing-api-token-only
+src/routes/ledger.ts:177 data-routes-reach-objects-via-router
+src/routes/ledger.ts:178 data-routes-reach-objects-via-router
+src/routes/ledger.ts:191 scoped-data-routes
 src/routes/ledger.ts:32 ledger-account-scope
 src/routes/ledger.ts:37 env-never-whole
 src/routes/ledger.ts:43 ledger-account-scope
@@ -370,6 +377,10 @@ src/scope-prefixes.ts:47 scope-prefixes-validated
 src/scope-prefixes.ts:53 scope-prefixes-validated
 src/scope-prefixes.ts:57 scope-prefixes-validated
 src/scope-prefixes.ts:70 scope-prefixes-validated
+src/shard/data-rpcs.ts:21 no-await-in-transactionSync
+src/shard/data-rpcs.ts:24 no-await-in-transactionSync
+src/shard/data-rpcs.ts:25 no-await-in-transactionSync
+src/shard/data-rpcs.ts:30 inherited-async-listed-typed
 src/shard/shard.ts:100 clock-orders-nothing
 src/shard/shard.ts:110 export-sink-confined
 src/shard/shard.ts:123 export-sink-confined
@@ -413,6 +424,7 @@ src/sql.ts:96 sql-text-from-constants
 src/transactions.ts:23 no-await-in-transactionSync
 src/transactions.ts:26 no-await-in-transactionSync
 src/transactions.ts:27 no-await-in-transactionSync
+src/unparsable.ts:7 files-parse
 src/worker/auth.ts:11 admin-token-routes
 src/worker/auth.ts:11 constant-time-secret-compare
 src/worker/auth.ts:11 secrets-only-in-secretFor

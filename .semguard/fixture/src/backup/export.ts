@@ -11,9 +11,17 @@ declare const sql: { exec(query: string, ...args: unknown[]): unknown };
 export async function exportBatch(
   sink: ExportSink,
   records: string[],
+  commit: (step: () => void) => void = (step) => step(),
 ): Promise<void> {
   await sink.send(records);
-  sql.exec("UPDATE export_state SET exported_lsn = MAX(exported_lsn, ?)", 1);
+  commit(() =>
+    sql.exec("UPDATE export_state SET exported_lsn = MAX(exported_lsn, ?)", 1),
+  );
+  // Caught (no-await-in-transactionSync): `commit` runs its step in one
+  // transaction, and this one waits in it. Found in review.
+  commit(async () => {
+    await Promise.resolve();
+  });
 }
 export async function badSend(sink: ExportSink): Promise<void> {
   await sink.send(["record"]);

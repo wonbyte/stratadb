@@ -3,7 +3,9 @@
 // violating and an allowed example of each, and compares the findings
 // with .semguard/fixture/expected.txt. Run with --update to rewrite it.
 // Every rule must catch at least one example, so that a rule cannot pass
-// by matching nothing.
+// by matching nothing. And the two rules that keep the list of
+// promise-returning methods inherited across files must list the same
+// names (each rule file is evaluated on its own, so they cannot share it).
 // scripts/semguard.sh runs it, with SEMGUARD naming the binary.
 
 import { execFileSync } from "node:child_process";
@@ -53,6 +55,28 @@ const idle = readdirSync(".semguard/rules")
 if (idle.length > 0) {
   console.error(
     `semguard fixture: no example in ${root} is caught by ${idle.join(", ")}; add one`,
+  );
+  process.exit(1);
+}
+
+const inheritedAsync = (rule) =>
+  new Set(
+    Array.from(
+      readFileSync(`.semguard/rules/${rule}.dl`, "utf8").matchAll(
+        /\binherited_async\(([a-z]\w*)\)\./g,
+      ),
+      (match) => match[1],
+    ),
+  );
+const listed = inheritedAsync("no-await-in-transactionSync");
+const typedListed = inheritedAsync("inherited-async-listed-typed");
+if (
+  listed.size === 0 ||
+  listed.size !== typedListed.size ||
+  [...listed].some((name) => !typedListed.has(name))
+) {
+  console.error(
+    "semguard fixture: inherited_async differs between no-await-in-transactionSync.dl and inherited-async-listed-typed.dl",
   );
   process.exit(1);
 }

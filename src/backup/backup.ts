@@ -147,6 +147,12 @@ export interface RestoreReport {
   readonly replayedRecords: number;
   /** The source LSN the target now corresponds to. */
   readonly restoredLsn: number;
+  /**
+   * When the source replaced that state: the time of its first change
+   * after `restoredLsn`, in milliseconds; null when R2 holds none (the
+   * state was the newest one R2 had).
+   */
+  readonly replacedAt: number | null;
 }
 
 function pad(lsn: number): string {
@@ -936,5 +942,6 @@ export async function restoreFromBackup(
     snapshotRows,
     replayedRecords,
     restoredLsn: applied,
+    replacedAt,
   };
 }

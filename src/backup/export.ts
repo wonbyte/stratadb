@@ -42,12 +42,35 @@
  *     without sending it. A transaction runs synchronously, so nothing
  *     but the import is logged in its range: no commit can be skipped.
  *
+ * Promotions
+ *  Promoting a restored copy discards what its source committed after the
+ *  restore point, which the stream has already, and the copy's new
+ *  history reuses those natural keys (ledger versions carry on from the
+ *  restore point). So the source, as it gives up a slot to the copy
+ *  (Shard.purgeAfterPromotion), records a `superseded` marker
+ *  ({@link PromotionMarkerRecord}) at an LSN above every record of that
+ *  slot it logged before the fence; a consumer drops its records of the
+ *  slot (of every slot in a cluster promotion) between the restore point
+ *  and the marker. The copy records a `promoted` marker as it takes over.
+ *  Markers wait in `export_markers` and go with the batch that reaches
+ *  their LSN. What a cluster restore's settling changed on a copy, which
+ *  no source exported, stays in the copy's log, and its export starts
+ *  with it ({@link startPromotedExport}).
+ *
+ * Keeping up
+ *  Each alarm run exports up to twice what it ships to R2, in records and
+ *  in bytes (EXPORT_RECORDS_PER_ALARM), and when it stops with records
+ *  left the alarm comes back at once rather than after the shipping
+ *  delay: a stream that takes every send keeps up with the busiest shard.
+ *
  * Never in the way of a commit
  *  Only the alarm exports, after the commit it describes. A stream that
- *  refuses records keeps them in the log, up to EXPORT_BACKLOG_MAX_RECORDS
- *  records that R2 already has; past that the export skips ahead and logs
- *  the range it skipped, which the R2 backup log still holds, so that a
- *  broken stream cannot fill the shard's storage.
+ *  refuses records (its last send failed) keeps them in the log, up to
+ *  EXPORT_BACKLOG_MAX_RECORDS records, or EXPORT_BACKLOG_MAX_BYTES bytes,
+ *  that R2 already has; past that the export skips ahead and logs the
+ *  range it skipped, which the R2 backup log still holds, so that a
+ *  broken stream cannot fill the shard's storage. A stream that takes
+ *  every send is never skipped for, however far behind it is.
  *
  * Data residency
  *  Basin Pipelines makes no promise about where a stream keeps records or
@@ -135,9 +158,36 @@ export type EntryExportRecord = ExportRecordBase & {
   readonly balance_after: number;
 };
 
+/**
+ * A marker of a promotion (see the module comment, "Promotions"), not a
+ * change to the data. `superseded`, on the stream of the shard `source`:
+ * its records of `slot` (of every slot when null) with an LSN above
+ * `restored_lsn` and at or below this record's `lsn` are history the
+ * promotion discarded; a consumer drops them. `promoted`, on the stream of
+ * the copy `copy` (= `shard`), when it took over: says which source and
+ * which restore point its history continues; `slot` is null. Natural key:
+ * `(tbl, promotion, shard, slot)`.
+ */
+export type PromotionMarkerRecord = ExportRecordBase & {
+  readonly tbl: "superseded" | "promoted";
+  readonly op: "put";
+  /** The promotion's id. */
+  readonly promotion: string;
+  /** The shard the copy was restored from. */
+  readonly source: string;
+  /** The restored copy that took over. */
+  readonly copy: string;
+  /** The LSN of `source` the copy was restored to. */
+  readonly restored_lsn: number;
+  readonly slot: number | null;
+};
+
 /** One record of the export stream. */
 export type ExportRecord =
-  KvExportRecord | AccountExportRecord | EntryExportRecord;
+  | KvExportRecord
+  | AccountExportRecord
+  | EntryExportRecord
+  | PromotionMarkerRecord;
 
 /** The tables whose rows are exported. */
 export const EXPORTED_TABLES: readonly string[] = [
@@ -154,17 +204,37 @@ export const EXPORT_BATCH_RECORDS = 500;
  */
 export const EXPORT_BATCH_BYTES = 1024 * 1024;
 /**
+ * Change records one alarm run exports at most (with
+ * EXPORT_MAX_BATCHES_PER_ALARM), before the alarm comes back at once for
+ * the rest. Twice what one run ships to R2 (SHIP_SEGMENTS_PER_ALARM
+ * segments of LOG_SEGMENT_ROWS records or BACKUP_OBJECT_BYTES,
+ * src/shard/shard.ts and src/backup/backup.ts), in records and in bytes:
+ * a healthy stream keeps up with shipping however busy the shard, and
+ * catches up after an outage.
+ */
+export const EXPORT_RECORDS_PER_ALARM = 16_000;
+/** Batches one alarm run sends at most: 64 batches of up to 1 MiB. */
+export const EXPORT_MAX_BATCHES_PER_ALARM = 64;
+/**
  * Records R2 already has but the stream does not, above which the export
  * logs an error on every run (counts only).
  */
 export const EXPORT_BACKLOG_ALERT_RECORDS = 10_000;
 /**
- * ...and above which it gives those records up: it skips ahead to
- * `shipped_lsn` and logs the range skipped, so that a stream that refuses
- * records for days cannot fill the shard. The R2 log segments of that
- * range still hold every record.
+ * ...and above which, while the stream refuses records (the last send
+ * failed), it gives them up: it skips ahead to `shipped_lsn` and logs the
+ * range skipped, so that a stream that refuses records for days cannot
+ * fill the shard. The R2 log segments of that range still hold every
+ * record. A stream that takes every send is never skipped for: the
+ * export keeps up with shipping (EXPORT_RECORDS_PER_ALARM).
  */
 export const EXPORT_BACKLOG_MAX_RECORDS = 200_000;
+/**
+ * The same bound in the bytes of the records' row images, so that large
+ * values (up to 64 KiB each) cannot make the records kept for a failing
+ * stream take more than a small part of a Durable Object's storage.
+ */
+export const EXPORT_BACKLOG_MAX_BYTES = 256 * 1024 * 1024;
 
 /**
  * The export's own bookkeeping, one row. Not a logged table: it describes
@@ -205,6 +275,98 @@ export const EXPORT_IMPORTS_MIGRATION_STATEMENTS: readonly string[] = [
      to_lsn INTEGER NOT NULL
    )`,
 ];
+
+/**
+ * Promotion markers waiting to be sent (see {@link PromotionMarkerRecord}),
+ * each at the LSN it was recorded at: the export sends it with the batch
+ * that reaches that LSN, and deletes it once sent. Kept only while the
+ * export is on. Not a logged table: a marker describes the stream, not
+ * the data.
+ *
+ * Expand-only. Code from before it ignores the table: it sends no
+ * markers, and leaves those recorded here unsent.
+ */
+export const EXPORT_MARKERS_MIGRATION_STATEMENTS: readonly string[] = [
+  `CREATE TABLE export_markers (
+     id INTEGER PRIMARY KEY,
+     lsn INTEGER NOT NULL,
+     at INTEGER NOT NULL,
+     record TEXT NOT NULL
+   )`,
+];
+
+/** What a promotion marker says (see {@link PromotionMarkerRecord}). */
+export type PromotionMarker = Pick<
+  PromotionMarkerRecord,
+  "tbl" | "promotion" | "source" | "copy" | "restored_lsn" | "slot"
+>;
+
+/**
+ * Records a promotion marker at the current LSN, to be sent with the
+ * records up to it. Does nothing while the export is off (nothing kept
+ * for it then). Synchronous: run it in the transaction the marker
+ * describes, after its writes.
+ */
+export function recordMarker(
+  sql: SqlStorage,
+  marker: PromotionMarker,
+  now: number,
+): void {
+  if (!readExportState(sql).active) {
+    return;
+  }
+  sql.exec(
+    "INSERT INTO export_markers (lsn, at, record) VALUES (?, ?, ?)",
+    currentLsn(sql),
+    now,
+    JSON.stringify(marker),
+  );
+}
+
+/**
+ * Promoted copy, in its promotion's transaction, at its end: starts its
+ * export with the change records it kept, those in `(kept, passFrom)`
+ * (the cluster restore's settling, src/shard/backup-rpcs.ts
+ * `onRestoredCopy`), passing over the promotion's own, from `passFrom`
+ * up to the current LSN, which left the log (they are in the snapshot
+ * taken next, and are internal state). Nothing kept (`kept` at or past
+ * `passFrom - 1`): the export starts after the promotion. With `active`
+ * false (the export may not run) it is turned off instead, forgetting
+ * what was kept for it, and its cursor moved past the promotion. Never
+ * moves the cursor back. Synchronous; the caller truncates the log.
+ */
+export function startPromotedExport(
+  sql: SqlStorage,
+  kept: number,
+  passFrom: number,
+  active: boolean,
+): void {
+  const now = currentLsn(sql);
+  if (!active) {
+    setExportActive(sql, false);
+    advanceExport(sql, now);
+    return;
+  }
+  if (kept >= passFrom - 1) {
+    sql.exec(
+      "UPDATE export_state SET active = 1, exported_lsn = MAX(exported_lsn, ?)",
+      now,
+    );
+  } else {
+    sql.exec(
+      "UPDATE export_state SET active = 1, exported_lsn = MAX(exported_lsn, ?)",
+      kept,
+    );
+    if (now >= passFrom) {
+      sql.exec(
+        "INSERT INTO export_imports (from_lsn, to_lsn) VALUES (?, ?)",
+        passFrom,
+        now,
+      );
+    }
+  }
+  pruneImports(sql);
+}
 
 /**
  * Why the export may not run under these settings, or null when it may.
@@ -264,6 +426,7 @@ export function setExportActive(sql: SqlStorage, active: boolean): void {
   } else {
     sql.exec("UPDATE export_state SET active = 0 WHERE active = 1");
     sql.exec("DELETE FROM export_imports");
+    sql.exec("DELETE FROM export_markers");
   }
 }
 
@@ -343,7 +506,10 @@ export function exportPendingCount(sql: SqlStorage): number {
   return Math.max(0, currentLsn(sql) - readExportState(sql).exportedLsn);
 }
 
-/** Whether the log holds any record above the cursor. One row read at most. */
+/**
+ * Whether the log holds any record above the cursor, or a marker waits to
+ * be sent. Two rows read at most.
+ */
 export function hasExportPending(sql: SqlStorage): boolean {
   return (
     sql
@@ -351,8 +517,84 @@ export function hasExportPending(sql: SqlStorage): boolean {
         `SELECT 1 FROM changelog
          WHERE lsn > (SELECT exported_lsn FROM export_state) LIMIT 1`,
       )
-      .toArray().length > 0
+      .toArray().length > 0 ||
+    sql.exec("SELECT 1 FROM export_markers LIMIT 1").toArray().length > 0
   );
+}
+
+/** The markers recorded at or below `upTo`, in LSN order. */
+function markersUpTo(
+  sql: SqlStorage,
+  shard: string,
+  upTo: number,
+): { ids: number[]; records: { lsn: number; record: ExportRecord }[] } {
+  const rows = sql
+    .exec<{ id: number; lsn: number; at: number; record: string }>(
+      "SELECT id, lsn, at, record FROM export_markers WHERE lsn <= ? ORDER BY lsn, id",
+      upTo,
+    )
+    .toArray();
+  return {
+    ids: rows.map((row) => row.id),
+    records: rows.flatMap((row) => {
+      const marker = parseMarker(row.record);
+      // One this module did not write is dropped with the rest, unsent.
+      return marker === null
+        ? []
+        : [
+            {
+              lsn: row.lsn,
+              record: {
+                v: EXPORT_SCHEMA_VERSION,
+                shard,
+                lsn: row.lsn,
+                at: row.at,
+                op: "put",
+                ...marker,
+              },
+            },
+          ];
+    }),
+  };
+}
+
+/** A stored marker (see {@link recordMarker}), or null if malformed. */
+function parseMarker(text: string): PromotionMarker | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+  const field = (name: string): unknown =>
+    Object.getOwnPropertyDescriptor(value, name)?.value;
+  const tbl = field("tbl");
+  const promotion = field("promotion");
+  const source = field("source");
+  const copy = field("copy");
+  const restoredLsn = field("restored_lsn");
+  const slot = field("slot");
+  if (
+    (tbl !== "superseded" && tbl !== "promoted") ||
+    typeof promotion !== "string" ||
+    typeof source !== "string" ||
+    typeof copy !== "string" ||
+    typeof restoredLsn !== "number" ||
+    (slot !== null && typeof slot !== "number")
+  ) {
+    return null;
+  }
+  return { tbl, promotion, source, copy, restored_lsn: restoredLsn, slot };
+}
+
+/** Forgets the markers just sent. */
+function forgetMarkers(sql: SqlStorage, ids: readonly number[]): void {
+  for (const id of ids) {
+    sql.exec("DELETE FROM export_markers WHERE id = ?", id);
+  }
 }
 
 /**
@@ -383,17 +625,57 @@ export interface ExportGap {
 }
 
 /**
+ * The bytes of the row images of the log records in `(afterLsn, upToLsn]`
+ * outside import ranges (the part of {@link exportBacklog} a byte bound
+ * counts), read in LSN order and stopping once past `limit`: the result
+ * is exact up to `limit`, and only says "more" beyond it. Reads the
+ * records' lengths, so the caller adds up new ranges to a running total
+ * rather than reading the whole backlog again (Shard.exportBacklogBytes).
+ */
+export function logBytesBetween(
+  sql: SqlStorage,
+  afterLsn: number,
+  upToLsn: number,
+  limit: number,
+): number {
+  let bytes = 0;
+  if (upToLsn <= afterLsn) {
+    return 0;
+  }
+  // Stopping early is safe: no await happens while the cursor is open.
+  for (const row of sql.exec<{ n: number }>(
+    `SELECT length(row) AS n FROM changelog AS c
+     WHERE c.lsn > ? AND c.lsn <= ?
+       AND NOT EXISTS (SELECT 1 FROM export_imports AS i
+                       WHERE c.lsn BETWEEN i.from_lsn AND i.to_lsn)
+     ORDER BY c.lsn`,
+    afterLsn,
+    upToLsn,
+  )) {
+    bytes += row.n;
+    if (bytes > limit) {
+      break;
+    }
+  }
+  return bytes;
+}
+
+/**
  * Gives up a backlog past `limit` records (EXPORT_BACKLOG_MAX_RECORDS
- * but in tests): moves the cursor
- * to `shipped_lsn`. Synchronous; the caller truncates the log.
+ * but in tests), or past `byteLimit` bytes when `bytes` (the backlog's,
+ * {@link logBytesBetween}) is: moves the cursor to `shipped_lsn`.
+ * Synchronous; the caller truncates the log. Only for a stream that
+ * refuses records: the caller decides that (Shard.exportChanges).
  * @returns the range skipped, or null when the backlog is within bounds.
  */
 export function capExportBacklog(
   sql: SqlStorage,
   limit: number = EXPORT_BACKLOG_MAX_RECORDS,
+  bytes = 0,
+  byteLimit: number = EXPORT_BACKLOG_MAX_BYTES,
 ): ExportGap | null {
   const state = readExportState(sql);
-  if (!state.active || exportBacklog(sql) <= limit) {
+  if (!state.active || (exportBacklog(sql) <= limit && bytes <= byteLimit)) {
     return null;
   }
   const shipped = sql
@@ -558,13 +840,19 @@ export async function exportBatch(
   const first = batch[0];
   const last = batch.at(-1);
   if (first === undefined || last === undefined) {
-    if (passed > 0) {
+    // Markers at or below the cursor: their records are all sent.
+    const markers = markersUpTo(sql, shard, from);
+    if (markers.ids.length > 0) {
+      await sink.send(markers.records.map((marker) => marker.record));
+    }
+    if (passed > 0 || markers.ids.length > 0) {
       commit(() => {
         advanceExport(sql, from);
+        forgetMarkers(sql, markers.ids);
         truncateLog(sql);
       });
     }
-    return { changes: passed, sent: 0, gap: null };
+    return { changes: passed, sent: markers.ids.length, gap: null };
   }
   const gap =
     first.lsn > from + 1 ? { fromLsn: from + 1, toLsn: first.lsn - 1 } : null;
@@ -577,7 +865,7 @@ export async function exportBatch(
       last.lsn,
     )
     .toArray();
-  const records = batch
+  const changes = batch
     .filter(
       (record) =>
         !imports.some(
@@ -586,11 +874,28 @@ export async function exportBatch(
     )
     .map((record) => toExportRecord(shard, record))
     .filter((record): record is ExportRecord => record !== null);
+  // A marker goes after the records up to its LSN, before the later ones.
+  const markers = markersUpTo(sql, shard, last.lsn);
+  const records: ExportRecord[] = [];
+  const waiting = [...markers.records];
+  for (const record of changes) {
+    for (
+      let marker = waiting[0];
+      marker !== undefined && marker.lsn < record.lsn;
+      marker = waiting[0]
+    ) {
+      records.push(marker.record);
+      waiting.shift();
+    }
+    records.push(record);
+  }
+  records.push(...waiting.map((marker) => marker.record));
   if (records.length > 0) {
     await sink.send(records);
   }
   commit(() => {
     advanceExport(sql, last.lsn);
+    forgetMarkers(sql, markers.ids);
     truncateLog(sql);
   });
   return { changes: passed + batch.length, sent: records.length, gap };

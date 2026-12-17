@@ -1,0 +1,58 @@
+% Every promise-returning method inherited across files is listed.
+%
+% no-await-in-transactionSync.dl reads one file at a time, so it learns
+% only from its `inherited_async` list that a method of `this` declared
+% in another file returns a promise (a promise started in a transaction
+% callback and not waited for lets the transaction commit without the
+% work it does; THREAT-MODEL.md, I8, I10, I17). This rule reads the
+% project's facts and keeps that list complete: a method of a class of
+% src/ that a class of another file extends (the Shard's and the
+% Directory's chains), whose declaration names the `Promise` type, and
+% that a method of a class descending from it, in another file, calls,
+% has its name in `inherited_async` below, which must be the same list
+% as no-await-in-transactionSync.dl's (scripts/semguard-fixture.mjs
+% compares them). The project's facts do not say what a call is made
+% on, so a call on a stub of the chain (`shard.blobsInUse()`) counts
+% too: listing such a method costs nothing, as it does return a
+% promise. A method that does not name `Promise` in its declaration (an
+% `async` one with no return type) is not seen, as in
+% no-await-in-transactionSync.dl. It is reported at the call.
+% CONTRIBUTING.md, "Security rules".
+
+% The same list as in no-await-in-transactionSync.dl.
+inherited_async(advance). inherited_async(advancePromotion). inherited_async(blobsInUse).
+inherited_async(callShard). inherited_async(getMap).
+inherited_async(nextWrite). inherited_async(ownedBucket).
+inherited_async(pruneHistory). inherited_async(publishIfBehind).
+inherited_async(publishOpportunistically). inherited_async(resolveHold).
+inherited_async(resolvePart). inherited_async(runSnapshot).
+inherited_async(scheduleAlarm). inherited_async(serialisePromotion).
+inherited_async(serialiseStepMoves). inherited_async(withShippingLock).
+
+% A class that extends a class of another file: the base is named on the
+% line the class is declared on.
+extends(Sub, Base) :-
+  symbol(Sub, class, _),
+  symbol(Base, class, _),
+  defined_at(Sub, SubFile, Line),
+  ref(Sub, Base, _, SubFile, Line),
+  Sub != Base.
+descends(Sub, Base) :- extends(Sub, Base).
+descends(Sub, Base) :- extends(Sub, Mid), descends(Mid, Base).
+
+promise_method(M, Name, Class, File) :-
+  symbol(M, method, Name),
+  parent(M, Class),
+  module_of(M, File),
+  startsWith(File, "src/"),
+  ref(M, "Promise", type, _, _).
+
+found(File, Line, Name) :-
+  ts:method_target(From, M, File, Line),
+  promise_method(M, Name, Base, BaseFile),
+  File != BaseFile,
+  parent(From, Sub),
+  descends(Sub, Base),
+  !inherited_async(Name).
+
+found(File, Line, Name)

@@ -10,6 +10,69 @@ changes.
 
 ### Unreleased
 
+- semguard's `no-await-in-transactionSync` saw only promise-returning
+  methods declared in the file of the transaction: since the Shard and the
+  Directory became class chains, `void this.scheduleAlarm()` in a
+  transaction in another file of the chain was not caught. semguard reads
+  a file's syntax one file at a time, so the rule now also catches a call
+  of a `this` method on its `inherited_async` list, and a new rule,
+  `inherited-async-listed-typed`, which reads the project's types, keeps
+  that list complete (the fixture check keeps the two copies equal). The
+  rule also takes as a transaction callback one passed to the Shard's
+  `write` and to the `transaction` and `commit` parameters of
+  `restoreFromBackup` and `exportBatch`, and `write` refuses a
+  promise-returning callback in its type (`Sync`, `src/shard/base.ts`).
+- semguard's `idempotent-retries` did not know the stubs made by
+  `shardStub`, `directoryStub` and `coordinatorStub`
+  (`src/cluster/residency.ts`), where every stub now comes from; it does,
+  and every method the code retries on one is on its idempotent list.
+- semguard's `server-timing-api-token-only` missed the header named as an
+  object literal's key (`{ headers: { "Server-Timing": ... } }`); it
+  catches it now.
+- A file semguard cannot parse was read as one with no syntax, so
+  `scripts/semguard.sh check` reported no violation in it. The new rule
+  `files-parse` makes a parse error a violation of its own.
+- CONTRIBUTING.md says that the semguard baseline names a finding by the
+  position of its expression, so a new finding can take a removed one's
+  entry.
+- A restored copy promoted 32 days or more after its source replaced the
+  state it held could serve 500s ("a large value's bytes are missing"): live
+  shards delete a large value's R2 object 32 days after replacing it
+  without asking an inert copy, and the 30-day check ran only at the
+  restore. A copy now records when its source replaced the state it holds
+  (`restoredReplacedAt` in its backup status; `replacedAt` in a restore's
+  answer), and promotion is refused (409 `promotion_refused`) once that is
+  30 days old, by the Directory before planning and by the copy, a day
+  later, before it takes over; a copy restored by an earlier version (no
+  time recorded) is refused too: restore it again. Shard migration 28 adds
+  the column. The runbook says to promote promptly.
+- The export to Basin fell behind a busy shard (a run sent half of what it
+  shipped), and the backlog cap then skipped records of a stream that had
+  taken every send. A run now exports up to twice what it ships, in
+  records and bytes (`EXPORT_RECORDS_PER_ALARM`, 64 batches at most), and
+  the alarm comes back at once while records remain; the cap applies only
+  while sends fail, and also at 256 MiB of records
+  (`EXPORT_BACKLOG_MAX_BYTES`), so large values cannot let the records
+  kept for a broken stream grow to gigabytes. `specs/export-log.spock`
+  models the cap's new condition (`cap_when_healthy` is the old one).
+- After a promotion the export stream held the source's discarded history
+  beside the copy's new one, under the same natural keys (ledger versions
+  carry on from the restore point). The source now sends a `superseded`
+  marker when it gives up a slot (`source`, `copy`, `restored_lsn`, `slot`,
+  null for every slot in a cluster promotion): a consumer drops the
+  source's records of that slot with `restored_lsn < lsn <=` the marker's
+  `lsn`, then dedupes by natural key as before. The copy sends a
+  `promoted` marker when it takes over. docs/deploying.md has the query;
+  docs/export/pipeline.sql routes the markers to a fourth table and
+  stream-schema.json gains their fields (`promotion`, `source`, `copy`,
+  `restored_lsn`): recreate the stream from it to keep them. Shard
+  migration 29 adds `export_markers`. And what a cluster restore's settling
+  changed on the copies (holds and parts committed at the cut), never
+  exported before, is now exported by each copy when it is promoted;
+  `flushLog` ships nothing from an inert copy.
+- A cluster restore read every source's log at once while closing the cut
+  (up to 64 segments of 4 MiB in the Worker's memory); it reads eight at a
+  time (`LOG_MARK_READ_CONCURRENCY`).
 - semguard's `domain-errors-not-thrown-over-rpc` missed a `throw` without
   braces (`if (x) throw ...`): semguard records a statement only inside a
   block, and the rule matched statements. It now matches the syntax node,

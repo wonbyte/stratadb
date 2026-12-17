@@ -386,6 +386,18 @@ export interface BackupState {
    * so it cannot be replayed further.
    */
   readonly restoreChanged: boolean;
+  /**
+   * For a finished copy: when, in milliseconds, its source replaced the
+   * state the copy holds (the time of the source's first change after the
+   * restore point; the time of the restore when the source had not
+   * replaced it in R2 by then). The age of the oldest large value the copy
+   * may refer to that its source no longer does: such a value's R2 object
+   * is deleted BLOB_GRACE_MS (src/kv/kv.ts) after it was replaced, so a
+   * copy is promoted only while this is recent (src/shard/promotion.ts
+   * `staleCopyRefusal`). Null otherwise, and on a copy restored by code
+   * from before it was recorded.
+   */
+  readonly restoredReplacedAt: number | null;
 }
 
 /** Reads the backup bookkeeping row. */
@@ -398,9 +410,10 @@ export function readBackupState(sql: SqlStorage): BackupState {
       restored_from: string | null;
       restored_lsn: number | null;
       restore_done: number;
+      restored_replaced_at: number | null;
     }>(
       `SELECT shipped_lsn, snapshot_lsn, snapshot_at, restored_from,
-              restored_lsn, restore_done
+              restored_lsn, restore_done, restored_replaced_at
        FROM backup_state`,
     )
     .one();
@@ -411,6 +424,8 @@ export function readBackupState(sql: SqlStorage): BackupState {
     restoredFrom: row.restored_from,
     restoredLsn: row.restore_done >= 1 ? row.restored_lsn : null,
     restoreChanged: row.restore_done === 2,
+    restoredReplacedAt:
+      row.restore_done >= 1 ? (row.restored_replaced_at ?? null) : null,
   };
 }
 
@@ -444,6 +459,19 @@ export const RESTORE_STATE_MIGRATION_STATEMENTS: readonly string[] = [
   "ALTER TABLE backup_state ADD COLUMN restored_from TEXT",
   "ALTER TABLE backup_state ADD COLUMN restored_lsn INTEGER",
   "ALTER TABLE backup_state ADD COLUMN restore_done INTEGER NOT NULL DEFAULT 0",
+];
+
+/**
+ * Remembers, for a restored copy, when its source replaced the state the
+ * copy holds (see {@link BackupState.restoredReplacedAt}). Null on a live
+ * shard, while a restore runs, and on a copy restored by code from before
+ * the column, which is not known to be safe to promote.
+ *
+ * Expand-only. Code from before it ignores the column; a promotion clears
+ * it, and a restore sets it afresh.
+ */
+export const RESTORE_REPLACED_AT_MIGRATION_STATEMENTS: readonly string[] = [
+  "ALTER TABLE backup_state ADD COLUMN restored_replaced_at INTEGER",
 ];
 
 /**

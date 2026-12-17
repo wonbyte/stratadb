@@ -447,6 +447,170 @@ describe("export to a pipeline stream", () => {
   });
 });
 
+/** Makes the shard's export bounds small (see Shard.exportLimits). */
+async function limit(
+  shard: ShardStub,
+  limits: Partial<{
+    backlogRecords: number;
+    backlogBytes: number;
+    recordsPerRun: number;
+    batchesPerRun: number;
+  }>,
+): Promise<void> {
+  await runInDurableObject(shard, (instance: Shard) => {
+    const defaults = instance["exportLimits"]();
+    instance["exportLimits"] = () => ({ ...defaults, ...limits });
+  });
+}
+
+/** The cursors and counts the export reports. */
+function cursors(shard: ShardStub): Promise<{
+  lsn: number;
+  shipped: number;
+  exported: number;
+  backlog: number;
+}> {
+  return runInDurableObject(shard, (_instance: Shard, state) => {
+    const sql = state.storage.sql;
+    return {
+      lsn: currentLsn(sql),
+      shipped: sql
+        .exec<{ n: number }>("SELECT shipped_lsn AS n FROM backup_state")
+        .one().n,
+      exported: readExportState(sql).exportedLsn,
+      backlog: exportBacklog(sql),
+    };
+  });
+}
+
+describe("export throughput and its backlog", () => {
+  it("keeps up with shipping on a busy shard: one alarm run exports what it ships", async () => {
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    // The first run turns the export on.
+    valueOf(await shard.putValue(unique("seed"), "v", ANY, autoKey()));
+    await runDurableObjectAlarm(shard);
+    const key = unique("busy");
+    // More than one run ships (8 segments of 1,000 records).
+    for (let i = 0; i < 2_500; i++) {
+      valueOf(await shard.putValue(key, `v${i}`, ANY, autoKey()));
+    }
+    const written = await cursors(shard);
+    await runInDurableObject(shard, (_instance: Shard, state) =>
+      state.storage.setAlarm(Date.now()),
+    );
+    await runDurableObjectAlarm(shard);
+    const after = await cursors(shard);
+    expect(after.shipped).toBeGreaterThan(0);
+    // The stream has everything R2 has: no backlog builds up.
+    expect(after.backlog).toBe(0);
+    expect(after.exported).toBeGreaterThanOrEqual(after.shipped);
+    expect(after.lsn).toBe(written.lsn);
+    const versions = sink.records.filter(
+      (record) => record.tbl === "kv_versions" && record.key === key,
+    );
+    expect(versions.length).toBeGreaterThan(0);
+  });
+
+  it("comes back at once when a run stops at its budget with records left", async () => {
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    await limit(shard, { batchesPerRun: 1 });
+    valueOf(await shard.putValue(unique("seed"), "v", ANY, autoKey()));
+    await runDurableObjectAlarm(shard);
+    // More than one batch (EXPORT_BATCH_RECORDS) of records.
+    const key = unique("budget");
+    for (let i = 0; i < 300; i++) {
+      valueOf(await shard.putValue(key, `v${i}`, ANY, autoKey()));
+    }
+    await runDurableObjectAlarm(shard);
+    const after = await cursors(shard);
+    expect(after.exported).toBeLessThan(after.lsn);
+    // Not after the shipping delay: now.
+    const [behind, alarm] = await runInDurableObject(
+      shard,
+      async (instance: Shard, state) =>
+        [instance["exportBehind"], await state.storage.getAlarm()] as const,
+    );
+    expect(behind).toBe(true);
+    expect(alarm ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(Date.now());
+    // And runs until it has caught up.
+    for (let run = 0; run < 100; run++) {
+      if ((await cursors(shard)).exported === after.lsn) {
+        break;
+      }
+      await runDurableObjectAlarm(shard);
+    }
+    expect((await cursors(shard)).exported).toBe(after.lsn);
+    expect(
+      await runInDurableObject(
+        shard,
+        (instance: Shard) => instance["exportBehind"],
+      ),
+    ).toBe(false);
+  });
+
+  it("never skips a backlog for a stream that takes every send", async () => {
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    await limit(shard, { backlogRecords: 2, backlogBytes: 10 });
+    valueOf(await shard.putValue(unique("seed"), "v", ANY, autoKey()));
+    await runDurableObjectAlarm(shard);
+    const round = unique("healthy");
+    await writeSome(shard, round);
+    // Shipped before the export's next run: far past both bounds.
+    await shard.flushLog();
+    expect((await cursors(shard)).backlog).toBeGreaterThan(2);
+    await runDurableObjectAlarm(shard);
+    const after = await cursors(shard);
+    expect(after.exported).toBe(after.lsn);
+    // Everything reached the stream: the first write's version too.
+    expect(
+      sink.records.some(
+        (record) => record.tbl === "kv_versions" && record.key === `${round}-a`,
+      ),
+    ).toBe(true);
+  });
+
+  it("skips a failing stream's backlog by its bytes too", async () => {
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    // Far more records allowed than written; few bytes.
+    await limit(shard, { backlogRecords: 1_000_000, backlogBytes: 1_000 });
+    valueOf(await shard.putValue(unique("seed"), "v", ANY, autoKey()));
+    await runDurableObjectAlarm(shard);
+    sink.failing = true;
+    const key = unique("wide");
+    for (let i = 0; i < 3; i++) {
+      valueOf(await shard.putValue(key, "x".repeat(600), ANY, autoKey()));
+    }
+    await runDurableObjectAlarm(shard);
+    await shard.flushLog();
+    const failed = await cursors(shard);
+    expect(failed.backlog).toBeGreaterThan(0);
+    expect(failed.backlog).toBeLessThan(20);
+    expect(failed.exported).toBeLessThan(failed.shipped);
+    // The retry is due: the backlog is past the byte bound, so it is given
+    // up (R2 has it), and the stream starts again after it.
+    await runInDurableObject(shard, (instance: Shard) => {
+      instance["exportRetryAt"] = 1;
+    });
+    await runDurableObjectAlarm(shard);
+    const capped = await cursors(shard);
+    expect(capped.exported).toBeGreaterThanOrEqual(failed.shipped);
+    expect(capped.backlog).toBe(0);
+    expect(
+      sink.records.some(
+        (record) => record.tbl === "kv_versions" && record.key === key,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("export of a promoted copy", () => {
   it("starts at the promotion: restored rows are not exported again", async () => {
     await resetCluster();
@@ -491,8 +655,17 @@ describe("export of a promoted copy", () => {
     await bind(copy, sink);
     await runDurableObjectAlarm(copy);
     expect(sink.records.length).toBeGreaterThan(0);
+    // First the promotion's marker, at the promotion's LSN (see
+    // promotion-export.test.ts), then the copy's own commits.
+    expect(sink.records[0]).toMatchObject({
+      tbl: "promoted",
+      shard: COPY,
+      source: SOURCE,
+      copy: COPY,
+      lsn: promoted.currentLsn,
+    });
     expect(
-      sink.records.every((record) => record.lsn > promoted.currentLsn),
+      sink.records.slice(1).every((record) => record.lsn > promoted.currentLsn),
     ).toBe(true);
     // The restored versions are not exported again, not even the one the
     // new version supersedes (which logs it again).

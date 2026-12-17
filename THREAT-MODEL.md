@@ -64,7 +64,8 @@ and the docs site do not ship in the Worker.
   the cursor advances only past records sent, logged as skipped or imported by a slot move (exported
   by the shard that committed them); the stream misses only a range logged as skipped, an import, or
   what R2 had before the export was turned on; imports never count towards the backlog that makes the
-  export skip a range.
+  export skip a range, and a range is skipped only while the stream's sends fail; what a cluster
+  restore's settling changed on a copy is exported once it is promoted.
 
 ## Wanted
 
@@ -131,6 +132,9 @@ and the docs site do not ship in the Worker.
   (P1 to P5), and the handler path from `src/index.ts` `route` to the operation.
 - V2 Behaviour can be checked with the workerd test suite: `npm run check` (vitest in workerd with the real
   Durable Objects, KV and R2 simulators). Write-heavy checks never run against a deployment that holds real data.
+- V3 The "checked by semguard" claims below hold only for files semguard can parse: it reads a file it
+  cannot parse as one with no syntax, where no rule finds anything. A parse error is a violation of its
+  own, checked by semguard `files-parse`, so `scripts/semguard.sh check` fails on one.
 
 ## Surfaces
 
@@ -264,7 +268,11 @@ and the docs site do not ship in the Worker.
     in-doubt check settles the part). Enforced: `src/kv/txn.ts` (`abortKvPart`, `prepareKvPart`),
     `src/coordinator/coordinator.ts`, `src/coordinator/kv-commits.ts` (`prepare`), `Shard.promoteCopy`; modelled in
     `specs/kv-commit-expiry.spock` (late aborts, `late_abort`; a reused key, `reused_key`); that a `transactionSync` callback never waits (no `await`, no
-    call of a promise-returning function of its file) is checked by semguard `no-await-in-transactionSync`.
+    call of a promise-returning function of its file or a promise-returning `this` method inherited from
+    another file of the chain; a callback passed to `transactionSync`, to `write`, or to the restore's and
+    the export's transaction parameters) is checked by semguard `no-await-in-transactionSync`, its list of
+    inherited methods kept complete by `inherited-async-listed-typed`; `write` refuses a promise-returning
+    callback in its type (`Sync`, `src/shard/base.ts`).
 - sinks: shard SQL across slots.
 
 ### S4 Ledger
@@ -296,7 +304,8 @@ and the docs site do not ship in the Worker.
     (`requireTransferId` runs before the one-shard transfer, the coordinator and any stub's `transfer` or
     `run`; by line, so a check made only in one branch is for review). Only `API_TOKEN` gets a
     transfer's `Server-Timing` header, which says whether two accounts share a shard: checked by semguard
-    `server-timing-api-token-only` (the branch's test is the `DEFAULT_CLIENT` comparison or a `&&` of it).
+    `server-timing-api-token-only` (the branch's test is the `DEFAULT_CLIENT` comparison or a `&&` of it; the
+    header named as a string, a constant or an object literal's key).
   - I10 A user account never goes below zero; a transfer id moves money at most once; after a promotion
     rewinds one leg's shard, its restored holds are settled so the transfer ends on both legs or neither
     (unless that shard was restored to before it held the leg), also when the transfer is sent again after
@@ -316,8 +325,9 @@ and the docs site do not ship in the Worker.
     accounts, `rewound_other_accounts`) and `specs/transfer-paths.spock` (both
     paths for one transfer id across a rebalance: at most once, and a lost leg put right, `heals`); that
     the Worker and the Durable Objects retry only methods on an
-    idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`) is checked by semguard
-    `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
+    idempotent list (`withRetry`, `callOwner`, `callSharedOwner`, `callShard`; a stub from `getByName`,
+    `src/cluster/residency.ts`'s `shardStub`, `directoryStub` or `coordinatorStub`, or the helpers over them)
+    is checked by semguard `idempotent-retries`, and that a ledger transaction runs to completion by `no-await-in-transactionSync`.
 - sinks: balances and entries in shard SQL.
 
 ### S5 Operator routes, backup and restore, slot moves
@@ -375,7 +385,16 @@ and the docs site do not ship in the Worker.
     `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `reopenPromotion`, `promoteCopy`,
     `src/directory/promotions.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
     `specs/promotion.spock`; checked by
-    semguard `clock-orders-nothing` (no version from `Date.now()`).
+    semguard `clock-orders-nothing` (no version from `Date.now()`). A copy is promoted only while the state it
+    holds is younger than the retention window, counted from when its source replaced it
+    (`restoredReplacedAt`, recorded at the restore): a live shard deletes a large value's R2 object
+    `BLOB_GRACE_MS` after replacing it without asking the inert copy, so an older copy could serve keys whose
+    bytes are gone. The Directory refuses to plan such a promotion, and a copy refuses to take over a day
+    later, a day before the first deletion (`src/shard/promotion.ts` `staleCopyRefusal`, `Shard.promoteCopy`,
+    `checkCopies`); a copy restored by code from before the time was recorded is refused. With the export
+    on (A7), the source marks the history the promotion discarded on its stream (a `superseded` record
+    per slot, or for every slot in a cluster promotion, at an LSN above all of it), so a consumer that drops
+    it rebuilds the promoted state.
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config, the
   optional export stream (A7).
 
