@@ -5,6 +5,12 @@
 //
 // Usage: node scripts/build-docs.mjs [out-dir]   (default: site)
 //
+// Beside the pages it publishes, for programs and AI agents, each page's
+// Markdown as `<page>.md` (its links rewritten for the site),
+// docs/openapi.json as `openapi.json`, an `llms.txt` index of all of them
+// (https://llmstxt.org) and `llms-full.txt`, the agent guide and the API
+// reference in one file. Their links are checked like the pages'.
+//
 // Links between the Markdown files are rewritten to the pages; links to
 // anything else in the repository (source files, LICENSE) go to GitHub.
 // A link to anything but http(s), mailto, an anchor or a relative path
@@ -17,6 +23,7 @@
 
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -110,65 +117,95 @@ function csp(diagrams) {
   ].join("; ");
 }
 
-/** Every page: its source, its file, and its place in the navigation. */
+/**
+ * Every page: its source, its file, its place in the navigation, and what
+ * it is for (its note in llms.txt).
+ */
 const PAGES = [
   {
     source: "README.md",
     file: "index.html",
     title: "Overview",
     group: "Start",
+    summary:
+      "What stratadb is, a tour of the HTTP API with curl, guarantees and where to go next",
   },
   {
     source: "docs/api.md",
     file: "api.html",
     title: "API reference",
     group: "Use",
+    summary:
+      "Every route, header, status code, limit and error code, with whether to retry; the MCP server",
+  },
+  {
+    source: "docs/agents.md",
+    file: "agents.html",
+    title: "AI agents",
+    group: "Use",
+    summary:
+      "Connecting an AI agent over MCP or HTTP with the least power, and how it should write, retry and read",
   },
   {
     source: "client/README.md",
     file: "client.html",
     title: "TypeScript client",
     group: "Use",
+    summary:
+      "The typed client: calls, retries with idempotency keys, errors and recipes",
   },
   {
     source: "docs/architecture.md",
     file: "architecture.html",
     title: "How it works",
     group: "Understand",
+    summary:
+      "Architecture, protocols, guarantees, design decisions and how they are verified",
   },
   {
     source: "docs/deploying.md",
     file: "deploying.html",
     title: "Deploying",
     group: "Run",
+    summary: "Local development, CI, deploying by hand and token rotation",
   },
   {
     source: "docs/runbook.md",
     file: "runbook.html",
     title: "Runbook",
     group: "Run",
+    summary:
+      "Operating a deployment: monitoring, tokens, backups, restores and incidents",
   },
   {
     source: "CHANGELOG.md",
     file: "changelog.html",
     title: "Changelog",
     group: "Project",
+    summary: "What changed in the server and the client",
   },
   {
     source: "SECURITY.md",
     file: "security.html",
     title: "Security",
     group: "Project",
+    summary: "Reporting a vulnerability, and the security model",
   },
   {
     source: "CONTRIBUTING.md",
     file: "contributing.html",
     title: "Contributing",
     group: "Project",
+    summary:
+      "Working on stratadb: the checks, the tests and the security rules",
   },
 ];
 const PAGE_OF_SOURCE = new Map(PAGES.map((page) => [page.source, page]));
 const SITE_FILES = new Set([...PAGES.map((page) => page.file), "404.html"]);
+/** Repository files published as they are, at these paths of the site. */
+const PUBLISHED = new Map([["docs/openapi.json", "openapi.json"]]);
+/** A page's Markdown, as published beside it. */
+const markdownFile = (page) => page.file.replace(/\.html$/, ".md");
 
 /** GitHub's heading anchors, so links written for GitHub keep working. */
 function slugger() {
@@ -205,6 +242,7 @@ function rewriteLink(href, source) {
   const target = normalize(join(dirname(source), path)).replaceAll("\\", "/");
   const page = PAGE_OF_SOURCE.get(target);
   if (page !== undefined) return page.file + (hash ? `#${hash}` : "");
+  if (PUBLISHED.has(target)) return PUBLISHED.get(target);
   if (target.startsWith("docs/assets/")) return target.slice("docs/".length);
   let kind = "blob";
   try {
@@ -689,7 +727,106 @@ writeFileSync(
     },
   ),
 );
-// Every link within the site must reach a page, and an anchor a heading.
+
+/**
+ * A link of a page's Markdown, for its copy on the site: as on the page,
+ * except that another page is its Markdown copy (`api.md`, not `api.html`).
+ */
+function markdownLink(href, source) {
+  const link = rewriteLink(href, source);
+  const [path, hash] = link.split("#");
+  return SITE_FILES.has(path) && path !== "404.html"
+    ? markdownFile({ file: path }) + (hash === undefined ? "" : `#${hash}`)
+    : link;
+}
+
+/**
+ * A page's Markdown with its links rewritten for the site: inline links
+ * and images (`](...)`), and the `src`, `srcset` and `href` of its raw
+ * HTML lines (the README's logo).
+ */
+function markdownForSite(page) {
+  return readFileSync(join(ROOT, page.source), "utf8")
+    .replace(
+      /\]\(([^)\s]+)/g,
+      (_, href) => `](${markdownLink(href, page.source)}`,
+    )
+    .replace(/^\s*<.*$/gm, (line) =>
+      line.replace(
+        /\b(src|srcset|href)="([^"\s,]+)"/g,
+        (_, attribute, href) =>
+          `${attribute}="${markdownLink(href, page.source)}"`,
+      ),
+    );
+}
+
+const markdowns = new Map(
+  PAGES.map((page) => [markdownFile(page), markdownForSite(page)]),
+);
+for (const [file, markdown] of markdowns) {
+  writeFileSync(join(OUT, file), markdown);
+}
+
+// The OpenAPI document, as it is in the repository; it must at least parse
+// and say what it is (test/repo/openapi.test.ts checks it against the code).
+for (const [source, file] of PUBLISHED) {
+  const text = readFileSync(join(ROOT, source), "utf8");
+  if (source.endsWith(".json")) {
+    const parsed = JSON.parse(text);
+    if (!/^3\.1\.\d+$/.test(parsed.openapi ?? "")) {
+      throw new Error(`docs: ${source} is not an OpenAPI 3.1 document`);
+    }
+  }
+  writeFileSync(join(OUT, file), text);
+}
+
+// llms.txt (https://llmstxt.org): a title, a summary, then a list of links
+// per section, for an AI agent to find what to read. Made from PAGES, so a
+// new page is in it, as Markdown and as HTML.
+const GROUP_SECTIONS = new Map([["Project", "Optional"]]);
+const llmsEntry = (page) =>
+  `- [${page.title}](${markdownFile(page)}): ${page.summary}. As a web page: [${page.file}](${page.file})`;
+const llms = [
+  "# stratadb",
+  "",
+  "> Key-value storage, ACID transactions and a money-safe double-entry ledger on Cloudflare: one Worker in front of SQLite Durable Objects, used over HTTP, with a TypeScript client, or by an AI agent over MCP.",
+  "",
+  "An agent connects to a deployment's `POST /mcp` (Model Context Protocol, Streamable HTTP) or calls the HTTP API, with a bearer token the operator gives it; its first call should be `GET /whoami` (the MCP tool `whoami`), which says what the token may do and the request limits. Every error body has `error`, `retryable` and `hint`; a write is retried only with the same `Idempotency-Key`. Start with the agent guide. Each page is linked as its Markdown source and as HTML; [llms-full.txt](llms-full.txt) holds the agent guide and the API reference in one file.",
+  "",
+  "## Agents",
+  "",
+  llmsEntry(PAGE_OF_SOURCE.get("docs/agents.md")),
+  "- [MCP server](api.html#mcp): `POST /mcp`, how to connect, and every tool with the route it calls",
+  "- [OpenAPI 3.1 document](openapi.json): every data route, its parameters, bodies, answers and the shared `Error` schema (the `/admin` operator routes are left out)",
+  "- [Errors](api.html#errors): every error code, its status, whether to retry and what to do next",
+];
+for (const group of new Set(PAGES.map((page) => page.group))) {
+  const pages = PAGES.filter(
+    (page) => page.group === group && page.source !== "docs/agents.md",
+  );
+  llms.push("", `## ${GROUP_SECTIONS.get(group) ?? group}`, "");
+  llms.push(...pages.map(llmsEntry));
+}
+const llmsText = `${llms.join("\n")}\n`;
+for (const page of PAGES) {
+  if (
+    !llmsText.includes(`](${page.file})`) ||
+    !llmsText.includes(`](${markdownFile(page)})`)
+  ) {
+    throw new Error(`docs: llms.txt does not list ${page.source}`);
+  }
+}
+writeFileSync(join(OUT, "llms.txt"), llmsText);
+const FULL_SOURCES = ["docs/agents.md", "docs/api.md"];
+writeFileSync(
+  join(OUT, "llms-full.txt"),
+  `# stratadb: the agent guide and the API reference\n\n> The full text of ${FULL_SOURCES.map((source) => markdownFile(PAGE_OF_SOURCE.get(source))).join(" and ")}, for an AI agent to read at once. The OpenAPI document is openapi.json.\n\n${FULL_SOURCES.map(
+    (source) => markdowns.get(markdownFile(PAGE_OF_SOURCE.get(source))),
+  ).join("\n---\n\n")}`,
+);
+
+// Every link within the site must reach a page, and an anchor a heading;
+// in the Markdown copies and llms.txt too.
 const ids = new Map();
 const htmls = new Map();
 for (const file of SITE_FILES) {
@@ -698,19 +835,36 @@ for (const file of SITE_FILES) {
   ids.set(file, new Set([...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1])));
 }
 const broken = [];
+/** Checks one link of `file`; `page` is the HTML whose anchors `#x` means. */
+function checkLink(file, href, page) {
+  if (
+    /^(https?:|mailto:)/.test(href) ||
+    href.endsWith(".css") ||
+    href.startsWith("assets/")
+  )
+    return;
+  const [path, hash] = href.split("#");
+  const target = path === "" ? page : path;
+  // A Markdown copy's anchors are its page's headings.
+  const html = target.endsWith(".md")
+    ? target.replace(/\.md$/, ".html")
+    : target;
+  const known = ids.has(html) && existsSync(join(OUT, target));
+  const other = !ids.has(html) && existsSync(join(OUT, target)) && !hash;
+  if (!(known && (!hash || ids.get(html).has(hash))) && !other) {
+    broken.push(`${file}: ${href}`);
+  }
+}
 for (const [file, html] of htmls) {
   for (const [, href] of html.matchAll(/ href="([^"]+)"/g)) {
-    if (
-      /^(https?:|mailto:)/.test(href) ||
-      href.endsWith(".css") ||
-      href.startsWith("assets/")
-    )
-      continue;
-    const [path, hash] = href.split("#");
-    const target = path === "" ? file : path;
-    if (!ids.has(target) || (hash && !ids.get(target).has(hash))) {
-      broken.push(`${file}: ${href}`);
-    }
+    checkLink(file, href, file);
+  }
+}
+const texts = new Map([...markdowns, ["llms.txt", llmsText]]);
+for (const [file, text] of texts) {
+  const page = file.replace(/\.md$/, ".html");
+  for (const [, href] of text.matchAll(/\]\(([^)\s]+)/g)) {
+    checkLink(file, href, page);
   }
 }
 if (broken.length > 0) {
@@ -720,5 +874,5 @@ if (broken.length > 0) {
   process.exit(1);
 }
 console.log(
-  `docs: ${PAGES.length} pages in ${relative(ROOT, OUT) || "."}, every link checked`,
+  `docs: ${PAGES.length} pages in ${relative(ROOT, OUT) || "."} (and their Markdown, openapi.json, llms.txt), every link checked`,
 );

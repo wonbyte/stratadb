@@ -385,6 +385,126 @@ describe("client: more", () => {
     }
   });
 
+  it("exposes the server's retryable and hint, and null from an older server", async () => {
+    const db = client();
+    const conflict = await db.kv
+      .put(unique("client-hint"), "v", { ifVersion: 999_999 })
+      .catch((e: unknown) => e);
+    expect(conflict).toBeInstanceOf(StrataError);
+    expect(conflict).toMatchObject({
+      status: 412,
+      code: "precondition_failed",
+      retryable: false,
+    });
+    expect(asStrataError(conflict).hint).toMatch(/re-read/);
+    const older = client({
+      retries: 0,
+      fetch: () =>
+        Promise.resolve(
+          Response.json(
+            { error: "forbidden", reason: "no", requestId: "r" },
+            { status: 403 },
+          ),
+        ),
+    });
+    const refused = await older.kv.get("k").catch((e: unknown) => e);
+    expect(refused).toMatchObject({
+      code: "forbidden",
+      retryable: null,
+      hint: null,
+    });
+    // Malformed fields are not taken.
+    const odd = client({
+      retries: 0,
+      fetch: () =>
+        Promise.resolve(
+          Response.json(
+            { error: "forbidden", reason: "no", retryable: "yes", hint: 7 },
+            { status: 403 },
+          ),
+        ),
+    });
+    expect(await odd.kv.get("k").catch((e: unknown) => e)).toMatchObject({
+      retryable: null,
+      hint: null,
+    });
+  });
+
+  it("stops retrying when the server says retryable false, and only then", async () => {
+    for (const [retryable, expected] of [
+      [false, 1],
+      [true, 3],
+      [undefined, 3],
+    ] as const) {
+      let calls = 0;
+      const db = client({
+        retries: 2,
+        fetch: () => {
+          calls += 1;
+          return Promise.resolve(
+            Response.json(
+              {
+                error: "misconfigured",
+                reason: "r",
+                ...(retryable === undefined ? {} : { retryable }),
+              },
+              { status: 503, headers: { "retry-after": "0" } },
+            ),
+          );
+        },
+      });
+      const error = await db.kv.get("k").catch((e: unknown) => e);
+      expect(error).toMatchObject({ status: 503, code: "misconfigured" });
+      expect(calls, String(retryable)).toBe(expected);
+    }
+    // A 4xx is never retried, whatever it says.
+    let calls = 0;
+    const db = client({
+      retries: 2,
+      fetch: () => {
+        calls += 1;
+        return Promise.resolve(
+          Response.json(
+            { error: "invalid_request", reason: "r", retryable: true },
+            { status: 400 },
+          ),
+        );
+      },
+    });
+    await db.kv.get("k").catch((e: unknown) => e);
+    expect(calls).toBe(1);
+  });
+
+  it("keeps retryable and hint on an error after an unknown outcome", async () => {
+    let calls = 0;
+    const db = client({
+      retries: 1,
+      fetch: () => {
+        calls += 1;
+        return calls === 1
+          ? Promise.reject(new TypeError("connection reset"))
+          : Promise.resolve(
+              Response.json(
+                {
+                  error: "rate_limited",
+                  reason: "slow",
+                  retryable: true,
+                  hint: "Slow down.",
+                },
+                { status: 429, headers: { "retry-after": "3600" } },
+              ),
+            );
+      },
+    });
+    const error = await db.kv.put("k", "v").catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      code: "rate_limited",
+      earlierOutcomeUnknown: true,
+      retryable: true,
+      hint: "Slow down.",
+    });
+  });
+
   it("reports a gateway's HTML error page as outcome unknown", async () => {
     const db = client({
       retries: 0,
@@ -661,6 +781,40 @@ describe("client: more", () => {
     expect(failed).toMatchObject({ status: 403, code: "forbidden" });
     expect(calls).toBe(4);
     expect(aborted).toBe(3);
+  });
+
+  it("tells a token what it may do with whoami", async () => {
+    expect(await client().whoami()).toMatchObject({
+      client: "default",
+      auth: "api-token",
+      scope: { keys: null, ledger: "system", accounts: null, readOnly: false },
+      readOnly: false,
+    });
+    const name = unique("client-agent").toLowerCase().slice(0, 32);
+    const created = await callJson("POST", "/admin/clients", {
+      name,
+      scope: { keys: ["agent/"], ledger: "read", readOnly: true },
+    });
+    expect(created.status).toBe(201);
+    const { token } = await created.json<{ token: string }>();
+    const agent = client({ token });
+    const who = await agent.whoami();
+    expect(who).toMatchObject({
+      client: name,
+      auth: "client-token",
+      scope: { keys: ["agent/"], ledger: "read", readOnly: true },
+    });
+    expect(who.limits["maxKeyBytes"]).toBeGreaterThan(0);
+    const write = await agent.kv
+      .put(`agent/${unique("k")}`, "v")
+      .catch((e: unknown) => e);
+    expect(write).toMatchObject({
+      status: 403,
+      code: "forbidden",
+      retryable: false,
+    });
+    expect(asStrataError(write).hint).toContain("/whoami");
+    expect(await agent.kv.get(`agent/${unique("absent")}`)).toBeNull();
   });
 
   it("names a default transfer id under the debited account", async () => {

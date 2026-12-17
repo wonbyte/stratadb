@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { EXAMPLE_TOKENS, requireBearerToken } from "../../src/worker/auth";
 import devVarsExample from "../../.dev.vars.example?raw";
 import {
+  clearClientCache,
   createClient as createStoredClient,
   MAX_CREATE_CLIENT_BODY_BYTES,
   MAX_SCOPE_PREFIXES,
@@ -499,14 +500,23 @@ describe("per-client tokens", () => {
     });
     expect(await requireBearerToken(request, env, "api", "r")).toMatchObject({
       client: name,
-      scope: { keys: null, ledger: "write", accounts: null },
+      scope: { keys: null, ledger: "write", accounts: null, readOnly: false },
+      auth: "client-token",
     });
     const shared = new Request("https://stratadb.test/", {
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     expect(await requireBearerToken(shared, env, "api", "r")).toMatchObject({
       client: "default",
-      scope: { keys: null, ledger: "system" },
+      scope: { keys: null, ledger: "system", readOnly: false },
+      auth: "api-token",
+    });
+    const admin = new Request("https://stratadb.test/admin/clients", {
+      headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+    });
+    expect(await requireBearerToken(admin, env, "admin", "r")).toMatchObject({
+      client: "admin",
+      auth: "admin-token",
     });
   });
 });
@@ -897,6 +907,7 @@ describe("client scopes", () => {
       keys,
       ledger: "read",
       accounts: null,
+      readOnly: false,
     });
   });
 
@@ -934,6 +945,7 @@ describe("client scopes", () => {
       keys,
       ledger: "system",
       accounts,
+      readOnly: false,
     });
     // One byte more of scope is refused as invalid, not as too large.
     const tooLong = await callJson("POST", "/admin/clients", {
@@ -1029,6 +1041,8 @@ describe("client scopes", () => {
       { accounts: [""] },
       { accounts: ["has/slash"] },
       { accounts: "shop:" },
+      { readOnly: "yes" },
+      { readOnly: 1 },
     ]) {
       const response = await callJson("POST", "/admin/clients", {
         name: unique("bad").toLowerCase().slice(0, 32),
@@ -1053,6 +1067,191 @@ describe("client scopes", () => {
       keys: ["{a}:"],
       ledger: "read",
       accounts: ["a:"],
+      readOnly: false,
     });
+  });
+});
+
+describe("read-only clients", () => {
+  async function readOnlyClient(): Promise<string> {
+    const name = unique("reader").toLowerCase().slice(0, 32);
+    const response = await callJson("POST", "/admin/clients", {
+      name,
+      scope: { keys: null, ledger: "write", accounts: null, readOnly: true },
+    });
+    expect(response.status, await response.clone().text()).toBe(201);
+    const created = await response.json<{
+      token: string;
+      scope: { readOnly: boolean };
+    }>();
+    expect(created.scope.readOnly).toBe(true);
+    return created.token;
+  }
+
+  function as(
+    token: string,
+    path: string,
+    init: Omit<RequestInit, "headers"> & {
+      headers?: Record<string, string>;
+    } = {},
+  ): Promise<Response> {
+    return callAnonymous(path, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        ...init.headers,
+      },
+    });
+  }
+
+  it("reads, on every read route", async () => {
+    const token = await readOnlyClient();
+    const tag = unique("ro");
+    const key = `{${tag}}:k`;
+    const account = unique("ro-acct");
+    expect(
+      (
+        await call(`/kv/${encodeURIComponent(key)}`, {
+          method: "PUT",
+          body: "v",
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (await call(`/ledger/accounts/${account}`, { method: "PUT", body: "{}" }))
+        .status,
+    ).toBe(201);
+    for (const [path, init] of [
+      [`/kv/${encodeURIComponent(key)}`, {}],
+      [`/kv/${encodeURIComponent(key)}`, { method: "HEAD" }],
+      [`/kv?prefix=${encodeURIComponent(`{${tag}}:`)}`, {}],
+      ["/batch/get", { method: "POST", body: JSON.stringify({ keys: [key] }) }],
+      [
+        "/transactions/read",
+        { method: "POST", body: JSON.stringify({ keys: [key] }) },
+      ],
+      [`/ledger/accounts/${account}`, {}],
+      [`/ledger/accounts/${account}/entries`, {}],
+      ["/whoami", {}],
+      ["/", {}],
+    ] as const) {
+      const response = await as(token, path, init);
+      expect(response.status, `${init.method ?? "GET"} ${path}`).toBe(200);
+      await response.body?.cancel();
+    }
+  });
+
+  it("refuses every write with 403 forbidden, and writes nothing", async () => {
+    const token = await readOnlyClient();
+    const key = unique("ro/w");
+    const account = unique("ro-new");
+    for (const [path, init] of [
+      [`/kv/${encodeURIComponent(key)}`, { method: "PUT", body: "x" }],
+      [`/kv/${encodeURIComponent(key)}`, { method: "DELETE" }],
+      [
+        "/transactions/commit",
+        {
+          method: "POST",
+          headers: { "idempotency-key": unique("txn") },
+          body: JSON.stringify({ writes: [{ key, value: "x" }] }),
+        },
+      ],
+      [`/ledger/accounts/${account}`, { method: "PUT", body: "{}" }],
+      [
+        "/ledger/transfers",
+        {
+          method: "POST",
+          headers: { "idempotency-key": unique("t") },
+          body: JSON.stringify({ fromAccount: "a", toAccount: "b", amount: 1 }),
+        },
+      ],
+      // Not a route at all: refused before routing, like any write.
+      ["/nowhere", { method: "POST", body: "{}" }],
+      ["/kv", { method: "PATCH", body: "{}" }],
+    ] as const) {
+      const response = await as(token, path, init);
+      expect(response.status, `${init.method} ${path}`).toBe(403);
+      const body = await response.json<ErrorBody>();
+      expect(body.error).toBe("forbidden");
+      expect(body.retryable).toBe(false);
+      expect(body.hint).toContain("/whoami");
+    }
+    const read = await call(`/kv/${encodeURIComponent(key)}`);
+    expect(read.status).toBe(404);
+    await read.body?.cancel();
+    const opened = await call(`/ledger/accounts/${account}`);
+    expect(opened.status).toBe(404);
+    await opened.body?.cancel();
+  });
+
+  it("is refused as a client, not as maintenance, while both apply", async () => {
+    const token = await readOnlyClient();
+    const config = await callJson("PUT", "/admin/config", {
+      cacheEnabled: true,
+      maxStaleSeconds: 30,
+      readOnly: true,
+      rateLimitEnabled: true,
+    });
+    expect(config.status).toBe(200);
+    await config.body?.cancel();
+    try {
+      const response = await as(token, `/kv/${unique("ro")}`, {
+        method: "PUT",
+        body: "x",
+      });
+      expect(response.status).toBe(403);
+      await response.body?.cancel();
+    } finally {
+      const off = await callJson("PUT", "/admin/config", {
+        cacheEnabled: true,
+        maxStaleSeconds: 30,
+        readOnly: false,
+        rateLimitEnabled: true,
+      });
+      await off.body?.cancel();
+    }
+  });
+
+  it("treats a record from before read-only clients as read-write", async () => {
+    const name = unique("legacy-rw").toLowerCase().slice(0, 32);
+    const secret = btoa(
+      String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))),
+    )
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+    const legacyToken = `sdb_${name}_${secret}`;
+    await env.CONFIG.put(
+      `client:${name}`,
+      JSON.stringify({
+        hash: await sha256Hex(legacyToken),
+        createdAt: 1,
+        scope: { keys: null, ledger: "write", accounts: null },
+      }),
+    );
+    const response = await as(legacyToken, `/kv/${unique("legacy")}`, {
+      method: "PUT",
+      body: "x",
+    });
+    expect(response.status).toBe(201);
+    await response.body?.cancel();
+  });
+
+  it("does not make the admin token read-only, so a read-only client is revoked", async () => {
+    const name = unique("revoked").toLowerCase().slice(0, 32);
+    const created = await callJson("POST", "/admin/clients", {
+      name,
+      scope: { readOnly: true },
+    });
+    expect(created.status).toBe(201);
+    const { token } = await created.json<{ token: string }>();
+    const deleted = await call(`/admin/clients/${name}`, { method: "DELETE" });
+    expect(deleted.status).toBeLessThan(300);
+    await deleted.body?.cancel();
+    clearClientCache();
+    const refused = await as(token, "/whoami");
+    expect(refused.status).toBe(401);
+    await refused.body?.cancel();
   });
 });

@@ -58,6 +58,8 @@ describe("routeNameOf", () => {
     ["/kv/", "/kv"],
     ["/kv-changes", "/kv-changes"],
     ["/kv-changes/extra", "other"],
+    ["/whoami", "/whoami"],
+    ["/whoami/extra", "other"],
     ["/ledger/accounts/alice", "/ledger/accounts"],
     ["/ledger/accounts/alice/entries", "/ledger/accounts/entries"],
     ["/ledger/transfers", "/ledger/transfers"],
@@ -66,6 +68,8 @@ describe("routeNameOf", () => {
     ["/transactions/other", "other"],
     ["/admin/shards/shard-0/backup", "/admin"],
     ["/admin/config", "/admin"],
+    ["/mcp", "/mcp"],
+    ["/mcp/extra", "other"],
     ["/ledger/unknown", "other"],
     ["/nope", "other"],
     // A path that only starts like a route is no route of its own.

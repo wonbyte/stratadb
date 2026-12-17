@@ -9,7 +9,8 @@
 % `ERROR_CODES` is on the list, every code on the list is in
 % `ERROR_CODES`, and every code on the list is a member of the client's
 % `StrataErrorCode` union. A new code is added here, in `ERROR_CODES`, in
-% `STATUS_BY_CODE` (src/worker/http.ts, which the compiler checks), in the
+% `STATUS_BY_CODE` and `ERROR_GUIDANCE` (its `retryable` and `hint`; both
+% in src/worker/http.ts, typed over every code, which the compiler checks), in the
 % docs/api.md "Errors" section and in `StrataErrorCode` (the tests check the
 % docs). semguard reads one file at a time, so the list here is what ties
 % the server's codes to the client's. CONTRIBUTING.md, "Security rules".

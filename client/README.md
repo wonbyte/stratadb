@@ -154,6 +154,20 @@ and a retry was then refused (`earlierOutcomeUnknown`). Otherwise every
 is typed as `StrataErrorCode`; the full list is in
 [docs/api.md](../docs/api.md#errors). `LIMITS` exports the API's limits.
 
+`retryable` and `hint` are the server's guidance, fixed per code: whether
+the same call, sent again unchanged (a write with the same
+`idempotencyKey`), can succeed, and one sentence on what to do next. Both
+are `null` when the server sent none (an older stratadb, or a proxy) or
+no answer came. The client already retries 429s and 503s itself, and
+stops early on one the server marks `retryable: false`; it never retries
+more because of them.
+
+`await db.whoami()` answers what the token may do: its client name, the
+kind of credential, its scope (`keys`, `ledger`, `accounts`, and
+`readOnly` for a client that may only read), the server's `limits`, and
+whether the deployment is in read-only maintenance mode. An agent can
+call it first instead of learning its limits from 403s.
+
 ## Recipes
 
 Whole, working snippets for the things apps do most.

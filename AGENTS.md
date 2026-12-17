@@ -72,8 +72,12 @@ A request's path:
   (`src/worker/auth.ts`, client tokens in `src/worker/clients.ts`, OIDC
   tokens in `src/worker/oidc.ts`) and `refuseWritesWhenReadOnly` (runtime
   config, `src/core/config.ts`), then the route modules.
-- `src/routes/`: `kv.ts`, `batch.ts`, `transactions.ts`, `ledger.ts`
-  (data); `admin.ts`, `backup.ts` (`/admin`, admin token only). Helpers:
+- `src/routes/`: `data.ts` (`handleData`: the data routing, and
+  `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
+  `ledger.ts` (data); `mcp.ts` (`POST /mcp`, an MCP server whose tools are
+  in-process requests to `handleData`: semguard
+  `mcp-reaches-data-routes-only`); `admin.ts`, `backup.ts` (`/admin`,
+  admin token only). Helpers:
   `src/worker/http.ts` (`dispatch`, bounded body reads, `errorResponse`),
   `src/core/validation.ts` (path and body validators), `src/worker/scope.ts`
   (a token's key and ledger scope).
@@ -129,7 +133,12 @@ Around the code:
   `readme-tour.mjs` refuse a non-local host unless `LOAD_CONFIRM` /
   `TOUR_CONFIRM` repeats its name; `smoke.mjs` and `restore-drill.mjs`
   have no such guard.
-- `docs/`: API reference, architecture, deploying, runbook.
+- `docs/`: API reference (`api.md`), the agent guide (`agents.md`),
+  architecture, deploying, runbook, and `openapi.json` (the data routes
+  as OpenAPI 3.1, by hand; `test/repo/openapi.test.ts` checks it against
+  `api.md` and the code: a new data route goes in both). The site build
+  also publishes each page's Markdown, `openapi.json`, `llms.txt` and
+  `llms-full.txt`.
 
 ## Invariants not to break
 
@@ -178,7 +187,8 @@ And in the code:
   `callSharedOwner`, `callShard`); the list is in
   `.semguard/rules/idempotent-retries.dl`.
 - A new error code goes in `ERROR_CODES` (`src/core/errors.ts`), gets a
-  `STATUS_BY_CODE` entry (`src/worker/http.ts`), a row in the docs/api.md
+  `STATUS_BY_CODE` and an `ERROR_GUIDANCE` entry (`retryable`, `hint`;
+  `src/worker/http.ts`), a row in the docs/api.md
   "Errors" table, a place in the client's `StrataErrorCode`, and a line
   in `.semguard/rules/error-codes-complete.dl`.
 - No `await` inside a `transactionSync` callback (ledger, key-value and
@@ -217,7 +227,7 @@ it, check the scope (`requireKeys`, `requirePrefix`, `requireLedger`,
 `src/worker/http.ts` helpers. Wire it in `route` (`src/index.ts`) after the
 guards; give it a fixed metrics name in `routeNameOf`
 (`src/core/observability.ts`); if it is a `POST` that writes nothing, add it to
-`READ_ONLY_POST_PATHS`. Document it in `docs/api.md`, add tests, and a
+`READ_ONLY_POST_PATHS`. Document it in `docs/api.md` and `docs/openapi.json`, add tests, and a
 line in `CHANGELOG.md` under "Unreleased".
 
 **Add a semguard rule.** One invariant per file,

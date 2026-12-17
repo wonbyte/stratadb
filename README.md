@@ -375,6 +375,7 @@ design trade-offs and how it is tested, is in
 | Read this                                     | For                                                          |
 | --------------------------------------------- | ------------------------------------------------------------ |
 | [API reference](docs/api.md)                  | Every route, header, status code and limit                   |
+| [AI agents](docs/agents.md)                   | Pointing an AI agent at stratadb, over MCP or HTTP, safely   |
 | [How stratadb works](docs/architecture.md)    | Architecture, protocols, guarantees, design decisions, tests |
 | [Developing and deploying](docs/deploying.md) | Local development, CI, deploying by hand, token rotation     |
 | [Runbook](docs/runbook.md)                    | Operating, monitoring, backups, restores and incidents       |

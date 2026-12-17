@@ -21,6 +21,7 @@ import {
   DEFAULT_CLIENT,
   FULL_SCOPE,
   type ClientScope,
+  type CredentialKind,
 } from "./clients";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
@@ -159,7 +160,8 @@ function isSet(secret: string | undefined): secret is string {
  * when it is cached), and may throw to refuse the request instead.
  *
  * @returns the client the token belongs to: "admin" for the admin token,
- *   "default" for `API_TOKEN`, or a client's name.
+ *   "default" for `API_TOKEN`, or a client's name; its scope; and which
+ *   kind of credential it was.
  * @throws DomainError `unauthorized` for a missing or wrong token.
  * @throws DomainError `unavailable` when the Worker has no such secret, or
  *   a data token equals an admin token.
@@ -170,7 +172,11 @@ export async function requireBearerToken(
   scope: TokenScope,
   requestId: string,
   beforeLookup?: () => Promise<void>,
-): Promise<{ readonly client: string; readonly scope: ClientScope }> {
+): Promise<{
+  readonly client: string;
+  readonly scope: ClientScope;
+  readonly auth: CredentialKind;
+}> {
   const secret = secretFor(env, scope);
   const name: "ADMIN_TOKEN" | "API_TOKEN" = secret.name;
   const { value: expected, next } = secret;
@@ -216,6 +222,7 @@ export async function requireBearerToken(
   // All comparisons always run, so timing does not tell which matched. A
   // token shaped like a JWT is checked as a Workers OIDC token too (data
   // routes only): no client token has that shape (`sdb_...`, no dots).
+  const oidc = presented !== undefined && looksLikeJwt(presented);
   const [current, upcoming, client] =
     presented === undefined
       ? [false, false, null]
@@ -223,7 +230,7 @@ export async function requireBearerToken(
           secretsMatch(presented, expected),
           next ? secretsMatch(presented, next) : Promise.resolve(false),
           scope === "api"
-            ? looksLikeJwt(presented)
+            ? oidc
               ? clientOfOidcToken(env, presented, requestId, beforeLookup)
               : clientOfToken(env, presented, beforeLookup)
             : Promise.resolve(null),
@@ -232,10 +239,15 @@ export async function requireBearerToken(
     return {
       client: scope === "admin" ? "admin" : DEFAULT_CLIENT,
       scope: FULL_SCOPE,
+      auth: scope === "admin" ? "admin-token" : "api-token",
     };
   }
   if (client !== null) {
-    return { client: client.name, scope: client.scope };
+    return {
+      client: client.name,
+      scope: client.scope,
+      auth: oidc ? "oidc" : "client-token",
+    };
   }
   throw new DomainError(
     "unauthorized",

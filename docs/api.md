@@ -2,9 +2,15 @@
 
 Every route stratadb serves, with its status codes, headers and limits. The [README](../README.md) has a gentler tour with examples.
 
+The data routes are also described, for tools and code generators, by an
+[OpenAPI 3.1 document](openapi.json) (the operator routes below `/admin`
+are left out of it). The [agent guide](agents.md) is for pointing an AI
+agent at stratadb.
+
 ## Conventions
 
-Every error has the shape `{ "error", "reason", "requestId" }`. Every
+Every error has the shape
+`{ "error", "reason", "requestId", "retryable", "hint" }`. Every
 response carries an `x-request-id` header.
 
 Every route except `GET /health` requires a bearer token in the
@@ -29,7 +35,8 @@ the jurisdiction its data is kept in (`"eu"`, `"us"`, `"fedramp"`, or
 with `"status": "misconfigured"` and a `reason` when the jurisdiction
 setting is invalid, or when this Worker has found that it differs from
 the one the data is in; every other route then answers 503
-`misconfigured`.
+`misconfigured`. `GET /` answers `{ "service": "stratadb" }` to any data
+token.
 
 Errors are listed, with whether to retry, under [Errors](#errors).
 
@@ -77,6 +84,18 @@ A client can be limited with a **scope**:
   transfer ids are best treated as one namespace for the deployment (see
   [Ledger](#ledger)), and this keeps one tenant from taking an id another
   will use, or learning that it was used.
+- `readOnly`: `true` for a client that may only read: `GET` and `HEAD`
+  routes, `POST /batch/get` and `POST /transactions/read`. Every other
+  request it sends, whatever its path, is refused 403 `forbidden` before
+  it is routed, so it changes nothing. `false` (the default, and what a
+  client created before the flag is) leaves its other limits as they
+  are. It narrows the rest of the scope, never widens it: a read-only
+  client that should read the ledger still needs `ledger: "read"` or
+  more. A Worker that authenticates with a Workers OIDC token is the
+  client it is bound to, read-only or not. A scope cannot be changed in
+  place: delete the client and create it again, which issues a new
+  token. Give an AI agent, or anything that only looks, a read-only
+  client: a token that leaks or is misused then writes nothing.
 
 Without a scope a client may use every key and every account, and has
 ledger `"write"`.
@@ -106,6 +125,74 @@ scope allows it:
   transfers) share one namespace, as they share every key and account:
   give each application's idempotency keys a prefix of its own (`shop:`
   say) so they never collide.
+
+### Who am I
+
+`GET /whoami` answers what the calling token may do, and reads nothing
+stored, so a program (an AI agent above all) can find out before it
+tries instead of learning from 403s:
+
+```json
+{
+  "client": "agent",
+  "auth": "client-token",
+  "scope": {
+    "keys": ["agent/"],
+    "ledger": "read",
+    "accounts": null,
+    "readOnly": true
+  },
+  "limits": {
+    "maxKeyBytes": 512,
+    "maxValueBytes": 65536,
+    "maxLargeValueBytes": 26214400,
+    "maxTtlSeconds": 315360000,
+    "maxBatchKeys": 100,
+    "maxReadKeys": 64,
+    "maxCommitReads": 64,
+    "maxCommitWrites": 16,
+    "maxListLimit": 1000,
+    "maxChangesLimit": 1000,
+    "maxIdBytes": 128,
+    "maxTransferMinor": 1000000000000,
+    "maxEntryPageSize": 200
+  },
+  "readOnly": false
+}
+```
+
+- `client`: the client's name, or `"default"` for `API_TOKEN`.
+- `auth`: `"api-token"` (`API_TOKEN` or `API_TOKEN_NEXT`),
+  `"client-token"` (`sdb_...`) or `"oidc"` (a Workers OIDC token, below).
+- `scope`: as in [Per-client tokens and scopes](#per-client-tokens-and-scopes),
+  every field filled in: `null` means every key or every account.
+  `API_TOKEN` has every key and account, ledger `"system"`, and may write.
+- `limits`: the sizes and counts requests are checked against: the
+  longest key; the largest value kept inline (and a transaction value's
+  largest), and the largest a `PUT /kv/<key>` takes; the longest
+  time-to-live; the most keys of a batch read, a transaction read, and a
+  commit's reads and writes; the largest `limit` of a listing and of a
+  change feed page; the longest account id, transfer id or
+  `Idempotency-Key`; the largest transfer, in minor units; and the
+  largest page of ledger entries.
+- `readOnly`: `true` while the deployment is in maintenance mode, when
+  every write answers 503 `read_only` (to every token).
+
+It is a data route like the others: authenticated (any data token; the
+admin token answers 401, as on every data route) and rate limited, and it
+answers no token, hash or secret. It answers `HEAD` too.
+
+**For agents.** Start with `GET /whoami`; send writes with an
+`Idempotency-Key`; on an error, act on `retryable` and `hint`
+([Errors](#errors)): retry only a `retryable` one, after `Retry-After`,
+with the same `Idempotency-Key`. Each client has its own rate limit
+budget, keyed by its name (`client:<name>`), so one busy agent does not
+use up another client's: give each agent its own client rather than
+sharing `API_TOKEN` ("default", one budget). A Worker's OIDC token
+counts against the client it is bound to. The limit itself is the same
+for every client (see [Observability and limits](#observability-and-limits)):
+the Workers Rate Limiting binding fixes it at deploy time, so no
+per-client override exists.
 
 ### Workers OIDC tokens (prototype)
 
@@ -286,8 +373,9 @@ wait.
 
 Every write is applied **at most once**. A `PUT` or `DELETE` may carry an
 `Idempotency-Key` header; repeating the request with the same key (after a
-timeout or a 503, say) returns the stored result with
-`Idempotent-Replayed: true` instead of writing again. Without the header
+timeout or a 503, say) returns the stored result instead of writing again,
+a `PUT`'s with `Idempotent-Replayed: true` (a `DELETE` answers 204 either
+way, without it). Without the header
 the Worker generates a key per request, which protects its own internal
 retries; a client that retries on its own should send one. Client keys are
 kept for 24 hours and must not start with `auto:` (reserved for generated
@@ -397,6 +485,21 @@ is therefore always zero.
 | `GET /ledger/accounts/<id>/entries` | 200, `?after=&limit=`    |
 | `POST /ledger/transfers`            | 201, or 200 on a replay  |
 
+`PUT /ledger/accounts/<id>` takes an optional body `{ "kind": "user" }`
+(the default) or `{ "kind": "system" }`, and answers the account,
+`{ "accountId", "kind", "balance", "version" }` (`GET` answers the same);
+opening an account that exists with another kind is a 409
+`account_conflict`. `.../entries` answers
+`{ "entries": [{ "version", "transferId", "counterparty", "amount", "balanceAfter" }], "nextAfter" }`:
+the account's history oldest first, `amount` signed (negative for a
+debit), `limit` 1 to 200 (default 50); send `nextAfter` back as `after`
+for the next page, until it is null. A transfer answers
+`{ "transferId", "fromAccount", "toAccount", "amount" }`.
+
+Account ids, transfer ids and every `Idempotency-Key` are 1 to 128
+characters of `A-Z a-z 0-9 _ . : @ -`, and not `.` or `..`. Amounts are
+whole numbers of minor units from 1 to 10^12.
+
 `POST /ledger/transfers` requires an `Idempotency-Key` header, which becomes
 the transfer id, and a JSON body `{ "fromAccount", "toAccount", "amount" }`.
 A client with account prefixes uses transfer ids under one of them
@@ -420,6 +523,84 @@ sent again later.
 A 503 on a transfer means its outcome is unknown to the caller. Retry with
 the same key: the transfer is completed in the background either way, and
 the retry reports what happened.
+
+### MCP
+
+`POST /mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server, so an AI agent can use stratadb directly. It speaks MCP's
+Streamable HTTP transport with JSON responses only (no SSE stream: `GET
+/mcp` answers 405), protocol version `2025-11-25` (and `2025-06-18`, when
+the client asks for it), and keeps no session: every request carries its
+token. One JSON-RPC message per request; batches are refused.
+
+Connect with the same bearer token an application would use: `API_TOKEN`,
+or better a per-client token whose [scope](#per-client-tokens-and-scopes)
+holds only what the agent needs. The admin token is refused (401), and no
+tool reaches an `/admin` route. In an MCP client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "stratadb": {
+      "type": "http",
+      "url": "https://<your-worker>/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+or, for Claude Code,
+`claude mcp add --transport http stratadb https://<your-worker>/mcp --header "Authorization: Bearer <token>"`.
+
+Each tool call is turned into a request for the route below and answered
+by it in the Worker itself, with the caller's token and scope: the same
+validation, scope checks and read-only mode (a write tool answers
+`read_only` while it is on; read tools keep working). A call counts once
+against the [rate limit](#observability-and-limits). Requests that carry
+an `Origin` other than the Worker's own are refused (403), against DNS
+rebinding.
+
+| Tool                    | Route                               | Read-only | Destructive | Idempotent |
+| ----------------------- | ----------------------------------- | --------- | ----------- | ---------- |
+| `kv_get`                | `GET /kv/<key>`                     | yes       | no          | yes        |
+| `kv_put`                | `PUT /kv/<key>`                     | no        | yes         | yes        |
+| `kv_delete`             | `DELETE /kv/<key>`                  | no        | yes         | yes        |
+| `kv_list`               | `GET /kv?prefix=`                   | yes       | no          | yes        |
+| `kv_batch_get`          | `POST /batch/get`                   | yes       | no          | yes        |
+| `kv_changes`            | `GET /kv-changes?prefix=`           | yes       | no          | yes        |
+| `transaction_read`      | `POST /transactions/read`           | yes       | no          | yes        |
+| `transaction_commit`    | `POST /transactions/commit`         | no        | yes         | no         |
+| `ledger_create_account` | `PUT /ledger/accounts/<id>`         | no        | no          | yes        |
+| `ledger_get_account`    | `GET /ledger/accounts/<id>`         | yes       | no          | yes        |
+| `ledger_list_entries`   | `GET /ledger/accounts/<id>/entries` | yes       | no          | yes        |
+| `ledger_transfer`       | `POST /ledger/transfers`            | no        | yes         | yes        |
+| `whoami`                | `GET /whoami`                       | yes       | no          | yes        |
+
+`tools/list` gives each tool's arguments as a JSON Schema (snake_case:
+`if_version`, `if_absent`, `ttl`, `idempotency_key`, `account_id`,
+`transfer_id`, ...). Arguments that do not match it answer a tool error
+`invalid_request` naming the argument, before any request is made.
+
+- **Idempotency.** `kv_put`, `kv_delete` and `transaction_commit` take an
+  optional `idempotency_key`; without one, a key is generated for the
+  call (`mcp-<uuid>`). Either way the result, and an error result, carry
+  it as `idempotencyKey`: after an unknown outcome, call again with it.
+  `ledger_transfer` requires its `transfer_id`, which is the transfer's
+  idempotency key, as on the route.
+- **Results.** A tool's result has the route's JSON answer as
+  `structuredContent` and as JSON text in `content`, with what the route
+  says in headers added: `replayed`, a read's `version`, `snapshot` and
+  `expiresAt`, an account's `created`. `kv_get` answers `found: false`
+  for a missing key, returns values up to 1 MiB (larger ones are
+  described, not returned) and binary values in base64.
+- **Errors.** An error the route answers is a tool result with `isError:
+true` and the route's [error body](#errors) as it is (`error`,
+  `reason`, `requestId`, and any other field), plus its HTTP `status` and
+  `retryAfter` in seconds when it had one. Protocol mistakes (a bad
+  message, an unknown method or tool) are JSON-RPC errors.
+- **Limits.** A request body may be up to 8 MiB plus 64 KiB, room for the
+  largest transaction commit.
 
 ### Operations
 
@@ -447,7 +628,8 @@ the retry reports what happened.
 `POST /admin/clients` takes `{ "name", "scope"? }` (a name of 1 to 32
 lowercase letters, digits and `-`, not `default` or `admin`, which name
 the deployment's own tokens; the scope as in
-[Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
+[Per-client tokens and scopes](#per-client-tokens-and-scopes), with
+`readOnly` for a client that may only read) and answers
 `{ "name", "token", "scope" }`. Its body may be up to 77,410 bytes, room
 for the largest valid scope however its strings are escaped.
 `PUT /admin/oidc` takes `{ "issuer", "audience", "keys", "subjects" }`
@@ -572,54 +754,71 @@ Things to know:
 
 ## Errors
 
-Every error answers `{ "error": "<code>", "reason": "<text>", "requestId" }`.
-Branch on `error`, never on `reason` (its wording can change). The
-TypeScript client exposes these as `StrataError.code`.
+Every error answers `{ "error": "<code>", "reason": "<text>", "requestId",
+"retryable": <bool>, "hint": "<text>" }`. Branch on `error`, never on
+`reason` or `hint` (their wording can change). The TypeScript client
+exposes these as `StrataError.code`, `.retryable` and `.hint`.
+
+`retryable` and `hint` are fixed per code (the table below), so they
+never repeat anything the request named. `retryable` is `true` only when
+sending the **same** request again (a write with the same
+`Idempotency-Key`), after `Retry-After` where there is one, can succeed;
+`false` when something must change first: the request, the token, the
+data it was based on (re-read, then send a new request) or the
+deployment's settings. `hint` is one sentence on what to do next, written
+for programs and agents. Servers before these fields send neither: treat
+a missing `retryable` by the code, as the "Retry?" column says.
 
 **Outcome known** means nothing was changed, so the request can be fixed
 or retried freely. **Outcome unknown** means a write may or may not have
 been applied: retry it with the **same** `Idempotency-Key`, never a new
 one. Reads never change anything, so for a read every error is "known".
 
-| Code                       | Status | Retry?                      | Meaning                                                     |
-| -------------------------- | ------ | --------------------------- | ----------------------------------------------------------- |
-| `invalid_request`          | 400    | no, fix the request         | malformed input; `reason` says what                         |
-| `unauthorized`             | 401    | no                          | missing or wrong token                                      |
-| `forbidden`                | 403    | no                          | the token's scope does not allow this key or ledger action  |
-| `not_found`                | 404    | no                          | no such key, route, shard or client                         |
-| `account_not_found`        | 404    | no                          | no such ledger account                                      |
-| `method_not_allowed`       | 405    | no                          | see the `Allow` header                                      |
-| `account_conflict`         | 409    | no                          | the account exists with a different kind                    |
-| `idempotency_conflict`     | 409    | no, use a new key           | the key was used before for a different request             |
-| `transaction_conflict`     | 409    | yes, after re-reading       | a key changed since it was read; nothing was written        |
-| `rebalance_in_progress`    | 409    | later                       | operator: one rebalance at a time                           |
-| `backup_incomplete`        | 409    | no                          | operator: the backup cannot reach that point                |
-| `snapshot_in_progress`     | 409    | later                       | operator: a snapshot is already running                     |
-| `restore_target_not_empty` | 409    | no                          | operator: restore only into a new shard                     |
-| `client_exists`            | 409    | no                          | operator: that client name is taken                         |
-| `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason` |
-| `snapshot_expired`         | 410    | no, read without `snapshot` | that snapshot is older than five minutes                    |
-| `cursor_expired`           | 410    | no, read again, new cursor  | the change feed's history after that cursor is gone         |
-| `precondition_failed`      | 412    | after re-reading            | `If-Match` / `If-None-Match` failed; nothing was written    |
-| `payload_too_large`        | 413    | no                          | over a size limit                                           |
-| `insufficient_funds`       | 422    | no                          | a user account would go negative; nothing moved             |
-| `balance_limit_exceeded`   | 422    | no                          | a balance would pass 4 x 10^15                              |
-| `keys_not_colocated`       | 422    | no                          | a transaction read spans slots; use one hash tag            |
-| `rate_limited`             | 429    | after `Retry-After`         | too many requests; nothing was done                         |
-| `read_only`                | 503    | after `Retry-After`         | maintenance mode; nothing was written                       |
-| `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done     |
-| `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                       |
-| `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                        |
-| `overloaded`               | 503    | same key, after Retry-After | the shard is too busy; **outcome unknown** for a write      |
-| `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)      |
-| `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied          |
-| `misconfigured`            | 503    | after the operator fixes it | the deployment's settings are invalid; nothing was done     |
-| `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more          |
+| Code                       | Status | Retry?                      | Meaning                                                     | `retryable` | `hint`                                                                                                                   |
+| -------------------------- | ------ | --------------------------- | ----------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `invalid_request`          | 400    | no, fix the request         | malformed input; `reason` says what                         | `false`     | Fix the request as the reason says, then send it again.                                                                  |
+| `unauthorized`             | 401    | no                          | missing or wrong token                                      | `false`     | Send a valid token as Authorization: Bearer; a revoked client token stays refused.                                       |
+| `forbidden`                | 403    | no                          | the token's scope does not allow this key or ledger action  | `false`     | This token's scope does not allow this; GET /whoami lists what it may use.                                               |
+| `not_found`                | 404    | no                          | no such key, route, shard or client                         | `false`     | Nothing exists there; check the route, or create the resource first.                                                     |
+| `account_not_found`        | 404    | no                          | no such ledger account                                      | `false`     | Open the account first (PUT on the account), then send this again.                                                       |
+| `method_not_allowed`       | 405    | no                          | see the `Allow` header                                      | `false`     | Use one of the methods the Allow header lists.                                                                           |
+| `account_conflict`         | 409    | no                          | the account exists with a different kind                    | `false`     | The account exists with another kind; use it as it is or choose another id.                                              |
+| `idempotency_conflict`     | 409    | no, use a new key           | the key was used before for a different request             | `false`     | That Idempotency-Key was used for a different request; send this one under a new key.                                    |
+| `transaction_conflict`     | 409    | yes, after re-reading       | a key changed since it was read; nothing was written        | `false`     | Nothing was written: re-read the keys, then commit with their current versions under a new Idempotency-Key.              |
+| `rebalance_in_progress`    | 409    | later                       | operator: one rebalance at a time                           | `true`      | One rebalance runs at a time: retry once the running one has finished.                                                   |
+| `backup_incomplete`        | 409    | no                          | operator: the backup cannot reach that point                | `false`     | The backup cannot reach that point; choose an earlier one.                                                               |
+| `snapshot_in_progress`     | 409    | later                       | operator: a snapshot is already running                     | `true`      | A snapshot is already running: retry once it has finished.                                                               |
+| `restore_target_not_empty` | 409    | no                          | operator: restore only into a new shard                     | `false`     | Restore only into a new, empty shard.                                                                                    |
+| `client_exists`            | 409    | no                          | operator: that client name is taken                         | `false`     | That client name is taken: delete the client first or choose another name.                                               |
+| `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason` | `false`     | The copy cannot be put into service as it is; the reason says why.                                                       |
+| `snapshot_expired`         | 410    | no, read without `snapshot` | that snapshot is older than five minutes                    | `false`     | Read again without the snapshot, which is older than old versions are kept.                                              |
+| `cursor_expired`           | 410    | no, read again, new cursor  | the change feed's history after that cursor is gone         | `false`     | The history after that cursor is gone: read the keys again, then follow changes from a new cursor.                       |
+| `precondition_failed`      | 412    | after re-reading            | `If-Match` / `If-None-Match` failed; nothing was written    | `false`     | Nothing was written: re-read the key, then write again with its current ETag.                                            |
+| `payload_too_large`        | 413    | no                          | over a size limit                                           | `false`     | Send less: GET /whoami lists the size limits.                                                                            |
+| `insufficient_funds`       | 422    | no                          | a user account would go negative; nothing moved             | `false`     | Nothing moved: credit the account first or transfer a smaller amount, under a new transfer id.                           |
+| `balance_limit_exceeded`   | 422    | no                          | a balance would pass 4 x 10^15                              | `false`     | Nothing moved: transfer a smaller amount, under a new transfer id.                                                       |
+| `keys_not_colocated`       | 422    | no                          | a transaction read spans slots; use one hash tag            | `false`     | Read only keys of one slot together: give them the same {hash tag}.                                                      |
+| `rate_limited`             | 429    | after `Retry-After`         | too many requests; nothing was done                         | `true`      | Slow down: retry after the Retry-After header's seconds, a write with the same Idempotency-Key.                          |
+| `read_only`                | 503    | after `Retry-After`         | maintenance mode; nothing was written                       | `true`      | The deployment is in maintenance mode and nothing was written: retry the write later; reads still work.                  |
+| `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done     | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                          |
+| `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                       | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                          |
+| `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                        | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                          |
+| `overloaded`               | 503    | same key, after Retry-After | the shard is too busy; **outcome unknown** for a write      | `true`      | The service is busy and the outcome is unknown: retry after Retry-After with the same Idempotency-Key.                   |
+| `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)      | `true`      | The outcome is unknown until the first attempt finishes: retry after Retry-After with the same Idempotency-Key.          |
+| `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied          | `true`      | The outcome is unknown: retry after Retry-After with the same Idempotency-Key.                                           |
+| `misconfigured`            | 503    | after the operator fixes it | the deployment's settings are invalid; nothing was done     | `false`     | The deployment's settings are invalid and nothing was done; an operator must fix them.                                   |
+| `transaction_not_prepared` | 500    | same key, then report it    | internal: a commit's part was not prepared                  | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats. |
+| `transfer_not_prepared`    | 500    | same key, then report it    | internal: a transfer's leg was not prepared                 | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats. |
+| `slot_state_conflict`      | 500    | no                          | internal: a slot was not in the state a step needed         | `false`     | The slot is not in the state this step needs; read the shard map, and report the requestId if a data request sees this.  |
+| `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more          | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats. |
 
 The Worker already retries internal hiccups (a moved slot, a restarted
 shard) before answering, so a 503 reaching you means they persisted. The
 codes `transaction_not_prepared`, `transfer_not_prepared` and
 `slot_state_conflict` are internal and answer 500 if ever seen.
+
+A read-only client's write, and a write outside a token's scope, is a 403
+`forbidden`; `GET /whoami` says which applies.
 
 Treat a write's outcome as unknown after any 5xx except `read_only`,
 `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`: that includes the

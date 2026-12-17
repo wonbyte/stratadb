@@ -11,7 +11,8 @@
 % token (`clientOfOidcToken`) is looked up only for `scope === "api"`; no
 % other module reads a token secret. The data
 % route modules (src/routes/kv.ts, routes/batch.ts,
-% routes/transactions.ts, routes/ledger.ts) reach no operator action: not
+% routes/transactions.ts, routes/ledger.ts, and routes/data.ts and
+% routes/mcp.ts, which route to them) reach no operator action: not
 % the admin route modules, not the restore, audit, client, configuration
 % and OIDC settings functions, and not the Directory's or a shard's operator
 % methods. CONTRIBUTING.md, "Security rules".
@@ -107,7 +108,7 @@ found(File, Line, Name) :-
 % What a data route module must not reach.
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger)\.ts$").
+  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|data|mcp)\.ts$").
 operator_function(T) :-
   ref(_, T, _, _, _),
   matchesRegex(T, "^src/(routes/admin|routes/backup|operator/cluster-restore|operator/restore-keys|operator/audit|shard/promotion)\.ts#").

@@ -3,7 +3,7 @@
  * single place where errors become HTTP responses, and bounded body readers.
  */
 
-import type { ClientScope } from "./clients";
+import type { ClientScope, CredentialKind } from "./clients";
 import { DomainError, type ErrorCode } from "../core/errors";
 import { errorFields, log } from "../core/log";
 import { OverloadedError, RetriesExhaustedError } from "../core/retry";
@@ -23,6 +23,11 @@ export interface RequestContext {
    * authentication and for /health.
    */
   client: string;
+  /**
+   * Which kind of credential it authenticated with (clients.ts); null
+   * before authentication and for /health.
+   */
+  auth: CredentialKind | null;
   /** What the token may touch (clients.ts); nothing before authentication. */
   scope: ClientScope;
 }
@@ -95,6 +100,170 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   internal: 500,
 };
 
+/** What every error body says an agent should do next (`ERROR_GUIDANCE`). */
+export interface ErrorGuidance {
+  /**
+   * True only when sending the same request again, unchanged (a write
+   * with the same `Idempotency-Key`), after `Retry-After`, can succeed.
+   * False when something must change first: the request, the token, the
+   * data it was based on, or the deployment's settings.
+   */
+  readonly retryable: boolean;
+  /**
+   * One sentence on what to do next. The same for every error of a code,
+   * so it never holds what a request named (a key, a path, a token).
+   */
+  readonly hint: string;
+}
+
+/**
+ * `retryable` and `hint` for each code, next to its status: typed with
+ * `satisfies` over every code, so a new code cannot compile without them.
+ * docs/api.md, "Errors", lists them (the tests compare the two).
+ */
+export const ERROR_GUIDANCE = {
+  invalid_request: {
+    retryable: false,
+    hint: "Fix the request as the reason says, then send it again.",
+  },
+  unauthorized: {
+    retryable: false,
+    hint: "Send a valid token as Authorization: Bearer; a revoked client token stays refused.",
+  },
+  forbidden: {
+    retryable: false,
+    hint: "This token's scope does not allow this; GET /whoami lists what it may use.",
+  },
+  not_found: {
+    retryable: false,
+    hint: "Nothing exists there; check the route, or create the resource first.",
+  },
+  method_not_allowed: {
+    retryable: false,
+    hint: "Use one of the methods the Allow header lists.",
+  },
+  payload_too_large: {
+    retryable: false,
+    hint: "Send less: GET /whoami lists the size limits.",
+  },
+  account_not_found: {
+    retryable: false,
+    hint: "Open the account first (PUT on the account), then send this again.",
+  },
+  account_conflict: {
+    retryable: false,
+    hint: "The account exists with another kind; use it as it is or choose another id.",
+  },
+  insufficient_funds: {
+    retryable: false,
+    hint: "Nothing moved: credit the account first or transfer a smaller amount, under a new transfer id.",
+  },
+  balance_limit_exceeded: {
+    retryable: false,
+    hint: "Nothing moved: transfer a smaller amount, under a new transfer id.",
+  },
+  idempotency_conflict: {
+    retryable: false,
+    hint: "That Idempotency-Key was used for a different request; send this one under a new key.",
+  },
+  precondition_failed: {
+    retryable: false,
+    hint: "Nothing was written: re-read the key, then write again with its current ETag.",
+  },
+  transaction_conflict: {
+    retryable: false,
+    hint: "Nothing was written: re-read the keys, then commit with their current versions under a new Idempotency-Key.",
+  },
+  key_locked: {
+    retryable: true,
+    hint: "Nothing was done: retry after the Retry-After header's seconds.",
+  },
+  transaction_not_prepared: {
+    retryable: true,
+    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+  },
+  keys_not_colocated: {
+    retryable: false,
+    hint: "Read only keys of one slot together: give them the same {hash tag}.",
+  },
+  snapshot_expired: {
+    retryable: false,
+    hint: "Read again without the snapshot, which is older than old versions are kept.",
+  },
+  cursor_expired: {
+    retryable: false,
+    hint: "The history after that cursor is gone: read the keys again, then follow changes from a new cursor.",
+  },
+  transfer_in_progress: {
+    retryable: true,
+    hint: "The outcome is unknown until the first attempt finishes: retry after Retry-After with the same Idempotency-Key.",
+  },
+  transfer_not_prepared: {
+    retryable: true,
+    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+  },
+  rebalance_in_progress: {
+    retryable: true,
+    hint: "One rebalance runs at a time: retry once the running one has finished.",
+  },
+  stale_map: {
+    retryable: true,
+    hint: "Nothing was done: retry after the Retry-After header's seconds.",
+  },
+  slot_migrating: {
+    retryable: true,
+    hint: "Nothing was done: retry after the Retry-After header's seconds.",
+  },
+  slot_state_conflict: {
+    retryable: false,
+    hint: "The slot is not in the state this step needs; read the shard map, and report the requestId if a data request sees this.",
+  },
+  rate_limited: {
+    retryable: true,
+    hint: "Slow down: retry after the Retry-After header's seconds, a write with the same Idempotency-Key.",
+  },
+  read_only: {
+    retryable: true,
+    hint: "The deployment is in maintenance mode and nothing was written: retry the write later; reads still work.",
+  },
+  backup_incomplete: {
+    retryable: false,
+    hint: "The backup cannot reach that point; choose an earlier one.",
+  },
+  snapshot_in_progress: {
+    retryable: true,
+    hint: "A snapshot is already running: retry once it has finished.",
+  },
+  restore_target_not_empty: {
+    retryable: false,
+    hint: "Restore only into a new, empty shard.",
+  },
+  client_exists: {
+    retryable: false,
+    hint: "That client name is taken: delete the client first or choose another name.",
+  },
+  promotion_refused: {
+    retryable: false,
+    hint: "The copy cannot be put into service as it is; the reason says why.",
+  },
+  overloaded: {
+    retryable: true,
+    hint: "The service is busy and the outcome is unknown: retry after Retry-After with the same Idempotency-Key.",
+  },
+  unavailable: {
+    retryable: true,
+    hint: "The outcome is unknown: retry after Retry-After with the same Idempotency-Key.",
+  },
+  misconfigured: {
+    retryable: false,
+    hint: "The deployment's settings are invalid and nothing was done; an operator must fix them.",
+  },
+  internal: {
+    retryable: true,
+    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+  },
+} as const satisfies Readonly<Record<ErrorCode, ErrorGuidance>>;
+
 /**
  * A new request id. Always generated here, never taken from the client:
  * an id that a client chooses could collide with, or impersonate, another
@@ -134,7 +303,8 @@ export function jsonResponse(
 
 /**
  * Builds the one error shape every client sees:
- * `{ error, reason, requestId }`. Never includes a stack trace.
+ * `{ error, reason, requestId, retryable, hint }` (the last two from
+ * `ERROR_GUIDANCE`, fixed per code). Never includes a stack trace.
  */
 export function errorResponse(
   code: ErrorCode,
@@ -142,9 +312,16 @@ export function errorResponse(
   requestId: string,
   headers: Record<string, string> = {},
 ): Response {
+  const guidance: ErrorGuidance = ERROR_GUIDANCE[code];
   return jsonResponse(
     STATUS_BY_CODE[code],
-    { error: code, reason, requestId },
+    {
+      error: code,
+      reason,
+      requestId,
+      retryable: guidance.retryable,
+      hint: guidance.hint,
+    },
     headers,
   );
 }

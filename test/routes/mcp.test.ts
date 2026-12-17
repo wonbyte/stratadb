@@ -1,0 +1,727 @@
+import { env } from "cloudflare:workers";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import packageText from "../../package.json?raw";
+import { DEFAULT_CONFIG, type RuntimeConfig } from "../../src/core/config";
+import { FULL_SCOPE } from "../../src/worker/clients";
+import type { RequestContext } from "../../src/worker/http";
+import {
+  answerMcp,
+  MCP_PROTOCOL_VERSIONS,
+  MCP_SERVER_VERSION,
+  type InnerRoute,
+} from "../../src/routes/mcp";
+import { call, callAnonymous, callJson, unique } from "../support/helpers";
+
+/**
+ * The MCP endpoint (src/routes/mcp.ts): the protocol, every tool against
+ * the real Worker, and that a tool call goes through the data routes'
+ * own scope checks, read-only gate and validation, and nowhere else.
+ */
+
+const ORIGIN = "https://stratadb.test";
+
+interface RpcBody {
+  jsonrpc: string;
+  id: string | number | null;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string };
+}
+
+interface ToolResult {
+  content: { type: string; text: string }[];
+  structuredContent: Record<string, unknown>;
+  isError?: boolean;
+}
+
+let nextId = 0;
+
+function post(
+  body: unknown,
+  token: string | null = env.API_TOKEN,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  return callAnonymous("/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+      ...headers,
+    },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+async function rpc(
+  method: string,
+  params?: unknown,
+  token: string = env.API_TOKEN,
+): Promise<RpcBody> {
+  nextId += 1;
+  const response = await post(
+    { jsonrpc: "2.0", id: nextId, method, params },
+    token,
+  );
+  expect(response.headers.get("content-type")).toContain("application/json");
+  return response.json<RpcBody>();
+}
+
+async function tool(
+  name: string,
+  args: Record<string, unknown>,
+  token: string = env.API_TOKEN,
+): Promise<ToolResult> {
+  const body = await rpc("tools/call", { name, arguments: args }, token);
+  expect(body.error, JSON.stringify(body.error)).toBeUndefined();
+  const result = body.result as unknown as ToolResult;
+  // The text is the structured content, for clients that show only text.
+  expect(JSON.parse(result.content[0]?.text ?? "null")).toEqual(
+    result.structuredContent,
+  );
+  return result;
+}
+
+async function ok(
+  name: string,
+  args: Record<string, unknown>,
+  token?: string,
+): Promise<Record<string, unknown>> {
+  const result = await tool(name, args, token);
+  expect(result.isError, JSON.stringify(result.structuredContent)).not.toBe(
+    true,
+  );
+  return result.structuredContent;
+}
+
+async function failed(
+  name: string,
+  args: Record<string, unknown>,
+  token?: string,
+): Promise<Record<string, unknown>> {
+  const result = await tool(name, args, token);
+  expect(result.isError, JSON.stringify(result.structuredContent)).toBe(true);
+  return result.structuredContent;
+}
+
+async function setConfig(config: Partial<RuntimeConfig>): Promise<void> {
+  const response = await callJson("PUT", "/admin/config", {
+    ...DEFAULT_CONFIG,
+    ...config,
+  });
+  expect(response.status).toBe(200);
+  await response.body?.cancel();
+}
+
+async function scopedToken(scope: unknown): Promise<string> {
+  const name = unique("mcp").toLowerCase().slice(0, 32);
+  const response = await callJson("POST", "/admin/clients", { name, scope });
+  expect(response.status, await response.clone().text()).toBe(201);
+  return (await response.json<{ token: string }>()).token;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("MCP protocol", () => {
+  it("initializes, echoing a supported version and offering its own otherwise", async () => {
+    const older = await rpc("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    });
+    expect(older.result).toMatchObject({
+      protocolVersion: "2025-06-18",
+      capabilities: { tools: {} },
+      serverInfo: { name: "stratadb", version: MCP_SERVER_VERSION },
+    });
+    expect(older.result?.["instructions"]).toContain("whoami");
+    expect(older.result?.["instructions"]).toContain("idempotency_key");
+
+    const unknown = await rpc("initialize", { protocolVersion: "1999-01-01" });
+    expect(unknown.result?.["protocolVersion"]).toBe(MCP_PROTOCOL_VERSIONS[0]);
+    expect(MCP_PROTOCOL_VERSIONS[0]).toBe("2025-11-25");
+  });
+
+  it("names the package's version", () => {
+    expect(MCP_SERVER_VERSION).toBe(
+      (JSON.parse(packageText) as { version: string }).version,
+    );
+  });
+
+  it("accepts notifications and responses with 202 and no body", async () => {
+    for (const message of [
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", method: "notifications/cancelled", params: {} },
+      { jsonrpc: "2.0", id: 7, result: {} },
+    ]) {
+      const response = await post(message);
+      expect(response.status).toBe(202);
+      expect(await response.text()).toBe("");
+    }
+  });
+
+  it("answers ping and lists the tools", async () => {
+    expect((await rpc("ping")).result).toEqual({});
+    const listed = (await rpc("tools/list")).result as {
+      tools: {
+        name: string;
+        description: string;
+        inputSchema: { type: string };
+        annotations: Record<string, boolean>;
+      }[];
+    };
+    const names = listed.tools.map((entry) => entry.name);
+    expect(names).toEqual([
+      "kv_get",
+      "kv_put",
+      "kv_delete",
+      "kv_list",
+      "kv_batch_get",
+      "kv_changes",
+      "transaction_read",
+      "transaction_commit",
+      "ledger_create_account",
+      "ledger_get_account",
+      "ledger_list_entries",
+      "ledger_transfer",
+      "whoami",
+    ]);
+    const reads = new Set([
+      "kv_get",
+      "kv_list",
+      "kv_batch_get",
+      "kv_changes",
+      "transaction_read",
+      "ledger_get_account",
+      "ledger_list_entries",
+      "whoami",
+    ]);
+    for (const entry of listed.tools) {
+      expect(entry.inputSchema.type).toBe("object");
+      expect(entry.description.length).toBeGreaterThan(40);
+      expect(entry.annotations["readOnlyHint"], entry.name).toBe(
+        reads.has(entry.name),
+      );
+      expect(entry.annotations["openWorldHint"]).toBe(false);
+    }
+    const byName = new Map(listed.tools.map((entry) => [entry.name, entry]));
+    expect(byName.get("kv_delete")?.annotations["destructiveHint"]).toBe(true);
+    expect(byName.get("ledger_transfer")?.annotations["destructiveHint"]).toBe(
+      true,
+    );
+    expect(
+      byName.get("ledger_create_account")?.annotations["destructiveHint"],
+    ).toBe(false);
+    expect(
+      byName.get("transaction_commit")?.annotations["idempotentHint"],
+    ).toBe(false);
+  });
+
+  it("answers protocol errors with JSON-RPC errors", async () => {
+    expect((await rpc("resources/list")).error?.code).toBe(-32601);
+    expect((await rpc("tools/call", { arguments: {} })).error?.code).toBe(
+      -32602,
+    );
+    expect(
+      (await rpc("tools/call", { name: "no_such_tool", arguments: {} })).error
+        ?.code,
+    ).toBe(-32602);
+    expect(
+      (await rpc("tools/call", { name: "kv_get", arguments: [] })).error?.code,
+    ).toBe(-32602);
+    expect((await rpc("tools/call", [1])).error?.code).toBe(-32602);
+    expect((await rpc("initialize", {})).error?.code).toBe(-32602);
+
+    const malformed = await post("{not json");
+    expect(malformed.status).toBe(400);
+    expect((await malformed.json<RpcBody>()).error?.code).toBe(-32700);
+
+    const batch = await post([{ jsonrpc: "2.0", id: 1, method: "ping" }]);
+    expect(batch.status).toBe(400);
+    expect((await batch.json<RpcBody>()).error?.code).toBe(-32600);
+
+    const notRpc = await post({ id: 1, method: "ping" });
+    expect(notRpc.status).toBe(400);
+    expect((await notRpc.json<RpcBody>()).error?.code).toBe(-32600);
+  });
+
+  it("checks the MCP-Protocol-Version header", async () => {
+    const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
+    const supported = await post(ping, env.API_TOKEN, {
+      "mcp-protocol-version": "2025-11-25",
+    });
+    expect((await supported.json<RpcBody>()).result).toEqual({});
+    const unsupported = await post(ping, env.API_TOKEN, {
+      "mcp-protocol-version": "2024-01-01",
+    });
+    expect(unsupported.status).toBe(400);
+    expect((await unsupported.json<RpcBody>()).error?.code).toBe(-32600);
+  });
+
+  it("serves no SSE stream: GET answers 405", async () => {
+    const response = await call("/mcp");
+    expect(response.status).toBe(405);
+    expect(response.headers.get("allow")).toBe("POST");
+    await response.body?.cancel();
+  });
+
+  it("refuses another origin's browser request", async () => {
+    const response = await post(
+      { jsonrpc: "2.0", id: 1, method: "ping" },
+      env.API_TOKEN,
+      { origin: "https://evil.example" },
+    );
+    expect(response.status).toBe(403);
+    await response.body?.cancel();
+  });
+
+  it("bounds the request body", async () => {
+    const response = await post("x".repeat(9 * 1024 * 1024));
+    expect(response.status).toBe(413);
+    await response.body?.cancel();
+  });
+});
+
+describe("MCP authentication", () => {
+  it("needs a data token: none, a wrong one and the admin token answer 401", async () => {
+    for (const token of [null, "wrong", env.ADMIN_TOKEN]) {
+      const response = await post(
+        { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        token,
+      );
+      expect(response.status).toBe(401);
+      await response.body?.cancel();
+    }
+  });
+
+  it("keeps a scoped client inside its key prefixes", async () => {
+    const tag = unique("mine");
+    const token = await scopedToken({ keys: [`{${tag}}:`], ledger: "none" });
+    const mine = `{${tag}}:a`;
+    const theirs = `{${unique("theirs")}}:a`;
+    await ok("kv_put", { key: theirs, value: "secret" });
+
+    expect(await ok("kv_put", { key: mine, value: "1" }, token)).toMatchObject({
+      outcome: "created",
+    });
+    expect(await ok("kv_get", { key: mine }, token)).toMatchObject({
+      value: "1",
+    });
+    for (const [name, args] of [
+      ["kv_get", { key: theirs }],
+      ["kv_put", { key: theirs, value: "x" }],
+      ["kv_delete", { key: theirs }],
+      ["kv_list", { prefix: theirs }],
+      ["kv_changes", { prefix: theirs }],
+      ["kv_batch_get", { keys: [mine, theirs] }],
+      ["transaction_read", { keys: [theirs] }],
+      ["transaction_commit", { writes: [{ key: theirs, value: "x" }] }],
+      ["ledger_get_account", { account_id: unique("acct") }],
+    ] as const) {
+      const error = await failed(name, args, token);
+      expect(error, name).toMatchObject({ error: "forbidden", status: 403 });
+      expect(typeof error["requestId"]).toBe("string");
+    }
+    expect(await ok("kv_get", { key: theirs })).toMatchObject({
+      value: "secret",
+    });
+  });
+});
+
+describe("MCP tools", () => {
+  it("puts, gets, lists, batch-reads, follows and deletes keys", async () => {
+    const tag = unique("t");
+    // Slashes, spaces and URL characters are percent-encoded into the path.
+    const key = `{${tag}}:a/b c%?#`;
+    const other = `{${tag}}:z`;
+
+    const missing = await ok("kv_get", { key });
+    expect(missing).toMatchObject({ found: false, value: null, version: null });
+
+    const feed = await ok("kv_changes", { prefix: `{${tag}}:` });
+    expect(feed["changes"]).toEqual([]);
+
+    const put = await ok("kv_put", { key, value: "héllo", ttl: 3600 });
+    expect(put).toMatchObject({ key, outcome: "created", replayed: false });
+    expect(typeof put["idempotencyKey"]).toBe("string");
+    const version = put["version"] as number;
+
+    const got = await ok("kv_get", { key });
+    expect(got).toMatchObject({ key, found: true, value: "héllo", version });
+    expect(got["expiresAt"]).toBeGreaterThan(Date.now());
+
+    await ok("kv_put", { key: other, value: "2", if_absent: true });
+    const listed = await ok("kv_list", { prefix: `{${tag}}:`, limit: 1 });
+    expect(listed["items"]).toEqual([
+      expect.objectContaining({ key, value: "héllo" }),
+    ]);
+    expect(listed["next"]).not.toBeNull();
+    const rest = await ok("kv_list", {
+      prefix: `{${tag}}:`,
+      after: listed["next"],
+      snapshot: listed["snapshot"],
+      values: false,
+    });
+    expect(rest["items"]).toEqual([expect.objectContaining({ key: other })]);
+
+    const batch = await ok("kv_batch_get", { keys: [other, `{${tag}}:none`] });
+    expect(batch["items"]).toEqual([
+      expect.objectContaining({ key: other, value: "2" }),
+      { key: `{${tag}}:none`, value: null, version: null },
+    ]);
+
+    const changes = await ok("kv_changes", {
+      prefix: `{${tag}}:`,
+      cursor: feed["cursor"],
+      wait: 0,
+    });
+    expect(
+      (changes["changes"] as { key: string }[]).map((change) => change.key),
+    ).toEqual([key, other]);
+
+    const deleted = await ok("kv_delete", { key, if_version: version });
+    expect(deleted).toMatchObject({ key, deleted: true });
+    expect(await ok("kv_get", { key })).toMatchObject({ found: false });
+  });
+
+  it("passes a write's conditions on and returns the route's error", async () => {
+    const key = `{${unique("c")}}:k`;
+    await ok("kv_put", { key, value: "1", if_absent: true });
+    const again = await failed("kv_put", { key, value: "2", if_absent: true });
+    expect(again).toMatchObject({ error: "precondition_failed", status: 412 });
+    expect(typeof again["reason"]).toBe("string");
+    expect(typeof again["requestId"]).toBe("string");
+    expect(typeof again["idempotencyKey"]).toBe("string");
+    const stale = await failed("kv_put", { key, value: "2", if_version: 999 });
+    expect(stale["error"]).toBe("precondition_failed");
+    expect(await ok("kv_get", { key })).toMatchObject({ value: "1" });
+  });
+
+  it("round-trips an idempotency key: a retry replays the first write", async () => {
+    const key = `{${unique("i")}}:k`;
+    const first = await ok("kv_put", { key, value: "v" });
+    const idempotencyKey = first["idempotencyKey"] as string;
+    expect(idempotencyKey).toMatch(/^mcp-/);
+    const retry = await ok("kv_put", {
+      key,
+      value: "v",
+      idempotency_key: idempotencyKey,
+    });
+    expect(retry).toMatchObject({
+      replayed: true,
+      version: first["version"],
+      idempotencyKey,
+    });
+    const reused = await failed("kv_put", {
+      key,
+      value: "other",
+      idempotency_key: idempotencyKey,
+    });
+    expect(reused["error"]).toBe("idempotency_conflict");
+    const reserved = await failed("kv_put", {
+      key,
+      value: "v",
+      idempotency_key: "auto:mine",
+    });
+    expect(reserved["error"]).toBe("invalid_request");
+  });
+
+  it("reads and commits transactions", async () => {
+    const tag = unique("x");
+    const a = `{${tag}}:a`;
+    const b = `{${tag}}:b`;
+    const read = await ok("transaction_read", { keys: [a, b] });
+    expect(read["items"]).toEqual([
+      expect.objectContaining({ key: a, version: null }),
+      expect.objectContaining({ key: b, version: null }),
+    ]);
+    const commit = await ok("transaction_commit", {
+      reads: [
+        { key: a, version: null },
+        { key: b, version: null },
+      ],
+      writes: [
+        { key: a, value: "1" },
+        { key: b, value: "2", ttl: 60 },
+      ],
+    });
+    expect(commit).toMatchObject({ replayed: false });
+    const replay = await ok("transaction_commit", {
+      reads: [
+        { key: a, version: null },
+        { key: b, version: null },
+      ],
+      writes: [
+        { key: a, value: "1" },
+        { key: b, value: "2", ttl: 60 },
+      ],
+      idempotency_key: commit["idempotencyKey"],
+    });
+    expect(replay).toMatchObject({ replayed: true });
+    const conflict = await failed("transaction_commit", {
+      reads: [{ key: a, version: null }],
+      writes: [{ key: a, delete: true }],
+    });
+    expect(conflict).toMatchObject({
+      error: "transaction_conflict",
+      status: 409,
+    });
+  });
+
+  it("opens accounts, transfers once per id and lists entries", async () => {
+    const mint = unique("mint");
+    const alice = unique("alice");
+    expect(
+      await ok("ledger_create_account", { account_id: mint, kind: "system" }),
+    ).toMatchObject({ accountId: mint, kind: "system", created: true });
+    expect(
+      await ok("ledger_create_account", { account_id: alice }),
+    ).toMatchObject({ accountId: alice, kind: "user", created: true });
+    expect(
+      await ok("ledger_create_account", { account_id: alice }),
+    ).toMatchObject({ created: false });
+
+    const transferId = unique("t");
+    const args = {
+      transfer_id: transferId,
+      from_account: mint,
+      to_account: alice,
+      amount: 250,
+    };
+    expect(await ok("ledger_transfer", args)).toMatchObject({
+      replayed: false,
+      idempotencyKey: transferId,
+    });
+    expect(await ok("ledger_transfer", args)).toMatchObject({ replayed: true });
+    expect(await ok("ledger_get_account", { account_id: alice })).toMatchObject(
+      { balance: 250 },
+    );
+    const entries = await ok("ledger_list_entries", {
+      account_id: alice,
+      limit: 10,
+    });
+    expect(JSON.stringify(entries)).toContain(transferId);
+
+    const broke = await failed("ledger_transfer", {
+      ...args,
+      transfer_id: unique("t"),
+      from_account: alice,
+      to_account: mint,
+      amount: 1_000,
+    });
+    expect(broke).toMatchObject({ error: "insufficient_funds", status: 422 });
+  });
+
+  it("checks arguments against the schema before any request", async () => {
+    const bad = await failed("kv_put", { key: "k", value: 5 });
+    expect(bad).toMatchObject({ error: "invalid_request" });
+    expect(bad["reason"]).toBe("arguments.value must be string");
+    const extra = await failed("kv_get", { key: "k", sneaky: "x-header" });
+    expect(extra["reason"]).toContain("unknown argument");
+    expect(extra["reason"]).not.toContain("x-header");
+    const missing = await failed("ledger_transfer", { transfer_id: "t" });
+    expect(missing["reason"]).toContain("is required");
+    const dots = await failed("kv_get", { key: ".." });
+    expect(dots["error"]).toBe("invalid_request");
+    const route = await failed("ledger_get_account", { account_id: "a b" });
+    expect(route["error"]).toBe("invalid_request");
+  });
+
+  it("makes no outbound request", async () => {
+    const spy = vi.spyOn(globalThis, "fetch");
+    const key = `{${unique("o")}}:k`;
+    await ok("kv_put", { key, value: "v" });
+    await ok("kv_get", { key });
+    await ok("kv_list", { prefix: key });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("describes the token with whoami, through GET /whoami", async () => {
+    const direct = await call("/whoami");
+    expect(direct.status).toBe(200);
+    expect(await ok("whoami", {})).toEqual(await direct.json());
+  });
+});
+
+describe("MCP read-only client", () => {
+  it("refuses a read-only client's write tools and answers its reads", async () => {
+    const tag = unique("ro");
+    const key = `{${tag}}:k`;
+    await ok("kv_put", { key, value: "v" });
+    const token = await scopedToken({
+      keys: [`{${tag}}:`],
+      ledger: "none",
+      readOnly: true,
+    });
+    for (const [name, args] of [
+      ["kv_put", { key, value: "w" }],
+      ["kv_delete", { key }],
+      ["transaction_commit", { writes: [{ key, value: "w" }] }],
+    ] as const) {
+      const error = await failed(name, args, token);
+      expect(error, name).toMatchObject({
+        error: "forbidden",
+        status: 403,
+        retryable: false,
+      });
+      expect(typeof error["hint"], name).toBe("string");
+    }
+    expect(await ok("kv_get", { key }, token)).toMatchObject({ value: "v" });
+    expect(await ok("transaction_read", { keys: [key] }, token)).toBeDefined();
+    expect(await ok("kv_batch_get", { keys: [key] }, token)).toBeDefined();
+    expect(await ok("whoami", {}, token)).toMatchObject({
+      auth: "client-token",
+      scope: { readOnly: true },
+    });
+    expect(await ok("kv_get", { key })).toMatchObject({ value: "v" });
+  });
+});
+
+describe("MCP read-only mode", () => {
+  it("refuses write tools and answers read tools", async () => {
+    const key = `{${unique("r")}}:k`;
+    await ok("kv_put", { key, value: "v" });
+    await setConfig({ readOnly: true });
+    try {
+      expect((await rpc("tools/list")).result).toBeDefined();
+      for (const [name, args] of [
+        ["kv_put", { key, value: "w" }],
+        ["kv_delete", { key }],
+        ["transaction_commit", { writes: [{ key, value: "w" }] }],
+        ["ledger_create_account", { account_id: unique("a") }],
+        [
+          "ledger_transfer",
+          {
+            transfer_id: unique("t"),
+            from_account: "a",
+            to_account: "b",
+            amount: 1,
+          },
+        ],
+      ] as const) {
+        expect(await failed(name, args), name).toMatchObject({
+          error: "read_only",
+          status: 503,
+          retryAfter: 1,
+        });
+      }
+      expect(await ok("kv_get", { key })).toMatchObject({ value: "v" });
+      expect(await ok("transaction_read", { keys: [key] })).toBeDefined();
+      expect(await ok("kv_batch_get", { keys: [key] })).toBeDefined();
+    } finally {
+      await setConfig({ readOnly: false });
+    }
+  });
+});
+
+describe("MCP tool requests (injected route)", () => {
+  function context(request: Request): RequestContext {
+    return {
+      request,
+      env,
+      url: new URL(request.url),
+      requestId: "mcp-test",
+      waitUntil: () => undefined,
+      client: "default",
+      auth: "api-token",
+      scope: FULL_SCOPE,
+    };
+  }
+
+  async function callWith(
+    inner: InnerRoute,
+    name: string,
+    args: Record<string, unknown>,
+    headers: Record<string, string> = {},
+  ): Promise<ToolResult> {
+    const request = new Request(`${ORIGIN}/mcp`, {
+      method: "POST",
+      headers: { authorization: "Bearer caller-token", ...headers },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    });
+    const response = await answerMcp(context(request), inner);
+    return (await response.json<RpcBody>()).result as unknown as ToolResult;
+  }
+
+  it("calls GET /whoami for whoami, and returns its answer", async () => {
+    const seen: { method: string; path: string }[] = [];
+    const result = await callWith(
+      async (ctx) => {
+        seen.push({ method: ctx.request.method, path: ctx.url.pathname });
+        return Response.json({ client: ctx.client, scope: ctx.scope });
+      },
+      "whoami",
+      {},
+    );
+    expect(seen).toEqual([{ method: "GET", path: "/whoami" }]);
+    expect(result.structuredContent).toEqual({
+      client: "default",
+      scope: FULL_SCOPE,
+    });
+  });
+
+  it("copies none of the caller's headers but its token", async () => {
+    let names: string[] = [];
+    let path = "";
+    await callWith(
+      async (ctx) => {
+        names = [...ctx.request.headers.keys()].sort();
+        path = ctx.url.pathname + ctx.url.search;
+        return Response.json({ key: "k", outcome: "created", version: 1 });
+      },
+      "kv_put",
+      { key: "{a}:b/c", value: "v", ttl: 5 },
+      {
+        "cf-connecting-ip": "192.0.2.1",
+        cookie: "session=1",
+        "if-match": '"3"',
+        "idempotency-key": "smuggled",
+        "x-stratadb-ttl": "1",
+        "x-stratadb-min-snapshot": "9",
+        "cache-control": "max-stale=60",
+      },
+    );
+    expect(path).toBe("/kv/%7Ba%7D%3Ab%2Fc");
+    expect(names).toEqual([
+      "authorization",
+      "content-type",
+      "idempotency-key",
+      "x-stratadb-ttl",
+    ]);
+  });
+
+  it("passes every field of an error body through", async () => {
+    const result = await callWith(
+      async () =>
+        Response.json(
+          {
+            error: "unavailable",
+            reason: "outcome unknown",
+            requestId: "r1",
+            retryable: true,
+            hint: "retry with the same idempotency key",
+          },
+          { status: 503, headers: { "retry-after": "1" } },
+        ),
+      "kv_delete",
+      { key: "k", idempotency_key: "mine-1" },
+    );
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({
+      error: "unavailable",
+      reason: "outcome unknown",
+      requestId: "r1",
+      retryable: true,
+      hint: "retry with the same idempotency key",
+      status: 503,
+      retryAfter: 1,
+      idempotencyKey: "mine-1",
+    });
+  });
+});

@@ -140,7 +140,7 @@ and the docs site do not ship in the Worker.
 
 ### S1 Edge: routing, rate limit, authentication
 
-- paths: `src/index.ts`, `src/worker/auth.ts`, `src/worker/clients.ts`, `src/worker/rate-limit.ts`, `src/worker/http.ts`, `src/core/config.ts`
+- paths: `src/index.ts`, `src/routes/data.ts`, `src/worker/auth.ts`, `src/worker/clients.ts`, `src/worker/rate-limit.ts`, `src/worker/http.ts`, `src/core/config.ts`
 - reached by: P1, P2, P3, P5
 - input: the whole request
 - invariants:
@@ -183,6 +183,18 @@ and the docs site do not ship in the Worker.
     only, and only `src/worker/oidc.ts` writes its settings (CONFIG `oidc`, `PUT /admin/oidc`); checked by
     semguard `admin-token-routes` (looked up only for the data scope; the settings writes are operator
     actions) and `kv-writers`, and by test/worker/oidc.test.ts.
+  - I25 A read-only client (its scope's `readOnly`, set when an operator creates it) changes nothing: every
+    request it sends but `GET`/`HEAD`/`OPTIONS` and the POST routes that only read (`READ_ONLY_POST_PATHS`) is
+    refused 403 `forbidden` before it is routed, whatever its path, so no data route has to check it (an MCP
+    tool call's request is checked the same way before `handleData`, I26); a
+    Workers OIDC token carries its bound client's flag (I24). A record without the flag is read-write
+    (expand-then-contract); a rollback to code from before the flag makes read-only clients read-write, so
+    they are deleted first. `GET /whoami` answers a data token its own client name, credential kind, scope
+    and the request limits, never a token or hash, and is a data route (I1, I2).
+    Enforced: `src/index.ts` `refuseWritesWhenReadOnly`, `src/worker/clients.ts` `storedScope`,
+    `validateScope`, `src/routes/whoami.ts`; checked by semguard `authenticated-routes` (the function runs
+    before any routing), and by test/worker/auth.test.ts ("read-only clients") and
+    test/routes/whoami.test.ts.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes
@@ -452,6 +464,31 @@ and the docs site do not ship in the Worker.
     "Deploying"; `scripts/load.mjs` (`LOAD_CONFIRM`) and `scripts/readme-tour.mjs` (`TOUR_CONFIRM`) refuse
     any host but a local one unless the variable repeats its host name: that confirmation is the guard.
 - sinks: none outside GitHub: the job's output and status.
+
+### S8 MCP endpoint
+
+- paths: `src/routes/mcp.ts`, `src/routes/data.ts`
+- reached by: P2, P3 (through an AI agent holding their token); P1 only as far as S1 lets it
+- input: one JSON-RPC message per `POST /mcp`: a tool's name and arguments
+- invariants:
+  - I26 `/mcp` adds a protocol, not a way in. It is routed by `route` after the same guards as every
+    data route (I1: rate limit, bearer token, residency): it takes a data token (the admin token answers
+    401, I2), and one MCP request is one tool call, counted once by the rate limit. A tool call becomes a
+    request for an existing data route (method, path with each key or id percent-encoded, query, body,
+    and only the headers that route reads: the caller's `Authorization`, the content type and the tool's
+    own `Idempotency-Key`, conditions and TTL; none of the caller's other headers), answered in-process by
+    `handleData` with the caller's client and scope, after `refuseWritesWhenReadOnly` checked that request
+    (so read-only mode refuses a write tool and answers a read tool). So every validation and scope check
+    (I5, I7, I9, I21, I23) is the data route's own, there is no `fetch` (G3), no path to `/admin` (I11)
+    and no new path to a Durable Object. Tool arguments are checked against the tool's schema first, and
+    never logged (G1): the log line names the tool and the status. A browser request from another origin
+    is refused (DNS rebinding). Enforced: `src/index.ts` `route`, `src/routes/mcp.ts`
+    (`answerMcp`, `innerRequest`, `dataRoute`), `src/routes/data.ts` `handleData`; checked by semguard
+    `mcp-reaches-data-routes-only` (mcp.ts names no module that reaches an object, R2 or the cache, and no
+    handler but `handleData`, which it calls only after the read-only gate; `handleData` is called nowhere
+    else but `route`, and routes neither `/admin` nor `/mcp`), `admin-token-routes` (neither module reaches an
+    operator action), `authenticated-routes`, and by test/routes/mcp.test.ts.
+- sinks: the data routes (S2, S3, S4), through `handleData`.
 
 ## Global invariants
 
