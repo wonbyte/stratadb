@@ -1196,6 +1196,23 @@ describe("a restored copy", () => {
     return copy;
   }
 
+  it("leaves no alarm behind when it is discarded", async () => {
+    // deleteAll removes the alarm too (compatibility date 2026-02-24 on):
+    // discardCopy relies on it, with no deleteAlarm of its own.
+    const copy = await restoredCopy();
+    await runInDurableObject(copy, (_instance: Shard, state) =>
+      state.storage.setAlarm(Date.now() + 60_000),
+    );
+    valueOf(await copy.discardCopy());
+    expect(
+      await runInDurableObject(copy, (_instance: Shard, state) =>
+        state.storage.getAlarm(),
+      ),
+    ).toBeNull();
+    // Untouched again: it may be restored into.
+    expect((await copy.backupStatus()).restoredFrom).toBeNull();
+  });
+
   it("refuses a snapshot instead of waiting for a log it does not keep", async () => {
     const copy = await restoredCopy();
     const result = await copy.takeSnapshot();
