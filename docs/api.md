@@ -101,6 +101,34 @@ scope allows it:
   give each application's idempotency keys a prefix of its own (`shop:`
   say) so they never collide.
 
+### Workers OIDC tokens (prototype)
+
+A Worker can prove which client it is with a token from an
+[`oidc_tokens` binding](https://blog.cloudflare.com/oidc-workers-bindings)
+instead of holding a client token: it sends `await env.<BINDING>.getToken()`
+as its bearer token, fresh for each request or until shortly before the
+token's `exp`. stratadb accepts it on the data routes (never `/admin`) as
+the client an operator bound the Worker's subject to, with that client's
+scope. It is accepted only when:
+
+- it is an ES256 JWT signed by a key the operator pinned
+  (`PUT /admin/oidc`; stratadb never fetches keys);
+- `iss` is `https://oidc.cloudflare.com/accounts/<ACCOUNT_ID>` exactly
+  (not the `/federated` issuer), and `aud` is or includes the pinned
+  audience;
+- `iat` and `exp` are present, it has not expired and is not from the
+  future (60 seconds of clock skew either way), `nbf` if present has
+  passed, and it lives at most an hour;
+- `sub` is a bound `worker:<WORKER_ID>` exactly: a Preview's
+  (`...:preview:<id>`) or local development's (`...:dev`) token never
+  matches;
+- the bound client exists: deleting the client revokes its Worker too.
+
+Anything else is `401 unauthorized`, as for a wrong token. A token signed
+by a key that is not pinned is logged (`an OIDC token is signed by a key
+that is not pinned`): Cloudflare has rotated its keys, and the operator
+pins the new one (see the [runbook](runbook.md#workers-oidc-tokens)).
+
 ### Key-value
 
 | Request              | Success                 | Notes                                     |
@@ -335,6 +363,9 @@ the retry reports what happened.
 | `GET /admin/clients`                    | 200     | named API clients (never their tokens)                      |
 | `POST /admin/clients`                   | 201     | create a client; answers its token, once                    |
 | `DELETE /admin/clients/<name>`          | 204     | revoke a client's token                                     |
+| `GET /admin/oidc`                       | 200     | `{ "oidc" }`: the Workers OIDC settings, or `null`          |
+| `PUT /admin/oidc`                       | 200     | replace them: issuer, audience, keys, subject bindings      |
+| `DELETE /admin/oidc`                    | 204     | turn Workers OIDC tokens off                                |
 
 `POST /admin/clients` takes `{ "name", "scope"? }` (a name of 1 to 32
 lowercase letters, digits and `-`, not `default` or `admin`, which name
@@ -342,6 +373,14 @@ the deployment's own tokens; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes)) and answers
 `{ "name", "token", "scope" }`. Its body may be up to 77,410 bytes, room
 for the largest valid scope however its strings are escaped.
+`PUT /admin/oidc` takes `{ "issuer", "audience", "keys", "subjects" }`
+(up to 16,384 bytes): the issuer as above; the audience the binding was
+configured with; 1 to 4 EC P-256 public keys as JWKs (`kty`, `crv`, `kid`,
+`x`, `y`, optional `alg: "ES256"` and `use: "sig"`; a private key is
+refused); and up to 20 `{ "subject": "worker:<WORKER_ID>", "client" }`
+bindings, each subject once. It answers what it stored. Changes reach
+every location within about 90 seconds, as for the configuration.
+
 `GET /admin/clients` lists
 names, creation times and scopes. KV has no "create if absent": creating
 a name is checked, written and then read back, and of two creations of

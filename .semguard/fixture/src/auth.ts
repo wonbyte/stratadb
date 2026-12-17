@@ -31,6 +31,7 @@ declare const secrets: {
   ADMIN_TOKEN_NEXT: string;
 };
 declare function clientOfToken(token: string): string | null;
+declare function clientOfOidcToken(token: string): string | null;
 export function goodSecretFor(scope: "api" | "admin") {
   return scope === "admin"
     ? { value: secrets.ADMIN_TOKEN, next: secrets.ADMIN_TOKEN_NEXT }
@@ -44,6 +45,12 @@ export function badSwapped(scope: "api" | "admin") {
 }
 export function badClient(presented: string) {
   return clientOfToken(presented);
+}
+export function goodOidcClient(scope: "api" | "admin", presented: string) {
+  return scope === "api" ? clientOfOidcToken(presented) : null;
+}
+export function badOidcClient(presented: string) {
+  return clientOfOidcToken(presented);
 }
 
 // Examples for .semguard/rules/secrets-only-in-secretFor.dl: every read of

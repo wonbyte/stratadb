@@ -4,12 +4,15 @@
 % runtime configuration (the read-only switch, the rate limits): a write
 % there issues a credential or opens the service. Only src/clients.ts
 % (`createClient`, `deleteClient`) and src/config.ts (`saveConfig`) put or
-% delete in it, after validating what they write. SHARD_MAP holds the
+% delete in it, after validating what they write, and src/oidc.ts
+% (`saveOidcSettings`, `deleteOidcSettings`) the pinned keys and subject
+% bindings that let a Worker's OIDC token act as a client. SHARD_MAP holds the
 % routing hint, written only by the Directory (src/directory.ts), which
 % owns the shard map. (THREAT-MODEL.md, I4) CONTRIBUTING.md, "Security rules".
 
 writer("CONFIG", "src/clients.ts").
 writer("CONFIG", "src/config.ts").
+writer("CONFIG", "src/oidc.ts").
 writer("SHARD_MAP", "src/directory.ts").
 namespace("CONFIG"). namespace("SHARD_MAP").
 

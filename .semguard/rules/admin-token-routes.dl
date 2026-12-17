@@ -7,12 +7,13 @@
 % `ADMIN_TOKEN` (THREAT-MODEL.md, I2, I11, W3). In src/auth.ts the
 % secrets are read in one place each: `ADMIN_TOKEN` and its `_NEXT` only
 % in the branch of `scope === "admin"`, `API_TOKEN` and its `_NEXT` only
-% in the other, and a per-client token (`clientOfToken`) is looked up only
-% for `scope === "api"`; no other module reads a token secret. The data
+% in the other, and a per-client token (`clientOfToken`) or a Workers OIDC
+% token (`clientOfOidcToken`) is looked up only for `scope === "api"`; no
+% other module reads a token secret. The data
 % route modules (src/routes-kv.ts, routes-batch.ts,
 % routes-transactions.ts, routes-ledger.ts) reach no operator action: not
-% the admin route modules, not the restore, audit, client and
-% configuration functions, and not the Directory's or a shard's operator
+% the admin route modules, not the restore, audit, client, configuration
+% and OIDC settings functions, and not the Directory's or a shard's operator
 % methods. CONTRIBUTING.md, "Security rules".
 
 % `<x>.startsWith(ADMIN_PREFIX)`.
@@ -97,8 +98,9 @@ found(File, Line, Name) :-
   File = "src/auth.ts",
   matchesRegex(Name, "^API_TOKEN(_NEXT)?$"),
   !under(E, "api").
-found(File, Line, "clientOfToken") :-
-  ts:expr(E, _, call, clientOfToken, File, Line),
+found(File, Line, Name) :-
+  ts:expr(E, _, call, Name, File, Line),
+  matchesRegex(Name, "^(clientOfToken|clientOfOidcToken)$"),
   File = "src/auth.ts",
   !under(E, "api").
 
@@ -111,7 +113,7 @@ operator_function(T) :-
   matchesRegex(T, "^src/(routes-admin|routes-backup|cluster-restore|restore-keys|audit|promotion)\.ts#").
 operator_function(T) :-
   ref(_, T, _, _, _),
-  matchesRegex(T, "^src/(clients\.ts#(createClient|deleteClient|listClients)|config\.ts#(saveConfig|validateConfig))$").
+  matchesRegex(T, "^src/(clients\.ts#(createClient|deleteClient|listClients)|config\.ts#(saveConfig|validateConfig)|oidc\.ts#(saveOidcSettings|deleteOidcSettings|validateOidcSettings))$").
 operator_method(M) :-
   ts:expr(_, _, call, M, _, _),
   matchesRegex(M, "^(rebalance|abortMoves|assignSlots|stepMoves|promote|promoteCluster|promoteCopy|fenceForPromotion|purgeAfterPromotion|sweepOrphans|trashOrphans|restoreFrom|advanceRestore|discardCopy|takeSnapshot|flushLog|trimRestoredCopy|settleRestoredHolds|settleRestoredKvParts|beginSlotExport|beginSlotImport|beginSlotTracking|importSlotPage|activateSlot|releaseSlot|abortSlotExport|abortSlotImport)$").

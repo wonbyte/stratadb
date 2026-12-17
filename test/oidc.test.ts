@@ -1,0 +1,356 @@
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, it } from "vitest";
+import {
+  claimsHold,
+  CLOCK_SKEW_SECONDS,
+  MAX_LIFETIME_SECONDS,
+  MAX_PINNED_KEYS,
+  validateOidcSettings,
+} from "../src/oidc";
+import { DomainError } from "../src/errors";
+import {
+  call,
+  callAnonymous,
+  callJson,
+  unique,
+  type ErrorBody,
+} from "./helpers";
+
+/** An account id: 32 hex digits. */
+const ACCOUNT = "0123456789abcdef0123456789abcdef";
+const ISSUER = `https://oidc.cloudflare.com/accounts/${ACCOUNT}`;
+const AUDIENCE = "stratadb-test";
+
+interface SigningKey {
+  readonly kid: string;
+  readonly privateKey: CryptoKey;
+  readonly jwk: { kty: string; crv: string; kid: string; x: string; y: string };
+}
+
+async function signingKey(kid: string): Promise<SigningKey> {
+  const pair = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const exported = (await crypto.subtle.exportKey(
+    "jwk",
+    pair.publicKey,
+  )) as JsonWebKey;
+  return {
+    kid,
+    privateKey: pair.privateKey,
+    jwk: {
+      kty: "EC",
+      crv: "P-256",
+      kid,
+      x: String(exported.x),
+      y: String(exported.y),
+    },
+  };
+}
+
+function base64url(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+function encodeJson(value: object): string {
+  return base64url(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+/** A compact ES256 JWT, as `getToken()` would return one. */
+async function sign(
+  key: SigningKey,
+  claims: Record<string, unknown>,
+  header: Record<string, unknown> = { alg: "ES256", typ: "JWT", kid: key.kid },
+): Promise<string> {
+  const input = `${encodeJson(header)}.${encodeJson(claims)}`;
+  const signature = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    key.privateKey,
+    new TextEncoder().encode(input),
+  );
+  return `${input}.${base64url(new Uint8Array(signature))}`;
+}
+
+function now(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function claimsFor(
+  subject: string,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    iss: ISSUER,
+    aud: AUDIENCE,
+    sub: subject,
+    iat: now(),
+    exp: now() + 300,
+    jti: crypto.randomUUID(),
+    ...extra,
+  };
+}
+
+function withBearer(path: string, token: string): Promise<Response> {
+  return callAnonymous(path, { headers: { authorization: `Bearer ${token}` } });
+}
+
+async function status(response: Response): Promise<number> {
+  await response.body?.cancel();
+  return response.status;
+}
+
+function clientName(prefix: string): string {
+  return unique(prefix).toLowerCase().slice(0, 32);
+}
+
+describe("Workers OIDC tokens", () => {
+  let pinned: SigningKey;
+  let unpinned: SigningKey;
+  /** Bound to an unscoped client. */
+  const worker = "worker:aaaa1111";
+  /** Bound to a client scoped to keys under "scoped/". */
+  const scopedWorker = "worker:bbbb2222";
+  /** Bound to a client that does not exist (deleted). */
+  const orphanWorker = "worker:cccc3333";
+  let client: string;
+  let scopedClient: string;
+
+  beforeAll(async () => {
+    pinned = await signingKey("key-1");
+    unpinned = await signingKey("key-2");
+    client = clientName("oidc");
+    scopedClient = clientName("oidcscoped");
+    for (const [name, scope] of [
+      [client, undefined],
+      [scopedClient, { keys: ["scoped/"] }],
+    ] as const) {
+      const created = await callJson("POST", "/admin/clients", { name, scope });
+      expect(await status(created)).toBe(201);
+    }
+    const put = await callJson("PUT", "/admin/oidc", {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      keys: [{ ...pinned.jwk, alg: "ES256", use: "sig" }],
+      subjects: [
+        { subject: worker, client },
+        { subject: scopedWorker, client: scopedClient },
+        { subject: orphanWorker, client: clientName("gone") },
+      ],
+    });
+    expect(await status(put)).toBe(200);
+  });
+
+  it("opens the data routes as the bound client", async () => {
+    const token = await sign(pinned, claimsFor(worker));
+    expect(await status(await withBearer("/", token))).toBe(200);
+  });
+
+  it("gives the bound client's scope", async () => {
+    const token = await sign(pinned, claimsFor(scopedWorker));
+    const inside = await callAnonymous(
+      `/kv/${encodeURIComponent("scoped/a")}`,
+      {
+        method: "PUT",
+        body: "v",
+        headers: { authorization: `Bearer ${token}` },
+      },
+    );
+    expect(await status(inside)).toBe(201);
+    const outside = await callAnonymous(
+      `/kv/${encodeURIComponent("other/a")}`,
+      {
+        method: "PUT",
+        body: "v",
+        headers: { authorization: `Bearer ${token}` },
+      },
+    );
+    expect(await status(outside)).toBe(403);
+  });
+
+  it("never opens the operator routes", async () => {
+    const token = await sign(pinned, claimsFor(worker));
+    expect(await status(await withBearer("/admin/clients", token))).toBe(401);
+  });
+
+  it.each([
+    ["a Preview's subject", { sub: `${worker}:preview:p1` }],
+    ["local development's subject", { sub: `${worker}:dev` }],
+    ["an unbound subject", { sub: "worker:dddd4444" }],
+    ["another issuer", { iss: `${ISSUER}/federated` }],
+    ["another account", { iss: ISSUER.replace("0123", "fedc") }],
+    ["another audience", { aud: "someone-else" }],
+    ["an expired token", { iat: now() - 900, exp: now() - 600 }],
+    ["a token from the future", { iat: now() + 600, exp: now() + 900 }],
+    ["a token living too long", { exp: now() + MAX_LIFETIME_SECONDS + 60 }],
+    ["a token without exp", { exp: undefined }],
+    ["a token not yet valid", { nbf: now() + 600 }],
+  ])("refuses %s", async (_, change) => {
+    const token = await sign(pinned, claimsFor(worker, change));
+    expect(await status(await withBearer("/", token))).toBe(401);
+  });
+
+  it("refuses a client that was deleted", async () => {
+    const token = await sign(pinned, claimsFor(orphanWorker));
+    expect(await status(await withBearer("/", token))).toBe(401);
+  });
+
+  it("refuses a key that is not pinned", async () => {
+    const token = await sign(unpinned, claimsFor(worker), {
+      alg: "ES256",
+      kid: unpinned.kid,
+    });
+    expect(await status(await withBearer("/", token))).toBe(401);
+  });
+
+  it("refuses a pinned key id on another key's signature", async () => {
+    const token = await sign(unpinned, claimsFor(worker), {
+      alg: "ES256",
+      kid: pinned.kid,
+    });
+    expect(await status(await withBearer("/", token))).toBe(401);
+  });
+
+  it.each([
+    ["alg none", { alg: "none" }],
+    ["HS256", { alg: "HS256" }],
+    ["a crit header", { alg: "ES256", crit: ["exp"] }],
+  ])("refuses a header with %s", async (_, header) => {
+    const token = await sign(pinned, claimsFor(worker), {
+      kid: pinned.kid,
+      ...header,
+    });
+    expect(await status(await withBearer("/", token))).toBe(401);
+  });
+
+  it("refuses a payload changed after signing", async () => {
+    const token = await sign(pinned, claimsFor(scopedWorker));
+    const [header, , signature] = token.split(".");
+    const forged = `${header}.${encodeJson(claimsFor(worker))}.${signature}`;
+    expect(await status(await withBearer("/", forged))).toBe(401);
+  });
+
+  it("answers the settings to the admin token, and refuses bad ones", async () => {
+    const got = await call("/admin/oidc");
+    expect(got.status).toBe(200);
+    const body = await got.json<{ oidc: { issuer: string } }>();
+    expect(body.oidc.issuer).toBe(ISSUER);
+    const bad = await callJson("PUT", "/admin/oidc", {
+      issuer: `${ISSUER}/federated`,
+      audience: AUDIENCE,
+      keys: [pinned.jwk],
+      subjects: [],
+    });
+    expect(bad.status).toBe(400);
+    expect((await bad.json<ErrorBody>()).error).toBe("invalid_request");
+  });
+});
+
+describe("OIDC settings validation", () => {
+  let jwk: SigningKey["jwk"];
+  beforeAll(async () => {
+    jwk = (await signingKey("k")).jwk;
+  });
+  const base = () => ({
+    issuer: ISSUER,
+    audience: AUDIENCE,
+    keys: [jwk],
+    subjects: [{ subject: "worker:abc", client: "app" }],
+  });
+
+  it("accepts well-formed settings", async () => {
+    const settings = await validateOidcSettings(base());
+    expect(settings.keys).toEqual([{ kid: "k", x: jwk.x, y: jwk.y }]);
+  });
+
+  it.each([
+    ["the federated issuer", { issuer: `${ISSUER}/federated` }],
+    ["another host", { issuer: `https://example.com/accounts/${ACCOUNT}` }],
+    ["no keys", { keys: [] }],
+    ["a private key", { keys: [{ ...base().keys[0], d: "x".repeat(43) }] }],
+    ["an RSA key", { keys: [{ ...base().keys[0], kty: "RSA" }] }],
+    [
+      "a point off the curve",
+      { keys: [{ ...base().keys[0], y: "A".repeat(43) }] },
+    ],
+    [
+      "too many keys",
+      {
+        keys: Array.from({ length: MAX_PINNED_KEYS + 1 }, (_, i) => ({
+          ...base().keys[0],
+          kid: `k${i}`,
+        })),
+      },
+    ],
+    ["the same kid twice", { keys: [base().keys[0], base().keys[0]] }],
+    [
+      "a Preview subject",
+      { subjects: [{ subject: "worker:abc:preview:p", client: "app" }] },
+    ],
+    [
+      "a reserved client",
+      { subjects: [{ subject: "worker:abc", client: "admin" }] },
+    ],
+    [
+      "a subject bound twice",
+      {
+        subjects: [
+          { subject: "worker:abc", client: "app" },
+          { subject: "worker:abc", client: "other" },
+        ],
+      },
+    ],
+    ["an unknown field", { extra: true }],
+  ])("refuses %s", async (_, change) => {
+    await expect(
+      validateOidcSettings({ ...base(), ...change }),
+    ).rejects.toThrow(DomainError);
+  });
+});
+
+describe("OIDC claims", () => {
+  const settings = { issuer: ISSUER, audience: AUDIENCE };
+  const at = 1_800_000_000;
+  const claims = (extra: Record<string, unknown> = {}) => ({
+    iss: ISSUER,
+    aud: AUDIENCE,
+    iat: at,
+    exp: at + 300,
+    ...extra,
+  });
+
+  it("holds within the clock skew either side", () => {
+    expect(claimsHold(claims(), settings, at - CLOCK_SKEW_SECONDS)).toBe(true);
+    expect(
+      claimsHold(claims(), settings, at + 300 + CLOCK_SKEW_SECONDS - 1),
+    ).toBe(true);
+    expect(claimsHold(claims(), settings, at + 300 + CLOCK_SKEW_SECONDS)).toBe(
+      false,
+    );
+    expect(claimsHold(claims(), settings, at - CLOCK_SKEW_SECONDS - 1)).toBe(
+      false,
+    );
+  });
+
+  it("takes an audience list that includes ours", () => {
+    expect(claimsHold(claims({ aud: ["x", AUDIENCE] }), settings, at)).toBe(
+      true,
+    );
+    expect(claimsHold(claims({ aud: ["x"] }), settings, at)).toBe(false);
+  });
+
+  it("needs whole-second times", () => {
+    expect(claimsHold(claims({ exp: "9999999999" }), settings, at)).toBe(false);
+    expect(claimsHold(claims({ iat: at + 0.5 }), settings, at)).toBe(false);
+  });
+});
+
+describe("OIDC settings storage", () => {
+  it("is in the CONFIG namespace under oidc", async () => {
+    expect(await env.CONFIG.get("oidc")).not.toBeNull();
+  });
+});
