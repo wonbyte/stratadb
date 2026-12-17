@@ -1065,6 +1065,52 @@ describe("restore safety", () => {
     expect(result.ok === false && result.error.code).toBe("backup_incomplete");
   });
 
+  it("reports a malformed snapshot part as an incomplete backup", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const manifest = valueOf(await shard.takeSnapshot());
+    await shard.flushLog();
+    await env.BACKUPS.put(
+      `shards/${await nameOf(shard)}/snapshots/${manifest.id}/part-0000000000000000.ndjson`,
+      '{"table":\n',
+    );
+    const result = await unassignedShard().restoreFrom(await nameOf(shard), {});
+    expect(result.ok === false && result.error.code).toBe("backup_incomplete");
+  });
+
+  it("reports a snapshot part missing rows as an incomplete backup", async () => {
+    const shard = await freshShard();
+    await writeMixedData(shard, "r1");
+    const manifest = valueOf(await shard.takeSnapshot());
+    await shard.flushLog();
+    const key = `shards/${await nameOf(shard)}/snapshots/${manifest.id}/part-0000000000000000.ndjson`;
+    const lines = (await (await env.BACKUPS.get(key))?.text())
+      ?.split("\n")
+      .filter((line) => line.length > 0);
+    expect(lines?.length).toBeGreaterThan(1);
+    // One whole row lost: every line still parses.
+    await env.BACKUPS.put(key, `${lines?.slice(1).join("\n")}\n`);
+    const result = await unassignedShard().restoreFrom(await nameOf(shard), {});
+    expect(result.ok === false && result.error.code).toBe("backup_incomplete");
+  });
+
+  it("reports a malformed log segment as an incomplete backup", async () => {
+    const shard = await freshShard();
+    for (let batch = 0; batch < 3; batch++) {
+      valueOf(
+        await shard.putValue(`k${batch}`, "v", { kind: "any" }, autoKey()),
+      );
+      await shard.flushLog();
+    }
+    const name = await nameOf(shard);
+    const { objects } = await env.BACKUPS.list({
+      prefix: `shards/${name}/log/`,
+    });
+    await env.BACKUPS.put((objects[1] as R2Object).key, "not json\n");
+    const result = await unassignedShard().restoreFrom(name, {});
+    expect(result.ok === false && result.error.code).toBe("backup_incomplete");
+  });
+
   it("leaves a restored copy inert: it ships nothing and settles no holds", async () => {
     const source = await freshShard();
     await writeMixedData(source, "r1"); // Includes an undecided hold.

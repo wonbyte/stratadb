@@ -124,6 +124,31 @@ describe("cached key-value reads", () => {
     expect(await changed.text()).toBe("changed");
   });
 
+  it.each([
+    ["a weak validator", (etag: string) => `W/${etag}`],
+    ["a list holding it", (etag: string) => `"999999", ${etag}`],
+    ["*", () => "*"],
+  ])(
+    "answers 304 to If-None-Match with %s (RFC 9110)",
+    async (_label, header) => {
+      const key = unique("k");
+      await put(key, "v");
+      const first = await call(kvPath(key));
+      const etag = first.headers.get("etag") as string;
+      await first.body?.cancel();
+      const unchanged = await call(kvPath(key), {
+        headers: { "if-none-match": header(etag) },
+      });
+      expect(unchanged.status).toBe(304);
+      await unchanged.body?.cancel();
+      const other = await call(kvPath(key), {
+        headers: { "if-none-match": `"999999", W/"999998"` },
+      });
+      expect(other.status).toBe(200);
+      await other.body?.cancel();
+    },
+  );
+
   it("marks key-value reads as revalidate-only for downstream caches", async () => {
     const key = unique("k");
     await put(key, "v");

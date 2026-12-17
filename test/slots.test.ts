@@ -1,9 +1,14 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { ErrorCode, Result } from "../src/errors";
+import { type ErrorCode, type Result, unwrap } from "../src/errors";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
-import { EXPORT_PAGE_ROWS, FIRST_SLOT_CURSOR } from "../src/slot-data";
+import {
+  EXPORT_PAGE_ROWS,
+  FIRST_SLOT_CURSOR,
+  type SlotCursor,
+  type SlotPage,
+} from "../src/slot-data";
 import type { RowChange } from "../src/slot-moves";
 import {
   ALL_SLOTS,
@@ -944,5 +949,65 @@ describe("fences", () => {
       "slot_state_conflict",
     );
     expect(codeOf(await put(source, "probe", "v"))).toBe("ok");
+  });
+});
+
+describe("paging holds", () => {
+  it("ends a page where an account ends, unless one account fills it", async () => {
+    const source = await freshShard();
+    const [a, b, c] = keysInSlot(SLOT, 3, "acct").toSorted((x, y) =>
+      x < y ? -1 : x > y ? 1 : 0,
+    ) as [string, string, string];
+    // a and b do not fit one page together; c alone does not fit one.
+    const counts = new Map([
+      [a, EXPORT_PAGE_ROWS - 5],
+      [b, 10],
+      [c, EXPORT_PAGE_ROWS + 5],
+    ]);
+    await runInDurableObject(source, (_instance: Shard, state) => {
+      for (const [account, count] of counts) {
+        state.storage.sql.exec(
+          `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+           INSERT INTO holds (account_id, transfer_id, slot, counterparty,
+                              amount, check_at)
+           SELECT ?, printf('t%06d', i), ?, 'elsewhere', -1, 0 FROM n`,
+          count,
+          account,
+          SLOT,
+        );
+      }
+    });
+    unwrap(await source.beginSlotTracking(SLOT, TEST_MOVE));
+    const pages = [];
+    let cursor: SlotCursor | null = { phase: "holds", key: "", version: 0 };
+    while (cursor !== null && cursor.phase === "holds") {
+      const page: SlotPage = unwrap(
+        await source.exportSlotPage(SLOT, cursor, TEST_MOVE),
+      );
+      pages.push(page);
+      cursor = page.next;
+    }
+    // Every hold once.
+    const sent = pages.flatMap((page) =>
+      page.holds.map((hold) => `${hold.accountId}/${hold.transferId}`),
+    );
+    expect(new Set(sent).size).toBe(sent.length);
+    expect(sent.length).toBe(2 * EXPORT_PAGE_ROWS + 10);
+    // a and b each travel in one page, and a cursor that older code would
+    // misread (one inside an account) only follows a page of c alone.
+    for (const account of [a, b]) {
+      expect(
+        pages.filter((page) =>
+          page.holds.some((hold) => hold.accountId === account),
+        ),
+      ).toHaveLength(1);
+    }
+    for (const page of pages) {
+      if (page.next?.pk !== undefined) {
+        expect(new Set(page.holds.map((hold) => hold.accountId))).toEqual(
+          new Set([c]),
+        );
+      }
+    }
   });
 });

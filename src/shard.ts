@@ -99,8 +99,11 @@ import {
   type TransferRequest,
 } from "./ledger";
 import {
+  AUTO_KEY_PREFIX,
+  AUTO_KEY_RETENTION_MS,
   BLOB_ID_MIGRATION_STATEMENTS,
   blobIdInUse,
+  CLIENT_KEY_RETENTION_MS,
   collectGarbage,
   commitKeys,
   KV_GC_INDEX_MIGRATION_STATEMENTS,
@@ -644,11 +647,32 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       extras.ttlMs ?? null,
       extras.blob !== undefined,
     );
+    // A large-value write recorded by code from before the blob wrapper
+    // (writeFingerprint) still replays under its old fingerprint.
+    const legacyFingerprint =
+      extras.blob === undefined
+        ? null
+        : await writeFingerprint(
+            key,
+            extras.blob.digest,
+            condition,
+            extras.ttlMs ?? null,
+          );
     return capture(() =>
       // The read of the current version and the write are in one
       // synchronous transaction, so no other request can slip in between.
       this.write(() => {
         const now = Date.now();
+        const stored =
+          legacyFingerprint === null
+            ? undefined
+            : this.sql
+                .exec<{ fingerprint: string }>(
+                  "SELECT fingerprint FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+                  slotOf(key),
+                  idempotencyKey,
+                )
+                .toArray()[0]?.fingerprint;
         const expiresAt =
           extras.ttlMs === undefined || extras.ttlMs === null
             ? null
@@ -657,7 +681,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           { key, value, expiresAt, blob: extras.blob?.ref ?? null },
           condition,
           idempotencyKey,
-          fingerprint,
+          stored === legacyFingerprint && stored !== undefined
+            ? stored
+            : fingerprint,
           now,
         );
         // A replay reports what the ORIGINAL write found, not what is
@@ -1949,6 +1975,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * Checks multi-slot key-value transaction state on this shard: counts
    * unsettled parts and locks, and lists multi-slot commit records (those
    * with `peers`) up to `limit` so a cluster audit can check peer pairing.
+   * `latestWrite` is when the last write that left a commit record here
+   * was made (null without one): no record expired and was collected
+   * after it, since only a write collects them.
    */
   auditKv(limit = 50_000): {
     readonly pendingParts: number;
@@ -1958,8 +1987,10 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       readonly txnId: string;
       readonly fingerprint: string;
       readonly peers: readonly number[];
+      readonly expiresAt: number;
     }[];
     readonly truncated: boolean;
+    readonly latestWrite: number | null;
   } {
     const pendingParts = this.sql
       .exec<{ n: number }>("SELECT COUNT(*) AS n FROM kv_parts")
@@ -1973,9 +2004,10 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         idempotency_key: string;
         fingerprint: string;
         peers: string;
+        expires_at: number;
       }>(
-        `SELECT slot, idempotency_key, fingerprint, peers FROM kv_commits
-         WHERE peers IS NOT NULL LIMIT ?`,
+        `SELECT slot, idempotency_key, fingerprint, peers, expires_at
+         FROM kv_commits WHERE peers IS NOT NULL LIMIT ?`,
         limit + 1,
       )
       .toArray();
@@ -1998,9 +2030,21 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         txnId: row.idempotency_key,
         fingerprint: row.fingerprint,
         peers,
+        expiresAt: row.expires_at,
       };
     });
-    return { pendingParts, pendingLocks, commits, truncated };
+    const latestWrite = this.sql
+      .exec<{ at: number | null }>(
+        `SELECT MAX(expires_at - CASE WHEN substr(idempotency_key, 1, ?) = ?
+                                      THEN ? ELSE ? END) AS at
+         FROM kv_commits`,
+        AUTO_KEY_PREFIX.length,
+        AUTO_KEY_PREFIX,
+        AUTO_KEY_RETENTION_MS,
+        CLIENT_KEY_RETENTION_MS,
+      )
+      .one().at;
+    return { pendingParts, pendingLocks, commits, truncated, latestWrite };
   }
 
   /** One page of this shard's entries, for the cluster-wide pairing check. */

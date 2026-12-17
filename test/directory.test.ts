@@ -396,12 +396,13 @@ describe("rebalance under failure", () => {
     // Rescheduled soon (a retry delay), not left at the far-future time.
     expect(rescheduledFor ?? 0).toBeLessThan(Date.now() + FAR_FUTURE_MS / 2);
 
+    // The failing move stays where it was; the others go on meanwhile.
     const stuck = await status();
-    expect(stuck.moves[0]).toMatchObject({
-      slot: firstMove.slot,
-      state: "pending",
-    });
-    expect(stuck.map.version).toBe(1);
+    expect(
+      stuck.moves.find((move) => move.slot === firstMove.slot),
+    ).toMatchObject({ state: "pending" });
+    expect(ownerOfSlot(stuck.map, firstMove.slot)).toBe(firstMove.from);
+    expect(stuck.map.version).toBeGreaterThan(1);
 
     // Repair the shard; the plan now completes.
     await runInDurableObject(source, (_instance: Shard, state) => {

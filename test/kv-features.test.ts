@@ -13,6 +13,7 @@ import {
   slotsWithExpiredKeys,
   VERSION_RETENTION_MS,
 } from "../src/kv";
+import { sha256Hex } from "../src/digest";
 import { MAX_LARGE_VALUE_BYTES } from "../src/large-values";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
@@ -386,6 +387,44 @@ describe("large values", () => {
     expect(other.ok && other.value).toMatchObject({
       replayed: true,
       blob: "10:first",
+    });
+  });
+
+  it("replays a large write recorded under the fingerprint of older code", async () => {
+    const key = unique("large-legacy");
+    const shard = shardStub(initialOwner(key));
+    const idempotencyKey = unique("idem");
+    const extras = { blob: { ref: "10:legacy", digest: "blob:d" } };
+    const first = await shard.putValue(
+      key,
+      "",
+      { kind: "any" },
+      idempotencyKey,
+      extras,
+    );
+    expect(first.ok).toBe(true);
+    // Older code fingerprinted the digest as if it were the value.
+    const legacy = await sha256Hex(
+      JSON.stringify([key, "blob:d", { kind: "any" }]),
+    );
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_commits SET fingerprint = ? WHERE slot = ? AND idempotency_key = ?",
+        legacy,
+        slotOf(key),
+        idempotencyKey,
+      );
+    });
+    const retry = await shard.putValue(
+      key,
+      "",
+      { kind: "any" },
+      idempotencyKey,
+      extras,
+    );
+    expect(retry.ok && retry.value).toMatchObject({
+      replayed: true,
+      blob: "10:legacy",
     });
   });
 

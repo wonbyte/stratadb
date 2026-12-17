@@ -272,3 +272,84 @@ describe("aborting a move whose target is gone", () => {
     await expectSingleOwners();
   });
 });
+
+describe("aborting a move whose target refuses", () => {
+  it("keeps the source frozen however often the target refuses", async () => {
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const { slot } = await firstMove();
+    const frozen = await stepUntil("frozen");
+    // The target holds the slot as its own, with no record of the move
+    // (as after adoptSlots): it refuses to drop it, and answers so.
+    await runInDurableObject(shardStub(frozen.to), (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM slot_moves WHERE slot = ?", slot);
+      state.storage.sql.exec(
+        "UPDATE slots SET state = 'owned' WHERE slot = ?",
+        slot,
+      );
+    });
+    await directory().abortMoves();
+    let refusals = 0;
+    for (let step = 0; step < 500; step++) {
+      const failure = await runInDurableObject(
+        directory(),
+        (instance: Directory) => {
+          // Every move is due: retry ours as often as the bound allows.
+          Reflect.set(instance, "moveBackoffs", new Map());
+          return instance.stepMoves().then(
+            () => null,
+            (error: unknown) => String(error),
+          );
+        },
+      );
+      if (failure !== null) {
+        expect(failure).toContain("cannot abort the import");
+        refusals++;
+      }
+      if (
+        refusals > ABORT_TARGET_MAX_FAILURES ||
+        (await slotState(frozen.from, slot)) !== "exporting"
+      ) {
+        break;
+      }
+    }
+    // Unfreezing the source now would give the slot two owners.
+    expect(await slotState(frozen.from, slot)).toBe("exporting");
+    expect((await status()).moves.map((move) => move.slot)).toContain(slot);
+  });
+});
+
+describe("a move whose shard is unreachable", () => {
+  it("does not hold up the alarm's other moves", async () => {
+    await planRebalance(INITIAL_SHARD_COUNT + 1);
+    const first = await firstMove();
+    // The source of the first move in line is gone; its other moves stall,
+    // the rest must not.
+    await cutOff(first.from);
+    try {
+      for (let run = 0; run < 40; run++) {
+        await runInDurableObject(directory(), async (instance: Directory) => {
+          await instance.alarm();
+          // The alarm fires after the delay it set: by then every move
+          // backed off so far is due again, the stalled one included.
+          const backoffs: unknown = Reflect.get(instance, "moveBackoffs");
+          if (!(backoffs instanceof Map)) {
+            throw new Error("the Directory has no moveBackoffs");
+          }
+          for (const backoff of backoffs.values()) {
+            backoff.retryAfter = 0;
+          }
+        });
+      }
+      const left = (await status()).moves;
+      expect(left.length).toBeGreaterThan(0);
+      expect(left.filter((move) => move.from !== first.from)).toEqual([]);
+    } finally {
+      await reachAgain();
+      await runInDurableObject(directory(), (_instance, state) =>
+        state.storage.deleteAlarm(),
+      );
+    }
+    await finishRebalance();
+    await expectSingleOwners();
+  });
+});

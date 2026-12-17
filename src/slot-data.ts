@@ -308,8 +308,12 @@ function exportEntries(
 
 /**
  * Holds travel with their slot: a transfer that was prepared on the source
- * must still be committable (or abortable) on the target. Paged directly by
- * (account_id, transfer_id) with both row-count and byte budgets.
+ * must still be committable (or abortable) on the target. Paged by
+ * (account_id, transfer_id) under row and byte budgets. A page ends where
+ * an account ends, with a cursor of the account alone, as older code wrote
+ * and reads it (a rollback during a copy goes on from there). Only an
+ * account whose holds do not fit one page is split, with `pk` the last
+ * transfer sent.
  */
 function exportHolds(
   sql: SqlStorage,
@@ -318,7 +322,7 @@ function exportHolds(
 ): SlotPage {
   const holds: HoldRecord[] = [];
   let bytes = 0;
-  let exhausted = true;
+  let following: string | null = null;
   for (const row of sql.exec<{
     account_id: string;
     transfer_id: string;
@@ -331,15 +335,18 @@ function exportHolds(
     `SELECT account_id, transfer_id, counterparty, amount, check_at, attempt,
             adopted_from
      FROM holds
-     WHERE slot = ? AND (account_id, transfer_id) > (?, ?)
+     WHERE slot = ? AND (account_id > ? OR
+                         (account_id = ? AND ? IS NOT NULL AND transfer_id > ?))
      ORDER BY account_id, transfer_id LIMIT ?`,
     slot,
     cursor.key,
-    cursor.pk ?? "",
+    cursor.key,
+    cursor.pk ?? null,
+    cursor.pk ?? null,
     EXPORT_PAGE_ROWS + 1,
   )) {
     if (holds.length === EXPORT_PAGE_ROWS || bytes >= EXPORT_PAGE_BYTES) {
-      exhausted = false;
+      following = row.account_id;
       break;
     }
     holds.push({
@@ -358,16 +365,42 @@ function exportHolds(
       64;
   }
   const last = holds.at(-1);
-  const next: SlotCursor =
-    exhausted || last === undefined
-      ? { phase: "commits", key: "", version: 0 }
-      : {
-          phase: "holds",
-          key: last.accountId,
-          version: 0,
-          pk: last.transferId,
-        };
-  return { ...EMPTY_PAGE, holds, next };
+  if (following === null || last === undefined) {
+    return {
+      ...EMPTY_PAGE,
+      holds,
+      next: { phase: "commits", key: "", version: 0 },
+    };
+  }
+  if (following !== last.accountId) {
+    // The page ended where an account ended.
+    return {
+      ...EMPTY_PAGE,
+      holds,
+      next: { phase: "holds", key: last.accountId, version: 0 },
+    };
+  }
+  // The budget ran out inside an account: leave that account to the next
+  // page, unless it is the only one here and does not fit a page at all.
+  const kept = holds.filter((hold) => hold.accountId !== last.accountId);
+  const end = kept.at(-1);
+  if (end !== undefined) {
+    return {
+      ...EMPTY_PAGE,
+      holds: kept,
+      next: { phase: "holds", key: end.accountId, version: 0 },
+    };
+  }
+  return {
+    ...EMPTY_PAGE,
+    holds,
+    next: {
+      phase: "holds",
+      key: last.accountId,
+      version: 0,
+      pk: last.transferId,
+    },
+  };
 }
 
 /**

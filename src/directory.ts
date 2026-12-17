@@ -801,24 +801,63 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * again with capped exponential backoff.
    */
   override async alarm(): Promise<void> {
-    let retryDelayMs = 0;
-    try {
-      for (let step = 0; step < MAX_STEPS_PER_ALARM; step++) {
+    // A failed move step backs off that move alone (moveBackoffs) and the
+    // run goes on with the moves that are ready, so one unreachable shard
+    // cannot hold up moves that do not touch it. Once only backed-off
+    // moves are left, the alarm is set for the first of them.
+    let alarmAt = Date.now();
+    for (let step = 0; step < MAX_STEPS_PER_ALARM; step++) {
+      const now = Date.now();
+      const nextMove = this.nextMoveRetry(now);
+      if (
+        this.readPromotion() === null &&
+        nextMove !== null &&
+        nextMove > now
+      ) {
+        alarmAt = nextMove;
+        break;
+      }
+      try {
         if ((await this.stepMoves()) === "idle") {
           this.alarmFailures = 0;
           return;
         }
         this.alarmFailures = 0;
+      } catch (error) {
+        log("error", "rebalance step failed", errorFields(error));
+        if (this.readPromotion() === null && this.readMoves().length > 0) {
+          // The move is backed off now; the next round picks another.
+          continue;
+        }
+        // A promotion or a publish failed: back off the whole run.
+        this.alarmFailures += 1;
+        alarmAt =
+          Date.now() +
+          Math.min(
+            ALARM_RETRY_DELAY_MS * 2 ** (this.alarmFailures - 1),
+            MAX_ALARM_RETRY_DELAY_MS,
+          );
+        break;
       }
-    } catch (error) {
-      log("error", "rebalance step failed", errorFields(error));
-      this.alarmFailures += 1;
-      retryDelayMs = Math.min(
-        ALARM_RETRY_DELAY_MS * 2 ** (this.alarmFailures - 1),
-        MAX_ALARM_RETRY_DELAY_MS,
-      );
     }
-    await this.ctx.storage.setAlarm(Date.now() + retryDelayMs);
+    await this.ctx.storage.setAlarm(alarmAt);
+  }
+
+  /**
+   * When the next pending move may be stepped: `now` if one is not backed
+   * off, the earliest retry time if all are, null if there are none.
+   */
+  private nextMoveRetry(now: number): number | null {
+    let earliest: number | null = null;
+    for (const move of this.readMoves()) {
+      const retryAfter = this.moveBackoffs.get(move.slot)?.retryAfter ?? 0;
+      if (retryAfter <= now) {
+        return now;
+      }
+      earliest =
+        earliest === null ? retryAfter : Math.min(earliest, retryAfter);
+    }
+    return earliest;
   }
 
   private serialiseStepMoves<T>(step: () => Promise<T>): Promise<T> {
@@ -1195,21 +1234,13 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           shard.abortSlotImport(move.slot, move.id, move.fence),
         );
       } catch (error) {
-        if (error instanceof DomainError) {
-          // A domain refusal on this slot (e.g. slot_state_conflict) must
-          // still count toward the abort bound so one wedged slot cannot
-          // block the queue forever.
-          this.sql.exec(
-            `UPDATE moves SET abort_failures = abort_failures + 1
-             WHERE slot = ? AND state = 'aborting' AND move_id = ? AND fence = ?`,
-            move.slot,
-            move.id,
-            move.fence,
-          );
-        } else {
+        if (!(error instanceof DomainError)) {
           // Counted for every aborting move to that shard: the attempts
           // tell whether the shard is gone, not this move, so the other
-          // slots of a dead target need not wait out the bound each.
+          // slots of a dead target need not wait out the bound each. A
+          // refusal is not counted: the target answered, and going on
+          // without it could leave two shards that own the slot. The
+          // move's own backoff keeps it from holding up the others.
           this.sql.exec(
             `UPDATE moves SET abort_failures = abort_failures + 1
              WHERE state = 'aborting' AND to_shard = ?`,

@@ -58,6 +58,14 @@ describe("routeNameOf", () => {
     ["/admin/config", "/admin"],
     ["/ledger/unknown", "other"],
     ["/nope", "other"],
+    // A path that only starts like a route is no route of its own.
+    ["/batch/get/extra", "other"],
+    ["/transactions/read/extra", "other"],
+    ["/ledger/transfers/extra", "other"],
+    ["/ledger/accounts", "other"],
+    ["/ledger/accounts/", "other"],
+    ["/ledger/accounts/alice/entries/extra", "other"],
+    ["/ledger/accounts/alice/other", "other"],
   ])("maps %s to %s", (path, name) => {
     expect(routeNameOf(path)).toBe(name);
   });
@@ -109,6 +117,7 @@ describe("trace context", () => {
     ["garbage", "not-a-traceparent"],
     ["a wrong version", `01-${TRACE_ID}-00f067aa0ba902b7-01`],
     ["an all-zero trace id", `00-${"0".repeat(32)}-00f067aa0ba902b7-01`],
+    ["an all-zero parent id", `00-${TRACE_ID}-${"0".repeat(16)}-01`],
     ["upper-case hex", `00-${TRACE_ID.toUpperCase()}-00f067aa0ba902b7-01`],
   ])("starts a new trace for %s", (_label, header) => {
     const request = new Request("https://x.test/", {

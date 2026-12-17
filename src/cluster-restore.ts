@@ -739,6 +739,13 @@ async function settleKvParts(
   return { committed, aborted };
 }
 
+/**
+ * How much earlier than its peers a part of a multi-slot transaction may
+ * have been applied (by the coordinator's recovery) and its commit record
+ * written. See auditCopies.
+ */
+const KV_PAIRING_MARGIN_MS = 60 * 60 * 1_000;
+
 /** Checks restored copies as one ledger and key-value store. Read-only. */
 export async function auditCopies(
   env: Cloudflare.Env,
@@ -755,12 +762,14 @@ export async function auditCopies(
     readonly txnId: string;
     readonly fingerprint: string;
     readonly peers: readonly number[];
+    readonly expiresAt: number;
   }[] = [];
+  let latestWrite: number | null = null;
   for (const copy of copies) {
-    const stub = shard(env, copy);
+    // A new stub per attempt: one that threw may be broken.
     const [ledger, kv] = await Promise.all([
-      withRetry(() => stub.auditLedger()),
-      stub.auditKv(),
+      withRetry(() => shard(env, copy).auditLedger()),
+      withRetry(() => shard(env, copy).auditKv()),
     ]);
     ledgers.push(ledger);
     pendingKvParts += kv.pendingParts;
@@ -768,14 +777,27 @@ export async function auditCopies(
     if (kv.truncated) {
       kvTruncated = true;
     }
+    if (kv.latestWrite !== null) {
+      latestWrite = Math.max(latestWrite ?? kv.latestWrite, kv.latestWrite);
+    }
     for (const commit of kv.commits) {
       kvCommits.push(commit);
       kvCommitSet.add(`${commit.slot}\u0000${txnKey(commit)}`);
     }
   }
+  // A commit record goes once it has expired and a later write to its slot
+  // collects it, so a transaction's records can outlive one another. None
+  // was collected after the copies' latest write, so a record that expires
+  // KV_PAIRING_MARGIN_MS or more after it must still have its peers (whose
+  // records the same commit wrote, a part applied late by recovery at most
+  // that much earlier). Older ones are not checked.
+  const pairedFrom = (latestWrite ?? 0) + KV_PAIRING_MARGIN_MS;
   const unpairedKvSet = new Set<string>();
   if (!kvTruncated) {
     for (const commit of kvCommits) {
+      if (commit.expiresAt < pairedFrom) {
+        continue;
+      }
       const key = txnKey(commit);
       if (
         commit.peers.length === 0 ||
