@@ -1,0 +1,71 @@
+% The MCP endpoint reaches the data only through the data routes.
+%
+% An MCP tool call (src/routes/mcp.ts) is turned into a request for an
+% existing data route and answered in-process by `handleData`
+% (src/routes/data.ts), with the caller's client and scope: so every
+% validation, scope check and router helper an agent meets is the data
+% route's own, and MCP adds no path to a Durable Object (THREAT-MODEL.md,
+% I1, I5, I11, I26). So src/routes/mcp.ts names no module that reaches a
+% Durable Object, R2 or the read cache itself (src/cluster, coordinator,
+% shard, directory, slots, backup, operator, kv/read-cache, kv/large-values)
+% and no route handler but `handleData`: not the /admin ones, and not a
+% data route's own handler around `handleData`'s routing. Every call of
+% `handleData` there comes after `refuseWritesWhenReadOnly` in the same
+% function, so that read-only mode refuses a write tool as it refuses the
+% write itself (`route` lets /mcp through it for that reason).
+% `handleData` is called nowhere else but in src/index.ts (`route`, after
+% the guards: authenticated-routes), and src/routes/data.ts reaches
+% neither the /admin handlers nor the MCP endpoint, so a tool call can
+% reach neither. CONTRIBUTING.md, "Security rules".
+
+mcp_file("src/routes/mcp.ts").
+
+reaching(T) :-
+  ref(_, T, _, _, _),
+  matchesRegex(T, "^src/((cluster|coordinator|shard|directory|slots|backup|operator)/|kv/(read-cache|large-values)\.ts#)").
+
+found(File, Line, Target) :-
+  ref(_, Target, Kind, File, Line),
+  mcp_file(File),
+  matchesRegex(Kind, "^(call|value|use)$"),
+  reaching(Target).
+found(File, Line, Target) :-
+  ref(_, Target, Kind, File, Line),
+  mcp_file(File),
+  matchesRegex(Kind, "^(call|value|use)$"),
+  matchesRegex(Target, "^src/routes/[a-z-]+\.ts#handle"),
+  Target != "src/routes/data.ts#handleData".
+
+% `handleData` called in src/routes/mcp.ts.
+data_call(W, File, Line) :-
+  ts:expr(C, W, call, _, File, Line),
+  mcp_file(File),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/routes/data.ts#handleData").
+gate_at(W, min(Line)) :-
+  data_call(W, _, _),
+  ts:expr(_, W, call, refuseWritesWhenReadOnly, _, Line).
+gated(W) :- gate_at(W, _).
+found(File, Line, "handleData before refuseWritesWhenReadOnly") :-
+  data_call(W, File, Line),
+  gate_at(W, At),
+  Line <= At.
+found(File, Line, "handleData without refuseWritesWhenReadOnly") :-
+  data_call(W, File, Line),
+  !gated(W).
+
+% `handleData` anywhere but `route` and the MCP endpoint.
+found(File, Line, "handleData") :-
+  ref(_, "src/routes/data.ts#handleData", "call", File, Line),
+  startsWith(File, "src/"),
+  File != "src/index.ts",
+  !mcp_file(File).
+
+% The data routing reaches no /admin handler and not the MCP endpoint.
+found(File, Line, Target) :-
+  ref(_, Target, Kind, File, Line),
+  File = "src/routes/data.ts",
+  matchesRegex(Kind, "^(call|value|use)$"),
+  matchesRegex(Target, "^src/routes/(admin|backup|mcp)\.ts#").
+
+found(File, Line, What)

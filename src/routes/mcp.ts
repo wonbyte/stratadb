@@ -1,0 +1,1228 @@
+/**
+ * POST /mcp: a Model Context Protocol server, so that an AI agent can use
+ * stratadb with the bearer token it already has.
+ *
+ * Transport: MCP's Streamable HTTP, answered with JSON only (no SSE
+ * stream, so `GET /mcp` answers 405) and stateless (no session id: every
+ * request carries its token, and nothing is kept between requests). One
+ * JSON-RPC 2.0 message per request; batches were removed from the
+ * protocol in 2025-06-18 and are refused.
+ *
+ * Security: `/mcp` is routed by `route` (src/index.ts) after the same
+ * guards as every data route: rate limit, bearer token (a data token: the
+ * admin token opens no /mcp, as it opens no data route) and residency.
+ * A tool call is then turned into a request for an existing data route
+ * (same method, path with percent-encoded key or id, query, body, and only
+ * the headers that route reads), and that request is answered by
+ * `handleData` (routes/data.ts) in-process, with the caller's client and
+ * scope, after `refuseWritesWhenReadOnly`: never by `fetch` (no outbound
+ * requests, G3), never /admin, and no new path to a Durable Object, so
+ * every validation, scope check and router helper is the data route's own
+ * (semguard `mcp-reaches-data-routes-only`). The rate limit counts the
+ * MCP request once: one tool call per request, so one count per call.
+ * Tool arguments (keys, values, ids) are never logged (G1).
+ */
+
+import { loadConfig, type RuntimeConfig } from "../core/config";
+import { DomainError } from "../core/errors";
+import { log } from "../core/log";
+import {
+  dispatch,
+  jsonResponse,
+  readBodyText,
+  toErrorResponse,
+  type RequestContext,
+} from "../worker/http";
+import {
+  MAX_BATCH_KEYS,
+  MAX_ID_BYTES,
+  MAX_KEY_BYTES,
+} from "../core/validation";
+import {
+  MAX_CHANGES_LIMIT,
+  MAX_READ_KEYS,
+  MAX_SCAN_LIMIT,
+  MAX_TXN_READS,
+  MAX_TXN_WRITES,
+} from "../kv/kv";
+import { MAX_ENTRY_PAGE_SIZE } from "../ledger/ledger";
+import { handleData, refuseWritesWhenReadOnly } from "./data";
+import {
+  CACHE_STATUS_HEADER,
+  EXPIRES_AT_HEADER,
+  MAX_TTL_SECONDS,
+  SNAPSHOT_HEADER,
+  TTL_HEADER,
+} from "./kv";
+import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { MAX_COMMIT_BODY_BYTES } from "./transactions";
+
+/** The MCP versions served, newest first: the first is offered by default. */
+export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
+  "2025-11-25",
+  "2025-06-18",
+];
+
+/** The server's version, as package.json says (test/repo checks it). */
+export const MCP_SERVER_VERSION = "0.1.0";
+
+/** Request header naming the negotiated protocol version. */
+const PROTOCOL_VERSION_HEADER = "mcp-protocol-version";
+
+/** Request header a browser sends: checked against DNS rebinding. */
+const ORIGIN_HEADER = "origin";
+
+/** The caller's token, handed on to the tool call's request. */
+const AUTHORIZATION_HEADER = "authorization";
+
+const CONTENT_TYPE_HEADER = "content-type";
+const CONTENT_LENGTH_HEADER = "content-length";
+const RETRY_AFTER_HEADER = "retry-after";
+const ETAG_HEADER = "etag";
+
+/**
+ * Largest MCP request body: a transaction commit's largest body, plus
+ * room for the JSON-RPC envelope around it.
+ */
+const MAX_MCP_BODY_BYTES = MAX_COMMIT_BODY_BYTES + 64 * 1024;
+
+/** Largest value kv_get puts in a tool result; a larger one is described. */
+const MAX_TOOL_VALUE_BYTES = 1024 * 1024;
+
+/** The longest wait the change feed allows, in seconds (data-rpcs.ts). */
+const MAX_CHANGES_WAIT_SECONDS = 25;
+
+/** JSON-RPC error codes. */
+const PARSE_ERROR = -32700;
+const INVALID_REQUEST = -32600;
+const METHOD_NOT_FOUND = -32601;
+const INVALID_PARAMS = -32602;
+
+const INSTRUCTIONS = [
+  "stratadb is a transactional key-value store and double-entry ledger.",
+  "Every tool acts with this connection's bearer token and only within its scope: a key, prefix or account outside it answers `forbidden`. Call `whoami` first to see what the token may touch.",
+  "Writes are applied at most once per idempotency key. Each write tool returns the `idempotencyKey` it used (generated when you pass none); if a write fails with an outcome that may be unknown (`unavailable`, `overloaded`, `transfer_in_progress`, `internal`, or no answer at all), retry it with that same `idempotency_key` (for a transfer, the same `transfer_id`), never a new one. `read_only`, `rate_limited`, `key_locked`, `stale_map` and `slot_migrating` changed nothing: wait `retryAfter` seconds and retry.",
+  "Avoid lost updates: read with `kv_get`, then write with `if_version`, or commit with `transaction_commit` listing every key you read; `precondition_failed` and `transaction_conflict` mean re-read and try again.",
+  "Keys that are listed, followed or read in one transaction share a {hash tag}, such as `{order:42}:lines`. Ledger amounts are integers in minor units.",
+  "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
+].join(" ");
+
+/** A JSON Schema, the subset tool arguments are described and checked with. */
+interface Schema {
+  readonly type?: string | readonly string[];
+  readonly description?: string;
+  readonly properties?: Readonly<Record<string, Schema>>;
+  readonly required?: readonly string[];
+  readonly additionalProperties?: boolean;
+  readonly items?: Schema;
+  readonly enum?: readonly unknown[];
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly minLength?: number;
+  readonly maxLength?: number;
+  readonly minItems?: number;
+  readonly maxItems?: number;
+}
+
+type Args = Readonly<Record<string, unknown>>;
+
+/** The request a tool call becomes. */
+interface InnerCall {
+  readonly method: "GET" | "PUT" | "DELETE" | "POST";
+  /** Percent-encoded already. */
+  readonly path: string;
+  readonly query?: Readonly<
+    Record<string, string | number | boolean | undefined>
+  >;
+  readonly json?: unknown;
+  readonly text?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  /** The idempotency key sent, reported back whatever the outcome. */
+  readonly idempotencyKey?: string;
+}
+
+/** What a tool's answer is. */
+interface ToolOutcome {
+  readonly ok: boolean;
+  readonly value: Record<string, unknown>;
+}
+
+interface Annotations {
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+  readonly idempotentHint: boolean;
+  readonly openWorldHint: false;
+}
+
+/** The tools' names: fixed, so that a log line may carry one. */
+type McpToolName =
+  | "kv_get"
+  | "kv_put"
+  | "kv_delete"
+  | "kv_list"
+  | "kv_batch_get"
+  | "kv_changes"
+  | "transaction_read"
+  | "transaction_commit"
+  | "ledger_create_account"
+  | "ledger_get_account"
+  | "ledger_list_entries"
+  | "ledger_transfer"
+  | "whoami";
+
+interface Tool {
+  readonly name: McpToolName;
+  readonly title: string;
+  readonly description: string;
+  readonly inputSchema: Schema;
+  readonly outputSchema?: Schema;
+  readonly annotations: Annotations;
+  readonly build: (args: Args) => InnerCall;
+  /** Reads a success (2xx/3xx) answer; the default parses its JSON. */
+  readonly read?: (response: Response, args: Args) => Promise<ToolOutcome>;
+}
+
+const READ: Annotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+function write(destructive: boolean, idempotent: boolean): Annotations {
+  return {
+    readOnlyHint: false,
+    destructiveHint: destructive,
+    idempotentHint: idempotent,
+    openWorldHint: false,
+  };
+}
+
+const KEY: Schema = {
+  type: "string",
+  minLength: 1,
+  maxLength: MAX_KEY_BYTES,
+  description: `A key: at most ${MAX_KEY_BYTES} bytes of UTF-8, may contain slashes; put a {hash tag} in keys that are read or listed together.`,
+};
+const PREFIX: Schema = {
+  type: "string",
+  minLength: 1,
+  maxLength: MAX_KEY_BYTES,
+  description:
+    "A key prefix containing a whole {hash tag}, such as `{user:42}:`, so that every key under it lives in one slot.",
+};
+const ID: Schema = {
+  type: "string",
+  minLength: 1,
+  maxLength: MAX_ID_BYTES,
+  description: `At most ${MAX_ID_BYTES} characters of A-Z a-z 0-9 _ . : @ -`,
+};
+const SNAPSHOT: Schema = {
+  type: "integer",
+  minimum: 0,
+  description:
+    "A snapshot number an earlier answer gave: read as of then (kept for five minutes).",
+};
+const IDEMPOTENCY_KEY: Schema = {
+  ...ID,
+  description:
+    "Makes the write safe to retry: the same key replays the first result instead of writing again (kept 24 hours). Must not start with `auto:` or `@`. Leave it out and one is generated and returned as `idempotencyKey`: pass that back when retrying after an unknown outcome.",
+};
+const VERSION: Schema = {
+  type: "integer",
+  minimum: 0,
+  description:
+    "Write only if the key is still at this version (from kv_get); otherwise the answer is precondition_failed and nothing changes.",
+};
+
+function object(
+  properties: Readonly<Record<string, Schema>>,
+  required: readonly string[] = [],
+): Schema {
+  return { type: "object", properties, required, additionalProperties: false };
+}
+
+/** An output schema: what a success holds, for clients that show it. */
+function output(properties: Readonly<Record<string, Schema>>): Schema {
+  return { type: "object", properties };
+}
+
+/** A required string argument (checked against the schema already). */
+function str(args: Args, name: string): string {
+  const value = args[name];
+  return typeof value === "string" ? value : "";
+}
+
+/** An optional query value: a string, number or boolean argument. */
+function opt(args: Args, name: string): string | number | boolean | undefined {
+  const value = args[name];
+  return typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+    ? value
+    : undefined;
+}
+
+function encode(part: string): string {
+  return encodeURIComponent(part);
+}
+
+/** The key a write is sent with: the agent's, or a new one. */
+function idempotencyKeyOf(args: Args): string {
+  const supplied = args["idempotency_key"];
+  return typeof supplied === "string" ? supplied : `mcp-${crypto.randomUUID()}`;
+}
+
+/** A write condition as the key-value routes take it. */
+function conditionHeaders(args: Args): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (args["if_version"] !== undefined) {
+    headers["if-match"] = `"${String(args["if_version"])}"`;
+  }
+  if (args["if_absent"] === true) {
+    headers["if-none-match"] = "*";
+  }
+  return headers;
+}
+
+/** A header's whole number, as a number; null when absent or other. */
+function wholeNumber(raw: string | null): number | null {
+  return raw !== null && /^\d{1,15}$/.test(raw) ? Number(raw) : null;
+}
+
+function etagVersion(response: Response): number | null {
+  const raw = response.headers.get(ETAG_HEADER);
+  const match = raw === null ? undefined : /^"(\d{1,15})"$/.exec(raw)?.[1];
+  return match === undefined ? null : Number(match);
+}
+
+function replayed(response: Response): boolean {
+  return response.headers.get(REPLAYED_HEADER) === "true";
+}
+
+/** A success's JSON body, which every data route but GET /kv/<key> sends. */
+async function jsonBody(response: Response): Promise<Record<string, unknown>> {
+  const parsed: unknown = await response.json();
+  return isObject(parsed) ? parsed : { result: parsed };
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Bytes as base64, a slice at a time. */
+function base64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let start = 0; start < bytes.byteLength; start += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** kv_get: the value and its metadata from GET /kv/<key>. */
+async function readValue(response: Response, args: Args): Promise<ToolOutcome> {
+  const key = str(args, "key");
+  const version = etagVersion(response);
+  const meta = {
+    key,
+    found: true,
+    version,
+    snapshot: wholeNumber(response.headers.get(SNAPSHOT_HEADER)),
+    expiresAt: wholeNumber(response.headers.get(EXPIRES_AT_HEADER)),
+    cache: response.headers.get(CACHE_STATUS_HEADER),
+  };
+  const size = wholeNumber(response.headers.get(CONTENT_LENGTH_HEADER));
+  if (size !== null && size > MAX_TOOL_VALUE_BYTES) {
+    await response.body?.cancel();
+    return {
+      ok: true,
+      value: {
+        ...meta,
+        value: null,
+        size,
+        omitted: `the value is ${size} bytes; MCP results carry values of up to ${MAX_TOOL_VALUE_BYTES} bytes, read it with GET /kv/<key>`,
+      },
+    };
+  }
+  const text = (
+    response.headers.get(CONTENT_TYPE_HEADER) ?? "text/plain"
+  ).startsWith("text/plain");
+  if (text) {
+    return { ok: true, value: { ...meta, value: await response.text() } };
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return {
+    ok: true,
+    value: {
+      ...meta,
+      value: base64(bytes),
+      encoding: "base64",
+      size: bytes.byteLength,
+    },
+  };
+}
+
+const TOOLS: readonly Tool[] = [
+  {
+    name: "kv_get",
+    title: "Read a key",
+    description:
+      "Reads one key's latest value (or its value at `snapshot`). Answers `found: false` when the key does not exist. Returns the `version` to pass as `if_version` to kv_put or kv_delete, and the slot `snapshot` it was read at. Values over 1 MiB are described, not returned; binary values come base64-encoded.",
+    inputSchema: object({ key: KEY, snapshot: SNAPSHOT }, ["key"]),
+    outputSchema: output({
+      key: { type: "string" },
+      found: { type: "boolean" },
+      value: { type: ["string", "null"] },
+      version: { type: ["integer", "null"] },
+      snapshot: { type: ["integer", "null"] },
+      expiresAt: { type: ["integer", "null"] },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: `/kv/${encode(str(args, "key"))}`,
+      query: { snapshot: opt(args, "snapshot") },
+    }),
+    read: readValue,
+  },
+  {
+    name: "kv_put",
+    title: "Write a key",
+    description:
+      "Writes a text value to a key, replacing what is there. `if_version` writes only if the key is still at that version, `if_absent` only if it does not exist (else `precondition_failed`, nothing written); `ttl` makes it expire after that many seconds. Returns `outcome` (created or updated), the new `version`, and the `idempotencyKey` used: retry an unknown outcome with it.",
+    inputSchema: object(
+      {
+        key: KEY,
+        value: {
+          type: "string",
+          description: "The value, stored byte for byte as UTF-8 text.",
+        },
+        ttl: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_TTL_SECONDS,
+          description: "Seconds until the key expires; leave out to keep it.",
+        },
+        if_version: VERSION,
+        if_absent: {
+          type: "boolean",
+          description: "Create the key only if it does not exist.",
+        },
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["key", "value"],
+    ),
+    outputSchema: output({
+      key: { type: "string" },
+      outcome: { type: "string", enum: ["created", "updated"] },
+      version: { type: "integer" },
+      replayed: { type: "boolean" },
+      idempotencyKey: { type: "string" },
+    }),
+    annotations: write(true, true),
+    build: (args) => {
+      const idempotencyKey = idempotencyKeyOf(args);
+      return {
+        method: "PUT",
+        path: `/kv/${encode(str(args, "key"))}`,
+        text: str(args, "value"),
+        headers: {
+          ...conditionHeaders(args),
+          ...(args["ttl"] === undefined
+            ? {}
+            : { [TTL_HEADER]: String(args["ttl"]) }),
+          [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
+        },
+        idempotencyKey,
+      };
+    },
+    read: async (response) => ({
+      ok: true,
+      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "kv_delete",
+    title: "Delete a key",
+    description:
+      "Deletes a key. Succeeds whether or not it existed. `if_version` deletes only if the key is still at that version. Returns the `idempotencyKey` used: retry an unknown outcome with it.",
+    inputSchema: object(
+      { key: KEY, if_version: VERSION, idempotency_key: IDEMPOTENCY_KEY },
+      ["key"],
+    ),
+    outputSchema: output({
+      key: { type: "string" },
+      deleted: { type: "boolean" },
+      snapshot: { type: ["integer", "null"] },
+      idempotencyKey: { type: "string" },
+    }),
+    annotations: write(true, true),
+    build: (args) => {
+      const idempotencyKey = idempotencyKeyOf(args);
+      return {
+        method: "DELETE",
+        path: `/kv/${encode(str(args, "key"))}`,
+        headers: {
+          ...conditionHeaders(args),
+          [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
+        },
+        idempotencyKey,
+      };
+    },
+    read: async (response, args) => {
+      await response.body?.cancel();
+      return {
+        ok: true,
+        value: {
+          key: str(args, "key"),
+          deleted: true,
+          snapshot: wholeNumber(response.headers.get(SNAPSHOT_HEADER)),
+        },
+      };
+    },
+  },
+  {
+    name: "kv_list",
+    title: "List keys under a prefix",
+    description:
+      "Lists the live keys that start with `prefix` (which must contain a whole {hash tag}), in key order, with values unless `values` is false. A page holds at most `limit` items; while `next` is not null, call again with `after: next` and the same `snapshot` to get the following page (a page may be empty and still have a next).",
+    inputSchema: object(
+      {
+        prefix: PREFIX,
+        after: {
+          type: "string",
+          description: "The `next` of the previous page.",
+        },
+        limit: { type: "integer", minimum: 1, maximum: MAX_SCAN_LIMIT },
+        snapshot: SNAPSHOT,
+        values: {
+          type: "boolean",
+          description: "false lists keys and versions only.",
+        },
+      },
+      ["prefix"],
+    ),
+    outputSchema: output({
+      slot: { type: "integer" },
+      snapshot: { type: "integer" },
+      items: { type: "array" },
+      next: { type: ["string", "null"] },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: "/kv",
+      query: {
+        prefix: str(args, "prefix"),
+        after: opt(args, "after"),
+        limit: opt(args, "limit"),
+        snapshot: opt(args, "snapshot"),
+        values: opt(args, "values"),
+      },
+    }),
+  },
+  {
+    name: "kv_batch_get",
+    title: "Read several keys",
+    description: `Reads up to ${MAX_BATCH_KEYS} keys from any slots in one call. Items come in request order; a missing key has value and version null. Keys of one slot are read at one snapshot, but the batch is not one snapshot across slots (use transaction_read for that).`,
+    inputSchema: object(
+      {
+        keys: {
+          type: "array",
+          items: KEY,
+          minItems: 1,
+          maxItems: MAX_BATCH_KEYS,
+        },
+      },
+      ["keys"],
+    ),
+    outputSchema: output({
+      items: { type: "array" },
+      snapshots: { type: "object" },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "POST",
+      path: "/batch/get",
+      json: { keys: args["keys"] },
+    }),
+  },
+  {
+    name: "kv_changes",
+    title: "Follow changes under a prefix",
+    description: `The change feed of a prefix (with a whole {hash tag}): puts and deletes in commit order. Without \`cursor\` it returns the cursor of now and no changes: take it, read the current data, then call again with it. Pass back the returned \`cursor\` each time; \`more: true\` means call again at once. \`wait\` (0 to ${MAX_CHANGES_WAIT_SECONDS} seconds) waits for a change when there is none. \`cursor_expired\` means read the data again and start from a new cursor.`,
+    inputSchema: object(
+      {
+        prefix: PREFIX,
+        cursor: {
+          type: "string",
+          description: "The cursor the previous call returned.",
+        },
+        limit: { type: "integer", minimum: 1, maximum: MAX_CHANGES_LIMIT },
+        wait: {
+          type: "integer",
+          minimum: 0,
+          maximum: MAX_CHANGES_WAIT_SECONDS,
+        },
+      },
+      ["prefix"],
+    ),
+    outputSchema: output({
+      slot: { type: "integer" },
+      cursor: { type: "string" },
+      changes: { type: "array" },
+      more: { type: "boolean" },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: "/kv-changes",
+      query: {
+        prefix: str(args, "prefix"),
+        cursor: opt(args, "cursor"),
+        limit: opt(args, "limit"),
+        wait: opt(args, "wait"),
+      },
+    }),
+  },
+  {
+    name: "transaction_read",
+    title: "Read keys at one snapshot",
+    description: `Reads up to ${MAX_READ_KEYS} keys, which must share a slot (one {hash tag}), at one consistent snapshot. Returns each key's value and version: list them as \`reads\` in transaction_commit.`,
+    inputSchema: object(
+      {
+        keys: {
+          type: "array",
+          items: KEY,
+          minItems: 1,
+          maxItems: MAX_READ_KEYS,
+        },
+        snapshot: SNAPSHOT,
+      },
+      ["keys"],
+    ),
+    outputSchema: output({
+      snapshot: { type: "integer" },
+      items: { type: "array" },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "POST",
+      path: "/transactions/read",
+      json: { keys: args["keys"], snapshot: args["snapshot"] },
+    }),
+  },
+  {
+    name: "transaction_commit",
+    title: "Commit writes atomically",
+    description: `Applies every write (\`{key, value}\`, optionally with \`ttl\` seconds, or \`{key, delete: true}\`) atomically, only if every key in \`reads\` is still at the listed version (null: still absent); otherwise \`transaction_conflict\` and nothing is written. List every key the decision was based on, not only those written. At most ${MAX_TXN_READS} reads and ${MAX_TXN_WRITES} writes; values are text up to 64 KiB. Writes may span slots. Returns the new versions and the \`idempotencyKey\` used: retry an unknown outcome with it.`,
+    inputSchema: object(
+      {
+        reads: {
+          type: "array",
+          maxItems: MAX_TXN_READS,
+          items: object(
+            {
+              key: KEY,
+              version: {
+                type: ["integer", "null"],
+                minimum: 0,
+                description:
+                  "The version read; null for a key that was absent.",
+              },
+            },
+            ["key", "version"],
+          ),
+        },
+        writes: {
+          type: "array",
+          maxItems: MAX_TXN_WRITES,
+          items: object(
+            {
+              key: KEY,
+              value: { type: "string" },
+              ttl: { type: "integer", minimum: 1, maximum: MAX_TTL_SECONDS },
+              delete: { type: "boolean" },
+            },
+            ["key"],
+          ),
+        },
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["writes"],
+    ),
+    outputSchema: output({
+      snapshots: { type: "object" },
+      versions: { type: "object" },
+      replayed: { type: "boolean" },
+      idempotencyKey: { type: "string" },
+    }),
+    annotations: write(true, false),
+    build: (args) => {
+      const idempotencyKey = idempotencyKeyOf(args);
+      return {
+        method: "POST",
+        path: "/transactions/commit",
+        json: { reads: args["reads"] ?? [], writes: args["writes"] },
+        headers: { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey },
+        idempotencyKey,
+      };
+    },
+    read: async (response) => ({
+      ok: true,
+      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "ledger_create_account",
+    title: "Open a ledger account",
+    description:
+      'Opens a ledger account, or answers the existing one (`created: false`). A "user" account (the default) can never go negative; a "system" account can, so money enters the ledger by a transfer out of one (needs ledger access system).',
+    inputSchema: object(
+      {
+        account_id: ID,
+        kind: { type: "string", enum: ["user", "system"] },
+      },
+      ["account_id"],
+    ),
+    outputSchema: output({
+      accountId: { type: "string" },
+      kind: { type: "string" },
+      balance: { type: "integer" },
+      created: { type: "boolean" },
+    }),
+    annotations: write(false, true),
+    build: (args) => ({
+      method: "PUT",
+      path: `/ledger/accounts/${encode(str(args, "account_id"))}`,
+      json: args["kind"] === undefined ? {} : { kind: args["kind"] },
+    }),
+    read: async (response) => ({
+      ok: true,
+      value: {
+        ...(await jsonBody(response)),
+        created: response.status === 201,
+      },
+    }),
+  },
+  {
+    name: "ledger_get_account",
+    title: "Read a ledger account",
+    description:
+      "Reads an account: its kind and balance (integer minor units, such as cents). Never cached.",
+    inputSchema: object({ account_id: ID }, ["account_id"]),
+    outputSchema: output({
+      accountId: { type: "string" },
+      kind: { type: "string" },
+      balance: { type: "integer" },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: `/ledger/accounts/${encode(str(args, "account_id"))}`,
+    }),
+  },
+  {
+    name: "ledger_list_entries",
+    title: "List a ledger account's entries",
+    description: `Pages through an account's history, oldest first: at most \`limit\` entries (up to ${MAX_ENTRY_PAGE_SIZE}) after the entry sequence \`after\`.`,
+    inputSchema: object(
+      {
+        account_id: ID,
+        after: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: MAX_ENTRY_PAGE_SIZE },
+      },
+      ["account_id"],
+    ),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: `/ledger/accounts/${encode(str(args, "account_id"))}/entries`,
+      query: {
+        after: opt(args, "after"),
+        limit: opt(args, "limit"),
+      },
+    }),
+  },
+  {
+    name: "ledger_transfer",
+    title: "Transfer money",
+    description:
+      "Moves `amount` (a positive integer in minor units) from one account to another, at most once per `transfer_id`: choose a new, unique id for each transfer and keep it. Repeating the same call replays the stored transfer (`replayed: true`) and moves no money; the same id with other parameters is `idempotency_conflict`. On an unknown outcome (`unavailable`, `transfer_in_progress`), retry with the same transfer_id. `insufficient_funds` means nothing moved.",
+    inputSchema: object(
+      {
+        transfer_id: {
+          ...ID,
+          description:
+            "The transfer's id, unique for the whole deployment; with account prefixes in the token's scope it must start with one of them.",
+        },
+        from_account: ID,
+        to_account: ID,
+        amount: { type: "integer", minimum: 1 },
+      },
+      ["transfer_id", "from_account", "to_account", "amount"],
+    ),
+    annotations: write(true, true),
+    build: (args) => ({
+      method: "POST",
+      path: "/ledger/transfers",
+      json: {
+        fromAccount: args["from_account"],
+        toAccount: args["to_account"],
+        amount: args["amount"],
+      },
+      headers: { [IDEMPOTENCY_KEY_HEADER]: str(args, "transfer_id") },
+      idempotencyKey: str(args, "transfer_id"),
+    }),
+    read: async (response) => ({
+      ok: true,
+      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "whoami",
+    title: "Describe this token",
+    description:
+      "Describes the token this connection uses: its client name, the key prefixes, ledger access and account prefixes it may use, and its limits. Call it first to know what the other tools may touch.",
+    inputSchema: object({}),
+    annotations: READ,
+    build: () => ({ method: "GET", path: "/whoami" }),
+  },
+];
+
+const TOOLS_BY_NAME: ReadonlyMap<string, Tool> = new Map(
+  TOOLS.map((tool) => [tool.name, tool]),
+);
+
+/** The tools as tools/list answers them. */
+export function toolList(): Record<string, unknown>[] {
+  return TOOLS.map((tool) => ({
+    name: tool.name,
+    title: tool.title,
+    description: tool.description,
+    inputSchema: tool.inputSchema,
+    ...(tool.outputSchema === undefined
+      ? {}
+      : { outputSchema: tool.outputSchema }),
+    annotations: { title: tool.title, ...tool.annotations },
+  }));
+}
+
+function typeOf(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  if (Array.isArray(value)) {
+    return "array";
+  }
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) ? "integer" : "number";
+  }
+  return typeof value;
+}
+
+/**
+ * Checks a value against a schema of the subset above. Returns what is
+ * wrong, naming the argument but never quoting its value, or null.
+ */
+export function schemaProblem(
+  value: unknown,
+  schema: Schema,
+  at: string,
+): string | null {
+  const actual = typeOf(value);
+  if (schema.type !== undefined) {
+    const types: readonly string[] =
+      typeof schema.type === "string" ? [schema.type] : schema.type;
+    const matches = types.some(
+      (type) => type === actual || (type === "number" && actual === "integer"),
+    );
+    if (!matches) {
+      return `${at} must be ${types.join(" or ")}`;
+    }
+  }
+  if (schema.enum !== undefined && !schema.enum.includes(value)) {
+    return `${at} must be one of: ${schema.enum.join(", ")}`;
+  }
+  if (typeof value === "number") {
+    if (schema.minimum !== undefined && value < schema.minimum) {
+      return `${at} must be at least ${schema.minimum}`;
+    }
+    if (schema.maximum !== undefined && value > schema.maximum) {
+      return `${at} must be at most ${schema.maximum}`;
+    }
+  }
+  if (typeof value === "string") {
+    if (schema.minLength !== undefined && value.length < schema.minLength) {
+      return `${at} must not be empty`;
+    }
+    // A string of more UTF-16 code units than the limit's bytes has more
+    // bytes too; the route checks the byte limit exactly.
+    if (schema.maxLength !== undefined && value.length > schema.maxLength) {
+      return `${at} must be at most ${schema.maxLength} characters`;
+    }
+  }
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) {
+      return `${at} must have at least ${schema.minItems} items`;
+    }
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+      return `${at} must have at most ${schema.maxItems} items`;
+    }
+    if (schema.items !== undefined) {
+      for (const [index, item] of value.entries()) {
+        const problem = schemaProblem(item, schema.items, `${at}[${index}]`);
+        if (problem !== null) {
+          return problem;
+        }
+      }
+    }
+  }
+  if (isObject(value)) {
+    const properties = schema.properties ?? {};
+    for (const name of schema.required ?? []) {
+      if (!Object.hasOwn(value, name)) {
+        return `${at}.${name} is required`;
+      }
+    }
+    for (const [name, item] of Object.entries(value)) {
+      const property = Object.hasOwn(properties, name)
+        ? properties[name]
+        : undefined;
+      if (property === undefined) {
+        if (schema.additionalProperties === false) {
+          return `${at} has an unknown argument; the arguments are: ${Object.keys(properties).join(", ") || "none"}`;
+        }
+        continue;
+      }
+      const problem = schemaProblem(item, property, `${at}.${name}`);
+      if (problem !== null) {
+        return problem;
+      }
+    }
+  }
+  return null;
+}
+
+/** Answers a tool call's request: what a data route answers to it. */
+export type InnerRoute = (ctx: RequestContext) => Promise<Response>;
+
+/**
+ * The one way a tool call reaches the data: read-only mode is checked on
+ * the call's own request (a write is refused, a read answered), then
+ * handleData routes it, as `route` routes a client's. Errors become the
+ * API's error response, as for any request.
+ */
+function dataRoute(config: RuntimeConfig): InnerRoute {
+  return async (ctx) => {
+    try {
+      refuseWritesWhenReadOnly(ctx, config);
+      return await handleData(ctx);
+    } catch (error) {
+      return toErrorResponse(error, ctx.requestId);
+    }
+  };
+}
+
+/**
+ * The tool call's request. Only what the data route reads is set: the
+ * caller's token (already checked for this request), the content type
+ * and the tool's own headers; nothing else of the caller's request is
+ * copied, so no header reaches the route around the tool's arguments.
+ * @returns null when the path does not survive URL parsing as built (a
+ *   key or id of "." or "..", which URL normalization would fold).
+ */
+function innerRequest(ctx: RequestContext, call: InnerCall): Request | null {
+  // The query is written out here, each part percent-encoded, so that
+  // the route reads every parameter from the URL as it reads a client's.
+  const query = Object.entries(call.query ?? {})
+    .filter(([, value]) => value !== undefined)
+    .map(
+      ([name, value]) =>
+        `${encodeURIComponent(name)}=${encodeURIComponent(String(value))}`,
+    )
+    .join("&");
+  const url = new URL(
+    query === "" ? call.path : `${call.path}?${query}`,
+    ctx.url.origin,
+  );
+  if (url.pathname !== call.path) {
+    return null;
+  }
+  const headers = new Headers(call.headers ?? {});
+  const authorization = ctx.request.headers.get(AUTHORIZATION_HEADER);
+  if (authorization !== null) {
+    headers.set(AUTHORIZATION_HEADER, authorization);
+  }
+  let body: string | null = null;
+  if (call.json !== undefined) {
+    body = JSON.stringify(call.json);
+    headers.set(CONTENT_TYPE_HEADER, "application/json");
+  } else if (call.text !== undefined) {
+    body = call.text;
+    headers.set(CONTENT_TYPE_HEADER, "text/plain; charset=utf-8");
+  }
+  return new Request(url, { method: call.method, headers, body });
+}
+
+/** An error answer as a tool result: its body, whatever fields it has. */
+async function errorOutcome(response: Response): Promise<ToolOutcome> {
+  let body: unknown = null;
+  if (
+    (response.headers.get(CONTENT_TYPE_HEADER) ?? "").includes(
+      "application/json",
+    )
+  ) {
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+  } else {
+    await response.body?.cancel();
+  }
+  const retryAfter = wholeNumber(response.headers.get(RETRY_AFTER_HEADER));
+  return {
+    ok: false,
+    value: {
+      ...(isObject(body)
+        ? body
+        : {
+            error: "internal",
+            reason: `the route answered ${response.status}`,
+          }),
+      status: response.status,
+      ...(retryAfter === null ? {} : { retryAfter }),
+    },
+  };
+}
+
+function toolResult(
+  value: Record<string, unknown>,
+  isError: boolean,
+): Record<string, unknown> {
+  return {
+    content: [{ type: "text", text: JSON.stringify(value) }],
+    structuredContent: value,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+/** Runs one tool call through the data routes. */
+async function callTool(
+  ctx: RequestContext,
+  tool: Tool,
+  args: Args,
+  inner: InnerRoute,
+): Promise<Record<string, unknown>> {
+  const problem = schemaProblem(args, tool.inputSchema, "arguments");
+  if (problem !== null) {
+    // An argument error is the model's to fix: a tool error, which it
+    // sees, not a protocol error (MCP 2025-11-25).
+    return toolResult(
+      { error: "invalid_request", reason: problem, requestId: ctx.requestId },
+      true,
+    );
+  }
+  const call = tool.build(args);
+  const request = innerRequest(ctx, call);
+  if (request === null) {
+    return toolResult(
+      {
+        error: "invalid_request",
+        reason: 'a key or id must not be "." or ".."',
+        requestId: ctx.requestId,
+      },
+      true,
+    );
+  }
+  const response = await inner({
+    request,
+    env: ctx.env,
+    url: new URL(request.url),
+    requestId: ctx.requestId,
+    waitUntil: ctx.waitUntil,
+    client: ctx.client,
+    auth: ctx.auth,
+    scope: ctx.scope,
+  });
+  let outcome: ToolOutcome;
+  if (response.status >= 400) {
+    outcome =
+      tool.name === "kv_get" && response.status === 404
+        ? await missingKey(response, args)
+        : await errorOutcome(response);
+  } else {
+    outcome =
+      tool.read === undefined
+        ? { ok: true, value: await jsonBody(response) }
+        : await tool.read(response, args);
+  }
+  const value =
+    call.idempotencyKey === undefined
+      ? outcome.value
+      : { ...outcome.value, idempotencyKey: call.idempotencyKey };
+  // The tool's name and how it ended; never its arguments [G1].
+  const toolName: McpToolName = tool.name;
+  const status: number = response.status;
+  log("info", "mcp tool call", { requestId: ctx.requestId, toolName, status });
+  return toolResult(value, !outcome.ok);
+}
+
+/** kv_get of a key that does not exist: an answer, not an error. */
+async function missingKey(
+  response: Response,
+  args: Args,
+): Promise<ToolOutcome> {
+  const error = await errorOutcome(response);
+  if (error.value["error"] !== "not_found") {
+    return error;
+  }
+  return {
+    ok: true,
+    value: {
+      key: str(args, "key"),
+      found: false,
+      value: null,
+      version: null,
+      snapshot: wholeNumber(response.headers.get(SNAPSHOT_HEADER)),
+    },
+  };
+}
+
+type Id = string | number;
+
+function rpcResult(id: Id, result: unknown): Response {
+  return jsonResponse(200, { jsonrpc: "2.0", id, result });
+}
+
+function rpcError(
+  id: Id | null,
+  code: number,
+  message: string,
+  status = 200,
+): Response {
+  return jsonResponse(status, { jsonrpc: "2.0", id, error: { code, message } });
+}
+
+function isId(value: unknown): value is Id {
+  return (
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isSafeInteger(value))
+  );
+}
+
+/**
+ * Answers one MCP message. `inner` answers tool calls' requests: the data
+ * routes in production, a stand-in in tests.
+ */
+export async function answerMcp(
+  ctx: RequestContext,
+  inner: InnerRoute,
+): Promise<Response> {
+  // A browser's request from another origin is refused, against DNS
+  // rebinding (MCP transport, "Security Warning"). Agents send no Origin.
+  const origin = ctx.request.headers.get(ORIGIN_HEADER);
+  if (origin !== null && origin !== ctx.url.origin) {
+    throw new DomainError(
+      "forbidden",
+      "requests from a browser origin are refused",
+    );
+  }
+  const text = await readBodyText(ctx.request, MAX_MCP_BODY_BYTES);
+  let message: unknown;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return rpcError(null, PARSE_ERROR, "the body is not valid JSON", 400);
+  }
+  if (Array.isArray(message)) {
+    return rpcError(null, INVALID_REQUEST, "batches are not supported", 400);
+  }
+  if (!isObject(message) || message["jsonrpc"] !== "2.0") {
+    return rpcError(null, INVALID_REQUEST, "not a JSON-RPC 2.0 message", 400);
+  }
+  const method = message["method"];
+  const id = message["id"];
+  if (method === undefined && id !== undefined) {
+    // A response to a request of ours: there are none, so nothing to do.
+    return new Response(null, { status: 202 });
+  }
+  if (typeof method !== "string") {
+    return rpcError(null, INVALID_REQUEST, "method must be a string", 400);
+  }
+  if (id === undefined) {
+    // A notification (notifications/initialized, .../cancelled): nothing
+    // to answer, and nothing kept, since the server is stateless.
+    return new Response(null, { status: 202 });
+  }
+  if (!isId(id)) {
+    return rpcError(
+      null,
+      INVALID_REQUEST,
+      "id must be a string or an integer",
+      400,
+    );
+  }
+  const version = ctx.request.headers.get(PROTOCOL_VERSION_HEADER);
+  if (
+    method !== "initialize" &&
+    version !== null &&
+    !MCP_PROTOCOL_VERSIONS.includes(version)
+  ) {
+    return rpcError(
+      id,
+      INVALID_REQUEST,
+      `unsupported MCP-Protocol-Version; supported: ${MCP_PROTOCOL_VERSIONS.join(", ")}`,
+      400,
+    );
+  }
+  const params = message["params"] ?? {};
+  if (!isObject(params)) {
+    return rpcError(id, INVALID_PARAMS, "params must be an object");
+  }
+  switch (method) {
+    case "initialize": {
+      const requested = params["protocolVersion"];
+      if (typeof requested !== "string") {
+        return rpcError(id, INVALID_PARAMS, "protocolVersion must be a string");
+      }
+      return rpcResult(id, {
+        protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested)
+          ? requested
+          : MCP_PROTOCOL_VERSIONS[0],
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "stratadb", version: MCP_SERVER_VERSION },
+        instructions: INSTRUCTIONS,
+      });
+    }
+    case "ping":
+      return rpcResult(id, {});
+    case "tools/list":
+      return rpcResult(id, { tools: toolList() });
+    case "tools/call": {
+      const name = params["name"];
+      const args = params["arguments"] ?? {};
+      if (typeof name !== "string") {
+        return rpcError(id, INVALID_PARAMS, "name must be a string");
+      }
+      const tool = TOOLS_BY_NAME.get(name);
+      if (tool === undefined) {
+        return rpcError(id, INVALID_PARAMS, "unknown tool; see tools/list");
+      }
+      if (!isObject(args)) {
+        return rpcError(id, INVALID_PARAMS, "arguments must be an object");
+      }
+      return rpcResult(id, await callTool(ctx, tool, args, inner));
+    }
+    default:
+      return rpcError(id, METHOD_NOT_FOUND, "method not found");
+  }
+}
+
+/** Handles /mcp: POST only; no SSE stream to GET. */
+export function handleMcp(ctx: RequestContext): Promise<Response> | Response {
+  return dispatch(ctx, {
+    POST: async () => answerMcp(ctx, dataRoute(await loadConfig(ctx.env))),
+  });
+}

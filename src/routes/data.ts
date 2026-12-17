@@ -1,0 +1,161 @@
+/**
+ * The data routes, behind the guards: everything a data token may reach,
+ * and nothing an operator's token alone may.
+ *
+ * `route` (src/index.ts) authenticates, rate limits and checks read-only
+ * mode, then hands a data request here. The MCP endpoint (routes/mcp.ts)
+ * hands its tool calls here too, as in-process requests built from the
+ * caller's own, already authenticated, request: so an agent goes through
+ * the same validation, scope checks and router helpers as any client, and
+ * no other path reaches a Durable Object. /admin and /mcp are not routed
+ * here: an MCP tool can reach neither (semguard
+ * `mcp-reaches-data-routes-only`).
+ */
+
+import type { RuntimeConfig } from "../core/config";
+import { DomainError } from "../core/errors";
+import { dispatch, jsonResponse, type RequestContext } from "../worker/http";
+import { warmShardMap } from "../cluster/router";
+import { handleKv, handleKvChanges, handleKvCollection } from "./kv";
+import { handleBatch } from "./batch";
+import { handleLedger } from "./ledger";
+import { handleTransactions } from "./transactions";
+import { handleWhoami } from "./whoami";
+
+const KV_PREFIX = "/kv/";
+const LEDGER_PREFIX = "/ledger/";
+const TRANSACTIONS_PREFIX = "/transactions/";
+const BATCH_PREFIX = "/batch/";
+
+/** The operator routes' prefix: the admin token's, and only its. */
+export const ADMIN_PREFIX = "/admin/";
+
+/** The MCP endpoint (routes/mcp.ts). */
+export const MCP_PATH = "/mcp";
+
+/**
+ * Percent-decodes one piece of a URL path.
+ * @throws DomainError `invalid_request` on malformed percent-encoding.
+ */
+export function decodePath(encoded: string): string {
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    throw new DomainError(
+      "invalid_request",
+      "the URL path is not valid percent-encoding",
+    );
+  }
+}
+
+export function notFound(): never {
+  throw new DomainError("not_found", "no such route");
+}
+
+/** Methods that never change data. */
+const READ_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/** The POST routes that only read. */
+const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
+  "/transactions/read",
+  "/batch/get",
+]);
+
+/**
+ * Refuses, before any data route, a request that could change data when
+ * its caller or the deployment may only read:
+ *
+ *  - a read-only client (`scope.readOnly`, clients.ts) is refused with
+ *    403 `forbidden`, whatever route it names: it may only read
+ *    (THREAT-MODEL.md, I5);
+ *  - while the operator's maintenance switch (config.ts) is on, every
+ *    such request is refused with 503 `read_only`.
+ *
+ * Admin routes are not data writes and stay usable (the admin token is
+ * never read-only), otherwise the switch could not be turned off again. /mcp is
+ * let through here because what an MCP request does depends on the tool
+ * it calls: routes/mcp.ts checks each tool call's own request with this
+ * same function before it reaches a data route, so a write tool is
+ * refused and a read tool answered.
+ */
+export function refuseWritesWhenReadOnly(
+  ctx: RequestContext,
+  config: RuntimeConfig,
+): void {
+  const path = ctx.url.pathname;
+  if (
+    READ_METHODS.has(ctx.request.method) ||
+    path.startsWith(ADMIN_PREFIX) ||
+    path === MCP_PATH
+  ) {
+    return;
+  }
+  if (
+    ctx.request.method === "POST" &&
+    READ_ONLY_POST_PATHS.has(decodePath(path))
+  ) {
+    return;
+  }
+  if (ctx.scope.readOnly) {
+    throw new DomainError(
+      "forbidden",
+      "this token is read-only: it may only read",
+    );
+  }
+  if (config.readOnly) {
+    throw new DomainError(
+      "read_only",
+      "the service is in read-only mode for maintenance; retry later",
+    );
+  }
+}
+
+/**
+ * Routes an authenticated data request: the key-value, batch, ledger and
+ * transaction routes. Never /admin, never /mcp.
+ */
+export function handleData(ctx: RequestContext): Promise<Response> | Response {
+  const path = ctx.url.pathname;
+  // Fetches the shard map hint (if this isolate's copy has expired) while
+  // the rest of the request is prepared, instead of after it.
+  if (
+    path.startsWith(KV_PREFIX) ||
+    path === "/kv" ||
+    path === "/kv-changes" ||
+    path.startsWith(TRANSACTIONS_PREFIX) ||
+    path.startsWith(BATCH_PREFIX)
+  ) {
+    warmShardMap(ctx.env, ctx.waitUntil);
+  }
+  if (path === "/") {
+    return dispatch(ctx, {
+      GET: () => jsonResponse(200, { service: "stratadb" }),
+    });
+  }
+  if (path === "/whoami") {
+    return handleWhoami(ctx);
+  }
+  if (path === "/kv") {
+    return handleKvCollection(ctx);
+  }
+  if (path === "/kv-changes") {
+    return handleKvChanges(ctx);
+  }
+  if (path.startsWith(BATCH_PREFIX)) {
+    const segments = path.slice(BATCH_PREFIX.length).split("/");
+    return handleBatch(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  if (path.startsWith(KV_PREFIX)) {
+    // Everything after the prefix is the key, so keys may contain slashes.
+    return handleKv(ctx, decodePath(path.slice(KV_PREFIX.length)));
+  }
+  if (path.startsWith(LEDGER_PREFIX)) {
+    const segments = path.slice(LEDGER_PREFIX.length).split("/");
+    return handleLedger(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  if (path.startsWith(TRANSACTIONS_PREFIX)) {
+    const segments = path.slice(TRANSACTIONS_PREFIX.length).split("/");
+    return handleTransactions(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  return notFound();
+}

@@ -8,7 +8,7 @@
 
 import { NO_SCOPE } from "./worker/clients";
 import { requireBearerToken } from "./worker/auth";
-import { loadConfig, type RuntimeConfig } from "./core/config";
+import { loadConfig } from "./core/config";
 import { DomainError } from "./core/errors";
 import {
   dispatch,
@@ -40,93 +40,21 @@ import {
   knownResidencyRefusal,
   requireResidency,
 } from "./cluster/residency";
-import { warmShardMap } from "./cluster/router";
 import { handleAdmin } from "./routes/admin";
-import { handleKv, handleKvChanges, handleKvCollection } from "./routes/kv";
-import { handleBatch } from "./routes/batch";
-import { handleLedger } from "./routes/ledger";
-import { handleTransactions } from "./routes/transactions";
-import { handleWhoami } from "./routes/whoami";
+import {
+  ADMIN_PREFIX,
+  decodePath,
+  handleData,
+  MCP_PATH,
+  notFound,
+  refuseWritesWhenReadOnly,
+} from "./routes/data";
+import { handleMcp } from "./routes/mcp";
 
 // Durable Object classes must be exported from the Worker's entry module.
 export { Coordinator } from "./coordinator/coordinator";
 export { Directory } from "./directory/directory";
 export { Shard } from "./shard/shard";
-
-const KV_PREFIX = "/kv/";
-const LEDGER_PREFIX = "/ledger/";
-const ADMIN_PREFIX = "/admin/";
-const TRANSACTIONS_PREFIX = "/transactions/";
-const BATCH_PREFIX = "/batch/";
-
-/**
- * Percent-decodes one piece of a URL path.
- * @throws DomainError `invalid_request` on malformed percent-encoding.
- */
-function decodePath(encoded: string): string {
-  try {
-    return decodeURIComponent(encoded);
-  } catch {
-    throw new DomainError(
-      "invalid_request",
-      "the URL path is not valid percent-encoding",
-    );
-  }
-}
-
-function notFound(): never {
-  throw new DomainError("not_found", "no such route");
-}
-
-/** Methods that never change data. */
-const READ_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
-
-/** The POST routes that only read. */
-const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
-  "/transactions/read",
-  "/batch/get",
-]);
-
-/**
- * Refuses, before any route, a request that could change data when its
- * caller or the deployment may only read:
- *
- *  - a read-only client (`scope.readOnly`, clients.ts) is refused with
- *    403 `forbidden`, whatever route it names: it may only read
- *    (THREAT-MODEL.md, I5);
- *  - while the operator's maintenance switch (config.ts) is on, every
- *    such request is refused with 503 `read_only`.
- *
- * Admin routes are not data writes and stay usable (the admin token is
- * never read-only), otherwise the switch could not be turned off again.
- */
-function refuseWritesWhenReadOnly(
-  ctx: RequestContext,
-  config: RuntimeConfig,
-): void {
-  const path = ctx.url.pathname;
-  if (READ_METHODS.has(ctx.request.method) || path.startsWith(ADMIN_PREFIX)) {
-    return;
-  }
-  if (
-    ctx.request.method === "POST" &&
-    READ_ONLY_POST_PATHS.has(decodePath(path))
-  ) {
-    return;
-  }
-  if (ctx.scope.readOnly) {
-    throw new DomainError(
-      "forbidden",
-      "this token is read-only: it may only read",
-    );
-  }
-  if (config.readOnly) {
-    throw new DomainError(
-      "read_only",
-      "the service is in read-only mode for maintenance; retry later",
-    );
-  }
-}
 
 /**
  * /health: the running version and the jurisdiction. 503 when the
@@ -248,52 +176,16 @@ async function route(ctx: RequestContext): Promise<Response> {
   // routes too: they reach the same objects.
   await requireResidency(ctx.env);
   refuseWritesWhenReadOnly(ctx, config);
-  // Fetches the shard map hint (if this isolate's copy has expired) while
-  // the rest of the request is prepared, instead of after it.
-  if (
-    path.startsWith(KV_PREFIX) ||
-    path === "/kv" ||
-    path === "/kv-changes" ||
-    path.startsWith(TRANSACTIONS_PREFIX) ||
-    path.startsWith(BATCH_PREFIX)
-  ) {
-    warmShardMap(ctx.env, ctx.waitUntil);
-  }
-  if (path === "/") {
-    return dispatch(ctx, {
-      GET: () => jsonResponse(200, { service: "stratadb" }),
-    });
-  }
-  if (path === "/whoami") {
-    return handleWhoami(ctx);
-  }
-  if (path === "/kv") {
-    return handleKvCollection(ctx);
-  }
-  if (path === "/kv-changes") {
-    return handleKvChanges(ctx);
-  }
-  if (path.startsWith(BATCH_PREFIX)) {
-    const segments = path.slice(BATCH_PREFIX.length).split("/");
-    return handleBatch(ctx, segments.map(decodePath)) ?? notFound();
-  }
-  if (path.startsWith(KV_PREFIX)) {
-    // Everything after the prefix is the key, so keys may contain slashes.
-    return handleKv(ctx, decodePath(path.slice(KV_PREFIX.length)));
-  }
-  if (path.startsWith(LEDGER_PREFIX)) {
-    const segments = path.slice(LEDGER_PREFIX.length).split("/");
-    return handleLedger(ctx, segments.map(decodePath)) ?? notFound();
-  }
-  if (path.startsWith(TRANSACTIONS_PREFIX)) {
-    const segments = path.slice(TRANSACTIONS_PREFIX.length).split("/");
-    return handleTransactions(ctx, segments.map(decodePath)) ?? notFound();
+  if (path === MCP_PATH) {
+    // Each tool call is a data request of its own, checked for read-only
+    // mode and routed by handleData; never /admin (routes/mcp.ts).
+    return handleMcp(ctx);
   }
   if (path.startsWith(ADMIN_PREFIX)) {
     const segments = path.slice(ADMIN_PREFIX.length).split("/");
     return handleAdmin(ctx, segments.map(decodePath)) ?? notFound();
   }
-  return notFound();
+  return handleData(ctx);
 }
 
 /**

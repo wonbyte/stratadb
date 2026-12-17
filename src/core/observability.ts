@@ -111,6 +111,8 @@ export function routeNameOf(pathname: string): string {
       return "other";
     case "admin":
       return "/admin";
+    case "mcp":
+      return parts.length === 2 ? "/mcp" : "other";
     default:
       return "other";
   }

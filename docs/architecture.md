@@ -664,6 +664,8 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/worker/oidc.ts`         | Workers OIDC tokens as client credentials                                 |
 | `src/worker/http.ts`         | Responses, error-to-HTTP mapping, bounded bodies                          |
 | `src/worker/scope.ts`        | A token's scope: key prefixes, ledger level, account prefixes             |
+| `src/routes/data.ts`         | The data routes behind the guards (`handleData`), and the read-only gate  |
+| `src/routes/mcp.ts`          | `POST /mcp`: MCP server whose tools are in-process data-route requests    |
 | `src/routes/kv.ts`           | Key-value routes                                                          |
 | `src/routes/batch.ts`        | `POST /batch/get`: keys from any slots in one request                     |
 | `src/routes/transactions.ts` | Multi-key read and commit routes                                          |

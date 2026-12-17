@@ -68,6 +68,8 @@ describe("routeNameOf", () => {
     ["/transactions/other", "other"],
     ["/admin/shards/shard-0/backup", "/admin"],
     ["/admin/config", "/admin"],
+    ["/mcp", "/mcp"],
+    ["/mcp/extra", "other"],
     ["/ledger/unknown", "other"],
     ["/nope", "other"],
     // A path that only starts like a route is no route of its own.

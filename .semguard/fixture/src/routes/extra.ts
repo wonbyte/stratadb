@@ -34,3 +34,9 @@ declare function shardStub(env: Env, name: string): object;
 export function badHelperInRoute(env: Env, name: string) {
   return shardStub(env, name);
 }
+// For .semguard/rules/mcp-reaches-data-routes-only.dl: the data routing
+// called from another route module, around the guards' order.
+import { handleData } from "./data";
+export function badDataElsewhere(ctx: object) {
+  return handleData(ctx);
+}
