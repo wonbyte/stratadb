@@ -421,6 +421,84 @@ A 503 on a transfer means its outcome is unknown to the caller. Retry with
 the same key: the transfer is completed in the background either way, and
 the retry reports what happened.
 
+### MCP
+
+`POST /mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server, so an AI agent can use stratadb directly. It speaks MCP's
+Streamable HTTP transport with JSON responses only (no SSE stream: `GET
+/mcp` answers 405), protocol version `2025-11-25` (and `2025-06-18`, when
+the client asks for it), and keeps no session: every request carries its
+token. One JSON-RPC message per request; batches are refused.
+
+Connect with the same bearer token an application would use: `API_TOKEN`,
+or better a per-client token whose [scope](#per-client-tokens-and-scopes)
+holds only what the agent needs. The admin token is refused (401), and no
+tool reaches an `/admin` route. In an MCP client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "stratadb": {
+      "type": "http",
+      "url": "https://<your-worker>/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+or, for Claude Code,
+`claude mcp add --transport http stratadb https://<your-worker>/mcp --header "Authorization: Bearer <token>"`.
+
+Each tool call is turned into a request for the route below and answered
+by it in the Worker itself, with the caller's token and scope: the same
+validation, scope checks and read-only mode (a write tool answers
+`read_only` while it is on; read tools keep working). A call counts once
+against the [rate limit](#observability-and-limits). Requests that carry
+an `Origin` other than the Worker's own are refused (403), against DNS
+rebinding.
+
+| Tool                    | Route                               | Read-only | Destructive | Idempotent |
+| ----------------------- | ----------------------------------- | --------- | ----------- | ---------- |
+| `kv_get`                | `GET /kv/<key>`                     | yes       | no          | yes        |
+| `kv_put`                | `PUT /kv/<key>`                     | no        | yes         | yes        |
+| `kv_delete`             | `DELETE /kv/<key>`                  | no        | yes         | yes        |
+| `kv_list`               | `GET /kv?prefix=`                   | yes       | no          | yes        |
+| `kv_batch_get`          | `POST /batch/get`                   | yes       | no          | yes        |
+| `kv_changes`            | `GET /kv-changes?prefix=`           | yes       | no          | yes        |
+| `transaction_read`      | `POST /transactions/read`           | yes       | no          | yes        |
+| `transaction_commit`    | `POST /transactions/commit`         | no        | yes         | no         |
+| `ledger_create_account` | `PUT /ledger/accounts/<id>`         | no        | no          | yes        |
+| `ledger_get_account`    | `GET /ledger/accounts/<id>`         | yes       | no          | yes        |
+| `ledger_list_entries`   | `GET /ledger/accounts/<id>/entries` | yes       | no          | yes        |
+| `ledger_transfer`       | `POST /ledger/transfers`            | no        | yes         | yes        |
+| `whoami`                | `/whoami` (GET)                     | yes       | no          | yes        |
+
+`tools/list` gives each tool's arguments as a JSON Schema (snake_case:
+`if_version`, `if_absent`, `ttl`, `idempotency_key`, `account_id`,
+`transfer_id`, ...). Arguments that do not match it answer a tool error
+`invalid_request` naming the argument, before any request is made.
+
+- **Idempotency.** `kv_put`, `kv_delete` and `transaction_commit` take an
+  optional `idempotency_key`; without one, a key is generated for the
+  call (`mcp-<uuid>`). Either way the result, and an error result, carry
+  it as `idempotencyKey`: after an unknown outcome, call again with it.
+  `ledger_transfer` requires its `transfer_id`, which is the transfer's
+  idempotency key, as on the route.
+- **Results.** A tool's result has the route's JSON answer as
+  `structuredContent` and as JSON text in `content`, with what the route
+  says in headers added: `replayed`, a read's `version`, `snapshot` and
+  `expiresAt`, an account's `created`. `kv_get` answers `found: false`
+  for a missing key, returns values up to 1 MiB (larger ones are
+  described, not returned) and binary values in base64.
+- **Errors.** An error the route answers is a tool result with `isError:
+true` and the route's [error body](#errors) as it is (`error`,
+  `reason`, `requestId`, and any other field), plus its HTTP `status` and
+  `retryAfter` in seconds when it had one. Protocol mistakes (a bad
+  message, an unknown method or tool) are JSON-RPC errors.
+- **Limits.** A request body may be up to 8 MiB plus 64 KiB, room for the
+  largest transaction commit.
+
 ### Operations
 
 | Request                                 | Success | Notes                                                       |

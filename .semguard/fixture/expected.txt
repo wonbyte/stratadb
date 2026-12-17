@@ -300,6 +300,10 @@ src/retries.ts:18 objects-in-jurisdiction
 src/retries.ts:25 idempotent-retries
 src/retries.ts:26 idempotent-retries
 src/retries.ts:26 objects-in-jurisdiction
+src/routes/data.ts:15 admin-token-routes
+src/routes/data.ts:15 mcp-reaches-data-routes-only
+src/routes/data.ts:5 admin-token-routes
+src/routes/data.ts:5 mcp-reaches-data-routes-only
 src/routes/extra.ts:13 data-routes-reach-objects-via-router
 src/routes/extra.ts:13 objects-in-jurisdiction
 src/routes/extra.ts:16 data-routes-reach-objects-via-router
@@ -307,6 +311,7 @@ src/routes/extra.ts:24 data-routes-reach-objects-via-router
 src/routes/extra.ts:29 data-routes-reach-objects-via-router
 src/routes/extra.ts:29 env-never-whole
 src/routes/extra.ts:35 data-routes-reach-objects-via-router
+src/routes/extra.ts:41 mcp-reaches-data-routes-only
 src/routes/kv.ts:13 env-never-whole
 src/routes/kv.ts:23 env-never-whole
 src/routes/kv.ts:28 env-never-whole
@@ -359,6 +364,12 @@ src/routes/ledger.ts:72 scoped-data-routes
 src/routes/ledger.ts:78 admin-token-routes
 src/routes/ledger.ts:91 transfer-id-scoped
 src/routes/ledger.ts:92 transfer-id-scoped
+src/routes/mcp.ts:14 mcp-reaches-data-routes-only
+src/routes/mcp.ts:17 mcp-reaches-data-routes-only
+src/routes/mcp.ts:22 mcp-reaches-data-routes-only
+src/routes/mcp.ts:25 mcp-reaches-data-routes-only
+src/routes/mcp.ts:6 mcp-reaches-data-routes-only
+src/routes/mcp.ts:7 mcp-reaches-data-routes-only
 src/routes/rpcs.ts:16 data-routes-call-allowed-rpcs
 src/routes/rpcs.ts:18 data-routes-call-allowed-rpcs
 src/routes/rpcs.ts:19 data-routes-call-allowed-rpcs

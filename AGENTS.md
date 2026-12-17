@@ -72,8 +72,12 @@ A request's path:
   (`src/worker/auth.ts`, client tokens in `src/worker/clients.ts`, OIDC
   tokens in `src/worker/oidc.ts`) and `refuseWritesWhenReadOnly` (runtime
   config, `src/core/config.ts`), then the route modules.
-- `src/routes/`: `kv.ts`, `batch.ts`, `transactions.ts`, `ledger.ts`
-  (data); `admin.ts`, `backup.ts` (`/admin`, admin token only). Helpers:
+- `src/routes/`: `data.ts` (`handleData`: the data routing, and
+  `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
+  `ledger.ts` (data); `mcp.ts` (`POST /mcp`, an MCP server whose tools are
+  in-process requests to `handleData`: semguard
+  `mcp-reaches-data-routes-only`); `admin.ts`, `backup.ts` (`/admin`,
+  admin token only). Helpers:
   `src/worker/http.ts` (`dispatch`, bounded body reads, `errorResponse`),
   `src/core/validation.ts` (path and body validators), `src/worker/scope.ts`
   (a token's key and ledger scope).

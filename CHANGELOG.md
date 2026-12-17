@@ -10,6 +10,18 @@ changes.
 
 ### Unreleased
 
+- `POST /mcp`: a Model Context Protocol server (Streamable HTTP, JSON
+  responses, stateless; protocol 2025-11-25, and 2025-06-18), so an AI
+  agent can use a deployment with its existing data token. Its tools
+  (`kv_get`, `kv_put`, `kv_delete`, `kv_list`, `kv_batch_get`,
+  `kv_changes`, `transaction_read`, `transaction_commit`,
+  `ledger_create_account`, `ledger_get_account`, `ledger_list_entries`,
+  `ledger_transfer`, `whoami`) are requests for the data routes answered
+  in-process, after the same guards, scope checks and read-only gate;
+  writes return the idempotency key they used. The data routing moved
+  from `src/index.ts` to `src/routes/data.ts` (`handleData`), and a new
+  semguard rule, `mcp-reaches-data-routes-only`, holds that MCP reaches
+  the data only through it. See docs/api.md, "MCP".
 - semguard's `domain-errors-not-thrown-over-rpc` missed a `throw` without
   braces (`if (x) throw ...`): semguard records a statement only inside a
   block, and the rule matched statements. It now matches the syntax node,
