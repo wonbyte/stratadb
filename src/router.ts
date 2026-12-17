@@ -19,9 +19,8 @@
 import { DomainError, type Result } from "./errors";
 import { errorFields, log } from "./log";
 import { slotOf } from "./partition";
-import { directoryStub, shardStub } from "./residency";
+import { directoryStub, shardStub, type ShardStub } from "./residency";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "./retry";
-import type { Shard } from "./shard";
 import {
   ownerOfSlot,
   parseShardMap,
@@ -300,7 +299,7 @@ export interface RoutingOptions {
 export async function callSharedOwner<T>(
   env: Cloudflare.Env,
   keys: readonly string[],
-  call: (shard: DurableObjectStub<Shard>) => Promise<Result<T>>,
+  call: (shard: ShardStub) => Promise<Result<T>>,
   options: RoutingOptions = {},
 ): Promise<T | typeof NOT_COLOCATED> {
   const source = options.source ?? mapSourceFor(env);
@@ -395,7 +394,7 @@ export async function groupByOwner(
 export async function callOwner<T>(
   env: Cloudflare.Env,
   keys: readonly [string],
-  call: (shard: DurableObjectStub<Shard>) => Promise<Result<T>>,
+  call: (shard: ShardStub) => Promise<Result<T>>,
   options: RoutingOptions = {},
 ): Promise<T> {
   const value = await callSharedOwner(env, keys, call, options);

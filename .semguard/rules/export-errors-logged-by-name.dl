@@ -1,0 +1,68 @@
+% A failed export is logged by the error's name alone.
+%
+% What the export stream's `send` throws may quote what it was sent: a
+% record, so a key, a value, an account id (THREAT-MODEL.md, A7, and
+% G1). `errorFields` (src/log.ts) logs an error's message and stack;
+% `errorNameFields` logs its name only. So in the `catch` of a `try`
+% whose block calls the export (`exportChanges` or `exportBatch`, as a
+% function or a method), `errorFields` is never called, and the caught
+% error is used only as the argument of `errorNameFields` or rethrown
+% (`throw error`): handed to anything else (a log line, a helper, a
+% template) it is found, since that is where its message would leave.
+%
+% The facts have no "catch of this try" relation, so it is built from
+% the syntax tree: the `try` statement's node (ts:statement_node), its
+% `CatchClause` child (ts:parent) and that clause's lines. The try's
+% block is the lines from the `try` to the `catch`, the catch's the
+% lines of the clause; a call or a use on the line `} catch (e) {` is in
+% both, which only makes the rule stricter. Node ids are per file, so
+% every node is also matched on its kind and its lines, which are the
+% try statement's own. A nested `try` in the block makes the outer
+% `catch` an export catch too, also stricter. The catch's binding is the
+% `catch` binding of that file declared on the clause's first line.
+% CONTRIBUTING.md, "Security rules".
+
+export_call("exportChanges"). export_call("exportBatch").
+
+export_catch(File, CatchFrom, CatchTo) :-
+  ts:statement(S, _, "try", File, TryLine),
+  startsWith(File, "src/"),
+  ts:statement_node(S, T),
+  ts:node(T, "TryStatement", TryLine, TryTo, _),
+  ts:parent(K, T),
+  ts:node(K, "CatchClause", CatchFrom, CatchTo, _),
+  CatchFrom >= TryLine,
+  CatchTo <= TryTo,
+  ts:expr(_, _, call, Called, File, Line),
+  export_call(Called),
+  Line >= TryLine,
+  Line <= CatchFrom.
+
+found(File, Line, "errorFields") :-
+  export_catch(File, From, To),
+  ts:expr(_, _, call, errorFields, File, Line),
+  Line >= From,
+  Line <= To.
+
+name_only(X) :-
+  ts:argument(C, 0, X),
+  ts:expr(C, _, call, errorNameFields, _, _).
+rethrown(X) :-
+  ts:expr(X, _, name, _, File, Line),
+  ts:statement(S, _, "throw", File, Line),
+  ts:statement_node(S, SN),
+  ts:node(SN, "ThrowStatement", Line, _, _),
+  ts:expr_node(X, XN),
+  ts:parent(XN, SN).
+
+found(File, Line, Name) :-
+  export_catch(File, From, To),
+  ts:binding(B, _, "catch", Name, File, From),
+  ts:names(X, B),
+  ts:expr(X, _, name, Name, File, Line),
+  Line >= From,
+  Line <= To,
+  !name_only(X),
+  !rethrown(X).
+
+found(File, Line, What)

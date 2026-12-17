@@ -23,10 +23,12 @@ import type { KvItem, KvSnapshot } from "./kv";
 import { slotOf } from "./partition";
 import { callSharedOwner, groupByOwner, NOT_COLOCATED } from "./router";
 import { itemJson } from "./routes-kv";
-import { MAX_KEY_BYTES, maxJsonArray, validateKey } from "./validation";
-
-/** Most keys one batch may read. */
-export const MAX_BATCH_KEYS = 100;
+import {
+  MAX_BATCH_KEYS,
+  MAX_KEY_BYTES,
+  maxJsonArray,
+  validateKey,
+} from "./validation";
 
 /** Largest request body: the keys, at their longest (escaped JSON), and wrapper. */
 const MAX_BATCH_BODY_BYTES = 256 + maxJsonArray(MAX_BATCH_KEYS, MAX_KEY_BYTES);

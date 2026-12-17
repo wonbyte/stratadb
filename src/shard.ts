@@ -194,8 +194,8 @@ import {
   holdIfStranded,
   shardStub,
 } from "./residency";
-import { MAX_BATCH_KEYS } from "./routes-batch";
 import { slotsByShard } from "./shard-map";
+import { MAX_BATCH_KEYS } from "./validation";
 import {
   beginTracking,
   claimForExport,

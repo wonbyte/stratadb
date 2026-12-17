@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Two new spock models: `specs/export-log.spock` (the change log shared by
+  R2 shipping, the export stream and trimming) and
+  `specs/residency-record.spock` (the data residency record in KV). The
+  latter shows that changing `JURISDICTION` within about a minute of a
+  fresh deployment's first request, or before its first request while the
+  first version still serves, can create data in two jurisdictions; the
+  documented rule (choose it before the first deploy) is what rules it out.
+  No code changed.
 - Deploys use Cloudflare's `cf` CLI (`cf` 1.1.0, pinned; open beta).
   `wrangler.jsonc` is replaced by `cloudflare.config.ts` (the same
   bindings, names and settings; a test checks the logging settings
@@ -38,6 +46,19 @@ changes.
   - `npm run setup` refuses to go on while `API_TOKEN` or `ADMIN_TOKEN`
     is set in the shell, because `cf deploy --secrets-file` lets the
     environment override the file.
+- Checks: three semguard rules for the export. `export-sink-confined`:
+  only `Shard.exportBinding` reads the `EXPORT` binding, only
+  `exportBatch` calls its `send`, and only `Shard.exportChanges` calls
+  `exportBatch`. `export-errors-logged-by-name`: a failed export is
+  logged with `errorNameFields`, never `errorFields`.
+  `export-cursor-writers`: only `src/export.ts` writes `export_state`. A
+  test checks that a promoted copy's export starts at its current LSN.
+  No module cycles are left in `src/`: the `JURISDICTION` parsing moved
+  to a leaf `src/jurisdiction.ts`, `DIRECTORY_NAME` to `src/shard-map.ts`,
+  `MAX_BATCH_KEYS` to `src/validation.ts`, and `src/residency.ts` and
+  `src/router.ts` type stubs through the env instead of importing the
+  objects' modules (no change in behaviour). The semguard baseline drops
+  the entries that no longer match anything.
 - Export to Basin (opt-in): with a pipeline binding named `EXPORT`
   (commented out in `cloudflare.config.ts`), every shard streams its committed
   key-value versions, account balances and ledger entries to a Basin

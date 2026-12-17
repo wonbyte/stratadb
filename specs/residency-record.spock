@@ -1,0 +1,270 @@
+// The data residency record (src/residency.ts requireResidency, run by src/index.ts before any
+// request reaches a Durable Object): the jurisdiction a deployment first ran with, kept in
+// Workers KV (CONFIG, key `residency`), against which every later request checks the configured
+// one (`JURISDICTION`).
+//
+// A request at a location, run by one of the Worker versions live there, with the configured
+// jurisdiction of that version: if the isolate already agreed with the record, it goes on;
+// otherwise it reads the record. A record that differs refuses it. No record: if the shard map
+// (SHARD_MAP) is published and a jurisdiction is configured, it is refused (the data predates
+// the record, so it has none); else the configured jurisdiction is written as the record and the
+// request goes on. A request that goes on may create Durable Objects (the Directory bootstraps,
+// and publishes the shard map) in the configured jurisdiction. KV is eventually consistent: each
+// location reads the record and the map as it last saw them, which may be older than the last
+// write anywhere; a write is the last one (last writer wins) and its location sees it at once. A
+// deploy that changes `JURISDICTION` rolls out over a while: both versions serve requests, at any
+// location, until the rollout ends.
+//
+// What must hold: one_jurisdiction, data is never created in two jurisdictions.
+//
+// It holds under the assumption docs/deploying.md "Data residency" makes (the jurisdiction is
+// chosen before the first deploy): the operator changes `JURISDICTION` only once the deployment
+// holds data and its record has reached every location (`fixed`); the new version's requests are
+// then refused everywhere, and the old version's keep creating where the data is. Without the
+// assumption it does not hold: a deploy that changes `JURISDICTION` within KV's propagation
+// window after the first record was written, up to about a minute (`change_in_window`), or
+// before any request while the first version still serves (`change_in_rollout`: both versions
+// answer first requests), lets a location that has seen neither the record nor the map write its
+// own jurisdiction as the record and create objects there, while the other location created
+// them in the first. The same with no jurisdiction first (`none_then_set`): the map check covers a
+// location that has seen the map, not one that has seen neither.
+//
+// The map check is for a deployment that predates the record (`fixed_legacy`; without the check,
+// `legacy_no_map_check`, its first request with a jurisdiction set records that one).
+//
+// Abstracted away: which objects are created (any data object; a jurisdiction holds data or
+// not), the isolate's cached refusal (it only delays a read), an unreadable record (refused
+// everywhere), an invalid `JURISDICTION` (fails closed), KV errors (refused), the scheduled
+// orphan sweep (a request like any other), and the objects' alarms (an object outside the
+// configured jurisdiction holds its alarm, holdIfStranded, and an alarm calls objects in its own
+// jurisdiction only).
+
+type Loc;
+
+type Conf =
+    | NoJurisdiction
+    | Eu
+    | Us
+
+type Ver =
+    | Old
+    | New
+
+// The configured jurisdiction of the old and the new version.
+const OLD: Conf;
+const NEW: Conf;
+// A deployment from before the record: it holds data (with no jurisdiction, the only one earlier
+// versions knew) and a published map, and no record.
+const LEGACY: Bool;
+// The check of the map when there is no record.
+const MAP_CHECK: Bool;
+// When the operator may deploy the change.
+const CHANGE: Change;
+
+type Change =
+// Once the deployment holds data and its record has reached every location (the documented
+// assumption).
+    | Propagated
+    // Once the first record is written, maybe before it has propagated.
+    | Written
+    // At any time, also before the first request.
+    | Anytime
+
+struct State {
+    // The record as last written, and as each location sees it.
+    record: Option<Conf>,
+    rec_seen: Map<Loc, Option<Conf>>,
+    // The shard map is published, and whether each location sees it.
+    map: Bool,
+    map_seen: Map<Loc, Bool>,
+    // The versions serving requests, and whether the new one was deployed.
+    live: Set<Ver>,
+    deployed: Bool,
+    // Isolates (one per location and version) that agreed with the record.
+    agreed: Set<(Loc, Ver)>,
+    // Jurisdictions in which data objects were created.
+    created: Set<Conf>,
+}
+
+fn conf(v: Ver) -> Conf {
+    match v {
+        Old => OLD,
+        New => NEW,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            record: None,
+            rec_seen: {l -> None for l: Loc},
+            map: LEGACY,
+            map_seen: {l -> LEGACY for l: Loc},
+            live: {Old},
+            deployed: false,
+            agreed: {},
+            created: if LEGACY { {NoJurisdiction} } else { {} },
+        }
+    }
+
+    // A request that went on: objects created in `c`, and the map published (seen at once only
+    // where it was written).
+    fn create(self, l: Loc, v: Ver) -> State {
+        Self {
+            ..self,
+            agreed: self.agreed | {(l, v)},
+            created: self.created | {conf(v)},
+            map: true,
+            map_seen: self.map_seen.update(l, true),
+        }
+    }
+
+    // requireResidency, then the request, at location l on version v.
+    action request(self, l: Loc, v: Ver) -> State {
+        require v in self.live;
+        let c = conf(v);
+        if (l, v) in self.agreed {
+            self.create(l, v)
+        } else {
+            match self.rec_seen[l] {
+                Some(r) => {
+                    // A record that differs: refused (no step).
+                    require r == c;
+                    self.create(l, v)
+                },
+                None => {
+                    // The map without a record: refused unless none is configured.
+                    require !MAP_CHECK || !self.map_seen[l] || c == NoJurisdiction;
+                    Self {
+                        ..self,
+                        record: Some(c),
+                        rec_seen: self.rec_seen.update(l, Some(c)),
+                    }.create(l, v)
+                },
+            }
+        }
+    }
+
+    // KV propagation: location l sees the latest record and map.
+    action propagate(self, l: Loc) -> State {
+        require self.rec_seen[l] != self.record || self.map_seen[l] != self.map;
+        Self {
+            ..self,
+            rec_seen: self.rec_seen.update(l, self.record),
+            map_seen: self.map_seen.update(l, self.map),
+        }
+    }
+
+    fn propagated(self) -> Bool {
+        self.record != None
+        && all l: Loc {
+            self.rec_seen[l] == self.record && self.map_seen[l]
+        }
+    }
+
+    // The deploy that changes JURISDICTION, and the end of its rollout.
+    action deploy(self) -> State {
+        require !self.deployed;
+        require match CHANGE {
+            Propagated => self.propagated(),
+            Written => self.record != None,
+            Anytime => true,
+        };
+        Self {
+            ..self,
+            live: {Old, New},
+            deployed: true,
+        }
+    }
+
+    action rolled_out(self) -> State {
+        require Old in self.live && self.deployed;
+        Self {
+            ..self,
+            live: {New},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.deploy(),
+            self.rolled_out(),
+            any l: Loc {
+                self.propagate(l)
+            },
+            any l: Loc,
+            v: Ver {
+                self.request(l, v)
+            },
+        }
+    }
+
+    fn one_jurisdiction(self) -> Bool {
+        self.created.len() <= 1
+    }
+}
+
+// Two locations; the jurisdiction changed from eu to us, as the docs allow it: once the
+// deployment's data and record are everywhere (and the change is refused).
+model fixed {
+    type Loc = {l1, l2};
+    const OLD = Eu;
+    const NEW = Us;
+    const LEGACY = false;
+    const MAP_CHECK = true;
+    const CHANGE = Propagated;
+    init = State::init;
+    next = State::next;
+    invariants = [State::one_jurisdiction];
+    deadlock = false;
+}
+
+// The same from no jurisdiction to eu: a location that sees the map refuses.
+model fixed_none_then_set {
+    ..fixed;
+    const OLD = NoJurisdiction;
+    const NEW = Eu;
+}
+
+// The change deployed within KV's propagation window after the first record: l1 (old version)
+// writes "eu" and creates objects in eu; the change is deployed; l2, on the new version,
+// which sees neither the record nor the map yet, writes "us" over it and creates objects in us.
+model change_in_window {
+    ..fixed;
+    const CHANGE = Written;
+    expect = invariant(State::one_jurisdiction);
+}
+
+// The change deployed before the first request, while the first version still serves: no record
+// anywhere, and each version writes its own.
+model change_in_rollout {
+    ..fixed;
+    const CHANGE = Anytime;
+    expect = invariant(State::one_jurisdiction);
+}
+
+// From no jurisdiction to eu within the window: l2 sees neither the record "none" nor the map.
+model none_then_set {
+    ..fixed_none_then_set;
+    const CHANGE = Written;
+    expect = invariant(State::one_jurisdiction);
+}
+
+// A deployment from before the record, upgraded to code that has it, with JURISDICTION set to eu
+// at any time (even in the same deploy, whose old version is the earlier code; its requests here
+// write the record "none"): every request of the new version is refused, the map being visible
+// everywhere from the start.
+model fixed_legacy {
+    ..fixed;
+    const OLD = NoJurisdiction;
+    const NEW = Eu;
+    const LEGACY = true;
+    const CHANGE = Anytime;
+}
+
+// The same without the map check: the new version writes "eu" and creates objects there.
+model legacy_no_map_check {
+    ..fixed_legacy;
+    const MAP_CHECK = false;
+    expect = invariant(State::one_jurisdiction);
+}

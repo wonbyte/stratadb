@@ -19,14 +19,13 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors";
 import worker from "../src/index";
+import { JURISDICTIONS, parseJurisdiction } from "../src/jurisdiction";
 import {
   clearResidencyCache,
   coordinatorStub,
   directoryStub,
   holdIfStranded,
   inConfiguredJurisdiction,
-  JURISDICTIONS,
-  parseJurisdiction,
   requireResidency,
   RESIDENCY_KV_KEY,
   shardStub,

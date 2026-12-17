@@ -30,12 +30,11 @@ import {
   type Trace,
 } from "./observability";
 import { enforceRateLimit, fromEdge, recentlyThrottled } from "./rate-limit";
+import { jurisdictionOf, type Jurisdiction } from "./jurisdiction";
 import {
   directoryStub,
-  jurisdictionOf,
   knownResidencyRefusal,
   requireResidency,
-  type Jurisdiction,
 } from "./residency";
 import { warmShardMap } from "./router";
 import { handleAdmin } from "./routes-admin";

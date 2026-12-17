@@ -9,57 +9,8 @@
       "count": 4
     },
     {
-      "rule": "structure/large-types",
-      "bindings": {
-        "N": 48,
-        "T": "src/directory.ts#Directory"
-      }
-    },
-    {
-      "rule": "structure/large-types",
-      "bindings": {
-        "N": 86,
-        "T": "src/shard.ts#Shard"
-      }
-    },
-    {
       "rule": "structure/long-files",
       "bindings": {}
-    },
-    {
-      "rule": "structure/no-module-cycles",
-      "bindings": {
-        "Module": "src/coordinator.ts",
-        "Scc": "src~src/coordinator.ts"
-      }
-    },
-    {
-      "rule": "structure/no-module-cycles",
-      "bindings": {
-        "Module": "src/directory.ts",
-        "Scc": "src~src/coordinator.ts"
-      }
-    },
-    {
-      "rule": "structure/no-module-cycles",
-      "bindings": {
-        "Module": "src/kv-coordinator.ts",
-        "Scc": "src~src/coordinator.ts"
-      }
-    },
-    {
-      "rule": "structure/no-module-cycles",
-      "bindings": {
-        "Module": "src/router.ts",
-        "Scc": "src~src/coordinator.ts"
-      }
-    },
-    {
-      "rule": "structure/no-module-cycles",
-      "bindings": {
-        "Module": "src/shard.ts",
-        "Scc": "src~src/coordinator.ts"
-      }
     },
     {
       "rule": "structure/utils-dumping-ground",
@@ -72,76 +23,6 @@
       "bindings": {}
     },
     {
-      "rule": "structure/wide-modules",
-      "bindings": {
-        "M": "src",
-        "N": 45
-      }
-    },
-    {
-      "rule": "structure/wide-modules",
-      "bindings": {
-        "M": "test",
-        "N": 42
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/coordinator.ts~c100",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/coordinator.ts~c102",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/coordinator.ts~c104",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/coordinator.ts~c73",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/coordinator.ts~c75",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/coordinator.ts~c98",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c102",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c104",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
       "rule": "typescript/comment-banner",
       "bindings": {
         "C": "src/directory.ts~c123",
@@ -152,160 +33,6 @@
       "rule": "typescript/comment-banner",
       "bindings": {
         "C": "src/directory.ts~c125",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c169",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c171",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c176",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c178",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c88",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c90",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c94",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/directory.ts~c96",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c112",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c115",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c149",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c153",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c168",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c176",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c190",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c43",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c45",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c63",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c65",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c70",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c73",
-        "Text": "---------------------------------------------------------------------"
-      }
-    },
-    {
-      "rule": "typescript/comment-banner",
-      "bindings": {
-        "C": "src/shard.ts~c84",
         "Text": "---------------------------------------------------------------------"
       }
     },
@@ -422,13 +149,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/backup.ts#writeSnapshot~e46",
-        "T": "src/backup.ts#writeSnapshot~t8"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "src/changelog.ts#dumpTablePage~e61",
         "T": "src/changelog.ts#dumpTablePage~t13"
       }
@@ -438,13 +158,6 @@
       "bindings": {
         "E": "src/changelog.ts#dumpTablePage~f1~e0",
         "T": "src/changelog.ts#dumpTablePage~f1~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/changelog.ts#readUnshipped~e31",
-        "T": "src/changelog.ts#readUnshipped~t14"
       }
     },
     {
@@ -480,13 +193,6 @@
       "bindings": {
         "E": "src/cluster-restore.ts#sidesPresent~f0~e3",
         "T": "src/cluster-restore.ts#sidesPresent~f0~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/config.ts#parseConfig~e16",
-        "T": "src/config.ts#parseConfig~t2"
       }
     },
     {
@@ -583,20 +289,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/restore-keys.ts#restoreKeys~e120",
-        "T": "src/restore-keys.ts#restoreKeys~t18"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/restore-keys.ts#restoreKeys~e35",
-        "T": "src/restore-keys.ts#restoreKeys~t15"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "src/retry.ts#hasFlag~e12",
         "T": "src/retry.ts#hasFlag~t5"
       }
@@ -611,13 +303,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/routes-batch.ts#readGroup~f1~e11",
-        "T": "src/routes-batch.ts#readGroup~f1~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "src/routes-kv.ts#putValue~f0~e10",
         "T": "src/routes-kv.ts#putValue~f0~t0"
       }
@@ -627,20 +312,6 @@
       "bindings": {
         "E": "src/routes-transactions.ts#objectItem~e17",
         "T": "src/routes-transactions.ts#objectItem~t5"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/routes-transactions.ts#postCommit~e37",
-        "T": "src/routes-transactions.ts#postCommit~t3"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/routes-transactions.ts#postRead~e40",
-        "T": "src/routes-transactions.ts#postRead~t3"
       }
     },
     {
@@ -662,13 +333,6 @@
       "bindings": {
         "E": "src/shard-map.ts#parseShardMap~e9",
         "T": "src/shard-map.ts#parseShardMap~t4"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/shard.ts#Shard.currentVersion~e1",
-        "T": "src/shard.ts#Shard.currentVersion~t4"
       }
     },
     {
@@ -956,174 +620,6 @@
       "bindings": {
         "E": "test/client.test.ts~f0~f5~e77",
         "T": "test/client.test.ts~f0~f5~t2"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f0~e14",
-        "T": "test/client.test.ts~f1~f0~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f10~e29",
-        "T": "test/client.test.ts~f1~f10~t5"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f11~e16",
-        "T": "test/client.test.ts~f1~f11~t2"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f2~e33",
-        "T": "test/client.test.ts~f1~f2~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f4~e33",
-        "T": "test/client.test.ts~f1~f4~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f5~e32",
-        "T": "test/client.test.ts~f1~f5~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f6~e44",
-        "T": "test/client.test.ts~f1~f6~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f7~e38",
-        "T": "test/client.test.ts~f1~f7~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f8~e17",
-        "T": "test/client.test.ts~f1~f8~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f8~e20",
-        "T": "test/client.test.ts~f1~f8~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f1~f9~e17",
-        "T": "test/client.test.ts~f1~f9~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f4~f4~e32",
-        "T": "test/client.test.ts~f4~f4~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f4~f5~e37",
-        "T": "test/client.test.ts~f4~f5~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f4~f6~e40",
-        "T": "test/client.test.ts~f4~f6~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f4~f7~e30",
-        "T": "test/client.test.ts~f4~f7~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f0~e51",
-        "T": "test/client.test.ts~f5~f0~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f2~e29",
-        "T": "test/client.test.ts~f5~f2~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f2~e40",
-        "T": "test/client.test.ts~f5~f2~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f2~e51",
-        "T": "test/client.test.ts~f5~f2~t2"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f3~e31",
-        "T": "test/client.test.ts~f5~f3~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f3~e42",
-        "T": "test/client.test.ts~f5~f3~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f4~e34",
-        "T": "test/client.test.ts~f5~f4~t2"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f5~e46",
-        "T": "test/client.test.ts~f5~f5~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/client.test.ts~f5~f6~e27",
-        "T": "test/client.test.ts~f5~f6~t0"
       }
     },
     {
@@ -1932,12 +1428,6 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 313
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 335
       }
     },
@@ -1962,49 +1452,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 441
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 508
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 531
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 606
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 655
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 656
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 718
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 759
       }
     },
     {
@@ -2022,78 +1470,6 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 858
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 863
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 890
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 913
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 919
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 922
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 935
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 938
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 963
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 972
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 996
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1016
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 1052
       }
     },
@@ -2106,121 +1482,13 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1130
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1177
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1217
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 1250
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1260
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1274
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1354
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1386
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1395
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1462
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1469
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1487
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1502
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1535
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1539
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1552
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 1577
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1585
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1612
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1651
       }
     },
     {
@@ -2239,12 +1507,6 @@
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 1712
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1724
       }
     },
     {
@@ -2280,55 +1542,13 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 1800
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1834
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1952
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 1978
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 1987
       }
     },
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 2022
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2052
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 2054
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2173
       }
     },
     {
@@ -2341,210 +1561,6 @@
       "rule": "typescript/no-await-in-loop",
       "bindings": {
         "Aw": 2266
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2323
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2586
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2615
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2625
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2647
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2691
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2776
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2795
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2820
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2830
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2898
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2901
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 2940
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3013
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3382
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3391
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3397
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3414
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3522
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3552
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3559
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3589
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 3613
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 4430
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 4617
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 4717
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 4732
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 4924
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 5021
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 5023
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 5175
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 5228
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 5319
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 7508
       }
     },
     {
@@ -2562,14 +1578,6 @@
         "Specifier": "client/src/index.ts"
       },
       "count": 4
-    },
-    {
-      "rule": "typescript/no-floating-promise-then",
-      "bindings": {
-        "Call": "src/router.ts#sharedAuthoritativeRead~f0~f0~e0",
-        "CallNode": 571,
-        "StmtNode": 570
-      }
     },
     {
       "rule": "typescript/no-hardcoded-urls",
@@ -2612,12 +1620,6 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 615
-      }
-    },
-    {
-      "rule": "typescript/no-non-null-assertion",
-      "bindings": {
         "N": 2574
       }
     },
@@ -2631,18 +1633,6 @@
       "rule": "typescript/no-sleep-in-tests",
       "bindings": {
         "Call": "test/backup.test.ts~f3~f2~f1~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/client.test.ts~f1~f12~f0~f0~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/client.test.ts~f1~f9~f0~f0~e0"
       }
     },
     {
@@ -2763,18 +1753,6 @@
       "rule": "typescript/sort-has-comparator",
       "bindings": {
         "Call": "test/bucket-owner.test.ts~f0~f2~e20"
-      }
-    },
-    {
-      "rule": "typescript/sort-has-comparator",
-      "bindings": {
-        "Call": "test/client.test.ts~f2~f0~e25"
-      }
-    },
-    {
-      "rule": "typescript/sort-has-comparator",
-      "bindings": {
-        "Call": "test/client.test.ts~f2~f0~e28"
       }
     },
     {

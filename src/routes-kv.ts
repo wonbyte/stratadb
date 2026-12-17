@@ -55,7 +55,7 @@ import {
   type CachedRead,
   type CacheStatus,
 } from "./read-cache";
-import { jurisdictionOf } from "./residency";
+import { jurisdictionOf } from "./jurisdiction";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import {

@@ -13,7 +13,14 @@ import {
   type ExportSink,
 } from "../src/export";
 import type { Shard } from "../src/shard";
-import { autoKey, freshShard, unassignedShard } from "./helpers";
+import { directory, resetCluster, shardStub } from "./cluster";
+import {
+  autoKey,
+  call,
+  freshShard,
+  initialOwner,
+  unassignedShard,
+} from "./helpers";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -296,6 +303,75 @@ describe("export to a pipeline stream", () => {
     });
     expect(gap.skipped).toEqual({ fromLsn: 1, toLsn: gap.lsn });
     expect(gap.state.exportedLsn).toBe(gap.lsn);
+  });
+});
+
+describe("export of a promoted copy", () => {
+  it("starts at the promotion: restored rows are not exported again", async () => {
+    await resetCluster();
+    await directory().getMap();
+    const SOURCE = "shard-1";
+    const COPY = "shard-1-restored";
+    const keys = Array.from({ length: 100 }, (_, i) => `promoted-${i}`)
+      .filter((key) => initialOwner(key) === SOURCE)
+      .slice(0, 3);
+    const source = shardStub(SOURCE);
+    for (const key of keys) {
+      valueOf(await source.putValue(key, "restored", ANY, autoKey()));
+    }
+    await source.flushLog();
+
+    // The copy's export is already on (its object ran an alarm with the
+    // binding before it was restored into), its cursor at 0.
+    const copy = shardStub(COPY);
+    const sink = new FakeSink();
+    await bind(copy, sink);
+    await runInDurableObject(copy, (instance: Shard) =>
+      (instance as unknown as { alarm(): Promise<void> }).alarm(),
+    );
+    expect((await copy.backupStatus()).exportActive).toBe(true);
+
+    valueOf(await copy.restoreFrom(SOURCE, {}));
+    const response = await call(`/admin/shards/${COPY}/promote`, {
+      method: "POST",
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    await response.body?.cancel();
+
+    // The cursor is at the copy's current LSN: the history the copy
+    // restored, which the source exported already, is behind it.
+    const promoted = await copy.backupStatus();
+    expect(promoted.restoredFrom).toBeNull();
+    expect(promoted.currentLsn).toBeGreaterThan(0);
+    expect(promoted.exportedLsn).toBe(promoted.currentLsn);
+    expect(promoted.exportPendingRecords).toBe(0);
+
+    // What the copy commits from here on is exported, and only that.
+    const after = keys[0] as string;
+    valueOf(await copy.putValue(after, "promoted", ANY, autoKey()));
+    await bind(copy, sink);
+    await runDurableObjectAlarm(copy);
+    expect(sink.records.length).toBeGreaterThan(0);
+    expect(
+      sink.records.every((record) => record.lsn > promoted.currentLsn),
+    ).toBe(true);
+    // The restored keys left alone are not exported again. (The rewritten
+    // one's restored version is, once: superseding a version logs it again.)
+    expect(
+      sink.records.filter(
+        (record) => record.tbl === "kv_versions" && record.key !== after,
+      ),
+    ).toEqual([]);
+    expect(
+      sink.records.some(
+        (record) =>
+          record.tbl === "kv_versions" &&
+          record.key === after &&
+          record.value === "promoted",
+      ),
+    ).toBe(true);
+    const done = await copy.backupStatus();
+    expect(done.exportedLsn).toBe(done.currentLsn);
   });
 });
 
