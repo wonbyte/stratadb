@@ -272,6 +272,12 @@ export class KvTxnEngine {
       throw error;
     }
     if (begun.state === "committed") {
+      if (
+        Object.keys(begun.sequences ?? {}).length === 0 &&
+        begun.failure?.code === "transaction_not_prepared"
+      ) {
+        return { ok: false, error: begun.failure };
+      }
       return {
         ok: true,
         value: { sequences: begun.sequences ?? {}, replayed: true },
@@ -307,6 +313,12 @@ export class KvTxnEngine {
       };
     }
     if (final.state === "committed") {
+      if (
+        Object.keys(final.sequences ?? {}).length === 0 &&
+        final.failure?.code === "transaction_not_prepared"
+      ) {
+        return { ok: false, error: final.failure };
+      }
       return {
         ok: true,
         value: {
@@ -491,29 +503,41 @@ export class KvTxnEngine {
             );
           }
           this.sql.exec(
-            "DELETE FROM kv_txns WHERE txn_id = ? AND state = ?",
+            "DELETE FROM kv_txns WHERE txn_id = ? AND state = ? AND attempt = ?",
             txnId,
             row.state,
+            row.attempt,
           );
         });
       } else {
-        this.setDue(txnId, purgeAt);
+        this.sql.exec(
+          "UPDATE kv_txns SET due_at = ? WHERE txn_id = ? AND state = ? AND attempt = ?",
+          purgeAt,
+          txnId,
+          row.state,
+          row.attempt,
+        );
       }
       return;
     }
     try {
-      await this.drive(txnId);
+      await this.drive(txnId, row.attempt);
     } catch (error) {
-      const attempts: number = this.noteFailedRecovery(txnId);
+      const attempts = this.noteFailedRecovery(txnId, row.attempt);
+      if (attempts === null) {
+        return;
+      }
       const requestId: string = row.request_id;
+      const attemptCount: number = attempts;
       log("warn", "transaction recovery attempt failed", {
         txnRef: logRef(txnId),
         requestId,
-        attempts,
+        attempts: attemptCount,
         ...errorFields(error),
       });
       this.setDue(
         txnId,
+        row.attempt,
         Date.now() +
           backoffDelayMs(attempts, {
             ...DEFAULT_RETRY_POLICY,
@@ -526,6 +550,10 @@ export class KvTxnEngine {
 
   private async drive(txnId: string, attempt?: number): Promise<KvTxnRecord> {
     for (;;) {
+      const current = this.require(txnId);
+      if (attempt !== undefined && current.attempt !== attempt) {
+        return current;
+      }
       const state = await this.advance(txnId);
       const now = this.require(txnId);
       if (attempt !== undefined && now.attempt !== attempt) {
@@ -567,8 +595,22 @@ export class KvTxnEngine {
       record.parts.map((part) => this.vote(record, part)),
     );
     const refusal = votes.find((vote) => !vote.yes);
-    if (refusal !== undefined && !refusal.yes) {
-      this.decide("aborting", refusal.failure, false, record);
+    const appliedSomewhere = votes.some(
+      (vote) => vote.yes && vote.outcome === "applied",
+    );
+    let wonAbort = false;
+    if (refusal !== undefined && !refusal.yes && !appliedSomewhere) {
+      wonAbort = this.decide("aborting", refusal.failure, false, record);
+    } else if (refusal !== undefined && !refusal.yes) {
+      // At least one part is already committed in its slot (an earlier
+      // attempt whose coordinator record was purged). Aborting cannot undo
+      // it; committing records any missing part in finish().
+      log("warn", "transaction refused on one part but applied on another", {
+        txnRef: logRef(record.txnId),
+        requestId: record.requestId,
+        failure: refusal.failure.code,
+      });
+      this.decide("committing", null, false, record);
     } else {
       const replayed = votes.every(
         (vote) => vote.yes && vote.outcome === "applied",
@@ -578,7 +620,7 @@ export class KvTxnEngine {
     const now = this.require(record.txnId);
     const abortingThisAttempt =
       now.attempt === record.attempt &&
-      (now.state === "aborting" || now.state === "aborted");
+      (now.state === "aborted" || (now.state === "aborting" && !wonAbort));
     if (abortingThisAttempt) {
       await Promise.all(
         record.parts
@@ -623,7 +665,7 @@ export class KvTxnEngine {
     failure: Failure | null,
     replayed: boolean,
     record: KvTxnRecord,
-  ): void {
+  ): boolean {
     const { rowsWritten } = this.sql.exec(
       `UPDATE kv_txns SET state = ?, failure_code = ?, failure_reason = ?,
                           replayed = ?
@@ -644,6 +686,7 @@ export class KvTxnEngine {
         parts: record.parts.length,
       });
     }
+    return rowsWritten > 0;
   }
 
   /** Phase two: deliver the decision to every part, then finish. */
@@ -705,7 +748,7 @@ export class KvTxnEngine {
         slots: gone,
       });
     }
-    this.sql.exec(
+    const { rowsWritten } = this.sql.exec(
       `UPDATE kv_txns SET state = ?, sequences = ?, purge_at = ?,
                           failure_code = ?, failure_reason = ?
        WHERE txn_id = ? AND state = ? AND attempt = ?`,
@@ -718,21 +761,28 @@ export class KvTxnEngine {
       record.state,
       record.attempt,
     );
-    log("info", "transaction finished", {
-      txnRef: logRef(record.txnId),
-      requestId: record.requestId,
-      state: terminal,
-    });
+    if (rowsWritten > 0) {
+      log("info", "transaction finished", {
+        txnRef: logRef(record.txnId),
+        requestId: record.requestId,
+        state: terminal,
+      });
+    }
   }
 
-  private noteFailedRecovery(txnId: string): number {
-    this.sql.exec(
+  private noteFailedRecovery(txnId: string, attempt: number): number | null {
+    const { rowsWritten } = this.sql.exec(
       `UPDATE kv_txns SET recovery_attempts = recovery_attempts + 1
-       WHERE txn_id = ?`,
+       WHERE txn_id = ? AND attempt = ? AND state NOT IN ('committed', 'aborted')`,
       txnId,
+      attempt,
     );
+    if (rowsWritten === 0) {
+      return null;
+    }
     const record = this.require(txnId);
     if (
+      record.attempt === attempt &&
       record.state === "preparing" &&
       record.recoveryAttempts >= this.config.maxPrepareRecoveryAttempts
     ) {
@@ -791,11 +841,13 @@ export class KvTxnEngine {
     return { attempt: row.attempt, fingerprint: row.fingerprint, slots };
   }
 
-  private setDue(txnId: string, dueAt: number): void {
+  private setDue(txnId: string, attempt: number, dueAt: number): void {
     this.sql.exec(
-      "UPDATE kv_txns SET due_at = ? WHERE txn_id = ?",
+      `UPDATE kv_txns SET due_at = ?
+       WHERE txn_id = ? AND attempt = ? AND state NOT IN ('committed', 'aborted')`,
       dueAt,
       txnId,
+      attempt,
     );
   }
 

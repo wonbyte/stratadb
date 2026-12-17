@@ -365,9 +365,10 @@ export function requireSlotsPresent(
  * bookkeeping to the caller.
  */
 export function adoptSlots(sql: SqlStorage, plan: PromotionPlan): void {
-  requireSlotsPresent(listSlots(sql), plan.slots);
+  const records = listSlots(sql);
+  requireSlotsPresent(records, plan.slots);
   const wanted = new Set(plan.slots);
-  for (const record of listSlots(sql)) {
+  for (const record of records) {
     if (!wanted.has(record.slot)) {
       // Moved off the source after the restore point: not the copy's.
       purgeSlot(sql, record.slot);
@@ -385,7 +386,7 @@ export function adoptSlots(sql: SqlStorage, plan: PromotionPlan): void {
     );
     const mine = readSlotMeta(sql, slot).seq;
     const theirs = plan.sequences[slot] ?? 0;
-    const seq = Math.max(mine, theirs);
+    const seq = theirs > mine ? theirs + 1 : mine;
     if (seq > 0) {
       writeSlotMeta(sql, slot, { seq, snapshotFloor: seq });
     }
@@ -400,9 +401,10 @@ export function adoptSlots(sql: SqlStorage, plan: PromotionPlan): void {
  * Idempotent.
  */
 export function trimCopy(sql: SqlStorage, slots: readonly number[]): void {
-  requireSlotsPresent(listSlots(sql), slots);
+  const records = listSlots(sql);
+  requireSlotsPresent(records, slots);
   const wanted = new Set(slots);
-  for (const record of listSlots(sql)) {
+  for (const record of records) {
     if (!wanted.has(record.slot)) {
       purgeSlot(sql, record.slot);
       sql.exec("DELETE FROM slots WHERE slot = ?", record.slot);

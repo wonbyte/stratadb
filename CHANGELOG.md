@@ -10,6 +10,32 @@ changes.
 
 ### Unreleased
 
+- Review fixes (each with a test that fails without it):
+  - Key-value: `If-None-Match` follows RFC 9110 (weak validators, lists,
+    `*`); `HEAD` on a large value reads only the object's size; an upload
+    is discarded after a refused write only when no attempt's outcome is
+    unknown. A large-value write recorded before this release still
+    replays its idempotency key.
+  - Shard migration 24 adds four indexes (no data change) so garbage
+    collection and lock scans no longer read whole tables; collection
+    still takes a key's versions oldest first.
+  - Ledger audits sum balances and entries exactly past SQLite's 64-bit
+    `SUM`, and count only the slots a shard answers for.
+  - Backups: a malformed or short snapshot part or log segment fails a
+    restore with `backup_incomplete`, not `internal`; old snapshot
+    manifests are deleted before their parts.
+  - Audits: the cluster-wide transfer pairing reports `truncated` only when
+    legs were left unread. A cluster restore's key-value pairing check
+    skips commit records old enough that a later write may have collected
+    a peer's record, so such a record no longer blocks a promotion.
+  - Slot moves: one move that keeps failing no longer holds up the
+    Directory's other moves (each move backs off on its own), and an abort
+    whose target refuses keeps the source frozen, as before, instead of
+    giving up after 30 refusals. Holds still travel a whole account to a
+    page, as older code reads the cursor, unless one account fills a page.
+  - Metrics: `routeNameOf` names only the paths the router serves;
+    traceparent headers with an all-zero parent id are ignored.
+
 - Deploy: a Deploy to Cloudflare button (README, docs/deploying.md). Its
   form describes both secrets (`package.json` `cloudflare.bindings`). The
   Worker refuses every request (503, `authentication is misconfigured`)

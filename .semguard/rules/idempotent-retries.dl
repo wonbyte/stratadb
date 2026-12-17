@@ -19,7 +19,7 @@
 retrier(withRetry). retrier(callOwner). retrier(callSharedOwner). retrier(callShard).
 
 % Reads.
-idempotent(auditLedger). idempotent(backupStatus). idempotent(blobsInUse).
+idempotent(auditKv). idempotent(auditLedger). idempotent(backupStatus). idempotent(blobsInUse).
 idempotent(digest). idempotent(exportSlotDelta). idempotent(exportSlotPage).
 idempotent(getAccount). idempotent(getMap). idempotent(getValue).
 idempotent(listEntries). idempotent(listEntryLegs). idempotent(listSlots).

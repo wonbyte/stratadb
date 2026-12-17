@@ -77,6 +77,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
+import { ownedBucket } from "./bucket-owner";
 import { loadConfig } from "./config";
 import { capture, DomainError, unwrap, type Result } from "./errors";
 import { errorFields, log } from "./log";
@@ -252,6 +253,12 @@ const MIN_PUBLISH_INTERVAL_MS = 1_100;
 const MAX_STEPS_PER_ALARM = 64;
 /** Delay before the alarm retries after a failed step, in milliseconds. */
 const ALARM_RETRY_DELAY_MS = 2_000;
+/** Maximum exponential backoff delay for alarm and per-move retries, in ms. */
+const MAX_ALARM_RETRY_DELAY_MS = 60_000;
+/** Maximum concurrent purgeAfterPromotion calls during a promotion's purging stage. */
+const PURGE_CONCURRENCY = 8;
+/** Cap on in-memory terminal promotion outcomes retained for concurrent callers. */
+const MAX_RECORDED_PROMOTION_OUTCOMES = 64;
 /**
  * Attempts in a row that may fail to reach the target of aborting moves
  * before their aborts go on without it. Each attempt is a few calls
@@ -481,6 +488,16 @@ function nextFence(sql: SqlStorage): number {
  * new fence (and, for `frozen`, the first cursor of its pass), only if it
  * is still in `from` with the fence the step read.
  */
+type PromotionOutcome = "committed" | "abandoned" | "in_progress";
+
+/**
+ * Committed and activated moves are past the point of no return and finish
+ * ahead of other states so they are never starved behind a blocked slot.
+ */
+function movePriority(state: MoveState): number {
+  return state === "committed" || state === "activated" ? 0 : 1;
+}
+
 function moveOn(
   sql: SqlStorage,
   move: Move,
@@ -490,8 +507,9 @@ function moveOn(
 ): void {
   const current = sql
     .exec<{ cursor: string }>(
-      "SELECT cursor FROM moves WHERE slot = ? AND state = ? AND fence = ?",
+      "SELECT cursor FROM moves WHERE slot = ? AND move_id = ? AND state = ? AND fence = ?",
       move.slot,
+      move.id,
       from,
       move.fence,
     )
@@ -500,11 +518,13 @@ function moveOn(
     return;
   }
   sql.exec(
-    "UPDATE moves SET state = ?, fence = ?, cursor = ? WHERE slot = ?",
+    "UPDATE moves SET state = ?, fence = ?, cursor = ? WHERE slot = ? AND move_id = ? AND fence = ?",
     to,
     nextFence(sql),
     cursor === undefined ? current.cursor : JSON.stringify(cursor),
     move.slot,
+    move.id,
+    move.fence,
   );
 }
 
@@ -551,6 +571,39 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * eviction no step is under way.
    */
   private promotionSteps: Promise<unknown> = Promise.resolve();
+
+  /**
+   * The tail of the move steps under way: overlapping calls and alarms wait
+   * for the current step to finish before starting the next. In memory only.
+   */
+  private moveSteps: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Per-slot retry backoff for failing moves so one blocked slot does not
+   * starve unrelated ready slots. In memory only.
+   */
+  private readonly moveBackoffs = new Map<
+    number,
+    { failures: number; retryAfter: number }
+  >();
+
+  /** Consecutive failed alarm runs, for capped exponential backoff. */
+  private alarmFailures = 0;
+
+  /**
+   * Terminal outcomes of recently finished or abandoned promotions, so
+   * concurrent callers waiting on `serialisePromotion` learn the exact outcome.
+   */
+  private readonly promotionOutcomes = new Map<
+    string,
+    "committed" | "abandoned"
+  >();
+
+  /**
+   * Slots already purged during a promotion's `purging` stage, keyed by
+   * promotion id, so a mid-way failure does not re-purge them from scratch.
+   */
+  private readonly purgedPromotionSlots = new Map<string, Set<string>>();
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -687,46 +740,171 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * @throws when a shard call fails. The step can simply be repeated.
    */
   async stepMoves(): Promise<StepOutcome> {
-    if (this.readPromotion() !== null) {
-      await this.serialisePromotion(async () => {
-        // Re-read inside: a run that held the lock may have moved it on.
-        const promotion = this.readPromotion();
-        if (promotion !== null) {
-          await this.advancePromotion(promotion);
+    return this.serialiseStepMoves(async () => {
+      if (this.readPromotion() !== null) {
+        await this.serialisePromotion(async () => {
+          // Re-read inside: a run that held the lock may have moved it on.
+          const promotion = this.readPromotion();
+          if (promotion !== null) {
+            await this.advancePromotion(promotion);
+          }
+        });
+        return "advanced";
+      }
+      const moves = this.readMoves();
+      const move = this.selectNextMove(moves, Date.now());
+      if (move !== undefined) {
+        try {
+          await this.advance(move);
+          this.moveBackoffs.delete(move.slot);
+        } catch (error) {
+          // If an aborting move just reached ABORT_TARGET_MAX_FAILURES,
+          // clear backoffs for that target so moves immediately proceed to
+          // unfreeze their sources instead of staying backed off.
+          const updated =
+            move.state === "aborting" &&
+            move.abortFailures < ABORT_TARGET_MAX_FAILURES
+              ? this.readMove(move.slot)
+              : undefined;
+          if (
+            updated !== undefined &&
+            updated.abortFailures >= ABORT_TARGET_MAX_FAILURES
+          ) {
+            this.clearTargetBackoffs(move.to);
+          } else {
+            const prev = this.moveBackoffs.get(move.slot);
+            const failures = (prev?.failures ?? 0) + 1;
+            const delay = Math.min(
+              ALARM_RETRY_DELAY_MS * 2 ** (failures - 1),
+              MAX_ALARM_RETRY_DELAY_MS,
+            );
+            this.moveBackoffs.set(move.slot, {
+              failures,
+              retryAfter: Date.now() + delay,
+            });
+          }
+          throw error;
         }
-      });
-      return "advanced";
-    }
-    const move = this.readMoves()[0];
-    if (move !== undefined) {
-      await this.advance(move);
-      return "advanced";
-    }
-    if (await this.publishIfBehind()) {
-      return "published";
-    }
-    return "idle";
+        return "advanced";
+      }
+      if (await this.publishIfBehind()) {
+        return "published";
+      }
+      return "idle";
+    });
   }
 
   /**
    * Works through pending moves. Never throws: an alarm that throws is
    * retried by the platform only 6 times and then dropped, which would
    * strand a half-finished move. Errors are logged and the alarm is set
-   * again.
+   * again with capped exponential backoff.
    */
   override async alarm(): Promise<void> {
-    let retryDelayMs = 0;
-    try {
-      for (let step = 0; step < MAX_STEPS_PER_ALARM; step++) {
+    // A failed move step backs off that move alone (moveBackoffs) and the
+    // run goes on with the moves that are ready, so one unreachable shard
+    // cannot hold up moves that do not touch it. Once only backed-off
+    // moves are left, the alarm is set for the first of them.
+    let alarmAt = Date.now();
+    for (let step = 0; step < MAX_STEPS_PER_ALARM; step++) {
+      const now = Date.now();
+      const nextMove = this.nextMoveRetry(now);
+      if (
+        this.readPromotion() === null &&
+        nextMove !== null &&
+        nextMove > now
+      ) {
+        alarmAt = nextMove;
+        break;
+      }
+      try {
         if ((await this.stepMoves()) === "idle") {
+          this.alarmFailures = 0;
           return;
         }
+        this.alarmFailures = 0;
+      } catch (error) {
+        log("error", "rebalance step failed", errorFields(error));
+        if (this.readPromotion() === null && this.readMoves().length > 0) {
+          // The move is backed off now; the next round picks another.
+          continue;
+        }
+        // A promotion or a publish failed: back off the whole run.
+        this.alarmFailures += 1;
+        alarmAt =
+          Date.now() +
+          Math.min(
+            ALARM_RETRY_DELAY_MS * 2 ** (this.alarmFailures - 1),
+            MAX_ALARM_RETRY_DELAY_MS,
+          );
+        break;
       }
-    } catch (error) {
-      log("error", "rebalance step failed", errorFields(error));
-      retryDelayMs = ALARM_RETRY_DELAY_MS;
     }
-    await this.ctx.storage.setAlarm(Date.now() + retryDelayMs);
+    await this.ctx.storage.setAlarm(alarmAt);
+  }
+
+  /**
+   * When the next pending move may be stepped: `now` if one is not backed
+   * off, the earliest retry time if all are, null if there are none.
+   */
+  private nextMoveRetry(now: number): number | null {
+    let earliest: number | null = null;
+    for (const move of this.readMoves()) {
+      const retryAfter = this.moveBackoffs.get(move.slot)?.retryAfter ?? 0;
+      if (retryAfter <= now) {
+        return now;
+      }
+      earliest =
+        earliest === null ? retryAfter : Math.min(earliest, retryAfter);
+    }
+    return earliest;
+  }
+
+  private serialiseStepMoves<T>(step: () => Promise<T>): Promise<T> {
+    const run = this.moveSteps.then(step, step);
+    this.moveSteps = run.catch(() => undefined);
+    return run;
+  }
+
+  private selectNextMove(
+    moves: readonly Move[],
+    now: number,
+  ): Move | undefined {
+    if (moves.length === 0) {
+      this.moveBackoffs.clear();
+      return undefined;
+    }
+    const ready = moves.filter(
+      (move) => (this.moveBackoffs.get(move.slot)?.retryAfter ?? 0) <= now,
+    );
+    const pool = ready.length > 0 ? ready : [...moves];
+    pool.sort((a, b) => {
+      const byPriority = movePriority(a.state) - movePriority(b.state);
+      if (byPriority !== 0) {
+        return byPriority;
+      }
+      if (ready.length === 0) {
+        const byRetry =
+          (this.moveBackoffs.get(a.slot)?.retryAfter ?? 0) -
+          (this.moveBackoffs.get(b.slot)?.retryAfter ?? 0);
+        if (byRetry !== 0) {
+          return byRetry;
+        }
+      }
+      return a.slot - b.slot;
+    });
+    return pool[0];
+  }
+
+  private clearTargetBackoffs(toShard: string): void {
+    for (const { slot } of this.sql
+      .exec<{ slot: number }>(
+        "SELECT slot FROM moves WHERE state = 'aborting' AND to_shard = ?",
+        toShard,
+      )
+      .toArray()) {
+      this.moveBackoffs.delete(slot);
+    }
   }
 
   /**
@@ -747,9 +925,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     this.sweeping = true;
     try {
       await this.getMap();
+      const bucket = await ownedBucket(this.env.BACKUPS, this.env.DEPLOYMENT);
       return await runOrphanSweep(
         this.sql,
-        this.env.BACKUPS,
+        bucket,
         this.sweepCluster(),
         await loadConfig(this.env),
         force,
@@ -951,6 +1130,8 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       const current = this.readMove(move.slot);
       if (
         current?.state !== pass ||
+        current.id !== move.id ||
+        current.fence !== move.fence ||
         JSON.stringify(current.cursor) !== JSON.stringify(move.cursor)
       ) {
         return;
@@ -1020,8 +1201,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       shard.releaseSlot(move.slot, version, move.id, move.fence),
     );
     this.sql.exec(
-      "DELETE FROM moves WHERE slot = ? AND state = 'activated'",
+      "DELETE FROM moves WHERE slot = ? AND state = 'activated' AND move_id = ? AND fence = ?",
       move.slot,
+      move.id,
+      move.fence,
     );
   }
 
@@ -1054,7 +1237,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         if (!(error instanceof DomainError)) {
           // Counted for every aborting move to that shard: the attempts
           // tell whether the shard is gone, not this move, so the other
-          // slots of a dead target need not wait out the bound each.
+          // slots of a dead target need not wait out the bound each. A
+          // refusal is not counted: the target answered, and going on
+          // without it could leave two shards that own the slot. The
+          // move's own backoff keeps it from holding up the others.
           this.sql.exec(
             `UPDATE moves SET abort_failures = abort_failures + 1
              WHERE state = 'aborting' AND to_shard = ?`,
@@ -1082,8 +1268,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       shard.abortSlotExport(move.slot, move.id, move.fence),
     );
     this.sql.exec(
-      "DELETE FROM moves WHERE slot = ? AND state = 'aborting'",
+      "DELETE FROM moves WHERE slot = ? AND state = 'aborting' AND move_id = ? AND fence = ?",
       move.slot,
+      move.id,
+      move.fence,
     );
     log("info", "slot move aborted", {
       slot: move.slot,
@@ -1233,18 +1421,35 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   private async runPromotion(
     promotion: Promotion,
   ): Promise<Result<PromotionReport>> {
+    let outcome: PromotionOutcome;
     try {
-      await this.serialisePromotion(async () => {
-        // Always from the stored row, never from what was read before the
-        // lock: another run may have advanced or abandoned it meanwhile.
-        for (
-          let step = this.readPromotion();
-          step !== null && step.id === promotion.id;
-          step = this.readPromotion()
-        ) {
-          await this.advancePromotion(step);
-        }
-      });
+      outcome = await this.serialisePromotion(
+        async (): Promise<PromotionOutcome> => {
+          let terminal: PromotionOutcome = "in_progress";
+          // Always from the stored row, never from what was read before the
+          // lock: another run may have advanced or abandoned it meanwhile.
+          for (
+            let step = this.readPromotion();
+            step !== null && step.id === promotion.id;
+            step = this.readPromotion()
+          ) {
+            terminal = await this.advancePromotion(step);
+          }
+          if (terminal !== "in_progress") {
+            return terminal;
+          }
+          const recorded = this.promotionOutcomes.get(promotion.id);
+          if (recorded !== undefined) {
+            return recorded;
+          }
+          if (this.readPromotion()?.id === promotion.id) {
+            return "in_progress";
+          }
+          return this.readMap().version >= promotion.version
+            ? "committed"
+            : "abandoned";
+        },
+      );
     } catch (error) {
       await this.ctx.storage.setAlarm(Date.now() + ALARM_RETRY_DELAY_MS);
       log("warn", "promotion step failed; the alarm carries on", {
@@ -1260,13 +1465,23 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         },
       };
     }
-    if (this.readMap().version < promotion.version) {
+    if (outcome === "abandoned") {
       // Abandoned: its copy is gone (see abandonPromotion).
       return {
         ok: false,
         error: {
           code: "promotion_refused",
           reason: `${promotion.copy} is no longer a restored copy; the promotion was abandoned and ${promotion.source} serves its slots again`,
+        },
+      };
+    }
+    if (outcome !== "committed") {
+      return {
+        ok: false,
+        error: {
+          code: "unavailable",
+          reason:
+            "the promotion is still in progress; sending the request again resumes it",
         },
       };
     }
@@ -1465,12 +1680,27 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     return stored?.id === promotion.id && stored.state === state;
   }
 
-  private async advancePromotion(promotion: Promotion): Promise<void> {
+  private recordPromotionOutcome(
+    promotionId: string,
+    outcome: "committed" | "abandoned",
+  ): void {
+    this.promotionOutcomes.set(promotionId, outcome);
+    if (this.promotionOutcomes.size > MAX_RECORDED_PROMOTION_OUTCOMES) {
+      const oldest = this.promotionOutcomes.keys().next().value;
+      if (oldest !== undefined) {
+        this.promotionOutcomes.delete(oldest);
+      }
+    }
+  }
+
+  private async advancePromotion(
+    promotion: Promotion,
+  ): Promise<PromotionOutcome> {
     // Every step acts only on the stored row as it is now, checked again
     // after each await: a caller may hold a promotion read earlier, since
     // advanced or abandoned (and another planned in its place).
     if (!this.isCurrent(promotion, promotion.state)) {
-      return;
+      return "in_progress";
     }
     switch (promotion.state) {
       case "fencing": {
@@ -1489,7 +1719,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
               ),
           );
           if (!this.isCurrent(promotion, "fencing")) {
-            return;
+            return "in_progress";
           }
           for (const [slot, seq] of Object.entries(unwrap(fenced))) {
             const key = Number(slot);
@@ -1502,13 +1732,12 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           JSON.stringify(sequences),
           promotion.id,
         );
-        return;
+        return "in_progress";
       }
       case "activating": {
         if (promotion.abandoning) {
           // A run stopped part way through abandoning it: go on.
-          await this.abandonPromotion(promotion);
-          return;
+          return await this.abandonPromotion(promotion);
         }
         const sequences = promotion.sequences;
         if (sequences === null) {
@@ -1518,11 +1747,10 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         // it was planned from; once one has, there is no going back.
         const copies = await this.checkCopies(promotion);
         if (!this.isCurrent(promotion, "activating")) {
-          return;
+          return "in_progress";
         }
         if (copies === "abandon") {
-          await this.abandonPromotion(promotion);
-          return;
+          return await this.abandonPromotion(promotion);
         }
         for (const copy of promotion.copies) {
           const promoted = await withRetry(
@@ -1541,7 +1769,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
               }),
           );
           if (!this.isCurrent(promotion, "activating")) {
-            return;
+            return "in_progress";
           }
           if (
             !promoted.ok &&
@@ -1550,8 +1778,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
             this.isCurrent(promotion, "activating")
           ) {
             // No copy has taken over: abandon it.
-            await this.abandonPromotion(promotion);
-            return;
+            return await this.abandonPromotion(promotion);
           }
           unwrap(promoted);
         }
@@ -1560,7 +1787,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
            WHERE state = 'activating' AND promotion_id = ?`,
           promotion.id,
         );
-        return;
+        return "in_progress";
       }
       case "committing":
         this.ctx.storage.transactionSync(() => {
@@ -1596,25 +1823,64 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           mapVersion: promotion.version,
         });
         await this.publishOpportunistically();
-        return;
-      case "purging":
+        return "in_progress";
+      case "purging": {
+        let completed = this.purgedPromotionSlots.get(promotion.id);
+        if (completed === undefined) {
+          completed = new Set<string>();
+          this.purgedPromotionSlots.set(promotion.id, completed);
+        }
+        const pending: { shard: string; slot: number; key: string }[] = [];
         for (const source of promotion.sources) {
           for (const slot of source.slots) {
-            await this.callShard(source.shard, (shard) =>
-              shard.purgeAfterPromotion(slot, promotion.id),
-            );
+            const key = `${source.shard}:${slot}`;
+            if (!completed.has(key)) {
+              pending.push({ shard: source.shard, slot, key });
+            }
           }
         }
+        for (
+          let offset = 0;
+          offset < pending.length;
+          offset += PURGE_CONCURRENCY
+        ) {
+          const batch = pending.slice(offset, offset + PURGE_CONCURRENCY);
+          const results = await Promise.allSettled(
+            batch.map(({ shard, slot }) =>
+              this.callShard(shard, (stub) =>
+                stub.purgeAfterPromotion(slot, promotion.id),
+              ),
+            ),
+          );
+          let firstError: unknown;
+          let failed = false;
+          for (let index = 0; index < results.length; index++) {
+            const result = results[index];
+            const item = batch[index];
+            if (result?.status === "fulfilled" && item !== undefined) {
+              completed.add(item.key);
+            } else if (result?.status === "rejected" && !failed) {
+              firstError = result.reason;
+              failed = true;
+            }
+          }
+          if (failed) {
+            throw firstError;
+          }
+        }
+        this.purgedPromotionSlots.delete(promotion.id);
         this.sql.exec(
           "DELETE FROM promotion WHERE promotion_id = ?",
           promotion.id,
         );
+        this.recordPromotionOutcome(promotion.id, "committed");
         log("info", "promotion finished", {
           promotionId: promotion.id,
           copy: promotion.copy,
           sourceShard: promotion.source,
         });
-        return;
+        return "committed";
+      }
     }
   }
 
@@ -1674,7 +1940,9 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * took over all the same (it got there first) makes the promotion go on
    * instead.
    */
-  private async abandonPromotion(promotion: Promotion): Promise<void> {
+  private async abandonPromotion(
+    promotion: Promotion,
+  ): Promise<"abandoned" | "in_progress"> {
     // A new round, unless a run stopped part way through this one. The
     // ends and reopens carry it: endPromotion is retried, and a retry
     // whose first attempt also landed may arrive after the reopen below;
@@ -1694,7 +1962,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         ),
       );
       if (!this.isCurrent(promotion, "activating")) {
-        return;
+        return "in_progress";
       }
       tookOver ||= took;
     }
@@ -1711,7 +1979,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           ),
         );
         if (!this.isCurrent(promotion, "activating")) {
-          return;
+          return "in_progress";
         }
       }
       this.sql.exec(
@@ -1723,7 +1991,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         promotionId: promotion.id,
         copy: promotion.copy,
       });
-      return;
+      return "in_progress";
     }
     const copies = promotion.copies.map((part) => part.shard);
     for (const source of promotion.sources) {
@@ -1736,18 +2004,20 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         ),
       );
       if (!this.isCurrent(promotion, "activating")) {
-        return;
+        return "in_progress";
       }
     }
     this.sql.exec(
       "DELETE FROM promotion WHERE promotion_id = ? AND state = 'activating'",
       promotion.id,
     );
+    this.recordPromotionOutcome(promotion.id, "abandoned");
     log("warn", "promotion abandoned: a copy is gone", {
       promotionId: promotion.id,
       copy: promotion.copy,
       sourceShard: promotion.source,
     });
+    return "abandoned";
   }
 
   /**
@@ -1839,11 +2109,6 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   // ---------------------------------------------------------------------
 
   /**
-   * Writes the map to KV if KV has an older version. KV is a routing hint
-   * only (it is eventually consistent), so this never gates correctness.
-   * @returns whether a write happened.
-   */
-  /**
    * Publishes during a rebalance, as a courtesy that shortens the time
    * Workers spend being bounced off old owners. It must never hold the
    * rebalance up: KV allows about one write per second to a key, small
@@ -1863,6 +2128,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     }
   }
 
+  /**
+   * Writes the map to KV if KV has an older version. KV is a routing hint
+   * only (it is eventually consistent), so this never gates correctness.
+   * @returns whether a write happened.
+   */
   private async publishIfBehind(): Promise<boolean> {
     const map = this.readMap();
     if (this.readMapRow().published_version >= map.version) {
@@ -1912,7 +2182,15 @@ export class Directory extends DurableObject<Cloudflare.Env> {
   }
 
   private readMove(slot: number): Move | undefined {
-    return this.readMoves().find((move) => move.slot === slot);
+    const row = this.sql
+      .exec<MoveRow>(
+        `SELECT slot, move_id, from_shard, to_shard, state, cursor,
+                commit_version, fence, abort_failures
+         FROM moves WHERE slot = ?`,
+        slot,
+      )
+      .toArray()[0];
+    return row === undefined ? undefined : toMove(row);
   }
 
   /** A fresh stub per call: a stub may be broken after an exception. */

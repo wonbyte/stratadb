@@ -118,7 +118,8 @@ export async function findUnpairedTransfers(
 ): Promise<{ unpaired: string[]; truncated: boolean }> {
   const totals = new Map<string, { sum: number; legs: number }>();
   let read = 0;
-  for (const name of shardNames) {
+  for (let shardIndex = 0; shardIndex < shardNames.length; shardIndex++) {
+    const name = shardNames[shardIndex]!;
     let after: EntryLegPage["next"] = null;
     do {
       const cursor = after;
@@ -136,7 +137,10 @@ export async function findUnpairedTransfers(
       read += page.legs.length;
       after = page.next;
     } while (after !== null && read < MAX_AUDIT_LEGS);
-    if (read >= MAX_AUDIT_LEGS) {
+    if (
+      read >= MAX_AUDIT_LEGS &&
+      (after !== null || shardIndex < shardNames.length - 1)
+    ) {
       // Totals are incomplete, so nothing can be concluded from them.
       return { unpaired: [], truncated: true };
     }
@@ -170,6 +174,7 @@ export async function auditCluster(
     const audit = await auditOnce(env, deep);
     if (
       audit.consistent ||
+      audit.truncated ||
       audit.movesInProgress === 0 ||
       attempt >= AUDIT_ATTEMPTS_WHILE_MOVING
     ) {

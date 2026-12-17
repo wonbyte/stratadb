@@ -38,6 +38,7 @@ import {
   type KvItem,
 } from "./kv";
 import {
+  blobObjectKey,
   blobSize,
   discardBlob,
   MAX_LARGE_VALUE_BYTES,
@@ -91,6 +92,25 @@ const MILLISECONDS_PER_SECOND = 1_000;
 
 function etag(version: number): string {
   return `"${version}"`;
+}
+
+/** Matches an If-None-Match header against an ETag per RFC 9110 §13.1.2. */
+function etagMatchesIfNoneMatch(
+  header: string | null,
+  currentEtag: string,
+): boolean {
+  if (header === null) {
+    return false;
+  }
+  const trimmed = header.trim();
+  if (trimmed === "*") {
+    return true;
+  }
+  return trimmed.split(",").some((part) => {
+    const candidate = part.trim();
+    const strong = candidate.startsWith("W/") ? candidate.slice(2) : candidate;
+    return strong === currentEtag;
+  });
 }
 
 /**
@@ -275,12 +295,26 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
   if (expiresAt !== null) {
     headers[EXPIRES_AT_HEADER] = String(expiresAt);
   }
-  if (ctx.request.headers.get("if-none-match")?.trim() === etag(version)) {
+  if (
+    etagMatchesIfNoneMatch(
+      ctx.request.headers.get("if-none-match"),
+      etag(version),
+    )
+  ) {
     return new Response(null, { status: 304, headers });
   }
   headers["content-type"] = TEXT_TYPE;
   const blob = read.item.blob ?? null;
   if (blob !== null) {
+    if (ctx.request.method === "HEAD") {
+      const head = await ctx.env.BACKUPS.head(blobObjectKey(blob));
+      if (head === null) {
+        throw new DomainError("internal", "a large value's bytes are missing");
+      }
+      headers["content-length"] = String(head.size);
+      headers["content-type"] = head.httpMetadata?.contentType ?? TEXT_TYPE;
+      return new Response(null, { status: 200, headers });
+    }
     const object = await readBlob(ctx.env.BACKUPS, blob);
     headers["content-length"] = String(object.size);
     headers["content-type"] = object.httpMetadata?.contentType ?? TEXT_TYPE;
@@ -332,33 +366,36 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
         )
       : null;
   let result;
-  // callOwner retries; an attempt whose outcome is unknown may have been
-  // applied, and then the version references this upload.
-  let attempts = 0;
+  // callOwner retries; an attempt whose outcome is unknown (a thrown
+  // infrastructure error) may have been applied, and then the version
+  // references this upload. Definitive non-mutating retries (stale_map,
+  // slot_migrating, key_locked) never apply the write.
+  let anyUnknownAttempt = false;
   try {
-    result = await callOwner(ctx.env, [key], (shard) => {
-      attempts++;
-      return shard.putValue(
-        key,
-        uploaded === null ? (text as string) : "",
-        condition,
-        idempotencyKey,
-        {
-          ttlMs,
-          ...(uploaded === null
-            ? {}
-            : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
-        },
-      );
+    result = await callOwner(ctx.env, [key], async (shard) => {
+      try {
+        return await shard.putValue(
+          key,
+          uploaded === null ? (text as string) : "",
+          condition,
+          idempotencyKey,
+          {
+            ttlMs,
+            ...(uploaded === null
+              ? {}
+              : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
+          },
+        );
+      } catch (err) {
+        anyUnknownAttempt = true;
+        throw err;
+      }
     });
   } catch (error) {
-    // Only when the one attempt certainly failed: after an unknown outcome,
-    // or a refusal after a retry, an earlier attempt may have been applied
-    // and its version reference this upload. If none did, the object is an
-    // orphan: the Directory's orphan sweep (orphan-sweep.ts) puts it in a
-    // shard's trash once it is a day old and no shard references it, and
-    // it is deleted after the trash's grace period.
-    if (uploaded !== null && attempts === 1 && !outcomeUnknown(error)) {
+    // Only when no earlier attempt had an unknown outcome and the final error
+    // is a definitive refusal: otherwise an earlier attempt may have applied
+    // and its version reference this upload (if not, orphan-sweep.ts collects it).
+    if (uploaded !== null && !anyUnknownAttempt && !outcomeUnknown(error)) {
       ctx.waitUntil(discardBlob(ctx.env.BACKUPS, uploaded.blob));
     }
     throw error;

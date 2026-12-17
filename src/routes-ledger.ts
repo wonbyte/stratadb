@@ -20,6 +20,7 @@ import {
 import {
   ACCOUNT_KINDS,
   DEFAULT_ENTRY_PAGE_SIZE,
+  MAX_ENTRY_PAGE_SIZE,
   type AccountKind,
   type TransferOutcome,
   type TransferRequest,
@@ -99,6 +100,12 @@ async function getEntries(
   requireAccounts(ctx, [accountId]);
   const after = integerParam(ctx.url, "after", 0);
   const limit = integerParam(ctx.url, "limit", DEFAULT_ENTRY_PAGE_SIZE);
+  if (limit < 1 || limit > MAX_ENTRY_PAGE_SIZE) {
+    throw new DomainError(
+      "invalid_request",
+      `limit must be between 1 and ${MAX_ENTRY_PAGE_SIZE}`,
+    );
+  }
   const page = await callOwner(ctx.env, [accountId], (shard) =>
     shard.listEntries(accountId, after, limit),
   );

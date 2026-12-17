@@ -221,11 +221,14 @@ export function dispatch(
   ctx: RequestContext,
   handlers: Readonly<Record<string, Handler>>,
 ): Promise<Response> | Response {
-  const handler = handlers[ctx.request.method];
+  const method = ctx.request.method;
+  const handler = Object.hasOwn(handlers, method)
+    ? handlers[method]
+    : undefined;
   if (handler !== undefined) {
     return handler(ctx);
   }
-  const get = handlers["GET"];
+  const get = Object.hasOwn(handlers, "GET") ? handlers["GET"] : undefined;
   if (ctx.request.method === "HEAD" && get !== undefined) {
     // What GET would answer, without the body (uptime checks, ETags).
     return Promise.resolve(get(ctx)).then(async (response) => {
@@ -278,7 +281,7 @@ export async function readBodyText(
  * would let a client that declares the limit and then trickles bytes pin
  * that much memory per request.
  */
-export const INITIAL_BODY_BUFFER_BYTES = 1024 * 1024;
+export const INITIAL_BODY_BUFFER_BYTES = 64 * 1024;
 
 /**
  * Reads a request body as bytes, refusing more than `maxBytes` without
@@ -288,7 +291,7 @@ export const INITIAL_BODY_BUFFER_BYTES = 1024 * 1024;
  * bytes are written straight into one buffer, which starts at no more than
  * INITIAL_BODY_BUFFER_BYTES and grows as bytes arrive: doubling, and to
  * the declared length once a quarter of it has arrived. So memory follows
- * what was sent (at most four times it, plus the first megabyte), and an
+ * what was sent (at most four times it, plus the first 64 KiB), and an
  * honest large body is copied at most once more, from a buffer of at most
  * half its size. A body that arrives in one chunk is returned as it is.
  * Only a body of unknown length in several chunks is joined at the end.
@@ -380,7 +383,7 @@ function grown(
 }
 
 /** Slack beyond which a result is copied out of its larger buffer. */
-const MAX_BODY_SLACK_BYTES = 64 * 1024;
+const MAX_BODY_SLACK_BYTES = 4 * 1024;
 
 /**
  * The first `length` bytes of `bytes`, copied into a buffer of their own

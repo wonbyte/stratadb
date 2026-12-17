@@ -44,6 +44,9 @@ export async function claimBucket(
   bucket: R2Bucket,
   deployment: string,
 ): Promise<void> {
+  if (deployment.trim().length === 0) {
+    throw new Error("DEPLOYMENT must be a non-empty string");
+  }
   if (claimed.get(bucket) === deployment) {
     return;
   }

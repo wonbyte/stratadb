@@ -646,14 +646,31 @@ function count(sql: SqlStorage, query: string): number {
 }
 
 /**
- * Runs a SUM exactly. SQLite sums integers in 64 bits, but a JavaScript
- * number is only exact to 2^53, so the total is read as text and compared
- * as a BigInt.
+ * Sums an integer column of the authoritative slots exactly. SQLite's
+ * SUM() overflows its 64-bit accumulator once a shard holds enough
+ * near-cap balances or entries, so each value is split at 2^32 (SQLite's
+ * `/` and `%` truncate toward zero, so value = high * 2^32 + low), and each
+ * half is summed in SQL, where it cannot overflow below 2^31 rows; the
+ * halves are put together in BigInt.
  */
-function exactSum(sql: SqlStorage, query: string): bigint {
-  // semguard: -sql-text-from-constants -- every caller (auditLedger) passes a template of module constants
-  return BigInt(sql.exec<{ n: string }>(query).one().n);
+function exactSum(
+  sql: SqlStorage,
+  column: "balance" | "amount",
+  table: "accounts" | "entries",
+): bigint {
+  // semguard: -sql-text-from-constants -- column and table are typed literals, AUTHORITATIVE_SLOTS and SPLIT module constants
+  const row = sql
+    .exec<{ high: string; low: string }>(
+      `SELECT CAST(COALESCE(SUM(${column} / ${SPLIT}), 0) AS TEXT) AS high,
+              CAST(COALESCE(SUM(${column} % ${SPLIT}), 0) AS TEXT) AS low
+       FROM ${table} WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
+    )
+    .one();
+  return BigInt(row.high) * BigInt(SPLIT) + BigInt(row.low);
 }
+
+/** Where exactSum splits a value: 2^32. */
+const SPLIT = 4_294_967_296;
 
 /**
  * The slots whose ledger rows this shard answers for. A slot being copied
@@ -679,18 +696,10 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     sql,
     `SELECT COUNT(*) AS n FROM entries WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
   );
-  const balanceSum = exactSum(
-    sql,
-    `SELECT CAST(COALESCE(SUM(balance), 0) AS TEXT) AS n FROM accounts
-     WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
-  );
+  const balanceSum = exactSum(sql, "balance", "accounts");
   // The same sum; kept as its own field for the cluster-wide check.
   const authoritativeBalanceSum = balanceSum;
-  const entrySum = exactSum(
-    sql,
-    `SELECT CAST(COALESCE(SUM(amount), 0) AS TEXT) AS n FROM entries
-     WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
-  );
+  const entrySum = exactSum(sql, "amount", "entries");
   const mismatchedAccounts = count(
     sql,
     `SELECT COUNT(*) AS n FROM accounts a
@@ -708,7 +717,10 @@ export function auditLedger(sql: SqlStorage): LedgerAudit {
     `SELECT COUNT(*) AS n FROM accounts
      WHERE kind = 'user' AND balance < 0 AND slot IN ${AUTHORITATIVE_SLOTS}`,
   );
-  const pendingHolds = count(sql, "SELECT COUNT(*) AS n FROM holds");
+  const pendingHolds = count(
+    sql,
+    `SELECT COUNT(*) AS n FROM holds WHERE slot IN ${AUTHORITATIVE_SLOTS}`,
+  );
   const consistent =
     balanceSum === entrySum &&
     mismatchedAccounts === 0 &&

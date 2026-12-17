@@ -554,6 +554,32 @@ describe("audit", () => {
     expect(audit.entrySum).toBe(100);
   });
 
+  it("sums balances past SQLite's 64-bit SUM exactly", async () => {
+    // 2,400 accounts at the largest balance hold 9.6e18 minor units, past
+    // 2^63 - 1: SQLite's SUM() fails with "integer overflow" on them.
+    const shard = await freshShard();
+    await shard.auditLedger();
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      const sql = state.storage.sql;
+      sql.exec(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2400)
+         INSERT INTO accounts (account_id, slot, kind, balance, version)
+         SELECT 'rich-' || i, 0, 'user', ?, 1 FROM n`,
+        MAX_BALANCE_MINOR,
+      );
+      sql.exec(
+        `INSERT INTO entries
+           (account_id, version, slot, transfer_id, counterparty, amount, balance_after)
+         SELECT account_id, 1, 0, 'mint-' || account_id, 'elsewhere', balance, balance
+         FROM accounts WHERE account_id LIKE 'rich-%'`,
+      );
+    });
+    const audit = await shard.auditLedger();
+    expect(audit.mismatchedAccounts).toBe(0);
+    expect(audit.consistent).toBe(true);
+    expect(audit.balanceSum).toBe(audit.entrySum);
+  });
+
   it("detects a user account below zero", async () => {
     const shard = await freshShard();
     await openAccounts(shard, ["alice"], 100);

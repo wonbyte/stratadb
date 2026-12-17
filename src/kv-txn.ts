@@ -283,15 +283,25 @@ export function prepareKvPart(
     }
     if (existing.fingerprint === part.fingerprint) {
       // An earlier attempt of the same transaction: the same writes, its
-      // reads kept valid by its locks ever since. Adopted, remembering the
+      // reads kept valid by its locks ever since. Re-validate reads against
+      // `now` (a read key with a TTL may have expired since the earlier
+      // attempt prepared), refresh `check_at`, and adopt remembering the
       // attempt it was prepared for: that attempt may have committed (its
       // record purged since, on a promoted copy restored to before the
       // commit), so an abort of this attempt gives it back (abortKvPart).
+      validateReads(
+        sql,
+        part.reads,
+        readSlotMeta(sql, part.slot).seq,
+        "transaction_conflict",
+        now,
+      );
       sql.exec(
-        `UPDATE kv_parts SET attempt = ?,
+        `UPDATE kv_parts SET attempt = ?, check_at = ?,
                              adopted_from = COALESCE(adopted_from, ?)
          WHERE txn_id = ? AND slot = ?`,
         part.attempt,
+        checkAt,
         existing.attempt,
         part.txnId,
         part.slot,
@@ -416,14 +426,21 @@ export function commitKvPart(
   const committed = findCommitted(sql, ref.txnId, ref.slot, now);
   const part = findPart(sql, ref.txnId, ref.slot);
   if (committed !== null) {
-    // The record is this part's only if nothing of the part is left. A
-    // prepared part next to a record is a different commit under the same
-    // key (commitKeys refuses that now); never skip the part's writes.
-    if (part !== null && committed.fingerprint !== part.fingerprint) {
+    // Reject if the caller's fingerprint or a lingering prepared part
+    // disagrees with the committed record. If a prepared part with the same
+    // fingerprint is still present, drop it so its locks do not leak.
+    if (
+      (ref.fingerprint !== undefined &&
+        committed.fingerprint !== ref.fingerprint) ||
+      (part !== null && committed.fingerprint !== part.fingerprint)
+    ) {
       throw new DomainError(
         "idempotency_conflict",
         `idempotency key ${ref.txnId} was already used for a different commit`,
       );
+    }
+    if (part !== null) {
+      dropPart(sql, ref.txnId, ref.slot);
     }
     return committed.seq;
   }

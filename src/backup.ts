@@ -168,10 +168,17 @@ function ndjson(lines: readonly unknown[]): string {
 }
 
 function parseNdjson<T>(text: string): T[] {
-  return text
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as T);
+  try {
+    return text
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as T);
+  } catch {
+    throw new DomainError(
+      "backup_incomplete",
+      "a backup object contains malformed JSON",
+    );
+  }
 }
 
 async function readObject(bucket: R2Bucket, key: string): Promise<string> {
@@ -311,6 +318,7 @@ export async function writeSnapshot(
   shardName: string,
   sql: SqlStorage,
   maxParts = Number.POSITIVE_INFINITY,
+  ship: typeof shipLog = shipLog,
 ): Promise<SnapshotManifest | null> {
   let progress = readProgress(sql);
   if (progress === null) {
@@ -365,8 +373,13 @@ export async function writeSnapshot(
   // The snapshot is only usable together with the log up to its end, so
   // that log must be in R2 before the manifest declares it complete.
   const endLsn = currentLsn(sql);
+  let remaining = maxParts - written;
   while (readBackupState(sql).shippedLsn < endLsn) {
-    const shipped = await shipLog(bucket, shardName, sql, 1);
+    if (remaining <= 0) {
+      return null;
+    }
+    const shipped = await ship(bucket, shardName, sql, 1);
+    remaining -= 1;
     if (shipped.records === 0) {
       // Nothing left to ship yet still short of the end: the log does not
       // reach it (a restored copy keeps no log of its own). Waiting would
@@ -431,7 +444,14 @@ async function readManifest(
   if (object === null) {
     return null; // Not complete: no manifest yet, or the run died.
   }
-  return { id, ...(JSON.parse(await object.text()) as SnapshotManifest) };
+  try {
+    return { id, ...(JSON.parse(await object.text()) as SnapshotManifest) };
+  } catch {
+    throw new DomainError(
+      "backup_incomplete",
+      `snapshot manifest ${id} of ${shardName} contains malformed JSON`,
+    );
+  }
 }
 
 /** Reads the manifests of all complete snapshots of a shard. For operators. */
@@ -516,31 +536,41 @@ export async function pruneBackups(
     };
   }
   const baseStart = base.startLsn;
-  const doomed: string[] = [];
+  // Manifests are deleted first in an upfront batch so an interrupted run
+  // never leaves a snapshot that looks complete while missing parts.
+  const manifests: string[] = [];
+  const partsAndLogs: string[] = [];
+  const totalDoomed = (): number => manifests.length + partsAndLogs.length;
   let deletedSnapshots = 0;
   let deletedLogSegments = 0;
 
   for (const dir of dirs) {
-    if (dir.startLsn >= baseStart || doomed.length >= PRUNE_MAX_DELETES) {
+    if (dir.startLsn >= baseStart || totalDoomed() >= PRUNE_MAX_DELETES) {
       continue;
     }
     const prefix = `${snapshotPrefix(shardName)}${dir.id}/`;
+    const manifestKey = `${prefix}${MANIFEST_NAME}`;
+    manifests.push(manifestKey);
     let cursor: string | undefined;
     do {
       const page: R2Objects = await bucket.list({
         prefix,
         ...(cursor === undefined ? {} : { cursor }),
       });
-      // The manifest last, so an interrupted run never leaves a snapshot
-      // that looks complete but has lost parts.
-      doomed.push(
-        ...page.objects
-          .map((object) => object.key)
-          .filter((key) => !key.endsWith(MANIFEST_NAME)),
-      );
-      cursor = page.truncated ? page.cursor : undefined;
+      for (const object of page.objects) {
+        if (object.key === manifestKey) {
+          continue;
+        }
+        if (totalDoomed() >= PRUNE_MAX_DELETES) {
+          break;
+        }
+        partsAndLogs.push(object.key);
+      }
+      cursor =
+        page.truncated && totalDoomed() < PRUNE_MAX_DELETES
+          ? page.cursor
+          : undefined;
     } while (cursor !== undefined);
-    doomed.push(`${prefix}${MANIFEST_NAME}`);
     deletedSnapshots += 1;
   }
 
@@ -550,7 +580,7 @@ export async function pruneBackups(
   const pattern = /(\d+)-(\d+)\.ndjson$/;
   let cursor: string | undefined;
   let done = false;
-  do {
+  while (totalDoomed() < PRUNE_MAX_DELETES) {
     const page: R2Objects = await bucket.list({
       prefix,
       ...(cursor === undefined ? {} : { cursor }),
@@ -561,23 +591,29 @@ export async function pruneBackups(
         done = true;
         break;
       }
-      if (doomed.length >= PRUNE_MAX_DELETES) {
+      if (totalDoomed() >= PRUNE_MAX_DELETES) {
         break;
       }
-      doomed.push(object.key);
+      partsAndLogs.push(object.key);
       deletedLogSegments += 1;
     }
     cursor = page.truncated && !done ? page.cursor : undefined;
-  } while (cursor !== undefined && doomed.length < PRUNE_MAX_DELETES);
+    if (cursor === undefined) {
+      break;
+    }
+  }
 
-  for (let index = 0; index < doomed.length; index += R2_DELETE_BATCH) {
-    await bucket.delete(doomed.slice(index, index + R2_DELETE_BATCH));
+  for (let index = 0; index < manifests.length; index += R2_DELETE_BATCH) {
+    await bucket.delete(manifests.slice(index, index + R2_DELETE_BATCH));
+  }
+  for (let index = 0; index < partsAndLogs.length; index += R2_DELETE_BATCH) {
+    await bucket.delete(partsAndLogs.slice(index, index + R2_DELETE_BATCH));
   }
   return {
     baseStartLsn: baseStart,
     deletedSnapshots,
     deletedLogSegments,
-    more: doomed.length >= PRUNE_MAX_DELETES,
+    more: totalDoomed() >= PRUNE_MAX_DELETES,
   };
 }
 
@@ -662,12 +698,18 @@ const MAX_MARK_RECORDS = 100_000;
  * after `untilAt` (or the end of the log, a gap, or a read limit). Each
  * key appears once, with the earliest transaction that wrote it.
  */
+/** Result of scanning log marks, including whether the read limit was hit. */
+export interface LogMarksResult {
+  readonly marks: readonly LogMark[];
+  readonly truncated: boolean;
+}
+
 export async function findLogMarks(
   bucket: R2Bucket,
   sourceShard: string,
   afterLsn: number,
   untilAt: number,
-): Promise<LogMark[]> {
+): Promise<LogMarksResult> {
   const marks = new Map<string, LogMark>();
   let pending: Mark[] = [];
   let seen = afterLsn;
@@ -684,7 +726,7 @@ export async function findLogMarks(
         continue;
       }
       if (record.lsn !== seen + 1 || record.at > untilAt) {
-        return [...marks.values()];
+        return { marks: [...marks.values()], truncated: false };
       }
       seen = record.lsn;
       read += 1;
@@ -703,12 +745,12 @@ export async function findLogMarks(
         }
         pending = [];
         if (read >= MAX_MARK_RECORDS) {
-          return [...marks.values()];
+          return { marks: [...marks.values()], truncated: true };
         }
       }
     }
   }
-  return [...marks.values()];
+  return { marks: [...marks.values()], truncated: false };
 }
 
 /** The mark of one logged row, by its column positions (see LOGGED_TABLES). */
@@ -774,6 +816,12 @@ export async function restoreFromBackup(
       );
       transaction(() => rows.forEach((row) => applyRow(sql, row)));
       snapshotRows += rows.length;
+    }
+    if (snapshotRows !== snapshot.rows) {
+      throw new DomainError(
+        "backup_incomplete",
+        `snapshot ${snapshot.id ?? pad(snapshot.startLsn)} of ${sourceShard} has ${snapshotRows} rows, expected ${snapshot.rows}`,
+      );
     }
   }
 

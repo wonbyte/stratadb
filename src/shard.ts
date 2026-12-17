@@ -99,10 +99,14 @@ import {
   type TransferRequest,
 } from "./ledger";
 import {
+  AUTO_KEY_PREFIX,
+  AUTO_KEY_RETENTION_MS,
   BLOB_ID_MIGRATION_STATEMENTS,
   blobIdInUse,
+  CLIENT_KEY_RETENTION_MS,
   collectGarbage,
   commitKeys,
+  KV_GC_INDEX_MIGRATION_STATEMENTS,
   KV_MIGRATION_STATEMENTS,
   KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
   KV_V15_MIGRATION_STATEMENTS,
@@ -166,6 +170,8 @@ import {
 import { withRetry } from "./retry";
 import { callOwner } from "./router";
 import { DIRECTORY_NAME } from "./directory";
+import { MAX_BATCH_KEYS } from "./routes-batch";
+import { slotsByShard } from "./shard-map";
 import {
   beginTracking,
   claimForExport,
@@ -383,6 +389,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     name: "rounds of abandoned promotions a copy reopened",
     statements: PROMOTION_REOPEN_MIGRATION_STATEMENTS,
   },
+  {
+    version: 24,
+    name: "indexes for garbage collection, commit expiry and lock scans",
+    statements: KV_GC_INDEX_MIGRATION_STATEMENTS,
+  },
 ];
 
 /**
@@ -546,6 +557,10 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /** Whether this instance is restoring into itself. In memory only. */
   private restoring = false;
 
+  /** Serializes concurrent shipLog() calls in this instance. In memory only. */
+  private shipping = false;
+  private shippingWaiters: (() => void)[] = [];
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -630,27 +645,52 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       extras.blob === undefined ? value : extras.blob.digest,
       condition,
       extras.ttlMs ?? null,
+      extras.blob !== undefined,
     );
-    const expiresAt =
-      extras.ttlMs === undefined || extras.ttlMs === null
+    // A large-value write recorded by code from before the blob wrapper
+    // (writeFingerprint) still replays under its old fingerprint.
+    const legacyFingerprint =
+      extras.blob === undefined
         ? null
-        : Date.now() + extras.ttlMs;
+        : await writeFingerprint(
+            key,
+            extras.blob.digest,
+            condition,
+            extras.ttlMs ?? null,
+          );
     return capture(() =>
       // The read of the current version and the write are in one
       // synchronous transaction, so no other request can slip in between.
       this.write(() => {
-        const existed = this.currentVersion(key) !== null;
+        const now = Date.now();
+        const stored =
+          legacyFingerprint === null
+            ? undefined
+            : this.sql
+                .exec<{ fingerprint: string }>(
+                  "SELECT fingerprint FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+                  slotOf(key),
+                  idempotencyKey,
+                )
+                .toArray()[0]?.fingerprint;
+        const expiresAt =
+          extras.ttlMs === undefined || extras.ttlMs === null
+            ? null
+            : now + extras.ttlMs;
         const { snapshot, replayed, existedBefore } = this.commitOne(
           { key, value, expiresAt, blob: extras.blob?.ref ?? null },
           condition,
           idempotencyKey,
-          fingerprint,
+          stored === legacyFingerprint && stored !== undefined
+            ? stored
+            : fingerprint,
+          now,
         );
         // A replay reports what the ORIGINAL write found, not what is
         // there now (which is, at the least, the original write itself).
-        const created = replayed
-          ? !(existedBefore ?? liveBefore(this.sql, key, snapshot, Date.now()))
-          : !existed;
+        const created = !(
+          existedBefore ?? liveBefore(this.sql, key, snapshot, now)
+        );
         const blob = replayed
           ? (this.sql
               .exec<{ blob: string | null }>(
@@ -682,16 +722,16 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     const fingerprint = await writeFingerprint(key, null, condition, null);
     return capture(() =>
       this.write(() => {
-        const existedNow = this.currentVersion(key) !== null;
+        const now = Date.now();
         const { snapshot, replayed, existedBefore } = this.commitOne(
           { key, value: null },
           condition,
           idempotencyKey,
           fingerprint,
+          now,
         );
-        const existed = replayed
-          ? (existedBefore ?? liveBefore(this.sql, key, snapshot, Date.now()))
-          : existedNow;
+        const existed =
+          existedBefore ?? liveBefore(this.sql, key, snapshot, now);
         return { existed, snapshot, replayed };
       }),
     );
@@ -713,11 +753,18 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   readSlots(
     groups: readonly (readonly string[])[],
   ): Result<readonly KvSnapshot[]> {
-    return capture(() =>
-      groups.map((keys) =>
-        readKeys(this.sql, keys, null, this.reading(), Number.MAX_SAFE_INTEGER),
-      ),
-    );
+    return capture(() => {
+      const total = groups.reduce((sum, keys) => sum + keys.length, 0);
+      if (total > MAX_BATCH_KEYS) {
+        throw new DomainError(
+          "invalid_request",
+          `at most ${MAX_BATCH_KEYS} keys can be read at once`,
+        );
+      }
+      return groups.map((keys) =>
+        readKeys(this.sql, keys, null, this.reading(), MAX_BATCH_KEYS),
+      );
+    });
   }
 
   /** One page of a prefix scan. See {@link scanKeys}. */
@@ -974,11 +1021,13 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       log("error", "expired-key sweep failed", errorFields(error));
     }
     try {
-      await shipLog(
-        await this.ownedBucket(),
-        this.shardName(),
-        this.sql,
-        SHIP_SEGMENTS_PER_ALARM,
+      await this.withShippingLock(async () =>
+        shipLog(
+          await this.ownedBucket(),
+          this.shardName(),
+          this.sql,
+          SHIP_SEGMENTS_PER_ALARM,
+        ),
       );
       if (this.snapshotDue()) {
         const finished = await this.runSnapshot(SNAPSHOT_PARTS_PER_ALARM);
@@ -1030,10 +1079,36 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * Ships every pending change record to R2 now, instead of waiting for
    * the alarm. For operators before maintenance, and for tests.
    */
-  async flushLog(): Promise<BackupStatus> {
-    while (unshippedCount(this.sql) > 0) {
-      await shipLog(await this.ownedBucket(), this.shardName(), this.sql, 1);
+  private async withShippingLock<T>(run: () => Promise<T>): Promise<T> {
+    while (this.shipping) {
+      await new Promise<void>((resolve) => {
+        this.shippingWaiters.push(resolve);
+      });
     }
+    this.shipping = true;
+    try {
+      return await run();
+    } finally {
+      this.shipping = false;
+      const next = this.shippingWaiters.shift();
+      next?.();
+    }
+  }
+
+  async flushLog(): Promise<BackupStatus> {
+    const targetLsn = currentLsn(this.sql);
+    const bucket = await this.ownedBucket();
+    await this.withShippingLock(async () => {
+      while (
+        readBackupState(this.sql).shippedLsn < targetLsn &&
+        unshippedCount(this.sql) > 0
+      ) {
+        const shipped = await shipLog(bucket, this.shardName(), this.sql, 1);
+        if (shipped.records === 0) {
+          break;
+        }
+      }
+    });
     return this.backupStatus();
   }
 
@@ -1144,6 +1219,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         this.shardName(),
         this.sql,
         maxParts,
+        (bucket, name, sql, maxSegments) =>
+          this.withShippingLock(() => shipLog(bucket, name, sql, maxSegments)),
       );
     } finally {
       this.snapshotRunning = false;
@@ -1267,6 +1344,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       );
     }
     await this.ctx.storage.deleteAlarm();
+    this.alarmAt = null;
     await this.ctx.storage.deleteAll();
     // deleteAll removed the schema too: recreate it, empty.
     runMigrations(this.ctx.storage, SHARD_MIGRATIONS);
@@ -1339,15 +1417,23 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): Promise<string[]> {
     const used = new Set(ids.filter((id) => blobIdInUse(this.sql, id)));
     const rest = ids.filter((id) => !used.has(id));
-    if (rest.length > 0 && depth > 0) {
-      const answers = await Promise.all(
-        this.blobHeirs().map((heir): Promise<string[]> =>
-          withRetry(() =>
-            this.env.SHARD.getByName(heir).objectsInUse(rest, depth - 1),
+    if (rest.length > 0) {
+      const heirs = this.blobHeirs();
+      if (heirs.length > 0) {
+        if (depth <= 0) {
+          // Fail closed: past the heir depth limit we cannot prove the
+          // remaining objects are unused, so treat them all as in use.
+          return [...ids];
+        }
+        const answers = await Promise.all(
+          heirs.map((heir): Promise<string[]> =>
+            withRetry(() =>
+              this.env.SHARD.getByName(heir).objectsInUse(rest, depth - 1),
+            ),
           ),
-        ),
-      );
-      answers.flat().forEach((id) => used.add(id));
+        );
+        answers.flat().forEach((id) => used.add(id));
+      }
     }
     return ids.filter((id) => used.has(id));
   }
@@ -1578,6 +1664,32 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * can be advanced (a cluster restore does so before trimming).
    */
   async advanceRestore(lsn: number): Promise<Result<RestoreReport>> {
+    const invalid = (reason: string): Result<RestoreReport> => ({
+      ok: false,
+      error: { code: "invalid_request", reason },
+    });
+    const initial = readBackupState(this.sql);
+    if (
+      initial.restoredFrom === null ||
+      initial.restoredLsn === null ||
+      initial.restoreChanged ||
+      this.restoring
+    ) {
+      return invalid(
+        `shard ${this.shardName()} is not an unchanged, finished restored copy`,
+      );
+    }
+    if (!Number.isSafeInteger(lsn) || lsn < initial.restoredLsn) {
+      return invalid(
+        `a copy restored to LSN ${initial.restoredLsn} cannot go back to ${lsn}`,
+      );
+    }
+    const promotion = await withRetry(() =>
+      this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
+        this.shardName(),
+      ),
+    );
+    // Re-read: the await let other calls in.
     const state = readBackupState(this.sql);
     if (
       state.restoredFrom === null ||
@@ -1585,22 +1697,19 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       state.restoreChanged ||
       this.restoring
     ) {
-      return {
-        ok: false,
-        error: {
-          code: "invalid_request",
-          reason: `shard ${this.shardName()} is not an unchanged, finished restored copy`,
-        },
-      };
+      return invalid(
+        `shard ${this.shardName()} is no longer an unchanged, finished restored copy`,
+      );
     }
-    if (!Number.isSafeInteger(lsn) || lsn < state.restoredLsn) {
-      return {
-        ok: false,
-        error: {
-          code: "invalid_request",
-          reason: `a copy restored to LSN ${state.restoredLsn} cannot go back to ${lsn}`,
-        },
-      };
+    if (promotion !== null) {
+      return invalid(
+        `shard ${this.shardName()} is being promoted (promotion ${promotion}); it cannot be advanced while a promotion is in progress`,
+      );
+    }
+    if (lsn < state.restoredLsn) {
+      return invalid(
+        `a copy restored to LSN ${state.restoredLsn} cannot go back to ${lsn}`,
+      );
     }
     const source = state.restoredFrom;
     this.restoring = true;
@@ -1788,7 +1897,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       scanKeys(
         this.sql,
         { ...scan, snapshot: null, withValues: true },
-        { now: Date.now(), waitForCommits: false },
+        { now: Date.now(), waitForCommits: false, allowExporting: true },
       ),
     );
   }
@@ -1860,6 +1969,82 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /** Checks the ledger rows of this shard. Read-only. */
   auditLedger(): LedgerAudit {
     return auditLedger(this.sql);
+  }
+
+  /**
+   * Checks multi-slot key-value transaction state on this shard: counts
+   * unsettled parts and locks, and lists multi-slot commit records (those
+   * with `peers`) up to `limit` so a cluster audit can check peer pairing.
+   * `latestWrite` is when the last write that left a commit record here
+   * was made (null without one): no record expired and was collected
+   * after it, since only a write collects them.
+   */
+  auditKv(limit = 50_000): {
+    readonly pendingParts: number;
+    readonly pendingLocks: number;
+    readonly commits: readonly {
+      readonly slot: number;
+      readonly txnId: string;
+      readonly fingerprint: string;
+      readonly peers: readonly number[];
+      readonly expiresAt: number;
+    }[];
+    readonly truncated: boolean;
+    readonly latestWrite: number | null;
+  } {
+    const pendingParts = this.sql
+      .exec<{ n: number }>("SELECT COUNT(*) AS n FROM kv_parts")
+      .one().n;
+    const pendingLocks = this.sql
+      .exec<{ n: number }>("SELECT COUNT(*) AS n FROM kv_locks")
+      .one().n;
+    const rows = this.sql
+      .exec<{
+        slot: number;
+        idempotency_key: string;
+        fingerprint: string;
+        peers: string;
+        expires_at: number;
+      }>(
+        `SELECT slot, idempotency_key, fingerprint, peers, expires_at
+         FROM kv_commits WHERE peers IS NOT NULL LIMIT ?`,
+        limit + 1,
+      )
+      .toArray();
+    const truncated = rows.length > limit;
+    const commits = rows.slice(0, limit).map((row) => {
+      let peers: number[] = [];
+      try {
+        const parsed: unknown = JSON.parse(row.peers);
+        if (
+          Array.isArray(parsed) &&
+          parsed.every((slot) => typeof slot === "number")
+        ) {
+          peers = parsed;
+        }
+      } catch {
+        // Malformed peers JSON will fail pairing when empty/mismatched.
+      }
+      return {
+        slot: row.slot,
+        txnId: row.idempotency_key,
+        fingerprint: row.fingerprint,
+        peers,
+        expiresAt: row.expires_at,
+      };
+    });
+    const latestWrite = this.sql
+      .exec<{ at: number | null }>(
+        `SELECT MAX(expires_at - CASE WHEN substr(idempotency_key, 1, ?) = ?
+                                      THEN ? ELSE ? END) AS at
+         FROM kv_commits`,
+        AUTO_KEY_PREFIX.length,
+        AUTO_KEY_PREFIX,
+        AUTO_KEY_RETENTION_MS,
+        CLIENT_KEY_RETENTION_MS,
+      )
+      .one().at;
+    return { pendingParts, pendingLocks, commits, truncated, latestWrite };
   }
 
   /** One page of this shard's entries, for the cluster-wide pairing check. */
@@ -2150,6 +2335,17 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * transaction that re-reads the hold; commit and abort are idempotent.
    */
   private async resolveHold(hold: Hold): Promise<void> {
+    const defer = (): void => {
+      try {
+        this.write(() => {
+          if (this.slotIs(slotOf(hold.accountId), "owned")) {
+            deferHold(this.sql, hold, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
+          }
+        });
+      } catch {
+        // Best-effort deferral; ignore if the slot moved or write failed.
+      }
+    };
     try {
       const leg = holdLeg(hold);
       let answer = await withRetry(() =>
@@ -2167,6 +2363,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       const applied = capture(() =>
         this.write(() => this.applyDecision(hold, decision)),
       );
+      if (!applied.ok) {
+        defer();
+      }
       log("info", "in-doubt hold resolved", {
         transferRef: logRef(hold.transferId),
         side: hold.amount < 0 ? "debit" : "credit",
@@ -2177,6 +2376,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         outcome: applied.ok ? "ok" : applied.error.code,
       });
     } catch (error) {
+      defer();
       log("warn", "in-doubt inquiry failed", {
         transferRef: logRef(hold.transferId),
         ...errorFields(error),
@@ -2209,6 +2409,17 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /** Asks the coordinator of one prepared part for its decision. */
   private async resolvePart(part: PreparedPart): Promise<void> {
+    const defer = (): void => {
+      try {
+        this.write(() => {
+          if (this.slotIs(part.slot, "owned")) {
+            deferPart(this.sql, part, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
+          }
+        });
+      } catch {
+        // Best-effort deferral; ignore if the slot moved or write failed.
+      }
+    };
     try {
       const answer = await withRetry(() =>
         coordinatorFor(this.env, part.txnId).resolveKv(part),
@@ -2230,6 +2441,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
           }
         }),
       );
+      if (!applied.ok) {
+        defer();
+      }
       log("info", "in-doubt transaction part resolved", {
         txnRef: logRef(part.txnId),
         slot: part.slot,
@@ -2238,6 +2452,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         outcome: applied.ok ? "ok" : applied.error.code,
       });
     } catch (error) {
+      defer();
       log("warn", "in-doubt inquiry failed", {
         txnRef: logRef(part.txnId),
         ...errorFields(error),
@@ -2282,14 +2497,25 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * the alarm itself is durable, and the next write simply sets it again.
    */
   private armShipping(): void {
-    const wanted = Date.now() + LOG_SHIP_DELAY_MS;
-    if (this.alarmAt !== null && this.alarmAt <= wanted) {
+    const now = Date.now();
+    const wanted = now + LOG_SHIP_DELAY_MS;
+    if (this.alarmAt !== null && this.alarmAt > now && this.alarmAt <= wanted) {
       return;
     }
     this.alarmAt = wanted;
     // A storage write, queued with the transaction that just committed and
     // covered by the same output gate. waitUntil keeps the promise owned.
-    this.ctx.waitUntil(this.ctx.storage.setAlarm(wanted));
+    this.ctx.waitUntil(
+      this.ctx.storage.setAlarm(wanted).catch((error: unknown) => {
+        if (this.alarmAt === wanted) {
+          this.alarmAt = null;
+        }
+        log("warn", "arming shipping alarm failed", {
+          shard: this.shardName(),
+          ...errorFields(error),
+        });
+      }),
+    );
   }
 
   /**
@@ -2319,18 +2545,67 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       .toArray()
       .map((row) => row.blob);
     if (due.length > 0) {
-      // A promotion handed this shard's slots on: a value an heir still
-      // refers to is the heir's now (its own collection deletes it).
+      // Resolve bucket ownership before liveness checks so we never do
+      // cluster-wide RPCs or delete from a bucket owned by another deployment.
+      const bucket = await this.ownedBucket();
+      const beforeHeirs = this.blobHeirs();
+      const directory = this.env.DIRECTORY.getByName(DIRECTORY_NAME);
+      const beforeStatus = await withRetry(() => directory.status());
+      if (beforeStatus.moves.length > 0 || beforeStatus.promotion !== null) {
+        // Slots are changing hands: defer deletion until the map is stable.
+        return;
+      }
+      const self = this.shardName();
+      const shardsToCheck = new Set<string>([
+        ...slotsByShard(beforeStatus.map).keys(),
+        ...beforeHeirs,
+      ]);
+      shardsToCheck.delete(self);
+
       const kept = new Set<string>();
-      for (const heir of this.blobHeirs()) {
-        const theirs: string[] = await withRetry(() =>
-          this.env.SHARD.getByName(heir).blobsInUse(due),
+      for (const blob of due) {
+        const id = blobObjectId(blob);
+        if (
+          this.sql
+            .exec(
+              `SELECT 1 FROM kv_versions
+               WHERE blob IS NOT NULL AND substr(blob, instr(blob, ':') + 1) = ?
+               LIMIT 1`,
+              id,
+            )
+            .toArray().length > 0
+        ) {
+          kept.add(blob);
+        }
+      }
+      const remaining = due.filter((blob) => !kept.has(blob));
+      if (remaining.length > 0 && shardsToCheck.size > 0) {
+        const answers = await Promise.all(
+          [...shardsToCheck].map((shard) =>
+            withRetry(() =>
+              this.env.SHARD.getByName(shard).blobsInUse(remaining),
+            ),
+          ),
         );
-        theirs.forEach((blob) => kept.add(blob));
+        answers.flat().forEach((blob) => kept.add(blob));
+      }
+      // Re-check heirs and the directory fence after awaits so a concurrent
+      // fenceForPromotion() or slot move / promotion cannot slip past.
+      const beforeHeirSet = new Set(beforeHeirs);
+      if (this.blobHeirs().some((heir) => !beforeHeirSet.has(heir))) {
+        return;
+      }
+      const afterStatus = await withRetry(() => directory.status());
+      if (
+        afterStatus.moves.length > 0 ||
+        afterStatus.promotion !== null ||
+        afterStatus.map.version !== beforeStatus.map.version
+      ) {
+        return;
       }
       const doomed = due.filter((blob) => !kept.has(blob));
       if (doomed.length > 0) {
-        await (await this.ownedBucket()).delete(doomed.map(blobObjectKey));
+        await bucket.delete(doomed.map(blobObjectKey));
         const bytes: number = doomed.reduce(
           (sum, ref) => sum + blobSize(ref),
           0,
@@ -2434,17 +2709,6 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     });
   }
 
-  /** The current version of a key, or null when it does not exist. */
-  private currentVersion(key: string): number | null {
-    // readKeys returns exactly one item per requested key.
-    return (
-      readKeys(this.sql, [key], null, {
-        now: Date.now(),
-        waitForCommits: false,
-      }).items[0] as KvItem
-    ).version;
-  }
-
   /** How client reads see the data: as of now, waiting for commits. */
   private reading(): { now: number; waitForCommits: true } {
     return { now: Date.now(), waitForCommits: true };
@@ -2456,6 +2720,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     condition: WriteCondition,
     idempotencyKey: string,
     fingerprint: string,
+    now: number,
   ): KvCommitOutcome {
     const { key } = write;
     const reads: KvRead[] =
@@ -2476,7 +2741,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         fingerprint,
       },
       "precondition_failed",
-      Date.now(),
+      now,
     );
   }
 
@@ -2510,12 +2775,16 @@ function writeFingerprint(
   value: string | null,
   condition: WriteCondition,
   ttlMs: number | null,
+  isBlob = false,
 ): Promise<string> {
-  // Without a time-to-live the fingerprint is what it always was, so that
-  // records stored before expiring keys existed still match their retries.
-  return sha256Hex(
-    JSON.stringify(
-      ttlMs === null ? [key, value, condition] : [key, value, condition, ttlMs],
-    ),
-  );
+  // Without a time-to-live (and for inline writes) the fingerprint is what
+  // it always was, so that records stored before expiring keys existed still
+  // match their retries. Blob writes carry a distinct object wrapper so
+  // inline text like "blob:<sha256>" cannot collide with a blob write.
+  const payload = isBlob
+    ? [key, { blob: value }, condition, ttlMs]
+    : ttlMs === null
+      ? [key, value, condition]
+      : [key, value, condition, ttlMs];
+  return sha256Hex(JSON.stringify(payload));
 }

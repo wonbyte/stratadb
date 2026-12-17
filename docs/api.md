@@ -219,7 +219,9 @@ stale. Each response says how it was served in `x-stratadb-cache`:
 
 By default every read is confirmed with the shard, so it is exactly as
 fresh as an uncached read; a `GET` with `If-None-Match` answers 304 when
-nothing changed. A client that prefers speed may send
+nothing changed. `If-None-Match` is compared as RFC 9110 says: a weak
+validator (`W/"7"`) matches like a strong one, a list matches if any of
+its tags does, and `*` matches any key that exists. A client that prefers speed may send
 `Cache-Control: max-stale=<seconds>` and is then answered from the cache
 without asking the shard, at most that many seconds out of date (capped by
 the operator).

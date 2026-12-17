@@ -561,6 +561,12 @@ export function applyChange(sql: SqlStorage, record: ChangeRecord): void {
     applyRow(sql, record);
     return;
   }
+  if (record.op !== "del") {
+    throw new DomainError(
+      "backup_incomplete",
+      `change record at LSN ${record.lsn} has unknown op ${String(record.op)}`,
+    );
+  }
   const spec = specOf(record.table);
   if (record.row.length !== spec.primaryKey.length) {
     throw new DomainError(

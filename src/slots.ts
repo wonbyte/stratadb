@@ -61,6 +61,18 @@ const SLOT_STATES: readonly SlotState[] = [
   "released",
 ];
 
+function toSlotRecord(
+  slot: number,
+  row: { state: string; map_version: number },
+): SlotRecord {
+  const state = SLOT_STATES.find((candidate) => candidate === row.state);
+  if (state === undefined) {
+    // Unreachable: the CHECK constraint only admits the four states.
+    throw new Error(`slot ${slot} has unknown state ${row.state}`);
+  }
+  return { slot, state, mapVersion: row.map_version };
+}
+
 /** Reads a slot's record, or null when this shard never held the slot. */
 export function findSlot(sql: SqlStorage, slot: number): SlotRecord | null {
   const row = sql
@@ -72,12 +84,7 @@ export function findSlot(sql: SqlStorage, slot: number): SlotRecord | null {
   if (row === undefined) {
     return null;
   }
-  const state = SLOT_STATES.find((candidate) => candidate === row.state);
-  if (state === undefined) {
-    // Unreachable: the CHECK constraint only admits the four states.
-    throw new Error(`slot ${slot} has unknown state ${row.state}`);
-  }
-  return { slot, state, mapVersion: row.map_version };
+  return toSlotRecord(slot, row);
 }
 
 function writeSlot(
@@ -279,7 +286,9 @@ export function abortExport(sql: SqlStorage, slot: number): void {
 /** Lists every slot record of this shard, ordered by slot. */
 export function listSlots(sql: SqlStorage): SlotRecord[] {
   return sql
-    .exec<{ slot: number }>("SELECT slot FROM slots ORDER BY slot")
+    .exec<{ slot: number; state: string; map_version: number }>(
+      "SELECT slot, state, map_version FROM slots ORDER BY slot",
+    )
     .toArray()
-    .flatMap(({ slot }) => findSlot(sql, slot) ?? []);
+    .map((row) => toSlotRecord(row.slot, row));
 }

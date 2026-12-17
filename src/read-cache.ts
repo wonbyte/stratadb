@@ -231,14 +231,14 @@ async function readStale(
   key: string,
   pointer: Pointer | null,
   options: ReadOptions,
-): Promise<CachedRead | null> {
+): Promise<{ readonly hit: CachedRead | null; readonly valueMissed: boolean }> {
   if (
     pointer === null ||
     options.maxStaleMs <= 0 ||
     deps.now() - pointer.storedAt > options.maxStaleMs ||
     pointer.snapshot < options.minSnapshot
   ) {
-    return null;
+    return { hit: null, valueMissed: false };
   }
   const expiresAt = pointer.expiresAt ?? null;
   if (
@@ -246,18 +246,24 @@ async function readStale(
     (expiresAt !== null && expiresAt <= deps.now())
   ) {
     return {
-      item: { key, value: null, version: null },
-      snapshot: pointer.snapshot,
-      cache: "stale",
+      hit: {
+        item: { key, value: null, version: null },
+        snapshot: pointer.snapshot,
+        cache: "stale",
+      },
+      valueMissed: false,
     };
   }
   const value = await readValue(deps, key, pointer.version);
   return value === null
-    ? null
+    ? { hit: null, valueMissed: true }
     : {
-        item: { key, value, version: pointer.version, expiresAt },
-        snapshot: pointer.snapshot,
-        cache: "stale",
+        hit: {
+          item: { key, value, version: pointer.version, expiresAt },
+          snapshot: pointer.snapshot,
+          cache: "stale",
+        },
+        valueMissed: false,
       };
 }
 
@@ -302,6 +308,7 @@ function remember(
   const pointerIsFresh =
     previous !== null &&
     previous.version === item.version &&
+    snapshot <= previous.snapshot &&
     now - previous.storedAt < POINTER_REFRESH_MS;
   if (pointerIsFresh || options.pointerTtlSeconds <= 0) {
     return;
@@ -333,7 +340,12 @@ export async function readThroughCache(
   options: ReadOptions,
 ): Promise<CachedRead> {
   const pointer = await readPointer(deps, key);
-  const stale = await readStale(deps, key, pointer, options);
+  const { hit: stale, valueMissed } = await readStale(
+    deps,
+    key,
+    pointer,
+    options,
+  );
   if (stale !== null) {
     return stale;
   }
@@ -342,7 +354,9 @@ export async function readThroughCache(
   // otherwise the shard would withhold a value this Worker cannot supply.
   const knownVersion = pointer?.version ?? null;
   const knownValue =
-    knownVersion === null ? null : await readValue(deps, key, knownVersion);
+    knownVersion === null || valueMissed
+      ? null
+      : await readValue(deps, key, knownVersion);
   let latest = await deps.loadLatest(knownValue === null ? null : knownVersion);
   if (latest.unchanged && knownValue !== null) {
     if (await matchesDigest(knownValue, latest.digest ?? null)) {
