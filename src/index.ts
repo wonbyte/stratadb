@@ -9,7 +9,6 @@
 import { NO_SCOPE } from "./clients";
 import { requireBearerToken } from "./auth";
 import { loadConfig, type RuntimeConfig } from "./config";
-import { DIRECTORY_NAME } from "./directory";
 import { DomainError } from "./errors";
 import {
   dispatch,
@@ -31,6 +30,13 @@ import {
   type Trace,
 } from "./observability";
 import { enforceRateLimit, fromEdge, recentlyThrottled } from "./rate-limit";
+import {
+  directoryStub,
+  jurisdictionOf,
+  knownResidencyRefusal,
+  requireResidency,
+  type Jurisdiction,
+} from "./residency";
 import { warmShardMap } from "./router";
 import { handleAdmin } from "./routes-admin";
 import { handleKv, handleKvChanges, handleKvCollection } from "./routes-kv";
@@ -105,6 +111,35 @@ function refuseWritesWhenReadOnly(
 }
 
 /**
+ * /health: the running version and the jurisdiction. 503 when the
+ * deployment cannot serve: an invalid `JURISDICTION`, or one that this
+ * isolate has already found to differ from the recorded one (/health reads
+ * no record itself: it takes no credentials).
+ */
+function health(ctx: RequestContext): Response {
+  // The running version, to tell which deploy answered.
+  const version = ctx.env.CF_VERSION_METADATA?.id ?? null;
+  let jurisdiction: Jurisdiction | null;
+  try {
+    jurisdiction = jurisdictionOf(ctx.env);
+  } catch (error) {
+    const reason =
+      error instanceof DomainError ? error.message : "misconfigured";
+    return jsonResponse(503, { status: "misconfigured", reason, version });
+  }
+  const refusal = knownResidencyRefusal(ctx.env);
+  if (refusal !== null) {
+    return jsonResponse(503, {
+      status: "misconfigured",
+      reason: refusal,
+      version,
+      jurisdiction,
+    });
+  }
+  return jsonResponse(200, { status: "ok", version, jurisdiction });
+}
+
+/**
  * Maps a request to its handler.
  *
  * /health is the only route that skips authentication, so that uptime
@@ -114,14 +149,7 @@ function refuseWritesWhenReadOnly(
 async function route(ctx: RequestContext): Promise<Response> {
   const path = ctx.url.pathname;
   if (path === "/health") {
-    return dispatch(ctx, {
-      GET: () =>
-        jsonResponse(200, {
-          status: "ok",
-          // The running version, to tell which deploy answered.
-          version: ctx.env.CF_VERSION_METADATA?.id ?? null,
-        }),
-    });
+    return dispatch(ctx, { GET: () => health(ctx) });
   }
   const config = await loadConfig(ctx.env);
   const edge = fromEdge(ctx.request);
@@ -196,6 +224,10 @@ async function route(ctx: RequestContext): Promise<Response> {
       path,
     });
   }
+  // Before anything reaches a Durable Object: the jurisdiction is valid
+  // and is the one the deployment's data is in (residency.ts). Admin
+  // routes too: they reach the same objects.
+  await requireResidency(ctx.env);
   refuseWritesWhenReadOnly(ctx, config);
   // Fetches the shard map hint (if this isolate's copy has expired) while
   // the rest of the request is prepared, instead of after it.
@@ -266,7 +298,9 @@ async function scheduled(env: Cloudflare.Env): Promise<void> {
     return;
   }
   try {
-    await env.DIRECTORY.getByName(DIRECTORY_NAME).sweepOrphans();
+    // Not in a jurisdiction other than the data's (residency.ts).
+    await requireResidency(env);
+    await directoryStub(env).sweepOrphans();
   } catch (error) {
     // The next run carries on from the last page saved.
     log("error", "scheduled orphan sweep failed", errorFields(error));

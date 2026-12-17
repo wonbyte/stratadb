@@ -128,6 +128,7 @@ export type StrataErrorCode =
   | "promotion_refused"
   | "overloaded"
   | "unavailable"
+  | "misconfigured"
   | "internal"
   | "network"
   | "timeout"
@@ -155,6 +156,7 @@ const OUTCOME_UNKNOWN = new Set([
  */
 const NOT_APPLIED_5XX = new Set([
   "read_only",
+  "misconfigured",
   "key_locked",
   "stale_map",
   "slot_migrating",

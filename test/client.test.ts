@@ -294,6 +294,7 @@ describe("client: more", () => {
       [503, "key_locked"],
       [503, "stale_map"],
       [503, "slot_migrating"],
+      [503, "misconfigured"],
       [429, "rate_limited"],
       [409, "transaction_conflict"],
       [404, "http_error"],

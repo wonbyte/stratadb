@@ -131,6 +131,9 @@ create`), add each one's `"id"`, so a deleted and re-created Worker
      and `"custom_domain": true`, and set `"workers_dev": false`. On
      `workers.dev` everything works but the read cache: the Cache API
      stores nothing there, so every read goes to a shard.
+   - `vars.JURISDICTION`: empty (no jurisdiction) unless the data must
+     stay in one; see [Data residency](#data-residency) before the first
+     deploy, since it cannot be changed once the deployment holds data.
    - Give stratadb a zone of its own. The Cache API is shared by every
      Worker on a zone, so another Worker there could write entries into
      stratadb's read cache. A default read checks every cached value
@@ -250,6 +253,75 @@ operator who deployed one should deploy again (`npx wrangler deploy`).
 The lines it already wrote stay in Workers Logs for the account's
 retention period; deploying does not remove them. Whoever can read the
 account's Workers Logs can read them until they expire.
+
+### Data residency
+
+A deployment can keep its Durable Objects, and so every key, value,
+version and ledger entry it stores, in one jurisdiction: `eu` (the
+European Union), `us` (the United States) or `fedramp` (FedRAMP-Moderate
+data centres). Choose it **before the first deploy**:
+
+1. Set `vars.JURISDICTION` in `wrangler.jsonc`, for example
+   `"vars": { "DEPLOYMENT": "stratadb", "JURISDICTION": "eu" }`. Every
+   Shard, Directory and Coordinator is then created in that jurisdiction
+   (`src/residency.ts`).
+2. Give the bucket the same jurisdiction: add `"jurisdiction": "eu"` to
+   `r2_buckets[0]`. It holds the change logs, the snapshots (the whole
+   data) and the large values. A bucket's jurisdiction is fixed when it is
+   created, so create a new one in it before deploying
+   (`npx wrangler r2 bucket create <name> --jurisdiction eu`, or the
+   dashboard's "Specify jurisdiction") rather than reuse one made without.
+   R2's FedRAMP jurisdiction is for Enterprise accounts. The Worker cannot
+   see the bucket's jurisdiction: this step is yours to check, in the
+   dashboard (R2, the bucket's location).
+3. Run `npm run types` and `npm run check`, then deploy as above.
+   `GET /health` answers `"jurisdiction": "eu"`.
+
+With a jurisdiction set:
+
+- **The read cache is off.** The Cache API keeps its entries, values
+  included, in whichever data centre served the read, so every key-value
+  read goes to its shard (`x-stratadb-cache: bypass`), whatever
+  `cacheEnabled` says.
+- **What stays global.** Workers KV takes no jurisdiction: CONFIG holds the
+  runtime configuration, the recorded jurisdiction, the OIDC settings and
+  one record per client token: its name, the SHA-256 of its token, and its
+  scope, whose key prefixes and ledger account prefixes are your
+  application's identifiers; SHARD_MAP holds the shard map (slot numbers
+  and shard names). Analytics Engine holds a data point per request (route
+  name, method, status, duration, client and caller names, data centre)
+  and per transfer, and Workers Logs the Worker's log lines, which carry
+  no key, value, path or token, and account and transfer ids only as
+  hashes (THREAT-MODEL.md, G1). Keep account ids and key prefixes in
+  client scopes free of personal data if they must not leave the
+  jurisdiction.
+- **Data in transit is not covered.** The Worker runs in whichever data
+  centre receives a request and handles its values there on their way to
+  or from a shard. Keeping processing in a region too takes Cloudflare's
+  Regional Services (Data Localization Suite), outside this repository.
+- **`wrangler dev` and the tests** run with no jurisdiction: workerd does
+  not implement them. Do not set `JURISDICTION` in `.dev.vars`.
+
+**Changing it later does not move the data.** The same name is a
+different object in each jurisdiction, so a deployment whose
+`JURISDICTION` changed would find empty objects and start a second, empty
+cluster. To prevent that, the jurisdiction a deployment first runs with is
+recorded in its CONFIG namespace (the key `residency`; a deployment that
+held data before this record existed is taken to have none). While the
+configured jurisdiction differs from the recorded one, every request but
+`/health` answers 503 `misconfigured`, `/health` answers 503 once the
+isolate has seen it, the hourly orphan sweep does not run, the log says
+`data residency mismatch: requests refused` once per isolate, and objects
+of the earlier jurisdiction hold their alarms (`object outside the
+configured jurisdiction: alarm held`) rather than act on the new ones. An
+invalid value (anything but empty, `eu`, `us` or `fedramp`) is refused
+the same way, and `/health` says so. The fix is to deploy again with the
+recorded jurisdiction. Only if the record itself is wrong or unreadable
+(the log says which), and you know where the data is, set it by hand:
+`npx wrangler kv key put --binding CONFIG --remote residency '{"jurisdiction":"eu"}'`
+(`"none"` for no jurisdiction); Workers see it within about a minute. Moving a deployment's data to another jurisdiction
+means a new deployment there (new Worker name, bucket and namespaces)
+and copying the data across through the API; there is no in-place move.
 
 ### Tokens
 

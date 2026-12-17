@@ -9,7 +9,8 @@ a principal or an invariant updates this file in the same pull request. -->
 stratadb is a key-value store with multi-key transactions and a double-entry ledger, run as a Cloudflare
 Worker (`src/index.ts`) over SQLite Durable Objects (shards), with KV (shard map, runtime config), R2
 (backups, large values) and the Cache API (read cache). Each deployment is one Worker, deployed by hand
-with Wrangler from `wrangler.jsonc`, with a single operator, used by server-side applications. The
+with Wrangler from `wrangler.jsonc`, with a single operator, used by server-side applications. A
+deployment may restrict its Durable Objects to a jurisdiction (`JURISDICTION`: `eu`, `us`, `fedramp`; G10). The
 TypeScript client (`client/`) is published on npm from GitHub Actions (`client.yml`). Tests (`test/`), `scripts/` (operator tools)
 and the docs site do not ship in the Worker.
 
@@ -94,6 +95,13 @@ and the docs site do not ship in the Worker.
   without asking a shard). Reason: deployment assumption; a confirmed read checks every cached value
   against the shard's digest. Source: docs/deploying.md "give stratadb a zone of its own",
   `src/read-cache.ts` header.
+- N7 Data outside the jurisdiction of a deployment that sets `JURISDICTION` (G10), other than in its
+  Durable Objects and its bucket: the Worker handles requests, values included, in whichever data centre
+  receives them; Workers KV (client records, whose scopes name key and account prefixes; the shard map;
+  the runtime configuration), Analytics Engine (route names, client and caller names, statuses) and
+  Workers Logs are global. Reason: those products take no jurisdiction; no stored value or ledger entry is
+  kept in them, and the read cache, which would keep values, is off. The bucket's jurisdiction is set in
+  `wrangler.jsonc`, which the Worker cannot check. Source: docs/deploying.md "Data residency".
 
 ## Validation
 
@@ -136,9 +144,9 @@ and the docs site do not ship in the Worker.
     has no conditional write; an exact answer would need client records kept in a Durable Object's
     storage rather than KV. Enforced:
     `src/clients.ts` `clientOfToken`, `createClient`, `deleteClient`; that only `src/clients.ts`,
-    `src/config.ts` and `src/oidc.ts` (I24) write the CONFIG namespace (token hashes, runtime config, OIDC
-    settings), and only the Directory the SHARD_MAP hint, is checked by semguard `kv-writers` and, by type,
-    `kv-writers-typed`.
+    `src/config.ts`, `src/oidc.ts` (I24) and `src/residency.ts` (G10) write the CONFIG namespace (token
+    hashes, runtime config, OIDC settings, the recorded jurisdiction), and only the Directory the SHARD_MAP
+    hint, is checked by semguard `kv-writers` and, by type, `kv-writers-typed`.
   - I24 A Workers OIDC token (prototype) opens only the data routes, as the client an operator bound its
     exact subject to: ES256 under a pinned key (stratadb fetches no keys, G3), the pinned issuer (never the
     `/federated` one) and audience, `iat` and `exp` present, at most an hour of lifetime and 60 seconds of
@@ -475,3 +483,20 @@ and the docs site do not ship in the Worker.
   reach data only through a Durable Object's methods, so the Shard validates every write again. Enforced:
   `src/index.ts`, `src/http.ts`, `src/auth.ts`, `src/scope.ts`, `src/routes-*.ts`; checked by semguard
   `worker-holds-no-storage`.
+- G10 With `JURISDICTION` set, every Shard, Directory and Coordinator lives in that jurisdiction, and a
+  deployment never serves from objects of a jurisdiction other than the one its data is in. Every id and
+  stub is taken by `src/residency.ts` from the namespace restricted to the jurisdiction; an invalid
+  setting refuses every request but /health (503 `misconfigured`, reported by /health) and takes no stub.
+  The jurisdiction first used is recorded in CONFIG (`residency`, written only when absent and no shard
+  map is published, or none is configured for a map published before the record existed); while the
+  configured one differs, every request but /health is refused (503 `misconfigured`) before any object
+  is reached, and the hourly sweep does not run. An object of the earlier jurisdiction (its own
+  `ctx.id.jurisdiction` differs) holds its alarm for an hour instead of calling the new jurisdiction's
+  objects. The read cache is off while a jurisdiction is set (N7). Accepted: KV is eventually consistent,
+  so a location that does not yet see a new deployment's record but sees its published map refuses for
+  up to about a minute; and workerd implements no jurisdictions, so the tests check the jurisdiction asked
+  for with namespace doubles. Enforced: `src/residency.ts` (`shardStub`, `directoryStub`,
+  `coordinatorStub`, `requireResidency`, `holdIfStranded`), `src/index.ts` `route` and `scheduled`,
+  `src/routes-kv.ts` `readLatest`; checked by semguard `objects-in-jurisdiction` and, by type,
+  `objects-in-jurisdiction-typed` (no namespace method is called outside `src/residency.ts`), and by
+  test/residency.test.ts.

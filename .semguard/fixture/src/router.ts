@@ -38,3 +38,10 @@ export function goodOtherOrders(keys: string[], shards: string[]) {
   const names = [...shards].sort();
   return [sorted, names];
 }
+
+// Examples for .semguard/rules/data-routes-reach-objects-via-router.dl:
+// the router takes its stubs from the residency helpers.
+declare function shardStub(env: object, name: string): object;
+export function goodStubFromHelper(env: object, name: string) {
+  return shardStub(env, name);
+}

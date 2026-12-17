@@ -1,0 +1,37 @@
+% Every Durable Object stub is taken in the deployment's jurisdiction.
+%
+% With `JURISDICTION` set (wrangler.jsonc), every Shard, Directory and
+% Coordinator must live in that jurisdiction: an object made outside it
+% would hold data outside it, and, since the same name is a different
+% object in each jurisdiction, would be an empty twin of the real one.
+% src/residency.ts takes every stub (`shardStub`, `directoryStub`,
+% `coordinatorStub`) from the namespace restricted to the jurisdiction,
+% and fails closed on an invalid setting. So nothing else in src/ takes an
+% id or a stub from a namespace: no `getByName`, `idFromName`,
+% `idFromString`, `newUniqueId` or `jurisdiction` call by name, and no
+% `get` on a member named SHARD, DIRECTORY or COORDINATOR
+% (`env.SHARD.get(id)`). objects-in-jurisdiction-typed.dl finds any
+% `DurableObjectNamespace` method by its type, however the namespace is
+% reached. (THREAT-MODEL.md, G10) CONTRIBUTING.md, "Security rules".
+
+helper("src/residency.ts").
+
+found(File, Line, Method) :-
+  ts:expr(C, _, call, Method, File, Line),
+  startsWith(File, "src/"),
+  matchesRegex(Method, "^(getByName|idFromName|idFromString|newUniqueId|jurisdiction)$"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, Method, _, _),
+  !helper(File).
+
+found(File, Line, Namespace) :-
+  ts:expr(C, _, call, get, File, Line),
+  startsWith(File, "src/"),
+  ts:operand(C, 0, Callee),
+  ts:expr(Callee, _, member, get, _, _),
+  ts:operand(Callee, 0, Target),
+  ts:expr(Target, _, member, Namespace, _, _),
+  matchesRegex(Namespace, "^(SHARD|DIRECTORY|COORDINATOR)$"),
+  !helper(File).
+
+found(File, Line, What)

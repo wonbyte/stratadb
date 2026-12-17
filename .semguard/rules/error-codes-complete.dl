@@ -47,6 +47,7 @@ code("client_exists", "\"client_exists\"").
 code("promotion_refused", "\"promotion_refused\"").
 code("overloaded", "\"overloaded\"").
 code("unavailable", "\"unavailable\"").
+code("misconfigured", "\"misconfigured\"").
 code("internal", "\"internal\"").
 
 % The strings of the `ERROR_CODES` array.

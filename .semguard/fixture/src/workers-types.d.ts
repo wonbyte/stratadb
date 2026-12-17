@@ -14,3 +14,13 @@ interface R2Bucket {
   list(options?: { prefix?: string }): Promise<{ objects: object[] }>;
   createMultipartUpload(key: string): Promise<object>;
 }
+// And for objects-in-jurisdiction-typed.dl.
+interface DurableObjectId {
+  readonly jurisdiction?: string;
+}
+interface DurableObjectNamespace {
+  get(id: DurableObjectId): object;
+  getByName(name: string): object;
+  idFromName(name: string): DurableObjectId;
+  jurisdiction(jurisdiction: string): DurableObjectNamespace;
+}

@@ -22,7 +22,7 @@
  */
 
 import type { RestoreReport, RestoreTarget, SnapshotManifest } from "./backup";
-import { DIRECTORY_NAME, type PromotionReport } from "./directory";
+import type { PromotionReport } from "./directory";
 import { DomainError, unwrap, type Result } from "./errors";
 import {
   dispatch,
@@ -30,6 +30,7 @@ import {
   readJsonObject,
   type RequestContext,
 } from "./http";
+import { directoryStub, shardStub } from "./residency";
 import { withRetry } from "./retry";
 import type { Shard } from "./shard";
 import { validateId } from "./validation";
@@ -39,7 +40,7 @@ const SHARD_NAME_PATTERN = /^shard-\d+$/;
 
 function shard(ctx: RequestContext, name: string): DurableObjectStub<Shard> {
   // A fresh stub per call: a stub may be broken after an exception.
-  return ctx.env.SHARD.getByName(name);
+  return shardStub(ctx.env, name);
 }
 
 function optionalNumber(
@@ -163,7 +164,7 @@ async function postPromote(
   const report = unwrap(
     await withRetry(
       async (): Promise<Result<PromotionReport>> =>
-        await ctx.env.DIRECTORY.getByName(DIRECTORY_NAME).promote(name),
+        await directoryStub(ctx.env).promote(name),
     ),
   );
   return jsonResponse(200, report);

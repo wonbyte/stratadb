@@ -45,7 +45,19 @@
       { "name": "SHARD", "class_name": "Shard" },
       { "name": "DIRECTORY", "class_name": "Directory" },
       { "name": "COORDINATOR", "class_name": "Coordinator" }
-    ]
+    ],
+    // After a deploy, an object that is busy keeps running the old code
+    // for up to max_delay seconds before it restarts on the new code
+    // (Cloudflare's default since 2026-10-30, written out so that a change
+    // to the default does not change it here). The old and the new code
+    // already run side by side for that long, which is why every schema
+    // and RPC change is expand-then-contract (AGENTS.md); in exchange a
+    // Coordinator usually finishes the two-phase commit it is in the
+    // middle of instead of leaving it to its recovery alarm. For an
+    // urgent fix, deploy with `--durable-objects-code-update-mode
+    // immediate` (docs/runbook.md, "Deploying"). test/repo-config.test.ts
+    // fails if this is removed or changed.
+    "code_update_strategy": { "mode": "deferred", "max_delay": 300 }
   },
   // SHARD_MAP: the shard map is published here as a routing hint.
   // CONFIG: runtime settings an operator can change without a deploy.
@@ -105,7 +117,18 @@
   // deployments that could share a zone's cache, and must not depend on the
   // address a request used: public and service-binding traffic share it.
   // Keep it equal to the Worker's name.
-  "vars": { "DEPLOYMENT": "stratadb" },
+  // JURISDICTION: data residency (docs/deploying.md, "Data residency").
+  // Empty: none, Cloudflare places the Durable Objects anywhere. Set to
+  // "eu", "us" or "fedramp" to create every Shard, Directory and
+  // Coordinator in that jurisdiction (src/residency.ts), and give the
+  // bucket the same one: "r2_buckets": [{ "binding": "BACKUPS",
+  // "bucket_name": "...", "jurisdiction": "eu" }]. Choose it before the
+  // first deploy: a deployment that holds data refuses every request once
+  // its jurisdiction changes, since the data would not move. Any other
+  // value refuses every request but /health. It also turns the read cache
+  // off. Not supported by `wrangler dev` or the tests (workerd has no
+  // jurisdictions), which run with it empty.
+  "vars": { "DEPLOYMENT": "stratadb", "JURISDICTION": "" },
   // Served on <name>.<subdomain>.workers.dev, where everything works but
   // the read cache (the Cache API stores nothing there). For a custom
   // domain, add "routes": [{ "pattern": "<host>", "custom_domain": true }]

@@ -172,7 +172,12 @@ import {
 } from "./promotion";
 import { withRetry } from "./retry";
 import { callOwner } from "./router";
-import { DIRECTORY_NAME } from "./directory";
+import {
+  coordinatorStub,
+  directoryStub,
+  holdIfStranded,
+  shardStub,
+} from "./residency";
 import { MAX_BATCH_KEYS } from "./routes-batch";
 import { slotsByShard } from "./shard-map";
 import {
@@ -1086,6 +1091,12 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   override async alarm(): Promise<void> {
     this.alarmAt = null;
+    // An object of the deployment's earlier jurisdiction (residency.ts).
+    const held = await holdIfStranded(this.ctx, this.env);
+    if (held !== null) {
+      this.alarmAt = held;
+      return;
+    }
     if (readBackupState(this.sql).restoredFrom !== null) {
       return; // An inert copy (see restoreFrom).
     }
@@ -1419,9 +1430,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     // The old shard's slots are fenced for the copy from the first step of
     // a promotion: without the copy they would stay unserved.
     const promotion = await withRetry(() =>
-      this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
-        this.shardName(),
-      ),
+      directoryStub(this.env).promotionOf(this.shardName()),
     );
     // Re-read: the await let other calls in.
     if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
@@ -1434,7 +1443,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         `shard ${this.shardName()} is being promoted (promotion ${promotion}); it can be discarded once that is over`,
       );
     }
-    await this.ctx.storage.deleteAlarm();
+    // deleteAll deletes the alarm too (compatibility date 2026-02-24 on;
+    // backup.test.ts checks it).
     this.alarmAt = null;
     await this.ctx.storage.deleteAll();
     // deleteAll removed the schema too: recreate it, empty.
@@ -1519,7 +1529,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         const answers = await Promise.all(
           heirs.map((heir): Promise<string[]> =>
             withRetry(() =>
-              this.env.SHARD.getByName(heir).objectsInUse(rest, depth - 1),
+              shardStub(this.env, heir).objectsInUse(rest, depth - 1),
             ),
           ),
         );
@@ -1679,10 +1689,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       // that read the promotion before it was abandoned) must not take
       // over a copy that was restored again meanwhile.
       const current = await withRetry(() =>
-        this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
-          this.shardName(),
-          "take over",
-        ),
+        directoryStub(this.env).promotionOf(this.shardName(), "take over"),
       );
       if (current !== plan.promotionId) {
         return refuse(
@@ -1776,9 +1783,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       );
     }
     const promotion = await withRetry(() =>
-      this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
-        this.shardName(),
-      ),
+      directoryStub(this.env).promotionOf(this.shardName()),
     );
     // Re-read: the await let other calls in.
     const state = readBackupState(this.sql);
@@ -2446,7 +2451,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         // A transfer begun before coordinators were pooled is known to the
         // object named after its id (see coordinator.ts).
         answer = await withRetry(() =>
-          this.env.COORDINATOR.getByName(hold.transferId).resolve(leg),
+          coordinatorStub(this.env, hold.transferId).resolve(leg),
         );
       }
       const decision: Decision =
@@ -2675,7 +2680,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       // cluster-wide RPCs or delete from a bucket owned by another deployment.
       const bucket = await this.ownedBucket();
       const beforeHeirs = this.blobHeirs();
-      const directory = this.env.DIRECTORY.getByName(DIRECTORY_NAME);
+      const directory = directoryStub(this.env);
       const beforeStatus = await withRetry(() => directory.status());
       if (beforeStatus.moves.length > 0 || beforeStatus.promotion !== null) {
         // Slots are changing hands: defer deletion until the map is stable.
@@ -2708,9 +2713,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       if (remaining.length > 0 && shardsToCheck.size > 0) {
         const answers = await Promise.all(
           [...shardsToCheck].map((shard) =>
-            withRetry(() =>
-              this.env.SHARD.getByName(shard).blobsInUse(remaining),
-            ),
+            withRetry(() => shardStub(this.env, shard).blobsInUse(remaining)),
           ),
         );
         answers.flat().forEach((blob) => kept.add(blob));

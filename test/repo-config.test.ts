@@ -68,6 +68,9 @@ describe("wrangler.jsonc", () => {
     };
     logpush?: boolean;
     tail_consumers?: unknown;
+    durable_objects?: {
+      code_update_strategy?: { mode?: string; max_delay?: number };
+    };
   };
 
   // Invocation logs are on by default and record each request's URL (its
@@ -92,6 +95,16 @@ describe("wrangler.jsonc", () => {
   it("sends invocations to no Logpush job or Tail Worker", () => {
     expect(config.logpush).not.toBe(true);
     expect(config).not.toHaveProperty("tail_consumers");
+  });
+
+  // The longest a busy object keeps running the version it started on
+  // (a Coordinator, its two-phase commit): docs/runbook.md ("Deploying")
+  // gives operators this bound.
+  it("defers Durable Object code updates by at most 300 seconds", () => {
+    expect(config.durable_objects?.code_update_strategy).toEqual({
+      mode: "deferred",
+      max_delay: 300,
+    });
   });
 });
 

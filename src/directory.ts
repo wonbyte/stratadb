@@ -95,6 +95,7 @@ import {
 import { slotOf, SLOT_COUNT } from "./partition";
 import { matchesPlan, requireSlotsPresent } from "./promotion";
 import type { SlotRecord } from "./slots";
+import { holdIfStranded, shardStub } from "./residency";
 import { withRetry } from "./retry";
 import type { Shard } from "./shard";
 import {
@@ -801,6 +802,11 @@ export class Directory extends DurableObject<Cloudflare.Env> {
    * again with capped exponential backoff.
    */
   override async alarm(): Promise<void> {
+    // An object of the deployment's earlier jurisdiction (residency.ts)
+    // takes no step: its shards are not the ones it would call.
+    if ((await holdIfStranded(this.ctx, this.env)) !== null) {
+      return;
+    }
     // A failed move step backs off that move alone (moveBackoffs) and the
     // run goes on with the moves that are ready, so one unreachable shard
     // cannot hold up moves that do not touch it. Once only backed-off
@@ -2195,7 +2201,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
 
   /** A fresh stub per call: a stub may be broken after an exception. */
   private shard(name: string): DurableObjectStub<Shard> {
-    return this.env.SHARD.getByName(name);
+    return shardStub(this.env, name);
   }
 
   /**

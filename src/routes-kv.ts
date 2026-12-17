@@ -55,6 +55,7 @@ import {
   type CachedRead,
   type CacheStatus,
 } from "./read-cache";
+import { jurisdictionOf } from "./residency";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import {
@@ -226,7 +227,12 @@ export function cacheOrigin(env: Cloudflare.Env): string {
   return `https://stratadb-cache/${encodeURIComponent(env.DEPLOYMENT)}`;
 }
 
-/** A read of the latest value, through the cache when it is enabled. */
+/**
+ * A read of the latest value, through the cache when it is enabled. Never
+ * while the deployment has a jurisdiction (residency.ts): the Cache API
+ * keeps its entries, values included, in whichever data centre served the
+ * read, inside the jurisdiction or not.
+ */
 async function readLatest(
   ctx: RequestContext,
   key: string,
@@ -234,7 +240,7 @@ async function readLatest(
   const config = await loadConfig(ctx.env);
   const loadLatest = (knownVersion: number | null) =>
     callOwner(ctx.env, [key], (shard) => shard.readLatest(key, knownVersion));
-  if (!config.cacheEnabled) {
+  if (!config.cacheEnabled || jurisdictionOf(ctx.env) !== null) {
     const latest = await loadLatest(null);
     return { item: latest.item, snapshot: latest.snapshot, cache: "bypass" };
   }

@@ -11,13 +11,16 @@ import {
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import {
-  DIRECTORY_NAME,
   type Directory,
   type DirectoryStatus,
   type RebalancePlan,
 } from "../src/directory";
 import type { Result } from "../src/errors";
 import type { LedgerAudit } from "../src/ledger";
+import {
+  directoryStub,
+  shardStub as residencyShardStub,
+} from "../src/residency";
 import { clearMapCache } from "../src/router";
 import type { Shard } from "../src/shard";
 import { SHARD_MAP_KV_KEY, shardNames } from "../src/shard-map";
@@ -25,14 +28,14 @@ import { SHARD_MAP_KV_KEY, shardNames } from "../src/shard-map";
 /** More shards than any test in this suite creates. */
 const MAX_TEST_SHARDS = 8;
 
-/** Returns a stub for the Directory. */
+/** Returns a stub for the Directory, as the Worker takes it. */
 export function directory(): DurableObjectStub<Directory> {
-  return env.DIRECTORY.getByName(DIRECTORY_NAME);
+  return directoryStub(env);
 }
 
-/** Returns a stub for a real (routed) shard. */
+/** Returns a stub for a real (routed) shard, as the Worker takes it. */
 export function shardStub(name: string): DurableObjectStub<Shard> {
-  return env.SHARD.getByName(name);
+  return residencyShardStub(env, name);
 }
 
 /** The shards a test may have touched. */

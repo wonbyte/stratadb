@@ -175,6 +175,39 @@ Messages worth alerting on:
 | `rate limiter unavailable; request allowed`          | limiting is failing open                                          |
 | `orphan sweep failed`                                | the orphan sweep could not finish a page; the next run repeats it |
 
+### Dashboard views of the Durable Objects
+
+Three views in the Cloudflare dashboard (**Workers & Pages** >
+**Durable Objects**, then a namespace: `Shard`, `Directory` or
+`Coordinator`) help with an incident without logging anything more:
+
+- **One object's logs.** Workers Logs tag each Durable Object's lines
+  with its instance id, `$workers.durableObjectId`. Take the id from one
+  line of the object you are after (a shard's lines also carry its
+  `shard` name; a pooled coordinator's do not), then filter on it to see
+  everything that object logged, across requests and alarm runs. The
+  namespace's **Metrics** tab filters its charts the same way, by id or
+  by name (`shard-3`, `directory`). Traces stay off (`wrangler.jsonc`,
+  G1 in THREAT-MODEL.md): do not turn them on to get per-instance spans,
+  because their spans record request URLs, which name keys and account
+  ids. The logs are enough.
+- **Memory Usage.** The Metrics tab of the Worker and of each namespace
+  has a Memory Usage chart (p50 to p999 of the isolate's memory, against
+  the 128 MB limit), with deploys marked. A climb that starts at a
+  deploy is a regression of that version; a slow climb between deploys
+  points at something held in memory that should be in storage. An
+  object that reaches the limit is restarted and recovers from storage,
+  but every request in flight on it fails.
+- **Deployments.** Each namespace has a read-only **Deployments** tab:
+  the Worker versions live for it, with the configured and the actual
+  share of traffic, and requests, errors and wall time per version. After
+  a deploy it shows objects still on the old version (see "Old and new
+  code side by side" below): wait for the old version's actual share to
+  fall to zero before a rebalance or a promotion. Its numbers come from
+  analytics and lag by a few minutes, so five minutes after the deploy
+  is the bound to rely on. Rolling back is still done from the Worker
+  (see "Deploying").
+
 ## Metrics
 
 The dataset in `wrangler.jsonc` (`stratadb_requests` by default), in Workers
@@ -279,6 +312,39 @@ last check.
 - **Rolling back code** that did not change `exports`: revert the change
   on `main` and deploy the revert by hand, or `npx wrangler rollback`. Data written by the newer code stays; that is what
   expand-then-contract is for.
+
+### Old and new code side by side
+
+A deploy does not restart every Durable Object at once. One that is busy
+keeps running the old code for up to five minutes (`max_delay`, 300
+seconds, under `durable_objects.code_update_strategy` in
+`wrangler.jsonc`), then restarts on the new code; an idle one starts on
+the new code at its next request. So for up to five minutes after
+`wrangler deploy` returns, some shards, the Directory and some
+coordinators run the old version and the rest the new one, and the
+Worker in front of them is already new. That is the window
+expand-then-contract is for, and it is why the rules above say to wait
+before a rebalance or a promotion: count a deploy as finished five
+minutes after it returned (or once the namespaces' Deployments tabs
+(under "Dashboard views of the Durable Objects") show no traffic on the old version). In exchange, a coordinator
+in the middle of a two-phase commit usually finishes it on the code that
+started it instead of leaving it to its recovery alarm. The deferral is
+best effort: Cloudflare may still restart an object earlier, which every
+object survives (test/eviction.test.ts).
+
+For an urgent fix that must not wait (a correctness or security bug in
+a Durable Object), deploy with every object restarted on the new code
+at once:
+
+```sh
+npx wrangler deploy --durable-objects-code-update-mode immediate
+```
+
+In-flight requests and two-phase commits are cut off; clients retry
+with the same idempotency key, and the recovery alarms finish what was
+in flight. The flag applies to that one deploy only. Use `wrangler
+deploy`, never `wrangler versions deploy`: the `exports` block rejects
+version uploads. The flag also works with `npx wrangler rollback`.
 
 ### Tokens
 
