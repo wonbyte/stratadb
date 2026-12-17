@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- semguard's `domain-errors-not-thrown-over-rpc` missed a `throw` without
+  braces (`if (x) throw ...`): semguard records a statement only inside a
+  block, and the rule matched statements. It now matches the syntax node,
+  as `export-errors-logged-by-name` now does for a re-thrown error; the
+  fixture has an example of each.
 - The source and the tests are grouped by component instead of flat:
   `src/` has `core/`, `slots/`, `cluster/`, `ledger/`, `kv/`, `backup/`,
   `coordinator/`, `shard/`, `directory/`, `worker/`, `operator/` and
