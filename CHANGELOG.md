@@ -10,6 +10,20 @@ changes.
 
 ### Unreleased
 
+- Data residency (opt-in): set `vars.JURISDICTION` in `wrangler.jsonc` to
+  `eu`, `us` or `fedramp` to create every Shard, Directory and Coordinator
+  in that jurisdiction (`src/residency.ts`), and give the bucket the same
+  `"jurisdiction"`. Empty, the default, changes nothing. The read cache is
+  off while a jurisdiction is set. The jurisdiction a deployment first
+  runs with is recorded in CONFIG (`residency`), and while the configured
+  one differs (or is invalid) every request but `/health` answers 503
+  with the new error code `misconfigured`; objects of the earlier
+  jurisdiction hold their alarms. `/health` reports `jurisdiction`, and
+  answers 503 `"status": "misconfigured"` when the setting is invalid.
+  New semguard rules `objects-in-jurisdiction` and
+  `objects-in-jurisdiction-typed`: no namespace method is called outside
+  `src/residency.ts`. docs/deploying.md, "Data residency"; THREAT-MODEL.md,
+  G10 and N7.
 - Durable Objects and deploys:
   - `wrangler.jsonc` sets `durable_objects.code_update_strategy` to
     `deferred` with a `max_delay` of 300 seconds (Cloudflare's default,
@@ -1031,6 +1045,12 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### Unreleased
+
+- `misconfigured` (503: the deployment's settings are invalid; nothing
+  was done) is a `StrataErrorCode`, and `outcomeUnknown` is false after
+  it.
 
 ### 0.4.0
 

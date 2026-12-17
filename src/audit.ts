@@ -17,7 +17,7 @@
  * exact.
  */
 
-import { DIRECTORY_NAME, type DirectoryStatus } from "./directory";
+import type { DirectoryStatus } from "./directory";
 import {
   sumAuthoritativeBalances,
   type EntryLeg,
@@ -25,6 +25,7 @@ import {
   type LedgerAudit,
 } from "./ledger";
 import { SLOT_COUNT } from "./partition";
+import { directoryStub, shardStub } from "./residency";
 import { withRetry } from "./retry";
 import { slotsByShard } from "./shard-map";
 import type { SlotRecord } from "./slots";
@@ -124,7 +125,7 @@ export async function findUnpairedTransfers(
     do {
       const cursor = after;
       const page: EntryLegPage = await withRetry(() =>
-        env.SHARD.getByName(name).listEntryLegs(cursor),
+        shardStub(env, name).listEntryLegs(cursor),
       );
       for (const leg of page.legs) {
         const key = pairKey(leg);
@@ -189,7 +190,7 @@ async function auditOnce(
   deep: boolean,
 ): Promise<ClusterAudit> {
   const directory: DirectoryStatus = await withRetry(() =>
-    env.DIRECTORY.getByName(DIRECTORY_NAME).status(),
+    directoryStub(env).status(),
   );
   const { map, moves } = directory;
   // Shards in the map, plus both ends of every move in progress.
@@ -205,8 +206,8 @@ async function auditOnce(
   const shards: ShardAudit[] = [];
   for (const name of shardNames) {
     const [ledger, records] = await Promise.all([
-      withRetry(() => env.SHARD.getByName(name).auditLedger()),
-      withRetry(() => env.SHARD.getByName(name).listSlots()),
+      withRetry(() => shardStub(env, name).auditLedger()),
+      withRetry(() => shardStub(env, name).listSlots()),
     ]);
     shards.push({ shard: name, ledger, slots: countStates(records) });
     for (const record of records) {

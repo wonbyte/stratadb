@@ -36,6 +36,7 @@ import {
   readBlob,
   uploadBlob,
 } from "./large-values";
+import { shardStub } from "./residency";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { withRetry } from "./retry";
 import type { Result } from "./errors";
@@ -163,7 +164,7 @@ export async function restoreKeys(
   const request = parse(
     await readJsonObject(ctx.request, MAX_RESTORE_KEYS_BODY_BYTES),
   );
-  const copy = ctx.env.SHARD.getByName(request.from);
+  const copy = shardStub(ctx.env, request.from);
   const now = Date.now();
 
   // What the copy has: the keys asked for, or a page of the prefix.

@@ -44,17 +44,14 @@
  */
 
 import { findUnpairedTransfers } from "./audit";
-import {
-  DIRECTORY_NAME,
-  type DirectoryStatus,
-  type PromotionReport,
-} from "./directory";
+import { type DirectoryStatus, type PromotionReport } from "./directory";
 import { DomainError, unwrap, type Result } from "./errors";
 import type { Hold, TransferLeg } from "./holds";
 import type { KvPartRef, PreparedPart } from "./kv-txn";
 import { sumAuthoritativeBalances, type LedgerAudit } from "./ledger";
 import { log } from "./log";
 import { slotOf, SLOT_COUNT } from "./partition";
+import { directoryStub, shardStub } from "./residency";
 import { withRetry } from "./retry";
 import { findLogMarks, type LogMark, type RestoreReport } from "./backup";
 import { slotsByShard } from "./shard-map";
@@ -133,7 +130,7 @@ const MAX_REPORTED_TRANSFERS = 100;
 const RPC_BATCH_SIZE = 500;
 
 function shard(env: Cloudflare.Env, name: string) {
-  return env.SHARD.getByName(name);
+  return shardStub(env, name);
 }
 
 function refuse(reason: string): never {
@@ -155,7 +152,7 @@ async function plan(
   suffix: string,
 ): Promise<{ source: string; copy: string }[]> {
   const status: DirectoryStatus = await withRetry(() =>
-    env.DIRECTORY.getByName(DIRECTORY_NAME).status(),
+    directoryStub(env).status(),
   );
   if (status.moves.length > 0 || status.promotion !== null) {
     throw new DomainError(
@@ -848,9 +845,9 @@ export async function promoteRestoredCluster(
 ): Promise<PromotionReport> {
   validateSuffix(suffix);
   const status: DirectoryStatus = await withRetry(() =>
-    env.DIRECTORY.getByName(DIRECTORY_NAME).status(),
+    directoryStub(env).status(),
   );
-  const directory = env.DIRECTORY.getByName(DIRECTORY_NAME);
+  const directory = directoryStub(env);
   if (status.promotion === null) {
     const copies = (await plan(env, suffix)).map(({ copy }) => copy);
     const audit = await auditCopies(env, copies);

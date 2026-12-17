@@ -36,7 +36,6 @@ import {
   restoreCluster,
 } from "./cluster-restore";
 import {
-  DIRECTORY_NAME,
   type AbortReport,
   type Directory,
   type RebalancePlan,
@@ -65,11 +64,12 @@ import {
   validateOidcSettings,
 } from "./oidc";
 import type { OrphanSweepStatus } from "./orphan-sweep";
+import { directoryStub } from "./residency";
 import { withRetry } from "./retry";
 import { handleShardAdmin } from "./routes-backup";
 
 function directory(env: Cloudflare.Env): DurableObjectStub<Directory> {
-  return env.DIRECTORY.getByName(DIRECTORY_NAME);
+  return directoryStub(env);
 }
 
 /** Read-only, so it goes through the retry policy. */

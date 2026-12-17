@@ -45,6 +45,7 @@ export const ERROR_CODES = [
   "promotion_refused",
   "overloaded",
   "unavailable",
+  "misconfigured",
   "internal",
 ] as const;
 

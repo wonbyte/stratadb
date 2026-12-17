@@ -243,7 +243,32 @@ flowchart TD
 ```
 
 Ledger balances never touch the cache. Cache writes run in `waitUntil`
-after the response, so a cache failure can never fail a request.
+after the response, so a cache failure can never fail a request. A
+deployment with a jurisdiction (below) never uses the cache: its entries
+are kept wherever the read was served.
+
+### Data residency
+
+A deployment may set `JURISDICTION` (`eu`, `us` or `fedramp`) to keep its
+Durable Objects in one jurisdiction. Every stub of a Shard, the Directory
+or a Coordinator is taken by `src/residency.ts`, from the namespace
+restricted to that jurisdiction (`env.SHARD.jurisdiction("eu")`); nothing
+else in `src/` calls a namespace's methods (semguard
+`objects-in-jurisdiction`). The bucket is put in the same jurisdiction in
+`wrangler.jsonc`; KV, Analytics Engine and the logs stay global and hold
+no stored values ([deploying](deploying.md#data-residency)).
+
+The same name is a different object in each jurisdiction, so changing the
+setting would not move the data: it would reach empty objects. The
+jurisdiction a deployment first ran with is recorded in KV (CONFIG
+`residency`); before a request reaches any object, the Worker checks the
+configured one against it once per isolate and refuses every request but
+`/health` (503 `misconfigured`) while they differ. Objects of the earlier
+jurisdiction know it from their own id (`ctx.id.jurisdiction`) and hold
+their alarms rather than call the new ones. workerd implements no
+jurisdictions, so the tests run the Worker with namespace doubles that
+record the jurisdiction asked for and return the local objects
+(`test/residency.test.ts`).
 
 ### Cross-shard transfers: two-phase commit
 
@@ -517,31 +542,32 @@ requests failed.
 
 The request path, in the order a request meets it:
 
-| File                         | Purpose                                                       |
-| ---------------------------- | ------------------------------------------------------------- |
-| `src/index.ts`               | Worker entry: routing, request ids, access log, Cron Trigger  |
-| `src/auth.ts`                | Bearer-token authentication                                   |
-| `src/clients.ts`             | Per-client data tokens: create, check, revoke                 |
-| `src/rate-limit.ts`          | Per-client, per-address and per-caller rate limiting          |
-| `src/config.ts`              | Runtime configuration in Workers KV                           |
-| `src/http.ts`                | Responses, error-to-HTTP mapping, bounded bodies              |
-| `src/scope.ts`               | A token's scope: key prefixes, ledger level, account prefixes |
-| `src/validation.ts`          | Limits and validators shared by Worker and shard              |
-| `src/routes-kv.ts`           | Key-value routes                                              |
-| `src/routes-batch.ts`        | `POST /batch/get`: keys from any slots in one request         |
-| `src/routes-transactions.ts` | Multi-key read and commit routes                              |
-| `src/routes-ledger.ts`       | Ledger routes                                                 |
-| `src/routes-admin.ts`        | Operator routes                                               |
-| `src/routes-backup.ts`       | Backup and restore operator routes                            |
-| `src/read-cache.ts`          | Cached read path over the Cache API                           |
-| `src/router.ts`              | Shard map cache, routing and stale-map retry                  |
-| `src/retry.ts`               | The one retry policy (backoff, jitter, no overload)           |
-| `src/partition.ts`           | Key to slot hashing                                           |
-| `src/shard-map.ts`           | Shard map type, validation and rebalance planning             |
-| `src/observability.ts`       | Trace context and Analytics Engine metrics                    |
-| `src/log.ts`                 | Structured JSON logs                                          |
-| `src/errors.ts`              | Error codes, `Result`, `DomainError`                          |
-| `src/env.d.ts`               | Optional secrets `wrangler types` cannot know about           |
+| File                         | Purpose                                                         |
+| ---------------------------- | --------------------------------------------------------------- |
+| `src/index.ts`               | Worker entry: routing, request ids, access log, Cron Trigger    |
+| `src/auth.ts`                | Bearer-token authentication                                     |
+| `src/clients.ts`             | Per-client data tokens: create, check, revoke                   |
+| `src/rate-limit.ts`          | Per-client, per-address and per-caller rate limiting            |
+| `src/config.ts`              | Runtime configuration in Workers KV                             |
+| `src/http.ts`                | Responses, error-to-HTTP mapping, bounded bodies                |
+| `src/scope.ts`               | A token's scope: key prefixes, ledger level, account prefixes   |
+| `src/validation.ts`          | Limits and validators shared by Worker and shard                |
+| `src/routes-kv.ts`           | Key-value routes                                                |
+| `src/routes-batch.ts`        | `POST /batch/get`: keys from any slots in one request           |
+| `src/routes-transactions.ts` | Multi-key read and commit routes                                |
+| `src/routes-ledger.ts`       | Ledger routes                                                   |
+| `src/routes-admin.ts`        | Operator routes                                                 |
+| `src/routes-backup.ts`       | Backup and restore operator routes                              |
+| `src/read-cache.ts`          | Cached read path over the Cache API                             |
+| `src/router.ts`              | Shard map cache, routing and stale-map retry                    |
+| `src/residency.ts`           | The jurisdiction: every Durable Object stub, the recorded check |
+| `src/retry.ts`               | The one retry policy (backoff, jitter, no overload)             |
+| `src/partition.ts`           | Key to slot hashing                                             |
+| `src/shard-map.ts`           | Shard map type, validation and rebalance planning               |
+| `src/observability.ts`       | Trace context and Analytics Engine metrics                      |
+| `src/log.ts`                 | Structured JSON logs                                            |
+| `src/errors.ts`              | Error codes, `Result`, `DomainError`                            |
+| `src/env.d.ts`               | Optional secrets `wrangler types` cannot know about             |
 
 The Durable Objects and what runs inside them:
 
