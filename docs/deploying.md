@@ -306,30 +306,35 @@ kept for it, and it costs nothing.
    GB as JSON and $0.06 per GB as Parquet or Iceberg, each beyond the 50 GB
    a month included with Workers Paid (1 GB on Workers Free); R2 storage
    and operations are billed as usual. A key-value record repeats its
-   value and adds about 200 bytes; changing a key exports the new version
-   and, when the old one is marked superseded, that one again (dropped as a
-   duplicate when you query). So budget about twice the bytes written, as
-   for the backups. Check
+   value and adds about 200 bytes, and each version is exported once. So
+   budget a little over the bytes written. Check
    [Pipelines pricing](https://developers.cloudflare.com/basin-pipelines/platform/pricing/)
    for the current figures.
 4. Query. Records arrive at least once, so drop duplicates by each
-   table's natural key. The examples name the tables `kv_versions`,
-   `accounts` and `entries` in a namespace `stratadb`; use the names your
-   sinks write to. A key's history:
+   table's natural key alone: `(key, seq)` for a key-value version,
+   `(account_id, version)` for an account or an entry. Not by `shard`,
+   `lsn` or `committed_at` (the record's `at`): a copy of the same row can
+   carry other ones (an older version of stratadb exported a version again
+   when it was superseded, and a moved slot again from its new shard).
+   The examples name the tables `kv_versions`, `accounts` and `entries` in
+   a namespace `stratadb`; use the names your sinks write to. A key's
+   history, timed by the version's own `written_at`:
 
    ```sql
-   SELECT DISTINCT key, seq, op, value, committed_at
+   SELECT DISTINCT key, seq, op, value, written_at
    FROM stratadb.kv_versions
    WHERE key = 'user:42'
    ORDER BY seq;
    ```
 
-   An account's balance over time (one row per version):
+   An account's balance over time (one row per version, at the first time
+   it was logged):
 
    ```sql
-   SELECT DISTINCT account_id, version, balance, committed_at
+   SELECT account_id, version, balance, min(committed_at) AS committed_at
    FROM stratadb.accounts
    WHERE account_id = 'alice'
+   GROUP BY account_id, version, balance
    ORDER BY version;
    ```
 
@@ -338,8 +343,10 @@ kept for it, and it costs nothing.
    ```sql
    SELECT date_trunc('day', committed_at) AS day,
           sum(amount) AS credited
-   FROM (SELECT DISTINCT account_id, version, amount, committed_at
-         FROM stratadb.entries)
+   FROM (SELECT account_id, version, amount,
+                min(committed_at) AS committed_at
+         FROM stratadb.entries
+         GROUP BY account_id, version, amount)
    WHERE amount > 0
    GROUP BY 1
    ORDER BY 1;
@@ -347,24 +354,28 @@ kept for it, and it costs nothing.
 
 What a record holds, every field of which is in the stream schema:
 
-| Field                                                                                     | In        | Meaning                                                                                             |
-| ----------------------------------------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------- |
-| `v`                                                                                       | all       | The schema version, 1. A breaking change gets a new number.                                         |
-| `shard`, `lsn`                                                                            | all       | The shard that logged the change and its log sequence number: one change.                           |
-| `at`                                                                                      | all       | When the change committed, in milliseconds since the epoch.                                         |
-| `tbl`                                                                                     | all       | `kv_versions`, `accounts` or `entries`.                                                             |
-| `op`                                                                                      | all       | `put`, or `del` for a key-value delete (a version without a value).                                 |
-| `key`, `seq`, `slot`, `value`, `written_at`, `expires_at`, `blob`                         | key-value | A key's version: `seq` orders a key's versions; `value` is null for a delete and for a large value. |
-| `account_id`, `slot`, `kind`, `balance`, `version`                                        | accounts  | An account's balance after its `version`-th entry (0: created).                                     |
-| `account_id`, `version`, `slot`, `transfer_id`, `counterparty`, `amount`, `balance_after` | entries   | One ledger entry; `amount` is signed, in minor units.                                               |
+| Field                                                                                     | In        | Meaning                                                                                              |
+| ----------------------------------------------------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------- |
+| `v`                                                                                       | all       | The schema version, 1. A breaking change gets a new number.                                          |
+| `shard`, `lsn`                                                                            | all       | The shard that logged the change and its log sequence number: one change.                            |
+| `at`                                                                                      | all       | When the shard logged the change (its transaction committed), in ms since the epoch. Orders nothing. |
+| `tbl`                                                                                     | all       | `kv_versions`, `accounts` or `entries`.                                                              |
+| `op`                                                                                      | all       | `put`, or `del` for a key-value delete (a version without a value).                                  |
+| `key`, `seq`, `slot`, `value`, `written_at`, `expires_at`, `blob`                         | key-value | A key's version: `seq` orders a key's versions; `value` is null for a delete and for a large value.  |
+| `account_id`, `slot`, `kind`, `balance`, `version`                                        | accounts  | An account's balance after its `version`-th entry (0: created).                                      |
+| `account_id`, `version`, `slot`, `transfer_id`, `counterparty`, `amount`, `balance_after` | entries   | One ledger entry; `amount` is signed, in minor units.                                                |
 
 Not exported: internal state (slot ownership, idempotency records, locks
 and parts of transactions in progress, holds of transfers not yet
 decided), the removal of old versions by garbage collection or of a slot's
-rows after it moved, and the content of large values (stored in R2; the
-record says `blob: true` but not the object's name). A slot that moves to
-another shard is exported again by the shard it moved to, with the same
-natural keys. The exported data leaves the shards for the stream and the
+rows after it moved, the marking of a version as superseded (the version
+itself is exported once, when it is written), and the content of large
+values (stored in R2; the record says `blob: true` but not the object's
+name). A slot that moves to another shard is not exported again by the
+shard it moved to: its rows were exported by the shard that committed
+them, and its new shard exports only what it commits from then on. (A
+move made while the export was off there, or by a server from before
+2026-12-17, is exported again, under the same natural keys.) The exported data leaves the shards for the stream and the
 bucket you chose: whoever can read them reads keys, values and ledger
 entries (THREAT-MODEL.md, A7).
 

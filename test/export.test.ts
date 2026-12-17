@@ -4,6 +4,8 @@ import { currentLsn } from "../src/changelog";
 import type { Result } from "../src/errors";
 import {
   capExportBacklog,
+  exportBacklog,
+  exportPendingCount,
   EXPORT_SCHEMA_VERSION,
   EXPORTED_TABLES,
   exportRefusal,
@@ -12,14 +14,18 @@ import {
   type ExportRecord,
   type ExportSink,
 } from "../src/export";
+import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
 import { directory, resetCluster, shardStub } from "./cluster";
 import {
+  ALL_SLOTS,
   autoKey,
   call,
   freshShard,
   initialOwner,
+  moveSlot,
   unassignedShard,
+  unique,
 } from "./helpers";
 
 type ShardStub = DurableObjectStub<Shard>;
@@ -83,6 +89,40 @@ function logRows(shard: ShardStub): Promise<number> {
   );
 }
 
+/** The export's counts, by reading the log: what the cursors must match. */
+function scannedCounts(sql: SqlStorage): { pending: number; backlog: number } {
+  const count = (where: string): number =>
+    sql
+      .exec<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM changelog
+         WHERE lsn > (SELECT exported_lsn FROM export_state) ${where}`,
+      )
+      .one().n;
+  return {
+    pending: count(""),
+    backlog: count("AND lsn <= (SELECT shipped_lsn FROM backup_state)"),
+  };
+}
+
+/** A SqlStorage that counts the rows its statements read. */
+function counting(sql: SqlStorage): {
+  sql: SqlStorage;
+  rowsRead: () => number;
+} {
+  const cursors: { readonly rowsRead: number }[] = [];
+  const proxy = {
+    exec(query: string, ...bindings: unknown[]) {
+      const cursor = sql.exec(query, ...bindings);
+      cursors.push(cursor);
+      return cursor;
+    },
+  };
+  return {
+    sql: proxy as unknown as SqlStorage,
+    rowsRead: () => cursors.reduce((n, cursor) => n + cursor.rowsRead, 0),
+  };
+}
+
 async function writeSome(shard: ShardStub, round: string): Promise<void> {
   valueOf(await shard.putValue(`${round}-a`, "1", ANY, autoKey()));
   valueOf(await shard.putValue(`${round}-a`, "2", ANY, autoKey()));
@@ -137,19 +177,12 @@ describe("export to a pipeline stream", () => {
     }
 
     const kv = records.filter((record) => record.tbl === "kv_versions");
-    // Three versions; a superseded version is logged again (its
-    // superseded_seq set) and exports exactly as it did the first time.
+    // Three versions, each once: a version being superseded is logged
+    // again (its superseded_seq set), and that is not exported.
     const versions = new Map<string, ExportRecord>();
     for (const record of kv) {
       const id = `${record.key}/${record.seq}`;
-      const seen = versions.get(id);
-      if (seen !== undefined) {
-        expect({ ...record, lsn: 0, at: 0 }).toEqual({
-          ...seen,
-          lsn: 0,
-          at: 0,
-        });
-      }
+      expect(versions.has(id), id).toBe(false);
       versions.set(id, record);
     }
     expect(
@@ -304,6 +337,113 @@ describe("export to a pipeline stream", () => {
     expect(gap.skipped).toEqual({ fromLsn: 1, toLsn: gap.lsn });
     expect(gap.state.exportedLsn).toBe(gap.lsn);
   });
+
+  it("counts what it has not exported from the cursors, not the log", async () => {
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    const check = (): Promise<void> =>
+      runInDurableObject(shard, (_instance: Shard, state) => {
+        const sql = state.storage.sql;
+        const scanned = scannedCounts(sql);
+        const probe = counting(sql);
+        expect(exportPendingCount(probe.sql)).toBe(scanned.pending);
+        expect(exportBacklog(probe.sql)).toBe(scanned.backlog);
+        // A few bookkeeping rows, however long the log is.
+        expect(probe.rowsRead()).toBeLessThan(10);
+      });
+    // Turned on and caught up.
+    await writeSome(shard, "count-a");
+    await runDurableObjectAlarm(shard);
+    await check();
+    // A stream that refuses records: everything pending, then shipped.
+    sink.failing = true;
+    await writeSome(shard, "count-b");
+    await writeSome(shard, "count-c");
+    await check();
+    await runDurableObjectAlarm(shard);
+    await shard.flushLog();
+    await check();
+    expect(await logRows(shard)).toBeGreaterThan(20);
+    expect((await shard.backupStatus()).exportPendingRecords).toBe(
+      await logRows(shard),
+    );
+    // Part of it skipped by the cap, then the rest sent.
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      expect(capExportBacklog(state.storage.sql, 2)).not.toBeNull();
+    });
+    await writeSome(shard, "count-d");
+    await check();
+    sink.failing = false;
+    await bind(shard, sink);
+    await runDurableObjectAlarm(shard);
+    await check();
+    expect((await shard.backupStatus()).exportPendingRecords).toBe(0);
+  });
+
+  it("passes over the rows a slot move brings, and skips no commit for them", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    const moved = unique("moved");
+    const slot = slotOf(moved);
+    const elsewhere = (prefix: string): string => {
+      for (;;) {
+        const key = unique(prefix);
+        if (slotOf(key) !== slot) {
+          return key;
+        }
+      }
+    };
+    await target.assignSlots(
+      ALL_SLOTS.filter((other) => other !== slot),
+      1,
+    );
+    // Many versions of the moved key, each with its idempotency record.
+    for (let i = 0; i < 40; i++) {
+      valueOf(await source.putValue(moved, `v${i}`, ANY, autoKey()));
+    }
+    const sink = new FakeSink();
+    await bind(target, sink);
+    sink.failing = true;
+    await runDurableObjectAlarm(target);
+    expect((await target.backupStatus()).exportActive).toBe(true);
+
+    // Commits on the target between the move's pages, and after it.
+    const before = elsewhere("before");
+    const during = [elsewhere("during"), elsewhere("during")];
+    valueOf(await target.putValue(before, "b", ANY, autoKey()));
+    await moveSlot(source, target, slot, 2, async () => {
+      for (const key of during) {
+        valueOf(await target.putValue(key, "d", ANY, autoKey()));
+      }
+    });
+    valueOf(await target.putValue(moved, "after", ANY, autoKey()));
+    await target.flushLog();
+
+    // The import is far past the limit, the commits are not: no skip.
+    await runInDurableObject(target, (_instance: Shard, state) => {
+      const sql = state.storage.sql;
+      expect(scannedCounts(sql).backlog).toBeGreaterThan(80);
+      expect(exportBacklog(sql)).toBeLessThan(30);
+      expect(capExportBacklog(sql, 30)).toBeNull();
+    });
+
+    sink.failing = false;
+    await bind(target, sink);
+    await runDurableObjectAlarm(target);
+    const done = await target.backupStatus();
+    expect(done.exportedLsn).toBe(done.currentLsn);
+    expect(await logRows(target)).toBe(0);
+    const kv = sink.records.filter((record) => record.tbl === "kv_versions");
+    // Every commit made on the target, once.
+    expect(kv.map((record) => [record.key, record.value]).sort()).toEqual(
+      [
+        [before, "b"],
+        ...during.map((key) => [key, "d"]),
+        [moved, "after"],
+      ].sort(),
+    );
+  });
 });
 
 describe("export of a promoted copy", () => {
@@ -355,11 +495,13 @@ describe("export of a promoted copy", () => {
     expect(
       sink.records.every((record) => record.lsn > promoted.currentLsn),
     ).toBe(true);
-    // The restored keys left alone are not exported again. (The rewritten
-    // one's restored version is, once: superseding a version logs it again.)
+    // The restored versions are not exported again, not even the one the
+    // new version supersedes (which logs it again).
     expect(
       sink.records.filter(
-        (record) => record.tbl === "kv_versions" && record.key !== after,
+        (record) =>
+          record.tbl === "kv_versions" &&
+          (record.key !== after || record.value !== "promoted"),
       ),
     ).toEqual([]);
     expect(

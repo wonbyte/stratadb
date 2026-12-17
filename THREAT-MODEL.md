@@ -56,12 +56,15 @@ and the docs site do not ship in the Worker.
   name alone (its message could quote a record); checked by semguard `export-errors-logged-by-name`. The
   binding is read only in `Shard.exportBinding`, its `send` is called only in `exportBatch`, which only
   `Shard.exportChanges` calls, and no route or Worker file names `EXPORT` (checked by semguard
-  `export-sink-confined`); only `src/export.ts` writes the export's cursor, `export_state` (checked by
-  semguard `export-cursor-writers`).
+  `export-sink-confined`); only `src/export.ts` writes the export's cursor, `export_state`, and the
+  ranges of slot-move imports it passes over, `export_imports` (checked by semguard
+  `export-cursor-writers`).
   What the stream gets is modelled in
   `specs/export-log.spock`: the log keeps every record R2 or, while the export is on, the stream lacks;
-  the cursor advances only past records sent or logged as skipped; the stream misses only a range logged
-  as skipped or what R2 had before the export was turned on.
+  the cursor advances only past records sent, logged as skipped or imported by a slot move (exported
+  by the shard that committed them); the stream misses only a range logged as skipped, an import, or
+  what R2 had before the export was turned on; imports never count towards the backlog that makes the
+  export skip a range.
 
 ## Wanted
 

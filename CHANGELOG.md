@@ -38,6 +38,25 @@ changes.
   (`experimental.streamingTailConsumers`) receives invocations
   (THREAT-MODEL.md, G1).
 
+- The export to Basin exports each version once, by the shard that
+  committed it. A slot moved onto a shard is no longer exported again
+  there: each import transaction records its LSN range (shard migration
+  27, a new table `export_imports`, expand-only; code from before it
+  ignores it), which the export passes over without sending and which
+  never counts towards the 200,000-record backlog cap, so a large move can
+  no longer make the cap skip ordinary commits made during it. A version
+  being marked superseded is no longer exported a second time.
+- The export's backlog and pending counts come from the cursors
+  (`shipped_lsn - exported_lsn`, less import ranges; `currentLsn -
+exportedLsn`) instead of counting the change log on every alarm run, and
+  the alarm tests for pending records with one indexed row.
+  `exportPendingRecords` in the backup status is the records the export
+  has still to send or pass over.
+- docs/deploying.md "Export to Basin" and docs/export/pipeline.sql: the
+  example queries deduplicate on the natural key alone (`(key, seq)`,
+  `(account_id, version)`), taking `min(committed_at)` or `written_at`,
+  since copies of a row exported by earlier servers carry a different
+  `at`; `at` is described as when the shard logged the change.
 - Two new spock models: `specs/export-log.spock` (the change log shared by
   R2 shipping, the export stream and trimming) and
   `specs/residency-record.spock` (the data residency record in KV). The

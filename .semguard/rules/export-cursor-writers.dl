@@ -1,4 +1,5 @@
-% Only src/export.ts writes the export's cursor.
+% Only src/export.ts writes the export's cursor, or the import ranges it
+% passes over.
 %
 % The `export_state` row holds `exported_lsn`, the cursor below which
 % every change record has been sent to the export stream, and `active`,
@@ -14,7 +15,12 @@
 % `ALTER TABLE`, `DROP TABLE` followed by the table's name, in any
 % case), are all in src/export.ts: its migration creates the table, and
 % `setExportActive`, `advanceExport` (and `capExportBacklog` through it)
-% write it. Everyone else calls those. Reading the table is not writing
+% write it. Everyone else calls those. The same holds for
+% `export_imports`, the LSN ranges of slot-move imports that the export
+% passes over without sending: a range written elsewhere, or wider than
+% its import's own transaction, would skip commits just as a cursor moved
+% too far would. `recordImport` writes it (from the import's
+% transaction), `advanceExport` and `setExportActive` prune it. Reading the table is not writing
 % it: changelog.ts's `DELETE FROM changelog ... FROM export_state` reads
 % the cursor, and is not found, since the table written is named right
 % after the verb. sql-text-from-constants keeps SQL text to literals and
@@ -33,6 +39,11 @@ sql_text(Text, File, Line) :-
 found(File, Line, "export_state") :-
   sql_text(Text, File, Line),
   matchesRegex(Text, "(?i)\b(INSERT(\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(\s+OR\s+\w+)?|DELETE\s+FROM|CREATE\s+TABLE(\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE|DROP\s+TABLE(\s+IF\s+EXISTS)?)\s+[\"`\[]?export_state\b"),
+  !owner(File).
+
+found(File, Line, "export_imports") :-
+  sql_text(Text, File, Line),
+  matchesRegex(Text, "(?i)\b(INSERT(\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(\s+OR\s+\w+)?|DELETE\s+FROM|CREATE\s+TABLE(\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE|DROP\s+TABLE(\s+IF\s+EXISTS)?)\s+[\"`\[]?export_imports\b"),
   !owner(File).
 
 found(File, Line, What)

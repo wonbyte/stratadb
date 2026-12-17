@@ -3,12 +3,18 @@
 -- yours: `stratadb_export` is the stream, the three `*_sink` names are
 -- sinks created with `npx wrangler basin pipelines sinks create`.
 --
--- Records arrive at least once: keep the duplicates out when you query
--- (SELECT DISTINCT, or a MERGE on the natural keys below).
+-- Records arrive at least once: keep the duplicates out when you query,
+-- by the natural keys below alone (GROUP BY them, or a MERGE on them).
 --   kv_versions: (key, seq)
 --   accounts:    (account_id, version)
 --   entries:     (account_id, version)
--- `(shard, lsn)` names one change on one shard.
+-- `(shard, lsn)` names one change on one shard. `committed_at` (the
+-- record's `at`) is when that shard logged the change: a redelivery
+-- carries the same one, but a copy of the same row from another change
+-- (a version exported again when superseded, or a moved slot exported by
+-- its new shard, by servers from before 2026-12-17) carries its own, so
+-- leave it out of the dedupe key and take its min(); for a key-value
+-- version, `written_at` is the version's own time.
 
 INSERT INTO stratadb_kv_sink
 SELECT

@@ -72,7 +72,9 @@ src/changelog.ts:17 export-cursor-writers
 src/changelog.ts:18 export-cursor-writers
 src/changelog.ts:19 export-cursor-writers
 src/changelog.ts:20 export-cursor-writers
-src/changelog.ts:23 export-sink-confined
+src/changelog.ts:21 export-cursor-writers
+src/changelog.ts:22 export-cursor-writers
+src/changelog.ts:25 export-sink-confined
 src/dynamic.ts:15 no-dynamic-code
 src/dynamic.ts:19 no-dynamic-code
 src/dynamic.ts:22 no-dynamic-code

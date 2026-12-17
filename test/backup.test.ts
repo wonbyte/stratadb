@@ -214,6 +214,8 @@ describe("change capture", () => {
           "blob_heirs",
           // The cursor of the export to a pipeline stream (export.ts).
           "export_state",
+          // Slot-move imports the export passes over (export.ts).
+          "export_imports",
         ]);
         const tables = sql
           .exec<{

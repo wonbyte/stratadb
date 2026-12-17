@@ -62,12 +62,15 @@ import {
   advanceExport,
   capExportBacklog,
   EXPORT_BACKLOG_ALERT_RECORDS,
+  EXPORT_IMPORTS_MIGRATION_STATEMENTS,
   EXPORT_MIGRATION_STATEMENTS,
   exportBacklog,
   exportRefusal,
   exportBatch,
   exportPendingCount,
+  hasExportPending,
   readExportState,
+  recordImport,
   setExportActive,
   type ExportBatchReport,
   type ExportSink,
@@ -427,6 +430,11 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 26,
     name: "the cursor of the export to a pipeline stream",
     statements: EXPORT_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 27,
+    name: "slot-move imports the export passes over",
+    statements: EXPORT_IMPORTS_MIGRATION_STATEMENTS,
   },
 ];
 
@@ -2361,11 +2369,15 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   ): Result<void> {
     return capture(() =>
       this.write(() => {
+        const before = currentLsn(this.sql);
         requireFresh(this.sql, slot, moveId, fence);
         requireState(this.sql, slot, "importing", "import a page into");
         requireMove(this.sql, slot, moveId);
         importSlotPage(this.sql, slot, page);
         recordFence(this.sql, slot, fence);
+        // The page's rows were exported by the shard that committed them:
+        // the export passes over them here (export.ts).
+        recordImport(this.sql, before);
       }),
     );
   }
@@ -3016,7 +3028,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         ? []
         : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
       ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
-      ...(readExportState(this.sql).active && exportPendingCount(this.sql) > 0
+      ...(readExportState(this.sql).active && hasExportPending(this.sql)
         ? [Math.max(this.exportRetryAt, now + LOG_SHIP_DELAY_MS)]
         : []),
       ...[
