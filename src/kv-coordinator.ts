@@ -554,6 +554,7 @@ export class KvTxnEngine {
       if (attempt !== undefined && current.attempt !== attempt) {
         return current;
       }
+      // semguard: -typescript/no-await-in-loop -- multi-slot commit steps run in order: each advance reads the state the previous one stored
       const state = await this.advance(txnId);
       const now = this.require(txnId);
       if (attempt !== undefined && now.attempt !== attempt) {

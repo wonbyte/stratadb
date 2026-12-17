@@ -492,6 +492,7 @@ export async function runOrphanSweep(
       if (pages > 0 && Date.now() - startedAt >= ORPHAN_SWEEP_RUN_BUDGET_MS) {
         break;
       }
+      // semguard: -typescript/no-await-in-loop -- each page starts after the previous page's last object, and a run stops at its time budget
       const page = await sweepPage(
         bucket,
         cluster,

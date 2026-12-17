@@ -74,7 +74,6 @@ import {
   type ChangeRecord,
   type ColumnValue,
   type TableRow,
-  type TableSpec,
 } from "./changelog";
 import { DomainError } from "./errors";
 
@@ -94,6 +93,9 @@ export const BACKUP_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const PRUNE_MAX_DELETES = 5_000;
 /** Most keys in one R2 delete call. */
 const R2_DELETE_BATCH = 1_000;
+
+/** Most snapshot manifests listSnapshots reads at once. */
+const MANIFEST_READ_CONCURRENCY = 8;
 
 /** Width of a zero-padded LSN in an object key. */
 const LSN_KEY_DIGITS = 16;
@@ -214,6 +216,7 @@ export async function shipLog(
     if (first === undefined || last === undefined) {
       break;
     }
+    // semguard: -typescript/no-await-in-loop -- segments are shipped in LSN order: each is marked shipped before the next is read
     await bucket.put(
       `${logPrefix(shardName)}${pad(first.lsn)}-${pad(last.lsn)}.ndjson`,
       ndjson(batch),
@@ -337,13 +340,13 @@ export async function writeSnapshot(
   let written = 0;
   for (;;) {
     const current: SnapshotProgress = progress;
-    if (current.table >= LOGGED_TABLES.length) {
+    const spec = LOGGED_TABLES[current.table];
+    if (spec === undefined) {
       break;
     }
     if (written >= maxParts) {
       return null;
     }
-    const spec = LOGGED_TABLES[progress.table] as TableSpec;
     const page = dumpTablePage(
       sql,
       spec,
@@ -358,6 +361,7 @@ export async function writeSnapshot(
         table: spec.name,
         row,
       }));
+      // semguard: -typescript/no-await-in-loop -- snapshot parts are written in order, each recorded in the stored progress before the next is dumped
       await bucket.put(`${prefix}part-${pad(parts)}.ndjson`, ndjson(lines));
       parts += 1;
       rows += page.rows.length;
@@ -378,6 +382,7 @@ export async function writeSnapshot(
     if (remaining <= 0) {
       return null;
     }
+    // semguard: -typescript/no-await-in-loop -- the log is shipped one segment at a time, in LSN order, until it reaches the snapshot's end
     const shipped = await ship(bucket, shardName, sql, 1);
     remaining -= 1;
     if (shipped.records === 0) {
@@ -416,6 +421,7 @@ async function listSnapshotDirs(
   const dirs: { id: string; startLsn: number }[] = [];
   let cursor: string | undefined;
   do {
+    // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page
     const page: R2Objects = await bucket.list({
       prefix,
       delimiter: "/",
@@ -459,11 +465,19 @@ export async function listSnapshots(
   bucket: R2Bucket,
   shardName: string,
 ): Promise<SnapshotManifest[]> {
+  const dirs = await listSnapshotDirs(bucket, shardName);
   const manifests: SnapshotManifest[] = [];
-  for (const dir of await listSnapshotDirs(bucket, shardName)) {
-    const manifest = await readManifest(bucket, shardName, dir.id);
-    if (manifest !== null) {
-      manifests.push(manifest);
+  // Independent reads, a few at a time; kept in the order listed.
+  for (let i = 0; i < dirs.length; i += MANIFEST_READ_CONCURRENCY) {
+    const batch = dirs.slice(i, i + MANIFEST_READ_CONCURRENCY);
+    // semguard: -typescript/no-await-in-loop -- one bounded batch of manifest reads at a time, so a shard with many snapshots does not open them all at once
+    const read = await Promise.all(
+      batch.map((dir) => readManifest(bucket, shardName, dir.id)),
+    );
+    for (const manifest of read) {
+      if (manifest !== null) {
+        manifests.push(manifest);
+      }
     }
   }
   return manifests.sort((a, b) => a.endLsn - b.endLsn);
@@ -479,10 +493,12 @@ async function chooseSnapshot(
   shardName: string,
   target: RestoreTarget,
 ): Promise<SnapshotManifest | null> {
-  for (const dir of await listSnapshotDirs(bucket, shardName)) {
+  const dirs = await listSnapshotDirs(bucket, shardName);
+  for (const dir of dirs) {
     if (target.lsn !== undefined && dir.startLsn > target.lsn) {
       continue; // Ends even later than it starts: cannot fit.
     }
+    // semguard: -typescript/no-await-in-loop -- manifests are read newest first, stopping at the first that fits the target
     const manifest = await readManifest(bucket, shardName, dir.id);
     if (
       manifest !== null &&
@@ -521,6 +537,7 @@ export async function pruneBackups(
   const dirs = await listSnapshotDirs(bucket, shardName);
   let base: SnapshotManifest | null = null;
   for (const dir of dirs) {
+    // semguard: -typescript/no-await-in-loop -- manifests are read newest first, stopping at the first old enough to be the base
     const manifest = await readManifest(bucket, shardName, dir.id);
     if (manifest !== null && manifest.endAt <= cutoff) {
       base = manifest;
@@ -553,6 +570,7 @@ export async function pruneBackups(
     manifests.push(manifestKey);
     let cursor: string | undefined;
     do {
+      // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page, and listing stops at PRUNE_MAX_DELETES
       const page: R2Objects = await bucket.list({
         prefix,
         ...(cursor === undefined ? {} : { cursor }),
@@ -581,6 +599,7 @@ export async function pruneBackups(
   let cursor: string | undefined;
   let done = false;
   while (totalDoomed() < PRUNE_MAX_DELETES) {
+    // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page, and the scan stops at the first segment past the base
     const page: R2Objects = await bucket.list({
       prefix,
       ...(cursor === undefined ? {} : { cursor }),
@@ -604,9 +623,11 @@ export async function pruneBackups(
   }
 
   for (let index = 0; index < manifests.length; index += R2_DELETE_BATCH) {
+    // semguard: -typescript/no-await-in-loop -- every manifest is deleted before any part, so no snapshot is listed complete while its parts go
     await bucket.delete(manifests.slice(index, index + R2_DELETE_BATCH));
   }
   for (let index = 0; index < partsAndLogs.length; index += R2_DELETE_BATCH) {
+    // semguard: -typescript/no-await-in-loop -- parts and segments are deleted only after every manifest, one R2 batch at a time
     await bucket.delete(partsAndLogs.slice(index, index + R2_DELETE_BATCH));
   }
   return {
@@ -641,6 +662,7 @@ async function* segmentsFrom(
   const from = afterLsn - LOG_SEGMENT_ROWS;
   let cursor: string | undefined;
   do {
+    // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page
     const page: R2Objects = await bucket.list({
       prefix,
       ...(from > 0 ? { startAfter: `${prefix}${pad(from)}` } : {}),
@@ -719,6 +741,7 @@ export async function findLogMarks(
       continue;
     }
     const records = parseNdjson<ChangeRecord>(
+      // semguard: -typescript/no-await-in-loop -- segments are read in LSN order, stopping at a gap, past untilAt or at MAX_MARK_RECORDS
       await readObject(bucket, segment.key),
     );
     for (const record of records) {
@@ -812,6 +835,7 @@ export async function restoreFromBackup(
     const prefix = `${snapshotPrefix(sourceShard)}${snapshot.id ?? pad(snapshot.startLsn)}/`;
     for (let part = 0; part < snapshot.parts; part++) {
       const rows = parseNdjson<TableRow>(
+        // semguard: -typescript/no-await-in-loop -- snapshot parts are read and applied one at a time, so one part at a time is in memory
         await readObject(bucket, `${prefix}part-${pad(part)}.ndjson`),
       );
       transaction(() => rows.forEach((row) => applyRow(sql, row)));
@@ -844,6 +868,7 @@ export async function restoreFromBackup(
       continue;
     }
     const records = parseNdjson<ChangeRecord>(
+      // semguard: -typescript/no-await-in-loop -- segments are replayed in LSN order, stopping at the target
       await readObject(bucket, segment.key),
     );
     transaction(() => {

@@ -327,6 +327,7 @@ export async function readBodyBytes(
   let total = 0;
   const reader = request.body.getReader();
   for (;;) {
+    // semguard: -typescript/no-await-in-loop -- streams one body chunk at a time, counting the size as it goes
     const { done, value } = await reader.read();
     if (done) {
       break;
@@ -334,6 +335,7 @@ export async function readBodyBytes(
     const start = total;
     total += value.byteLength;
     if (total > maxBytes) {
+      // semguard: -typescript/no-await-in-loop -- the stream is cancelled once, right before the loop throws
       await reader.cancel();
       throw tooLarge(maxBytes);
     }

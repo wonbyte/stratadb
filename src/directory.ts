@@ -825,6 +825,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         break;
       }
       try {
+        // semguard: -typescript/no-await-in-loop -- slot-move steps run in order: each reads the state the previous one stored
         if ((await this.stepMoves()) === "idle") {
           this.alarmFailures = 0;
           return;
@@ -970,9 +971,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     };
   }
 
-  // ---------------------------------------------------------------------
   // Bootstrap
-  // ---------------------------------------------------------------------
 
   private async assignInitialSlots(): Promise<void> {
     const map = this.readMap();
@@ -995,9 +994,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  // ---------------------------------------------------------------------
   // Planning
-  // ---------------------------------------------------------------------
 
   /** Synchronous: reads the map and writes the plan with no await between. */
   private planMoves(shardCount: number): RebalancePlan {
@@ -1063,9 +1060,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     return { version: map.version, plannedMoves: moves.length };
   }
 
-  // ---------------------------------------------------------------------
   // The move state machine
-  // ---------------------------------------------------------------------
 
   private async advance(move: Move): Promise<void> {
     switch (move.state) {
@@ -1298,9 +1293,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     return move.commitVersion;
   }
 
-  // ---------------------------------------------------------------------
   // Promotion of a restored copy (see promotion.ts for the shard side)
-  // ---------------------------------------------------------------------
 
   /**
    * Puts the restored copy `copy` into service in place of the shard it
@@ -1440,6 +1433,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
             step !== null && step.id === promotion.id;
             step = this.readPromotion()
           ) {
+            // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
             terminal = await this.advancePromotion(step);
           }
           if (terminal !== "in_progress") {
@@ -1716,6 +1710,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
         // names the promotion: a source that saw it abandoned refuses it.
         const sequences: Record<number, number> = {};
         for (const source of promotion.sources) {
+          // semguard: -typescript/no-await-in-loop -- promotion fencing: sources are fenced one at a time, and a step that stops part way is repeated
           const fenced = await withRetry(
             async (): Promise<Result<Record<number, number>>> =>
               await this.shard(source.shard).fenceForPromotion(
@@ -1760,6 +1755,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           return await this.abandonPromotion(promotion);
         }
         for (const copy of promotion.copies) {
+          // semguard: -typescript/no-await-in-loop -- promotion activation: copies take over one at a time, checking the row is still current after each
           const promoted = await withRetry(
             async (): Promise<Result<void>> =>
               await this.shard(copy.shard).promoteCopy({
@@ -1781,10 +1777,12 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           if (
             !promoted.ok &&
             promoted.error.code === "promotion_refused" &&
+            // semguard: -typescript/no-await-in-loop -- a refused takeover checks the copies before the next copy is asked
             (await this.checkCopies(promotion)) === "abandon" &&
             this.isCurrent(promotion, "activating")
           ) {
             // No copy has taken over: abandon it.
+            // semguard: -typescript/no-await-in-loop -- abandoning ends the loop: no further copy is asked to take over
             return await this.abandonPromotion(promotion);
           }
           unwrap(promoted);
@@ -1852,6 +1850,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
           offset += PURGE_CONCURRENCY
         ) {
           const batch = pending.slice(offset, offset + PURGE_CONCURRENCY);
+          // semguard: -typescript/no-await-in-loop -- purges at most PURGE_CONCURRENCY slots at once; the next batch waits for this one
           const results = await Promise.allSettled(
             batch.map(({ shard, slot }) =>
               this.callShard(shard, (stub) =>
@@ -1906,6 +1905,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     let tookOver = false;
     let unfit: string | null = null;
     for (const copy of promotion.copies) {
+      // semguard: -typescript/no-await-in-loop -- copies are checked one at a time, with the promotion row checked current after each
       const [backup, done] = await this.promotionStep(
         promotion,
         "hasPromotion",
@@ -1963,6 +1963,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     const round = this.abandonRound(promotion.id);
     let tookOver = false;
     for (const copy of promotion.copies) {
+      // semguard: -typescript/no-await-in-loop -- abandoning: copies are told one at a time, with the row checked current after each
       const took = await this.promotionStep(promotion, "endPromotion", () =>
         withRetry(() =>
           this.shard(copy.shard).endPromotion(promotion.id, round),
@@ -1980,6 +1981,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
       // row still says abandoning, so promotionOf refuses until then). A
       // run stopped part way repeats all of this.
       for (const copy of promotion.copies) {
+        // semguard: -typescript/no-await-in-loop -- reopening: copies are told one at a time, after every end and before any takeover
         await this.promotionStep(promotion, "reopenPromotion", () =>
           withRetry(() =>
             this.shard(copy.shard).reopenPromotion(promotion.id, round),
@@ -2002,6 +2004,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     }
     const copies = promotion.copies.map((part) => part.shard);
     for (const source of promotion.sources) {
+      // semguard: -typescript/no-await-in-loop -- abandoning: sources are unfenced one at a time, and the alarm repeats the step if one cannot be reached
       await this.callShard(source.shard, (shard) =>
         shard.unfenceAfterPromotion(
           source.slots,
@@ -2111,9 +2114,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     };
   }
 
-  // ---------------------------------------------------------------------
   // KV publishing
-  // ---------------------------------------------------------------------
 
   /**
    * Publishes during a rebalance, as a courtesy that shortens the time
@@ -2155,9 +2156,7 @@ export class Directory extends DurableObject<Cloudflare.Env> {
     return true;
   }
 
-  // ---------------------------------------------------------------------
   // Storage and RPC helpers
-  // ---------------------------------------------------------------------
 
   private readMapRow(): MapRow {
     return this.sql

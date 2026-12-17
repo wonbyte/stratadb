@@ -2,7 +2,7 @@
  * The TypeScript client (client/src), against the real Worker.
  */
 import { env, exports } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LIMITS,
   type KvChange,
@@ -11,7 +11,8 @@ import {
   StrataError,
 } from "../client/src/index";
 import { resetCluster } from "./cluster";
-import { callJson, unique, uniqueOnShard } from "./helpers";
+import { callJson, present, unique, uniqueOnShard } from "./helpers";
+import { compareKeys } from "../src/kv";
 import { slotOf } from "../src/partition";
 import { encodeChangeCursor } from "../src/routes-kv";
 
@@ -34,6 +35,22 @@ function client(
 beforeEach(async () => {
   await resetCluster();
 });
+
+/** `error`, which the test expects to be an Error. */
+function asError(error: unknown): Error {
+  if (!(error instanceof Error)) {
+    throw new Error(`expected an Error, got ${String(error)}`);
+  }
+  return error;
+}
+
+/** `error`, which the test expects to be a StrataError. */
+function asStrataError(error: unknown): StrataError {
+  if (!(error instanceof StrataError)) {
+    throw new Error(`expected a StrataError, got ${String(error)}`);
+  }
+  return error;
+}
 
 describe("client: key-value", () => {
   it("writes, reads, updates conditionally and deletes", async () => {
@@ -129,7 +146,10 @@ describe("client: key-value", () => {
     }
     expect(all).toEqual(keys);
 
-    const batch = await db.kv.getMany([keys[0] as string, "client-missing"]);
+    const batch = await db.kv.getMany([
+      present(keys[0], "key 0"),
+      "client-missing",
+    ]);
     expect(batch.items).toEqual([
       expect.objectContaining({ key: keys[0], value: `value ${keys[0]}` }),
       { key: "client-missing", value: null, version: null },
@@ -146,7 +166,7 @@ describe("client: change feed", () => {
     const start = await watch.next();
     expect(start.done).toBe(false);
     expect(start.value?.changes).toEqual([]);
-    const cursor = start.value?.cursor as string;
+    const cursor = present(start.value?.cursor, "a cursor");
 
     await db.kv.put(`${prefix}a`, "1");
     const first = await watch.next();
@@ -253,6 +273,9 @@ describe("client: change feed", () => {
       });
       await watch.next();
       const waiting = watch.next().catch((thrown: unknown) => thrown);
+      // What is checked is that nothing is asked for half a second: there
+      // is no event to wait on, and the client takes no clock or sleep.
+      // semguard: -typescript/no-sleep-in-tests -- the test asserts the absence of a request over a real interval; the client's pause is a real timer it cannot be handed
       await new Promise((resolve) => setTimeout(resolve, 500));
       stop.abort(new Error("stopped"));
       expect(await waiting).toMatchObject({ message: "stopped" });
@@ -292,7 +315,7 @@ describe("client: more", () => {
     const db = client();
     const tag = `{${unique("client-many")}}`;
     const keys = Array.from({ length: 150 }, (_, i) => `${tag}:${i}`);
-    await db.kv.put(keys[149] as string, "last");
+    await db.kv.put(present(keys[149], "key 149"), "last");
     const batch = await db.kv.getMany(keys);
     expect(batch.items).toHaveLength(150);
     expect(batch.items[149]).toMatchObject({ value: "last" });
@@ -325,7 +348,7 @@ describe("client: more", () => {
     const error = await db.kv.put("k", "v").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(StrataError);
     expect(error).toMatchObject({ status: 0, code: "network" });
-    expect((error as StrataError).outcomeUnknown).toBe(true);
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
     const readOnly = new StrataError(503, "read_only", "r", null, 1);
     expect(readOnly.outcomeUnknown).toBe(false);
   });
@@ -375,7 +398,7 @@ describe("client: more", () => {
     const error = await db.kv.put("k", "v").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(StrataError);
     expect(error).toMatchObject({ status: 502, code: "http_error" });
-    expect((error as StrataError).outcomeUnknown).toBe(true);
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
   });
 
   it("reports a success that is not JSON as a StrataError, not a SyntaxError", async () => {
@@ -391,7 +414,7 @@ describe("client: more", () => {
     const error = await db.kv.put("k", "v").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(StrataError);
     expect(error).toMatchObject({ status: 200, code: "bad_response" });
-    expect((error as StrataError).outcomeUnknown).toBe(true);
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
   });
 
   it("keeps the outcome unknown when a retry of a lost write is refused", async () => {
@@ -425,7 +448,7 @@ describe("client: more", () => {
         code,
         earlierOutcomeUnknown: true,
       });
-      expect((error as StrataError).outcomeUnknown, code).toBe(true);
+      expect(asStrataError(error).outcomeUnknown, code).toBe(true);
       expect(calls).toBe(2);
     }
   });
@@ -459,7 +482,7 @@ describe("client: more", () => {
         .catch((e: unknown) => e);
       expect(error).toBeInstanceOf(StrataError);
       expect(error).toMatchObject({ status: 0, code: "invalid_request" });
-      expect((error as StrataError).outcomeUnknown).toBe(false);
+      expect(asStrataError(error).outcomeUnknown).toBe(false);
     }
     expect(calls).toBe(0);
   });
@@ -467,29 +490,21 @@ describe("client: more", () => {
   it("leaves no abort listener behind on a long-lived signal", async () => {
     const controller = new AbortController();
     const signal = controller.signal;
-    let listening = 0;
-    let added = 0;
-    const add = signal.addEventListener.bind(signal);
-    const remove = signal.removeEventListener.bind(signal);
-    signal.addEventListener = ((...args: Parameters<typeof add>) => {
-      listening += 1;
-      added += 1;
-      add(...args);
-    }) as typeof signal.addEventListener;
-    signal.removeEventListener = ((...args: Parameters<typeof remove>) => {
-      listening -= 1;
-      remove(...args);
-    }) as typeof signal.removeEventListener;
+    const add = vi.spyOn(signal, "addEventListener");
+    const remove = vi.spyOn(signal, "removeEventListener");
+    const listening = (): number =>
+      add.mock.calls.length - remove.mock.calls.length;
     const db = client({
       fetch: () => Promise.resolve(new Response("x", { status: 200 })),
     });
     for (let call = 0; call < 50; call++) {
       await db.kv.get("k", { signal });
     }
-    expect(listening).toBe(0);
+    expect(listening()).toBe(0);
     // Where AbortSignal.any is missing, the listener is removed after
     // each attempt instead.
-    added = 0;
+    add.mockClear();
+    remove.mockClear();
     const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
     Object.defineProperty(AbortSignal, "any", {
       value: undefined,
@@ -504,18 +519,35 @@ describe("client: more", () => {
         Object.defineProperty(AbortSignal, "any", any);
       }
     }
-    expect(added).toBe(50);
-    expect(listening).toBe(0);
+    expect(add).toHaveBeenCalledTimes(50);
+    expect(listening()).toBe(0);
   });
 
   it("keeps at most four batch reads in flight", async () => {
     let inFlight = 0;
     let most = 0;
+    // The first four reads are held until the fourth arrives, so all
+    // four are in flight at once; a fifth sent while they are held would
+    // make `most` 5. (With fewer than four allowed it would never arrive,
+    // and the test would time out.)
+    let release = (): void => undefined;
+    const fourInFlight = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = 0;
     const db = client({
       fetch: async (request) => {
         inFlight += 1;
         most = Math.max(most, inFlight);
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (new URL(request.url).pathname === "/batch/get") {
+          started += 1;
+          if (started === 4) {
+            release();
+          }
+          if (started <= 4) {
+            await fourInFlight;
+          }
+        }
         const response = await worker(request);
         inFlight -= 1;
         return response;
@@ -523,7 +555,7 @@ describe("client: more", () => {
     });
     const tag = `{${unique("client-concurrency")}}`;
     const keys = Array.from({ length: 1_000 }, (_, i) => `${tag}:${i}`);
-    await db.kv.put(keys[999] as string, "last");
+    await db.kv.put(present(keys[999], "key 999"), "last");
     const batch = await db.kv.getMany(keys);
     expect(batch.items).toHaveLength(1_000);
     expect(batch.items[999]).toMatchObject({ value: "last" });
@@ -556,7 +588,7 @@ describe("client: more", () => {
       { length: 180 },
       (_, i) => `${tags[i % 3]}:${Math.floor(i / 3)}`,
     );
-    await db.kv.put(keys[100] as string, "there");
+    await db.kv.put(present(keys[100], "key 100"), "there");
     const batch = await db.kv.getMany(keys);
     expect(batch.items.map((item) => item.key)).toEqual(keys);
     expect(batch.items[100]).toMatchObject({ value: "there" });
@@ -589,7 +621,7 @@ describe("client: more", () => {
     const keys = Array.from({ length: 100 }, (_, i) =>
       `${tag}:${i}:`.padEnd(400, "\u0001"),
     );
-    await db.kv.put(keys[99] as string, "last");
+    await db.kv.put(present(keys[99], "key 99"), "last");
     const batch = await db.kv.getMany(keys);
     expect(batch.items).toHaveLength(100);
     expect(batch.items[99]).toMatchObject({ value: "last" });
@@ -611,11 +643,10 @@ describe("client: more", () => {
             { status: 403 },
           );
         }
-        return new Promise<Response>((resolve, reject) => {
-          const timer = setTimeout(() => resolve(worker(request)), 50);
+        // Answered only when aborted: the failure must abort the others.
+        return new Promise<Response>((_resolve, reject) => {
           request.signal.addEventListener("abort", () => {
             aborted += 1;
-            clearTimeout(timer);
             reject(request.signal.reason);
           });
         });
@@ -715,7 +746,9 @@ describe("client: transactions", () => {
         { key: b, value: "1" },
       ],
     });
-    expect(Object.keys(committed.versions).sort()).toEqual([a, b].sort());
+    expect(Object.keys(committed.versions).sort(compareKeys)).toEqual(
+      [a, b].sort(compareKeys),
+    );
 
     // A counter under one tag, with a competing write the first time round.
     const counter = `{${unique("tc")}}:count`;
@@ -877,7 +910,7 @@ describe("client: retries", () => {
     const error = await db.kv.get("k").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(StrataError);
     expect(error).toMatchObject({ status: 401, code: "unauthorized" });
-    expect((error as StrataError).requestId).toBeTruthy();
+    expect(asStrataError(error).requestId).toBeTruthy();
     expect(calls).toBe(1);
   });
 
@@ -910,7 +943,7 @@ describe("client: retries", () => {
         const error = await call().catch((e: unknown) => e);
         expect(error, String(status)).toBeInstanceOf(StrataError);
         expect(error).toMatchObject({ status, code: "network" });
-        expect((error as StrataError).outcomeUnknown).toBe(true);
+        expect(asStrataError(error).outcomeUnknown).toBe(true);
       }
     }
 
@@ -968,7 +1001,7 @@ describe("client: retries", () => {
         const error = await call().catch((e: unknown) => e);
         expect(error, String(status)).toBeInstanceOf(StrataError);
         expect(error).toMatchObject({ status, code: "timeout" });
-        expect((error as StrataError).outcomeUnknown).toBe(true);
+        expect(asStrataError(error).outcomeUnknown).toBe(true);
         expect(calls).toBe(2);
       }
     }
@@ -1007,7 +1040,7 @@ describe("client: retries", () => {
       const error = await call().catch((e: unknown) => e);
       expect(error).toBeInstanceOf(StrataError);
       expect(error).toMatchObject({ status: 0, code: "invalid_request" });
-      expect((error as StrataError).outcomeUnknown).toBe(false);
+      expect(asStrataError(error).outcomeUnknown).toBe(false);
     }
     expect(calls).toBe(0);
     // A whole pair is fine.
@@ -1072,7 +1105,7 @@ describe("client: what it refuses", () => {
     ]) {
       const error = thrown(() => new Strata(options));
       expect(error, JSON.stringify(options)).toBeInstanceOf(TypeError);
-      expect(String((error as Error).message)).not.toContain(secret);
+      expect(asError(error).message).not.toContain(secret);
     }
   });
 
@@ -1128,9 +1161,9 @@ describe("client: what it refuses", () => {
       const db = client({ retries: 0, fetch });
       const error = await db.kv.get("k").catch((e: unknown) => e);
       expect(error).toMatchObject({ code: "network" });
-      expect(String((error as Error).message)).toContain("TypeError");
-      expect(String((error as Error).message)).not.toContain(secret);
-      expect(String((error as Error).stack)).not.toContain(secret);
+      expect(asError(error).message).toContain("TypeError");
+      expect(asError(error).message).not.toContain(secret);
+      expect(String(asError(error).stack)).not.toContain(secret);
     }
   });
 
@@ -1140,8 +1173,8 @@ describe("client: what it refuses", () => {
       .put("k", "v", { idempotencyKey: `${secret}\n` })
       .catch((e: unknown) => e);
     expect(error).toMatchObject({ status: 0, code: "invalid_request" });
-    expect(String((error as Error).message)).toContain("idempotency-key");
-    expect(String((error as Error).message)).not.toContain(secret);
+    expect(asError(error).message).toContain("idempotency-key");
+    expect(asError(error).message).not.toContain(secret);
   });
 
   it("follows no redirect and does not retry one", async () => {
@@ -1162,7 +1195,7 @@ describe("client: what it refuses", () => {
     const error = await db.kv.put("k", "v").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(StrataError);
     expect(error).toMatchObject({ status: 307, code: "bad_response" });
-    expect((error as StrataError).outcomeUnknown).toBe(true);
+    expect(asStrataError(error).outcomeUnknown).toBe(true);
     expect(calls).toBe(1);
     expect(modes).toEqual(["manual"]);
     // A 304 is no redirect.
@@ -1196,7 +1229,7 @@ describe("client: what it refuses", () => {
     const error = await db.kv.getBytes("k").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(StrataError);
     expect(error).toMatchObject({ status: 200, code: "bad_response" });
-    expect(String((error as Error).message)).toContain("larger than");
+    expect(asError(error).message).toContain("larger than");
     expect(calls).toBe(1);
   });
 
@@ -1220,7 +1253,7 @@ describe("client: what it refuses", () => {
     });
     const error = await db.kv.getBytes("k").catch((e: unknown) => e);
     expect(error).toMatchObject({ code: "bad_response" });
-    expect(String((error as Error).message)).toContain("larger than");
+    expect(asError(error).message).toContain("larger than");
     expect(pulled).toBeLessThanOrEqual(1);
   });
 });

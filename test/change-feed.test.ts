@@ -19,6 +19,7 @@ import {
   finishRebalance,
   planRebalance,
   resetCluster,
+  shardStub,
   status,
 } from "./cluster";
 import {
@@ -27,9 +28,11 @@ import {
   call,
   callJson,
   freshShard,
+  initialOwner,
   moveSlot,
   unassignedShard,
   unique,
+  waitingForWrite,
   type ErrorBody,
 } from "./helpers";
 import { INITIAL_SHARD_COUNT, ownerOfSlot } from "../src/shard-map";
@@ -280,7 +283,7 @@ describe("GET /kv-changes", () => {
     const waiting = feed(prefix, head.cursor, "&wait=20");
     // A commit of another prefix of the same slot (or none) does not end
     // it; this one does.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitingForWrite(shardStub(initialOwner(prefix)));
     await put(`${prefix}k`, "woke");
     const page = await waiting;
     expect(page.changes.map((change) => change.value)).toEqual(["woke"]);
@@ -464,7 +467,7 @@ describe("Shard.kvChanges", () => {
       limit: 10,
       waitMs: 20_000,
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitingForWrite(shard);
     unwrap(
       await shard.putValue(`${prefix}k`, "now", { kind: "any" }, autoKey()),
     );
@@ -507,7 +510,7 @@ describe("Shard.kvChanges", () => {
         (result) => ({ settled: "answered" as const, result }),
         () => ({ settled: "failed" as const }),
       );
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitingForWrite(stub());
     // Resets the object as an eviction or a deploy does, its in-memory
     // waiters with it (evictDurableObject would wait for the call).
     await runInDurableObject(stub(), (_instance, state) => {

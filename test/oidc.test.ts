@@ -18,6 +18,8 @@ import {
   call,
   callAnonymous,
   callJson,
+  clockPast,
+  envWith,
   unique,
   type ErrorBody,
 } from "./helpers";
@@ -34,15 +36,18 @@ interface SigningKey {
 }
 
 async function signingKey(kid: string): Promise<SigningKey> {
-  const pair = (await crypto.subtle.generateKey(
+  const pair = await crypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },
     true,
     ["sign", "verify"],
-  )) as CryptoKeyPair;
-  const exported = (await crypto.subtle.exportKey(
-    "jwk",
-    pair.publicKey,
-  )) as JsonWebKey;
+  );
+  if (!("privateKey" in pair)) {
+    throw new Error("ECDSA generated no key pair");
+  }
+  const exported = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  if (exported instanceof ArrayBuffer) {
+    throw new Error("a JWK export gave bytes");
+  }
   return {
     kid,
     privateKey: pair.privateKey,
@@ -126,6 +131,8 @@ describe("Workers OIDC tokens", () => {
   let client: string;
   let scopedClient: string;
   let goneClient: string;
+  /** A time at or after goneClient's creation. */
+  let goneCreatedBy: number;
 
   beforeAll(async () => {
     pinned = await signingKey("key-1");
@@ -141,6 +148,7 @@ describe("Workers OIDC tokens", () => {
       const created = await callJson("POST", "/admin/clients", { name, scope });
       expect(await status(created)).toBe(201);
     }
+    goneCreatedBy = Date.now();
     const put = await callJson("PUT", "/admin/oidc", {
       issuer: ISSUER,
       audience: AUDIENCE,
@@ -249,8 +257,9 @@ describe("Workers OIDC tokens", () => {
   });
 
   it("does not let a client created again under the name take a binding", async () => {
-    // The name is free again; whoever creates it now is another client.
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    // The name is free again; whoever creates it now is another client,
+    // one created at a later time.
+    await clockPast(goneCreatedBy);
     const again = await callJson("POST", "/admin/clients", {
       name: goneClient,
     });
@@ -451,14 +460,19 @@ describe("OIDC warnings", () => {
 
 describe("OIDC settings cache", () => {
   it("does not keep settings read before a change", async () => {
-    const before = { issuer: "before" } as unknown as OidcSettings;
-    const after = { issuer: "after", subjects: [] } as unknown as OidcSettings;
-    let stored: OidcSettings | null = before;
+    const before: OidcSettings = {
+      issuer: "before",
+      audience: AUDIENCE,
+      keys: [],
+      subjects: [],
+    };
+    const after: OidcSettings = { ...before, issuer: "after" };
+    let stored: unknown = before;
     let release: (() => void) | undefined;
     let reads = 0;
     // A CONFIG namespace whose first read answers only when released, with
     // what was stored when it started.
-    const fake = {
+    const fake = envWith({
       CONFIG: {
         get: async () => {
           reads += 1;
@@ -471,13 +485,13 @@ describe("OIDC settings cache", () => {
           return seen;
         },
         put: async (_key: string, value: string) => {
-          stored = JSON.parse(value) as OidcSettings;
+          stored = JSON.parse(value);
         },
         delete: async () => {
           stored = null;
         },
       },
-    } as unknown as Cloudflare.Env;
+    });
     try {
       await deleteOidcSettings(fake);
       stored = before;

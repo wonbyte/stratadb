@@ -20,10 +20,9 @@ import * as entrypoint from "./src/index" with { type: "cf-worker" };
 //
 // What this file cannot hold: the Durable Objects' code update strategy is
 // a deploy option, not configuration. stratadb deploys with Cloudflare's
-// default, `deferred` with a max_delay of 300 seconds: after a deploy, an
-// object that is busy keeps running the old code for up to five minutes
-// before it restarts on the new code. The old and the new code already run
-// side by side for that long, which is why every schema and RPC change is
+// default, `deferred` with a max_delay of 300 seconds: a deploy reaches a
+// busy object within five minutes, when it restarts. Two versions of the
+// code run side by side for that long, which is why every schema and RPC change is
 // expand-then-contract (AGENTS.md); in exchange a Coordinator usually
 // finishes the two-phase commit it is in the middle of instead of leaving
 // it to its recovery alarm. docs/runbook.md, "Deploying", gives the flags,

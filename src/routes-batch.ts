@@ -78,7 +78,11 @@ async function readGroup(
       if (views === NOT_COLOCATED) {
         throw new Error("the keys of one slot share a shard");
       }
-      return views[0] as KvSnapshot;
+      const [view] = views;
+      if (view === undefined) {
+        throw new Error("a shard answered no view for a slot it was asked for");
+      }
+      return view;
     }),
   );
 }

@@ -12,6 +12,11 @@
 
 import { DomainError } from "./errors";
 
+/** Whether a parsed JSON value is an object, not null or an array. */
+export function isObject(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw);
+}
+
 /** Longest allowed key-value key, in UTF-8 bytes. */
 export const MAX_KEY_BYTES = 512;
 

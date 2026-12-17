@@ -812,9 +812,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  // ---------------------------------------------------------------------
   // The protocol
-  // ---------------------------------------------------------------------
 
   /**
    * Advances until the transaction is over; arms the retention alarm.
@@ -833,6 +831,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       if (attempt !== undefined && current.attempt !== attempt) {
         return current;
       }
+      // semguard: -typescript/no-await-in-loop -- two-phase commit steps run in order: each advance reads the state the previous one stored
       const state = await this.advance(transferId, phases);
       const now = this.require(transferId);
       if (attempt !== undefined && now.attempt !== attempt) {
@@ -1063,9 +1062,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  // ---------------------------------------------------------------------
   // Recovery bookkeeping
-  // ---------------------------------------------------------------------
 
   /**
    * Counts a failed recovery run. A transaction that is still only
@@ -1105,9 +1102,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     return record.recoveryAttempts;
   }
 
-  // ---------------------------------------------------------------------
   // Storage
-  // ---------------------------------------------------------------------
 
   /**
    * Creates the schema if it is missing, and brings an object of the

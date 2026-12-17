@@ -86,9 +86,7 @@ export function coordinatorStub(
   return scoped(env, env.COORDINATOR).getByName(name);
 }
 
-// ---------------------------------------------------------------------
 // The recorded jurisdiction
-// ---------------------------------------------------------------------
 
 /** The CONFIG key holding the jurisdiction the deployment runs in. */
 export const RESIDENCY_KV_KEY = "residency";
@@ -128,7 +126,7 @@ function parseRecord(text: string): Jurisdiction | "none" | "unreadable" {
   if (typeof value !== "object" || value === null) {
     return "unreadable";
   }
-  const jurisdiction = (value as { jurisdiction?: unknown }).jurisdiction;
+  const jurisdiction = "jurisdiction" in value ? value.jurisdiction : undefined;
   if (jurisdiction === "none") {
     return "none";
   }
@@ -314,9 +312,7 @@ export async function requireResidency(env: Cloudflare.Env): Promise<void> {
   verdict = { configured: key, ok: true };
 }
 
-// ---------------------------------------------------------------------
 // Inside the objects
-// ---------------------------------------------------------------------
 
 /**
  * How long an object outside the configured jurisdiction waits before its

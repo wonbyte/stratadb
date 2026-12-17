@@ -658,9 +658,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     runMigrations(ctx.storage, SHARD_MIGRATIONS);
   }
 
-  // ---------------------------------------------------------------------
   // Key-value
-  // ---------------------------------------------------------------------
 
   /**
    * Reads one key, now or at a snapshot of its slot. An absent key is
@@ -919,6 +917,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         return page;
       }
       from = page.value.cursor;
+      // semguard: -typescript/no-await-in-loop -- a long poll: waits for the next write before reading the changes again
       await this.nextWrite(deadline);
     }
   }
@@ -946,9 +945,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return result;
   }
 
-  // ---------------------------------------------------------------------
   // Ledger
-  // ---------------------------------------------------------------------
 
   /** Creates a ledger account. Idempotent; see {@link createAccount}. */
   createAccount(
@@ -1010,10 +1007,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return result;
   }
 
-  // ---------------------------------------------------------------------
   // Two-phase commit participant. Called by the Coordinator of a
   // cross-shard transfer; see holds.ts for the protocol.
-  // ---------------------------------------------------------------------
 
   /**
    * Phase one: reserve one leg of a transfer. The hold is durable before
@@ -1158,9 +1153,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
     try {
       for (const hold of dueHolds(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
+        // semguard: -typescript/no-await-in-loop -- in-doubt holds are resolved one at a time, each asking its coordinator; a failure stops the batch until the next alarm
         await this.resolveHold(hold);
       }
       for (const part of dueParts(this.sql, Date.now(), IN_DOUBT_BATCH_SIZE)) {
+        // semguard: -typescript/no-await-in-loop -- in-doubt parts are resolved one at a time, each asking its coordinator; a failure stops the batch until the next alarm
         await this.resolvePart(part);
       }
     } catch (error) {
@@ -1230,9 +1227,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     await this.scheduleAlarm();
   }
 
-  // ---------------------------------------------------------------------
   // Backup and restore. See changelog.ts and backup.ts.
-  // ---------------------------------------------------------------------
 
   /** Reports how far logging, shipping and snapshots have got. */
   backupStatus(): BackupStatus {
@@ -1261,6 +1256,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   private async withShippingLock<T>(run: () => Promise<T>): Promise<T> {
     while (this.shipping) {
+      // semguard: -typescript/no-await-in-loop -- waits its turn for the shipping lock, again after each wake-up
       await new Promise<void>((resolve) => {
         this.shippingWaiters.push(resolve);
       });
@@ -1283,6 +1279,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         readBackupState(this.sql).shippedLsn < targetLsn &&
         unshippedCount(this.sql) > 0
       ) {
+        // semguard: -typescript/no-await-in-loop -- the log is shipped one segment at a time, in LSN order, up to the target
         const shipped = await shipLog(bucket, this.shardName(), this.sql, 1);
         if (shipped.records === 0) {
           break;
@@ -1531,10 +1528,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return { ok: true, value: undefined };
   }
 
-  // ---------------------------------------------------------------------
   // Promotion of a restored copy. Driven by the Directory; see
   // promotion.ts. Every method is idempotent.
-  // ---------------------------------------------------------------------
 
   /**
    * Old shard: stop serving `slots`, keeping their rows, and report every
@@ -1934,11 +1929,9 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  // ---------------------------------------------------------------------
   // Restored copies in a cluster restore (cluster-restore.ts). Each method
   // works only on a finished restored copy, which stays inert: these
   // changes are not logged (promotion snapshots the copy whole).
-  // ---------------------------------------------------------------------
 
   /** Copy: keep only `slots`, as `owned`; drop every other slot's rows. */
   trimRestoredCopy(slots: readonly number[]): Result<void> {
@@ -2231,7 +2224,6 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     return listEntryLegs(this.sql, after);
   }
 
-  // ---------------------------------------------------------------------
   // Slot ownership and migration. Called only by the Directory, which
   // drives the transitions in the order documented in slots.ts. Every
   // method is idempotent so the Directory can retry after any failure.
@@ -2239,7 +2231,6 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   // the newest the slot accepted is refused, so one that arrives late,
   // after the calls of later steps, changes nothing. `fence` is left out
   // only by a Directory that predates fences (UNFENCED).
-  // ---------------------------------------------------------------------
 
   /** Bootstrap: take ownership of slots this shard has no record of. */
   assignSlots(slots: readonly number[], mapVersion: number): void {
@@ -2504,8 +2495,6 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   listSlots(): SlotRecord[] {
     return listSlots(this.sql);
   }
-
-  // ---------------------------------------------------------------------
 
   /**
    * Asks the coordinator of one hold for its decision and applies it.
@@ -2972,6 +2961,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     for (let batch = 0; batch < EXPORT_BATCHES_PER_ALARM; batch++) {
       let report: ExportBatchReport;
       try {
+        // semguard: -typescript/no-await-in-loop -- export batches go in order: each starts at the cursor the previous one stored
         report = await exportBatch(this.sql, sink, this.shardName(), (step) =>
           this.ctx.storage.transactionSync(step),
         );

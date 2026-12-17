@@ -39,6 +39,7 @@ import {
   call,
   callJson,
   freshShard,
+  present,
   unassignedShard,
   unique,
 } from "./helpers";
@@ -469,7 +470,7 @@ describe("rebuilding a shard from R2 alone", () => {
     });
     expect(objects.length).toBeGreaterThanOrEqual(3);
     // Lose a segment from the middle.
-    await env.BACKUPS.delete((objects[1] as R2Object).key);
+    await env.BACKUPS.delete(present(objects[1], "a second log segment").key);
 
     const result = await unassignedShard().restoreFrom(name, {});
     expect(result.ok === false && result.error.code).toBe("backup_incomplete");
@@ -1110,7 +1111,10 @@ describe("restore safety", () => {
     const { objects } = await env.BACKUPS.list({
       prefix: `shards/${name}/log/`,
     });
-    await env.BACKUPS.put((objects[1] as R2Object).key, "not json\n");
+    await env.BACKUPS.put(
+      present(objects[1], "a second log segment").key,
+      "not json\n",
+    );
     const result = await unassignedShard().restoreFrom(name, {});
     expect(result.ok === false && result.error.code).toBe("backup_incomplete");
   });

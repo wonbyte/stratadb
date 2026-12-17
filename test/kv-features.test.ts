@@ -30,6 +30,7 @@ import {
   callJson,
   freshShard,
   initialOwner,
+  present,
   unique,
   uniqueOnShard as uniqueOn,
   type ErrorBody,
@@ -589,7 +590,7 @@ describe("batch reads", () => {
     );
     expect(JSON.stringify({ keys }).length).toBeGreaterThan(64 * 1024);
     await (
-      await put(encodeURIComponent(keys[63] as string), "last")
+      await put(encodeURIComponent(present(keys[63], "the last key")), "last")
     ).body?.cancel();
     const response = await callJson("POST", "/transactions/read", {
       keys,

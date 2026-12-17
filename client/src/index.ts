@@ -591,6 +591,7 @@ export class Strata {
       request.signal?.throwIfAborted();
       let response: Answer;
       try {
+        // semguard: -typescript/no-await-in-loop -- each attempt is sent only after the previous one failed, with the same idempotency key
         response = await this.#attempt(
           prepared,
           request.signal,
@@ -610,6 +611,7 @@ export class Strata {
           throw fail(transportError(error));
         }
         unknown = true;
+        // semguard: -typescript/no-await-in-loop -- retries wait between attempts (backoff)
         await sleep(this.#backoff(attempt, null), request.signal);
         continue;
       }
@@ -626,6 +628,7 @@ export class Strata {
         throw fail(failure);
       }
       unknown ||= failure.outcomeUnknown;
+      // semguard: -typescript/no-await-in-loop -- retries wait between attempts (backoff, or the server's Retry-After)
       await sleep(this.#backoff(attempt, failure.retryAfter), request.signal);
     }
   }
@@ -942,6 +945,7 @@ export class KvApi {
       if (page.next === null) {
         return;
       }
+      // semguard: -typescript/no-await-in-loop -- each page's cursor and snapshot come from the previous page
       page = await this.list(prefix, {
         ...options,
         after: page.next,
@@ -1024,6 +1028,7 @@ export class KvApi {
       let page: ChangesPage;
       const waited = more || cursor === undefined ? 0 : wait;
       try {
+        // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page
         page = await this.#changes(
           prefix,
           cursor,
@@ -1043,6 +1048,7 @@ export class KvApi {
         if (!again) {
           throw error;
         }
+        // semguard: -typescript/no-await-in-loop -- a failed page is asked again only after a backoff
         await sleep(this.client.backoffMs(failures), options.signal);
         failures += 1;
         continue;
@@ -1056,6 +1062,7 @@ export class KvApi {
         yield { changes: page.changes, cursor };
       }
       if (pause) {
+        // semguard: -typescript/no-await-in-loop -- an empty page is followed by a pause before the next is asked for
         await sleep(
           Math.max(IDLE_PAUSE_MIN_MS, this.client.backoffMs(idle)),
           options.signal,
@@ -1106,6 +1113,7 @@ export class KvApi {
         while (failure === undefined && next < chunks.length) {
           const index = next++;
           results[index] = json<BatchResult>(
+            // semguard: -typescript/no-await-in-loop -- a worker sends one chunk at a time; the workers run concurrently, and their count bounds the requests in flight
             await this.client.send({
               method: "POST",
               path: "/batch/get",
@@ -1259,10 +1267,13 @@ export class TransactionsApi {
     const signal = options.signal;
     const call: CallOptions = signal === undefined ? {} : { signal };
     for (let attempt = 1; ; attempt++) {
+      // semguard: -typescript/no-await-in-loop -- each attempt reads afresh after the previous attempt's commit conflicted
       const view = await this.read(keys, call);
       const items = new Map(view.items.map((item) => [item.key, item]));
+      // semguard: -typescript/no-await-in-loop -- the writes are computed from this attempt's read
       const writes = await run(items);
       try {
+        // semguard: -typescript/no-await-in-loop -- the commit is tried again only if this attempt's conflicted
         return await this.commit(
           {
             reads: view.items.map((item) => ({
@@ -1279,6 +1290,7 @@ export class TransactionsApi {
           error.code === "transaction_conflict" &&
           attempt < attempts
         ) {
+          // semguard: -typescript/no-await-in-loop -- a conflicted commit is retried after a backoff
           await sleep(this.client.backoffMs(attempt - 1), signal);
           continue;
         }
@@ -1644,6 +1656,7 @@ async function readBody(
     let size = 0;
     for (;;) {
       signal.throwIfAborted();
+      // semguard: -typescript/no-await-in-loop -- streams one body chunk at a time, counting the size as it goes
       const { done, value } = await reader.read();
       if (done) {
         break;

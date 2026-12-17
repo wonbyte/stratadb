@@ -11,6 +11,7 @@
 
 import { DomainError } from "./errors";
 import { errorNameFields, log } from "./log";
+import { isObject } from "./validation";
 
 /** The settings an operator can change without a deploy. */
 export interface RuntimeConfig {
@@ -118,12 +119,12 @@ export function parseConfig(value: unknown): RuntimeConfig {
   if (value === null) {
     return DEFAULT_CONFIG;
   }
-  if (typeof value !== "object" || Array.isArray(value)) {
+  if (!isObject(value)) {
     log("warn", "stored configuration is invalid; using defaults", {});
     return DEFAULT_CONFIG;
   }
   try {
-    return validateConfig(value as Record<string, unknown>);
+    return validateConfig(value);
   } catch (error) {
     log(
       "warn",

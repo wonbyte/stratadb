@@ -85,14 +85,16 @@ export interface RestoreKeysReport {
   readonly next: string | null;
 }
 
-interface Request {
+/** Either keys or a prefix, never both. */
+type Request = {
   readonly from: string;
-  readonly keys: readonly string[] | null;
-  readonly prefix: string | null;
   readonly after: string | null;
   readonly limit: number;
   readonly dryRun: boolean;
-}
+} & (
+  | { readonly keys: readonly string[]; readonly prefix: null }
+  | { readonly keys: null; readonly prefix: string }
+);
 
 function parse(body: Record<string, unknown>): Request {
   const { from, keys, prefix, after, limit, dryRun } = body;
@@ -108,7 +110,7 @@ function parse(body: Record<string, unknown>): Request {
       !Array.isArray(keys) ||
       keys.length === 0 ||
       keys.length > MAX_RESTORE_KEYS ||
-      !keys.every((key) => typeof key === "string")
+      !keys.every((key): key is string => typeof key === "string")
     ) {
       throw new DomainError(
         "invalid_request",
@@ -147,13 +149,31 @@ function parse(body: Record<string, unknown>): Request {
   if (dryRun !== undefined && typeof dryRun !== "boolean") {
     throw new DomainError("invalid_request", "dryRun must be true or false");
   }
-  return {
-    from,
-    keys: keys === undefined ? null : [...new Set(keys as string[])],
-    prefix: prefix === undefined ? null : prefix,
+  const page = {
     after: after === undefined || after === null || after === "" ? null : after,
     limit: pageSize,
     dryRun: dryRun === true,
+  };
+  if (keys !== undefined) {
+    return {
+      from,
+      after: page.after,
+      limit: page.limit,
+      dryRun: page.dryRun,
+      keys: [...new Set(keys)],
+      prefix: null,
+    };
+  }
+  if (prefix === undefined) {
+    throw new DomainError("invalid_request", "give either keys or a prefix");
+  }
+  return {
+    from,
+    after: page.after,
+    limit: page.limit,
+    dryRun: page.dryRun,
+    keys: null,
+    prefix,
   };
 }
 
@@ -183,7 +203,7 @@ export async function restoreKeys(
       return { key, item, held: item !== null };
     });
   } else {
-    const prefix = request.prefix as string;
+    const prefix = request.prefix;
     const page = unwrap(
       await withRetry(
         async (): Promise<Result<KvScanPage>> =>
@@ -266,10 +286,10 @@ export async function restoreKeys(
       });
       continue;
     }
-    const live = item !== null && item.version !== null && isLive(item, now);
-    if (!live) {
+    if (item === null || item.version === null || !isLive(item, now)) {
       results.push({ key, action: "delete" });
       if (!request.dryRun) {
+        // semguard: -typescript/no-await-in-loop -- keys are restored one at a time, in order: an error stops before any later key is changed, and keys under one prefix often share an owner
         await deleteKey(ctx, key);
       }
       continue;
@@ -279,7 +299,8 @@ export async function restoreKeys(
       continue;
     }
     try {
-      await writeKey(ctx, key, item as KvItem, now);
+      // semguard: -typescript/no-await-in-loop -- keys are restored one at a time, in order: an error stops before any later key is changed, and keys under one prefix often share an owner
+      await writeKey(ctx, key, item, now);
       results.push({ key, action: "write" });
     } catch (error) {
       if (error instanceof DomainError && error.code === "internal") {
@@ -318,6 +339,7 @@ async function liveKeys(
   for (;;) {
     const from = cursor;
     const remaining = maxKeys - keys.length;
+    // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page
     const page = await callSharedOwner(ctx.env, [prefix], (shard) =>
       shard.scanKeys({
         prefix,

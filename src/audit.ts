@@ -119,11 +119,11 @@ export async function findUnpairedTransfers(
 ): Promise<{ unpaired: string[]; truncated: boolean }> {
   const totals = new Map<string, { sum: number; legs: number }>();
   let read = 0;
-  for (let shardIndex = 0; shardIndex < shardNames.length; shardIndex++) {
-    const name = shardNames[shardIndex]!;
+  for (const [shardIndex, name] of shardNames.entries()) {
     let after: EntryLegPage["next"] = null;
     do {
       const cursor = after;
+      // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page, and the scan stops at MAX_AUDIT_LEGS counted across shards in order
       const page: EntryLegPage = await withRetry(() =>
         shardStub(env, name).listEntryLegs(cursor),
       );
@@ -172,6 +172,7 @@ export async function auditCluster(
   deep: boolean,
 ): Promise<ClusterAudit> {
   for (let attempt = 1; ; attempt++) {
+    // semguard: -typescript/no-await-in-loop -- an audit is taken again only when the previous one found a problem while slots moved
     const audit = await auditOnce(env, deep);
     if (
       audit.consistent ||
@@ -181,6 +182,7 @@ export async function auditCluster(
     ) {
       return audit;
     }
+    // semguard: -typescript/no-await-in-loop -- the pause between audit attempts
     await new Promise((resolve) => setTimeout(resolve, AUDIT_RETRY_PAUSE_MS));
   }
 }
@@ -205,6 +207,7 @@ async function auditOnce(
   const owners = new Array<string[]>(SLOT_COUNT);
   const shards: ShardAudit[] = [];
   for (const name of shardNames) {
+    // semguard: -typescript/no-await-in-loop -- one shard's full-ledger audit at a time, so the scans do not load every shard at once
     const [ledger, records] = await Promise.all([
       withRetry(() => shardStub(env, name).auditLedger()),
       withRetry(() => shardStub(env, name).listSlots()),
