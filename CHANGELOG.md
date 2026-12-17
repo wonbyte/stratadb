@@ -22,8 +22,12 @@ changes.
 - The Shard's code is split by area into a chain of classes, one file each
   in `src/shard/` (`base.ts`, `data-rpcs.ts`, `slot-rpcs.ts`,
   `backup-rpcs.ts`, `promotion-rpcs.ts`, ending in `Shard` in `shard.ts`),
-  and its migrations moved to `schema.ts`. Its RPC surface is unchanged:
-  the same methods, served from the same class.
+  and its migrations moved to `schema.ts`; the Directory's likewise, in
+  `src/directory/` (`store.ts`, `moves.ts`, `promotions.ts`, ending in
+  `Directory` in `directory.ts`). Their RPC surfaces are unchanged: the
+  same methods, served from the same classes. With the client tests now
+  importing `@wonbyte/stratadb-client` by name, semguard reports no
+  warning outside its baseline.
 - semguard's warnings are down from 222 to 6. Casts became checks: a
   change log row that is not an array of column values is now an error, not
   a value taken on trust. A cluster restore's read-only gathers (slot lists,
