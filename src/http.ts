@@ -66,6 +66,8 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   transaction_not_prepared: 500,
   keys_not_colocated: 422,
   snapshot_expired: 410,
+  // The change feed lost history after the cursor: resync and start over.
+  cursor_expired: 410,
   // Reaches a client only if a transfer is retried while its first attempt
   // is still being decided and cannot be joined; retrying later resolves it.
   transfer_in_progress: 503,

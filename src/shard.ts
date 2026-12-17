@@ -121,6 +121,7 @@ import {
   CLIENT_KEY_RETENTION_MS,
   collectGarbage,
   commitKeys,
+  KV_CHANGES_INDEX_MIGRATION_STATEMENTS,
   KV_GC_INDEX_MIGRATION_STATEMENTS,
   KV_MIGRATION_STATEMENTS,
   KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
@@ -129,10 +130,12 @@ import {
   liveBefore,
   nextBlobDelete,
   nextExpirySweep,
+  readChanges,
   readKeys,
   scanKeys,
   slotsWithExpiredKeys,
   trashOrphans,
+  type KvChangePage,
   type KvScanPage,
   type KvCommit,
   type KvCommitOutcome,
@@ -417,10 +420,22 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 25,
+    name: "versions in commit order, for the change feed",
+    statements: KV_CHANGES_INDEX_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 26,
     name: "the cursor of the export to a pipeline stream",
     statements: EXPORT_MIGRATION_STATEMENTS,
   },
 ];
+
+/**
+ * The longest a change-feed read waits for a commit, in milliseconds
+ * (`kvChanges`). Short, so that a waiting request holds the shard (and
+ * the Worker's request) for no longer than a long poll should.
+ */
+export const MAX_CHANGES_WAIT_MS = 25_000;
 
 /**
  * How long change records wait to be shipped to R2, in milliseconds. A
@@ -618,6 +633,11 @@ export class Shard extends DurableObject<Cloudflare.Env> {
 
   /** Whether this instance is restoring into itself. In memory only. */
   private restoring = false;
+  /**
+   * Change-feed reads waiting for a write (`kvChanges`). In memory only:
+   * see there why losing them is harmless.
+   */
+  private readonly writeWaiters = new Set<() => void>();
 
   /** Serializes concurrent shipLog() calls in this instance. In memory only. */
   private shipping = false;
@@ -838,6 +858,61 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     readonly withValues: boolean;
   }): Result<KvScanPage> {
     return capture(() => scanKeys(this.sql, scan, this.reading()));
+  }
+
+  /**
+   * One page of the change feed of a prefix (see {@link readChanges}),
+   * waiting up to `waitMs` (at most MAX_CHANGES_WAIT_MS) for a commit when
+   * there is nothing after the cursor yet: a long poll.
+   *
+   * The one RPC here that awaits something other than storage: while it
+   * waits, other requests run, and every write (`write`) wakes it to read
+   * again, in a synchronous block of its own like any other read. The
+   * waiters live in memory, against the rule of this class: losing them
+   * (an eviction, a deploy) only ends their waits early, the caller's
+   * call fails and is retried with the same cursor, and nothing is lost,
+   * since the cursor, not the waiter, says what was delivered. A wait
+   * that saw only other prefixes' commits answers, at its end, the cursor
+   * they moved it to.
+   */
+  async kvChanges(request: {
+    readonly prefix: string;
+    readonly from: number | null;
+    readonly limit: number;
+    readonly waitMs: number;
+  }): Promise<Result<KvChangePage>> {
+    if (!Number.isSafeInteger(request.waitMs) || request.waitMs < 0) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_request",
+          reason: "the wait must be a non-negative number of milliseconds",
+        },
+      };
+    }
+    // Date.now() is used for the wait's length only, never for ordering.
+    const deadline = Date.now() + Math.min(request.waitMs, MAX_CHANGES_WAIT_MS);
+    let from = request.from;
+    for (;;) {
+      const page = capture(() =>
+        readChanges(this.sql, {
+          prefix: request.prefix,
+          from,
+          limit: request.limit,
+        }),
+      );
+      if (
+        !page.ok ||
+        from === null ||
+        page.value.changes.length > 0 ||
+        page.value.more ||
+        Date.now() >= deadline
+      ) {
+        return page;
+      }
+      from = page.value.cursor;
+      await this.nextWrite(deadline);
+    }
   }
 
   /**
@@ -2580,7 +2655,33 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       return value;
     });
     this.armShipping();
+    this.wakeWriteWaiters();
     return result;
+  }
+
+  /**
+   * Resolves at the next write on this shard, or at `deadline`, whichever
+   * comes first. Every write wakes every waiter: each reads its own slot
+   * again, one indexed query, and waits on if nothing it wants landed. A
+   * write that moved the slot away (a release, a freeze) wakes it too, so
+   * it answers stale_map or slot_migrating at once and is routed on.
+   */
+  private nextWrite(deadline: number): Promise<void> {
+    return new Promise((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer);
+        this.writeWaiters.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, Math.max(0, deadline - Date.now()));
+      this.writeWaiters.add(wake);
+    });
+  }
+
+  private wakeWriteWaiters(): void {
+    for (const wake of [...this.writeWaiters]) {
+      wake();
+    }
   }
 
   /**

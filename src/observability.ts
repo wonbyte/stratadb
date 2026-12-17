@@ -86,6 +86,8 @@ export function routeNameOf(pathname: string): string {
   switch (first) {
     case "kv":
       return second === undefined ? "/kv/list" : "/kv";
+    case "kv-changes":
+      return parts.length === 2 ? "/kv-changes" : "other";
     case "batch":
       return parts.length === 3 && second === "get" ? "/batch/get" : "other";
     case "transactions":
