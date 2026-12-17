@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- Checks: semguard 0.11 (`scripts/tool.sh`, checksums from the release).
+  Three new rules use its type facts (`ts:method_target`, from
+  scip-typescript, now a pinned devDependency): `kv-writers-typed`,
+  `r2-writers-typed` and `cache-namespace-typed` find a KV, R2 or Cache
+  write by the method it resolves to, so a binding renamed, destructured
+  or passed on is found as well as one named `CONFIG`, `BACKUPS` or
+  `caches`. The fixture has examples of each and a tsconfig for the index.
+
 - Checks: three new spock specs, each with a model of the code and one of
   the bug PR #43 fixed (expected to fail). `move-alarm`: the Directory's
   alarm with a move that fails for good still finishes every other move.

@@ -15,13 +15,13 @@ platform="$(uname -s)/$(uname -m)"
 
 case "$tool" in
   semguard)
-    version=0.10.0
-    url=https://github.com/leostera/semguard/releases/download/v0.10
+    version=0.11.0
+    url=https://github.com/leostera/semguard/releases/download/v0.11
     case "$platform" in
-      Linux/x86_64) sha=eca1803086fc06c3fccca783fbfd2231b15f633a63871968414308dd0e113ac0 ;;
-      Linux/aarch64 | Linux/arm64) sha=6781dc4fc52c6a1d9f702dc31fb77e74fb2b8e260231f26b85e14217b50f79fa ;;
-      Darwin/arm64) sha=974ab57fcbb54842e68d6b5a6dbbe67e0c46be55607a5eda6b11ecb823bc6415 ;;
-      Darwin/x86_64) sha=d75f1b50ee5980143440949949d1751e838ec6a296267a8b3c97ff4a3907429a ;;
+      Linux/x86_64) sha=5689f73c8351928634df1c2d0d3bec90dbe1f6509ef04c1c5a6f7450b4d11148 ;;
+      Linux/aarch64 | Linux/arm64) sha=2e525bfce34b6c3de9ddfa84788bc8db04aa013b3c46e7d3b7adbc6d052e1eb1 ;;
+      Darwin/arm64) sha=90fc6c81a859b7ee10d3918c148fc0a1c161a271da45b3b69505b7178766d0da ;;
+      Darwin/x86_64) sha=64fddc5eb89cb9606cbbbe6516fd1a25228217c9a6734fde315d951f16b6a350 ;;
       *) sha= ;;
     esac ;;
   spock)

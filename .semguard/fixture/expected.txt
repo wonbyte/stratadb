@@ -37,6 +37,9 @@ client/src/index.ts:89 client-errors-quote-no-input
 client/src/index.ts:90 client-errors-quote-no-input
 src/admin.ts:6 admin-token-routes
 src/admin.ts:6 secrets-only-in-secretFor
+src/aliases.ts:10 r2-writers-typed
+src/aliases.ts:13 cache-namespace-typed
+src/aliases.ts:6 kv-writers-typed
 src/auth.ts:11 admin-token-routes
 src/auth.ts:11 constant-time-secret-compare
 src/auth.ts:11 secrets-only-in-secretFor
@@ -166,6 +169,7 @@ src/index.ts:54 authenticated-routes
 src/index.ts:71 admin-token-routes
 src/index.ts:86 admin-token-routes
 src/large-values.ts:11 r2-writers
+src/large-values.ts:11 r2-writers-typed
 src/log-fields.ts:163 log-fields-flat
 src/log-fields.ts:164 log-fields-flat
 src/log-fields.ts:166 log-fields-flat
@@ -252,7 +256,9 @@ src/logging.ts:92 no-logged-secrets
 src/logging.ts:93 log-fields-flat
 src/logging.ts:93 no-logged-secrets
 src/orphan-sweep.ts:6 r2-writers
+src/orphan-sweep.ts:6 r2-writers-typed
 src/orphan-sweep.ts:9 r2-writers
+src/orphan-sweep.ts:9 r2-writers-typed
 src/outbound.ts:15 no-cors-headers
 src/outbound.ts:19 no-cors-headers
 src/outbound.ts:27 no-outbound-requests
@@ -359,6 +365,7 @@ src/shard.ts:41 storage-deleteAll-sanctioned
 src/shard.ts:55 domain-errors-not-thrown-over-rpc
 src/shard.ts:63 domain-errors-not-thrown-over-rpc
 src/shard.ts:79 r2-writers
+src/shard.ts:79 r2-writers-typed
 src/shard.ts:88 clock-orders-nothing
 src/shard.ts:89 clock-orders-nothing
 src/shard.ts:91 clock-orders-nothing
