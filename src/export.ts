@@ -39,6 +39,13 @@
  *  the range it skipped, which the R2 backup log still holds, so that a
  *  broken stream cannot fill the shard's storage.
  *
+ * Data residency
+ *  Basin Pipelines makes no promise about where a stream keeps records or
+ *  where a pipeline processes them. So while a jurisdiction is set
+ *  (`JURISDICTION`, residency.ts) the export is refused unless the
+ *  operator also sets `EXPORT_LEAVES_JURISDICTION` to the same value,
+ *  saying that the exported data may leave it ({@link exportRefusal}).
+ *
  * There must never be an `await` in this module but the one on the send.
  */
 
@@ -48,6 +55,7 @@ import {
   type ChangeRecord,
   type ColumnValue,
 } from "./changelog";
+import { parseJurisdiction } from "./residency";
 
 /** What the export needs of a pipeline binding (`cloudflare:pipelines`). */
 export interface ExportSink {
@@ -164,6 +172,28 @@ export const EXPORT_MIGRATION_STATEMENTS: readonly string[] = [
    )`,
   "INSERT INTO export_state (id, exported_lsn, active) VALUES (1, 0, 0)",
 ];
+
+/**
+ * Why the export may not run under these settings, or null when it may.
+ * With a jurisdiction set, it runs only if `acknowledged` repeats it: an
+ * acknowledgement given for one jurisdiction does not carry over to
+ * another. An invalid jurisdiction refuses it too (fails closed).
+ *
+ * @param jurisdiction the `JURISDICTION` var.
+ * @param acknowledged the `EXPORT_LEAVES_JURISDICTION` var.
+ */
+export function exportRefusal(
+  jurisdiction: unknown,
+  acknowledged: unknown,
+): "jurisdiction" | "misconfigured" | null {
+  let parsed: string | null;
+  try {
+    parsed = parseJurisdiction(jurisdiction);
+  } catch {
+    return "misconfigured";
+  }
+  return parsed === null || acknowledged === parsed ? null : "jurisdiction";
+}
 
 /** Where the export stands. */
 export interface ExportState {

@@ -15,5 +15,11 @@ declare namespace Cloudflare {
     readonly EXPORT?: import("cloudflare:pipelines").Pipeline<
       import("./export").ExportRecord
     >;
+    /**
+     * Allows the export while a jurisdiction is set, when it repeats the
+     * `JURISDICTION` value: Basin Pipelines makes no residency promise, so
+     * the exported data may leave it (src/export.ts, `exportRefusal`).
+     */
+    readonly EXPORT_LEAVES_JURISDICTION?: string;
   }
 }

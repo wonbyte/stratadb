@@ -64,6 +64,7 @@ import {
   EXPORT_BACKLOG_ALERT_RECORDS,
   EXPORT_MIGRATION_STATEMENTS,
   exportBacklog,
+  exportRefusal,
   exportBatch,
   exportPendingCount,
   readExportState,
@@ -184,7 +185,12 @@ import {
 } from "./promotion";
 import { withRetry } from "./retry";
 import { callOwner } from "./router";
-import { DIRECTORY_NAME } from "./directory";
+import {
+  coordinatorStub,
+  directoryStub,
+  holdIfStranded,
+  shardStub,
+} from "./residency";
 import { MAX_BATCH_KEYS } from "./routes-batch";
 import { slotsByShard } from "./shard-map";
 import {
@@ -600,6 +606,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
   /** The same for the export stream (see EXPORT_RETRY_MIN_MS). */
   private exportRetryAt = 0;
   private exportRetryDelay = EXPORT_RETRY_MIN_MS;
+  /** Whether this instance logged that the residency rule refused the export. */
+  private exportRefusalLogged = false;
 
   /**
    * Whether this instance is writing a snapshot. In memory only: after an
@@ -1051,6 +1059,12 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    */
   override async alarm(): Promise<void> {
     this.alarmAt = null;
+    // An object of the deployment's earlier jurisdiction (residency.ts).
+    const held = await holdIfStranded(this.ctx, this.env);
+    if (held !== null) {
+      this.alarmAt = held;
+      return;
+    }
     if (readBackupState(this.sql).restoredFrom !== null) {
       return; // An inert copy (see restoreFrom).
     }
@@ -1411,9 +1425,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
     // The old shard's slots are fenced for the copy from the first step of
     // a promotion: without the copy they would stay unserved.
     const promotion = await withRetry(() =>
-      this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
-        this.shardName(),
-      ),
+      directoryStub(this.env).promotionOf(this.shardName()),
     );
     // Re-read: the await let other calls in.
     if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
@@ -1512,7 +1524,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         const answers = await Promise.all(
           heirs.map((heir): Promise<string[]> =>
             withRetry(() =>
-              this.env.SHARD.getByName(heir).objectsInUse(rest, depth - 1),
+              shardStub(this.env, heir).objectsInUse(rest, depth - 1),
             ),
           ),
         );
@@ -1672,10 +1684,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       // that read the promotion before it was abandoned) must not take
       // over a copy that was restored again meanwhile.
       const current = await withRetry(() =>
-        this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
-          this.shardName(),
-          "take over",
-        ),
+        directoryStub(this.env).promotionOf(this.shardName(), "take over"),
       );
       if (current !== plan.promotionId) {
         return refuse(
@@ -1772,9 +1781,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       );
     }
     const promotion = await withRetry(() =>
-      this.env.DIRECTORY.getByName(DIRECTORY_NAME).promotionOf(
-        this.shardName(),
-      ),
+      directoryStub(this.env).promotionOf(this.shardName()),
     );
     // Re-read: the await let other calls in.
     const state = readBackupState(this.sql);
@@ -2442,7 +2449,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         // A transfer begun before coordinators were pooled is known to the
         // object named after its id (see coordinator.ts).
         answer = await withRetry(() =>
-          this.env.COORDINATOR.getByName(hold.transferId).resolve(leg),
+          coordinatorStub(this.env, hold.transferId).resolve(leg),
         );
       }
       const decision: Decision =
@@ -2645,7 +2652,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       // cluster-wide RPCs or delete from a bucket owned by another deployment.
       const bucket = await this.ownedBucket();
       const beforeHeirs = this.blobHeirs();
-      const directory = this.env.DIRECTORY.getByName(DIRECTORY_NAME);
+      const directory = directoryStub(this.env);
       const beforeStatus = await withRetry(() => directory.status());
       if (beforeStatus.moves.length > 0 || beforeStatus.promotion !== null) {
         // Slots are changing hands: defer deletion until the map is stable.
@@ -2678,9 +2685,7 @@ export class Shard extends DurableObject<Cloudflare.Env> {
       if (remaining.length > 0 && shardsToCheck.size > 0) {
         const answers = await Promise.all(
           [...shardsToCheck].map((shard) =>
-            withRetry(() =>
-              this.env.SHARD.getByName(shard).blobsInUse(remaining),
-            ),
+            withRetry(() => shardStub(this.env, shard).blobsInUse(remaining)),
           ),
         );
         answers.flat().forEach((blob) => kept.add(blob));
@@ -2724,8 +2729,54 @@ export class Shard extends DurableObject<Cloudflare.Env> {
    * The export binding, when the export is configured; null otherwise.
    * Read through here so that a test can hand the shard a fake one.
    */
-  protected exportSink(): ExportSink | null {
+  protected exportBinding(): ExportSink | null {
     return this.env.EXPORT ?? null;
+  }
+
+  /**
+   * The settings the export's residency rule reads (export.ts
+   * `exportRefusal`): `JURISDICTION` and `EXPORT_LEAVES_JURISDICTION`.
+   * A method so that a test can set them; workerd has no jurisdictions.
+   */
+  protected exportResidency(): {
+    readonly jurisdiction: unknown;
+    readonly acknowledged: unknown;
+  } {
+    return {
+      jurisdiction: this.env.JURISDICTION,
+      acknowledged: this.env.EXPORT_LEAVES_JURISDICTION,
+    };
+  }
+
+  /**
+   * The export binding when the export may run: configured, and allowed
+   * by the residency rule. Logs a refusal once per instance.
+   */
+  private exportSink(): ExportSink | null {
+    const binding = this.exportBinding();
+    if (binding === null) {
+      return null;
+    }
+    const { jurisdiction, acknowledged } = this.exportResidency();
+    const refusal = exportRefusal(jurisdiction, acknowledged);
+    if (refusal !== null) {
+      if (!this.exportRefusalLogged) {
+        this.exportRefusalLogged = true;
+        if (refusal === "misconfigured") {
+          log("error", "export refused: the JURISDICTION setting is invalid", {
+            shard: this.shardName(),
+          });
+        } else {
+          log(
+            "error",
+            "export refused: a jurisdiction is set and EXPORT_LEAVES_JURISDICTION does not repeat it",
+            { shard: this.shardName() },
+          );
+        }
+      }
+      return null;
+    }
+    return binding;
   }
 
   /** The export's part of {@link backupStatus}. */

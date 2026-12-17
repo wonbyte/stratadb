@@ -88,6 +88,8 @@
   // "Export to Basin"). Create the stream first, then uncomment this and
   // put in its id:
   // "pipelines": [{ "binding": "EXPORT", "stream": "<STREAM_ID>" }],
+  // With a JURISDICTION set, the export is refused unless the var
+  // EXPORT_LEAVES_JURISDICTION repeats it: the stream is not bound to it.
   "ratelimits": [
     {
       "name": "RATE_LIMITER",
@@ -123,7 +125,18 @@
   // deployments that could share a zone's cache, and must not depend on the
   // address a request used: public and service-binding traffic share it.
   // Keep it equal to the Worker's name.
-  "vars": { "DEPLOYMENT": "stratadb" },
+  // JURISDICTION: data residency (docs/deploying.md, "Data residency").
+  // Empty: none, Cloudflare places the Durable Objects anywhere. Set to
+  // "eu", "us" or "fedramp" to create every Shard, Directory and
+  // Coordinator in that jurisdiction (src/residency.ts), and give the
+  // bucket the same one: "r2_buckets": [{ "binding": "BACKUPS",
+  // "bucket_name": "...", "jurisdiction": "eu" }]. Choose it before the
+  // first deploy: a deployment that holds data refuses every request once
+  // its jurisdiction changes, since the data would not move. Any other
+  // value refuses every request but /health. It also turns the read cache
+  // off. Not supported by `wrangler dev` or the tests (workerd has no
+  // jurisdictions), which run with it empty.
+  "vars": { "DEPLOYMENT": "stratadb", "JURISDICTION": "" },
   // Served on <name>.<subdomain>.workers.dev, where everything works but
   // the read cache (the Cache API stores nothing there). For a custom
   // domain, add "routes": [{ "pattern": "<host>", "custom_domain": true }]

@@ -28,3 +28,9 @@ export function badReflect(ctx: { env: Env }) {
   const e = ctx.env;
   return Reflect.get(e, "SH" + "ARD");
 }
+// A stub from the residency helpers, in a data route: still a way around
+// the router.
+declare function shardStub(env: Env, name: string): object;
+export function badHelperInRoute(env: Env, name: string) {
+  return shardStub(env, name);
+}

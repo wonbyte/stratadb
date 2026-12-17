@@ -6,6 +6,7 @@ import {
   capExportBacklog,
   EXPORT_SCHEMA_VERSION,
   EXPORTED_TABLES,
+  exportRefusal,
   readExportState,
   toExportRecord,
   type ExportRecord,
@@ -46,19 +47,20 @@ class FakeSink implements ExportSink {
 
 /** The parts of a shard instance these tests reach into. */
 interface ShardInternals {
-  exportSink: () => ExportSink | null;
+  exportBinding: () => ExportSink | null;
+  exportResidency: () => { jurisdiction: unknown; acknowledged: unknown };
   exportRetryAt: number;
 }
 
 function internals(instance: Shard): ShardInternals {
-  // A test seam: the shard reads its binding through exportSink().
+  // A test seam: the shard reads its binding through exportBinding().
   return instance as unknown as ShardInternals;
 }
 
 /** Hands the shard a binding (or takes it away with null). */
 async function bind(shard: ShardStub, sink: ExportSink | null): Promise<void> {
   await runInDurableObject(shard, (instance: Shard) => {
-    internals(instance).exportSink = () => sink;
+    internals(instance).exportBinding = () => sink;
     internals(instance).exportRetryAt = 0;
   });
 }
@@ -294,6 +296,57 @@ describe("export to a pipeline stream", () => {
     });
     expect(gap.skipped).toEqual({ fromLsn: 1, toLsn: gap.lsn });
     expect(gap.state.exportedLsn).toBe(gap.lsn);
+  });
+});
+
+describe("export under a data-residency jurisdiction", () => {
+  it("is refused unless the acknowledgement repeats the jurisdiction", () => {
+    expect(exportRefusal("", undefined)).toBeNull();
+    expect(exportRefusal(undefined, undefined)).toBeNull();
+    expect(exportRefusal("eu", undefined)).toBe("jurisdiction");
+    expect(exportRefusal("eu", "")).toBe("jurisdiction");
+    expect(exportRefusal("eu", "us")).toBe("jurisdiction");
+    expect(exportRefusal("eu", "yes")).toBe("jurisdiction");
+    expect(exportRefusal("eu", "eu")).toBeNull();
+    expect(exportRefusal("mars", "mars")).toBe("misconfigured");
+  });
+
+  async function residency(
+    shard: ShardStub,
+    jurisdiction: string,
+    acknowledged: string | undefined,
+  ): Promise<void> {
+    await runInDurableObject(shard, (instance: Shard) => {
+      internals(instance).exportResidency = () => ({
+        jurisdiction,
+        acknowledged,
+      });
+    });
+  }
+
+  it("keeps a shard in a jurisdiction from exporting without it", async () => {
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    await residency(shard, "eu", undefined);
+    await writeSome(shard, "eu-refused");
+    await runDurableObjectAlarm(shard);
+    await shard.flushLog();
+    expect(sink.records).toEqual([]);
+    expect((await shard.backupStatus()).exportActive).toBe(false);
+    // Nothing is kept for an export that does not run.
+    expect(await logRows(shard)).toBe(0);
+  });
+
+  it("exports once the operator acknowledges the jurisdiction", async () => {
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    await residency(shard, "eu", "eu");
+    await writeSome(shard, "eu-allowed");
+    await runDurableObjectAlarm(shard);
+    expect(sink.records.length).toBeGreaterThan(0);
+    expect((await shard.backupStatus()).exportActive).toBe(true);
   });
 });
 

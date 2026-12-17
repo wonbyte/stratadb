@@ -145,7 +145,7 @@ not have been applied: send it again with the same `idempotencyKey` to
 find out. That is: no answer or only part of one (`network`, `timeout`),
 an answer that is not JSON, a redirect or one too large (`bad_response`), or a 5xx that outlasted the retries, unless it
 is one that changes nothing (`read_only`, `key_locked`, `stale_map`,
-`slot_migrating`). That includes `unavailable`, `transfer_in_progress`,
+`slot_migrating`, `misconfigured`). That includes `unavailable`, `transfer_in_progress`,
 `overloaded`, `internal` and a gateway's error without a code (a 502,
 504 or 524, or an HTML 500). It is also true, whatever the final
 answer, when an earlier attempt of the same call ended in one of those

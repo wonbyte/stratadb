@@ -66,6 +66,7 @@ import {
 import type { KvPartRef } from "./kv-txn";
 import { runMigrations, type Migration } from "./migrations";
 import { recordTransfer } from "./observability";
+import { coordinatorStub, holdIfStranded } from "./residency";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "./retry";
 import { callOwner } from "./router";
 import { validateAmount, validateId } from "./validation";
@@ -167,7 +168,7 @@ export function coordinatorFor(
   env: Cloudflare.Env,
   transferId: string,
 ): DurableObjectStub<Coordinator> {
-  return env.COORDINATOR.getByName(coordinatorName(transferId));
+  return coordinatorStub(env, coordinatorName(transferId));
 }
 
 /**
@@ -731,6 +732,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    */
   override async alarm(): Promise<void> {
     this.alarmAt = null;
+    // An object of the deployment's earlier jurisdiction (residency.ts).
+    const held = await holdIfStranded(this.ctx, this.env);
+    if (held !== null) {
+      this.alarmAt = held;
+      return;
+    }
     this.ensureSchema();
     const now = Date.now();
     const due = this.sql
