@@ -6,13 +6,66 @@
 % the work after the first wait, outside the transaction: half a ledger
 % transfer, a key-value commit without its idempotency record, a slot
 % change without its fence (THREAT-MODEL.md, I8, I10, I17). So in src/,
-% inside a function passed to `transactionSync` (and the closures written
-% in it), there is no `await`, and no call of a function of the same
-% file, or a method of `this`, whose declared return type is a `Promise`.
-% CONTRIBUTING.md, "Security rules".
+% inside a transaction callback (and the closures written in it), there
+% is no `await`, no call of a function of the same file, or a method of
+% `this` of the same file, whose declared return type is a `Promise`, and
+% no call of a method of `this` named in `inherited_async` below.
+%
+% A transaction callback is a function literal passed to
+% `transactionSync`, or to a wrapper that runs its argument in one:
+% `this.write(...)` (the Shard's write path, src/shard/base.ts), and the
+% `transaction` parameter of `restoreFromBackup` (src/backup/backup.ts)
+% and the `commit` parameter of `exportBatch` (src/backup/export.ts),
+% which the Shard binds to `transactionSync`. `write` also refuses a
+% promise-returning callback in its type.
+%
+% semguard reads a file's syntax one file at a time, so this rule cannot
+% see whether a method another file declares returns a promise: the
+% Shard and the Directory are class chains over several files
+% (src/shard/base.ts ... shard.ts, src/directory/store.ts ...
+% directory.ts). `inherited_async` names the promise-returning methods
+% of a class that a class of another file extends and calls; the rule
+% inherited-async-listed-typed.dl, which reads the project's types,
+% fails when one is missing, and scripts/semguard-fixture.mjs when the
+% two lists differ. CONTRIBUTING.md, "Security rules".
+
+% Promise-returning methods inherited across files (keep the same list
+% in inherited-async-listed-typed.dl).
+inherited_async(advance). inherited_async(advancePromotion). inherited_async(blobsInUse).
+inherited_async(callShard). inherited_async(getMap).
+inherited_async(nextWrite). inherited_async(ownedBucket).
+inherited_async(pruneHistory). inherited_async(publishIfBehind).
+inherited_async(publishOpportunistically). inherited_async(resolveHold).
+inherited_async(resolvePart). inherited_async(runSnapshot).
+inherited_async(scheduleAlarm). inherited_async(serialisePromotion).
+inherited_async(serialiseStepMoves). inherited_async(withShippingLock).
+
+% Methods of `this` that run their argument in one transaction.
+tx_method(write).
+% Parameters that do, bound to `transactionSync` by their caller.
+tx_param("src/backup/backup.ts#restoreFromBackup~transaction").
+tx_param("src/backup/export.ts#exportBatch~commit").
+
+this_call(C, Name) :-
+  ts:expr(C, _, call, Name, _, _),
+  ts:operand(C, 0, Member),
+  ts:expr(Member, _, member, Name, _, _),
+  ts:operand(Member, 0, This),
+  ts:expr(This, _, this, _, _, _).
+
+tx_call(C, File) :- ts:expr(C, _, call, transactionSync, File, _).
+tx_call(C, File) :-
+  this_call(C, Name),
+  tx_method(Name),
+  ts:expr(C, _, _, _, File, _).
+tx_call(C, File) :-
+  ts:expr(C, _, call, _, File, _),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, P),
+  tx_param(P).
 
 tx_callback(F) :-
-  ts:expr(C, _, call, transactionSync, File, _),
+  tx_call(C, File),
   startsWith(File, "src/"),
   ts:argument(C, 0, F),
   ts:expr(F, _, function, _, _, _).
@@ -40,11 +93,13 @@ found(File, Line, Name) :-
 found(File, Line, Name) :-
   in_tx(W),
   ts:expr(Call, W, call, Name, File, Line),
-  ts:operand(Call, 0, Member),
-  ts:expr(Member, _, member, Name, _, _),
-  ts:operand(Member, 0, This),
-  ts:expr(This, _, this, _, _, _),
+  this_call(Call, Name),
   ts:binding(B, _, method, Name, File, _),
   async_binding(B).
+found(File, Line, Name) :-
+  in_tx(W),
+  ts:expr(Call, W, call, Name, File, Line),
+  this_call(Call, Name),
+  inherited_async(Name).
 
 found(File, Line, What)

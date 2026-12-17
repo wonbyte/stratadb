@@ -156,6 +156,16 @@ export function badTimingTests(client: string, headers: Headers) {
 export function goodTimingConjunct(client: string, on: boolean) {
   return on && client === DEFAULT_CLIENT ? { [SERVER_TIMING_HEADER]: "x" } : {};
 }
+// Found in review: the header as an object literal's key.
+export function badTimingKey() {
+  return new Response(null, { headers: { "Server-Timing": "x" } });
+}
+export function goodTimingKey(client: string) {
+  if (client === DEFAULT_CLIENT) {
+    return new Response(null, { headers: { "Server-Timing": "x" } });
+  }
+  return new Response(null, { headers: { "content-type": "text/plain" } });
+}
 
 // Examples for .semguard/rules/data-routes-reach-objects-via-router.dl
 // (with handleBadStub and the transfers through env.COORDINATOR above).

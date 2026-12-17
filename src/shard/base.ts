@@ -31,6 +31,15 @@ export const LOG_SHIP_DELAY_MS = 1_000;
 export const IN_DOUBT_RETRY_DELAY_MS = 10_000;
 
 /**
+ * A function that returns synchronously. One that returns a promise is
+ * refused at compile time: inside `transactionSync`, the work after its
+ * first wait would run after the transaction committed (THREAT-MODEL.md,
+ * I8, I10, I17; semguard `no-await-in-transactionSync`).
+ */
+export type Sync<T> = (() => T) &
+  (T extends PromiseLike<unknown> ? never : unknown);
+
+/**
  * The Shard's storage, write path and alarm scheduling, shared by every
  * class of its chain (see shard.ts). Abstract: only `Shard` is served.
  */
@@ -68,9 +77,10 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
    * Runs a write in one synchronous SQLite transaction and makes sure the
    * alarm will ship the change records it produced. Every write of the
    * Shard goes through here, so no change can be left unshipped for lack
-   * of an alarm.
+   * of an alarm. `apply` must return synchronously: a promise-returning
+   * function does not compile (see {@link Sync}).
    */
-  protected write<T>(apply: () => T): T {
+  protected write<T>(apply: Sync<T>): T {
     const result = this.ctx.storage.transactionSync(() => {
       const before = currentLsn(this.sql);
       const value = apply();

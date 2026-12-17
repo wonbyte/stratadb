@@ -1,3 +1,5 @@
 .cloudflare/
 package-lock.json
 site
+# Does not parse on purpose: semguard files-parse's example.
+.semguard/fixture/src/unparsable.ts

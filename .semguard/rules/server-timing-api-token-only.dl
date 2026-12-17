@@ -7,7 +7,8 @@
 % sets it only for `API_TOKEN` (the client `DEFAULT_CLIENT`: the load
 % test, an operator) (THREAT-MODEL.md, I21). In src/, the header's name
 % (a "server-timing" string, in any case, or a constant of the file set
-% to one) is used only in the branch taken when a comparison
+% to one, or an object literal's property of that name, as in
+% `{ headers: { "Server-Timing": ... } }`) is used only in the branch taken when a comparison
 % `... === DEFAULT_CLIENT` holds: the consequent of a conditional
 % expression or an `if` whose test is that comparison or a `&&` with it
 % as a conjunct (in parentheses or not); its own constant's declaration
@@ -22,6 +23,11 @@ timing_string(E) :-
 declaration(E) :- ts:binding_init(_, E).
 
 use(E) :- timing_string(E), !declaration(E).
+use(E) :-
+  ts:property(E, Key, _),
+  ts:expr(E, _, _, _, File, _),
+  startsWith(File, "src/"),
+  matchesRegex(Key, "(?i)^server-timing$").
 use(E) :-
   ts:expr(E, _, name, _, File, _),
   startsWith(File, "src/"),

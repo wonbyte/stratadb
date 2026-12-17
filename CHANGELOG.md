@@ -10,6 +10,31 @@ changes.
 
 ### Unreleased
 
+- semguard's `no-await-in-transactionSync` saw only promise-returning
+  methods declared in the file of the transaction: since the Shard and the
+  Directory became class chains, `void this.scheduleAlarm()` in a
+  transaction in another file of the chain was not caught. semguard reads
+  a file's syntax one file at a time, so the rule now also catches a call
+  of a `this` method on its `inherited_async` list, and a new rule,
+  `inherited-async-listed-typed`, which reads the project's types, keeps
+  that list complete (the fixture check keeps the two copies equal). The
+  rule also takes as a transaction callback one passed to the Shard's
+  `write` and to the `transaction` and `commit` parameters of
+  `restoreFromBackup` and `exportBatch`, and `write` refuses a
+  promise-returning callback in its type (`Sync`, `src/shard/base.ts`).
+- semguard's `idempotent-retries` did not know the stubs made by
+  `shardStub`, `directoryStub` and `coordinatorStub`
+  (`src/cluster/residency.ts`), where every stub now comes from; it does,
+  and every method the code retries on one is on its idempotent list.
+- semguard's `server-timing-api-token-only` missed the header named as an
+  object literal's key (`{ headers: { "Server-Timing": ... } }`); it
+  catches it now.
+- A file semguard cannot parse was read as one with no syntax, so
+  `scripts/semguard.sh check` reported no violation in it. The new rule
+  `files-parse` makes a parse error a violation of its own.
+- CONTRIBUTING.md says that the semguard baseline names a finding by the
+  position of its expression, so a new finding can take a removed one's
+  entry.
 - semguard's `domain-errors-not-thrown-over-rpc` missed a `throw` without
   braces (`if (x) throw ...`): semguard records a statement only inside a
   block, and the rule matched statements. It now matches the syntax node,
