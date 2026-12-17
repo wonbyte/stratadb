@@ -47,10 +47,9 @@ found(File, Line, "errorFields") :-
 name_only(X) :-
   ts:argument(C, 0, X),
   ts:expr(C, _, call, errorNameFields, _, _).
+% By the syntax node, so an unbraced `if (x) throw error` counts too.
 rethrown(X) :-
-  ts:expr(X, _, name, _, File, Line),
-  ts:statement(S, _, "throw", File, Line),
-  ts:statement_node(S, SN),
+  ts:expr(X, _, name, _, _, Line),
   ts:node(SN, "ThrowStatement", Line, _, _),
   ts:expr_node(X, XN),
   ts:parent(XN, SN).

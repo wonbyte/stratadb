@@ -28,13 +28,15 @@ rpc_method(M) :-
   ts:returns(M, T),
   result_type(T).
 
-% A `throw` statement and the function its thrown value is written in.
+% A `throw` and the function its thrown value is written in. Found by its
+% syntax node, not `ts:statement`: semguard records a statement only in a
+% block, so `if (x) throw ...` without braces has no statement fact, and
+% a rule over statements would miss it.
 found(File, Line, "throw") :-
-  ts:statement(S, _, "throw", File, Line),
-  ts:statement_node(S, Sid),
-  ts:parent(Eid, Sid),
+  ts:node(T, "ThrowStatement", Line, _, _),
+  ts:parent(Eid, T),
   ts:expr_node(E, Eid),
-  ts:expr(E, M, _, _, _, _),
+  ts:expr(E, M, _, _, File, _),
   rpc_method(M).
 
 found(File, Line, What)

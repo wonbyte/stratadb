@@ -62,6 +62,10 @@ export class Shard {
       throw error;
     }
   }
+  badUnbracedThrow(): Result<number> {
+    if (apply() < 0) throw new Error("insufficient funds");
+    return { ok: true, value: apply() };
+  }
   goodException(): Result<number> {
     try {
       return { ok: true, value: apply() };
@@ -123,6 +127,14 @@ export class Shard {
       await this.exportChanges(sink);
     } catch (error) {
       log("error", "export failed", { ...errorNameFields(error) });
+    }
+  }
+  async goodExportRethrownUnbraced(sink: ExportSink): Promise<void> {
+    try {
+      await this.exportChanges(sink);
+    } catch (error) {
+      if (apply() < 0) throw error;
+      log("error", "export failed", errorNameFields(error));
     }
   }
   async badExportLogged(sink: ExportSink): Promise<void> {
