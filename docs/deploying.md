@@ -323,7 +323,13 @@ kept for it, and it costs nothing.
    null: a cluster promotion) with an LSN above `restored_lsn` and at or
    below the marker's own `lsn` are discarded history. Drop those (the
    examples below do it in `live_*` views); a stream with no promotion in
-   it has nothing to drop.
+   it has nothing to drop. Two cases leave no marker, so avoid them while
+   the export is on: a promotion run during a deploy that mixes this
+   version's Directory with older Shards (finish the deploy first), and a
+   cluster promotion (`/admin/cluster-restore/promote`) given copies that
+   do not cover every shard of the map (`restore` always makes one per
+   shard; only a hand-picked list can miss one). After either, drop the
+   source's records past the restore point by hand.
 
    ```sql
    CREATE VIEW stratadb.live_entries AS
