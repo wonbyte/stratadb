@@ -17,7 +17,7 @@ import { sha256Hex } from "../src/digest";
 import { MAX_LARGE_VALUE_BYTES } from "../src/large-values";
 import { slotOf } from "../src/partition";
 import type { Shard } from "../src/shard";
-import { MAX_VALUE_BYTES } from "../src/validation";
+import { MAX_KEY_BYTES, MAX_VALUE_BYTES } from "../src/validation";
 import {
   directory,
   finishRebalance,
@@ -570,6 +570,37 @@ describe("batch reads", () => {
     expect(body.items[99]).toMatchObject({ value: "last" });
   });
 
+  it("takes 100 keys of the longest length that JSON escapes", async () => {
+    const tag = `{${unique("batch-esc")}}`;
+    const keys = Array.from({ length: 100 }, (_, index) =>
+      `${tag}:${index}:`.padEnd(MAX_KEY_BYTES, "\u0001"),
+    );
+    // Over the 128 KiB that the client still keeps to.
+    expect(JSON.stringify({ keys }).length).toBeGreaterThan(256 * 1024);
+    const response = await callJson("POST", "/batch/get", { keys });
+    expect(response.status, await response.clone().text()).toBe(200);
+    await response.body?.cancel();
+  });
+
+  it("reads 64 keys of the longest length that JSON escapes at one snapshot", async () => {
+    const tag = `{${unique("read-esc")}}`;
+    const keys = Array.from({ length: 64 }, (_, index) =>
+      `${tag}:${index}:`.padEnd(MAX_KEY_BYTES, "\u0001"),
+    );
+    expect(JSON.stringify({ keys }).length).toBeGreaterThan(64 * 1024);
+    await (
+      await put(encodeURIComponent(keys[63] as string), "last")
+    ).body?.cancel();
+    const response = await callJson("POST", "/transactions/read", {
+      keys,
+      snapshot: null,
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    const body = await response.json<{ items: { value: string | null }[] }>();
+    expect(body.items).toHaveLength(64);
+    expect(body.items[63]).toMatchObject({ value: "last" });
+  });
+
   it("validates the request", async () => {
     for (const keys of [[], "x", [1], Array.from({ length: 101 }, String)]) {
       const response = await callJson("POST", "/batch/get", { keys });
@@ -737,6 +768,34 @@ describe("a version written after its own expiry", () => {
       });
     });
   }
+
+  it("schedules no sweep for expired keys in a slot it does not own", async () => {
+    // A slot being moved keeps its rows here, but the sweep only touches
+    // owned slots: counting the others would wake the alarm every second
+    // for a sweep that does nothing.
+    const { shard, key } = await overwriteLate(false);
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      const slot = slotOf(key);
+      expect(nextExpirySweep(sql)).not.toBeNull();
+      for (const moving of ["exporting", "importing", "released"]) {
+        sql.exec("UPDATE slots SET state = ? WHERE slot = ?", moving, slot);
+        expect(nextExpirySweep(sql)).toBeNull();
+        expect(slotsWithExpiredKeys(sql, later, 1000)).not.toContain(slot);
+      }
+      sql.exec("UPDATE slots SET state = 'owned' WHERE slot = ?", slot);
+      expect(nextExpirySweep(sql)).not.toBeNull();
+      // The same for a row stored before expiries were clamped.
+      sql.exec(
+        "UPDATE kv_versions SET expires_at = ? WHERE key = ? AND seq = 2",
+        expiresAt,
+        key,
+      );
+      sql.exec("UPDATE slots SET state = 'exporting' WHERE slot = ?", slot);
+      expect(nextExpirySweep(sql)).toBeNull();
+      sql.exec("UPDATE slots SET state = 'owned' WHERE slot = ?", slot);
+    });
+  });
 
   it("keeps the expiry it was given when that is still ahead", async () => {
     const shard = await freshShard();

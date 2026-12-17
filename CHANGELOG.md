@@ -10,6 +10,25 @@ changes.
 
 ### Unreleased
 
+- Fixes from a review:
+  - The expiry alarm no longer fires about once a second during a slot
+    move: the next sweep is worked out from owned slots only, as the sweep
+    itself is.
+  - `POST /transactions/read` takes 64 keys of the longest length even
+    when JSON escapes them (up to 197,057 bytes; it refused them at
+    64 KiB). docs/api.md gives `POST /batch/get`'s real limit (307,757
+    bytes); the client still keeps batches under 128 KiB, for older
+    servers.
+  - OIDC: the warning of a token signed by a key that is not pinned is
+    logged at most once a minute per isolate (anyone can send such a
+    token), and a settings read that started before a change no longer
+    caches the old settings for 30 seconds.
+  - semguard `kv-writers`, `r2-writers` and `cache-namespace` also find a
+    write method taken as a value (`.bind`, `.call`, `Reflect.apply`),
+    which a type-resolved call does not see.
+  - The runbook no longer calls `readOnly` a way to stop writes: a new
+    isolate that cannot read KV uses the defaults, with it off.
+
 - Workers OIDC tokens (prototype): a Worker with an `oidc_tokens` binding
   can send its `getToken()` JWT instead of a client token, and is the
   client an operator bound its `worker:<WORKER_ID>` subject to.

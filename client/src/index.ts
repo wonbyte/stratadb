@@ -71,7 +71,8 @@ export const LIMITS = {
   /**
    * Bytes of a batch read's JSON body; `getMany` splits larger ones (100
    * keys of control characters, which JSON escapes six bytes each, would
-   * pass it).
+   * pass it). Servers now take up to 307,757 bytes; this stays at the
+   * 128 KiB of earlier servers so that the client works with both.
    */
   batchBodyBytes: 131_072,
   /** Items in one listing page. */

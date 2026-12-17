@@ -15,7 +15,11 @@
 % (src/orphan-sweep.ts) deletes nothing itself, it only puts objects in a
 % shard's trash (I16), and no route writes an object under a name a
 % request chose. The bucket is seen as a member named BACKUPS, or a name
-% whose declared type is R2Bucket. CONTRIBUTING.md, "Security rules".
+% whose declared type is R2Bucket. A write method taken off a bucket
+% without a call (`b.delete.bind(b)`, `.call`, `Reflect.apply`, passed on
+% as a value), which a type-resolved call (r2-writers-typed.dl) does not
+% see, is held to the same owners (found in review).
+% CONTRIBUTING.md, "Security rules".
 
 owner(put, "src/backup.ts").
 owner(put, "src/large-values.ts").
@@ -51,6 +55,28 @@ found(File, Line, Method) :-
   !deleter(W).
 found(File, Line, Method) :-
   writes(Method, _, File, Line),
+  matchesRegex(Method, "Multipart").
+
+% A write method taken as a value, not called: allowed where the call
+% would be.
+callee(M) :- ts:expr(C, _, call, _, _, _), ts:operand(C, 0, M).
+taken(Method, W, File, Line) :-
+  ts:expr(M, W, member, Method, File, Line),
+  matchesRegex(Method, "^(put|delete|createMultipartUpload|resumeMultipartUpload)$"),
+  startsWith(File, "src/"),
+  ts:operand(M, 0, Target),
+  bucket(Target),
+  !callee(M).
+found(File, Line, Method) :-
+  taken(Method, _, File, Line),
+  Method = "put",
+  !owner(Method, File).
+found(File, Line, Method) :-
+  taken(Method, W, File, Line),
+  Method = "delete",
+  !deleter(W).
+found(File, Line, Method) :-
+  taken(Method, _, File, Line),
   matchesRegex(Method, "Multipart").
 
 found(File, Line, Method)

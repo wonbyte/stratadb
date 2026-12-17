@@ -195,11 +195,12 @@ keys in one request, from any slots, asking each shard once, in parallel.
 It answers `{ "items": [...], "snapshots": { "<slot>": n } }`, items in
 request order (a missing key has `value` and `version` null). Keys of one
 slot are read at one snapshot; the batch as a whole is not one snapshot
-across slots. Its body may be up to 131,072 bytes (128 KiB; 413
+across slots. Its body may be up to 307,757 bytes (413
 `payload_too_large` beyond): enough for 100 keys of the longest length
-unless JSON escapes them (a control character takes six bytes). The
-client's `getMany` splits by both the key count and the body size (and
-refuses, without sending it, a key no batch body could carry).
+even when JSON escapes every byte (a control character takes six). The
+client's `getMany` splits by both the key count and a body size of
+128 KiB, the limit of servers released before this one (and refuses,
+without sending it, a key no batch body could carry).
 
 **Reads wait for transactions in flight.** While a multi-slot transaction
 is applying its writes, reads of the keys it writes (and listings that
@@ -288,7 +289,8 @@ writes: that is what prevents write skew. Commits require an
 
 Transaction values are text only, at most 65,536 bytes each (store larger
 or binary values with `PUT /kv/<key>`), with expiry as `"ttl": <seconds>`
-on a write. A commit's body may be up to 8 MiB, a read's up to 64 KiB.
+on a write. A commit's body may be up to 8 MiB, a read's up to 197,057
+bytes (64 keys of the longest length even when JSON escapes every byte).
 
 A commit that touches one slot answers `{ "snapshot", "snapshots":
 { "<slot>": n }, "versions": { "<key>": n } }`; a multi-slot commit the

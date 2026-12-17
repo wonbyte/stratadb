@@ -41,7 +41,12 @@ import type { KvTxnOutcome, KvTxnPart } from "./kv-coordinator";
 import { slotOf } from "./partition";
 import { callOwner } from "./router";
 import { withRetry } from "./retry";
-import { validateKey, validateValue } from "./validation";
+import {
+  MAX_KEY_BYTES,
+  maxJsonArray,
+  validateKey,
+  validateValue,
+} from "./validation";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
 import { itemJson, ttlMsOf } from "./routes-kv";
 
@@ -56,9 +61,11 @@ export const MAX_COMMIT_BODY_BYTES = 8 * 1024 * 1024;
 /**
  * Largest snapshot-read body accepted, in bytes: room for the maximum
  * number of maximum-length keys, with JSON escaping (a key can need up to
- * six bytes per UTF-8 byte when written as a \uXXXX escape).
+ * six bytes per UTF-8 byte when written as a \uXXXX escape), plus 256 for
+ * the braces, the field names and `snapshot`. About 192 KiB.
  */
-export const MAX_READ_BODY_BYTES = 64 * 1024;
+export const MAX_READ_BODY_BYTES =
+  256 + maxJsonArray(MAX_READ_KEYS, MAX_KEY_BYTES);
 
 function invalid(reason: string): DomainError {
   return new DomainError("invalid_request", reason);

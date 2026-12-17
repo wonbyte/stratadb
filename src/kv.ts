@@ -1130,9 +1130,10 @@ export function slotsWithExpiredKeys(
 export function nextExpirySweep(sql: SqlStorage): number | null {
   const first = sql
     .exec<{ expires_at: number; written_at: number }>(
-      `SELECT expires_at, written_at FROM kv_versions
-       WHERE expires_at IS NOT NULL AND superseded_seq IS NULL
-       ORDER BY expires_at ASC LIMIT 1`,
+      `SELECT v.expires_at, v.written_at FROM kv_versions AS v
+       JOIN slots AS s ON s.slot = v.slot AND s.state = 'owned'
+       WHERE v.expires_at IS NOT NULL AND v.superseded_seq IS NULL
+       ORDER BY v.expires_at ASC LIMIT 1`,
     )
     .toArray()[0];
   if (!first) {
@@ -1144,9 +1145,10 @@ export function nextExpirySweep(sql: SqlStorage): number | null {
     // have expires_at < first.written_at, so this stays within the index range.
     const row = sql
       .exec<{ at: number | null }>(
-        `SELECT MIN(MAX(expires_at, written_at)) AS at FROM kv_versions
-         WHERE expires_at IS NOT NULL AND superseded_seq IS NULL
-           AND expires_at < ?`,
+        `SELECT MIN(MAX(v.expires_at, v.written_at)) AS at FROM kv_versions AS v
+         JOIN slots AS s ON s.slot = v.slot AND s.state = 'owned'
+         WHERE v.expires_at IS NOT NULL AND v.superseded_seq IS NULL
+           AND v.expires_at < ?`,
         first.written_at,
       )
       .one();

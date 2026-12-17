@@ -11,7 +11,11 @@
 % to the store (`match`, `put`, `putInBackground`) is a `pointerUrl` or
 % `valueUrl` call or a parameter passing one on; every `origin:` property
 % in src/ is a `cacheOrigin(...)` call; and `cacheOrigin` reads no
-% request, URL or header. CONTRIBUTING.md, "Security rules".
+% request, URL or header. Outside src/read-cache.ts, a `match`, `put` or
+% `delete` taken off a name declared a Cache without a call
+% (`cache.put.bind(cache)`, `.call`, passed on as a value), which a
+% type-resolved call (cache-namespace-typed.dl) does not see, is found too
+% (found in review). CONTRIBUTING.md, "Security rules".
 
 found(File, Line, "caches") :-
   ts:expr(_, _, name, caches, File, Line),
@@ -48,5 +52,21 @@ found(File, Line, Name) :-
   ts:expr(_, F, Kind, Name, File, Line),
   matchesRegex(Kind, "^(name|member)$"),
   matchesRegex(Name, "^(request|url|headers|host|Host)$").
+
+% A cache method taken as a value, not called.
+callee(M) :- ts:expr(C, _, call, _, _, _), ts:operand(C, 0, M).
+cache_value(E) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_type(B, T),
+  ts:type_names(T, "Cache").
+found(File, Line, Method) :-
+  ts:expr(M, _, member, Method, File, Line),
+  matchesRegex(Method, "^(match|put|delete)$"),
+  startsWith(File, "src/"),
+  File != "src/read-cache.ts",
+  ts:operand(M, 0, Target),
+  cache_value(Target),
+  !callee(M).
 
 found(File, Line, What)

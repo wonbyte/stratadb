@@ -8,7 +8,12 @@
 % (`saveOidcSettings`, `deleteOidcSettings`) the pinned keys and subject
 % bindings that let a Worker's OIDC token act as a client. SHARD_MAP holds the
 % routing hint, written only by the Directory (src/directory.ts), which
-% owns the shard map. (THREAT-MODEL.md, I4) CONTRIBUTING.md, "Security rules".
+% owns the shard map. A `put` or `delete` taken off a namespace without a
+% call (`env.CONFIG.put.bind(env.CONFIG)`, `kv.delete.call(kv, k)`,
+% `Reflect.apply(...)`, passed on as a value), where a type-resolved call
+% (kv-writers-typed.dl) does not see it, is found too: on a member named
+% CONFIG or SHARD_MAP, or a name declared a KVNamespace (found in review).
+% (THREAT-MODEL.md, I4) CONTRIBUTING.md, "Security rules".
 
 writer("CONFIG", "src/clients.ts").
 writer("CONFIG", "src/config.ts").
@@ -25,5 +30,26 @@ found(File, Line, Namespace) :-
   ts:expr(Target, _, member, Namespace, _, _),
   namespace(Namespace),
   !writer(Namespace, File).
+
+% A write method taken as a value, not called.
+callee(M) :- ts:expr(C, _, call, _, _, _), ts:operand(C, 0, M).
+kv_target(E, Namespace) :-
+  ts:expr(E, _, member, Namespace, _, _),
+  namespace(Namespace).
+kv_target(E, "KVNamespace") :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  ts:binding_type(B, T),
+  ts:type_names(T, "KVNamespace").
+owner_of(Namespace, File) :- writer(Namespace, File).
+owner_of("KVNamespace", File) :- writer(_, File).
+found(File, Line, Namespace) :-
+  ts:expr(M, _, member, Method, File, Line),
+  matchesRegex(Method, "^(put|delete)$"),
+  startsWith(File, "src/"),
+  ts:operand(M, 0, Target),
+  kv_target(Target, Namespace),
+  !callee(M),
+  !owner_of(Namespace, File).
 
 found(File, Line, Namespace)
