@@ -128,6 +128,9 @@ describe("Workers OIDC tokens", () => {
   const scopedWorker = "worker:bbbb2222";
   /** Bound to a client that does not exist (deleted). */
   const orphanWorker = "worker:cccc3333";
+  /** Bound to a read-only client. */
+  const readerWorker = "worker:eeee5555";
+  let readerClient: string;
   let client: string;
   let scopedClient: string;
   let goneClient: string;
@@ -140,10 +143,12 @@ describe("Workers OIDC tokens", () => {
     client = clientName("oidc");
     scopedClient = clientName("oidcscoped");
     goneClient = clientName("gone");
+    readerClient = clientName("oidcreader");
     for (const [name, scope] of [
       [client, undefined],
       [scopedClient, { keys: ["scoped/"] }],
       [goneClient, undefined],
+      [readerClient, { keys: null, ledger: "read", readOnly: true }],
     ] as const) {
       const created = await callJson("POST", "/admin/clients", { name, scope });
       expect(await status(created)).toBe(201);
@@ -157,6 +162,7 @@ describe("Workers OIDC tokens", () => {
         { subject: worker, client },
         { subject: scopedWorker, client: scopedClient },
         { subject: orphanWorker, client: goneClient },
+        { subject: readerWorker, client: readerClient },
       ],
     });
     expect(await status(put)).toBe(200);
@@ -192,6 +198,36 @@ describe("Workers OIDC tokens", () => {
       },
     );
     expect(await status(outside)).toBe(403);
+  });
+
+  it("answers /whoami as the bound client, by OIDC", async () => {
+    const token = await sign(pinned, claimsFor(scopedWorker));
+    const response = await withBearer("/whoami", token);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      client: scopedClient,
+      auth: "oidc",
+      scope: { keys: ["scoped/"], ledger: "none", readOnly: false },
+    });
+  });
+
+  it("keeps a read-only client's Worker to reads", async () => {
+    const token = await sign(pinned, claimsFor(readerWorker));
+    const who = await withBearer("/whoami", token);
+    expect(await who.json()).toMatchObject({
+      client: readerClient,
+      auth: "oidc",
+      scope: { readOnly: true },
+    });
+    const key = encodeURIComponent(unique("oidc-ro"));
+    expect(await status(await withBearer(`/kv/${key}`, token))).toBe(404);
+    const write = await callAnonymous(`/kv/${key}`, {
+      method: "PUT",
+      body: "v",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(write.status).toBe(403);
+    expect((await write.json<ErrorBody>()).error).toBe("forbidden");
   });
 
   it("never opens the operator routes", async () => {

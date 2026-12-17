@@ -10,6 +10,23 @@ changes.
 
 ### Unreleased
 
+- Every error body carries `retryable` and `hint` beside `error`,
+  `reason` and `requestId` (additive): `retryable` is true only when the
+  same request, sent again (a write with the same `Idempotency-Key`),
+  can succeed; `hint` is one sentence on what to do next. Both are fixed
+  per code in `ERROR_GUIDANCE` (src/worker/http.ts), typed over every
+  code, so they never quote a request; docs/api.md "Errors" lists them.
+- `GET /whoami` answers what the calling token may do: its client name,
+  the kind of credential (`api-token`, `client-token`, `oidc`), its
+  scope, the request limits (read from where they are defined) and
+  whether the deployment is read-only. A data route: authenticated (the
+  admin token answers 401) and rate limited like the others.
+- A client's scope takes `readOnly: true`: such a client (and a Worker
+  bound to it by OIDC) may only read, and every other request is refused
+  403 `forbidden` before it is routed (`refuseWritesWhenReadOnly`). A
+  record without the flag is read-write. Rolling back past this change
+  makes read-only clients read-write: delete them first.
+
 - semguard's `domain-errors-not-thrown-over-rpc` missed a `throw` without
   braces (`if (x) throw ...`): semguard records a statement only inside a
   block, and the rule matched statements. It now matches the syntax node,
@@ -1207,6 +1224,14 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `StrataError` has `retryable` and `hint`, the server's guidance for its
+  code, or `null` from a server that sends none. A 429 or 503 marked
+  `retryable: false` (such as `misconfigured`) is no longer retried; the
+  client retries nothing it did not before.
+- `strata.whoami()` answers what the token may do (`GET /whoami`): client
+  name, kind of credential, scope (with `readOnly`), limits, and whether
+  the deployment is read-only.
 
 - `kv.watchPrefix` with a wait of 0 (`waitSeconds: 0`, or a `timeoutMs`
   under 3,000) asked a quiet prefix again at once, without end, until it

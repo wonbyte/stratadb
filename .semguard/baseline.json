@@ -302,21 +302,21 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/worker/clients.ts#validateScope~e134",
+        "E": "src/worker/clients.ts#validateScope~e146",
         "T": "src/worker/clients.ts#validateScope~t7"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/worker/clients.ts#validateScope~e145",
+        "E": "src/worker/clients.ts#validateScope~e158",
         "T": "src/worker/clients.ts#validateScope~t5"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/worker/clients.ts#validateScope~e157",
+        "E": "src/worker/clients.ts#validateScope~e170",
         "T": "src/worker/clients.ts#validateScope~t8"
       }
     },

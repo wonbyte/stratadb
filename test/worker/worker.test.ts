@@ -6,7 +6,15 @@ import { call, unique, type ErrorBody } from "../support/helpers";
 /** Reads an error response, checking the standard shape on the way. */
 async function errorOf(response: Response): Promise<ErrorBody> {
   const body = await response.json<ErrorBody>();
-  expect(Object.keys(body).sort()).toEqual(["error", "reason", "requestId"]);
+  expect(Object.keys(body).sort()).toEqual([
+    "error",
+    "hint",
+    "reason",
+    "requestId",
+    "retryable",
+  ]);
+  expect(typeof body.retryable).toBe("boolean");
+  expect(typeof body.hint).toBe("string");
   expect(body.requestId).toBe(response.headers.get("x-request-id"));
   return body;
 }

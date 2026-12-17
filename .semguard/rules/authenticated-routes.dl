@@ -6,8 +6,9 @@
 % src/routes/*.ts) or answers it with `dispatch`: an anonymous caller
 % reaches no handler, cannot probe which paths exist, and guesses tokens
 % only as fast as the rate limit allows (THREAT-MODEL.md, I1); and while
-% the runtime configuration says read-only, no data write reaches a
-% handler, whichever route it takes. Which call of the rate limit runs
+% the runtime configuration says read-only, or the token's client is
+% read-only (THREAT-MODEL.md, I25), no data write reaches a handler,
+% whichever route it takes. Which call of the rate limit runs
 % depends on where the request came from; the rule sees that one is
 % written before the routing. The one exception is the branch that
 % answers /health (`if (path === "/health")`), which uptime checks call
