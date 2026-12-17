@@ -86,6 +86,10 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   promotion_refused: 409,
   overloaded: 503,
   unavailable: 503,
+  // The deployment's settings are invalid or contradict its data (the
+  // jurisdiction, residency.ts): nothing was done, and nothing will be
+  // until an operator fixes them.
+  misconfigured: 503,
   internal: 500,
 };
 

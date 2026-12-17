@@ -1,0 +1,23 @@
+% Every Durable Object stub is taken in the deployment's jurisdiction,
+% whatever name the namespace has.
+%
+% objects-in-jurisdiction.dl finds the namespace methods by name; this
+% finds any call that resolves to a `DurableObjectNamespace` method (`get`,
+% `getByName`, `idFromName`, `idFromString`, `newUniqueId`,
+% `jurisdiction`), so a namespace renamed, destructured or passed on as a
+% parameter is found too. Only src/residency.ts takes ids and stubs, in
+% the jurisdiction the deployment is configured with. (THREAT-MODEL.md,
+% G10) It reads the project's type facts (`ts:method_target`, from
+% scip-typescript), so it is a rule of its own, apart from
+% objects-in-jurisdiction.dl, which reads files one at a time.
+% CONTRIBUTING.md, "Security rules".
+
+helper("src/residency.ts").
+
+found(File, Line, Target) :-
+  ts:method_target(_, Target, File, Line),
+  matchesRegex(Target, "(^|/)DurableObjectNamespace#[A-Za-z]+$"),
+  startsWith(File, "src/"),
+  !helper(File).
+
+found(File, Line, Target)

@@ -137,14 +137,14 @@ safe_name(F) :-
   matchesRegex(F, "^(requestId|clientRequestId|traceId|spanId|shard|sourceShard|fromShard|toShard|copy|client|route|method|status|cache|slot|slots|state|decision|outcome|failure|side|table|attempt|attempts|replayed|existed|consistent|version|mapVersion|commitVersion|fence|moveId|promotionId|suffix|time|ledger)$").
 
 % A flat type: a number, a boolean, a literal, one of the service's state
-% types (unions of string literals: `TxnState`, `ErrorCode`...), a union of
+% types (unions of string literals: `TxnState`, `ErrorCode`, `Jurisdiction`...), a union of
 % those, or an array of numbers (slot numbers).
 flat_part(P) :-
   ts:type(P, Kind, _, _, _),
   matchesRegex(Kind, "^(number|boolean|literal|null|undefined)$").
 flat_part(P) :-
   ts:type(P, "reference", N, _, _),
-  matchesRegex(N, "^(TxnState|KvTxnState|Decision|MoveState|PutOutcome|PrepareOutcome|CacheStatus|LedgerAccess|ErrorCode)$").
+  matchesRegex(N, "^(TxnState|KvTxnState|Decision|MoveState|PutOutcome|PrepareOutcome|CacheStatus|LedgerAccess|ErrorCode|Jurisdiction)$").
 nonflat_part(T) :-
   ts:type(T, "union", _, _, _),
   ts:type_part(T, _, P),

@@ -6,7 +6,9 @@
 % (`createClient`, `deleteClient`) and src/config.ts (`saveConfig`) put or
 % delete in it, after validating what they write, and src/oidc.ts
 % (`saveOidcSettings`, `deleteOidcSettings`) the pinned keys and subject
-% bindings that let a Worker's OIDC token act as a client. SHARD_MAP holds the
+% bindings that let a Worker's OIDC token act as a client, and
+% src/residency.ts (`requireResidency`) the jurisdiction the deployment's
+% data is in, once, when nothing is recorded yet. SHARD_MAP holds the
 % routing hint, written only by the Directory (src/directory.ts), which
 % owns the shard map. A `put` or `delete` taken off a namespace without a
 % call (`env.CONFIG.put.bind(env.CONFIG)`, `kv.delete.call(kv, k)`,
@@ -18,6 +20,7 @@
 writer("CONFIG", "src/clients.ts").
 writer("CONFIG", "src/config.ts").
 writer("CONFIG", "src/oidc.ts").
+writer("CONFIG", "src/residency.ts").
 writer("SHARD_MAP", "src/directory.ts").
 namespace("CONFIG"). namespace("SHARD_MAP").
 

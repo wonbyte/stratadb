@@ -16,10 +16,10 @@
  * number of times.
  */
 
-import { DIRECTORY_NAME } from "./directory";
 import { DomainError, type Result } from "./errors";
 import { errorFields, log } from "./log";
 import { slotOf } from "./partition";
+import { directoryStub, shardStub } from "./residency";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "./retry";
 import type { Shard } from "./shard";
 import {
@@ -79,7 +79,7 @@ export function mapSourceFor(env: Cloudflare.Env): MapSource {
     },
     readAuthoritative() {
       // Reading the map is idempotent, so it may be retried.
-      return withRetry(() => env.DIRECTORY.getByName(DIRECTORY_NAME).getMap());
+      return withRetry(() => directoryStub(env).getMap());
     },
   };
 }
@@ -322,7 +322,7 @@ export async function callSharedOwner<T>(
     if (shardName === null) {
       return NOT_COLOCATED;
     }
-    const result = await withRetry(() => call(env.SHARD.getByName(shardName)));
+    const result = await withRetry(() => call(shardStub(env, shardName)));
     if (result.ok) {
       return result.value;
     }

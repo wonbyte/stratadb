@@ -13,12 +13,13 @@
 % routes (every src/routes-*.ts but routes-admin.ts and routes-backup.ts,
 % the /admin ones) never name the SHARD, COORDINATOR or DIRECTORY
 % namespace: as a member (`env.SHARD`, `env["SHARD"]`) or a destructured
-% or local name. A stub is taken (`getByName`, `idFromName`,
-% `idFromString`, `newUniqueId`) only in the modules that own the objects
-% or run operator flows: router, coordinator, directory, shard, the
-% scheduled sweep in index, and the /admin modules (routes-admin,
-% routes-backup, audit, cluster-restore, restore-keys); a new one is added
-% here, where a reviewer sees it. A data route destructures nothing out
+% or local name. Every stub comes from src/residency.ts (`shardStub`,
+% `directoryStub`, `coordinatorStub`; objects-in-jurisdiction), and those
+% are called only in the modules that own the objects or run operator
+% flows: router, coordinator, directory, shard, the scheduled sweep in
+% index, and the /admin modules (routes-admin, routes-backup, audit,
+% cluster-restore, restore-keys); a new one is added here, where a
+% reviewer sees it. A data route destructures nothing out
 % of `env`. And nothing in src/ reads `env` (or a name declared `Env`, or
 % a local set to it) by a computed name (`env[name]`) or `Reflect.get`,
 % which could name any binding.
@@ -41,13 +42,11 @@ found(File, Line, N) :-
 
 stub_maker(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/(router|coordinator|directory|shard|index|routes-admin|routes-backup|audit|cluster-restore|restore-keys)\.ts$").
-found(File, Line, Method) :-
-  ts:expr(C, _, call, Method, File, Line),
+  matchesRegex(File, "^src/(router|coordinator|directory|shard|index|routes-admin|routes-backup|audit|cluster-restore|restore-keys|residency)\.ts$").
+found(File, Line, Helper) :-
+  ts:expr(_, _, call, Helper, File, Line),
   startsWith(File, "src/"),
-  matchesRegex(Method, "^(getByName|idFromName|idFromString|newUniqueId)$"),
-  ts:operand(C, 0, Callee),
-  ts:expr(Callee, _, member, Method, _, _),
+  matchesRegex(Helper, "^(shardStub|directoryStub|coordinatorStub)$"),
   !stub_maker(File).
 
 % `env`, or a cast of it, read by a computed name.

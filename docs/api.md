@@ -20,10 +20,16 @@ browser: a token in a web page is a token anyone can read. It sends no
 CORS headers.
 
 Every `GET` route also answers `HEAD`, with the same status and headers
-and no body. `GET /health` answers `{ "status": "ok", "version": "<id>" }`,
-the id of the Worker version that served it, or `null` where the runtime
-gives none (`wrangler dev`, or a Worker without the version metadata
-binding).
+and no body. `GET /health` answers
+`{ "status": "ok", "version": "<id>", "jurisdiction": null }`: the id of
+the Worker version that served it, or `null` where the runtime gives none
+(`wrangler dev`, or a Worker without the version metadata binding), and
+the jurisdiction its data is kept in (`"eu"`, `"us"`, `"fedramp"`, or
+`null` for none; [deploying](deploying.md#data-residency)). It answers 503
+with `"status": "misconfigured"` and a `reason` when the jurisdiction
+setting is invalid, or when this Worker has found that it differs from
+the one the data is in; every other route then answers 503
+`misconfigured`.
 
 Errors are listed, with whether to retry, under [Errors](#errors).
 
@@ -537,6 +543,7 @@ one. Reads never change anything, so for a read every error is "known".
 | `overloaded`               | 503    | same key, after Retry-After | the shard is too busy; **outcome unknown** for a write      |
 | `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)      |
 | `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied          |
+| `misconfigured`            | 503    | after the operator fixes it | the deployment's settings are invalid; nothing was done     |
 | `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more          |
 
 The Worker already retries internal hiccups (a moved slot, a restarted
@@ -545,7 +552,7 @@ codes `transaction_not_prepared`, `transfer_not_prepared` and
 `slot_state_conflict` are internal and answer 500 if ever seen.
 
 Treat a write's outcome as unknown after any 5xx except `read_only`,
-`key_locked`, `stale_map` and `slot_migrating`: that includes the
+`key_locked`, `stale_map`, `slot_migrating` and `misconfigured`: that includes the
 internal codes, `overloaded` (an earlier attempt inside the Worker may
 have been applied), and an answer without a code, such as a 502, 504 or
 524 from Cloudflare or an HTML 500 page. The TypeScript client's
