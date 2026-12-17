@@ -554,6 +554,8 @@ describe("client scopes", () => {
       [`/kv/${encodeURIComponent(theirs)}`, { method: "PUT", body: "x" }],
       [`/kv/${encodeURIComponent(theirs)}`, { method: "DELETE" }],
       [`/kv?prefix=${encodeURIComponent(`{${tag}`)}`, {}],
+      [`/kv-changes?prefix=${encodeURIComponent(`{${tag}`)}`, {}],
+      [`/kv-changes?prefix=${encodeURIComponent(theirs)}`, {}],
       [
         "/batch/get",
         { method: "POST", body: JSON.stringify({ keys: [mine, theirs] }) },
@@ -577,6 +579,11 @@ describe("client scopes", () => {
     }
     expect(
       await status(as(token, `/kv?prefix=${encodeURIComponent(`{${tag}}:`)}`)),
+    ).toBe(200);
+    expect(
+      await status(
+        as(token, `/kv-changes?prefix=${encodeURIComponent(`{${tag}}:`)}`),
+      ),
     ).toBe(200);
     // Ledger access "none".
     expect(await status(as(token, `/ledger/accounts/${unique("acct")}`))).toBe(

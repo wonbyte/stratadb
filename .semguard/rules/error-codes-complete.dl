@@ -31,6 +31,7 @@ code("key_locked", "\"key_locked\"").
 code("transaction_not_prepared", "\"transaction_not_prepared\"").
 code("keys_not_colocated", "\"keys_not_colocated\"").
 code("snapshot_expired", "\"snapshot_expired\"").
+code("cursor_expired", "\"cursor_expired\"").
 code("transfer_in_progress", "\"transfer_in_progress\"").
 code("transfer_not_prepared", "\"transfer_not_prepared\"").
 code("rebalance_in_progress", "\"rebalance_in_progress\"").

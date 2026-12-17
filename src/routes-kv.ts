@@ -32,9 +32,11 @@ import {
 } from "./http";
 import {
   AUTO_KEY_PREFIX,
+  MAX_CHANGES_LIMIT,
   MAX_SCAN_LIMIT,
   prefixSlot,
   validateClientIdempotencyKey,
+  type KvChange,
   type KvItem,
 } from "./kv";
 import {
@@ -56,7 +58,11 @@ import {
 import { jurisdictionOf } from "./residency";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "./router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./routes-ledger";
-import type { PutOutcome, WriteCondition } from "./shard";
+import {
+  MAX_CHANGES_WAIT_MS,
+  type PutOutcome,
+  type WriteCondition,
+} from "./shard";
 import { MAX_VALUE_BYTES, validateKey, validatePrefix } from "./validation";
 
 /** Query parameter selecting a snapshot for GET. */
@@ -505,6 +511,127 @@ export function handleKvCollection(
   ctx: RequestContext,
 ): Promise<Response> | Response {
   return dispatch(ctx, { GET: () => listKeys(ctx) });
+}
+
+/** Changes one feed page returns when the client does not say. */
+const DEFAULT_CHANGES_LIMIT = 100;
+
+/**
+ * A change-feed cursor as the API hands it out: a format version, the
+ * slot and the slot sequence the feed has reached, the numbers in base
+ * 36 ("1.2f.k3"). Opaque to clients; the version lets a later format
+ * (several slots, say) be told apart.
+ */
+const CHANGE_CURSOR_PATTERN = /^1\.[0-9a-z]{1,2}\.[0-9a-z]{1,11}$/;
+
+/** Encodes a change-feed cursor (see CHANGE_CURSOR_PATTERN). */
+export function encodeChangeCursor(slot: number, seq: number): string {
+  return `1.${slot.toString(36)}.${seq.toString(36)}`;
+}
+
+/**
+ * Decodes a change-feed cursor that matched CHANGE_CURSOR_PATTERN.
+ * @returns the slot sequence it reached.
+ * @throws DomainError `invalid_request` when it names another slot than
+ *   the prefix's (a cursor of another prefix) or no safe integer.
+ */
+export function decodeChangeCursor(cursor: string, slot: number): number {
+  const [, slotPart = "", seqPart = ""] = cursor.split(".");
+  const seq = parseInt(seqPart, 36);
+  if (parseInt(slotPart, 36) !== slot || !Number.isSafeInteger(seq)) {
+    throw new DomainError(
+      "invalid_request",
+      "the cursor is not one this prefix's feed gave out",
+    );
+  }
+  return seq;
+}
+
+/** A change as the API returns it. */
+function changeJson(change: KvChange): Record<string, unknown> {
+  const blob = change.blob ?? null;
+  return {
+    key: change.key,
+    version: change.version,
+    ...(change.value === null
+      ? { deleted: true }
+      : blob === null
+        ? { value: change.value }
+        : { large: true, size: blobSize(blob) }),
+    ...(change.expiresAt === undefined ? {} : { expiresAt: change.expiresAt }),
+  };
+}
+
+/**
+ * GET /kv-changes?prefix=...: the changes committed under `prefix`, which
+ * must include a whole {hash tag}, in commit order. Without `cursor` it
+ * answers the cursor of now and no changes; with one, the changes after
+ * it, and the cursor to ask with next. `wait` (seconds, at most 25) holds
+ * the request until a change arrives when there is none yet.
+ *
+ * The wait is the shard's (Shard.kvChanges): the Worker passes on what is
+ * left of it on each routing attempt, so a slot that moves mid-wait is
+ * followed to its new owner for the rest of the time.
+ */
+async function listChanges(ctx: RequestContext): Promise<Response> {
+  const params = ctx.url.searchParams;
+  const prefix = params.get("prefix");
+  if (prefix === null) {
+    throw new DomainError("invalid_request", "a prefix parameter is required");
+  }
+  validatePrefix(prefix);
+  requirePrefix(ctx, prefix);
+  const slot = prefixSlot(prefix);
+  const limit =
+    optionalInteger(params.get("limit"), "limit") ?? DEFAULT_CHANGES_LIMIT;
+  if (limit < 1 || limit > MAX_CHANGES_LIMIT) {
+    throw new DomainError(
+      "invalid_request",
+      `limit must be between 1 and ${MAX_CHANGES_LIMIT}`,
+    );
+  }
+  const waitSeconds = optionalInteger(params.get("wait"), "wait") ?? 0;
+  const maxWaitSeconds = MAX_CHANGES_WAIT_MS / MILLISECONDS_PER_SECOND;
+  if (waitSeconds > maxWaitSeconds) {
+    throw new DomainError(
+      "invalid_request",
+      `wait must be between 0 and ${maxWaitSeconds} seconds`,
+    );
+  }
+  const cursor = params.get("cursor");
+  if (cursor !== null && !CHANGE_CURSOR_PATTERN.test(cursor)) {
+    throw new DomainError(
+      "invalid_request",
+      "the cursor is not one this API gave out",
+    );
+  }
+  const from = cursor === null ? null : decodeChangeCursor(cursor, slot);
+  // Date.now() is used for the wait's length only, never for ordering.
+  const deadline = Date.now() + waitSeconds * MILLISECONDS_PER_SECOND;
+  const page = await callSharedOwner(ctx.env, [prefix], (shard) =>
+    shard.kvChanges({
+      prefix,
+      from,
+      limit,
+      waitMs: Math.max(0, deadline - Date.now()),
+    }),
+  );
+  if (page === NOT_COLOCATED) {
+    throw new Error("a prefix lives in one slot");
+  }
+  return jsonResponse(200, {
+    slot,
+    cursor: encodeChangeCursor(slot, page.cursor),
+    changes: page.changes.map(changeJson),
+    more: page.more,
+  });
+}
+
+/** Handles /kv-changes: the change feed. */
+export function handleKvChanges(
+  ctx: RequestContext,
+): Promise<Response> | Response {
+  return dispatch(ctx, { GET: () => listChanges(ctx) });
 }
 
 /**

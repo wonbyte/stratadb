@@ -5,6 +5,7 @@ import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   LIMITS,
+  type KvChange,
   MAX_RESPONSE_BYTES,
   Strata,
   StrataError,
@@ -12,6 +13,7 @@ import {
 import { resetCluster } from "./cluster";
 import { callJson, unique, uniqueOnShard } from "./helpers";
 import { slotOf } from "../src/partition";
+import { encodeChangeCursor } from "../src/routes-kv";
 
 function worker(request: Request): Promise<Response> {
   return exports.default.fetch(request);
@@ -132,6 +134,100 @@ describe("client: key-value", () => {
       expect.objectContaining({ key: keys[0], value: `value ${keys[0]}` }),
       { key: "client-missing", value: null, version: null },
     ]);
+  });
+});
+
+describe("client: change feed", () => {
+  it("watches a prefix from now, and resumes from a batch's cursor", async () => {
+    const db = client();
+    const prefix = `{${unique("watch")}}:`;
+    const watch = db.kv.watchPrefix(prefix, { waitSeconds: 5 });
+    // The first batch is the cursor of now, with no changes.
+    const start = await watch.next();
+    expect(start.done).toBe(false);
+    expect(start.value?.changes).toEqual([]);
+    const cursor = start.value?.cursor as string;
+
+    await db.kv.put(`${prefix}a`, "1");
+    const first = await watch.next();
+    expect(
+      first.value?.changes.map((change: KvChange) => change.value),
+    ).toEqual(["1"]);
+    await watch.return(undefined);
+
+    await db.kv.delete(`${prefix}a`);
+    const resumed = db.kv.watchPrefix(prefix, { cursor, waitSeconds: 0 });
+    const replay = await resumed.next();
+    expect(replay.value?.changes).toEqual([
+      expect.objectContaining({ key: `${prefix}a`, value: "1" }),
+      expect.objectContaining({ key: `${prefix}a`, deleted: true }),
+    ]);
+    await resumed.return(undefined);
+    const page = await db.kv.changes(prefix, { cursor });
+    expect(page.changes).toHaveLength(2);
+    expect(page.more).toBe(false);
+  });
+
+  it("retries a request that got no answer with the same cursor", async () => {
+    const prefix = `{${unique("watch-retry")}}:`;
+    const cursors: (string | null)[] = [];
+    let failures = 0;
+    const db = client({
+      retries: 0,
+      fetch: (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === "/kv-changes") {
+          cursors.push(url.searchParams.get("cursor"));
+          if (cursors.length === 2 && failures < 2) {
+            failures += 1;
+            cursors.pop();
+            return Promise.reject(new Error("connection reset"));
+          }
+        }
+        return worker(request);
+      },
+    });
+    const watch = db.kv.watchPrefix(prefix, { waitSeconds: 0 });
+    const start = await watch.next();
+    await db.kv.put(`${prefix}k`, "v");
+    const next = await watch.next();
+    expect(failures).toBe(2);
+    expect(next.value?.changes.map((change: KvChange) => change.key)).toEqual([
+      `${prefix}k`,
+    ]);
+    expect(cursors[1]).toBe(start.value?.cursor);
+    await watch.return(undefined);
+  });
+
+  it("throws cursor_expired for a cursor the feed cannot serve", async () => {
+    const db = client();
+    const prefix = `{${unique("watch-expired")}}:`;
+    const ahead = encodeChangeCursor(slotOf(prefix), 1_000_000);
+    const watch = db.kv.watchPrefix(prefix, { cursor: ahead });
+    const error = await watch.next().catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(StrataError);
+    expect(error).toMatchObject({ status: 410, code: "cursor_expired" });
+  });
+
+  it("stops when the caller's signal aborts", async () => {
+    const db = client();
+    const prefix = `{${unique("watch-stop")}}:`;
+    const stop = new AbortController();
+    const watch = db.kv.watchPrefix(prefix, {
+      waitSeconds: 5,
+      signal: stop.signal,
+    });
+    await watch.next();
+    const waiting = watch.next().catch((thrown: unknown) => thrown);
+    stop.abort(new Error("stopped"));
+    expect(await waiting).toMatchObject({ message: "stopped" });
+  });
+
+  it("waits no longer than its attempts' time limit allows", () => {
+    expect(client({ timeoutMs: 10_000 }).longPollSeconds()).toBe(8);
+    expect(client({ timeoutMs: 0 }).longPollSeconds()).toBe(20);
+    expect(client({ timeoutMs: 60_000 }).longPollSeconds()).toBe(20);
+    expect(client({ timeoutMs: 1_000 }).longPollSeconds()).toBe(0);
   });
 });
 
