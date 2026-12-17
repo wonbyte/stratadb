@@ -226,11 +226,11 @@ and the docs site do not ship in the Worker.
     under the prefix), and a cursor whose history is gone (below the slot's snapshot floor, which
     collection raises to at least every version it deletes) or ahead of the slot answers
     `cursor_expired`. The cursor means the same on a slot's new owner: the target serves only once the move
-    is activated. Enforced: `src/kv/kv.ts` `readChanges`, `collectGarbage`, `src/shard/shard.ts` `kvChanges`;
+    is activated. Enforced: `src/kv/kv.ts` `readChanges`, `collectGarbage`, `src/shard/data-rpcs.ts` `kvChanges`;
     modelled in `specs/change-feed.spock`; `kvChanges` is listed in semguard `idempotent-retries` (a read)
     and `data-routes-call-allowed-rpcs`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
-    "unchanged"; a mismatch is a miss. Enforced: `src/kv/read-cache.ts` `readThroughCache`, `src/shard/shard.ts`
+    "unchanged"; a mismatch is a miss. Enforced: `src/kv/read-cache.ts` `readThroughCache`, `src/shard/data-rpcs.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
     `specs/read-cache.spock`. That only `src/kv/read-cache.ts` uses the Cache API, keyed under the deployment's origin from
     `cacheOrigin` and never the request's URL or Host, is checked by semguard `cache-namespace` and, by type, `cache-namespace-typed`.
@@ -324,7 +324,7 @@ and the docs site do not ship in the Worker.
 
 - paths: `src/routes/admin.ts`, `src/routes/backup.ts`, `src/backup/backup.ts`, `src/operator/restore-keys.ts`,
   `src/operator/cluster-restore.ts`, `src/shard/promotion.ts`, `src/shard/slot-moves.ts`, `src/slots/ownership.ts`, `src/shard/slot-data.ts`,
-  `src/slots/partition.ts`, `src/directory/directory.ts`, `src/shard/shard.ts`, `src/backup/changelog.ts`, `src/core/digest.ts`,
+  `src/slots/partition.ts`, `src/directory/directory.ts`, `src/shard/*.ts`, `src/backup/changelog.ts`, `src/core/digest.ts`,
   `src/core/migrations.ts`, `src/directory/orphan-sweep.ts`, `src/backup/export.ts`
 - reached by: P5 (and internally by alarms and the hourly Cron Trigger)
 - input: shard names and suffixes, times, shard counts, config JSON, client names and scopes
@@ -348,7 +348,7 @@ and the docs site do not ship in the Worker.
     newest it accepted for the slot, so a call a crashed Directory step left in flight cannot freeze,
     reopen, overwrite or activate anything once a later step or the abort reached the shard. An aborted
     move's source serves again even when its target is gone for good. Enforced: `src/slots/ownership.ts`
-    `requireOwned`, `src/shard/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard/shard.ts` (the slot
+    `requireOwned`, `src/shard/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard/slot-rpcs.ts` (the slot
     calls), `src/directory/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`, the copy of
     holds across a rollback in `specs/holds-paging.spock`, and the alarm working through moves while one
     fails for good in `specs/move-alarm.spock`; that no

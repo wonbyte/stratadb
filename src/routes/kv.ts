@@ -66,7 +66,7 @@ import {
   MAX_CHANGES_WAIT_MS,
   type PutOutcome,
   type WriteCondition,
-} from "../shard/shard";
+} from "../shard/data-rpcs";
 import {
   MAX_VALUE_BYTES,
   validateKey,

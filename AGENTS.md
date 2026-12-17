@@ -85,9 +85,12 @@ A request's path:
 
 Inside the Durable Objects:
 
-- Shard (`src/shard/shard.ts`, the RPC surface; `promotion.ts`,
-  `slot-data.ts`, `slot-moves.ts` beside it: promotion, slot copies and
-  moves): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
+- Shard (`src/shard/shard.ts`, the class bound, with the alarm; it
+  extends, one area per file, `promotion-rpcs.ts`, `backup-rpcs.ts`,
+  `slot-rpcs.ts`, `data-rpcs.ts` and `base.ts` (storage, write path,
+  alarm scheduling), so the RPC surface stays one; `schema.ts` (its
+  migrations), `promotion.ts`, `slot-data.ts`, `slot-moves.ts` beside it:
+  promotion, slot copies and moves): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
   transaction parts), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
   (ledger, transfer legs), `src/slots/ownership.ts` (slot ownership) and
   `src/slots/partition.ts` (key to slot), `src/backup/changelog.ts` and

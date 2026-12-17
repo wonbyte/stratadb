@@ -1,0 +1,252 @@
+/**
+ * The Shard's SQLite schema history, run by every Shard instance as it
+ * starts (base.ts) and again after a restored copy is discarded.
+ */
+
+import { SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS } from "../backup/backup";
+import {
+  CHANGELOG_MIGRATION_STATEMENTS,
+  CHANGELOG_TXN_MIGRATION_STATEMENTS,
+  RESTORE_STATE_MIGRATION_STATEMENTS,
+  HOLDS_COLUMNS_AT_MIGRATION_6,
+  KV_COMMITS_COLUMNS_AT_MIGRATION_10,
+  KV_LOCKS_COLUMNS_AT_MIGRATION_14,
+  KV_PARTS_COLUMNS_AT_MIGRATION_14,
+  retriggerStatements,
+  triggerStatements,
+  SNAPSHOT_TIME_MIGRATION_STATEMENTS,
+} from "../backup/changelog";
+import {
+  EXPORT_IMPORTS_MIGRATION_STATEMENTS,
+  EXPORT_MIGRATION_STATEMENTS,
+} from "../backup/export";
+import {
+  HOLD_ADOPTED_MIGRATION_STATEMENTS,
+  HOLD_ATTEMPT_MIGRATION_STATEMENTS,
+  HOLDS_MIGRATION_STATEMENTS,
+  LOST_LEGS_COLUMNS,
+  LOST_LEGS_MIGRATION_STATEMENTS,
+} from "../ledger/holds";
+import { LEDGER_MIGRATION_STATEMENTS } from "../ledger/ledger";
+import {
+  BLOB_ID_MIGRATION_STATEMENTS,
+  KV_CHANGES_INDEX_MIGRATION_STATEMENTS,
+  KV_GC_INDEX_MIGRATION_STATEMENTS,
+  KV_MIGRATION_STATEMENTS,
+  KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
+  KV_V15_MIGRATION_STATEMENTS,
+} from "../kv/kv";
+import {
+  KV_TXN_MIGRATION_STATEMENTS,
+  KV_PART_ADOPTED_MIGRATION_STATEMENTS,
+} from "../kv/txn";
+import type { Migration } from "../core/migrations";
+import {
+  PROMOTION_MIGRATION_STATEMENTS,
+  PROMOTION_END_MIGRATION_STATEMENTS,
+  PROMOTION_REOPEN_MIGRATION_STATEMENTS,
+} from "./promotion";
+import {
+  SLOT_MOVE_FENCE_MIGRATION_STATEMENTS,
+  SLOT_MOVES_MIGRATION_STATEMENTS,
+  trackingStatements,
+} from "./slot-moves";
+import { SLOTS_MIGRATION_STATEMENTS } from "../slots/ownership";
+
+/**
+ * The shard's schema history. Append only; never edit a shipped entry.
+ */
+export const SHARD_MIGRATIONS: readonly Migration[] = [
+  {
+    version: 1,
+    name: "slot ownership table",
+    statements: SLOTS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 2,
+    name: "versioned key-value tables",
+    statements: KV_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 3,
+    name: "ledger tables",
+    statements: LEDGER_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 4,
+    name: "two-phase commit holds",
+    statements: HOLDS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 5,
+    name: "change log, triggers and backup state",
+    statements: CHANGELOG_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 6,
+    name: "attempt number on holds",
+    statements: [
+      ...HOLD_ATTEMPT_MIGRATION_STATEMENTS,
+      ...retriggerStatements("holds", HOLDS_COLUMNS_AT_MIGRATION_6),
+    ],
+  },
+  {
+    version: 7,
+    name: "time of the newest snapshot",
+    statements: SNAPSHOT_TIME_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 8,
+    name: "transaction boundaries in the change log",
+    statements: CHANGELOG_TXN_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 9,
+    name: "restore bookkeeping",
+    statements: RESTORE_STATE_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 10,
+    name: "outcome of single-key writes in idempotency records",
+    statements: [
+      ...KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
+      ...retriggerStatements("kv_commits", KV_COMMITS_COLUMNS_AT_MIGRATION_10),
+    ],
+  },
+  {
+    version: 11,
+    name: "move ids and change tracking for slot copies",
+    statements: SLOT_MOVES_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 12,
+    name: "promotions of a restored copy",
+    statements: PROMOTION_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 13,
+    name: "progress of an unfinished snapshot",
+    statements: SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 14,
+    name: "multi-slot key-value transactions",
+    statements: [
+      ...KV_TXN_MIGRATION_STATEMENTS,
+      ...triggerStatements("kv_parts", KV_PARTS_COLUMNS_AT_MIGRATION_14),
+      ...triggerStatements("kv_locks", KV_LOCKS_COLUMNS_AT_MIGRATION_14),
+    ],
+  },
+  {
+    version: 15,
+    name: "expiring keys, large values, prefix scans, transaction peers",
+    statements: [
+      ...KV_V15_MIGRATION_STATEMENTS,
+      "ALTER TABLE kv_parts ADD COLUMN peers TEXT",
+      ...retriggerStatements("kv_versions", [
+        "key",
+        "seq",
+        "slot",
+        "value",
+        "written_at",
+        "superseded_seq",
+        "superseded_at",
+        "expires_at",
+        "blob",
+      ]),
+      ...retriggerStatements("kv_commits", [
+        ...KV_COMMITS_COLUMNS_AT_MIGRATION_10,
+        "peers",
+      ]),
+      ...retriggerStatements("kv_locks", [
+        ...KV_LOCKS_COLUMNS_AT_MIGRATION_14,
+        "expires_at",
+      ]),
+      ...retriggerStatements("kv_parts", [
+        ...KV_PARTS_COLUMNS_AT_MIGRATION_14,
+        "peers",
+      ]),
+    ],
+  },
+  {
+    version: 16,
+    name: "the shards a promotion handed this shard's large values to",
+    statements: [
+      // Not logged: it says where this shard's slots went, which is not
+      // data a restore of this shard should bring back.
+      "CREATE TABLE blob_heirs (shard TEXT PRIMARY KEY) WITHOUT ROWID",
+    ],
+  },
+  {
+    version: 17,
+    name: "finding a large value's object by its id",
+    statements: BLOB_ID_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 18,
+    name: "fences of slot moves",
+    statements: SLOT_MOVE_FENCE_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 19,
+    name: "ended promotions",
+    statements: PROMOTION_END_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 20,
+    name: "the attempt an adopted hold was made for",
+    statements: [
+      ...HOLD_ADOPTED_MIGRATION_STATEMENTS,
+      ...retriggerStatements("holds", [
+        ...HOLDS_COLUMNS_AT_MIGRATION_6,
+        "adopted_from",
+      ]),
+    ],
+  },
+  {
+    version: 21,
+    name: "the attempt an adopted transaction part was prepared for",
+    statements: [
+      ...KV_PART_ADOPTED_MIGRATION_STATEMENTS,
+      ...retriggerStatements("kv_parts", [
+        ...KV_PARTS_COLUMNS_AT_MIGRATION_14,
+        "peers",
+        "adopted_from",
+      ]),
+    ],
+  },
+  {
+    version: 22,
+    name: "tombstones of transfer legs a commit found lost",
+    statements: [
+      ...LOST_LEGS_MIGRATION_STATEMENTS,
+      ...triggerStatements("lost_legs", LOST_LEGS_COLUMNS),
+      ...trackingStatements("lost_legs"),
+    ],
+  },
+  {
+    version: 23,
+    name: "rounds of abandoned promotions a copy reopened",
+    statements: PROMOTION_REOPEN_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 24,
+    name: "indexes for garbage collection, commit expiry and lock scans",
+    statements: KV_GC_INDEX_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 25,
+    name: "versions in commit order, for the change feed",
+    statements: KV_CHANGES_INDEX_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 26,
+    name: "the cursor of the export to a pipeline stream",
+    statements: EXPORT_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 27,
+    name: "slot-move imports the export passes over",
+    statements: EXPORT_IMPORTS_MIGRATION_STATEMENTS,
+  },
+];

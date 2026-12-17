@@ -1,0 +1,198 @@
+/**
+ * The first class of the Shard's chain (see shard.ts): its storage, the
+ * write path every write takes, the waits of the change feed, and the
+ * scheduling of the one alarm. It serves no RPC of its own.
+ */
+
+import { DurableObject } from "cloudflare:workers";
+import { snapshotInProgress } from "../backup/backup";
+import {
+  currentLsn,
+  markTransactionEnd,
+  readBackupState,
+  unshippedCount,
+} from "../backup/changelog";
+import { hasExportPending, readExportState } from "../backup/export";
+import { nextHoldCheck, nextLostLegExpiry } from "../ledger/holds";
+import { nextBlobDelete, nextExpirySweep } from "../kv/kv";
+import { nextPartCheck } from "../kv/txn";
+import { errorFields, log } from "../core/log";
+import { runMigrations } from "../core/migrations";
+import { findSlot, type SlotRecord } from "../slots/ownership";
+import { SHARD_MIGRATIONS } from "./schema";
+
+/**
+ * How long change records wait to be shipped to R2, in milliseconds. A
+ * short batching window: long enough to put many writes in one object,
+ * short enough that little is at risk if the object's storage were lost.
+ */
+export const LOG_SHIP_DELAY_MS = 1_000;
+/** Pause between inquiries about a hold that is still undecided. */
+export const IN_DOUBT_RETRY_DELAY_MS = 10_000;
+
+/**
+ * The Shard's storage, write path and alarm scheduling, shared by every
+ * class of its chain (see shard.ts). Abstract: only `Shard` is served.
+ */
+export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
+  protected readonly sql: SqlStorage;
+
+  /**
+   * When the pending alarm is due, if this instance set one. A cache only
+   * (see `armShipping`); never relied on for correctness.
+   */
+  protected alarmAt: number | null = null;
+  /**
+   * Not before when the trash is tried again after a pass that did not
+   * finish (see BLOB_RETRY_MIN_MS, shard.ts). In memory: an eviction only
+   * brings the next try forward.
+   */
+  protected blobRetryAt = 0;
+  /** The same for the export stream (see EXPORT_RETRY_MIN_MS, shard.ts). */
+  protected exportRetryAt = 0;
+
+  /**
+   * Change-feed reads waiting for a write (`kvChanges`). In memory only:
+   * see there why losing them is harmless.
+   */
+  private readonly writeWaiters = new Set<() => void>();
+
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    // Synchronous, so the schema is current before the first request runs.
+    runMigrations(ctx.storage, SHARD_MIGRATIONS);
+  }
+
+  /**
+   * Runs a write in one synchronous SQLite transaction and makes sure the
+   * alarm will ship the change records it produced. Every write of the
+   * Shard goes through here, so no change can be left unshipped for lack
+   * of an alarm.
+   */
+  protected write<T>(apply: () => T): T {
+    const result = this.ctx.storage.transactionSync(() => {
+      const before = currentLsn(this.sql);
+      const value = apply();
+      markTransactionEnd(this.sql, before);
+      return value;
+    });
+    this.armShipping();
+    this.wakeWriteWaiters();
+    return result;
+  }
+
+  /**
+   * Resolves at the next write on this shard, or at `deadline`, whichever
+   * comes first. Every write wakes every waiter: each reads its own slot
+   * again, one indexed query, and waits on if nothing it wants landed. A
+   * write that moved the slot away (a release, a freeze) wakes it too, so
+   * it answers stale_map or slot_migrating at once and is routed on.
+   */
+  protected nextWrite(deadline: number): Promise<void> {
+    return new Promise((resolve) => {
+      const wake = (): void => {
+        clearTimeout(timer);
+        this.writeWaiters.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, Math.max(0, deadline - Date.now()));
+      this.writeWaiters.add(wake);
+    });
+  }
+
+  private wakeWriteWaiters(): void {
+    for (const wake of [...this.writeWaiters]) {
+      wake();
+    }
+  }
+
+  /**
+   * Ensures an alarm is pending no later than one shipping delay from now.
+   *
+   * `alarmAt` is an in-memory note of the pending alarm, kept only to avoid
+   * a storage write on every request. Losing it on eviction is harmless:
+   * the alarm itself is durable, and the next write simply sets it again.
+   */
+  protected armShipping(): void {
+    const now = Date.now();
+    const wanted = now + LOG_SHIP_DELAY_MS;
+    if (this.alarmAt !== null && this.alarmAt > now && this.alarmAt <= wanted) {
+      return;
+    }
+    this.alarmAt = wanted;
+    // A storage write, queued with the transaction that just committed and
+    // covered by the same output gate. waitUntil keeps the promise owned.
+    this.ctx.waitUntil(
+      this.ctx.storage.setAlarm(wanted).catch((error: unknown) => {
+        if (this.alarmAt === wanted) {
+          this.alarmAt = null;
+        }
+        log("warn", "arming shipping alarm failed", {
+          shard: this.shardName(),
+          ...errorFields(error),
+        });
+      }),
+    );
+  }
+
+  /** When the trash is next tried: its first due entry, after any wait. */
+  private nextBlobTry(): number | null {
+    const at = nextBlobDelete(this.sql);
+    return at === null ? null : Math.max(at, this.blobRetryAt);
+  }
+
+  /**
+   * Points the alarm at whichever work is due first: the earliest hold
+   * check, or shipping when records are waiting. Leaves it unset when
+   * there is nothing to do. The minimum delay keeps a hold that cannot be
+   * resolved right now from spinning the alarm.
+   */
+  protected async scheduleAlarm(): Promise<void> {
+    const now = Date.now();
+    const holdCheck = nextHoldCheck(this.sql);
+    const partCheck = nextPartCheck(this.sql);
+    const candidates = [
+      ...(holdCheck === null
+        ? []
+        : [Math.max(holdCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
+      ...(partCheck === null
+        ? []
+        : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
+      ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
+      ...(readExportState(this.sql).active && hasExportPending(this.sql)
+        ? [Math.max(this.exportRetryAt, now + LOG_SHIP_DELAY_MS)]
+        : []),
+      ...[
+        nextExpirySweep(this.sql),
+        this.nextBlobTry(),
+        nextLostLegExpiry(this.sql),
+      ]
+        .filter((at): at is number => at !== null)
+        .map((at) => Math.max(at, now + LOG_SHIP_DELAY_MS)),
+      // An unfinished snapshot carries on in the next run.
+      ...(snapshotInProgress(this.sql) &&
+      readBackupState(this.sql).restoredFrom === null
+        ? [now + LOG_SHIP_DELAY_MS]
+        : []),
+    ];
+    if (candidates.length === 0) {
+      return;
+    }
+    this.alarmAt = Math.min(...candidates);
+    await this.ctx.storage.setAlarm(this.alarmAt);
+  }
+
+  /**
+   * The name this shard was addressed by; its prefix in the backup bucket.
+   * Shards are always reached by name, so the fallback to the id is only
+   * for completeness.
+   */
+  protected shardName(): string {
+    return this.ctx.id.name ?? this.ctx.id.toString();
+  }
+
+  protected slotIs(slot: number, state: SlotRecord["state"]): boolean {
+    return findSlot(this.sql, slot)?.state === state;
+  }
+}

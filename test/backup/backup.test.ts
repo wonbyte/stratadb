@@ -23,8 +23,8 @@ import type { Result } from "../../src/core/errors";
 import {
   SNAPSHOT_EVERY_RECORDS,
   SNAPSHOT_MAX_AGE_MS,
-  type Shard,
-} from "../../src/shard/shard";
+} from "../../src/shard/backup-rpcs";
+import type { Shard } from "../../src/shard/shard";
 import {
   directory,
   emptyBackups,

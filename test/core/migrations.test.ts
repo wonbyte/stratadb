@@ -7,7 +7,8 @@ import {
   KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
 } from "../../src/coordinator/kv-commits";
 import { runMigrations, type Migration } from "../../src/core/migrations";
-import { SHARD_MIGRATIONS, type Shard } from "../../src/shard/shard";
+import { SHARD_MIGRATIONS } from "../../src/shard/schema";
+import type { Shard } from "../../src/shard/shard";
 import { freshShard, unique } from "../support/helpers";
 
 function appliedVersions(storage: DurableObjectStorage): number[] {
