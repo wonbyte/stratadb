@@ -1,0 +1,214 @@
+// The live copy of a slot's holds across a deploy or a rollback (src/slot-
+// data.ts exportHolds, and the cursor the Directory stores between pages,
+// moves.cursor).
+//
+// A slot move copies the slot's holds page by page, in (account,
+// transfer) order. After each page the Directory stores the page's cursor
+// and asks the source for the next page with it. The source may run
+// either version of the code, and the version may change between any two
+// pages, once: a rollback in the middle of a copy (or a deploy, the other
+// way round). The two versions read the same cursor differently:
+//   old  pages by account alone: a page is whole accounts, up to PAGE of
+//        them, and its cursor names the last account sent; the next page
+//        starts after that account. It ignores a cursor's `pk`.
+//   new  pages by (account, transfer) under a row budget (PAGE rows). A
+//        cursor with `pk` goes on after that transfer of that account.
+//
+// What must hold (`all_copied`): once the copy is through the holds, the
+// target has every hold. A hold left behind is a prepared transfer leg the
+// target cannot commit or abort.
+//
+// The fix (BOUNDARY): the new code ends a page where an account ends and
+// gives it the old cursor (the account alone), leaving an account that did
+// not fit to the next page, unless that account is alone in the page and
+// still does not fit: only then is it split, with `pk`. Without it
+// (`split_anywhere`, the code of 83be5c5), a page that ends inside an
+// account carries a `pk`; the old code reads that as "this account is
+// done", and its remaining holds are never sent.
+//
+// Known limit (`oversized_account`, expected to fail): an account with more
+// holds than a page has to be split, and if the code is rolled back in
+// the middle of it, the old code skips the rest of that account. The old
+// code sent such an account whole in one page, whatever its size; the new
+// one bounds the page. An account has few holds at a time (one per
+// transfer in flight), so this needs PAGE (1,000) transfers of one account
+// in flight together with a rollback during that very move.
+//
+// Abstracted away: everything but the holds (the other tables page the
+// same way and are copied before and after them), the byte budget (it
+// ends a page early like the row budget), holds changing during the copy
+// (the frozen pass sends what changed, slot-moves.spock), and lost or late
+// calls (the fences, slot-moves.spock).
+
+// Holds per account, in account order. Accounts are 0, 1 and 2.
+const HOLDS0: Int;
+const HOLDS1: Int;
+const HOLDS2: Int;
+// Rows (new) or accounts (old) per page.
+const PAGE: Int;
+// The fix.
+const BOUNDARY: Bool;
+
+type Version =
+    | Old
+    | New
+
+struct Cursor {
+    // The last account sent (whole, unless `pk`); -1 before the first.
+    acct: Int,
+    // The last row sent of that account, when the page ended inside it.
+    pk: Option<Int>,
+}
+
+struct State {
+    version: Version,
+    switched: Bool,
+    cursor: Cursor,
+    done: Bool,
+    sent: Set<Int>,
+}
+
+// Rows are numbered in (account, transfer) order.
+fn rows() -> Int {
+    HOLDS0 + HOLDS1 + HOLDS2
+}
+
+fn acct(r: Int) -> Int {
+    if r < HOLDS0 { 0 } else if r < HOLDS0 + HOLDS1 { 1 } else { 2 }
+}
+
+// The rows after a cursor as the new code reads it.
+fn after_new(c: Cursor, r: Int) -> Bool {
+    acct(r) > c.acct
+    || match c.pk {
+        Some(p) => acct(r) == c.acct && r > p,
+        None => false,
+    }
+}
+
+impl State {
+    action init() -> State {
+        any v in {Old, New} {
+            State {
+                version: v,
+                switched: false,
+                cursor: Cursor { acct: -1, pk: None },
+                done: false,
+                sent: {},
+            }
+        }
+    }
+
+    // A deploy or a rollback between two pages.
+    action switch(self) -> State {
+        require !self.switched && !self.done;
+        Self {
+            ..self,
+            switched: true,
+            version: if self.version == Old { New } else { Old },
+        }
+    }
+
+    // One page from the source, imported by the target; the Directory
+    // stores its cursor.
+    action page(self) -> State {
+        require !self.done;
+        if self.version == Old { self.old_page() } else { self.new_page() }
+    }
+
+    // Whole accounts after the cursor's account, up to PAGE of them.
+    fn old_page(self) -> State {
+        let last = self.cursor.acct + PAGE;
+        let taken = {r for r in 0..rows() if acct(r) > self.cursor.acct && acct(r) <= last};
+        Self {
+            ..self,
+            sent: self.sent | taken,
+            done: last >= 2,
+            cursor: Cursor { acct: last, pk: None },
+        }
+    }
+
+    // Up to PAGE rows after the cursor.
+    fn new_page(self) -> State {
+        let first = self.first_after();
+        let end = first + PAGE;
+        if end >= rows() {
+            Self {
+                ..self,
+                sent: self.sent | {r for r in first..rows()},
+                done: true,
+            }
+        } else {
+            let last = end - 1;
+            if acct(end) != acct(last) {
+                // The page ended where an account ended.
+                Self {
+                    ..self,
+                    sent: self.sent | {r for r in first..end},
+                    cursor: Cursor { acct: acct(last), pk: None },
+                }
+            } else if BOUNDARY && acct(first) != acct(last) {
+                // Leave the account that did not fit to the next page.
+                let kept = {r for r in first..end if acct(r) != acct(last)};
+                Self {
+                    ..self,
+                    sent: self.sent | kept,
+                    cursor: Cursor { acct: acct(last) - 1, pk: None },
+                }
+            } else {
+                Self {
+                    ..self,
+                    sent: self.sent | {r for r in first..end},
+                    cursor: Cursor { acct: acct(last), pk: Some(last) },
+                }
+            }
+        }
+    }
+
+    // The first row after the cursor, as the new code reads it. (There is
+    // one: the copy is done once a page sends the last row.)
+    fn first_after(self) -> Int {
+        {r for r in 0..rows() if after_new(self.cursor, r)}.min()
+    }
+
+    action next(self) -> State {
+        any { self.page(), self.switch(), }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn all_copied(self) -> Bool {
+        self.done ==> self.sent == {r for r in 0..rows()}
+    }
+}
+
+// Three accounts with 1, 2 and 2 holds, two rows a page: pages end inside
+// accounts, and none has more holds than a page.
+model fixed {
+    const HOLDS0 = 1;
+    const HOLDS1 = 2;
+    const HOLDS2 = 2;
+    const PAGE = 2;
+    const BOUNDARY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::all_copied];
+    deadlock = false;
+}
+
+// The code of 83be5c5: the first page is the hold of account 0 and the
+// first of account 1, with a cursor inside account 1; rolled back, the old
+// code goes on after account 1, and its second hold is never sent.
+model split_anywhere {
+    ..fixed;
+    const BOUNDARY = false;
+    expect = invariant(State::all_copied);
+}
+
+// The known limit (see the header): account 1 has more holds than a page,
+// so the new code splits it, and a rollback then skips its rest.
+model oversized_account {
+    ..fixed;
+    const HOLDS1 = 3;
+    expect = invariant(State::all_copied);
+}

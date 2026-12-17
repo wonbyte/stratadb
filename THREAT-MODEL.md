@@ -177,7 +177,7 @@ and the docs site do not ship in the Worker.
     taken from a prepared part (`src/kv.ts` `commitKeys`, `src/kv-txn.ts`); modelled in
     `specs/kv-idempotency.spock`. Collecting expired and superseded versions never changes what a reader
     sees, so an overwritten value never comes back (`src/kv.ts` `writeVersion`, `collectGarbage`);
-    modelled in `specs/ttl-gc.spock`.
+    modelled in `specs/ttl-gc.spock`, and the order a batch takes rows in, in `specs/gc-batch.spock`.
   - A confirmed read serves a cached value only when its SHA-256 matches the digest the shard sends with
     "unchanged"; a mismatch is a miss. Enforced: `src/read-cache.ts` `readThroughCache`, `src/shard.ts`
     `readLatest`; modelled, with the `max-stale` bound and `minSnapshot` read-your-writes, in
@@ -298,7 +298,9 @@ and the docs site do not ship in the Worker.
     reopen, overwrite or activate anything once a later step or the abort reached the shard. An aborted
     move's source serves again even when its target is gone for good. Enforced: `src/slots.ts`
     `requireOwned`, `src/slot-moves.ts` `requireFresh`, `requireNewerMove`, `src/shard.ts` (the slot
-    calls), `src/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`; that no
+    calls), `src/directory.ts` (`moveOn`, `abortMove`); modelled in `specs/slot-moves.spock`, the copy of
+    holds across a rollback in `specs/holds-paging.spock`, and the alarm working through moves while one
+    fails for good in `specs/move-alarm.spock`; that no
     fence, version or sequence number is taken from the clock is checked by semguard `clock-orders-nothing`.
   - I18 A restore from R2 that succeeds gives exactly the source's state at the LSN it reports, never a
     state with a missing log taken as nothing to replay, and every point inside the retention window stays

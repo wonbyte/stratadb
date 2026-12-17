@@ -10,6 +10,15 @@ changes.
 
 ### Unreleased
 
+- Checks: three new spock specs, each with a model of the code and one of
+  the bug PR #43 fixed (expected to fail). `move-alarm`: the Directory's
+  alarm with a move that fails for good still finishes every other move.
+  `holds-paging`: holds copied across a rollback in the middle of a move
+  all reach the target, with `oversized_account` recording the known
+  limit (an account with more holds than a page). `gc-batch`: collecting
+  a batch at a time never brings a deleted value back, in the new order
+  and the old one. Spock stays at 0.18.0, still its latest release.
+
 - Review fixes (each with a test that fails without it):
   - Key-value: `If-None-Match` follows RFC 9110 (weak validators, lists,
     `*`); `HEAD` on a large value reads only the object's size; an upload
