@@ -24,6 +24,25 @@ changes.
   `objects-in-jurisdiction-typed`: no namespace method is called outside
   `src/residency.ts`. docs/deploying.md, "Data residency"; THREAT-MODEL.md,
   G10 and N7.
+- Durable Objects and deploys:
+  - `wrangler.jsonc` sets `durable_objects.code_update_strategy` to
+    `deferred` with a `max_delay` of 300 seconds (Cloudflare's default,
+    now written out and checked by test/repo-config.test.ts): a busy
+    object finishes on the old code for up to five minutes after a
+    deploy. The runbook's "Deploying" says what that means for
+    rebalancing and promotions, and how to deploy an urgent fix with
+    `--durable-objects-code-update-mode immediate`.
+  - test/eviction.test.ts evicts objects where they hold state in
+    memory (a shard's alarm note and trash back-off, a failed restore, a
+    multi-slot transaction after its decision, a promotion between its
+    steps) and checks that each finishes from storage alone. No bug
+    found.
+  - Discarding a restored copy no longer calls `deleteAlarm` before
+    `deleteAll`, which deletes the alarm too at our compatibility date;
+    a test checks that no alarm is left.
+  - The runbook covers the dashboard's per-instance log filter
+    (`$workers.durableObjectId`, with traces kept off), the Memory Usage
+    chart and the Durable Object namespaces' Deployments tab.
 
 - Fixes from a third review:
   - A shard whose large-value trash is due no longer wakes about once a

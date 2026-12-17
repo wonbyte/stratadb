@@ -468,6 +468,7 @@ flowchart LR
 | Fault injection         | `test/chaos.ts`                 | dropped requests and replies, duplicates, overload, evictions  |
 | Linearizability checker | `test/linearizability.ts`       | concurrent histories of one key against a register model       |
 | Crash matrices          | coordinator and directory tests | every durable step of 2PC and of a slot move                   |
+| Eviction tests          | `test/eviction.test.ts`         | objects dropped from memory mid-work finish from storage alone |
 | Load test               | `scripts/load.mjs`              | throughput and latency, then balances, counters and the audit  |
 | Models                  | `specs/*.spock`                 | every interleaving of the riskiest protocols, at a small size  |
 | Security rules          | `.semguard/rules/*.dl`          | the security invariants, over the code's syntax                |

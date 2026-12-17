@@ -1368,7 +1368,8 @@ export class Shard extends DurableObject<Cloudflare.Env> {
         `shard ${this.shardName()} is being promoted (promotion ${promotion}); it can be discarded once that is over`,
       );
     }
-    await this.ctx.storage.deleteAlarm();
+    // deleteAll deletes the alarm too (compatibility date 2026-02-24 on;
+    // backup.test.ts checks it).
     this.alarmAt = null;
     await this.ctx.storage.deleteAll();
     // deleteAll removed the schema too: recreate it, empty.

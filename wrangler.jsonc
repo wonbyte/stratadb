@@ -45,7 +45,19 @@
       { "name": "SHARD", "class_name": "Shard" },
       { "name": "DIRECTORY", "class_name": "Directory" },
       { "name": "COORDINATOR", "class_name": "Coordinator" }
-    ]
+    ],
+    // After a deploy, an object that is busy keeps running the old code
+    // for up to max_delay seconds before it restarts on the new code
+    // (Cloudflare's default since 2026-10-30, written out so that a change
+    // to the default does not change it here). The old and the new code
+    // already run side by side for that long, which is why every schema
+    // and RPC change is expand-then-contract (AGENTS.md); in exchange a
+    // Coordinator usually finishes the two-phase commit it is in the
+    // middle of instead of leaving it to its recovery alarm. For an
+    // urgent fix, deploy with `--durable-objects-code-update-mode
+    // immediate` (docs/runbook.md, "Deploying"). test/repo-config.test.ts
+    // fails if this is removed or changed.
+    "code_update_strategy": { "mode": "deferred", "max_delay": 300 }
   },
   // SHARD_MAP: the shard map is published here as a routing hint.
   // CONFIG: runtime settings an operator can change without a deploy.
