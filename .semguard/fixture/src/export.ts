@@ -32,4 +32,6 @@ export function goodCursorWrites(): void {
   );
   sql.exec("INSERT INTO export_state (id, exported_lsn) VALUES (1, 0)");
   sql.exec("DELETE FROM export_state");
+  sql.exec("CREATE TABLE export_imports (from_lsn INTEGER PRIMARY KEY)");
+  sql.exec("UPDATE export_imports SET to_lsn = ? WHERE to_lsn = ?", 2, 1);
 }

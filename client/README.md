@@ -341,6 +341,13 @@ value read with `get` or `getBytes` too. A body that stalls is given up
 and retried like a lost connection; raise `timeoutMs` (or pass 0 and a
 `signal`) to read large values over a slow link.
 
+A long poll of the change feed (`kv.changes` with `waitSeconds`) is
+given `timeoutMs` plus its wait, since the server holds the answer that
+long when nothing is new. `kv.watchPrefix` waits 20 seconds a request,
+or two seconds under `timeoutMs`; with a wait of 0 it pauses (at least a
+second, then the retry backoff) after each empty page rather than ask
+again at once.
+
 ## License
 
 [Apache License 2.0](LICENSE).

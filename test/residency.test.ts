@@ -16,7 +16,7 @@
 
 import { createExecutionContext, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DomainError } from "../src/errors";
 import worker from "../src/index";
 import { JURISDICTIONS, parseJurisdiction } from "../src/jurisdiction";
@@ -25,11 +25,15 @@ import {
   coordinatorStub,
   directoryStub,
   holdIfStranded,
-  inConfiguredJurisdiction,
+  type ObjectIds,
   requireResidency,
   RESIDENCY_KV_KEY,
+  RESIDENCY_RECHECK_MS,
   shardStub,
   STRANDED_ALARM_DELAY_MS,
+  STRANDED_GRACE_MS,
+  STRANDED_SHORT_DELAY_MS,
+  STRANDED_SINCE_KEY,
 } from "../src/residency";
 import { clearMapCache } from "../src/router";
 import { SHARD_MAP_KV_KEY } from "../src/shard-map";
@@ -356,6 +360,73 @@ describe("a change of jurisdiction", () => {
     await requireResidency(eu);
   });
 
+  /** The test env whose CONFIG reads no record and refuses every write. */
+  function unwritable(jurisdiction: string): {
+    env: Cloudflare.Env;
+    asked: Asked;
+    puts: () => number;
+  } {
+    let puts = 0;
+    const { env: base, asked } = envIn(jurisdiction);
+    return {
+      asked,
+      puts: () => puts,
+      env: {
+        ...base,
+        CONFIG: {
+          get: () => Promise.resolve(null),
+          put: () => {
+            puts++;
+            return Promise.reject(new Error("KV PUT failed: 429"));
+          },
+        },
+      } as unknown as Cloudflare.Env,
+    };
+  }
+
+  // On the upgrade of a busy deployment every isolate writes the first
+  // record at once, and KV refuses most of the writes: that must not
+  // refuse the requests (503 unavailable) where the record would only say
+  // what the deployment already does.
+  it("serves with none configured when the first record cannot be written", async () => {
+    await env.SHARD_MAP.put(SHARD_MAP_KV_KEY, "{}");
+    const { env: none, puts } = unwritable("");
+    let now = 5_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      await requireResidency(none);
+      expect(puts()).toBe(1);
+      // Served again without a write until the recheck...
+      now += RESIDENCY_RECHECK_MS - 1;
+      await requireResidency(none);
+      expect(puts()).toBe(1);
+      // ...then written again.
+      now += 1;
+      await requireResidency(none);
+      expect(puts()).toBe(2);
+    } finally {
+      vi.restoreAllMocks();
+    }
+    // Through the Worker too.
+    clearResidencyCache();
+    const served = await send(none, `/kv/${unique("unwritten")}`);
+    expect(served.status).toBe(404);
+  });
+
+  // With a jurisdiction configured nothing may be created before the
+  // record is: objects made in eu with no record would later be taken for
+  // data with none.
+  it("refuses with a jurisdiction configured when the first record cannot be written", async () => {
+    const { env: eu, asked } = unwritable("eu");
+    await expect(requireResidency(eu)).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    const refused = await send(eu, `/kv/${unique("unwritten")}`);
+    expect(refused.status).toBe(503);
+    expect(await errorOf(refused)).toBe("unavailable");
+    expect(asked).toEqual({ SHARD: [], DIRECTORY: [], COORDINATOR: [] });
+  });
+
   it("fails closed when the record cannot be read", async () => {
     const broken = {
       ...env,
@@ -384,39 +455,167 @@ describe("an invalid jurisdiction", () => {
   });
 });
 
+/** A DurableObjectId double: its name and its place, told apart by key. */
+interface IdDouble {
+  readonly name?: string | undefined;
+  readonly jurisdiction?: string | undefined;
+  readonly key: string;
+  equals(other: IdDouble): boolean;
+}
+
+function idDouble(
+  key: string,
+  name?: string,
+  jurisdiction?: string,
+): DurableObjectId {
+  const id: IdDouble = {
+    name,
+    jurisdiction,
+    key,
+    equals: (other) => other.key === key,
+  };
+  return id as unknown as DurableObjectId;
+}
+
+/**
+ * A namespace double whose ids differ by jurisdiction, as Cloudflare's
+ * do: the name `n` is the key `/n` with none, `j/n` in jurisdiction `j`.
+ */
+function placedIds(jurisdiction = ""): ObjectIds {
+  return {
+    idFromName: (name) => idDouble(`${jurisdiction}/${name}`),
+    jurisdiction: (j) => placedIds(j),
+  };
+}
+
+/** An object state double: its id, its alarms and a key-value storage. */
+function stateDouble(id: DurableObjectId): {
+  ctx: DurableObjectState;
+  alarms: number[];
+  stored: Map<string, unknown>;
+} {
+  const alarms: number[] = [];
+  const stored = new Map<string, unknown>();
+  const storage = {
+    setAlarm: (at: number) => {
+      alarms.push(at);
+      return Promise.resolve();
+    },
+    get: (key: string) => Promise.resolve(stored.get(key)),
+    put: (key: string, value: unknown) => {
+      stored.set(key, value);
+      return Promise.resolve();
+    },
+    delete: (key: string) => Promise.resolve(stored.delete(key)),
+  };
+  return {
+    ctx: { id, storage } as unknown as DurableObjectState,
+    alarms,
+    stored,
+  };
+}
+
 describe("an object outside the configured jurisdiction", () => {
-  it("is told apart by its own id", () => {
-    const { env: eu } = envIn("eu");
-    const { env: none } = envIn("");
-    const { env: bad } = envIn("mars");
-    expect(inConfiguredJurisdiction(eu, "eu")).toBe(true);
-    expect(inConfiguredJurisdiction(eu, undefined)).toBe(false);
-    expect(inConfiguredJurisdiction(none, undefined)).toBe(true);
-    expect(inConfiguredJurisdiction(none, "eu")).toBe(false);
-    expect(inConfiguredJurisdiction(bad, undefined)).toBe(false);
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it("holds its alarm for later instead of acting", async () => {
+  it("is told apart by ctx.id.jurisdiction when it has one", async () => {
     const { env: eu } = envIn("eu");
-    const alarms: number[] = [];
-    const ctx = {
-      id: { jurisdiction: undefined },
-      storage: {
-        setAlarm: (at: number) => {
-          alarms.push(at);
-          return Promise.resolve();
-        },
-      },
-    } as unknown as DurableObjectState;
-    const before = Date.now();
-    const held = await holdIfStranded(ctx, eu);
-    expect(held).not.toBeNull();
-    expect(held).toBeGreaterThanOrEqual(before + STRANDED_ALARM_DELAY_MS);
-    expect(alarms).toEqual([held]);
     const { env: none } = envIn("");
-    expect(await holdIfStranded(ctx, none)).toBeNull();
-    expect(alarms).toHaveLength(1);
+    const inEu = stateDouble(idDouble("eu/x", "x", "eu"));
+    expect(await holdIfStranded(inEu.ctx, eu, placedIds())).toBeNull();
+    expect(await holdIfStranded(inEu.ctx, none, placedIds())).not.toBeNull();
+    const inNone = stateDouble(idDouble("/x", "x"));
+    expect(await holdIfStranded(inNone.ctx, none, placedIds())).toBeNull();
   });
+
+  // ctx.id.jurisdiction may be absent inside an object even in a
+  // jurisdiction (workerd shows none): the object then compares its id
+  // with the one its name has in the configured jurisdiction, instead of
+  // taking itself for an object with none and holding its alarm forever.
+  it("is told apart by its id and name without ctx.id.jurisdiction", async () => {
+    const { env: eu } = envIn("eu");
+    const { env: none } = envIn("");
+    const inEu = stateDouble(idDouble("eu/x", "x"));
+    expect(await holdIfStranded(inEu.ctx, eu, placedIds())).toBeNull();
+    expect(inEu.alarms).toEqual([]);
+    expect(await holdIfStranded(inEu.ctx, none, placedIds())).not.toBeNull();
+    const inNone = stateDouble(idDouble("/x", "x"));
+    expect(await holdIfStranded(inNone.ctx, none, placedIds())).toBeNull();
+    expect(await holdIfStranded(inNone.ctx, eu, placedIds())).not.toBeNull();
+  });
+
+  it("is not held when it can tell neither", async () => {
+    const { env: eu } = envIn("eu");
+    const unknown = stateDouble(idDouble("?"));
+    expect(await holdIfStranded(unknown.ctx, eu, placedIds())).toBeNull();
+    expect(unknown.alarms).toEqual([]);
+  });
+
+  // A mistaken deploy reverted soon must not stall every alarm for an
+  // hour: the first holds, and those for an invalid setting, are short.
+  it("holds briefly at first, for an hour once it stays outside", async () => {
+    const { env: eu } = envIn("eu");
+    const { env: none } = envIn("");
+    const { ctx, alarms, stored } = stateDouble(idDouble("/x", "x"));
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    expect(await holdIfStranded(ctx, eu, placedIds())).toBe(
+      now + STRANDED_SHORT_DELAY_MS,
+    );
+    expect(stored.get(STRANDED_SINCE_KEY)).toBe(now);
+    now += STRANDED_GRACE_MS - 1;
+    expect(await holdIfStranded(ctx, eu, placedIds())).toBe(
+      now + STRANDED_SHORT_DELAY_MS,
+    );
+    now += 1;
+    expect(await holdIfStranded(ctx, eu, placedIds())).toBe(
+      now + STRANDED_ALARM_DELAY_MS,
+    );
+    expect(alarms).toHaveLength(3);
+    // Set back: it acts, forgets the hold, and a later one starts short.
+    expect(await holdIfStranded(ctx, none, placedIds())).toBeNull();
+    expect(stored.has(STRANDED_SINCE_KEY)).toBe(false);
+    now += STRANDED_ALARM_DELAY_MS;
+    expect(await holdIfStranded(ctx, eu, placedIds())).toBe(
+      now + STRANDED_SHORT_DELAY_MS,
+    );
+  });
+
+  it("holds briefly while the setting is invalid", async () => {
+    const { env: bad } = envIn("mars");
+    const { ctx, stored } = stateDouble(idDouble("/x", "x"));
+    const now = 2_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    expect(await holdIfStranded(ctx, bad, placedIds())).toBe(
+      now + STRANDED_SHORT_DELAY_MS,
+    );
+    expect(stored.size).toBe(0);
+  });
+
+  /** env.SHARD and the others as namespaces whose ids differ by place. */
+  function placedEnv(jurisdiction: string): Cloudflare.Env {
+    const placed = <T extends DurableObjectNamespace<never>>(namespace: T): T =>
+      new Proxy(namespace, {
+        get(target, property) {
+          if (property === "jurisdiction") {
+            return (j: string) => ({
+              idFromName: (name: string) => target.idFromName(`${j}/${name}`),
+            });
+          }
+          const value: unknown = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    return {
+      ...env,
+      JURISDICTION: jurisdiction,
+      SHARD: placed(env.SHARD as never),
+      DIRECTORY: placed(env.DIRECTORY as never),
+      COORDINATOR: placed(env.COORDINATOR as never),
+    } as unknown as Cloudflare.Env;
+  }
 
   it.each(["SHARD", "DIRECTORY", "COORDINATOR"] as const)(
     "%s holds its alarm",
@@ -425,14 +624,34 @@ describe("an object outside the configured jurisdiction", () => {
       await runInDurableObject(stub, async (instance, state) => {
         // The object runs with an env that names a jurisdiction its id
         // (none, in workerd) is not in.
-        Object.defineProperty(instance, "env", {
-          value: { ...env, JURISDICTION: "eu" },
-        });
+        Object.defineProperty(instance, "env", { value: placedEnv("eu") });
         const before = Date.now();
         await (instance as unknown as { alarm(): Promise<void> }).alarm();
         expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(
-          before + STRANDED_ALARM_DELAY_MS,
+          before + STRANDED_SHORT_DELAY_MS,
         );
+        expect(await state.storage.get(STRANDED_SINCE_KEY)).toBeTypeOf(
+          "number",
+        );
+      });
+    },
+  );
+
+  it.each(["SHARD", "DIRECTORY", "COORDINATOR"] as const)(
+    "%s in the configured jurisdiction acts without ctx.id.jurisdiction",
+    async (binding) => {
+      const stub = env[binding].getByName(unique(`placed-${binding}`));
+      await runInDurableObject(stub, async (_instance, state) => {
+        expect(state.id.jurisdiction).toBeUndefined();
+        // The namespace in "eu" gives this object's own id for its name:
+        // the object is where the configuration says.
+        const { env: eu } = envIn("eu");
+        expect(await holdIfStranded(state, eu, eu[binding])).toBeNull();
+        // In a namespace whose eu ids differ, it is outside.
+        const placed = placedEnv("eu");
+        expect(
+          await holdIfStranded(state, placed, placed[binding]),
+        ).not.toBeNull();
       });
     },
   );

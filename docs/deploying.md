@@ -99,9 +99,14 @@ checks and prints, in full.
    `CLOUDFLARE_ACCOUNT_ID`.
 3. **Choose the names** in `cloudflare.config.ts`. The defaults work for a first
    try; for a deployment you keep, look at each:
-   - `worker.name` and `env.DEPLOYMENT`: the Worker's name, unique in the
-     account. Keep the two equal: `DEPLOYMENT` namespaces the read cache.
-     A different name is a different deployment, with its own Durable
+   - `NAME`, the constant at the top: the Worker's name, unique in the
+     account. It is `worker.name`, `env.DEPLOYMENT` (which namespaces the
+     read cache) and the `worker` of the three Durable Object bindings
+     (`SHARD`, `DIRECTORY`, `COORDINATOR`), which name the Worker that
+     exports their classes: a binding left naming another Worker would bind
+     that Worker's objects and read and write its data. Change the
+     constant, not one of its uses; `npm run setup` and the tests fail if
+     a binding or `DEPLOYMENT` differs from the name. A different name is a different deployment, with its own Durable
      Object data and KV namespaces, but not its own bucket, dataset or
      rate limits: those are the names below, and a second deployment in
      the same account must change each of them too.
@@ -301,30 +306,35 @@ kept for it, and it costs nothing.
    GB as JSON and $0.06 per GB as Parquet or Iceberg, each beyond the 50 GB
    a month included with Workers Paid (1 GB on Workers Free); R2 storage
    and operations are billed as usual. A key-value record repeats its
-   value and adds about 200 bytes; changing a key exports the new version
-   and, when the old one is marked superseded, that one again (dropped as a
-   duplicate when you query). So budget about twice the bytes written, as
-   for the backups. Check
+   value and adds about 200 bytes, and each version is exported once. So
+   budget a little over the bytes written. Check
    [Pipelines pricing](https://developers.cloudflare.com/basin-pipelines/platform/pricing/)
    for the current figures.
 4. Query. Records arrive at least once, so drop duplicates by each
-   table's natural key. The examples name the tables `kv_versions`,
-   `accounts` and `entries` in a namespace `stratadb`; use the names your
-   sinks write to. A key's history:
+   table's natural key alone: `(key, seq)` for a key-value version,
+   `(account_id, version)` for an account or an entry. Not by `shard`,
+   `lsn` or `committed_at` (the record's `at`): a copy of the same row can
+   carry other ones (an older version of stratadb exported a version again
+   when it was superseded, and a moved slot again from its new shard).
+   The examples name the tables `kv_versions`, `accounts` and `entries` in
+   a namespace `stratadb`; use the names your sinks write to. A key's
+   history, timed by the version's own `written_at`:
 
    ```sql
-   SELECT DISTINCT key, seq, op, value, committed_at
+   SELECT DISTINCT key, seq, op, value, written_at
    FROM stratadb.kv_versions
    WHERE key = 'user:42'
    ORDER BY seq;
    ```
 
-   An account's balance over time (one row per version):
+   An account's balance over time (one row per version, at the first time
+   it was logged):
 
    ```sql
-   SELECT DISTINCT account_id, version, balance, committed_at
+   SELECT account_id, version, balance, min(committed_at) AS committed_at
    FROM stratadb.accounts
    WHERE account_id = 'alice'
+   GROUP BY account_id, version, balance
    ORDER BY version;
    ```
 
@@ -333,8 +343,10 @@ kept for it, and it costs nothing.
    ```sql
    SELECT date_trunc('day', committed_at) AS day,
           sum(amount) AS credited
-   FROM (SELECT DISTINCT account_id, version, amount, committed_at
-         FROM stratadb.entries)
+   FROM (SELECT account_id, version, amount,
+                min(committed_at) AS committed_at
+         FROM stratadb.entries
+         GROUP BY account_id, version, amount)
    WHERE amount > 0
    GROUP BY 1
    ORDER BY 1;
@@ -342,24 +354,28 @@ kept for it, and it costs nothing.
 
 What a record holds, every field of which is in the stream schema:
 
-| Field                                                                                     | In        | Meaning                                                                                             |
-| ----------------------------------------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------- |
-| `v`                                                                                       | all       | The schema version, 1. A breaking change gets a new number.                                         |
-| `shard`, `lsn`                                                                            | all       | The shard that logged the change and its log sequence number: one change.                           |
-| `at`                                                                                      | all       | When the change committed, in milliseconds since the epoch.                                         |
-| `tbl`                                                                                     | all       | `kv_versions`, `accounts` or `entries`.                                                             |
-| `op`                                                                                      | all       | `put`, or `del` for a key-value delete (a version without a value).                                 |
-| `key`, `seq`, `slot`, `value`, `written_at`, `expires_at`, `blob`                         | key-value | A key's version: `seq` orders a key's versions; `value` is null for a delete and for a large value. |
-| `account_id`, `slot`, `kind`, `balance`, `version`                                        | accounts  | An account's balance after its `version`-th entry (0: created).                                     |
-| `account_id`, `version`, `slot`, `transfer_id`, `counterparty`, `amount`, `balance_after` | entries   | One ledger entry; `amount` is signed, in minor units.                                               |
+| Field                                                                                     | In        | Meaning                                                                                              |
+| ----------------------------------------------------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------- |
+| `v`                                                                                       | all       | The schema version, 1. A breaking change gets a new number.                                          |
+| `shard`, `lsn`                                                                            | all       | The shard that logged the change and its log sequence number: one change.                            |
+| `at`                                                                                      | all       | When the shard logged the change (its transaction committed), in ms since the epoch. Orders nothing. |
+| `tbl`                                                                                     | all       | `kv_versions`, `accounts` or `entries`.                                                              |
+| `op`                                                                                      | all       | `put`, or `del` for a key-value delete (a version without a value).                                  |
+| `key`, `seq`, `slot`, `value`, `written_at`, `expires_at`, `blob`                         | key-value | A key's version: `seq` orders a key's versions; `value` is null for a delete and for a large value.  |
+| `account_id`, `slot`, `kind`, `balance`, `version`                                        | accounts  | An account's balance after its `version`-th entry (0: created).                                      |
+| `account_id`, `version`, `slot`, `transfer_id`, `counterparty`, `amount`, `balance_after` | entries   | One ledger entry; `amount` is signed, in minor units.                                                |
 
 Not exported: internal state (slot ownership, idempotency records, locks
 and parts of transactions in progress, holds of transfers not yet
 decided), the removal of old versions by garbage collection or of a slot's
-rows after it moved, and the content of large values (stored in R2; the
-record says `blob: true` but not the object's name). A slot that moves to
-another shard is exported again by the shard it moved to, with the same
-natural keys. The exported data leaves the shards for the stream and the
+rows after it moved, the marking of a version as superseded (the version
+itself is exported once, when it is written), and the content of large
+values (stored in R2; the record says `blob: true` but not the object's
+name). A slot that moves to another shard is not exported again by the
+shard it moved to: its rows were exported by the shard that committed
+them, and its new shard exports only what it commits from then on. (A
+move made while the export was off there, or by a server from before
+2026-12-17, is exported again, under the same natural keys.) The exported data leaves the shards for the stream and the
 bucket you chose: whoever can read them reads keys, values and ledger
 entries (THREAT-MODEL.md, A7).
 
@@ -421,6 +437,14 @@ With a jurisdiction set:
 - **`npm run dev` and the tests** run with no jurisdiction: workerd does
   not implement them. Do not set `JURISDICTION` in `.dev.vars`.
 
+On the upgrade of a deployment that holds data and has no record yet,
+with no jurisdiction set, every isolate writes the record at once, and
+KV refuses most of those writes (about one a second to a key): a request
+whose write failed is served anyway, the isolate writes again 30 seconds
+later, and the log says `data residency record not written: served,
+written again later`. With a jurisdiction set, a failed first write
+refuses the request (503 `unavailable`); retry it.
+
 **Do not change it in a new deployment's first minutes either.** The
 first request records the jurisdiction in KV, which takes up to a minute
 to reach every location and has no compare-and-set. A location that has
@@ -443,9 +467,21 @@ configured jurisdiction differs from the recorded one, every request but
 isolate has seen it, the hourly orphan sweep does not run, the log says
 `data residency mismatch: requests refused` once per isolate, and objects
 of the earlier jurisdiction hold their alarms (`object outside the
-configured jurisdiction: alarm held`) rather than act on the new ones. An
-invalid value (anything but empty, `eu`, `us` or `fedramp`) is refused
-the same way, and `/health` says so. The fix is to deploy again with the
+configured jurisdiction: alarm held`) rather than act on the new ones:
+they look again every minute for their first 15 minutes outside, then
+every hour, so a mistaken deploy reverted within those minutes holds
+transfers, moves and backups for about a minute more. An object tells its
+jurisdiction from its id (`ctx.id.jurisdiction`, or, where the platform
+leaves that out, by comparing its id with the one its name has in the
+configured jurisdiction). One that knows neither its jurisdiction nor its
+name is not held, and logs `object jurisdiction unknown: alarm not held`
+once per isolate: every object here is reached by name, so this is not
+expected, but if the log shows it after a change, its alarms may call the
+new jurisdiction's objects; deploy the recorded jurisdiction again at
+once. An invalid value (anything but empty, `eu`, `us` or `fedramp`) is
+refused the same way, and `/health` says so; objects hold their alarms
+for a minute at a time while it lasts (`JURISDICTION invalid: alarm
+held`). The fix is to deploy again with the
 recorded jurisdiction. Only if the record itself is wrong or unreadable
 (the log says which), and you know where the data is, set it by hand:
 `npx cf kv keys put residency --namespace-id <CONFIG's id> --body '{"jurisdiction":"eu"}'`

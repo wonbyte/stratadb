@@ -6,18 +6,17 @@ import * as entrypoint from "./src/index" with { type: "cf-worker" };
 // the `cf` CLI (https://github.com/cloudflare/cf), which builds stratadb
 // with Wrangler's bundler underneath. Nothing in it belongs to a Cloudflare
 // account. To deploy your own copy, read docs/deploying.md: change the
-// Worker name, the bucket and dataset names and the rate limits if you
+// Worker name (NAME, below), the bucket and dataset names and the rate limits if you
 // like, set the two secrets and deploy.
 //
 // Each Worker name is a separate deployment, with its own Durable Object
 // data and KV namespaces. The bucket, the dataset and the rate limits'
 // namespaces are named here, not derived from the Worker's name: a second
-// deployment in the same account that changes only `name` shares them.
+// deployment in the same account that changes only NAME shares them.
 // Give each deployment its own: the first deployment to write to a bucket
-// claims it under its DEPLOYMENT (src/bucket-owner.ts), and one with another
-// DEPLOYMENT is refused every backup and large value until it has a bucket
-// of its own. The claim goes by DEPLOYMENT, not `name`, so a copy that
-// changes only `name` is not refused: change both.
+// claims it under its DEPLOYMENT (src/bucket-owner.ts, which is NAME), and
+// one with another DEPLOYMENT is refused every backup and large value until
+// it has a bucket of its own.
 //
 // What this file cannot hold: the Durable Objects' code update strategy is
 // a deploy option, not configuration. stratadb deploys with Cloudflare's
@@ -29,9 +28,17 @@ import * as entrypoint from "./src/index" with { type: "cf-worker" };
 // finishes the two-phase commit it is in the middle of instead of leaving
 // it to its recovery alarm. docs/runbook.md, "Deploying", gives the flags,
 // and `--durable-objects-code-update-mode immediate` for an urgent fix.
+
+// The Worker's name: one constant for `name`, DEPLOYMENT and the Durable
+// Object bindings, which name the Worker that exports their classes. A
+// binding left naming another Worker would bind that Worker's objects and
+// read and write its data: change the name here only.
+// test/repo-config.test.ts and `npm run setup` check the three bindings.
+const NAME = "stratadb";
+
 export default defineConfig({
   worker: {
-    name: "stratadb",
+    name: NAME,
     compatibilityDate: "2026-11-27",
     // The module itself, not its path: `cf workers types` then types
     // `ctx.exports` and the `exports` of `cloudflare:workers` from it.
@@ -74,8 +81,8 @@ export default defineConfig({
       // DEPLOYMENT names the read cache's namespace. It must differ between
       // deployments that could share a zone's cache, and must not depend on
       // the address a request used: public and service-binding traffic
-      // share it. Keep it equal to the Worker's name.
-      DEPLOYMENT: bindings.text("stratadb"),
+      // share it. It is the Worker's name.
+      DEPLOYMENT: bindings.text(NAME),
       // JURISDICTION: data residency (docs/deploying.md, "Data residency").
       // Empty: none, Cloudflare places the Durable Objects anywhere. Set to
       // "eu", "us" or "fedramp" to create every Shard, Directory and
@@ -120,15 +127,15 @@ export default defineConfig({
       // enabled fails with a clear error.
       BACKUPS: bindings.r2({ name: "stratadb-backups" }),
       SHARD: bindings.durableObject({
-        worker: "stratadb",
+        worker: NAME,
         exportName: "Shard",
       }),
       DIRECTORY: bindings.durableObject({
-        worker: "stratadb",
+        worker: NAME,
         exportName: "Directory",
       }),
       COORDINATOR: bindings.durableObject({
-        worker: "stratadb",
+        worker: NAME,
         exportName: "Coordinator",
       }),
       // The running version's id and upload time, reported by /health.

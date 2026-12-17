@@ -8,7 +8,9 @@
 // otherwise it reads the record. A record that differs refuses it. No record: if the shard map
 // (SHARD_MAP) is published and a jurisdiction is configured, it is refused (the data predates
 // the record, so it has none); else the configured jurisdiction is written as the record and the
-// request goes on. A request that goes on may create Durable Objects (the Directory bootstraps,
+// request goes on. The write may fail (KV takes about one write a second to a key, and every
+// isolate of a busy deployment writes at once): with no jurisdiction configured the request goes
+// on without a record (the isolate writes it again later), with one configured it is refused. A request that goes on may create Durable Objects (the Directory bootstraps,
 // and publishes the shard map) in the configured jurisdiction. KV is eventually consistent: each
 // location reads the record and the map as it last saw them, which may be older than the last
 // write anywhere; a write is the last one (last writer wins) and its location sees it at once. A
@@ -28,6 +30,12 @@
 // own jurisdiction as the record and create objects there, while the other location created
 // them in the first. The same with no jurisdiction first (`none_then_set`): the map check covers a
 // location that has seen the map, not one that has seen neither.
+//
+// A failed first write serves only with no jurisdiction configured (`fixed`, whose writes may
+// fail, as in every model; `fixed_failed_write` from eu to none): a missing record refuses a later jurisdiction just
+// as "none" does, through the map check. Served with one configured too
+// (`failed_write_served_anywhere`), its objects are created before any record, and a later change
+// to none finds the map, no record, and creates in none.
 //
 // The map check is for a deployment that predates the record (`fixed_legacy`; without the check,
 // `legacy_no_map_check`, its first request with a jurisdiction set records that one).
@@ -60,10 +68,13 @@ const LEGACY: Bool;
 const MAP_CHECK: Bool;
 // When the operator may deploy the change.
 const CHANGE: Change;
+// Whether a request whose first write of the record failed is served with a jurisdiction
+// configured (with none it always is). The write may fail in every model.
+const SERVE_UNRECORDED_ANY: Bool;
 
 type Change =
-// Once the deployment holds data and its record has reached every location (the documented
-// assumption).
+// Once the deployment holds data and its record (if any) and map have reached every location
+// (the documented assumption).
     | Propagated
     // Once the first record is written, maybe before it has propagated.
     | Written
@@ -145,6 +156,23 @@ impl State {
         }
     }
 
+    // requireResidency when the first write of the record fails: served without a record (and
+    // without agreeing: the isolate writes again later), with no jurisdiction configured only.
+    action request_unrecorded(self, l: Loc, v: Ver) -> State {
+        require v in self.live;
+        // An isolate that agreed has seen a record.
+        require self.rec_seen[l] == None;
+        let c = conf(v);
+        require c == NoJurisdiction || SERVE_UNRECORDED_ANY;
+        require !MAP_CHECK || !self.map_seen[l] || c == NoJurisdiction;
+        Self {
+            ..self,
+            created: self.created | {c},
+            map: true,
+            map_seen: self.map_seen.update(l, true),
+        }
+    }
+
     // KV propagation: location l sees the latest record and map.
     action propagate(self, l: Loc) -> State {
         require self.rec_seen[l] != self.record || self.map_seen[l] != self.map;
@@ -156,7 +184,7 @@ impl State {
     }
 
     fn propagated(self) -> Bool {
-        self.record != None
+        self.map
         && all l: Loc {
             self.rec_seen[l] == self.record && self.map_seen[l]
         }
@@ -196,6 +224,10 @@ impl State {
             v: Ver {
                 self.request(l, v)
             },
+            any l: Loc,
+            v: Ver {
+                self.request_unrecorded(l, v)
+            },
         }
     }
 
@@ -205,7 +237,8 @@ impl State {
 }
 
 // Two locations; the jurisdiction changed from eu to us, as the docs allow it: once the
-// deployment's data and record are everywhere (and the change is refused).
+// deployment's data and record are everywhere (and the change is refused).  No jurisdiction is none here, so
+// request_unrecorded is never taken (lint's dead-action warning): a failed write refuses.
 model fixed {
     type Loc = {l1, l2};
     const OLD = Eu;
@@ -213,6 +246,7 @@ model fixed {
     const LEGACY = false;
     const MAP_CHECK = true;
     const CHANGE = Propagated;
+    const SERVE_UNRECORDED_ANY = false;
     init = State::init;
     next = State::next;
     invariants = [State::one_jurisdiction];
@@ -224,6 +258,23 @@ model fixed_none_then_set {
     ..fixed;
     const OLD = NoJurisdiction;
     const NEW = Eu;
+}
+
+// From eu to none, with first writes that fail: eu refuses then, so nothing is created before
+// the record. request_unrecorded is never taken here: that refusal is what this model checks.
+model fixed_failed_write {
+    ..fixed;
+    const OLD = Eu;
+    const NEW = NoJurisdiction;
+}
+
+// The same, but a failed write served with eu configured: l1 creates objects in eu with no
+// record, the map reaches every location, the change to none is deployed, and l2, seeing the map
+// and no record, records none and creates objects there.
+model failed_write_served_anywhere {
+    ..fixed_failed_write;
+    const SERVE_UNRECORDED_ANY = true;
+    expect = invariant(State::one_jurisdiction);
 }
 
 // The change deployed within KV's propagation window after the first record: l1 (old version)

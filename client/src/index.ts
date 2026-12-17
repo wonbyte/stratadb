@@ -58,6 +58,12 @@ export interface StrataOptions {
  */
 export const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
+/**
+ * The shortest pause `watchPrefix` makes after an empty page that did not
+ * wait, in milliseconds, whatever the backoff settings.
+ */
+const IDLE_PAUSE_MIN_MS = 1_000;
+
 /** stratadb's limits, as its API enforces them. */
 export const LIMITS = {
   /** Bytes of UTF-8 in a key. */
@@ -329,7 +335,9 @@ export interface ChangesOptions extends CallOptions {
   readonly limit?: number;
   /**
    * When nothing is new, wait up to this many seconds (0 to 25) for a
-   * change before answering. Default 0.
+   * change before answering. Default 0. The request's time limit is
+   * `timeoutMs` plus this wait, so a wait as long as `timeoutMs` or
+   * longer answers an empty page, not a timeout.
    */
   readonly waitSeconds?: number;
 }
@@ -351,7 +359,10 @@ export interface WatchOptions extends CallOptions {
   readonly limit?: number;
   /**
    * How long each request waits for a change, in seconds. Default: 20,
-   * or less to stay inside `timeoutMs` (two seconds under it).
+   * or less to stay inside `timeoutMs` (two seconds under it). With a wait
+   * of 0 (given, or `timeoutMs` under 3,000), an empty page is followed
+   * by a pause (the retry backoff, up to `retryMaxMs`) before the next
+   * request, never at once.
    */
   readonly waitSeconds?: number;
 }
@@ -461,6 +472,12 @@ interface Send {
   /** Statuses returned to the caller instead of thrown. */
   readonly accept?: readonly number[];
   readonly signal?: AbortSignal | undefined;
+  /**
+   * How long the server may hold the answer back, in seconds (a long
+   * poll's `wait`): each attempt's time limit is `timeoutMs` plus this, so
+   * that a quiet wait is not taken for a stalled connection.
+   */
+  readonly holdSeconds?: number | undefined;
 }
 
 /** A request built once, from which each attempt makes its own. */
@@ -574,7 +591,11 @@ export class Strata {
       request.signal?.throwIfAborted();
       let response: Answer;
       try {
-        response = await this.#attempt(prepared, request.signal);
+        response = await this.#attempt(
+          prepared,
+          request.signal,
+          request.holdSeconds,
+        );
       } catch (error) {
         if (request.signal?.aborted) {
           throw request.signal.reason;
@@ -618,9 +639,18 @@ export class Strata {
   async #attempt(
     prepared: Prepared,
     caller: AbortSignal | undefined,
+    holdSeconds: number | undefined,
   ): Promise<Answer> {
     const controller = new AbortController();
-    const timeoutMs = this.#options.timeoutMs ?? 10_000;
+    const limitMs = this.#options.timeoutMs ?? 10_000;
+    // A long poll's own time limit: the wait, then the usual limit.
+    const timeoutMs =
+      limitMs > 0 &&
+      holdSeconds !== undefined &&
+      Number.isFinite(holdSeconds) &&
+      holdSeconds > 0
+        ? limitMs + holdSeconds * 1_000
+        : limitMs;
     const timer =
       timeoutMs > 0
         ? setTimeout(
@@ -923,6 +953,8 @@ export class KvApi {
   /**
    * One page of the change feed of `prefix` (which must contain a whole
    * hash tag): the changes committed under it after `options.cursor`.
+   * With `options.waitSeconds`, the request's time limit is `timeoutMs`
+   * plus the wait (the server holds the answer that long).
    * @throws StrataError `cursor_expired` (410) when the history after the
    *   cursor is gone (kept about five minutes after it is superseded):
    *   read the data again (`listAll`), and start a new feed.
@@ -955,6 +987,7 @@ export class KvApi {
       path: "/kv-changes",
       query: { prefix, cursor, limit, wait: waitSeconds },
       signal,
+      holdSeconds: waitSeconds,
     });
     return json<ChangesPage>(response);
   }
@@ -984,14 +1017,18 @@ export class KvApi {
     let cursor = options.cursor;
     let more = false;
     let failures = 0;
+    // Empty pages in a row that did not wait (with a wait of 0): each is
+    // followed by a pause, so a quiet prefix is not asked again at once.
+    let idle = 0;
     for (;;) {
       let page: ChangesPage;
+      const waited = more || cursor === undefined ? 0 : wait;
       try {
         page = await this.#changes(
           prefix,
           cursor,
           options.limit,
-          more || cursor === undefined ? 0 : wait,
+          waited,
           options.signal,
         );
       } catch (error) {
@@ -1012,9 +1049,20 @@ export class KvApi {
       }
       failures = 0;
       more = page.more;
+      const empty = page.changes.length === 0 && !page.more;
+      const pause = empty && waited === 0 && cursor !== undefined;
       if (page.changes.length > 0 || page.cursor !== cursor) {
         cursor = page.cursor;
         yield { changes: page.changes, cursor };
+      }
+      if (pause) {
+        await sleep(
+          Math.max(IDLE_PAUSE_MIN_MS, this.client.backoffMs(idle)),
+          options.signal,
+        );
+        idle += 1;
+      } else {
+        idle = 0;
       }
     }
   }
