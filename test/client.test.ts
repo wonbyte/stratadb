@@ -9,7 +9,7 @@ import {
   MAX_RESPONSE_BYTES,
   Strata,
   StrataError,
-} from "../client/src/index";
+} from "@wonbyte/stratadb-client";
 import { resetCluster } from "./cluster";
 import { callJson, present, unique, uniqueOnShard } from "./helpers";
 import { compareKeys } from "../src/kv";

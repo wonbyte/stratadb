@@ -26,6 +26,18 @@ const { config: cloudflareConfig } = await loadAndParseConfig(
 );
 
 export default defineConfig({
+  // The client's tests import it by its package name, as an app does, but
+  // run its source: the package's `exports` point at a build (dist/) that
+  // a test run would otherwise have to make first. test/tsconfig.json maps
+  // the name the same way for tsc.
+  resolve: {
+    alias: {
+      "@wonbyte/stratadb-client": new URL(
+        "./client/src/index.ts",
+        import.meta.url,
+      ).pathname,
+    },
+  },
   plugins: [
     cloudflareTest({
       config: true,
