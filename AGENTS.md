@@ -133,7 +133,12 @@ Around the code:
   `readme-tour.mjs` refuse a non-local host unless `LOAD_CONFIRM` /
   `TOUR_CONFIRM` repeats its name; `smoke.mjs` and `restore-drill.mjs`
   have no such guard.
-- `docs/`: API reference, architecture, deploying, runbook.
+- `docs/`: API reference (`api.md`), the agent guide (`agents.md`),
+  architecture, deploying, runbook, and `openapi.json` (the data routes
+  as OpenAPI 3.1, by hand; `test/repo/openapi.test.ts` checks it against
+  `api.md` and the code: a new data route goes in both). The site build
+  also publishes each page's Markdown, `openapi.json`, `llms.txt` and
+  `llms-full.txt`.
 
 ## Invariants not to break
 
@@ -222,7 +227,7 @@ it, check the scope (`requireKeys`, `requirePrefix`, `requireLedger`,
 `src/worker/http.ts` helpers. Wire it in `route` (`src/index.ts`) after the
 guards; give it a fixed metrics name in `routeNameOf`
 (`src/core/observability.ts`); if it is a `POST` that writes nothing, add it to
-`READ_ONLY_POST_PATHS`. Document it in `docs/api.md`, add tests, and a
+`READ_ONLY_POST_PATHS`. Document it in `docs/api.md` and `docs/openapi.json`, add tests, and a
 line in `CHANGELOG.md` under "Unreleased".
 
 **Add a semguard rule.** One invariant per file,

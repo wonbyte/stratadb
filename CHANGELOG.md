@@ -102,6 +102,21 @@ changes.
   from `src/index.ts` to `src/routes/data.ts` (`handleData`), and a new
   semguard rule, `mcp-reaches-data-routes-only`, holds that MCP reaches
   the data only through it. See docs/api.md, "MCP".
+- For AI agents and tools: `docs/openapi.json`, an OpenAPI 3.1 document of
+  every data route (`/admin` left out), with a shared `Error` schema; a
+  test (`test/repo/openapi.test.ts`) checks it against docs/api.md (the
+  same routes and methods), `ERROR_CODES`, `routeNameOf`, the `/whoami`
+  limits and the Worker (each operation reaches a route). A new agent
+  guide, `docs/agents.md`: connecting over MCP or HTTP, scoping and
+  read-only clients, idempotent writes and retries, consistent reads,
+  and what to do to cut an agent off. The docs site also publishes each
+  page's Markdown (`api.md` beside `api.html`), `openapi.json`, an
+  `llms.txt` index made from its pages and `llms-full.txt` (the agent
+  guide and the API reference), and checks their links. docs/api.md
+  now documents `GET /`, the body of `PUT /ledger/accounts/<id>`, the
+  shapes of an account, its entries and a transfer, the characters of
+  ids and `Idempotency-Key`s, and that a replayed `DELETE` answers 204
+  without `Idempotent-Replayed`.
 - semguard's `domain-errors-not-thrown-over-rpc` missed a `throw` without
   braces (`if (x) throw ...`): semguard records a statement only inside a
   block, and the rule matched statements. It now matches the syntax node,

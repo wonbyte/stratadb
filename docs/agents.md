@@ -1,0 +1,172 @@
+# AI agents
+
+How to point an AI agent at stratadb, and how an agent should use it. The
+[API reference](api.md) has every rule in full; this page links to it
+rather than repeating it. Programs and tools can also read the
+[OpenAPI 3.1 document](openapi.json) of the data routes.
+
+## Connect
+
+**Over MCP.** `POST /mcp` is a
+[Model Context Protocol](https://modelcontextprotocol.io) server
+(Streamable HTTP, JSON responses, no session): give the agent's MCP client
+the URL and a bearer token. For Claude Code:
+
+```sh
+claude mcp add --transport http stratadb https://<your-worker>/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+In a generic MCP client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "stratadb": {
+      "type": "http",
+      "url": "https://<your-worker>/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+Its tools (`kv_get`, `kv_put`, `transaction_commit`, `ledger_transfer`,
+`whoami` and the rest) are each answered by a data route, with the
+caller's token and scope: the same validation, the same errors. The
+[MCP section](api.md#mcp) lists them with the route each one calls.
+
+**Over HTTP.** An agent that makes HTTP requests itself, or code it
+writes, can call the routes directly with `Authorization: Bearer <token>`
+([API reference](api.md), [OpenAPI](openapi.json)), or use the
+[TypeScript client](../client/README.md), which retries safely on its own.
+
+## Give it the least power
+
+An agent gets a token of its own, never `API_TOKEN` and never the admin
+token (which MCP and every data route refuse). The operator creates a
+client for it with `POST /admin/clients`
+([Per-client tokens and scopes](api.md#per-client-tokens-and-scopes)):
+
+```json
+{
+  "name": "support-agent",
+  "scope": {
+    "keys": ["{tickets:"],
+    "ledger": "read",
+    "accounts": ["cust:"],
+    "readOnly": true
+  }
+}
+```
+
+- `keys`: the key prefixes it may touch; end each in a separator.
+- `ledger` and `accounts`: `"none"` unless it needs the ledger; `"read"`
+  to look; `"write"` to open user accounts and move money out of them,
+  only under its `accounts` prefixes. `"system"` mints money: never for an agent.
+- `readOnly: true` for an agent that only looks: every request that could
+  write is refused 403 `forbidden` before it is routed, whatever it
+  names, and an MCP write tool answers the same.
+- Each client has its own [rate limit](api.md#observability-and-limits)
+  budget, so a looping agent exhausts its own, not your application's.
+  One MCP tool call counts once.
+- To stop every write at once, the operator can put the deployment in
+  read-only maintenance mode (`readOnly` in
+  [the runtime configuration](runbook.md#runtime-switches)): writes answer
+  503 `read_only`, reads keep working.
+
+A scope cannot be changed in place: delete the client and create it again,
+which issues a new token.
+
+## First call: whoami
+
+`GET /whoami` (MCP tool `whoami`) answers what the token may do: its
+client name, its scope with every field filled in, the request limits
+(key and value sizes, batch and page sizes, the largest transfer) and
+whether the deployment is read-only ([Who am I](api.md#who-am-i)). Plan
+from it instead of learning from 403s.
+
+## Write safely
+
+- **Always send an `Idempotency-Key`** with `PUT` and `DELETE` on
+  `/kv/<key>` and with `POST /transactions/commit` (which requires one).
+  Over MCP, pass `idempotency_key`, or read back the `idempotencyKey` the
+  tool generated from its result. Keys are 1 to 128 characters of
+  `A-Z a-z 0-9 _ . : @ -` and must not start with `auto:` or `@`.
+- **Outcome unknown: retry with the same key.** After a 503 other than
+  `read_only`, `key_locked`, `stale_map`, `slot_migrating` or
+  `misconfigured`, after a 500, or with no answer at all, the write may or
+  may not have been applied. Send the same request again with the **same**
+  `Idempotency-Key` (kept at least 24 hours): it answers the stored result instead
+  of writing twice. A new key would apply it a second time.
+- **Act on `retryable` and `hint`.** Every error body has
+  `{ error, reason, requestId, retryable, hint }`
+  ([Errors](api.md#errors)). Branch on `error`. `retryable: true` means
+  the same request, sent again after `Retry-After`, can succeed;
+  `retryable: false` means something must change first, and `hint` says
+  what, in one sentence. Do not parse `reason` or `hint`: their wording
+  can change.
+- **Conflicts: re-read, then send a new request.**
+  `412 precondition_failed` (an `If-Match` / `If-None-Match` that failed) and
+  `409 transaction_conflict` mean nothing was written and the data has
+  moved on: read again, decide again, and send the new request under a new
+  `Idempotency-Key`. `409 idempotency_conflict` means the key was used for
+  a different request: use a new one.
+- **No lost updates.** Write back with `If-Match: "<version>"` (MCP
+  `if_version`) the version you read, or create with `If-None-Match: *`
+  (`if_absent`). For several keys, commit a transaction that lists every
+  key it read in `reads` ([Transactions](api.md#transactions)).
+- **Transfers happen exactly once per transfer id.** The `Idempotency-Key`
+  of `POST /ledger/transfers` (MCP `transfer_id`) is the transfer id:
+  sending it again returns the stored transfer and moves no money. Use a
+  fresh id for each new transfer, never reuse one, and keep it under the
+  client's `accounts` prefix. A refused transfer (`insufficient_funds`,
+  say) moved nothing and is not remembered ([Ledger](api.md#ledger)).
+
+## Read consistently
+
+- A single `GET /kv/<key>` is never stale unless you ask for it with
+  `Cache-Control: max-stale` ([Key-value](api.md#key-value)).
+- Several keys at one moment: `POST /transactions/read` (keys under one
+  `{hash tag}`), or a listing paged with the first page's `snapshot`.
+  Snapshots are kept five minutes; after that, 410 `snapshot_expired`:
+  read again without one.
+- `POST /batch/get` reads up to 100 keys from any slots, but is not one
+  snapshot across slots.
+- To follow changes instead of polling, read the change feed
+  `GET /kv-changes?prefix=` (MCP `kv_changes`): take a cursor, read the
+  data, then ask with the cursor, with `wait` to long-poll. On 410
+  `cursor_expired`, read the data again and start from a new cursor.
+
+## Limits
+
+The numbers are in `GET /whoami` `limits`. The ones an agent meets most:
+keys of at most 512 bytes; values of at most 65,536 bytes in a
+transaction and 25 MiB in a `PUT`; 100 keys in a batch read, 64 in a
+transaction read, 16 writes in a commit; a listing or feed page of at most
+1,000; 600 requests a minute per client (429 with `Retry-After` beyond).
+
+## What an agent cannot do
+
+No data token, and so no agent, reaches `/admin`: it cannot create or
+delete clients, change the configuration, rebalance, back up, restore or
+audit. No MCP tool calls an operator route. An agent sees only the keys
+and accounts its scope names, and a read-only agent changes nothing.
+
+## For operators
+
+- **Cut an agent off** by deleting its client
+  (`DELETE /admin/clients/<name>`): its token stops working within about
+  two minutes. To rotate, create a second client, move the agent to it,
+  then delete the first ([runbook](runbook.md#tokens)).
+- **Keep tokens out of prompts and logs.** Put the token in the MCP
+  client's configuration or an environment variable, never in a prompt,
+  a chat or a file the agent can read back and repeat. stratadb itself
+  never logs tokens, keys or paths.
+- **Give each agent its own client**, so its scope, rate limit, logs and
+  metrics (`client` in the request log) are its own, and one can be cut
+  off without touching the others.
+- **Writes an agent made are ordinary writes**: a mistaken one is undone
+  by writing again, or for whole ranges from a backup
+  ([runbook](runbook.md#putting-back-a-few-keys)). A ledger transfer is
+  undone only by a transfer back.

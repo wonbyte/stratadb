@@ -1,0 +1,2008 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "stratadb",
+    "version": "1",
+    "summary": "Key-value storage, ACID transactions and a money-safe double-entry ledger on Cloudflare.",
+    "description": "The data routes of a stratadb deployment: key-value, batch reads, transactions, the ledger, `GET /whoami` and the MCP endpoint. docs/api.md is the reference this document follows, and has every rule in full; a test (test/repo/openapi.test.ts) keeps the two in step.\n\nThe operator routes below `/admin` are deliberately left out: they take only the admin token, which no data token can stand in for, and no application or agent should hold it. docs/api.md, \"Operations\", lists them.\n\nConventions:\n\n- Every route except `GET /health` needs `Authorization: Bearer <token>`: `API_TOKEN`, a per-client token (`sdb_<name>_<secret>`) or a Workers OIDC token. The admin token is refused (401) on every route here.\n- Every `GET` also answers `HEAD`, with the same status and headers and no body.\n- Every response carries `x-request-id` and `traceparent`; an incoming W3C `traceparent` is continued.\n- Every error answers the `Error` schema. Branch on `error`; act on `retryable` and `hint`. A 429 or 503 carries `Retry-After`.\n- A write whose outcome is unknown (any 5xx but `read_only`, `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`) must be retried with the same `Idempotency-Key`, never a new one.\n- Keys are 1 to 512 bytes of UTF-8 and may contain slashes. Put the whole key in the path as one percent-encoded segment (`encodeURIComponent(key)`, so `/` becomes `%2F`), as the TypeScript client does.\n- Calls over a service binding may name themselves in `x-stratadb-caller` (their rate limit budget); stratadb is never to be called from a browser and sends no CORS headers.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    }
+  },
+  "externalDocs": {
+    "description": "API reference (docs/api.md)",
+    "url": "https://github.com/wonbyte/stratadb/blob/main/docs/api.md"
+  },
+  "servers": [
+    {
+      "url": "https://{host}",
+      "description": "Your deployment",
+      "variables": {
+        "host": {
+          "default": "stratadb.example.workers.dev"
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "service",
+      "description": "Health and identity"
+    },
+    {
+      "name": "kv",
+      "description": "Key-value: values, listings, the change feed and batch reads"
+    },
+    {
+      "name": "transactions",
+      "description": "Snapshot reads and atomic commits"
+    },
+    {
+      "name": "ledger",
+      "description": "Accounts, entries and transfers"
+    },
+    {
+      "name": "mcp",
+      "description": "The Model Context Protocol server"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["service"],
+        "operationId": "health",
+        "summary": "Whether the deployment can serve; no token needed",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Serving",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Misconfigured: the jurisdiction setting is invalid, or differs from the data's. Every other route then answers 503 `misconfigured`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/": {
+      "get": {
+        "tags": ["service"],
+        "operationId": "service",
+        "summary": "Names the service",
+        "responses": {
+          "200": {
+            "description": "The service's name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["service"],
+                  "properties": {
+                    "service": {
+                      "const": "stratadb"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/whoami": {
+      "get": {
+        "tags": ["service"],
+        "operationId": "whoami",
+        "summary": "What the calling token may do: call it first",
+        "description": "Reads nothing stored: the caller's client name, kind of credential, scope, the request limits and whether the deployment is read-only. See docs/api.md, \"Who am I\".",
+        "responses": {
+          "200": {
+            "description": "The caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Whoami"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/kv/{key}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Key"
+        }
+      ],
+      "get": {
+        "tags": ["kv"],
+        "operationId": "kvGet",
+        "summary": "Read a value",
+        "description": "Confirmed with the shard by default, so never stale; `Cache-Control: max-stale=<seconds>` allows an answer from the cache alone. While a multi-slot transaction applies to the key, the read waits briefly, then answers 503 `key_locked`.",
+        "parameters": [
+          {
+            "name": "snapshot",
+            "in": "query",
+            "description": "Read as of this slot snapshot (kept five minutes; 410 `snapshot_expired` after). Never cached, never waits.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "description": "An ETag (or list of them, weak or strong) or `*`: 304 when it matches the current version.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Cache-Control",
+            "in": "header",
+            "description": "`max-stale=<seconds>`: may be answered from the cache without asking the shard, at most that old (capped by the operator).",
+            "schema": {
+              "type": "string",
+              "examples": ["max-stale=10"]
+            }
+          },
+          {
+            "name": "x-stratadb-min-snapshot",
+            "in": "header",
+            "description": "With `max-stale`: the answer includes at least this snapshot (an earlier response's `x-stratadb-snapshot`), for read-your-writes.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The value. Valid UTF-8 is served as text, any other bytes as `application/octet-stream`.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              },
+              "x-stratadb-cache": {
+                "$ref": "#/components/headers/CacheStatus"
+              },
+              "x-stratadb-expires-at": {
+                "$ref": "#/components/headers/ExpiresAt"
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: `If-None-Match` names the current version",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "tags": ["kv"],
+        "operationId": "kvPut",
+        "summary": "Write a value",
+        "description": "The body is the value, stored byte for byte, up to 25 MiB (above 65,536 bytes, or not UTF-8, it is kept in R2). Applied at most once per `Idempotency-Key`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "name": "X-Stratadb-Ttl",
+            "in": "header",
+            "description": "Time-to-live in seconds: the key reads as absent once it passes. A later write without it makes the key permanent.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 315360000
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "contentMediaType": "application/octet-stream"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated, or a replay of an earlier request with the same `Idempotency-Key` (`Idempotent-Replayed: true`)",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              },
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PutResult"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PutResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "tags": ["kv"],
+        "operationId": "kvDelete",
+        "summary": "Delete a key",
+        "description": "204 whether or not the key existed, and on a replay. Applied at most once per `Idempotency-Key`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted, or already absent",
+            "headers": {
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/kv": {
+      "get": {
+        "tags": ["kv"],
+        "operationId": "kvList",
+        "summary": "List the keys under a prefix, a page at a time",
+        "description": "In key order. A page can hold fewer items than `limit`, or none, and still have a `next`: ask again with `after=<next>&snapshot=<snapshot>` until `next` is null.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Prefix"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The previous page's `next`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "snapshot",
+            "in": "query",
+            "description": "The first page's `snapshot`, so every page shows the same moment (for five minutes).",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "values",
+            "in": "query",
+            "description": "`false` lists keys and versions only.",
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"],
+              "default": "true"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of keys",
+            "headers": {
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/kv-changes": {
+      "get": {
+        "tags": ["kv"],
+        "operationId": "kvChanges",
+        "summary": "Follow the changes committed under a prefix",
+        "description": "Without `cursor`: the cursor of now and no changes. With one: the changes after it, in commit order, and the cursor to ask with next. `more: true` means ask again at once. 410 `cursor_expired` means read the data again and start from a new cursor.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Prefix"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque; valid for this prefix's slot only.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "description": "Long poll: when nothing is new, wait up to this many seconds for a commit.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 25,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of changes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/batch/get": {
+      "post": {
+        "tags": ["kv"],
+        "operationId": "batchGet",
+        "summary": "Read up to 100 keys, from any slots",
+        "description": "Keys of one slot are read at one snapshot; the batch as a whole is not one snapshot across slots. Body up to 307,757 bytes.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["keys"],
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "$ref": "#/components/schemas/KeyString"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The items, in request order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["items", "snapshots"],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ReadItem"
+                      }
+                    },
+                    "snapshots": {
+                      "$ref": "#/components/schemas/Snapshots"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/transactions/read": {
+      "post": {
+        "tags": ["transactions"],
+        "operationId": "transactionRead",
+        "summary": "Read keys of one slot at one snapshot",
+        "description": "Every key must share a slot: give them the same `{hash tag}` (422 `keys_not_colocated` otherwise). Body up to 197,057 bytes.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["keys"],
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "$ref": "#/components/schemas/KeyString"
+                    }
+                  },
+                  "snapshot": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Read as of this snapshot (kept five minutes)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A consistent view of the keys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["snapshot", "items"],
+                  "properties": {
+                    "snapshot": {
+                      "type": "integer"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ReadItem"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/transactions/commit": {
+      "post": {
+        "tags": ["transactions"],
+        "operationId": "transactionCommit",
+        "summary": "Write keys atomically if what was read is unchanged",
+        "description": "Applies every write or none, only if every key in `reads` is still at its version (`null`: still absent); otherwise 409 `transaction_conflict`. List everything the transaction read, not only what it writes. May span slots (a two-phase commit). Body up to 8 MiB.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required: the commit applies at most once per key. After an unknown outcome retry with the same key; after a `transaction_conflict`, re-read and commit under a new one. Must not start with `auto:` or `@`.",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["writes"],
+                "properties": {
+                  "reads": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "object",
+                      "required": ["key", "version"],
+                      "properties": {
+                        "key": {
+                          "$ref": "#/components/schemas/KeyString"
+                        },
+                        "version": {
+                          "type": ["integer", "null"],
+                          "minimum": 0
+                        }
+                      }
+                    }
+                  },
+                  "writes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "$ref": "#/components/schemas/TransactionWrite"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Committed, or a replay (`Idempotent-Replayed: true`). `snapshot` only when the commit touched one slot.",
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["snapshots", "versions"],
+                  "properties": {
+                    "snapshot": {
+                      "type": "integer"
+                    },
+                    "snapshots": {
+                      "$ref": "#/components/schemas/Snapshots"
+                    },
+                    "versions": {
+                      "type": "object",
+                      "description": "Each written key's new version; `null` for a slot whose part was applied more than a day before.",
+                      "additionalProperties": {
+                        "type": ["integer", "null"]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/ledger/accounts/{accountId}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/AccountId"
+        }
+      ],
+      "put": {
+        "tags": ["ledger"],
+        "operationId": "ledgerCreateAccount",
+        "summary": "Open an account (idempotent)",
+        "description": "A `system` account may go negative (money enters the ledger from one) and needs ledger access `system`; a `user` account never goes negative.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": ["user", "system"],
+                    "default": "user"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "It existed already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Opened",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "get": {
+        "tags": ["ledger"],
+        "operationId": "ledgerGetAccount",
+        "summary": "Read an account and its balance",
+        "description": "Never from any cache.",
+        "responses": {
+          "200": {
+            "description": "The account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/ledger/accounts/{accountId}/entries": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/AccountId"
+        }
+      ],
+      "get": {
+        "tags": ["ledger"],
+        "operationId": "ledgerListEntries",
+        "summary": "Page through an account's history, oldest first",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The previous page's `nextAfter` (an account version).",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/ledger/transfers": {
+      "post": {
+        "tags": ["ledger"],
+        "operationId": "ledgerTransfer",
+        "summary": "Move money between two accounts, exactly once per transfer id",
+        "description": "The `Idempotency-Key` is the transfer id: the same id again returns the stored transfer (200, `Idempotent-Replayed: true`) and moves no money; with different parameters it is a 409. Treat transfer ids as one namespace for the whole deployment and never reuse one. A refused transfer is not remembered. A 503 means the outcome is unknown: retry with the same id.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "The transfer id. A client with account prefixes uses ids under one of them.",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["fromAccount", "toAccount", "amount"],
+                "properties": {
+                  "fromAccount": {
+                    "$ref": "#/components/schemas/Id"
+                  },
+                  "toAccount": {
+                    "$ref": "#/components/schemas/Id"
+                  },
+                  "amount": {
+                    "$ref": "#/components/schemas/Amount"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A replay: this transfer id was committed before",
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transfer"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Committed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transfer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "tags": ["mcp"],
+        "operationId": "mcp",
+        "summary": "Model Context Protocol server (Streamable HTTP, JSON responses, stateless)",
+        "description": "One JSON-RPC 2.0 message per request (batches are refused): `initialize`, `ping`, `tools/list`, `tools/call`; notifications answer 202. Protocol `2025-11-25` (and `2025-06-18`). No SSE stream: `GET /mcp` answers 405. Each tool call is answered by the matching data route above, with the caller's token and scope. A request with an `Origin` other than the Worker's own is refused (403). Body up to 8 MiB plus 64 KiB. See docs/api.md, \"MCP\", for the tools.",
+        "parameters": [
+          {
+            "name": "MCP-Protocol-Version",
+            "in": "header",
+            "description": "The negotiated protocol version, after `initialize`.",
+            "schema": {
+              "type": "string",
+              "enum": ["2025-11-25", "2025-06-18"]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonRpcRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A JSON-RPC response. A tool's own error (the route's error body, with `status`) is a result with `isError: true`, not a JSON-RPC error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonRpcResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "A notification, or a response, accepted: nothing to answer"
+          },
+          "400": {
+            "description": "Not one JSON-RPC 2.0 message, or an unsupported `MCP-Protocol-Version`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonRpcResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "`API_TOKEN`, a per-client token (`sdb_<name>_<secret>`, created with `POST /admin/clients`) or a Workers OIDC token bound to a client. The admin token opens only `/admin` and is refused here (401)."
+      }
+    },
+    "parameters": {
+      "Key": {
+        "name": "key",
+        "in": "path",
+        "required": true,
+        "description": "The key, 1 to 512 bytes of UTF-8, well-formed Unicode, no `.` or `..` segment between slashes. It may contain slashes: encode the whole key as one path segment with `encodeURIComponent` (slashes as `%2F`), as the TypeScript client does.",
+        "schema": {
+          "$ref": "#/components/schemas/KeyString"
+        }
+      },
+      "AccountId": {
+        "name": "accountId",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/Id"
+        }
+      },
+      "Prefix": {
+        "name": "prefix",
+        "in": "query",
+        "required": true,
+        "description": "Must contain a whole hash tag (`{user:42}:`, not `user:`), so that every key under it lives in one slot. A client with key prefixes must name one of its own.",
+        "schema": {
+          "type": "string",
+          "maxLength": 512
+        }
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "description": "Makes the write apply at most once: the same key again (within 24 hours) answers the stored result. After an unknown outcome, retry with the same key, never a new one. Must not start with `auto:` or `@`.",
+        "schema": {
+          "$ref": "#/components/schemas/Id"
+        }
+      },
+      "IfMatch": {
+        "name": "If-Match",
+        "in": "header",
+        "description": "Write only if the key is still at this version (its ETag, `\"17\"`); 412 otherwise. Exactly one version; not with `If-None-Match`.",
+        "schema": {
+          "type": "string",
+          "pattern": "^\"?[0-9]{1,15}\"?$"
+        }
+      },
+      "IfNoneMatch": {
+        "name": "If-None-Match",
+        "in": "header",
+        "description": "`*`: create the key, never overwrite it; 412 if it exists.",
+        "schema": {
+          "const": "*"
+        }
+      }
+    },
+    "headers": {
+      "ETag": {
+        "description": "The value's version, quoted (`\"17\"`).",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Snapshot": {
+        "description": "The slot snapshot the request was served at; send it back as `x-stratadb-min-snapshot` to read your write.",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "CacheStatus": {
+        "description": "How the read used the cache.",
+        "schema": {
+          "type": "string",
+          "enum": ["miss", "hit", "stale", "bypass"]
+        }
+      },
+      "ExpiresAt": {
+        "description": "When the key expires, in milliseconds since the epoch; absent for a permanent key.",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "IdempotentReplayed": {
+        "description": "`true` when the answer is the stored result of an earlier request with the same key.",
+        "schema": {
+          "const": "true"
+        }
+      },
+      "RetryAfter": {
+        "description": "Seconds to wait before retrying.",
+        "schema": {
+          "type": "integer"
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "`invalid_request`: malformed input; `reason` says what.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "`unauthorized`: missing or wrong token.",
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "const": "Bearer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "`forbidden`: the token's scope does not allow this (or it is read-only); `GET /whoami` says what it may use.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "`not_found` or `account_not_found`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "`idempotency_conflict` (the key was used for a different request), `transaction_conflict` (re-read, then commit under a new key) or `account_conflict`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Gone": {
+        "description": "`snapshot_expired` or `cursor_expired`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "PreconditionFailed": {
+        "description": "`precondition_failed`: `If-Match` / `If-None-Match` failed; nothing was written.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "`payload_too_large`: over a size limit (`GET /whoami` lists them).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unprocessable": {
+        "description": "`insufficient_funds`, `balance_limit_exceeded` or `keys_not_colocated`; nothing changed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "`rate_limited`: retry after `Retry-After`; nothing was done.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Internal": {
+        "description": "`internal`, `transaction_not_prepared`, `transfer_not_prepared` or `slot_state_conflict`: the outcome of a write is unknown; retry with the same `Idempotency-Key` and report the `requestId` if it repeats.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "`read_only`, `key_locked`, `stale_map`, `slot_migrating` (nothing was done), `overloaded`, `transfer_in_progress`, `unavailable` (a write's outcome is unknown: retry with the same `Idempotency-Key`) or `misconfigured`.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "description": "Every error's body. `retryable` and `hint` are fixed per code (docs/api.md, \"Errors\").",
+        "required": ["error", "reason", "requestId", "retryable", "hint"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "invalid_request",
+              "unauthorized",
+              "forbidden",
+              "not_found",
+              "method_not_allowed",
+              "payload_too_large",
+              "account_not_found",
+              "account_conflict",
+              "insufficient_funds",
+              "balance_limit_exceeded",
+              "idempotency_conflict",
+              "precondition_failed",
+              "transaction_conflict",
+              "key_locked",
+              "transaction_not_prepared",
+              "keys_not_colocated",
+              "snapshot_expired",
+              "cursor_expired",
+              "transfer_in_progress",
+              "transfer_not_prepared",
+              "rebalance_in_progress",
+              "stale_map",
+              "slot_migrating",
+              "slot_state_conflict",
+              "rate_limited",
+              "read_only",
+              "backup_incomplete",
+              "snapshot_in_progress",
+              "restore_target_not_empty",
+              "client_exists",
+              "promotion_refused",
+              "overloaded",
+              "unavailable",
+              "misconfigured",
+              "internal"
+            ],
+            "description": "The code: branch on this."
+          },
+          "reason": {
+            "type": "string",
+            "description": "What went wrong, for people; its wording can change."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Also in `x-request-id`; quote it when reporting a problem."
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Whether the same request, sent again (a write with the same `Idempotency-Key`), after `Retry-After`, can succeed."
+          },
+          "hint": {
+            "type": "string",
+            "description": "One sentence on what to do next."
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": ["status", "version"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["ok", "misconfigured"]
+          },
+          "version": {
+            "type": ["string", "null"],
+            "description": "The Worker version that answered."
+          },
+          "jurisdiction": {
+            "type": ["string", "null"],
+            "enum": ["eu", "us", "fedramp", null]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it is misconfigured."
+          }
+        }
+      },
+      "Whoami": {
+        "type": "object",
+        "required": ["client", "auth", "scope", "limits", "readOnly"],
+        "properties": {
+          "client": {
+            "type": "string",
+            "description": "`\"default\"` for `API_TOKEN`."
+          },
+          "auth": {
+            "type": "string",
+            "enum": ["api-token", "client-token", "oidc"]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/Limits"
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "Whether the deployment is in maintenance mode: every write answers 503 `read_only`."
+          }
+        }
+      },
+      "Scope": {
+        "type": "object",
+        "required": ["keys", "ledger", "accounts", "readOnly"],
+        "properties": {
+          "keys": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "string"
+            },
+            "description": "Key prefixes the token may use; `null` for every key."
+          },
+          "ledger": {
+            "type": "string",
+            "enum": ["none", "read", "write", "system"]
+          },
+          "accounts": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "string"
+            },
+            "description": "Account id prefixes it may open, read and transfer out of; `null` for every account."
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "Whether the token may only read."
+          }
+        }
+      },
+      "Limits": {
+        "type": "object",
+        "required": [
+          "maxKeyBytes",
+          "maxValueBytes",
+          "maxLargeValueBytes",
+          "maxTtlSeconds",
+          "maxBatchKeys",
+          "maxReadKeys",
+          "maxCommitReads",
+          "maxCommitWrites",
+          "maxListLimit",
+          "maxChangesLimit",
+          "maxIdBytes",
+          "maxTransferMinor",
+          "maxEntryPageSize"
+        ],
+        "properties": {
+          "maxKeyBytes": {
+            "type": "integer"
+          },
+          "maxValueBytes": {
+            "type": "integer"
+          },
+          "maxLargeValueBytes": {
+            "type": "integer"
+          },
+          "maxTtlSeconds": {
+            "type": "integer"
+          },
+          "maxBatchKeys": {
+            "type": "integer"
+          },
+          "maxReadKeys": {
+            "type": "integer"
+          },
+          "maxCommitReads": {
+            "type": "integer"
+          },
+          "maxCommitWrites": {
+            "type": "integer"
+          },
+          "maxListLimit": {
+            "type": "integer"
+          },
+          "maxChangesLimit": {
+            "type": "integer"
+          },
+          "maxIdBytes": {
+            "type": "integer"
+          },
+          "maxTransferMinor": {
+            "type": "integer"
+          },
+          "maxEntryPageSize": {
+            "type": "integer"
+          }
+        }
+      },
+      "KeyString": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A key: 1 to 512 bytes of UTF-8, well-formed Unicode, no `.` or `..` segment."
+      },
+      "Id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9_.:@-]+$",
+        "description": "An account id, transfer id or `Idempotency-Key`: not `.` or `..`."
+      },
+      "Amount": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000000000000,
+        "description": "Minor units (cents, say)."
+      },
+      "PutResult": {
+        "type": "object",
+        "required": ["key", "outcome", "version"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": ["created", "updated"]
+          },
+          "version": {
+            "type": "integer"
+          }
+        }
+      },
+      "Item": {
+        "type": "object",
+        "description": "A stored key. A large value (above 65,536 bytes, or binary) is `large: true` with its `size`, without the bytes: read it with `GET /kv/{key}`.",
+        "required": ["key", "version"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer"
+          },
+          "value": {
+            "type": "string",
+            "description": "Absent for a large value, and in a listing with `values=false`."
+          },
+          "large": {
+            "const": true
+          },
+          "size": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "description": "Milliseconds since the epoch; only for a key that expires."
+          }
+        }
+      },
+      "ReadItem": {
+        "description": "A key as read: stored, or missing (`value` and `version` null).",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Item"
+          },
+          {
+            "type": "object",
+            "required": ["key", "value", "version"],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "value": {
+                "type": "null"
+              },
+              "version": {
+                "type": "null"
+              }
+            }
+          }
+        ]
+      },
+      "ListPage": {
+        "type": "object",
+        "required": ["slot", "snapshot", "items", "next"],
+        "properties": {
+          "slot": {
+            "type": "integer"
+          },
+          "snapshot": {
+            "type": "integer"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            }
+          },
+          "next": {
+            "type": ["string", "null"],
+            "description": "Send as `after` (with `snapshot`) for the next page; null at the end."
+          }
+        }
+      },
+      "Change": {
+        "type": "object",
+        "required": ["key", "version"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "description": "The commit's sequence in the slot, shared by its keys."
+          },
+          "value": {
+            "type": "string"
+          },
+          "deleted": {
+            "const": true
+          },
+          "large": {
+            "const": true
+          },
+          "size": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          }
+        }
+      },
+      "ChangePage": {
+        "type": "object",
+        "required": ["slot", "changes", "cursor", "more"],
+        "properties": {
+          "slot": {
+            "type": "integer"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Change"
+            }
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Send back as `cursor` to go on."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Ask again at once."
+          }
+        }
+      },
+      "Snapshots": {
+        "type": "object",
+        "description": "Each slot's snapshot (commit sequence), by slot number.",
+        "additionalProperties": {
+          "type": "integer"
+        }
+      },
+      "TransactionWrite": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["key", "value"],
+            "properties": {
+              "key": {
+                "$ref": "#/components/schemas/KeyString"
+              },
+              "value": {
+                "type": "string",
+                "description": "Text only, at most 65,536 bytes of UTF-8."
+              },
+              "ttl": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 315360000,
+                "description": "Time-to-live in seconds."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["key", "delete"],
+            "properties": {
+              "key": {
+                "$ref": "#/components/schemas/KeyString"
+              },
+              "delete": {
+                "const": true
+              }
+            }
+          }
+        ]
+      },
+      "Account": {
+        "type": "object",
+        "required": ["accountId", "kind", "balance", "version"],
+        "properties": {
+          "accountId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["user", "system"]
+          },
+          "balance": {
+            "type": "integer",
+            "description": "Minor units."
+          },
+          "version": {
+            "type": "integer",
+            "description": "Incremented on every balance change; starts at 0."
+          }
+        }
+      },
+      "Entry": {
+        "type": "object",
+        "required": [
+          "version",
+          "transferId",
+          "counterparty",
+          "amount",
+          "balanceAfter"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "description": "The account's version after this entry."
+          },
+          "transferId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "counterparty": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "amount": {
+            "type": "integer",
+            "description": "Signed: negative for a debit."
+          },
+          "balanceAfter": {
+            "type": "integer"
+          }
+        }
+      },
+      "EntryPage": {
+        "type": "object",
+        "required": ["entries", "nextAfter"],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Entry"
+            }
+          },
+          "nextAfter": {
+            "type": ["integer", "null"],
+            "description": "Send as `after` for the next page; null when there is none."
+          }
+        }
+      },
+      "Transfer": {
+        "type": "object",
+        "required": ["transferId", "fromAccount", "toAccount", "amount"],
+        "properties": {
+          "transferId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "fromAccount": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "toAccount": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "amount": {
+            "$ref": "#/components/schemas/Amount"
+          }
+        }
+      },
+      "JsonRpcRequest": {
+        "type": "object",
+        "required": ["jsonrpc", "method"],
+        "properties": {
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "id": {
+            "type": ["string", "integer"],
+            "description": "Absent for a notification."
+          },
+          "method": {
+            "type": "string",
+            "examples": ["initialize", "ping", "tools/list", "tools/call"]
+          },
+          "params": {
+            "type": "object"
+          }
+        }
+      },
+      "JsonRpcResponse": {
+        "type": "object",
+        "required": ["jsonrpc", "id"],
+        "properties": {
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "id": {
+            "type": ["string", "integer", "null"]
+          },
+          "result": {
+            "type": "object"
+          },
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

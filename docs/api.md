@@ -2,6 +2,11 @@
 
 Every route stratadb serves, with its status codes, headers and limits. The [README](../README.md) has a gentler tour with examples.
 
+The data routes are also described, for tools and code generators, by an
+[OpenAPI 3.1 document](openapi.json) (the operator routes below `/admin`
+are left out of it). The [agent guide](agents.md) is for pointing an AI
+agent at stratadb.
+
 ## Conventions
 
 Every error has the shape
@@ -30,7 +35,8 @@ the jurisdiction its data is kept in (`"eu"`, `"us"`, `"fedramp"`, or
 with `"status": "misconfigured"` and a `reason` when the jurisdiction
 setting is invalid, or when this Worker has found that it differs from
 the one the data is in; every other route then answers 503
-`misconfigured`.
+`misconfigured`. `GET /` answers `{ "service": "stratadb" }` to any data
+token.
 
 Errors are listed, with whether to retry, under [Errors](#errors).
 
@@ -367,8 +373,9 @@ wait.
 
 Every write is applied **at most once**. A `PUT` or `DELETE` may carry an
 `Idempotency-Key` header; repeating the request with the same key (after a
-timeout or a 503, say) returns the stored result with
-`Idempotent-Replayed: true` instead of writing again. Without the header
+timeout or a 503, say) returns the stored result instead of writing again,
+a `PUT`'s with `Idempotent-Replayed: true` (a `DELETE` answers 204 either
+way, without it). Without the header
 the Worker generates a key per request, which protects its own internal
 retries; a client that retries on its own should send one. Client keys are
 kept for 24 hours and must not start with `auto:` (reserved for generated
@@ -477,6 +484,21 @@ is therefore always zero.
 | `GET /ledger/accounts/<id>`         | 200                      |
 | `GET /ledger/accounts/<id>/entries` | 200, `?after=&limit=`    |
 | `POST /ledger/transfers`            | 201, or 200 on a replay  |
+
+`PUT /ledger/accounts/<id>` takes an optional body `{ "kind": "user" }`
+(the default) or `{ "kind": "system" }`, and answers the account,
+`{ "accountId", "kind", "balance", "version" }` (`GET` answers the same);
+opening an account that exists with another kind is a 409
+`account_conflict`. `.../entries` answers
+`{ "entries": [{ "version", "transferId", "counterparty", "amount", "balanceAfter" }], "nextAfter" }`:
+the account's history oldest first, `amount` signed (negative for a
+debit), `limit` 1 to 200 (default 50); send `nextAfter` back as `after`
+for the next page, until it is null. A transfer answers
+`{ "transferId", "fromAccount", "toAccount", "amount" }`.
+
+Account ids, transfer ids and every `Idempotency-Key` are 1 to 128
+characters of `A-Z a-z 0-9 _ . : @ -`, and not `.` or `..`. Amounts are
+whole numbers of minor units from 1 to 10^12.
 
 `POST /ledger/transfers` requires an `Idempotency-Key` header, which becomes
 the transfer id, and a JSON body `{ "fromAccount", "toAccount", "amount" }`.
