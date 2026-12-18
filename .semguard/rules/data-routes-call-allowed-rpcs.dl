@@ -16,6 +16,10 @@
 % `extendClaim`, `queueStats`, `listDead`, `requeueDead`, `deleteDead`);
 % the search reads (`searchText`, `searchCheck`: they read the index and
 % the data, within the prefixes the route hands them, I55);
+% the branch RPCs (`createBranch`, `branchRead`, `branchScan`,
+% `branchWrite`, `branchDiff`, `freezeBranch`, `reopenBranch`,
+% `markBranchProposed`, `discardBranch`, `branchProposalKey`: each acts
+% only on the calling client's branch and writes only the branch tables, I65, I66);
 % dry runs, which write nothing (src/shard/base.ts `rehearse`, semguard
 % dry-runs-write-nothing): `dryRunPut`, `dryRunDelete`, `dryRunCommit`,
 % `dryRunKvPart`, `dryRunCreateAccount`, `dryRunTransfer` and
@@ -26,7 +30,9 @@
 % operator's approval: it can only hold the money, never decide it),
 % `.transferStatus(...)` (a read of one), `.runKv(...)` (a multi-slot
 % commit) or `.proposeChangeset(...)` (staging a change set, which writes
-% no key) call; never `decideApproval`, an operator's (I32); and
+% no key) call, and in src/routes/branches.ts only, of
+% `.reserveBranchDiscard(...)` (holding a stuck branch proposal's own key
+% against staging, for its discard; it writes no key either); never `decideApproval`, an operator's (I32); and
 % `coordinatorOfChangeset(...)` only of a `.changesetStatus(...)` call (a
 % read of the caller's own change set), never `decideChangeset` or
 % `changesetForReview`, an operator's (I50). A
@@ -51,6 +57,10 @@ allowed("ackItem"). allowed("releaseItem"). allowed("extendClaim").
 allowed("queueStats"). allowed("listDead"). allowed("requeueDead").
 allowed("deleteDead").
 allowed("searchText"). allowed("searchCheck").
+allowed("createBranch"). allowed("branchRead"). allowed("branchScan").
+allowed("branchWrite"). allowed("branchDiff"). allowed("freezeBranch").
+allowed("reopenBranch"). allowed("markBranchProposed"). allowed("discardBranch").
+allowed("branchProposalKey").
 
 owner_call(C, File, Line) :-
   ts:expr(C, _, call, _, File, Line),
@@ -91,7 +101,12 @@ run_receiver(C) :-
   matchesRegex(P, "^(run|runKv|propose|transferStatus|proposeChangeset)$"),
   ts:expr(Call, _, call, P, _, _),
   ts:operand(Call, 0, M).
-found(File, Line, "coordinatorFor used but to run, runKv, propose, transferStatus or proposeChangeset") :-
+run_receiver(C) :-
+  ts:expr(M, _, member, "reserveBranchDiscard", "src/routes/branches.ts", _),
+  ts:operand(M, 0, C),
+  ts:expr(Call, _, call, "reserveBranchDiscard", _, _),
+  ts:operand(Call, 0, M).
+found(File, Line, "coordinatorFor used but to run, runKv, propose, transferStatus or proposeChangeset (or, for a branch's discard, reserveBranchDiscard)") :-
   coordinator_call(C, File, Line),
   !run_receiver(C).
 

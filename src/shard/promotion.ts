@@ -288,16 +288,18 @@ export function slotSequences(sql: SqlStorage): Record<number, number> {
 /**
  * Old shard, step 4: deletes the rows of one slot it gave up. One slot per
  * call keeps each transaction small. Idempotent; refused for a slot this
- * shard still serves.
+ * shard still serves. Answers how many live branches it dropped.
  * @throws DomainError `slot_state_conflict` unless the slot is released.
  */
-export function purgeFencedSlot(sql: SqlStorage, slot: number): void {
+export function purgeFencedSlot(sql: SqlStorage, slot: number): number {
   const record = findSlot(sql, slot);
   if (record?.state !== "released") {
     throw conflict(slot, "purge", record);
   }
   endTracking(sql, slot);
-  purgeSlot(sql, slot);
+  // Answers the live branches dropped: the copy, restored from R2, has
+  // none (kv/branches.ts).
+  return purgeSlot(sql, slot);
 }
 
 /** What a restored copy needs to take over. */

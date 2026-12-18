@@ -104,6 +104,7 @@ import { runMigrations, type Migration } from "../core/migrations";
 import {
   ChangesetEngine,
   CHANGESETS_MIGRATION,
+  DISCARDS_MIGRATION,
   changesetPoolIndex,
   type ChangesetProposal,
   type ChangesetReview,
@@ -490,6 +491,13 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     // ignores them, so a rollback runs as before (expand-then-contract).
     statements: CHANGESETS_MIGRATION,
   },
+  {
+    version: 11,
+    name: "discarded branch proposals' keys",
+    // A new table only (coordinator/changesets.ts): code from before
+    // ignores it, and stages as before (expand-then-contract).
+    statements: DISCARDS_MIGRATION,
+  },
 ];
 
 type TxnRow = {
@@ -726,6 +734,17 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const result = this.changesets.propose(proposal);
     await this.armAlarm();
     return result;
+  }
+
+  /**
+   * Holds `client`'s `idempotencyKey` (a stored key, as the Worker made
+   * it) against staging, for the discard of a branch being proposed
+   * under it: false when a change set of the client's is staged under it
+   * (ChangesetEngine.reserveDiscard). Repeating it answers the same.
+   */
+  reserveBranchDiscard(idempotencyKey: string, client: string): boolean {
+    this.ensureSchema();
+    return this.changesets.reserveDiscard(idempotencyKey, client, Date.now());
   }
 
   /** One change set of `client`'s; null for none (or another client's). */

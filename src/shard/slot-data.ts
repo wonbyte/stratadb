@@ -23,6 +23,14 @@
  */
 
 import {
+  dropBranchesInRange,
+  dropBranchesOfSlot,
+  exportBranches,
+  hasBranches,
+  importBranches,
+  type BranchRecord,
+} from "../kv/branches";
+import {
   prefixUpperBound,
   readSlotMeta,
   writeSlotMeta,
@@ -191,6 +199,12 @@ export interface SlotPage {
   readonly queueItems?: readonly QueueItemRecord[];
   /** Changed-row images, on pages of the frozen pass only. */
   readonly changes?: readonly RowChange[];
+  /**
+   * Branches of the slot (kv/branches.ts), whole, on the last pages of
+   * the frozen pass, while the freeze refuses every request on them.
+   * Absent from older senders; an older receiver drops them.
+   */
+  readonly branches?: readonly BranchRecord[];
   /**
    * The slot's carves for placements, on the page with `meta` of a move
    * of the whole slot, when it has any. Absent from older senders.
@@ -849,6 +863,9 @@ export function exportDeltaPage(
   cursor: SlotCursor,
   range: KeyRange = WHOLE,
 ): SlotPage {
+  if (cursor.key === BRANCHES_CURSOR_KEY) {
+    return exportBranchPage(sql, slot, cursor.pk ?? "", range);
+  }
   const first = cursor.pk === undefined;
   const delta = readDelta(
     sql,
@@ -866,12 +883,52 @@ export function exportDeltaPage(
     changes: delta.changes,
     next:
       delta.next === null
-        ? null
+        ? firstBranchCursor(sql, slot, range)
         : {
             phase: "delta",
             key: delta.next.tbl,
             version: 0,
             pk: delta.next.pk,
+          },
+  };
+}
+
+/**
+ * The frozen pass's cursor of the branches' pages: `pk` is the last
+ * branch id sent. No table is named so (readDelta's are tables).
+ */
+const BRANCHES_CURSOR_KEY = "@branches";
+
+/** The first branch page's cursor, when the slot has any in `range`. */
+function firstBranchCursor(
+  sql: SqlStorage,
+  slot: number,
+  range: KeyRange,
+): SlotCursor | null {
+  return hasBranches(sql, slot, range)
+    ? { phase: "delta", key: BRANCHES_CURSOR_KEY, version: 0, pk: "" }
+    : null;
+}
+
+/** One page of the frozen pass's branches: whole branches, by id. */
+function exportBranchPage(
+  sql: SqlStorage,
+  slot: number,
+  afterId: string,
+  range: KeyRange,
+): SlotPage {
+  const page = exportBranches(sql, slot, range, afterId, EXPORT_PAGE_BYTES);
+  return {
+    ...EMPTY_PAGE,
+    branches: page.branches,
+    next:
+      page.next === null
+        ? null
+        : {
+            phase: "delta",
+            key: BRANCHES_CURSOR_KEY,
+            version: 0,
+            pk: page.next,
           },
   };
 }
@@ -917,6 +974,9 @@ export function importSlotPage(
   }
   if (page.changes !== undefined) {
     applyDelta(sql, slot, page.changes);
+  }
+  if (page.branches !== undefined) {
+    importBranches(sql, slot, page.branches);
   }
   for (const row of page.kv) {
     sql.exec(
@@ -1045,8 +1105,10 @@ export function importSlotPage(
  * Deletes every row of a slot. Used by the source once the target owns the
  * slot, and by a target before it starts a fresh import. Must run inside
  * `transactionSync` together with the ownership change it belongs to.
+ * Answers how many live branches it dropped (kv/branches.ts): after a
+ * move, copies of them are on the target.
  */
-export function purgeSlot(sql: SqlStorage, slot: number): void {
+export function purgeSlot(sql: SqlStorage, slot: number): number {
   sql.exec("DELETE FROM kv_versions WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_slots WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_commits WHERE slot = ?", slot);
@@ -1058,14 +1120,20 @@ export function purgeSlot(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_locks WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_parts WHERE slot = ?", slot);
+  // The slot's branches (kv/branches.ts): a move's frozen pass copied
+  // them; a promotion's copy never had them.
+  const branches = dropBranchesOfSlot(sql, slot, Date.now());
   clearRestrictions(sql, slot);
+  return branches;
 }
 
 /**
  * Deletes the rows of the keys under a carve's range from a slot that
  * gave them up (placement-carve.ts): their versions, leases and queue
- * items. The slot's idempotency records and ledger stay. Must run inside
- * `transactionSync` with the carve's release.
+ * items, and its branches (kv/branches.ts), which the carve's frozen
+ * pass copied. The slot's idempotency
+ * records and ledger stay. Must run inside `transactionSync` with the
+ * carve's release.
  */
 export function purgeRange(
   sql: SqlStorage,
@@ -1093,6 +1161,7 @@ export function purgeRange(
     range.to,
     range.to,
   );
+  dropBranchesInRange(sql, slot, range);
 }
 
 /**

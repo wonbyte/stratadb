@@ -7,4 +7,5 @@ export declare function coordinatorFor(
   run(request: object, requestId: string): Promise<string>;
   runKv(request: object, requestId: string): Promise<string>;
   purge(id: string): Promise<void>;
+  reserveBranchDiscard(key: string, client: string): Promise<boolean>;
 };

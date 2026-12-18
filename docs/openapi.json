@@ -4,7 +4,7 @@
     "title": "stratadb",
     "version": "1",
     "summary": "Key-value storage, ACID transactions and a money-safe double-entry ledger on Cloudflare.",
-    "description": "The data routes of a stratadb deployment: key-value, batch reads, transactions, the ledger, leases and work queues, `GET /whoami`, minted tokens for sub-agents (`/tokens`) and the MCP endpoint. docs/api.md is the reference this document follows, and has every rule in full; a test (test/repo/openapi.test.ts) keeps the two in step.\n\nThe operator routes below `/admin` are deliberately left out: they take only the admin token, which no data token can stand in for, and no application or agent should hold it. docs/api.md, \"Operations\", lists them.\n\nThe OAuth endpoints for MCP clients (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` and `/oauth/register`, `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`) are left out too: they are not data routes, are served only when the operator turns `oauthEnabled` on, and are described by their own metadata documents (RFC 9728, RFC 8414). docs/api.md, \"OAuth for MCP\", has them.\n\nConventions:\n\n- Every route except `GET /health` needs `Authorization: Bearer <token>`: `API_TOKEN`, a per-client token (`sdb_<name>_<secret>`) or a Workers OIDC token; `POST /mcp` also takes an OAuth access token (`sdbo_...`) when OAuth is on. The admin token is refused (401) on every route here.\n- Every `GET` also answers `HEAD`, with the same status and headers and no body.\n- Every response carries `x-request-id` and `traceparent`; an incoming W3C `traceparent` is continued.\n- Every error answers the `Error` schema. Branch on `error`; act on `retryable` and `hint`. A 429 or 503 carries `Retry-After`.\n- A write whose outcome is unknown (any 5xx but `read_only`, `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`) must be retried with the same `Idempotency-Key`, never a new one.\n- Keys are 1 to 512 bytes of UTF-8 and may contain slashes. Put the whole key in the path as one percent-encoded segment (`encodeURIComponent(key)`, so `/` becomes `%2F`), as the TypeScript client does.\n- Calls over a service binding may name themselves in `x-stratadb-caller` (their rate limit budget); stratadb is never to be called from a browser and sends no CORS headers.",
+    "description": "The data routes of a stratadb deployment: key-value, batch reads, transactions, the ledger, leases and work queues, `GET /whoami`, minted tokens for sub-agents (`/tokens`), change sets, branches and the MCP endpoint. docs/api.md is the reference this document follows, and has every rule in full; a test (test/repo/openapi.test.ts) keeps the two in step.\n\nThe operator routes below `/admin` are deliberately left out: they take only the admin token, which no data token can stand in for, and no application or agent should hold it. docs/api.md, \"Operations\", lists them.\n\nThe OAuth endpoints for MCP clients (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` and `/oauth/register`, `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`) are left out too: they are not data routes, are served only when the operator turns `oauthEnabled` on, and are described by their own metadata documents (RFC 9728, RFC 8414). docs/api.md, \"OAuth for MCP\", has them.\n\nConventions:\n\n- Every route except `GET /health` needs `Authorization: Bearer <token>`: `API_TOKEN`, a per-client token (`sdb_<name>_<secret>`) or a Workers OIDC token; `POST /mcp` also takes an OAuth access token (`sdbo_...`) when OAuth is on. The admin token is refused (401) on every route here.\n- Every `GET` also answers `HEAD`, with the same status and headers and no body.\n- Every response carries `x-request-id` and `traceparent`; an incoming W3C `traceparent` is continued.\n- Every error answers the `Error` schema. Branch on `error`; act on `retryable` and `hint`. A 429 or 503 carries `Retry-After`.\n- A write whose outcome is unknown (any 5xx but `read_only`, `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`) must be retried with the same `Idempotency-Key`, never a new one.\n- Keys are 1 to 512 bytes of UTF-8 and may contain slashes. Put the whole key in the path as one percent-encoded segment (`encodeURIComponent(key)`, so `/` becomes `%2F`), as the TypeScript client does.\n- Calls over a service binding may name themselves in `x-stratadb-caller` (their rate limit budget); stratadb is never to be called from a browser and sends no CORS headers.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -66,6 +66,10 @@
     {
       "name": "changesets",
       "description": "Key-value writes staged for an operator's review"
+    },
+    {
+      "name": "branches",
+      "description": "Private copy-on-write branches of a key prefix, proposed as change sets"
     },
     {
       "name": "search",
@@ -956,7 +960,8 @@
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
-        }
+        },
+        "parameters": []
       }
     },
     "/transactions/read": {
@@ -2989,6 +2994,348 @@
         }
       }
     },
+    "/branches": {
+      "post": {
+        "tags": ["branches"],
+        "operationId": "createBranch",
+        "summary": "Make a private branch of a key prefix to try writes in",
+        "description": "The prefix must be in the token's scope and contain a whole hash tag. Read and write the branch under `/branches/{id}/kv/{key}`, `/branches/{id}/kv?prefix=` and `/branches/{id}/batch/get`, which a server without branches answers 404. At most 16 keys per branch; per client and shard, 8 branches open or being proposed and 64 with proposed ones (409 `branch_full`). Moves with its slot; not backed up: a promotion or a restore drops it (404 `branch_not_found`). Counts as one write against a write budget.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["prefix"],
+                "additionalProperties": false,
+                "properties": {
+                  "prefix": {
+                    "type": "string",
+                    "maxLength": 512
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 604800,
+                    "default": 86400
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The branch, `status: \"open\"`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Branch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/branches/{id}": {
+      "get": {
+        "tags": ["branches"],
+        "operationId": "getBranch",
+        "summary": "A branch of this client and its diff against the base",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/BranchId"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": true,
+            "description": "The branch's prefix, as it was made with: checked against the token's scope before any shard is called.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The branch with `diff`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Branch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "tags": ["branches"],
+        "operationId": "discardBranch",
+        "summary": "Throw a branch away; the base is untouched",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/BranchId"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": true,
+            "description": "The branch's prefix, as it was made with: checked against the token's scope before any shard is called.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`discarded: false` when it was already gone.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id", "discarded"],
+                  "properties": {
+                    "id": {
+                      "$ref": "#/components/schemas/BranchId"
+                    },
+                    "discarded": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/branches/{id}/changeset": {
+      "post": {
+        "tags": ["branches", "changesets"],
+        "operationId": "proposeBranch",
+        "summary": "Propose what a branch wrote as a change set",
+        "description": "Stages the branch's writes as a change set, each key required to be still at the base version it was first branched over, or rebased on (a branch write with `If-Match: \"<n>\"`); the branch then takes no writes, nor a discard (409 `branch_closed`). A key the base changed since refuses it (409 `transaction_conflict` with `changed`: `{ key, branched, now }`), as does a schema violation (422) or a branch that changes nothing (400); nothing is staged and the branch takes writes again. A refusal from the coordinator leaves it being proposed: send the same request again. Follow the change set with `GET /changesets/{id}`.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/BranchId"
+            }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": true,
+            "description": "The branch's prefix, as it was made with: checked against the token's scope before any shard is called.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required: the same key answers the same change set (200, `Idempotent-Replayed: true`). Must not start with `auto:` or `@`.",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 604800,
+                    "default": 86400,
+                    "description": "How long the change set waits for a decision."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A replay: the change set this proposal staged.",
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Changeset"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "branch": {
+                          "$ref": "#/components/schemas/Branch"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Staged: the change set, `status: \"pending\"`, and the branch, `status: \"proposed\"` (null when a promotion or a restore dropped it meanwhile: the change set stands).",
+            "headers": {
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Changeset"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "branch": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/Branch"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/schemas": {
       "get": {
         "tags": ["kv"],
@@ -3175,6 +3522,466 @@
           }
         }
       }
+    },
+    "/branches/{id}/kv/{key}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "The branch's id, from `POST /branches`.",
+          "schema": {
+            "$ref": "#/components/schemas/BranchId"
+          }
+        },
+        {
+          "$ref": "#/components/parameters/Key"
+        }
+      ],
+      "get": {
+        "tags": ["branches"],
+        "operationId": "branchKvGet",
+        "summary": "Read a key through a branch",
+        "description": "The branch's value of a key it wrote (`X-Stratadb-Branched: true`, ETag `\"b<n>\"`), else the base's as it is now (`false`, the base's ETag). Never cached (`Cache-Control: private, no-store`), no snapshot.",
+        "parameters": [
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "description": "An ETag (or list of them, weak or strong) or `*`: 304 when it matches the current version.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The value. Valid UTF-8 is served as text, any other bytes as `application/octet-stream`.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              },
+              "x-stratadb-expires-at": {
+                "$ref": "#/components/headers/ExpiresAt"
+              },
+              "X-Stratadb-Branched": {
+                "$ref": "#/components/headers/Branched"
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/octet-stream"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: `If-None-Match` names the current version",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "put": {
+        "tags": ["branches"],
+        "operationId": "branchKvPut",
+        "summary": "Write a key on a branch",
+        "description": "Writes the branch only: text of up to 64 KiB, checked against its key schema. `If-Match: \"b<n>\"` requires the branch's version of the key; `If-Match: \"<n>\"` the base's version now, and rebases the key on it; `If-None-Match: *` that the key does not exist as the branch reads it. No dry run, no fence. The answer adds `branch`; its ETag reads `\"b<n>\"`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "name": "X-Stratadb-Ttl",
+            "in": "header",
+            "description": "Time-to-live in seconds: the key reads as absent once it passes. A later write without it makes the key permanent.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 315360000
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "contentMediaType": "application/octet-stream"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated, or a replay of an earlier request with the same `Idempotency-Key` (`Idempotent-Replayed: true`) A dry run answers 200 with `dryRun: true`.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              },
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              },
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/PutResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              },
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PutResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "delete": {
+        "tags": ["branches"],
+        "operationId": "branchKvDelete",
+        "summary": "Delete a key on a branch",
+        "description": "Deletes the key on the branch only; answers `{ key, outcome, version, branch }`. Conditions as for a write on the branch. No dry run, no fence.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted, or already absent",
+            "headers": {
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "A dry run: what the write would do, nothing written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DryRunResult"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/branches/{id}/kv": {
+      "get": {
+        "tags": ["branches"],
+        "operationId": "branchKvList",
+        "summary": "List keys through a branch",
+        "description": "The base's keys under the prefix with the branch's writes merged in, in key order, without the keys the branch deleted; the branch's items carry `branched: true`. No snapshot.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The branch's id, from `POST /branches`.",
+            "schema": {
+              "$ref": "#/components/schemas/BranchId"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Prefix"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The previous page's `next`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          },
+          {
+            "name": "values",
+            "in": "query",
+            "description": "`false` lists keys and versions only.",
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"],
+              "default": "true"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of keys",
+            "headers": {
+              "x-stratadb-snapshot": {
+                "$ref": "#/components/headers/Snapshot"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/branches/{id}/batch/get": {
+      "post": {
+        "tags": ["branches"],
+        "operationId": "branchBatchGet",
+        "summary": "Read several keys through a branch",
+        "description": "Keys under the branch's prefix (one shard), each the branch's value or the base's; the branch's items carry `branched: true`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["keys"],
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "$ref": "#/components/schemas/KeyString"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The items, in request order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["items", "snapshots"],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ReadItem"
+                      }
+                    },
+                    "snapshots": {
+                      "$ref": "#/components/schemas/Snapshots"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The branch's id, from `POST /branches`.",
+            "schema": {
+              "$ref": "#/components/schemas/BranchId"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -3328,6 +4135,13 @@
         "schema": {
           "type": "integer",
           "minimum": 1
+        }
+      },
+      "Branched": {
+        "description": "On a read through a branch: `true` when the value is the branch's, `false` when it is the base's.",
+        "schema": {
+          "type": "string",
+          "enum": ["true", "false"]
         }
       }
     },
@@ -3519,6 +4333,9 @@
               "client_suspended",
               "changeset_required",
               "schema_violation",
+              "branch_not_found",
+              "branch_closed",
+              "branch_full",
               "search_unavailable",
               "overloaded",
               "unavailable",
@@ -4775,6 +5592,74 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          }
+        }
+      },
+      "BranchId": {
+        "type": "string",
+        "pattern": "^br_[0-9a-f]{24}$"
+      },
+      "Branch": {
+        "type": "object",
+        "description": "A branch of a key prefix (docs/api.md, \"Branches\").",
+        "required": [
+          "id",
+          "prefix",
+          "status",
+          "createdAt",
+          "expiresAt",
+          "keys",
+          "changeset"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/BranchId"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["open", "proposing", "proposed"],
+            "description": "`open`: takes writes; `proposing`: a proposal is being made; `proposed`: staged as `changeset`, takes no writes."
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          },
+          "keys": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 16,
+            "description": "Keys the branch wrote."
+          },
+          "changeset": {
+            "type": ["string", "null"],
+            "description": "The change set it was proposed as."
+          },
+          "diff": {
+            "type": "array",
+            "description": "`GET /branches/{id}`: per key the branch wrote, as a change set's diff against the base now; `version` is the base version the key was first branched over (or rebased on), and `baseChanged: true` with `now` marks a key the base changed since.",
+            "items": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/ChangesetDiffEntry"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "baseChanged": {
+                      "const": true
+                    },
+                    "now": {
+                      "type": ["integer", "null"]
+                    }
+                  }
+                }
+              ]
             }
           }
         }
