@@ -80,11 +80,12 @@ export type LedgerAccess = (typeof LEDGER_ACCESS)[number];
 
 /**
  * Which credential a request authenticated with: `API_TOKEN` (or its
- * `_NEXT`), a client token (`sdb_...`), a Workers OIDC token (oidc.ts), or
+ * `_NEXT`), a client token (`sdb_...`), a Workers OIDC token (oidc.ts), an
+ * OAuth access token delegated from one of the first two (oauth.ts), or
  * `ADMIN_TOKEN`, which opens only /admin.
  */
 export type CredentialKind =
-  "api-token" | "client-token" | "oidc" | "admin-token";
+  "api-token" | "client-token" | "oidc" | "oauth" | "admin-token";
 
 /** What a token may touch. */
 export interface ClientScope {

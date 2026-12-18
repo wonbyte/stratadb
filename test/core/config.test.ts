@@ -24,6 +24,7 @@ const CUSTOM: RuntimeConfig = {
   readOnly: true,
   rateLimitEnabled: false,
   orphanSweepEnabled: false,
+  oauthEnabled: true,
 };
 
 describe("validateConfig", () => {
@@ -40,7 +41,14 @@ describe("validateConfig", () => {
     expect(parseConfig(older)).toEqual({ ...CUSTOM, orphanSweepEnabled: true });
   });
 
+  it("leaves OAuth off when a stored configuration predates it", () => {
+    const { oauthEnabled: _left, ...older } = CUSTOM;
+    expect(validateConfig(older)).toEqual({ ...CUSTOM, oauthEnabled: false });
+    expect(DEFAULT_CONFIG.oauthEnabled).toBe(false);
+  });
+
   it.each([
+    ["a non-boolean oauthEnabled", { ...CUSTOM, oauthEnabled: "on" }],
     ["a missing field", { cacheEnabled: true, readOnly: false }],
     ["a non-boolean cacheEnabled", { ...CUSTOM, cacheEnabled: "yes" }],
     ["a non-boolean readOnly", { ...CUSTOM, readOnly: 1 }],

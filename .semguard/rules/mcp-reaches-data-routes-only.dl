@@ -5,7 +5,10 @@
 % (src/routes/data.ts), with the caller's client and scope: so every
 % validation, scope check and router helper an agent meets is the data
 % route's own, and MCP adds no path to a Durable Object (THREAT-MODEL.md,
-% I1, I5, I11, I26). So src/routes/mcp.ts names no module that reaches a
+% I1, I5, I11, I26). Resource reads (src/routes/mcp-resources.ts) are made
+% the same way, as requests that src/routes/mcp.ts answers through
+% `handleData`. So src/routes/mcp.ts, src/routes/mcp-resources.ts and
+% src/routes/mcp-prompts.ts name no module that reaches a
 % Durable Object, R2 or the read cache itself (src/cluster, coordinator,
 % shard, directory, slots, backup, operator, kv/read-cache, kv/large-values)
 % and no route handler but `handleData`: not the /admin ones, and not a
@@ -19,6 +22,8 @@
 % reach neither. CONTRIBUTING.md, "Security rules".
 
 mcp_file("src/routes/mcp.ts").
+mcp_file("src/routes/mcp-resources.ts").
+mcp_file("src/routes/mcp-prompts.ts").
 
 reaching(T) :-
   ref(_, T, _, _, _),

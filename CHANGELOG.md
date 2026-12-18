@@ -10,6 +10,32 @@ changes.
 
 ### Unreleased
 
+- OAuth 2.1 for the MCP server, so hosted agents (claude.ai custom
+  connectors, other MCP clients) can connect to `/mcp` without being handed
+  a token. Off by default: the runtime configuration's new `oauthEnabled`
+  turns it on. Protected resource and authorization server metadata
+  (RFC 9728, RFC 8414), dynamic client registration (RFC 7591, public
+  clients, https or loopback redirect URIs), the authorization code flow
+  with PKCE `S256` required, a script-free consent page where a person
+  types a stratadb client token (or `API_TOKEN`) and may narrow it
+  (read-only, ledger level, key prefixes), rotating refresh tokens with
+  reuse detection, and revocation (RFC 7009). An access token acts as the
+  authorizing client on `/mcp` only, for that origin (RFC 8707); `whoami`
+  says `auth: "oauth"`. Codes and tokens are stored only as SHA-256
+  digests in KV. Deleting a client revokes its grants;
+  `GET /admin/oauth/grants` and `DELETE /admin/oauth/grants/<client>[/<id>]`
+  list and revoke them. A `401` from `/mcp` names the metadata in
+  `WWW-Authenticate` while it is on. The seven OAuth paths are the one new
+  exception to authenticating before routing (THREAT-MODEL.md S12,
+  I40-I44), rate limited per address first; semguard
+  `authenticated-routes` allows exactly them.
+- The MCP server offers resources (`stratadb://whoami`,
+  `stratadb://kv/{key}`, `stratadb://kv-list/{prefix}`,
+  `stratadb://ledger/accounts/{account_id}[/entries]`), read through the
+  data routes like a tool call, and three prompts (`safe_write`,
+  `reconcile_ledger`, `work_queue`). No resource subscriptions: the server
+  keeps no session; `kv_changes` follows changes.
+
 - semguard's `no-await-in-transactionSync` saw only promise-returning
   methods declared in the file of the transaction: since the Shard and the
   Directory became class chains, `void this.scheduleAlarm()` in a

@@ -36,6 +36,15 @@ export interface RuntimeConfig {
    * It also stops while `readOnly` is on.
    */
   readonly orphanSweepEnabled: boolean;
+  /**
+   * Whether the OAuth 2.1 endpoints for the MCP server are served
+   * (src/routes/oauth.ts): the metadata under /.well-known, client
+   * registration, the consent page and the token endpoint, and whether
+   * `/mcp` accepts the access tokens they issue. Off by default: with it
+   * off none of those paths is routed before authentication, and an
+   * OAuth access token opens nothing (THREAT-MODEL.md, S12).
+   */
+  readonly oauthEnabled: boolean;
 }
 
 /** The KV key holding the configuration. */
@@ -51,6 +60,7 @@ export const DEFAULT_CONFIG: RuntimeConfig = {
   readOnly: false,
   rateLimitEnabled: true,
   orphanSweepEnabled: true,
+  oauthEnabled: false,
 };
 
 /**
@@ -63,6 +73,7 @@ export const CONFIG_CACHE_TTL_MS = 30_000;
  * Validates a complete configuration, as submitted by an operator.
  * `orphanSweepEnabled` may be left out (it came later): it is then on, so
  * that a configuration stored before it still validates as a whole.
+ * `oauthEnabled` may be left out too, and is then off.
  * @throws DomainError `invalid_request` naming the offending field.
  */
 export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
@@ -82,6 +93,11 @@ export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
       "invalid_request",
       "rateLimitEnabled must be a boolean",
     );
+  }
+  const oauthEnabled =
+    value["oauthEnabled"] === undefined ? false : value["oauthEnabled"];
+  if (typeof oauthEnabled !== "boolean") {
+    throw new DomainError("invalid_request", "oauthEnabled must be a boolean");
   }
   if (typeof orphanSweepEnabled !== "boolean") {
     throw new DomainError(
@@ -106,6 +122,7 @@ export function validateConfig(value: Record<string, unknown>): RuntimeConfig {
     readOnly,
     rateLimitEnabled,
     orphanSweepEnabled,
+    oauthEnabled,
   };
 }
 

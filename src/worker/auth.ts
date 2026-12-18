@@ -13,7 +13,10 @@
  * Data routes also accept per-client tokens that an operator creates and
  * revokes at run time (see clients.ts), and Workers OIDC tokens from a
  * Worker bound to a client (see oidc.ts). The shared `API_TOKEN` counts as
- * the client "default".
+ * the client "default". On `/mcp` alone, and only while the runtime
+ * configuration's `oauthEnabled` is on, they also accept OAuth access
+ * tokens (oauth.ts) that a holder of one of those tokens delegated to an
+ * MCP client on the consent page (routes/oauth.ts).
  */
 
 import {
@@ -26,6 +29,7 @@ import {
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { clientOfOidcToken, looksLikeJwt } from "./oidc";
+import { clientOfOAuthToken, looksLikeOAuthToken } from "./oauth";
 
 /** Matches `Authorization: Bearer <token>`. The scheme is case-insensitive. */
 const BEARER_PATTERN = /^Bearer +(\S+)$/i;
@@ -159,6 +163,10 @@ function isSet(secret: string | undefined): secret is string {
  * `beforeLookup` runs before a client token's record is read from KV (not
  * when it is cached), and may throw to refuse the request instead.
  *
+ * `oauth` says whether an OAuth access token may be accepted: the
+ * runtime configuration's `oauthEnabled`. Even then one opens only `/mcp`
+ * of the origin it was issued for (oauth.ts `clientOfOAuthToken`).
+ *
  * @returns the client the token belongs to: "admin" for the admin token,
  *   "default" for `API_TOKEN`, or a client's name; its scope; and which
  *   kind of credential it was.
@@ -172,11 +180,65 @@ export async function requireBearerToken(
   scope: TokenScope,
   requestId: string,
   beforeLookup?: () => Promise<void>,
-): Promise<{
+  oauth = false,
+): Promise<Caller> {
+  const header = request.headers.get("authorization") ?? "";
+  const presented = BEARER_PATTERN.exec(header)?.[1];
+  return authenticate(
+    request,
+    env,
+    scope,
+    requestId,
+    presented,
+    beforeLookup,
+    oauth,
+  );
+}
+
+/**
+ * Checks a data token typed into the OAuth consent page
+ * (routes/oauth.ts): `API_TOKEN` (or its `_NEXT`) or a client token, as
+ * `requireBearerToken` checks one for a data route, with the same
+ * fail-closed checks of the deployment's secrets. Never a delegated
+ * credential: an OAuth access token or a Workers OIDC token is refused,
+ * so a delegation is never made from another one.
+ * @throws DomainError `unauthorized` or `unavailable`, as requireBearerToken.
+ */
+export async function requireConsentToken(
+  request: Request,
+  env: Cloudflare.Env,
+  requestId: string,
+  presented: string,
+): Promise<Caller> {
+  return authenticate(
+    request,
+    env,
+    "api",
+    requestId,
+    presented,
+    undefined,
+    false,
+    false,
+  );
+}
+
+/** Who a request authenticated as. */
+export interface Caller {
   readonly client: string;
   readonly scope: ClientScope;
   readonly auth: CredentialKind;
-}> {
+}
+
+async function authenticate(
+  request: Request,
+  env: Cloudflare.Env,
+  scope: TokenScope,
+  requestId: string,
+  presented: string | undefined,
+  beforeLookup: (() => Promise<void>) | undefined,
+  oauth: boolean,
+  oidcAllowed = true,
+): Promise<Caller> {
   const secret = secretFor(env, scope);
   const name: "ADMIN_TOKEN" | "API_TOKEN" = secret.name;
   const { value: expected, next } = secret;
@@ -217,12 +279,15 @@ export async function requireBearerToken(
     );
     throw new DomainError("unavailable", "authentication is misconfigured");
   }
-  const header = request.headers.get("authorization") ?? "";
-  const presented = BEARER_PATTERN.exec(header)?.[1];
   // All comparisons always run, so timing does not tell which matched. A
   // token shaped like a JWT is checked as a Workers OIDC token too (data
   // routes only): no client token has that shape (`sdb_...`, no dots).
-  const oidc = presented !== undefined && looksLikeJwt(presented);
+  // One shaped like an OAuth access token (`sdbo_...`, which no client
+  // token is either) is checked as one, when OAuth is on.
+  const oidc =
+    oidcAllowed && presented !== undefined && looksLikeJwt(presented);
+  const delegated =
+    oauth && presented !== undefined && looksLikeOAuthToken(presented);
   const [current, upcoming, client] =
     presented === undefined
       ? [false, false, null]
@@ -232,7 +297,9 @@ export async function requireBearerToken(
           scope === "api"
             ? oidc
               ? clientOfOidcToken(env, presented, requestId, beforeLookup)
-              : clientOfToken(env, presented, beforeLookup)
+              : delegated
+                ? clientOfOAuthToken(env, presented, request.url, beforeLookup)
+                : clientOfToken(env, presented, beforeLookup)
             : Promise.resolve(null),
         ]);
   if (current || upcoming) {
@@ -246,7 +313,7 @@ export async function requireBearerToken(
     return {
       client: client.name,
       scope: client.scope,
-      auth: oidc ? "oidc" : "client-token",
+      auth: oidc ? "oidc" : delegated ? "oauth" : "client-token",
     };
   }
   throw new DomainError(

@@ -654,24 +654,28 @@ folder of the same name for each, plus `e2e/`, `repo/` and `support/`.
 
 The Worker's entry and the request path, in the order a request meets it:
 
-| File                         | Purpose                                                                   |
-| ---------------------------- | ------------------------------------------------------------------------- |
-| `src/index.ts`               | Worker entry: routing, request ids, access log, Cron Trigger              |
-| `src/env.d.ts`               | Typed Durable Object bindings and optional secrets for `cf workers types` |
-| `src/worker/rate-limit.ts`   | Per-client, per-address and per-caller rate limiting                      |
-| `src/worker/auth.ts`         | Bearer-token authentication                                               |
-| `src/worker/clients.ts`      | Per-client data tokens: create, check, revoke                             |
-| `src/worker/oidc.ts`         | Workers OIDC tokens as client credentials                                 |
-| `src/worker/http.ts`         | Responses, error-to-HTTP mapping, bounded bodies                          |
-| `src/worker/scope.ts`        | A token's scope: key prefixes, ledger level, account prefixes             |
-| `src/routes/data.ts`         | The data routes behind the guards (`handleData`), and the read-only gate  |
-| `src/routes/mcp.ts`          | `POST /mcp`: MCP server whose tools are in-process data-route requests    |
-| `src/routes/kv.ts`           | Key-value routes                                                          |
-| `src/routes/batch.ts`        | `POST /batch/get`: keys from any slots in one request                     |
-| `src/routes/transactions.ts` | Multi-key read and commit routes                                          |
-| `src/routes/ledger.ts`       | Ledger routes                                                             |
-| `src/routes/admin.ts`        | Operator routes                                                           |
-| `src/routes/backup.ts`       | Backup and restore operator routes                                        |
+| File                          | Purpose                                                                   |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `src/index.ts`                | Worker entry: routing, request ids, access log, Cron Trigger              |
+| `src/env.d.ts`                | Typed Durable Object bindings and optional secrets for `cf workers types` |
+| `src/worker/rate-limit.ts`    | Per-client, per-address and per-caller rate limiting                      |
+| `src/worker/auth.ts`          | Bearer-token authentication                                               |
+| `src/worker/clients.ts`       | Per-client data tokens: create, check, revoke                             |
+| `src/worker/oidc.ts`          | Workers OIDC tokens as client credentials                                 |
+| `src/worker/oauth.ts`         | OAuth for MCP clients: registrations, codes, grants, token digests in KV  |
+| `src/worker/http.ts`          | Responses, error-to-HTTP mapping, bounded bodies                          |
+| `src/worker/scope.ts`         | A token's scope: key prefixes, ledger level, account prefixes             |
+| `src/routes/data.ts`          | The data routes behind the guards (`handleData`), and the read-only gate  |
+| `src/routes/mcp.ts`           | `POST /mcp`: MCP server whose tools are in-process data-route requests    |
+| `src/routes/mcp-resources.ts` | MCP resources, read through the data routes like tools                    |
+| `src/routes/mcp-prompts.ts`   | MCP prompts: text recipes that name the tools                             |
+| `src/routes/oauth.ts`         | OAuth endpoints and consent page for MCP clients (opt-in)                 |
+| `src/routes/kv.ts`            | Key-value routes                                                          |
+| `src/routes/batch.ts`         | `POST /batch/get`: keys from any slots in one request                     |
+| `src/routes/transactions.ts`  | Multi-key read and commit routes                                          |
+| `src/routes/ledger.ts`        | Ledger routes                                                             |
+| `src/routes/admin.ts`         | Operator routes                                                           |
+| `src/routes/backup.ts`        | Backup and restore operator routes                                        |
 
 What the Worker and the Durable Objects share:
 

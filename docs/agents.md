@@ -36,6 +36,36 @@ Its tools (`kv_get`, `kv_put`, `transaction_commit`, `ledger_transfer`,
 caller's token and scope: the same validation, the same errors. The
 [MCP section](api.md#mcp) lists them with the route each one calls.
 
+### Add stratadb to claude.ai
+
+A hosted agent, such as a claude.ai custom connector, cannot be given a
+header: it connects with OAuth instead. The operator turns OAuth on once
+([deploying](deploying.md#oauth-for-mcp-clients)); then:
+
+1. In claude.ai, open **Settings**, then **Connectors**, and add a custom
+   connector with the URL `https://<your-worker>/mcp`. Leave the OAuth
+   client id and secret empty: claude.ai registers itself.
+2. claude.ai opens stratadb's consent page. Check that it names the
+   application you just added and sends you back to `claude.ai`; then
+   type a stratadb client token made for this purpose
+   ([least power](#give-it-the-least-power)), optionally narrowing it
+   (read-only, less ledger access, fewer key prefixes), and allow.
+3. The connector now has its own token, which acts as that client on
+   `/mcp` only, for an hour at a time, refreshed for up to 30 days. It
+   never sees the token you typed. Its `whoami` says `auth: "oauth"`.
+
+Any MCP client that follows the MCP authorization specification connects
+the same way, from the `401` that `/mcp` answers without a token
+([OAuth for MCP](api.md#oauth-for-mcp)). To cut it off, delete the client
+whose token you typed, or revoke the grant
+(`DELETE /admin/oauth/grants/<client>`).
+
+Besides tools, the MCP server offers resources (`stratadb://kv/{key}`,
+`stratadb://ledger/accounts/{account_id}`, `stratadb://whoami`, ...) and
+three prompts (`safe_write`, `reconcile_ledger`, `work_queue`):
+[MCP resources and prompts](api.md#mcp-resources-and-prompts). There are
+no resource subscriptions; follow changes with `kv_changes`.
+
 **Over HTTP.** An agent that makes HTTP requests itself, or code it
 writes, can call the routes directly with `Authorization: Bearer <token>`
 ([API reference](api.md), [OpenAPI](openapi.json)), or use the
@@ -157,7 +187,8 @@ and accounts its scope names, and a read-only agent changes nothing.
 
 - **Cut an agent off** by deleting its client
   (`DELETE /admin/clients/<name>`): its token stops working within about
-  two minutes. To rotate, create a second client, move the agent to it,
+  two minutes. That also revokes every OAuth grant made with its
+  token; `GET /admin/oauth/grants` lists them. To rotate, create a second client, move the agent to it,
   then delete the first ([runbook](runbook.md#tokens)).
 - **Keep tokens out of prompts and logs.** Put the token in the MCP
   client's configuration or an environment variable, never in a prompt,

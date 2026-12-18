@@ -50,6 +50,7 @@ import {
   refuseWritesWhenReadOnly,
 } from "./routes/data";
 import { handleMcp } from "./routes/mcp";
+import { handleOAuth, isOAuthPath, mcpChallenge } from "./routes/oauth";
 
 // Durable Object classes must be exported from the Worker's entry module.
 export { Coordinator } from "./coordinator/coordinator";
@@ -91,6 +92,13 @@ function health(ctx: RequestContext): Response {
  * /health is the only route that skips authentication, so that uptime
  * checks need no credentials. Authentication runs before any other routing,
  * which also means an anonymous caller cannot probe which paths exist.
+ *
+ * The one other exception, while the runtime configuration's
+ * `oauthEnabled` is on: the OAuth endpoints for the MCP server
+ * (routes/oauth.ts, exactly the paths `isOAuthPath` lists), where a client
+ * registers and gets a token, so it has none yet. They are rate limited
+ * per address first, and reach no data route, Durable Object or /admin
+ * (THREAT-MODEL.md, S12, I40). With it off they are routed like any path.
  */
 async function route(ctx: RequestContext): Promise<Response> {
   const path = ctx.url.pathname;
@@ -102,6 +110,14 @@ async function route(ctx: RequestContext): Promise<Response> {
   if (!edge) {
     // A service binding: limited per caller name, before authentication.
     await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
+  }
+  if (config.oauthEnabled && isOAuthPath(path)) {
+    if (edge) {
+      // Anonymous by necessity: limited per address, like a failed
+      // authentication, before anything else.
+      await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
+    }
+    return handleOAuth(ctx);
   }
   // From an address already over its limit for failed authentications, a
   // client token that would need a lookup is counted first, so that while
@@ -129,6 +145,7 @@ async function route(ctx: RequestContext): Promise<Response> {
       path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
       ctx.requestId,
       beforeLookup,
+      config.oauthEnabled,
     );
   } catch (error) {
     // A failed attempt counts against its address, so guessing tokens is
@@ -140,6 +157,18 @@ async function route(ctx: RequestContext): Promise<Response> {
       error.code === "unauthorized"
     ) {
       await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
+    }
+    if (
+      config.oauthEnabled &&
+      path === MCP_PATH &&
+      error instanceof DomainError &&
+      error.code === "unauthorized"
+    ) {
+      // Where an MCP client finds how to get a token (RFC 9728, the MCP
+      // authorization specification).
+      const response = toErrorResponse(error, ctx.requestId);
+      response.headers.set("www-authenticate", mcpChallenge(ctx.url.origin));
+      return response;
     }
     throw error;
   }

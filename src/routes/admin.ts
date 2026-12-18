@@ -25,6 +25,11 @@
  *   PUT  /admin/oidc         replace them: issuer, audience, pinned keys,
  *                            subject bindings
  *   DELETE /admin/oidc       turn OIDC tokens off
+ *   GET  /admin/oauth/grants[?client=]   OAuth grants for the MCP server
+ *                            (worker/oauth.ts): who authorized which
+ *                            application; never a token
+ *   DELETE /admin/oauth/grants/<client>[/<grant>]  revoke one grant, or
+ *                            every grant a client's token made
  *   ...  /admin/shards/<name>/...   backups of one shard (routes/backup.ts)
  */
 
@@ -37,7 +42,7 @@ import {
 } from "../operator/cluster-restore";
 import type { Directory } from "../directory/directory";
 import type { AbortReport, RebalancePlan } from "../directory/moves";
-import { unwrap, type Result } from "../core/errors";
+import { DomainError, unwrap, type Result } from "../core/errors";
 import {
   dispatch,
   jsonResponse,
@@ -45,6 +50,7 @@ import {
   type RequestContext,
 } from "../worker/http";
 import {
+  CLIENT_NAME_PATTERN,
   createClient,
   deleteClient,
   listClients,
@@ -60,6 +66,7 @@ import {
   saveOidcSettings,
   validateOidcSettings,
 } from "../worker/oidc";
+import { listGrants, revokeGrants } from "../worker/oauth";
 import type { OrphanSweepStatus } from "../directory/orphan-sweep";
 import { directoryStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
@@ -249,6 +256,32 @@ async function deleteClientRoute(
   return new Response(null, { status: 204 });
 }
 
+/** GET /admin/oauth/grants: every OAuth grant, or one client's. */
+async function getOAuthGrants(ctx: RequestContext): Promise<Response> {
+  const client = ctx.url.searchParams.get("client");
+  if (client !== null && !CLIENT_NAME_PATTERN.test(client)) {
+    throw new DomainError("invalid_request", "client must be a client name");
+  }
+  return jsonResponse(200, {
+    grants: await listGrants(ctx.env.CONFIG, client),
+  });
+}
+
+/** Revokes one OAuth grant, or every grant of a client (`grant` null). */
+async function deleteOAuthGrants(
+  ctx: RequestContext,
+  client: string,
+  grant: string | null,
+): Promise<Response> {
+  const revoked: number = await revokeGrants(ctx.env.CONFIG, client, grant);
+  log("info", "oauth grants revoked", {
+    requestId: ctx.requestId,
+    client,
+    revoked,
+  });
+  return jsonResponse(200, { revoked });
+}
+
 /**
  * Routes a path below /admin. Returns null when no admin route matches.
  */
@@ -259,6 +292,18 @@ export function handleAdmin(
   const [first, name, action, ...rest] = segments;
   if (first === "shards" && name !== undefined && action !== undefined) {
     return rest.length === 0 ? handleShardAdmin(ctx, name, action) : null;
+  }
+  if (first === "oauth" && name === "grants") {
+    const [grant, ...more] = rest;
+    if (action === undefined) {
+      return dispatch(ctx, { GET: getOAuthGrants });
+    }
+    if (more.length > 0) {
+      return null;
+    }
+    // semguard: -validated-path-params -- revokeGrants validates the client name and grant id (worker/oauth.ts) before it touches KV
+    const revoke = () => deleteOAuthGrants(ctx, action, grant ?? null);
+    return dispatch(ctx, { DELETE: revoke });
   }
   if (first === "clients" && name !== undefined && action === undefined) {
     // semguard: -validated-path-params -- deleteClient validates the name (clients.ts, validateName) before it touches KV

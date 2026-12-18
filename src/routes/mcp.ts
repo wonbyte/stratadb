@@ -8,6 +8,10 @@
  * JSON-RPC 2.0 message per request; batches were removed from the
  * protocol in 2025-06-18 and are refused.
  *
+ * Besides tools: resources (routes/mcp-resources.ts; read through the
+ * data routes as a tool call is, without subscriptions) and prompts
+ * (routes/mcp-prompts.ts; text only).
+ *
  * Security: `/mcp` is routed by `route` (src/index.ts) after the same
  * guards as every data route: rate limit, bearer token (a data token: the
  * admin token opens no /mcp, as it opens no data route) and residency.
@@ -56,6 +60,8 @@ import {
 } from "./kv";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
 import { MAX_COMMIT_BODY_BYTES } from "./transactions";
+import { readResource, resourceList, resourceTemplates } from "./mcp-resources";
+import { getPrompt, promptList } from "./mcp-prompts";
 
 /** The MCP versions served, newest first: the first is offered by default. */
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
@@ -1008,6 +1014,32 @@ function toolResult(
   };
 }
 
+/**
+ * Answers one data route request made for the caller (a tool call's, or a
+ * resource read's) in-process, with the caller's client and scope; null
+ * when its path does not survive URL parsing.
+ */
+async function callData(
+  ctx: RequestContext,
+  call: InnerCall,
+  inner: InnerRoute,
+): Promise<Response | null> {
+  const request = innerRequest(ctx, call);
+  if (request === null) {
+    return null;
+  }
+  return inner({
+    request,
+    env: ctx.env,
+    url: new URL(request.url),
+    requestId: ctx.requestId,
+    waitUntil: ctx.waitUntil,
+    client: ctx.client,
+    auth: ctx.auth,
+    scope: ctx.scope,
+  });
+}
+
 /** Runs one tool call through the data routes. */
 async function callTool(
   ctx: RequestContext,
@@ -1025,8 +1057,8 @@ async function callTool(
     );
   }
   const call = tool.build(args);
-  const request = innerRequest(ctx, call);
-  if (request === null) {
+  const response = await callData(ctx, call, inner);
+  if (response === null) {
     return toolResult(
       {
         error: "invalid_request",
@@ -1036,16 +1068,6 @@ async function callTool(
       true,
     );
   }
-  const response = await inner({
-    request,
-    env: ctx.env,
-    url: new URL(request.url),
-    requestId: ctx.requestId,
-    waitUntil: ctx.waitUntil,
-    client: ctx.client,
-    auth: ctx.auth,
-    scope: ctx.scope,
-  });
   let outcome: ToolOutcome;
   if (response.status >= 400) {
     outcome =
@@ -1101,8 +1123,13 @@ function rpcError(
   code: number,
   message: string,
   status = 200,
+  data?: unknown,
 ): Response {
-  return jsonResponse(status, { jsonrpc: "2.0", id, error: { code, message } });
+  return jsonResponse(status, {
+    jsonrpc: "2.0",
+    id,
+    error: { code, message, ...(data === undefined ? {} : { data }) },
+  });
 }
 
 function isId(value: unknown): value is Id {
@@ -1191,7 +1218,12 @@ export async function answerMcp(
         protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested)
           ? requested
           : MCP_PROTOCOL_VERSIONS[0],
-        capabilities: { tools: { listChanged: false } },
+        capabilities: {
+          tools: { listChanged: false },
+          // No subscriptions: see routes/mcp-resources.ts.
+          resources: { subscribe: false, listChanged: false },
+          prompts: { listChanged: false },
+        },
         serverInfo: { name: "stratadb", version: MCP_SERVER_VERSION },
         instructions: INSTRUCTIONS,
       });
@@ -1214,6 +1246,40 @@ export async function answerMcp(
         return rpcError(id, INVALID_PARAMS, "arguments must be an object");
       }
       return rpcResult(id, await callTool(ctx, tool, args, inner));
+    }
+    case "resources/list":
+      return rpcResult(id, resourceList(ctx.scope));
+    case "resources/templates/list":
+      return rpcResult(id, resourceTemplates());
+    case "resources/read": {
+      const uri = params["uri"];
+      if (typeof uri !== "string" || uri.length > 2048) {
+        return rpcError(id, INVALID_PARAMS, "uri must be a string");
+      }
+      const answer = await readResource(uri, (call) =>
+        callData(ctx, call, inner),
+      );
+      // The read's outcome, never its URI (a key or an account id, G1).
+      const status: number = answer.ok ? 200 : answer.code;
+      log("info", "mcp resource read", { requestId: ctx.requestId, status });
+      return answer.ok
+        ? rpcResult(id, { contents: answer.contents })
+        : rpcError(id, answer.code, answer.message, 200, answer.data);
+    }
+    case "resources/subscribe":
+    case "resources/unsubscribe":
+      return rpcError(
+        id,
+        METHOD_NOT_FOUND,
+        "subscriptions are not supported; follow changes with the kv_changes tool",
+      );
+    case "prompts/list":
+      return rpcResult(id, promptList());
+    case "prompts/get": {
+      const prompt = getPrompt(params["name"], params["arguments"]);
+      return prompt.ok
+        ? rpcResult(id, prompt.result)
+        : rpcError(id, INVALID_PARAMS, prompt.message);
     }
     default:
       return rpcError(id, METHOD_NOT_FOUND, "method not found");
