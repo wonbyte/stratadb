@@ -10,6 +10,15 @@ changes.
 
 ### Unreleased
 
+- The admin change-set routes (`GET /admin/changesets`,
+  `GET /admin/changesets/<id>`, `POST /admin/changesets/<id>/approve` and
+  `/reject`) answer each change set's `status`, as the data routes and
+  the docs say. `state`, the name they used before, is still sent with
+  the same value for one release: deprecated, read `status`.
+- Fixed: a pooled coordinator started without its name (an alarm set
+  before 2026-03-15, or a stub by id) refused to stage approvals and
+  change sets with `invalid_request`; it now finds its pool index from its
+  id.
 - A deterministic simulation of the whole cluster (`test/sim/`): one seed
   drives a workload of every feature at once (key-value, transactions,
   transfers and approvals, leases, queues, change sets, undo, minted
@@ -20,7 +29,13 @@ changes.
   suspensions, search, backups and slot ownership. Three seeds run in
   `npm run check`, more with `npm run sim -- --seeds N --from S`, and
   `.github/workflows/sim.yml` runs 400 every night (read-only token, no
-  secrets, pinned actions).
+  secrets, pinned actions), or as many as asked when run by hand, and
+  keeps a failing run's history. Each seed starts from an empty cluster,
+  so it replays the same wherever it runs. The workload also has large
+  values, keys with a time-to-live, a key schema, maintenance mode, a
+  client trying everything outside its scope, a former lease holder
+  writing with its old token, and late acks; the faults reach the calls
+  between Durable Objects and drop an isolate's caches.
 - Fixed: a shard instance started without its name (by an alarm set
   before 2026-03-15, or a stub got by id) shipped its change log and
   snapshots to R2 under its hex id, not its name, so a restore of the

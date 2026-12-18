@@ -7,9 +7,12 @@
 # seed reproduces exactly, and concurrent, where requests overlap.
 #
 # A failing seed prints the command that runs it again
-# (`npm run sim -- --from S --seeds 1`, CONTRIBUTING.md). Like ci.yml it
-# builds and tests only: nothing deploys or talks to Cloudflare, and the
-# workflow holds no secret.
+# (`npm run sim -- --from S --seeds 1`, CONTRIBUTING.md) and its history,
+# which a failed job keeps as an artifact: requests, statuses and digests
+# of the answers, no token and no value. Run by hand, it takes the first
+# seed and the number of seeds. Like ci.yml it builds and tests only:
+# nothing deploys or talks to Cloudflare, and the workflow holds no
+# secret.
 
 name: Simulation
 
@@ -18,10 +21,24 @@ on:
     # Every night, at an odd minute (on-the-hour schedules are delayed).
     - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      from:
+        description: "First seed (empty: from the run number)"
+        required: false
+        default: ""
+      seeds:
+        description: "Seeds of each mode"
+        required: false
+        default: "200"
 
 # The job's GITHUB_TOKEN can only read the repository's code.
 permissions:
   contents: read
+
+# One run at a time: a second waits instead of sharing the runners.
+concurrency:
+  group: simulation
+  cancel-in-progress: false
 
 # cf and Wrangler send anonymous usage telemetry by default; CI sends none.
 env:
@@ -31,8 +48,11 @@ env:
 jobs:
   simulate:
     runs-on: ubuntu-latest
-    # Always bounded, so a hung job cannot run for hours.
-    timeout-minutes: 45
+    # Always bounded, so a hung job cannot run for hours. 200 seeds took
+    # 12 minutes sequential and 19 at concurrency 3 on a 4-core machine;
+    # this leaves room for a runner twice as slow. A seed that hangs is
+    # stopped after 100 s.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -52,11 +72,24 @@ jobs:
       # install scripts (.npmrc).
       - run: npm ci
 
-      # 200 seeds of each mode, a different 200 every night.
+      # 200 seeds of each mode, a different 200 every night. The inputs
+      # reach the shell as variables, never as text of the script, and
+      # scripts/sim.mjs takes only digits.
       - env:
           CONCURRENCY: ${{ matrix.concurrency }}
-        run: >-
-          npm run sim --
-          --from "$(( GITHUB_RUN_NUMBER * 1000 ))"
-          --seeds 200
-          --concurrency "$CONCURRENCY"
+          FROM: ${{ inputs.from }}
+          SEEDS: ${{ inputs.seeds || '200' }}
+        run: |
+          set -o pipefail
+          from="${FROM:-$(( GITHUB_RUN_NUMBER * 1000 ))}"
+          npm run sim -- --from "$from" --seeds "$SEEDS" \
+            --concurrency "$CONCURRENCY" 2>&1 | tee sim.log
+
+      # The failing seeds' histories, for a look without running them.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim-concurrency-${{ matrix.concurrency }}
+          path: sim.log
+          retention-days: 14
+          if-no-files-found: ignore

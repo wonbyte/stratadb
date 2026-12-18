@@ -46,7 +46,15 @@ for (let index = 0; index < args.length; index++) {
 const root = fileURLToPath(new URL("..", import.meta.url));
 const result = spawnSync(
   "npx",
-  ["vitest", "run", "test/sim/sim.test.ts", "--silent=false"],
+  [
+    "vitest",
+    "run",
+    "test/sim/sim.test.ts",
+    "--silent=false",
+    // Only the requested seeds: the check's own seeds run in npm run check.
+    "--testNamePattern",
+    "many seeds",
+  ],
   { cwd: root, env: environment, stdio: "inherit" },
 );
 process.exit(result.status ?? 1);

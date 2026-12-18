@@ -54,6 +54,8 @@ export interface SimResult {
   readonly seed: number;
   readonly violations: readonly string[];
   readonly history: readonly string[];
+  /** A digest of every history line, kept even when lines are not. */
+  readonly historyDigest: string;
   readonly stats: FaultStats;
   /** Requests sent, by kind of flow. */
   readonly flows: Readonly<Record<string, number>>;
@@ -67,6 +69,16 @@ export function reproCommand(seed: number, options: SimOptions): string {
   const steps =
     options.steps === DEFAULT_OPTIONS.steps ? "" : ` --steps ${options.steps}`;
   return `npm run sim -- --from ${seed} --seeds 1${steps}${extra}`;
+}
+
+/** FNV-1a over a string. */
+function fnv(text: string): number {
+  let value = 0x811c9dc5;
+  for (let index = 0; index < text.length; index++) {
+    value ^= text.charCodeAt(index);
+    value = Math.imul(value, 0x01000193);
+  }
+  return value >>> 0;
 }
 
 // ------------------------------------------------------------ the data
@@ -84,7 +96,26 @@ const QUEUES = ["{q0}", "{q1}"] as const;
 const USERS = ["u:0", "u:1", "u:2", "u:3", "u:4", "u:5"] as const;
 const AGENT_ACCOUNTS = ["ag:0", "ag:1"] as const;
 const BANK = "bank:0";
-const FUNDING = 200;
+/**
+ * Keys under a JSON Schema the operator sets up: values `{ "n": int }`.
+ * Like the time-to-live keys, in a hash tag of their own, outside every
+ * group an undo or a change set touches.
+ */
+const SCHEMA_PREFIX = "{sch}:j";
+const SCHEMA_KEYS = [`${SCHEMA_PREFIX}0`, `${SCHEMA_PREFIX}1`];
+const SCHEMA = {
+  type: "object",
+  properties: { n: { type: "integer" } },
+  required: ["n"],
+};
+/** Keys written only with a time-to-live; outside the register model. */
+const TTL_KEYS = ["{ttl}:t0", "{ttl}:t1"];
+/** Above the largest value kept inline: kept in R2. */
+const LARGE_PADDING = 70_000;
+/** The one group the intruder may use. */
+const INTRUDER_GROUP = "{g0}";
+/** Small, so that transfers often ask for more than a user account has. */
+const FUNDING = 50;
 /** Agent transfers above this wait for approval. */
 const APPROVAL_OVER = 30;
 const AGENT_WRITES_PER_HOUR = 300;
@@ -169,12 +200,27 @@ type Outcome = "ok" | "failed" | "open";
  * Settles a request in the model. `retried`: an earlier attempt's outcome
  * was unknown, so it may have landed before this answer.
  */
+/**
+ * What a call learnt. `sentAt` (simulated time) and `sentTick` (the
+ * model's) are those of the earliest attempt that may have taken effect:
+ * one that reached the Worker. An attempt lost before it reached the
+ * Worker changed nothing, so it does not count; until one reached it,
+ * they are those of the latest attempt.
+ */
 type Handler = (
   answer: Answer | null,
   outcome: Outcome,
   sentAt: number,
   retried: boolean,
+  sentTick: number,
 ) => void;
+
+/** The earliest attempt of a call that may have taken effect. */
+interface Landing {
+  sentAt: number;
+  sentTick: number;
+  reached: boolean;
+}
 
 /** Error codes that refuse a request before it is routed. */
 const GUARD_CODES = new Set([
@@ -209,6 +255,7 @@ export class Sim {
   readonly world: World;
   readonly model = new Model();
   readonly history: string[] = [];
+  private historyHash = 0;
   private readonly random: () => number;
   private readonly actors: Actor[] = [];
   private readonly unsettled: (() => Promise<void>)[] = [];
@@ -226,6 +273,16 @@ export class Sim {
   private readonly agent: Actor;
   private readonly mintedActor: Actor;
   private readonly workerActor: Actor;
+  private readonly intruder: Actor;
+  /** Every fencing token granted, per lease, in grant order. */
+  private readonly leaseTokens = new Map<string, number[]>();
+  /** Each value written with a time-to-live, and when it may expire. */
+  private readonly ttlValues = new Map<
+    string,
+    { ttlMs: number; firstSentAt: number; answeredAt: number | null }
+  >();
+  /** Transfers the operator was asked to approve. */
+  private readonly approving = new Set<string>();
 
   constructor(
     readonly seed: number,
@@ -264,6 +321,7 @@ export class Sim {
       ["restorePoint", 1],
       ["restoreKeys", 1],
       ["promote", 1],
+      ["maintenance", 1],
     ]);
     this.app = actor("app", env.API_TOKEN, null, false, [
       ["put", 6],
@@ -277,7 +335,11 @@ export class Sim {
       ["docPut", 4],
       ["search", 3],
       ["dryRun", 1],
-      ["enqueue", 2],
+      ["enqueue", 3],
+      ["lease", 2],
+      ["schemaPut", 2],
+      ["ttlPut", 2],
+      ["ttlGet", 2],
     ]);
     this.agent = actor("agent", "", "agent", true, [
       ["put", 3],
@@ -299,8 +361,15 @@ export class Sim {
       ["put", 2],
       ["get", 2],
       ["lease", 5],
-      ["claim", 5],
-      ["enqueue", 2],
+      ["zombie", 2],
+      ["claim", 7],
+      ["enqueue", 3],
+    ]);
+    // A client scoped to one group, trying everything outside it.
+    this.intruder = actor("intruder", "", "intruder", false, [
+      ["put", 2],
+      ["get", 1],
+      ["trespass", 5],
     ]);
     this.actors.push(
       this.admin,
@@ -308,6 +377,7 @@ export class Sim {
       this.agent,
       this.mintedActor,
       this.workerActor,
+      this.intruder,
     );
   }
 
@@ -329,6 +399,7 @@ export class Sim {
   }
 
   private note(line: string): void {
+    this.historyHash = fnv(`${this.historyHash}|${line}`);
     if (this.options.record) {
       this.history.push(line);
     }
@@ -406,12 +477,12 @@ export class Sim {
     handle: Handler,
   ): AsyncGenerator<undefined, Answer | null, void> {
     let unknown = false;
-    const sentAt = this.world.now;
+    const landing: Landing = { sentAt: 0, sentTick: 0, reached: false };
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       if (attempt > 0) {
         yield;
       }
-      const answer = await this.send(actor, request);
+      const answer = await this.attempt(actor, request, landing);
       const outcome = classify(answer, unknown);
       if (outcome === "retry") {
         // A request that never reached the Worker changed nothing.
@@ -419,18 +490,38 @@ export class Sim {
         continue;
       }
       if (outcome === "stop") {
-        this.unsettled.push(() => this.settle(actor, request, handle, sentAt));
+        this.unsettled.push(() => this.settle(actor, request, handle, landing));
         return null;
       }
-      handle(answer, outcome, sentAt, unknown);
+      handle(answer, outcome, landing.sentAt, unknown, landing.sentTick);
       return answer;
     }
     if (unknown) {
-      this.unsettled.push(() => this.settle(actor, request, handle, sentAt));
+      this.unsettled.push(() => this.settle(actor, request, handle, landing));
     } else {
-      handle(null, "failed", sentAt, false);
+      handle(null, "failed", landing.sentAt, false, landing.sentTick);
     }
     return null;
+  }
+
+  /**
+   * One attempt of a call, noting in `landing` when the earliest attempt
+   * that may have taken effect was sent.
+   */
+  private async attempt(
+    actor: Actor,
+    request: Request,
+    landing: Landing,
+  ): Promise<Answer> {
+    const sentAt = this.world.now;
+    const sentTick = this.model.tick();
+    const answer = await this.send(actor, request);
+    if (!landing.reached) {
+      landing.sentAt = sentAt;
+      landing.sentTick = sentTick;
+      landing.reached = answer.status !== 0 || answer.reachedWorker;
+    }
+    return answer;
   }
 
   /** Sends a request without yielding (an exclusive step's requests). */
@@ -453,19 +544,19 @@ export class Sim {
     actor: Actor,
     request: Request,
     handle: Handler,
-    sentAt: number,
+    landing: Landing,
   ): Promise<void> {
     for (let attempt = 0; attempt < 8; attempt++) {
-      const answer = await this.send(actor, request);
+      const answer = await this.attempt(actor, request, landing);
       const outcome = classify(answer, true);
       if (outcome === "ok" || outcome === "failed") {
-        handle(answer, outcome, sentAt, true);
+        handle(answer, outcome, landing.sentAt, true, landing.sentTick);
         return;
       }
       this.world.advance(2_000);
       await this.world.runAlarms();
     }
-    handle(null, "open", sentAt, true);
+    handle(null, "open", landing.sentAt, true, landing.sentTick);
   }
 
   // ------------------------------------------------------------- setup
@@ -514,6 +605,22 @@ export class Sim {
       },
     });
     this.workerActor.token = str(worker.json?.["token"]);
+    const intruder = await this.must(this.admin, {
+      method: "POST",
+      path: "/admin/clients",
+      write: true,
+      body: {
+        name: "intruder",
+        scope: { keys: [INTRUDER_GROUP], ledger: "none" },
+      },
+    });
+    this.intruder.token = str(intruder.json?.["token"]);
+    await this.must(this.admin, {
+      method: "PUT",
+      path: `/admin/schemas/${encodeURIComponent(SCHEMA_PREFIX)}`,
+      write: true,
+      body: SCHEMA,
+    });
     await this.must(this.app, {
       method: "PUT",
       path: `/ledger/accounts/${BANK}`,
@@ -555,6 +662,7 @@ export class Sim {
       this.world.faults = this.options.faults;
       for (let step = 0; step < this.options.steps; step++) {
         this.world.advance(Math.floor(this.random() * 200));
+        this.world.maybeRestartIsolate();
         await this.round();
       }
       await this.drain();
@@ -568,6 +676,7 @@ export class Sim {
       seed: this.seed,
       violations: this.model.violations,
       history: this.history,
+      historyDigest: this.historyHash.toString(16).padStart(8, "0"),
       stats: { ...this.world.stats },
       flows: { ...this.flowCounts },
       requests: this.requests,
@@ -683,6 +792,16 @@ export class Sim {
         return this.revokeFlow(actor);
       case "undo":
         return this.undoFlow(actor);
+      case "zombie":
+        return this.zombieFlow(actor);
+      case "trespass":
+        return this.trespassFlow(actor);
+      case "schemaPut":
+        return this.schemaPutFlow(actor);
+      case "ttlPut":
+        return this.ttlPutFlow(actor);
+      case "ttlGet":
+        return this.ttlGetFlow(actor);
       default:
         return this.operatorFlow(kind);
     }
@@ -690,6 +809,9 @@ export class Sim {
 
   /** Keys an actor may write directly. */
   private writableRegisters(actor: Actor): string[] {
+    if (actor === this.intruder) {
+      return groupKeys(INTRUDER_GROUP);
+    }
     return actor === this.agent || actor === this.mintedActor
       ? REGISTERS.filter((key) => !key.startsWith(CHANGESET_GROUP))
       : REGISTERS;
@@ -726,7 +848,11 @@ export class Sim {
       return;
     }
     const key = this.pick(this.writableRegisters(actor));
-    const value = this.value(actor);
+    // Now and then a large value, which is kept in R2.
+    const value =
+      actor === this.app && this.chance(0.08)
+        ? `${this.value(actor)}.${"x".repeat(LARGE_PADDING)}`
+        : this.value(actor);
     const pending = this.model.beginWrite(key, value, `${actor.name} put`);
     yield* this.call(
       actor,
@@ -781,7 +907,11 @@ export class Sim {
     if (this.noActor(actor)) {
       return;
     }
-    const key = this.pick([...REGISTERS, ...DOC_KEYS]);
+    const key = this.pick(
+      actor === this.intruder
+        ? groupKeys(INTRUDER_GROUP)
+        : [...REGISTERS, ...DOC_KEYS],
+    );
     await this.readKey(actor, key, `${actor.name} get`);
   }
 
@@ -868,6 +998,14 @@ export class Sim {
       string,
       { value: string | null; version: number | null }
     >();
+    if (
+      (items as Record<string, unknown>[]).some(
+        (item) => item["large"] === true,
+      )
+    ) {
+      // A large value's bytes are not in a transaction read.
+      return null;
+    }
     for (const item of items as Record<string, unknown>[]) {
       const key = str(item["key"]);
       const value = typeof item["value"] === "string" ? item["value"] : null;
@@ -1079,7 +1217,9 @@ export class Sim {
             }
           } else {
             transfer.outcome = "committed";
-            if (agent && amount > APPROVAL_OVER) {
+            // A retry finds the transfer committed if the operator
+            // approved it after an earlier attempt's answer was lost.
+            if (agent && amount > APPROVAL_OVER && !this.approving.has(id)) {
               this.model.violation(
                 `transfer ${id} of ${amount} by the agent committed without approval`,
               );
@@ -1116,6 +1256,11 @@ export class Sim {
           const expiresAt = num(answer.json?.["expiresAt"]);
           grant = { token, expiresAt };
           this.model.leaseGranted(name, token, expiresAt, this.model.tick());
+          const tokens = this.leaseTokens.get(name) ?? [];
+          if (!tokens.includes(token)) {
+            tokens.push(token);
+          }
+          this.leaseTokens.set(name, tokens);
         } else if (outcome === "open") {
           this.model.leaseUnknown(name, this.model.tick());
         }
@@ -1125,6 +1270,13 @@ export class Sim {
       return;
     }
     const held: { token: number; expiresAt: number } = grant;
+    const older = (this.leaseTokens.get(name) ?? []).filter(
+      (token) => token < held.token,
+    );
+    if (older.length > 0 && this.chance(0.5)) {
+      // While the lease is surely held, a former holder's write.
+      yield* this.fencedWrite(this.app, name, this.pick(older), "zombie");
+    }
     const writes = 1 + Math.floor(this.random() * 3);
     for (let index = 0; index < writes; index++) {
       yield;
@@ -1132,34 +1284,7 @@ export class Sim {
         // A holder that pauses past its expiry.
         this.world.advance(ttlMs);
       }
-      const key = `${name}:out`;
-      const value = this.value(actor);
-      const pending = this.model.beginWrite(key, value, `${actor.name} fenced`);
-      yield* this.call(
-        actor,
-        {
-          method: "PUT",
-          path: `/kv/${encodeURIComponent(key)}`,
-          headers: {
-            "x-stratadb-fence": `${encodeURIComponent(name)}=${held.token}`,
-            "idempotency-key": this.next("fw-"),
-          },
-          write: true,
-          raw: value,
-        },
-        (answer, outcome, sentAt) => {
-          this.writeHandler(pending)(answer, outcome);
-          if (outcome === "ok") {
-            this.model.fencedWriteAccepted(
-              name,
-              held.token,
-              pending.invokedAt,
-              sentAt,
-              `${actor.name} fenced write of ${key}`,
-            );
-          }
-        },
-      );
+      yield* this.fencedWrite(actor, name, held.token, "fenced");
     }
     yield;
     const action = this.pick(["release", "renew", "none"] as const);
@@ -1193,6 +1318,292 @@ export class Sim {
         }
       },
     );
+  }
+
+  /** One write fenced by `token` of lease `name`, checked when accepted. */
+  private async *fencedWrite(
+    actor: Actor,
+    name: string,
+    token: number,
+    what: string,
+  ): Flow {
+    const key = `${name}:out`;
+    const value = this.value(actor);
+    const pending = this.model.beginWrite(key, value, `${actor.name} ${what}`);
+    yield* this.call(
+      actor,
+      {
+        method: "PUT",
+        path: `/kv/${encodeURIComponent(key)}`,
+        headers: {
+          "x-stratadb-fence": `${encodeURIComponent(name)}=${token}`,
+          "idempotency-key": this.next("fw-"),
+        },
+        write: true,
+        raw: value,
+      },
+      (answer, outcome, sentAt, _retried, sentTick) => {
+        this.writeHandler(pending)(answer, outcome);
+        if (outcome === "ok") {
+          this.model.fencedWriteAccepted(
+            name,
+            token,
+            sentTick,
+            sentAt,
+            `${actor.name} ${what} write of ${key}`,
+          );
+        }
+      },
+    );
+  }
+
+  /**
+   * A holder that lost its lease long ago writes with its old token: a
+   * zombie. Accepted only while that token is still the current grant.
+   */
+  private async *zombieFlow(actor: Actor): Flow {
+    const name = this.pick(LEASES);
+    const tokens = this.leaseTokens.get(name) ?? [];
+    if (tokens.length === 0) {
+      return;
+    }
+    // Mostly a superseded token, now and then the latest.
+    const token = this.chance(0.8)
+      ? this.pick(tokens)
+      : (tokens[tokens.length - 1] ?? 0);
+    yield* this.fencedWrite(actor, name, token, "zombie");
+  }
+
+  /**
+   * The intruder's requests outside its scope. Each must be refused with
+   * 403 before anything is read or written: a 2xx, or another refusal
+   * that shows the request went further (a 404 of a key, a 409), is a
+   * violation, and every value it sends is one no read may return.
+   */
+  private async *trespassFlow(actor: Actor): Flow {
+    if (this.noActor(actor)) {
+      return;
+    }
+    const outside = [
+      ...REGISTERS.filter((key) => !key.startsWith(INTRUDER_GROUP)),
+      ...DOC_KEYS,
+    ];
+    const key = this.pick(outside);
+    const value = this.value(actor);
+    const kind = this.pick([
+      "put",
+      "get",
+      "delete",
+      "batch",
+      "commit",
+      "read",
+      "account",
+      "transfer",
+      "search",
+      "changeset",
+      "lease",
+      "queue",
+    ] as const);
+    const path = `/kv/${encodeURIComponent(key)}`;
+    const requests: Record<typeof kind, Request> = {
+      put: {
+        method: "PUT",
+        path,
+        headers: { "idempotency-key": this.next("tp-") },
+        write: true,
+        raw: value,
+      },
+      get: { method: "GET", path, write: false },
+      delete: {
+        method: "DELETE",
+        path,
+        headers: { "idempotency-key": this.next("tp-") },
+        write: true,
+      },
+      batch: {
+        method: "POST",
+        path: "/batch/get",
+        body: { keys: [this.pick(groupKeys(INTRUDER_GROUP)), key] },
+        write: false,
+      },
+      commit: {
+        method: "POST",
+        path: "/transactions/commit",
+        headers: { "idempotency-key": this.next("tp-") },
+        body: { reads: [], writes: [{ key, value }] },
+        write: true,
+      },
+      read: {
+        method: "POST",
+        path: "/transactions/read",
+        body: { keys: [key] },
+        write: false,
+      },
+      account: {
+        method: "GET",
+        path: `/ledger/accounts/${this.pick(USERS)}`,
+        write: false,
+      },
+      transfer: {
+        method: "POST",
+        path: "/ledger/transfers",
+        headers: { "idempotency-key": this.next("tp-") },
+        body: { fromAccount: USERS[0], toAccount: USERS[1], amount: 1 },
+        write: true,
+      },
+      search: {
+        method: "POST",
+        path: "/search",
+        body: { query: this.pick(WORDS), prefix: DOC_PREFIX, mode: "text" },
+        write: false,
+      },
+      changeset: {
+        method: "POST",
+        path: "/changesets",
+        headers: { "idempotency-key": this.next("tp-") },
+        body: { writes: [{ key, value }], ttlSeconds: 60 },
+        write: true,
+      },
+      lease: {
+        method: "POST",
+        path: `/leases/${encodeURIComponent(this.pick(LEASES))}/acquire`,
+        headers: { "idempotency-key": this.next("tp-") },
+        body: { holder: this.next("h"), ttlMs: 60_000 },
+        write: true,
+      },
+      queue: {
+        method: "POST",
+        path: `/queues/${encodeURIComponent(this.pick(QUEUES))}/claim`,
+        headers: { "idempotency-key": this.next("tp-") },
+        body: { max: 5, visibilityTimeoutMs: 60_000 },
+        write: true,
+      },
+    };
+    this.model.failedValues.set(value, `${actor.name} ${kind} out of scope`);
+    const request = requests[kind];
+    const answer = await this.send(actor, request);
+    if (
+      answer.status !== 0 &&
+      answer.status !== 403 &&
+      answer.status !== 429 &&
+      answer.status < 500
+    ) {
+      this.model.violation(
+        `${actor.name} ${request.method} ${request.path} (${kind}) outside its scope: answered ${answer.status} ${codeOf(answer)}, not 403`,
+      );
+    }
+  }
+
+  // ------------------------------------- schemas and time-to-live keys
+
+  /**
+   * A write under the schema's prefix, of a valid or an invalid value.
+   * A valid one is never refused for its shape; an invalid one is refused
+   * once every Worker has the schema (checked at the end, when the
+   * caches are cold), and either way the register model judges it.
+   */
+  private async *schemaPutFlow(actor: Actor): Flow {
+    const key = this.pick(SCHEMA_KEYS);
+    const valid = this.chance(0.7);
+    this.counter += 1;
+    const value = JSON.stringify(
+      valid ? { n: this.counter } : { n: `bad${this.counter}` },
+    );
+    const pending = this.model.beginWrite(key, value, `${actor.name} schema`);
+    yield* this.call(
+      actor,
+      {
+        method: "PUT",
+        path: `/kv/${encodeURIComponent(key)}`,
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": this.next("sch-"),
+        },
+        write: true,
+        raw: value,
+      },
+      (answer, outcome) => {
+        this.writeHandler(pending)(answer, outcome);
+        if (valid && answer !== null && codeOf(answer) === "schema_violation") {
+          this.model.violation(
+            `${actor.name} PUT ${key}: a value that matches the schema was refused`,
+          );
+        }
+      },
+    );
+  }
+
+  /** A write with a time-to-live of one to eight seconds. */
+  private async *ttlPutFlow(actor: Actor): Flow {
+    const key = this.pick(TTL_KEYS);
+    const value = this.value(actor);
+    const seconds = 1 + Math.floor(this.random() * 8);
+    const record = {
+      ttlMs: seconds * 1_000,
+      firstSentAt: this.world.now,
+      answeredAt: null as number | null,
+    };
+    this.ttlValues.set(value, record);
+    yield* this.call(
+      actor,
+      {
+        method: "PUT",
+        path: `/kv/${encodeURIComponent(key)}`,
+        headers: {
+          "x-stratadb-ttl": String(seconds),
+          "idempotency-key": this.next("ttl-"),
+        },
+        write: true,
+        raw: value,
+      },
+      (_answer, outcome, sentAt) => {
+        record.firstSentAt = sentAt;
+        if (outcome === "ok") {
+          record.answeredAt = this.world.now;
+        }
+      },
+    );
+  }
+
+  /**
+   * Reads a key that is only written with a time-to-live: a value served
+   * must not have expired, and must expire when its write said.
+   */
+  private async *ttlGetFlow(actor: Actor): Flow {
+    const key = this.pick(TTL_KEYS);
+    const sentAt = this.world.now;
+    const answer = await this.send(actor, {
+      method: "GET",
+      path: `/kv/${encodeURIComponent(key)}`,
+      write: false,
+    });
+    if (answer.status !== 200) {
+      return;
+    }
+    const record = this.ttlValues.get(answer.body);
+    const header = answer.headers.get("x-stratadb-expires-at");
+    if (record === undefined) {
+      this.model.violation(`${key}: read ${answer.body}, which nobody wrote`);
+      return;
+    }
+    const expiresAt = header === null ? Number.NaN : Number(header);
+    if (Number.isNaN(expiresAt)) {
+      this.model.violation(
+        `${key}: a value with a time-to-live read without its expiry`,
+      );
+    } else if (expiresAt < sentAt) {
+      this.model.violation(
+        `${key}: read ${answer.body} at ${sentAt}, after it expired at ${expiresAt}`,
+      );
+    } else if (
+      expiresAt < record.firstSentAt + record.ttlMs ||
+      (record.answeredAt !== null &&
+        expiresAt > record.answeredAt + record.ttlMs)
+    ) {
+      this.model.violation(
+        `${key}: ${answer.body} expires at ${expiresAt}, not ${record.ttlMs} ms after its write (sent ${record.firstSentAt}, answered ${record.answeredAt ?? "never"})`,
+      );
+    }
   }
 
   private async *enqueueFlow(actor: Actor): Flow {
@@ -1233,7 +1644,7 @@ export class Sim {
         }
         for (const item of items as Record<string, unknown>[]) {
           const id = String(item["id"]);
-          const token = str(item["claimToken"]);
+          const token = String(item["claimToken"]);
           this.model.claimed(
             queue,
             id,
@@ -1248,8 +1659,15 @@ export class Sim {
     );
     for (const { id, token } of claimed) {
       yield;
-      if (this.chance(0.2)) {
+      const pause = this.random();
+      if (pause < 0.1) {
+        // A claimant that pauses exactly to its limit...
         this.world.advance(visibilityTimeoutMs);
+      } else if (pause < 0.4) {
+        // ...or past it: its ack or release comes late.
+        this.world.advance(
+          visibilityTimeoutMs + 1 + Math.floor(this.random() * 500),
+        );
       }
       const action = this.pick([
         "ack",
@@ -1269,8 +1687,8 @@ export class Sim {
           headers: { "idempotency-key": this.next("qa-") },
           body:
             action === "extend"
-              ? { claimToken: token, visibilityTimeoutMs }
-              : { claimToken: token },
+              ? { claimToken: Number(token), visibilityTimeoutMs }
+              : { claimToken: Number(token) },
           write: true,
         },
         (answer, outcome, sentAt) => {
@@ -1524,9 +1942,6 @@ export class Sim {
     if (answer.status !== 200 || !Array.isArray(map?.slots)) {
       return null;
     }
-    for (const shard of map.slots as string[]) {
-      this.world.noteName(env.SHARD, shard);
-    }
     const moves = answer.json?.["moves"];
     const promotion = answer.json?.["promotion"];
     return {
@@ -1609,9 +2024,52 @@ export class Sim {
       case "promote":
         await this.promoteFlow();
         return;
+      case "maintenance":
+        yield* this.maintenanceFlow();
+        return;
       default:
         throw new Error(`no flow ${kind}`);
     }
+  }
+
+  /**
+   * Maintenance mode for a few steps: writes are refused 503 `read_only`
+   * (a refusal the clients retry, and settle after the run). It takes
+   * hold gradually, so nothing is checked of the writes meanwhile.
+   */
+  private async *maintenanceFlow(): Flow {
+    if (!(await this.setReadOnly(true))) {
+      return;
+    }
+    const steps = 1 + Math.floor(this.random() * 4);
+    for (let step = 0; step < steps; step++) {
+      yield;
+    }
+    await this.setReadOnly(false);
+  }
+
+  /** Sets the runtime configuration's `readOnly`; false if it failed. */
+  private async setReadOnly(readOnly: boolean): Promise<boolean> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const current = await this.send(this.admin, {
+        method: "GET",
+        path: "/admin/config",
+        write: false,
+      });
+      if (current.status === 200 && current.json !== null) {
+        const answer = await this.send(this.admin, {
+          method: "PUT",
+          path: "/admin/config",
+          body: { ...current.json, readOnly },
+          write: true,
+        });
+        if (answer.status === 200) {
+          return true;
+        }
+      }
+      this.world.advance(500);
+    }
+    return false;
   }
 
   private async *suspendFlow(): Flow {
@@ -1679,6 +2137,10 @@ export class Sim {
     const approval = this.pick(approvals as Record<string, unknown>[]);
     const id = str(approval["approvalId"]);
     const decision = this.chance(0.7) ? "approve" : "reject";
+    if (decision === "approve") {
+      // From the first attempt on, the transfer may commit approved.
+      this.approving.add(str(approval["transferId"]));
+    }
     yield;
     yield* this.call(
       this.admin,
@@ -1735,8 +2197,7 @@ export class Sim {
     status: Record<string, unknown>,
     approving: PendingWrite[] | null,
   ): Promise<void> {
-    // The admin routes call it `state`; the proposer's view `status`.
-    const state = str(status["state"] ?? status["status"]);
+    const state = str(status["status"]);
     if (state === "pending") {
       changeset.approving = approving;
       return;
@@ -1989,6 +2450,10 @@ export class Sim {
    * every approval and change set decided.
    */
   private async settleAll(): Promise<void> {
+    if (!(await this.setReadOnly(false))) {
+      throw new Error("could not leave maintenance mode");
+    }
+    this.world.restartIsolate();
     for (const client of ["agent", "worker"]) {
       this.model.resumed(client, this.model.tick());
       await this.must(this.admin, {
@@ -2079,11 +2544,37 @@ export class Sim {
     ]) {
       await this.readKey(this.app, key, "final read");
     }
+    await this.checkSchema();
     this.model.checkRegisters();
     await this.checkLedger();
     await this.checkOwnership();
     await this.checkSearch();
     await this.checkBackups();
+  }
+
+  /** With every cache cold, a value the schema refuses is refused. */
+  private async checkSchema(): Promise<void> {
+    this.world.restartIsolate();
+    const key = this.pick(SCHEMA_KEYS);
+    const value = JSON.stringify({ n: "bad-final" });
+    const pending = this.model.beginWrite(key, value, "final schema check");
+    const answer = await this.send(this.app, {
+      method: "PUT",
+      path: `/kv/${encodeURIComponent(key)}`,
+      headers: { "idempotency-key": this.next("sch-") },
+      write: true,
+      raw: value,
+    });
+    this.writeHandler(pending)(
+      answer,
+      answer.status >= 200 && answer.status < 300 ? "ok" : "failed",
+    );
+    if (answer.status !== 422 || codeOf(answer) !== "schema_violation") {
+      this.model.violation(
+        `${key}: a value against its schema answered ${answer.status} ${codeOf(answer)}, not 422`,
+      );
+    }
+    await this.readKey(this.app, key, "final read");
   }
 
   private async checkLedger(): Promise<void> {
@@ -2148,6 +2639,16 @@ export class Sim {
         }
         for (const entry of list as Record<string, unknown>[]) {
           const id = str(entry["transferId"]);
+          const balanceAfter = entry["balanceAfter"];
+          if (
+            account !== BANK &&
+            typeof balanceAfter === "number" &&
+            balanceAfter < 0
+          ) {
+            this.model.violation(
+              `user account ${account}: transfer ${id} left it at ${balanceAfter}`,
+            );
+          }
           if (seen.has(id)) {
             this.model.violation(
               `account ${account}: transfer ${id} applied twice`,
@@ -2315,9 +2816,38 @@ function digestOf(text: string): string {
 }
 
 /** Runs one seed. */
+/** The runtime's timers, as they were before any world replaced them. */
+const runtimeSetTimeout = globalThis.setTimeout;
+const runtimeClearTimeout = globalThis.clearTimeout;
+
+/**
+ * Runs one seed. With `deadlineMs`, a seed still running then is halted
+ * (every later request and object call throws), and its run is awaited
+ * before this rejects: nothing of it is left running when the next seed
+ * starts, and its own spies are undone by its `finally`.
+ */
 export async function runSeed(
   seed: number,
   options: SimOptions = DEFAULT_OPTIONS,
+  deadlineMs = 0,
 ): Promise<SimResult> {
-  return new Sim(seed, options).run();
+  const sim = new Sim(seed, options);
+  const run = sim.run();
+  if (deadlineMs <= 0) {
+    return run;
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const late = new Promise<null>((resolve) => {
+    timer = runtimeSetTimeout(() => resolve(null), deadlineMs);
+  });
+  const first = await Promise.race([run, late]);
+  runtimeClearTimeout(timer);
+  if (first !== null) {
+    return first;
+  }
+  sim.world.halted = true;
+  await run.catch(() => undefined);
+  throw new Error(
+    `seed ${seed} did not finish in ${deadlineMs} ms (halted); reproduce: ${reproCommand(seed, options)}`,
+  );
 }

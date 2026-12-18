@@ -428,12 +428,14 @@ export abstract class ShardBackup extends ShardSlots {
     // deleteAll deletes the alarm too (compatibility date 2026-02-24 on;
     // backup.test.ts checks it).
     this.alarmAt = null;
-    const name = this.shardName();
+    const name = this.knownName();
     await this.ctx.storage.deleteAll();
     // deleteAll removed the schema and the kept name too: recreate the
-    // schema, empty, and keep the name.
+    // schema, empty, and keep the name if it is known (never the id).
     runMigrations(this.ctx.storage, SHARD_MIGRATIONS);
-    this.keepName(name);
+    if (name !== null) {
+      this.keepName(name);
+    }
     log("info", "restored copy discarded", { shard: this.shardName() });
     return { ok: true, value: undefined };
   }

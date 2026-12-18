@@ -1,10 +1,12 @@
 /**
  * The cluster simulation (test/sim/run.ts): a few seeds on every check,
- * and the determinism the reproductions rely on.
+ * that every kind of fault fired in them, and the determinism the
+ * reproductions rely on.
  *
  * `npm run sim -- --seeds N --from S` runs more (scripts/sim.mjs passes
- * them in through `inject("sim")`); a failing seed prints the command
- * that runs it again.
+ * them in through `inject("sim")` and picks the "many seeds" tests by
+ * name); a failing seed prints its history and the command that runs it
+ * again. The check's seeds run whatever the environment says.
  */
 
 import { describe, expect, inject, it } from "vitest";
@@ -15,10 +17,13 @@ import {
   type SimOptions,
   type SimResult,
 } from "./run";
-import { freshCluster } from "./world";
+import { freshCluster, type FaultStats } from "./world";
 
 /** The seeds `npm run check` runs. */
 const CHECK_SEEDS = [1, 2, 3];
+/** A seed past this is halted, and the test fails (see runSeed). */
+const SEED_DEADLINE_MS = 100_000;
+const TEST_TIMEOUT_MS = 120_000;
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -44,48 +49,99 @@ async function runChecked(
   options: SimOptions,
 ): Promise<SimResult> {
   await freshCluster();
-  const result = await runSeed(seed, options);
+  const result = await runSeed(seed, options, SEED_DEADLINE_MS);
+  if (result.violations.length > 0 && result.history.length > 0) {
+    // The whole history, for the nightly run's artifact (sim.yml).
+    console.log(
+      [
+        `=== history of seed ${seed} ===`,
+        ...result.history,
+        `=== end of seed ${seed} ===`,
+      ].join("\n"),
+    );
+  }
   expect(result.violations, report(result, options)).toEqual([]);
   return result;
 }
 
-const requested = inject("sim");
+/** Faults that must fire across the check's seeds. */
+const MUST_FIRE: readonly (keyof FaultStats)[] = [
+  "rpcDroppedRequests",
+  "rpcDroppedResponses",
+  "rpcOverloaded",
+  "rpcAborts",
+  "httpDroppedRequests",
+  "httpDroppedResponses",
+  "kvStaleReads",
+  "rateLimited",
+  "alarmsRun",
+  "alarmsDelayed",
+  "sleepsWarped",
+  "isolateRestarts",
+  "cacheDrops",
+];
 
-describe.runIf(requested === null)("cluster simulation", () => {
+describe("cluster simulation", () => {
+  const results = new Map<number, SimResult>();
+
   for (const seed of CHECK_SEEDS) {
-    it(`seed ${seed} holds every invariant`, async () => {
-      const result = await runChecked(seed, DEFAULT_OPTIONS);
-      // The faults must have bitten.
-      expect(
-        result.stats.rpcDroppedResponses + result.stats.httpDroppedResponses,
-      ).toBeGreaterThan(0);
-      expect(result.requests).toBeGreaterThan(150);
-    }, 120_000);
+    it(
+      `seed ${seed} holds every invariant`,
+      async () => {
+        const result = await runChecked(seed, DEFAULT_OPTIONS);
+        results.set(seed, result);
+        expect(result.requests).toBeGreaterThan(150);
+      },
+      TEST_TIMEOUT_MS,
+    );
   }
 
-  it("runs a seed the same way twice", async () => {
-    const seed = CHECK_SEEDS[0] ?? 1;
-    await freshCluster();
-    const first = await runSeed(seed, { ...DEFAULT_OPTIONS, steps: 60 });
-    await freshCluster();
-    const second = await runSeed(seed, { ...DEFAULT_OPTIONS, steps: 60 });
-    expect(second.history.length).toBeGreaterThan(60);
-    const firstDiff = first.history.findIndex(
-      (line, index) => second.history[index] !== line,
+  it("fired every kind of fault in those seeds", () => {
+    expect(results.size, "the seeds above ran").toBe(CHECK_SEEDS.length);
+    const dead = MUST_FIRE.filter(
+      (fault) =>
+        [...results.values()].reduce(
+          (sum, result) => sum + result.stats[fault],
+          0,
+        ) === 0,
     );
-    expect(
-      firstDiff === -1
-        ? null
-        : {
-            at: firstDiff,
-            first: first.history[firstDiff],
-            second: second.history[firstDiff],
-          },
-      `seed ${seed} ran differently the second time`,
-    ).toBeNull();
-    expect(second.history).toEqual(first.history);
-  }, 120_000);
+    expect(dead, "faults that never fired").toEqual([]);
+  });
+
+  // The first seed above ran first in a fresh isolate (vitest gives each
+  // file its own); here it runs again after the others. A repro line must
+  // replay a seed whatever ran before it.
+  it(
+    "runs a seed the same way in a fresh isolate and after other seeds",
+    async () => {
+      const seed = CHECK_SEEDS[0] ?? 1;
+      const first = results.get(seed);
+      expect(first, `seed ${seed} ran first`).toBeDefined();
+      await freshCluster();
+      const again = await runSeed(seed, DEFAULT_OPTIONS, SEED_DEADLINE_MS);
+      const history = first?.history ?? [];
+      expect(again.history.length).toBeGreaterThan(150);
+      const firstDiff = history.findIndex(
+        (line, index) => again.history[index] !== line,
+      );
+      expect(
+        firstDiff === -1
+          ? null
+          : {
+              at: firstDiff,
+              first: history[firstDiff],
+              again: again.history[firstDiff],
+            },
+        `seed ${seed} ran differently after other seeds`,
+      ).toBeNull();
+      expect(again.history).toEqual(history);
+      expect(again.historyDigest).toBe(first?.historyDigest);
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
+
+const requested = inject("sim");
 
 describe.runIf(requested !== null)("cluster simulation, many seeds", () => {
   const sim = requested ?? { seeds: 0, from: 1, steps: 0, concurrency: 1 };
@@ -93,13 +149,12 @@ describe.runIf(requested !== null)("cluster simulation, many seeds", () => {
     ...DEFAULT_OPTIONS,
     steps: sim.steps > 0 ? sim.steps : DEFAULT_OPTIONS.steps,
     concurrency: sim.concurrency,
-    record: false,
   };
   for (let seed = sim.from; seed < sim.from + sim.seeds; seed++) {
     it(`seed ${seed}`, async () => {
       const result = await runChecked(seed, options);
       console.log(
-        `seed ${seed}: ${result.requests} requests, flows ${JSON.stringify(result.flows)}, faults ${JSON.stringify(result.stats)}`,
+        `seed ${seed}: ${result.requests} requests, history ${result.historyDigest}, flows ${JSON.stringify(result.flows)}, faults ${JSON.stringify(result.stats)}`,
       );
     }, 600_000);
   }

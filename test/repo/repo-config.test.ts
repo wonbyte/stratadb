@@ -238,6 +238,14 @@ describe("workflows", () => {
     expect(sim).not.toMatch(/secrets\.|id-token|write-all|cf deploy|wrangler/);
     expect(sim).toMatch(/^\s+timeout-minutes: \d+$/m);
     expect(sim).toMatch(/npm run sim --/);
+    // One run at a time, and a run by hand reaches the shell only through
+    // variables: an input is never text of a script.
+    expect(sim).toMatch(/^concurrency:\n  group: \S+\n/m);
+    for (const line of sim.split("\n")) {
+      if (/\$\{\{\s*inputs\./.test(line)) {
+        expect(line).toMatch(/^\s+[A-Z_]+: \$\{\{ inputs\.[\w ||']+ \}\}$/);
+      }
+    }
   });
 
   // A job that holds id-token can publish the client (trusted publishing);

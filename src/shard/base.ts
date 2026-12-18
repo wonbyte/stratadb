@@ -280,10 +280,15 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
    * where a restore by name never looks.
    */
   protected shardName(): string {
+    return this.knownName() ?? this.ctx.id.toString();
+  }
+
+  /** The shard's name if this instance knows it, or null. */
+  protected knownName(): string | null {
     return (
       this.ctx.id.name ??
       this.ctx.storage.kv.get<string>(SHARD_NAME_KEY) ??
-      this.ctx.id.toString()
+      null
     );
   }
 

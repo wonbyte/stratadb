@@ -56,8 +56,13 @@ npm run sim -- --seeds 50 --from 1 --concurrency 3
 ```
 
 `--steps` sets a seed's length (160 rounds by default). A failing seed
-fails with its violations and the one line that replays it, such as
-`npm run sim -- --from 1042 --seeds 1`; with `--concurrency` above 1 the
+fails with its violations, its history (one line per request: actor,
+method, path, status, and a digest of the answer) and the one line that
+replays it, such as `npm run sim -- --from 1042 --seeds 1`; each seed
+starts from an empty cluster, so it replays the same alone as after
+others (each seed's result logs a digest of its history to compare). A
+seed that runs over 100 seconds is stopped and fails with the same line.
+With `--concurrency` above 1 the
 actors' steps interleave as the event loop has them, so such a failure may
 not replay: rerun it at concurrency 1 first. To see what happened, pass
 `verbose: true` in the options of `runSeed` (`test/sim/run.ts`), which logs
@@ -67,10 +72,11 @@ that fails without the fix, beside the component's other tests) or a
 checker that asks for more than the API promises (say which promise, in
 the checker). Never loosen a checker to make a seed pass without that.
 The simulator replaces `Date.now`, `setTimeout`, `Math.random`,
-`crypto.randomUUID`, `crypto.getRandomValues` and `caches.default` only
-while a seed runs, so production code needs no hooks; the one change it
-needed in `src/` is that the retry policy looks up `Math.random` on each
-call.
+`crypto.randomUUID`, `crypto.getRandomValues`, `caches.default` and
+`DurableObjectNamespace.prototype.getByName` (so that calls between
+objects fail too) only while a seed runs, so production code needs no
+hooks; the one change it needed in `src/` is that the retry policy looks
+up `Math.random` on each call.
 
 ### Security rules
 
