@@ -178,4 +178,89 @@ describe("the client against a supported server", () => {
     }
     expect(whoamis).toBe(1);
   });
+
+  it("never sends a dry run of a route with its own feature to a server without dry runs", async () => {
+    // undo and change sets have features of their own: dry-run is
+    // checked as well, or the undo would be applied.
+    const noDryRun = withFeatures(
+      BASELINE_FEATURES.filter((feature) => feature !== "dry-run"),
+    );
+    const db = client(noDryRun.fetch);
+    await db.server();
+    const key = unique("undo");
+    await expect(
+      db.kv.undo({ cursors: ["c"], keys: [key] }, { dryRun: true }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    await expect(
+      db.changesets.propose([{ key, value: "v" }], { dryRun: true }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    expect(noDryRun.paths).toEqual(["/whoami"]);
+  });
+
+  it("probes the server once after a 404, never retried, and remembers a failure", async () => {
+    let whoamis = 0;
+    const db = client(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/whoami") {
+        whoamis += 1;
+        return Response.json(
+          { error: "unavailable", reason: "down" },
+          { status: 503, headers: { "retry-after": "1" } },
+        );
+      }
+      if (path.startsWith("/changesets")) {
+        return Response.json(
+          { error: "not_found", reason: "no such route" },
+          { status: 404 },
+        );
+      }
+      return worker(request);
+    });
+    for (let i = 0; i < 3; i++) {
+      expect(await db.changesets.status(`cs_0_${"0".repeat(24)}`)).toBeNull();
+    }
+    // One whoami: not retried after its 503, and not sent again while
+    // its failure is remembered.
+    expect(whoamis).toBe(1);
+  });
+
+  it("keeps only a well-formed version and feature names", async () => {
+    const db = client(async (request) => {
+      const response = await worker(request);
+      if (new URL(request.url).pathname !== "/whoami") {
+        return response;
+      }
+      const body = await response.json<Record<string, unknown>>();
+      return Response.json({
+        ...body,
+        serverVersion: "1.2",
+        features: [7, "x".repeat(100), "Search", "search", null],
+      });
+    });
+    expect(await db.server()).toEqual({
+      version: null,
+      features: ["search"],
+      reported: true,
+    });
+  });
+
+  it("does not abort one caller's server() when another gives up", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const db = client(async (request) => {
+      if (new URL(request.url).pathname === "/whoami") {
+        await gate;
+      }
+      return worker(request);
+    });
+    const impatient = new AbortController();
+    const first = db.server({ signal: impatient.signal });
+    const second = db.server();
+    impatient.abort(new Error("gave up"));
+    release();
+    await expect(first).rejects.toThrow("gave up");
+    expect((await second).features.length).toBeGreaterThan(0);
+  });
 });

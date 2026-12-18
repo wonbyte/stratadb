@@ -25,9 +25,12 @@ changes.
 - **Agent evaluation.** `test/e2e/agent-eval.test.ts` (in the check;
   `node scripts/agent-eval.mjs` prints the scorecard) plays scripted MCP
   sessions in which a deterministic agent, reading only `retryable`,
-  `hint`, `Retry-After` and the routes a hint names, must recover from
-  every error code, and fails on guidance an agent cannot act on. What it
-  found changed three hints (each client-visible, docs/api.md "Errors"):
+  `hint`, `Retry-After` and the routes a hint names, must decide the right
+  recovery for every error code (and recovers for real from the 18 a test
+  can bring about), and fails on guidance an agent cannot act on: no
+  concrete action, no wait for a retryable code, or a new key where the
+  outcome may be unknown. What it
+  found changed seven hints (each client-visible, docs/api.md "Errors"):
   - `unauthorized`: "Send a valid token as Authorization: Bearer; a
     revoked or expired one stays refused: ask its operator for a new
     one." (it named no way forward for a revoked token);
@@ -38,6 +41,13 @@ changes.
   - `promotion_refused`: "The copy cannot be put into service as it is:
     fix what the reason names, or choose another copy." (it named no
     action).
+  - `internal`, `transaction_not_prepared` and `transfer_not_prepared`:
+    "An internal error with the outcome unknown: back off, retry with the
+    same Idempotency-Key, and report the requestId if it repeats." (they
+    named no wait before the retry);
+  - `read_only`: "The deployment is in maintenance mode and nothing was
+    written: retry the write after Retry-After; reads still work." ("retry
+    the write later" named no wait).
 - docs/agents.md, "Every error, and what to do": every error code by the
   recovery it needs.
 - CI checks the client against the oldest server it supports

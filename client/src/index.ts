@@ -1034,6 +1034,8 @@ interface Send {
    * `Strata.send`).
    */
   readonly feature?: ServerFeature;
+  /** Retries of this request, instead of the client's `retries`. */
+  readonly retries?: number;
 }
 
 /** A request built once, from which each attempt makes its own. */
@@ -1083,6 +1085,11 @@ export class Strata {
   #server: ServerInfo | null = null;
   /** The `whoami` call `server()` is waiting for, shared by its callers. */
   #serverCall: Promise<ServerInfo> | null = null;
+  /**
+   * Until when (epoch ms) a failed probe of the server is remembered: a
+   * 404 meanwhile is taken as it is, without asking again.
+   */
+  #probeFailedUntil = 0;
 
   constructor(options: StrataOptions) {
     if (options.url === undefined && options.binding === undefined) {
@@ -1224,10 +1231,11 @@ export class Strata {
       return this.#server;
     }
     if (this.#serverCall === null || options.refresh === true) {
-      // whoami() keeps what it learns: every caller sees that one object.
-      const call = this.whoami(
-        options.signal === undefined ? {} : { signal: options.signal },
-      ).then((answer) => this.#server ?? serverInfoOf(answer));
+      // One whoami for every caller, under no caller's signal: one that
+      // gives up must not abort the others' answer.
+      const call = this.whoami().then(
+        (answer) => this.#server ?? serverInfoOf(answer),
+      );
       this.#serverCall = call;
       // A failed call is not kept: the next one asks again.
       call.catch(() => {
@@ -1236,7 +1244,7 @@ export class Strata {
         }
       });
     }
-    return this.#serverCall;
+    return untilAborted(this.#serverCall, options.signal);
   }
 
   /**
@@ -1249,11 +1257,22 @@ export class Strata {
     askNow: boolean,
   ): Promise<StrataError | null> {
     let known = this.#server;
-    if (known === null && askNow) {
+    if (known === null && askNow && Date.now() >= this.#probeFailedUntil) {
       try {
-        known = await this.server(signal === undefined ? {} : { signal });
+        // One attempt, never retried: it only explains a 404 or 405.
+        const response = await this.send({
+          method: "GET",
+          path: "/whoami",
+          retries: 0,
+          signal,
+        });
+        known = serverInfoOf(json<Whoami>(response));
+        this.#server = known;
       } catch {
-        // Cannot tell: the route's own answer stands.
+        // Cannot tell: the route's own answer stands, and the probe is
+        // not sent again for a while.
+        signal?.throwIfAborted();
+        this.#probeFailedUntil = Date.now() + PROBE_FAILURE_MS;
         return null;
       }
     }
@@ -1332,22 +1351,25 @@ export class Strata {
    * reads its answer to the end.
    */
   async send(request: Send): Promise<Answer> {
-    const retries = this.#options.retries ?? 3;
+    const retries = request.retries ?? this.#options.retries ?? 3;
     // Built once, before any attempt: a request this client cannot build
     // (a header value that is not Latin-1, say) is the caller's mistake,
     // reported as such, and never sent or retried.
     const prepared = this.#prepare(request);
     // A route of a feature the server is known to lack, or a dry run sent
-    // to a server known to lack them (which would write), is never sent.
-    const feature =
-      request.feature ??
-      (request.headers?.["x-stratadb-dry-run"] === "true"
-        ? "dry-run"
-        : undefined);
-    if (feature !== undefined) {
+    // to a server known to lack them (which would write: an undo or a
+    // change set too, whose route has a feature of its own), is never sent.
+    const needed: ServerFeature[] = [];
+    if (request.feature !== undefined) {
+      needed.push(request.feature);
+    }
+    if (request.headers?.["x-stratadb-dry-run"] === "true") {
+      needed.push("dry-run");
+    }
+    for (const feature of needed) {
+      // semguard: -typescript/no-await-in-loop -- at most two checks of what is already known, no request
       const refused = await this.#unsupported(feature, request.signal, false);
       if (refused !== null) {
-        // semguard: -client-errors-quote-no-input -- a StrataError this client built from a feature name, a constant
         throw refused;
       }
     }
@@ -1391,14 +1413,13 @@ export class Strata {
         request.feature !== undefined &&
         (response.status === 404 || response.status === 405)
       ) {
-        // semguard: -typescript/no-await-in-loop -- at most once per client: the answer is kept
+        // semguard: -typescript/no-await-in-loop -- one whoami at most, never retried, after a 404 or 405
         const refused = await this.#unsupported(
           request.feature,
           request.signal,
           true,
         );
         if (refused !== null) {
-          // semguard: -client-errors-quote-no-input -- a StrataError this client built from a feature name, a constant
           throw fail(refused);
         }
       }
@@ -2885,19 +2906,55 @@ function errorOf(response: Answer): StrataError {
   );
 }
 
-/** What a `whoami` answer says of the server. */
+/** How long a failed probe of the server is remembered, in ms. */
+const PROBE_FAILURE_MS = 60_000;
+
+/** A server release as `whoami` names it (Semantic Versioning). */
+const SERVER_VERSION_PATTERN =
+  /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
+
+/** A feature name as `whoami` lists it: short, lower case. */
+const FEATURE_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+
+/** What a `whoami` answer says of the server; anything malformed dropped. */
 function serverInfoOf(answer: Whoami): ServerInfo {
   const reported = Array.isArray(answer.features);
   return {
     version:
-      typeof answer.serverVersion === "string" ? answer.serverVersion : null,
+      typeof answer.serverVersion === "string" &&
+      SERVER_VERSION_PATTERN.test(answer.serverVersion)
+        ? answer.serverVersion
+        : null,
     features: reported
       ? (answer.features ?? []).filter(
-          (feature): feature is string => typeof feature === "string",
+          (feature): feature is string =>
+            typeof feature === "string" && FEATURE_PATTERN.test(feature),
         )
       : BASELINE_FEATURES,
     reported,
   };
+}
+
+/** `promise`, or `signal`'s reason as soon as it aborts. */
+function untilAborted<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (signal === undefined) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(signal.reason);
+  }
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const cleanup = () => signal.removeEventListener("abort", onAbort);
+  // The caller sees the promise's own rejection through the race.
+  promise.finally(cleanup).catch(() => {});
+  return Promise.race([promise, aborted]);
 }
 
 /** The "unsupported" error of a call of a feature `server` lacks. */

@@ -634,11 +634,16 @@ Everything below takes the admin token, which no agent holds; the
 ## Every error, and what to do
 
 Each code's `retryable` and `hint` say what to do next; this table is
-the same guidance by kind of recovery. A scripted agent that reads only
-`retryable`, `hint`, `Retry-After` and the routes a hint names recovers
-from every code this way, through MCP, in every check of the repository
+the same guidance by kind of recovery. Every check of the repository
+runs a scripted agent that reads only `retryable`, `hint`,
+`Retry-After` and the routes a hint names, through MCP
 (`test/e2e/agent-eval.test.ts`; `node scripts/agent-eval.mjs` prints its
-scorecard).
+scorecard): it must decide this recovery for every code, and recovers
+for real from the 18 it can bring about in a test (a stale version, a
+suspension, read-only mode, a lease taken over...). The others (the
+internal and operator codes, a slot mid-move) are answered once as the
+Worker would, and only the decision and the request it leads to are
+tested.
 
 | Do this                                                   | After                                                                                                                                                                                                                                                                            |
 | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -215,7 +215,7 @@ export const ERROR_GUIDANCE = {
   },
   transaction_not_prepared: {
     retryable: true,
-    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+    hint: "An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.",
   },
   keys_not_colocated: {
     retryable: false,
@@ -235,7 +235,7 @@ export const ERROR_GUIDANCE = {
   },
   transfer_not_prepared: {
     retryable: true,
-    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+    hint: "An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.",
   },
   rebalance_in_progress: {
     retryable: true,
@@ -259,7 +259,7 @@ export const ERROR_GUIDANCE = {
   },
   read_only: {
     retryable: true,
-    hint: "The deployment is in maintenance mode and nothing was written: retry the write later; reads still work.",
+    hint: "The deployment is in maintenance mode and nothing was written: retry the write after Retry-After; reads still work.",
   },
   backup_incomplete: {
     retryable: false,
@@ -335,7 +335,7 @@ export const ERROR_GUIDANCE = {
   },
   internal: {
     retryable: true,
-    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+    hint: "An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.",
   },
 } as const satisfies Readonly<Record<ErrorCode, ErrorGuidance>>;
 

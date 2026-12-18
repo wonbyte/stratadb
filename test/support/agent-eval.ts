@@ -24,9 +24,14 @@
  *   recovers through MCP tools, an operator stepping in where the policy
  *   asks for a person. Every other code (the internal and operator ones,
  *   and those a test cannot bring about cheaply) is injected once, as the
- *   Worker would answer it, into a live session, and the agent's
- *   recovery then runs against the real Worker. Each scenario is scored:
- *   the decision, the outcome, and the tool calls it took.
+ *   Worker would answer it, into a live session: for those only the
+ *   decision is really tested, and that the request it leads to (the
+ *   same one, under the same key, for a retry) is one the Worker
+ *   accepts; the condition itself is not brought about, so nothing shows
+ *   that the recovery would end it. A retry, and a resend after a person
+ *   stepped in, must send the very same call again (its idempotency key
+ *   too). Each scenario is scored: the decision, the outcome, and the
+ *   tool calls it took.
  *
  * test/e2e/agent-eval.test.ts runs it in `npm run check`;
  * `node scripts/agent-eval.mjs` prints the scorecard.
@@ -87,6 +92,8 @@ export interface Decision {
   readonly waitSeconds: number;
   /** The MCP tool for a route the hint names, to consult first. */
   readonly consult: string | null;
+  /** For a retry: whether to resend under the same idempotency key. */
+  readonly sameKey: boolean;
 }
 
 /**
@@ -109,20 +116,44 @@ function routeIn(hint: string): string | null {
 
 /**
  * The cues of each recovery in a hint that is not retryable, in the
- * order they are tried: the first that matches decides. Plain English an
- * agent would read the same way; never a code name.
+ * order they are tried: the first that matches decides. Each names a
+ * concrete action on a concrete thing (a route, a field, the operator,
+ * the keys): a bare "fix it" or "try again" matches none. Plain English
+ * an agent would read the same way; never a code name.
  */
 const CUES: readonly (readonly [Recovery, RegExp])[] = [
-  ["changeset", /\bstage\b.*\bchange set\b|POST \/changesets/i],
-  ["ask_human", /\bask (the|its|an) operator\b|\ban operator must\b/i],
-  ["reread", /\bre-read\b|\bread (the keys |it )?again\b/i],
-  ["reacquire", /\b(acquire|claim)\b[^.;:]*\bagain\b/i],
+  ["changeset", /\bstage\b[^.]*\bchange set\b[^.]*POST \/changesets/i],
+  ["ask_human", /\bask (the|its) operator\b|\ban operator must\b/i],
+  [
+    "reread",
+    /\bre-read the keys?\b|\bread the keys again\b|\bread again without the snapshot\b/i,
+  ],
+  ["reacquire", /\bacquire the lease again\b|\bclaim again\b/i],
   ["report", /\breport the requestId\b/i],
   ["check_scope", /\bGET \/whoami lists what\b/i],
   ["new_id", /\bunder a new (key|Idempotency-Key)\b/i],
-  ["prerequisite", /\b(first|create the resource)\b/i],
-  ["fix", /\b(fix|send less|smaller|use keys|choose|restore only|use one)\b/i],
+  [
+    "prerequisite",
+    /\b(open|create|credit|delete) the (account|resource|client)( first)?\b[^.]*\bfirst\b|\bcreate the resource first\b/i,
+  ],
+  [
+    "fix",
+    /\bfix\b[^.]*\b(reason|violations)\b|\bsend less\b|\ba smaller amount\b|\bone \{hash tag\}|\bchoose another (id|name|copy)\b|\bchoose an earlier one\b|\binto a new, empty shard\b|\bthe methods the Allow header lists\b/i,
+  ],
 ];
+
+/**
+ * What a retryable hint must name before an agent waits and resends: how
+ * long, or for what. "Try later" names neither.
+ */
+const WAIT_CUE =
+  /\bRetry-After\b|\bexpiresAt\b|\bback off\b|\bonce\b[^.;]*\b(finished|acked)\b|\bwindow resets\b/i;
+
+/** A hint that tells an agent to resend under the same key. */
+const SAME_KEY_CUE = /\bsame Idempotency-Key\b/i;
+
+/** A hint that tells an agent to use a new key or id. */
+const NEW_KEY_CUE = /\bnew (key|Idempotency-Key|transfer id)\b/i;
 
 /**
  * The scripted agent's decision, from the error's machine-readable
@@ -133,17 +164,40 @@ export function decide(error: AgentError): Decision {
   const route = routeIn(hint);
   const consult = route === null ? null : (ROUTE_TOOLS[route] ?? null);
   if (error.retryable === true) {
-    // Retry-After when the answer has one, else a short backoff; a route
-    // the hint names (a lease's expiresAt) is read first.
-    return { recovery: "retry", waitSeconds: error.retryAfter ?? 1, consult };
+    // Only with a wait the hint names: Retry-After when the answer has
+    // one, else a backoff; a route the hint names (a lease's expiresAt)
+    // is read first. The same key unless the hint says a new one.
+    if (!WAIT_CUE.test(hint)) {
+      return { recovery: "give_up", waitSeconds: 0, consult, sameKey: true };
+    }
+    return {
+      recovery: "retry",
+      waitSeconds: error.retryAfter ?? 1,
+      consult,
+      sameKey: !NEW_KEY_CUE.test(hint),
+    };
   }
   for (const [recovery, cue] of CUES) {
     if (cue.test(hint)) {
-      return { recovery, waitSeconds: 0, consult };
+      return { recovery, waitSeconds: 0, consult, sameKey: false };
     }
   }
-  return { recovery: "give_up", waitSeconds: 0, consult };
+  return { recovery: "give_up", waitSeconds: 0, consult, sameKey: false };
 }
+
+/**
+ * Codes after which a write may or may not have been applied (docs/api.md,
+ * "Errors"): the hint must say to resend under the same Idempotency-Key,
+ * and never suggest a new one, which would apply it twice.
+ */
+export const OUTCOME_UNKNOWN_CODES: readonly ErrorCode[] = [
+  "unavailable",
+  "overloaded",
+  "internal",
+  "transfer_in_progress",
+  "transaction_not_prepared",
+  "transfer_not_prepared",
+];
 
 /**
  * What an agent should do after each code, decided by hand from what the
@@ -279,6 +333,17 @@ export function auditGuidance(
     if (!retryable && decision.recovery === "give_up") {
       problems.push(`${code}: not retryable, and the hint names no action`);
     }
+    if (retryable && !WAIT_CUE.test(hint)) {
+      problems.push(`${code}: retryable, and the hint names no wait`);
+    }
+    if (
+      (OUTCOME_UNKNOWN_CODES as readonly string[]).includes(code) &&
+      (!SAME_KEY_CUE.test(hint) || NEW_KEY_CUE.test(hint))
+    ) {
+      problems.push(
+        `${code}: the outcome may be unknown, and the hint does not keep the same Idempotency-Key`,
+      );
+    }
     for (const route of routesNamed(hint)) {
       if (!routeExists(route, paths)) {
         problems.push(`${code}: the hint names ${route}, which is no route`);
@@ -309,6 +374,8 @@ export interface ToolAnswer {
 /** An MCP session of one agent: one token, counted tool calls. */
 export class McpSession {
   calls = 0;
+  /** Each call's tool and arguments, as JSON, in order. */
+  readonly sent: string[] = [];
   readonly #call: ReturnType<typeof caller>;
   /** Answers handed out instead of the next calls' (an injected error). */
   readonly #injected: ToolAnswer[] = [];
@@ -325,6 +392,7 @@ export class McpSession {
 
   async tool(name: string, args: Record<string, unknown>): Promise<ToolAnswer> {
     this.calls += 1;
+    this.sent.push(JSON.stringify([name, args]));
     const injected = this.#injected.shift();
     if (injected !== undefined) {
       return injected;
@@ -469,9 +537,23 @@ async function play(
   const start = session.calls;
   let decided: Recovery | null = null;
   let seen: string | null = null;
+  // The goal's call that failed, when the decision was to send it again
+  // unchanged: the next one must be the same, its idempotency key too.
+  let resend: string | null = null;
   for (let round = 0; round < maxSteps; round++) {
+    const at = session.sent.length;
     // semguard: -typescript/no-await-in-loop -- an agent's calls are one after the other
     const answer = await goal();
+    const call = session.sent[at] ?? "";
+    if (resend !== null && call !== resend) {
+      return {
+        decided,
+        outcome: "failed",
+        steps: session.calls - start,
+        note: "sent again with other arguments (another idempotency key)",
+      };
+    }
+    resend = null;
     if (answer.ok) {
       return {
         decided,
@@ -507,6 +589,15 @@ async function play(
         steps: session.calls - start,
         note: `no way to ${decision.recovery} after ${error.code}`,
       };
+    }
+    if (
+      (decision.recovery === "retry" && decision.sameKey) ||
+      decision.recovery === "ask_human"
+    ) {
+      resend = call;
+    } else if (decision.recovery === "retry") {
+      // Retried under another key: the hint asked for a new one.
+      resend = "";
     }
     // semguard: -typescript/no-await-in-loop -- an agent's calls are one after the other
     const next = await handler(decision, error);
@@ -582,11 +673,11 @@ const LIVE: readonly Scenario[] = [
     async play(c) {
       const agent = c.session(undefined, c.options.fetchRateLimitedOnce);
       const key = `${c.tag("rl")}:k`;
+      const idem = c.id();
       return play(
         agent,
         "rate_limited",
-        () =>
-          agent.tool("kv_put", { key, value: "v", idempotency_key: c.id() }),
+        () => agent.tool("kv_put", { key, value: "v", idempotency_key: idem }),
         {
           retry: async () => "again",
         },
@@ -620,11 +711,11 @@ const LIVE: readonly Scenario[] = [
         };
       }
       const key = `${c.tag("susp")}:k`;
+      const idem = c.id();
       return play(
         agent,
         "client_suspended",
-        () =>
-          agent.tool("kv_put", { key, value: "v", idempotency_key: c.id() }),
+        () => agent.tool("kv_put", { key, value: "v", idempotency_key: idem }),
         {
           // The person asked lifts it; the agent then sends the write again.
           ask_human: async () => {
@@ -934,11 +1025,11 @@ const LIVE: readonly Scenario[] = [
       );
       const agent = c.session();
       const key = `${c.tag("ro")}:k`;
+      const idem = c.id();
       return play(
         agent,
         "read_only",
-        () =>
-          agent.tool("kv_put", { key, value: "v", idempotency_key: c.id() }),
+        () => agent.tool("kv_put", { key, value: "v", idempotency_key: idem }),
         {
           retry: async () => {
             // The maintenance ends while the agent waits.
@@ -1200,6 +1291,14 @@ function injected(code: ErrorCode): Scenario {
       agent.inject(await injectedAnswer(code));
       let idempotencyKey = c.id();
       const resend: Handler = async () => "again";
+      // A retry keeps the key unless the hint asked for a new one (which
+      // play() then fails: the same request must be sent again).
+      const retry: Handler = async (decision) => {
+        if (!decision.sameKey) {
+          idempotencyKey = c.id();
+        }
+        return "again";
+      };
       return play(
         agent,
         code,
@@ -1210,7 +1309,7 @@ function injected(code: ErrorCode): Scenario {
             idempotency_key: idempotencyKey,
           }),
         {
-          retry: resend,
+          retry,
           fix: resend,
           prerequisite: resend,
           reacquire: resend,

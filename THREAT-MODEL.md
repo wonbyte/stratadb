@@ -1256,10 +1256,13 @@ and the docs site do not ship in the Worker.
     needs a person (`client_suspended`, `approval_refused`, `misconfigured`). Every hint is at most 140
     characters, names only routes, headers and fields that exist, and docs/agents.md names every code.
     The client's own `unsupported` is built from a feature name (a constant) and sends nothing; the
-    `whoami` behind `server()` goes to the client's own origin with its own token, at most once until it
-    succeeds. Enforced: `src/worker/http.ts` `ERROR_GUIDANCE`, `client/src/index.ts` `send`; checked by
-    test/e2e/agent-eval.test.ts (scripted MCP sessions over every code: a live scenario where a test can
-    bring the error about, the Worker's own answer injected into a live session otherwise) and
+    `whoami` behind `server()` goes to the client's own origin with its own token; the probe after a 404
+    or 405 is sent once, never retried, and not again for a minute after it fails. Enforced: `src/worker/http.ts` `ERROR_GUIDANCE`, `client/src/index.ts` `send`; checked by
+    test/e2e/agent-eval.test.ts (scripted MCP sessions over every code: a live scenario, recovered for
+    real, where a test can bring the error about; otherwise the Worker's own answer injected once into a
+    live session, which tests the decision and that the request it leads to is accepted, not that the
+    condition would end; a hint for a code whose outcome may be unknown must keep the same
+    Idempotency-Key, a retryable one must name a wait, and a retry must resend the same call) and
     test/core/errors.test.ts, and the client's by test/compat/client-compat.test.ts, which CI also runs
     against the oldest supported server (`npm run compat`).
 - Free: `/health` and `/whoami` read constants; the client asks nothing before a feature's route answers

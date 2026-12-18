@@ -9,6 +9,7 @@
 import { describe, expect, it } from "vitest";
 import changelog from "../../CHANGELOG.md?raw";
 import packageText from "../../package.json?raw";
+import lockText from "../../package-lock.json?raw";
 import clientPackageText from "../../client/package.json?raw";
 import clientReadme from "../../client/README.md?raw";
 import compatScript from "../../scripts/compat-check.mjs?raw";
@@ -50,6 +51,14 @@ describe("the server's version", () => {
       SERVER_VERSION,
     );
     expect(MCP_SERVER_VERSION).toBe(SERVER_VERSION);
+    // And the lock file's root package: npm ci refuses neither, but a
+    // stale one would make the two disagree on what this release is.
+    const lock = JSON.parse(lockText) as {
+      version: string;
+      packages: Record<string, { version?: string }>;
+    };
+    expect(lock.version).toBe(SERVER_VERSION);
+    expect(lock.packages[""]?.version).toBe(SERVER_VERSION);
   });
 
   it("matches the CHANGELOG's Server headings", () => {

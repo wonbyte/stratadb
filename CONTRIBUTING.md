@@ -284,9 +284,16 @@ sessions in which a deterministic agent policy
 (`test/support/agent-eval.ts` `decide`) reads only an error's
 `retryable`, `hint`, `Retry-After` and the routes its hint names, and
 must reach the recovery `EXPECTED_RECOVERY` sets for every code in
-`ERROR_CODES`, within a few tool calls. It also fails when a code's
-guidance is not actionable: a non-retryable hint the policy finds no
-action in, a hint over 140 characters, a route, header or field a hint
+`ERROR_CODES`, within a few tool calls. Codes it can bring about are
+recovered from for real; the others are answered once as the Worker
+would, which tests the decision and the request it leads to, not that
+the condition ends. A retry, or a resend after a person stepped in, must
+send the same call again, with its idempotency key. It also fails when a
+code's guidance is not actionable: a non-retryable hint that names no
+concrete action on a concrete thing (a bare "Fix it." does not count), a
+retryable hint that names no wait (`Retry-After`, an `expiresAt`, a job
+finishing), a code whose outcome may be unknown whose hint does not keep
+the same Idempotency-Key or suggests a new one, a hint over 140 characters, a route, header or field a hint
 names that docs/openapi.json or docs/api.md does not have, or a code
 docs/agents.md does not name. A new error code needs an
 `EXPECTED_RECOVERY` entry (the compiler asks for it), a hint the policy

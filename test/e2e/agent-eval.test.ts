@@ -20,6 +20,7 @@ import {
   EXPECTED_RECOVERY,
   formatScorecard,
   MAX_HINT_LENGTH,
+  OUTCOME_UNKNOWN_CODES,
   runAgentEval,
 } from "../support/agent-eval";
 
@@ -58,17 +59,19 @@ describe("the guidance of every error code", () => {
   it("leads the scripted agent to the recovery each code needs", () => {
     for (const code of ERROR_CODES) {
       const { retryable, hint } = ERROR_GUIDANCE[code];
-      expect(
-        decide({
-          code,
-          status: 0,
-          retryable,
-          hint,
-          retryAfter: null,
-          details: {},
-        }).recovery,
+      const decision = decide({
         code,
-      ).toBe(EXPECTED_RECOVERY[code]);
+        status: 0,
+        retryable,
+        hint,
+        retryAfter: null,
+        details: {},
+      });
+      expect(decision.recovery, code).toBe(EXPECTED_RECOVERY[code]);
+      if (OUTCOME_UNKNOWN_CODES.includes(code)) {
+        // Sent again under the same key, never a new one.
+        expect(decision.sameKey, code).toBe(true);
+      }
     }
   });
 
@@ -81,11 +84,11 @@ describe("the guidance of every error code", () => {
       },
       lease_held: {
         retryable: true,
-        hint: `Wait for the lease, then retry; ${"x".repeat(MAX_HINT_LENGTH)}.`,
+        hint: `Wait for the lease's expiresAt, then retry; ${"x".repeat(MAX_HINT_LENGTH)}.`,
       },
       forbidden: {
         retryable: false,
-        hint: "Fix the scope: GET /whoami/scope lists it, with its scopeLimit.",
+        hint: "This token may not: GET /whoami/scope lists what it may use, with its scopeLimit.",
       },
     };
     expect(
@@ -94,6 +97,7 @@ describe("the guidance of every error code", () => {
         weak,
       ),
     ).toEqual([
+      "forbidden: not retryable, and the hint names no action",
       "forbidden: the hint names /whoami/scope, which is no route",
       "forbidden: the hint names scopeLimit, which docs/api.md does not",
       "stale_map: docs/agents.md does not name it",
@@ -101,6 +105,50 @@ describe("the guidance of every error code", () => {
       `lease_held: the hint is ${weak.lease_held.hint.length} characters, over ${MAX_HINT_LENGTH}`,
     ]);
   });
+
+  // Hints weakened as a reviewer did: each must fail the audit, lead the
+  // scripted agent away from the expected recovery, and fail its scenario.
+  const WEAKENED = {
+    unavailable: {
+      retryable: true,
+      hint: "The outcome is unknown: send it again under a new Idempotency-Key after Retry-After.",
+      problem:
+        "unavailable: the outcome may be unknown, and the hint does not keep the same Idempotency-Key",
+    },
+    rate_limited: {
+      retryable: true,
+      hint: "Try later.",
+      problem: "rate_limited: retryable, and the hint names no wait",
+    },
+    account_conflict: {
+      retryable: false,
+      hint: "Fix it.",
+      problem: "account_conflict: not retryable, and the hint names no action",
+    },
+  } as const;
+
+  it.each(Object.entries(WEAKENED))(
+    "fails a weakened %s hint",
+    (code, { retryable, hint, problem }) => {
+      const guidance = { ...ERROR_GUIDANCE, [code]: { retryable, hint } };
+      expect(auditGuidance(docs, guidance, [code])).toContain(problem);
+      const decision = decide({
+        code,
+        status: 0,
+        retryable,
+        hint,
+        retryAfter: 1,
+        details: {},
+      });
+      // A retry under a new key is not the retry the code needs.
+      expect(
+        decision.recovery === "retry" && decision.sameKey
+          ? "retry"
+          : `${decision.recovery}${decision.sameKey ? "" : " (new key)"}`,
+        code,
+      ).not.toBe(EXPECTED_RECOVERY[code as keyof typeof EXPECTED_RECOVERY]);
+    },
+  );
 });
 
 describe("a scripted agent over MCP", () => {
