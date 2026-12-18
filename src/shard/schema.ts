@@ -323,8 +323,10 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
   {
     version: 34,
     name: "client suspensions",
-    // Expand only: a new table (suspensions.ts), empty until the Directory
-    // hands this shard a suspension; code from before it never reads it.
+    // Expand only: two new tables (suspensions.ts), the clients'
+    // suspensions and which of the Directory's rows this shard holds,
+    // empty until the Directory hands it a suspension; code from before
+    // them never reads them.
     statements: SHARD_SUSPENSIONS_MIGRATION_STATEMENTS,
   },
 ];

@@ -229,16 +229,36 @@ describe("client suspensions in the directory", () => {
     const fanout = await runInDurableObject(
       directory(),
       async (instance: Directory) => {
-        instance["suspensionHandDeadlineMs"] = () => 50;
+        // The call stops waiting once every other shard has answered:
+        // no clock decides who is late.
+        let answered = 0;
+        let allAnswered: () => void = () => undefined;
+        const others = new Promise<void>((resolve) => {
+          allAnswered = resolve;
+        });
+        instance["suspensionHandGiveUp"] = () => others;
         const real = instance["callShard"];
         instance["callShard"] = ((shard: string, ...rest: unknown[]) =>
           shard === "shard-3"
             ? new Promise<never>(() => undefined)
             : Reflect.apply(real, instance, [shard, ...rest])) as typeof real;
+        const hand = instance["handSuspensions"];
+        instance["handSuspensions"] = ((...args: unknown[]) =>
+          (Reflect.apply(hand, instance, args) as ReturnType<typeof hand>).then(
+            (answer) => {
+              answered += 1;
+              if (answered === INITIAL_SHARD_COUNT - 1) {
+                // A turn later: the last answer reaches the call first.
+                queueMicrotask(allAnswered);
+              }
+              return answer;
+            },
+          )) as typeof hand;
         try {
           return await instance.setClientSuspension(suspension(client));
         } finally {
           instance["callShard"] = real;
+          instance["handSuspensions"] = hand;
         }
       },
     );
@@ -248,5 +268,63 @@ describe("client suspensions in the directory", () => {
       pending: 1,
     });
     expect(await refuses("shard-0", client)).toBe(true);
+  });
+
+  it("ask a copy what it holds just before it takes over", async () => {
+    await directory().getMap();
+    await directory().setClientSuspension(suspension(unique("dsus")));
+    const source = "shard-2";
+    const copy = `${source}-asked-${unique("c")}`;
+    const { currentLsn } = await shardStub(source).flushLog();
+    unwrap(await shardStub(copy).restoreFrom(source, { lsn: currentLsn }));
+    await runInDurableObject(directory(), (_instance, state) =>
+      state.storage.deleteAlarm(),
+    );
+    // What the promotion asks of the copy, in order. A copy can be
+    // discarded and restored as planned while a promotion runs (before
+    // any copy took over): only an ask at the takeover is sure to see it.
+    const seen = await runInDurableObject(
+      directory(),
+      async (instance: Directory) => {
+        const events: string[] = [];
+        const require = instance["requireSuspensionsAt"];
+        const shard = instance["shard"];
+        instance["requireSuspensionsAt"] = ((
+          shards: readonly string[],
+          ask?: boolean,
+        ) => {
+          if (shards.includes(copy)) {
+            events.push(ask === true ? "ask" : "noted");
+          }
+          return Reflect.apply(require, instance, [shards, ask]);
+        }) as typeof require;
+        instance["shard"] = ((name: string) => {
+          const stub = Reflect.apply(shard, instance, [name]) as ReturnType<
+            typeof shard
+          >;
+          if (name !== copy) {
+            return stub;
+          }
+          return new Proxy(stub, {
+            get(target, property) {
+              if (property === "promoteCopy") {
+                events.push("takeover");
+              }
+              return Reflect.get(target, property) as unknown;
+            },
+          });
+        }) as typeof shard;
+        try {
+          unwrap(await instance.promote(copy));
+        } finally {
+          instance["requireSuspensionsAt"] = require;
+          instance["shard"] = shard;
+        }
+        return events;
+      },
+    );
+    const takeover = seen.indexOf("takeover");
+    expect(takeover).toBeGreaterThan(0);
+    expect(seen[takeover - 1]).toBe("ask");
   });
 });

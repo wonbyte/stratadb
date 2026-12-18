@@ -952,8 +952,7 @@ and the docs site do not ship in the Worker.
     the client's, the operator's look at it), which compares the suspension with the one last handed
     over, and handed over from its alarm. A shard tells the Directory which of its rows it holds, so a
     shard whose storage was wiped (a restored copy discarded and restored again) is handed them all
-    again: by the operator's next suspend or resume, which asks every shard, and by a promotion, which
-    asks its copies once before they serve. A write without a client (from a Worker of the release
+    again: by the operator's next suspend or resume, which asks every shard, and by a promotion, which asks each copy just before it takes over (a copy can be discarded and restored as planned while its promotion runs). A write without a client (from a Worker of the release
     before, during a deploy) is not refused by the shards. Enforced:
     `src/shard/base.ts` `writeAs`, `src/shard/suspensions.ts`, `src/directory/suspensions.ts`,
     `src/budget/budget.ts` `gateSuspend`, `gateLift`, `alarm`; modelled in `specs/kill-switch.spock`

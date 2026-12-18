@@ -144,6 +144,7 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
     const asked = shards.filter(
       (shard) => countFor !== null || this.genAt(shard) < newest,
     );
+    const giveUp = this.suspensionHandGiveUp();
     const answers = await Promise.all(
       asked.map((shard) =>
         (fromAlarm
@@ -151,6 +152,7 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
           : this.withinDeadline(
               this.handSuspensions(shard, countFor, false),
               this.suspensionHandDeadlineMs(),
+              giveUp,
             )
         ).catch((error: unknown) => {
           log(
@@ -288,16 +290,23 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
   }
 
   /** `work`, or a rejection once `ms` passed (`work` goes on, unawaited). */
-  private async withinDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  private async withinDeadline<T>(
+    work: Promise<T>,
+    ms: number,
+    giveUp: Promise<void> | null = null,
+  ): Promise<T> {
     let timer: number | null = null;
+    const late = (): Error =>
+      new Error("client suspensions: no answer in time");
     try {
       return await Promise.race([
         work,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("client suspensions: no answer in time")),
-            ms,
-          );
+          if (giveUp === null) {
+            timer = setTimeout(() => reject(late()), ms);
+          } else {
+            void giveUp.then(() => reject(late()));
+          }
         }),
       ]);
     } finally {
@@ -313,6 +322,14 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
   /** The operator's wait for a shard (a method, so that a test can shorten it). */
   protected suspensionHandDeadlineMs(): number {
     return SUSPENSION_HAND_DEADLINE_MS;
+  }
+
+  /**
+   * When the operator's call stops waiting, in place of the deadline: null
+   * for the deadline (a method, so that a test can decide the moment).
+   */
+  protected suspensionHandGiveUp(): Promise<void> | null {
+    return null;
   }
 
   private newestGen(): number {

@@ -112,6 +112,12 @@ export abstract class ShardBackup extends ShardPlacement {
 
   /** Whether this instance is restoring into itself. In memory only. */
   protected restoring = false;
+  /**
+   * Set while `discardCopy` runs (it awaits the Directory, then deletes
+   * everything): a restore arriving meanwhile is refused, as one arriving
+   * during another restore is.
+   */
+  private discarding = false;
 
   /** Serializes concurrent shipLog() calls in this instance. In memory only. */
   private shipping = false;
@@ -337,7 +343,7 @@ export abstract class ShardBackup extends ShardPlacement {
     // The emptiness check alone is not enough: the restore awaits R2, so a
     // second restore arriving meanwhile would also find the shard empty and
     // both would write into it.
-    if (this.restoring || (!retry && !untouched)) {
+    if (this.restoring || this.discarding || (!retry && !untouched)) {
       return {
         ok: false,
         error: {
@@ -404,44 +410,58 @@ export abstract class ShardBackup extends ShardPlacement {
       ok: false,
       error: { code: "invalid_request", reason },
     });
-    if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
+    if (
+      readBackupState(this.sql).restoredFrom === null ||
+      this.restoring ||
+      this.discarding
+    ) {
       return refused(
         `shard ${this.shardName()} is not a finished or failed restored copy; only those can be discarded`,
       );
     }
     // The old shard's slots are fenced for the copy from the first step of
-    // a promotion: without the copy they would stay unserved.
-    const promotion = await withRetry(() =>
-      directoryStub(this.env).promotionOf(this.shardName()),
-    );
-    // Re-read: the await let other calls in.
-    if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
-      return refused(
-        `shard ${this.shardName()} is no longer a restored copy; only those can be discarded`,
+    // a promotion: without the copy they would stay unserved. A promotion
+    // planned after this answer finds the copy wiped (it refuses to take
+    // over, and the promotion is abandoned, or waits for the copy to be
+    // restored as planned); no restore can start while this runs
+    // (`discarding`), and the Directory asks a copy what it holds just
+    // before it takes over (promotions.ts).
+    this.discarding = true;
+    try {
+      const promotion = await withRetry(() =>
+        directoryStub(this.env).promotionOf(this.shardName()),
       );
+      // Re-read: the await let other calls in.
+      if (readBackupState(this.sql).restoredFrom === null || this.restoring) {
+        return refused(
+          `shard ${this.shardName()} is no longer a restored copy; only those can be discarded`,
+        );
+      }
+      if (promotion !== null) {
+        return refused(
+          `shard ${this.shardName()} is being promoted (promotion ${promotion}); it can be discarded once that is over`,
+        );
+      }
+      // deleteAll deletes the alarm too (compatibility date 2026-02-24 on;
+      // backup.test.ts checks it).
+      this.alarmAt = null;
+      const name = this.knownName();
+      await this.ctx.storage.deleteAll();
+      // deleteAll removed the schema and the kept name too: recreate the
+      // schema, empty, and keep the name if it is known (never the id).
+      runMigrations(this.ctx.storage, SHARD_MIGRATIONS);
+      if (name !== null) {
+        this.keepName(name);
+      }
+      // The clients' suspensions went with the rest: what this instance
+      // kept of them in memory too (the Directory hands them again before
+      // the copy serves, promotions.ts prepareCopies).
+      this.forgetWriters();
+      log("info", "restored copy discarded", { shard: this.shardName() });
+      return { ok: true, value: undefined };
+    } finally {
+      this.discarding = false;
     }
-    if (promotion !== null) {
-      return refused(
-        `shard ${this.shardName()} is being promoted (promotion ${promotion}); it can be discarded once that is over`,
-      );
-    }
-    // deleteAll deletes the alarm too (compatibility date 2026-02-24 on;
-    // backup.test.ts checks it).
-    this.alarmAt = null;
-    const name = this.knownName();
-    await this.ctx.storage.deleteAll();
-    // deleteAll removed the schema and the kept name too: recreate the
-    // schema, empty, and keep the name if it is known (never the id).
-    runMigrations(this.ctx.storage, SHARD_MIGRATIONS);
-    if (name !== null) {
-      this.keepName(name);
-    }
-    // The clients' suspensions went with the rest: what this instance
-    // kept of them in memory too (the Directory hands them again before
-    // the copy serves, promotions.ts prepareCopies).
-    this.forgetWriters();
-    log("info", "restored copy discarded", { shard: this.shardName() });
-    return { ok: true, value: undefined };
   }
 
   /**

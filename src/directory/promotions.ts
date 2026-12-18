@@ -702,6 +702,13 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
           return await this.abandonPromotion(promotion);
         }
         for (const copy of promotion.copies) {
+          // Asked again what it holds, just before it serves: a copy
+          // discarded and restored as planned while the promotion ran
+          // starts with no feed settings and no suspensions.
+          // semguard: -typescript/no-await-in-loop -- promotion activation: copies take over one at a time, checking the row is still current after each
+          await this.requireFeedsAt([copy.shard], true);
+          // semguard: -typescript/no-await-in-loop -- promotion activation: copies take over one at a time, checking the row is still current after each
+          await this.requireSuspensionsAt([copy.shard], true);
           // semguard: -typescript/no-await-in-loop -- promotion activation: copies take over one at a time, checking the row is still current after each
           const promoted = await withRetry(
             async (): Promise<Result<void>> =>
