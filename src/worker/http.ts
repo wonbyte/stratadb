@@ -306,7 +306,7 @@ export const ERROR_GUIDANCE = {
   },
   client_suspended: {
     retryable: false,
-    hint: "An operator suspended this client and this request did nothing (an earlier attempt with the same Idempotency-Key may have landed): stop, and ask the operator; GET /whoami says since when and until when.",
+    hint: "Suspended by an operator; this request did nothing (an earlier one with its Idempotency-Key may have). Stop, ask the operator; see /whoami.",
   },
   changeset_required: {
     retryable: false,

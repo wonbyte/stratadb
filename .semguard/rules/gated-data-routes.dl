@@ -1,15 +1,18 @@
 % Every data request of a named client passes its gate.
 %
 % An operator suspends a client in its Budget object (src/budget/gate.ts),
-% and the promise is that no write is done after the suspension returns
-% and no read is answered once the Worker has seen it (THREAT-MODEL.md,
-% I45). The Worker keeps it in src/routes/data.ts: `handleData` is the one
-% way in to the data routing (`routeData`), and sends a write through
-% `gatedWrite`, which takes an admission ticket (`admitWrite`) before it
-% routes, and a read through `refuseSuspended`. So in src/routes/, a call
-% of `routeData` outside `handleData` (or a closure written in it) is
-% found, as is a `handleData` that calls neither `gatedWrite` nor
-% `refuseSuspended`, and a `gatedWrite` that does not call `admitWrite`.
+% and the promise is that no write of an exact client is done after the
+% suspension returns, and no other request is answered once the Worker
+% has seen it (THREAT-MODEL.md, I45). The Worker keeps it in
+% src/routes/data.ts: `handleData` is the one way in to the data routing
+% (`routeData`), and sends a write through `gatedWrite`, which takes an
+% admission ticket (`admitWrite`) on the exact path and checks the cached
+% answer (`refuseSuspended`) on the other before it routes, and a read
+% through `refuseSuspended`. So in src/routes/, a call of `routeData`
+% outside `handleData` (or a closure written in it) is found, as is a
+% `handleData` that calls neither `gatedWrite` nor `refuseSuspended`, and
+% a `gatedWrite` that does not call both `admitWrite` and
+% `refuseSuspended`.
 % CONTRIBUTING.md, "Security rules".
 
 entry(F) :-
@@ -43,5 +46,11 @@ found(File, Line, "gatedWrite without admitWrite") :-
   defined_at(F, File, Line),
   startsWith(File, "src/routes/"),
   !admits(F).
+checks(F) :- ts:expr(_, F, call, "refuseSuspended", _, _).
+found(File, Line, "gatedWrite without refuseSuspended") :-
+  symbol(F, "function", "gatedWrite"),
+  defined_at(F, File, Line),
+  startsWith(File, "src/routes/"),
+  !checks(F).
 
 found(File, Line, What)

@@ -146,9 +146,14 @@ agents](api.md#guard-rails-for-agents)):
   (an hour by default, a day at most), and revoke it when the sub-agent
   is done (`DELETE /tokens/<id>`, MCP `token_revoke`). A minted token
   cannot mint.
-- **Suspension.** An operator can stop a client at once without deleting
-  it. Its requests then answer 403 `client_suspended` (not retryable):
-  nothing was done. Stop, do not retry, and tell the user; `GET /whoami`
+- **Suspension.** An operator can stop a client without deleting it
+  (instantly for a client with a write budget or `exactSuspension`,
+  within about 10 seconds otherwise). Its requests then answer 403
+  `client_suspended` (not retryable): this request did nothing (for a
+  write with an `Idempotency-Key`, an earlier attempt with the same key
+  may already have landed). Stop, do not retry, and tell the user. You
+  may still let go of what you hold: release a lease, ack or release a
+  queue item you claimed, revoke a token you minted; `GET /whoami`
   (which still works) shows `suspended: { since, until, scope }`. With
   `scope: "writes"` reads still work, so you can report what you did;
   with an `until`, it lifts by itself then
@@ -234,8 +239,16 @@ sees only its own entries, an OAuth connection only its own grant's.
 - **`outcome: "unknown"`** means the write was admitted but its answer
   was never recorded: it may or may not have been applied. Send it again
   with the **same** `Idempotency-Key`, as for any unknown outcome.
-- **Not there** means it was never admitted (no entry is made up): send
-  it, with its key.
+- **Not there** usually means it was never let through (no entry is made
+  up): send it, with its key, which is safe either way. An entry can be
+  lost when the client's object was unreachable just then (for a client
+  without a write budget or `exactSuspension`), so the same key is what
+  makes sending it again safe, not the log.
+- **Repeats fold.** Requests without an `Idempotency-Key` that repeat the
+  newest entry (same route, method, outcome and credential) are counted
+  in it (`count`, `lastAt`) instead of each getting an entry; their own
+  `x-request-id` is then not kept. Send an `Idempotency-Key` with each
+  write you need to find again.
 - Entries appear just after the response, so wait a moment before
   concluding the newest is missing. The log keeps 10,000 entries and 30
   days.
@@ -384,11 +397,15 @@ and accounts its scope names, and a read-only agent changes nothing.
 
 ## For operators
 
-- **Stop an agent at once** with `POST /admin/clients/<name>/suspend`
-  (optionally `{ "reason", "scope": "writes", "forSeconds" }`): its next
-  write is refused wherever it comes from (its token, tokens it minted,
-  OAuth connectors, MCP), reads within 10 seconds, and the call waits for
-  its writes in flight. See what it did with
+- **Stop an agent** with `POST /admin/clients/<name>/suspend`
+  (optionally `{ "reason", "scope": "writes", "forSeconds" }`): its
+  requests are refused wherever they come from (its token, tokens it
+  minted, OAuth connectors, MCP). For a client with `writesPerHour` or
+  `exactSuspension: true` in its policy that is instant, and the call
+  waits for its writes in flight (`drained`); for any other it takes
+  hold within about 10 seconds, and `effectiveBy` says when the last
+  write let through has surely ended. Give an agent that must stop at
+  once `exactSuspension: true` when you create it. See what it did with
   `GET /admin/clients/<name>/activity` (filter with `route`, `outcome`,
   `since`), undo with `POST /kv-undo`, then
   `POST /admin/clients/<name>/resume`: the

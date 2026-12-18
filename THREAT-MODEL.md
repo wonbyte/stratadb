@@ -135,16 +135,27 @@ and the docs site do not ship in the Worker.
   without a client name; access tokens for an hour, refresh tokens until their next use, which moves
   the grant) can be honoured twice under a race and take up to about two minutes to be seen revoked.
   Reason: the form is not tied to a client until the token is typed, and the legacy records expire or
-  move by themselves; exact single use and instant revocation hold for everything issued since (I47,
-  I48). Source: `src/worker/oauth.ts` header, docs/api.md "OAuth for MCP".
-- N13 A suspended client's reads (not its writes) answered for up to 10 seconds after the suspension in
-  an isolate that checked the client shortly before (each isolate keeps a client's answer that long for
-  reads); `API_TOKEN` cannot be suspended (rotate it), and its requests are not in any activity log; a
-  client's activity log outlives the client, so a client created again under the name reads the
-  earlier one's entries (route names, statuses and ids only, I46). Reason: a read check on every request
-  would put a Durable Object call on every read; the shared token is the operator's own, and its writes
-  are not ordered through one object; the log is the operator's audit trail. Source:
-  `src/worker/gate.ts` header, docs/api.md "Suspending a client", "Activity log".
+  move by themselves; exact single use, and revocation within 10 seconds, hold for everything issued
+  since (I47, I48). Source: `src/worker/oauth.ts` header, docs/api.md "OAuth for MCP".
+- N13 What a suspension does not stop at once. A suspended client's reads, and every request of a client
+  on the cached path (no write budget and no `exactSuspension`), are answered for up to 10 seconds after
+  the suspension in an isolate that checked the client shortly before (each isolate keeps a client's
+  answer that long), and a write let through just before may run for its own time limit (about 30
+  seconds; `suspend` answers `effectiveBy`, the time by which both have passed). After a resume, an
+  isolate that kept the suspended answer goes on refusing for up to 10 seconds. On the cached path,
+  when the client's object cannot be reached and the isolate holds no answer, the request goes through
+  (fail open, logged `client gate unavailable`) and its activity entry is dropped (counted, logged
+  `activity entry not recorded`), so the log can miss a write. `API_TOKEN` cannot be suspended (rotate
+  it), and its requests are not in any activity log; a client's activity log outlives the client, so a
+  client created again under the name reads the earlier one's entries (route names, statuses and ids
+  only, I46), though not its suspension, which deleting the client ends. Repeated requests without an
+  `Idempotency-Key` fold into one entry with a count, keeping the first one's request ids. Reason: an
+  exact check on every request would put a Durable Object call before every write of every client, and
+  make that object a single point that refuses the client's writes when it is unreachable; a client
+  that needs an instant, fail-closed stop opts in with `exactSuspension` (or has it with a write
+  budget, which pays that call already). The shared token is the operator's own, and its writes are
+  not ordered through one object; the log is the operator's audit trail. Source: `src/worker/gate.ts`
+  header, docs/api.md "Suspending a client", "Activity log".
 
 ## Validation
 
@@ -615,7 +626,7 @@ and the docs site do not ship in the Worker.
 - paths: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
   `decideApproval`, `listApprovals`, `transferStatus`), `src/routes/ledger.ts` (`postTransfer`,
   `getTransfer`), `src/routes/admin.ts` (`/admin/approvals`), `src/budget/budget.ts` (the Budget object),
-  `src/worker/budget.ts`, `src/routes/data.ts` (`countedWrite`), `src/worker/delegation.ts`,
+  `src/worker/budget.ts`, `src/routes/data.ts` (`gatedWrite`), `src/worker/delegation.ts`,
   `src/routes/tokens.ts`, `src/worker/auth.ts`
 - reached by: P2, P3 (an AI agent holding their token, or a token minted from it); P5 for the decisions
 - input: a transfer over a client's approval threshold; any write or transfer of a client with a budget;
@@ -658,12 +669,14 @@ and the docs site do not ship in the Worker.
     is reserved in the client's Budget object (and a minted token's own, when it has one) after the
     request is authenticated and before any shard, coordinator, cache or R2 call; over the limit, the
     request is refused (429 `budget_exceeded`, nothing done). If the Budget object cannot be reached, a
-    budgeted client's request is refused (503 `unavailable`); a client without a budget never calls it.
+    budgeted client's request is refused (503 `unavailable`); a client without a budget never reserves
+    there (it reaches its object only for its cached suspension answer and, after the response, its
+    activity entry: S13).
     A reservation is given back only when the request is known to have done nothing (a 4xx, a transfer
     refused for a definite reason); an unknown outcome stays counted. A transfer is counted once per
     transfer id and window, so retries are not counted twice. Budget windows are fixed UTC hours and days
     and the clock only decides which window a reservation falls in. Enforced: `src/worker/budget.ts`,
-    `src/routes/data.ts` (`handleData`, `countedWrite`), `src/routes/ledger.ts` `postTransfer`,
+    `src/routes/data.ts` (`handleData`, `gatedWrite`), `src/routes/ledger.ts` `postTransfer`,
     `src/budget/budget.ts`; tested by test/budget/budget.test.ts and test/routes/guard-rails.test.ts.
 - sinks: the coordinators (S4), the Budget objects, Workers KV (minted tokens' hashes)
 
@@ -760,8 +773,10 @@ and the docs site do not ship in the Worker.
     `src/budget/oauth-records.ts` `redeemCode`, `refresh`; tested by test/routes/oauth.test.ts ("exactly
     once").
   - I48 Revoking a grant (`/oauth/revoke`, `DELETE /admin/oauth/grants/...`), or deleting the client
-    (which revokes its grants in the object), is seen by the next request: an access token is checked
-    against its grant in the object on every use, with no cache. Enforced: `src/worker/oauth.ts`
+    (which revokes its grants in the object), is seen by the next request in the isolate that made it,
+    and within 10 seconds (`GRANT_CACHE_MS`) by every other: an access token is checked against its grant
+    in the object, and an isolate keeps only a positive answer, that long (never a refusal; the isolate
+    that revokes, or refuses a reused code or refresh token, clears its own). Enforced: `src/worker/oauth.ts`
     `clientOfOAuthToken`, `revokeGrants`, `src/routes/admin.ts` `deleteClientRoute`; tested by
     test/routes/oauth.test.ts.
 - sinks: the clients' Budget objects (OAuth records), Workers KV (CONFIG `oauth:`: registrations, consent
@@ -769,8 +784,9 @@ and the docs site do not ship in the Worker.
 
 ### S13 Kill switch and activity log
 
-- paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`admit`, `finish`, `suspend`,
-  `resume`, `suspension`, `activity`), `src/routes/data.ts` (`handleData`, `gatedWrite`),
+- paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`gateAdmit`, `gateFinish`,
+  `gateRecord`, `gateSuspend`, `gateResume`, `gateSuspension`, `gateActivity`), `src/routes/data.ts`
+  (`handleData`, `gatedWrite`), `src/routes/admin.ts` (change-set approval of a suspended proposer),
   `src/routes/activity.ts`, `src/routes/whoami.ts`, `src/routes/admin.ts`
   (`/admin/clients/<name>/suspend|resume|activity`), `src/routes/mcp.ts` (`my_activity`)
 - reached by: P5 (suspend, resume, read any client's log); P2, P3 and the tokens acting for them (minted
@@ -779,40 +795,52 @@ and the docs site do not ship in the Worker.
   named client; `cursor`, `limit` (and, for operators, `token`, `grant`, `route`, `outcome`, `since`) of a
   log page
 - threats considered:
-  - A runaway or compromised agent: suspension refuses its writes at once and its reads within seconds,
-    whatever credential of its client it holds (I45), without deleting it (its approvals, log and grants
-    stay for the investigation).
-  - A write racing the suspension: it is admitted before (it holds a ticket, and `suspend` waits for it)
-    or refused; never admitted after (I45).
+  - A runaway or compromised agent: suspension refuses its requests, whatever credential of its client it
+    holds, at once for the writes of an exact client and within about 10 seconds otherwise (I45, N13),
+    without deleting it (its approvals, log and grants stay for the investigation). It may still let go
+    of what it holds (release a lease, ack or release a claimed queue item, revoke a token it minted),
+    nothing new; a change set it proposed is not applied while it is suspended.
+  - A write racing the suspension: on the exact path it is admitted before (it holds a ticket, and
+    `suspend` waits for it) or refused; never admitted after (I45). On the cached path, `effectiveBy`
+    bounds it (N13).
   - The log as a leak: it holds no key, path, value or account id (I46), and a caller reads only its own
     client's entries, a minted token only its own, an OAuth caller only its grant's (I49).
   - Fabricated or lost history: entries are made only from admitted tickets, by the object; a ticket whose
     answer never comes becomes an entry with an unknown outcome, never a made-up one (I46).
   - The object as a single point: one per client, so a busy client slows only itself; if it cannot be
-    reached its client's requests are refused (fail closed), not let through.
+    reached an exact client's writes are refused (fail closed), and other requests go through on the
+    isolate's last answer, or unchecked when it has none (fail open, N13).
 - invariants:
-  - I45 No write of a suspended named client is admitted after `POST /admin/clients/<name>/suspend`
-    answers, and when it answers `drained: true` no write admitted before is still running, so none
-    lands after it (one whose outcome was unknown may still be settled by a coordinator, as for any
-    client). Every write of a named client (every request but a read; a dry run is a read) reaches its
-    client's Budget object first (`admitWrite`, one synchronous step that checks the suspension, counts
-    the write budget and takes a ticket), through `handleData`, so MCP tool calls, minted tokens, OIDC and
-    OAuth callers are covered; a read is refused while the client is suspended from everything (`scope:
-"all"`), by an answer at most 10 seconds old in its isolate (N13); a suspension with an end (`until`)
-    stops nothing once it has passed, in the object and in the isolate alike (the clock decides only
-    whether it stands); `GET /whoami` stays open and shows `suspended`, never the reason. The
-    gate fails closed: an object that cannot be reached refuses the request (503). Only the admin token
-    suspends or resumes (I2). Enforced: `src/worker/gate.ts`, `src/routes/data.ts` `handleData`,
-    `src/budget/budget.ts` `admit`, `suspend`; checked by semguard `admin-token-routes` (no data route
-    reaches `suspendClient`, `resumeClient`, `clientActivity`, `suspend` or `resume`) and
+  - I45 For a client on the exact path (a write budget, or `exactSuspension` in its policy), no write is
+    admitted after `POST /admin/clients/<name>/suspend` answers, and when it answers `drained: true` no
+    write admitted before is still running, so none lands after it (one whose outcome was unknown may
+    still be settled by a coordinator, as for any client): each of its writes reaches its client's Budget
+    object first (`admitWrite`, one synchronous step that checks the suspension, counts the write budget
+    and takes a ticket), and an object that cannot be reached refuses the write (503). For every other
+    named client, each write and read is refused while suspended by an answer at most 10 seconds old in
+    its isolate (N13), and `suspend` answers `effectiveBy`, `drained: false`. Both through `handleData`
+    (`gatedWrite`), so MCP tool calls, minted tokens, OIDC and OAuth callers are covered; reads take the
+    cached answer on both paths, and only while the client is suspended from everything (`scope:
+"all"`). The one exception is letting go: releasing a lease, acking or releasing a claimed queue item,
+    revoking a minted token (`isCleanup`). A change set its client proposed is refused approval while it
+    is suspended. A suspension with an end (`until`) stops nothing once it has passed, in the object and
+    in the isolate alike (the clock decides only whether it stands); deleting the client ends it; only an
+    existing client can be suspended; `GET /whoami` stays open and shows `suspended`, never the reason.
+    Only the admin token suspends or resumes (I2). Enforced: `src/worker/gate.ts`, `src/routes/data.ts`
+    `handleData`, `src/budget/budget.ts` `gateAdmit`, `gateSuspend`; checked by semguard
+    `admin-token-routes` (no data route reaches `suspendClient`, `resumeClient`, `clientActivity`,
+    `gateSuspend` or `gateResume`) and
     `gated-data-routes` (`handleData` routes nothing before its gate), and by test/budget/gate.test.ts and
     test/routes/kill-switch.test.ts (a racing write is before the suspension and recorded, or refused;
     none lands after).
   - I46 An activity entry holds only `ActivityFacts` and its outcome: a fixed route name (`routeNameOf`),
     method, status, error code, the request id, the caller's well-formed `x-request-id`, a `logRef` of a
     valid `Idempotency-Key`, the credential kind, a minted token's or grant's id and a key count; the
-    object keeps only those fields of what it is handed (`factsOnly`). It is made only by the object from
-    a ticket it admitted, once (`finish`), or as an unknown outcome when the ticket lapses; at most 10,000
+    object keeps only those fields of what it is handed (`factsOnly`). It is made only by the object: from
+    a ticket it admitted, once (`gateFinish`), or as an unknown outcome when the ticket lapses (exact
+    path), or from the one record sent after a response (`gateRecord`, cached path; lost, never repeated,
+    if it does not arrive); a repeat of the newest entry without an `Idempotency-Key` adds to its count
+    instead of a new entry; at most 10,000
     entries and 30 days are kept; it is ordered by its own sequence, never by the clock. Enforced:
     `src/worker/gate.ts` `factsOf`, `src/budget/gate.ts`; tested by test/budget/gate.test.ts and
     test/routes/kill-switch.test.ts.

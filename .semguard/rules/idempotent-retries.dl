@@ -50,13 +50,17 @@ idempotent(propose). idempotent(transferStatus). idempotent(listApprovals).
 idempotent(proposeChangeset). idempotent(changesetStatus).
 idempotent(changesetForReview). idempotent(listChangesets).
 idempotent(reserve). idempotent(usage).
-% A client's gate and OAuth records (src/budget/budget.ts): reads; a
-% ticket's `finish`, which ends it once and then finds it gone; `resume`
-% and revoking grants, which find nothing more to do when repeated; and
-% `activity`, which ends lapsed tickets once. Never `admit` (it counts),
-% `suspend` (it waits; the operator repeats it), or the OAuth steps that
-% redeem, rotate or store (each makes a record once).
-idempotent(finish). idempotent(suspension). idempotent(resume). idempotent(activity).
+% A client's gate and OAuth records (src/budget/budget.ts), named `gate*`
+% and `oauth*` so that these names mean the Budget object's RPCs and
+% nothing else: reads; a ticket's `gateFinish`, which ends it once and
+% then finds it gone; `gateResume` and revoking grants, which find
+% nothing more to do when repeated; `gateActivity`, which ends lapsed
+% tickets once; `oauthAccess`, which notes a last use. Never `gateAdmit`
+% (it counts), `gateRecord` (it adds an entry), `gateSuspend` (it waits;
+% the operator repeats it), or the OAuth steps that redeem, rotate or
+% store (each makes a record once).
+idempotent(gateFinish). idempotent(gateSuspension). idempotent(gateResume).
+idempotent(gateActivity).
 idempotent(oauthAccess). idempotent(oauthGrants). idempotent(oauthRevokeGrants).
 idempotent(prepareTransfer). idempotent(commitTransfer). idempotent(abortTransfer).
 idempotent(prepareKvPart). idempotent(commitKvPart). idempotent(abortKvPart).

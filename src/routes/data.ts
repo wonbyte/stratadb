@@ -22,8 +22,10 @@ import {
 } from "../worker/budget";
 import {
   admitWrite,
+  factsOf,
   finishWrite,
   gated,
+  onExactPath,
   outcomeOfError,
   outcomeOfResponse,
   refuseSuspended,
@@ -150,22 +152,35 @@ function writes(ctx: RequestContext): boolean {
 }
 
 /**
- * A write of a named client, through its client's gate (worker/gate.ts):
- * admitted first, which refuses it when the client is suspended (403
- * `client_suspended`) or over its write budget (429 `budget_exceeded`),
- * and fails closed (503 `unavailable`); then a minted token's own write
- * budget, if any; then routed. A write refused (any 4xx) did nothing and
- * its budget is given back; one that succeeded, or whose outcome is
- * unknown (5xx), stays counted. Its ticket is ended with the outcome after
- * the response (`waitUntil`): the client's activity entry. Through
- * `handleData`, so an MCP tool call is admitted and recorded too.
+ * A write of a named client, through its client's gate (worker/gate.ts).
+ * On the exact path (a client with a write budget, or
+ * `exactSuspension`), admitted first by its client's object, which
+ * refuses it when the client is suspended (403 `client_suspended`) or over
+ * its write budget (429 `budget_exceeded`), and fails closed (503
+ * `unavailable`). On the cached path, refused when this isolate's answer
+ * (at most `SUSPENSION_CACHE_MS` old) says the client is suspended, and let
+ * through when the object cannot be reached; no other call. Then a minted
+ * token's own write budget, if any; then routed. A write refused (any 4xx)
+ * did nothing and its budget is given back; one that succeeded, or whose
+ * outcome is unknown (5xx), stays counted. Its activity entry is recorded
+ * after the response (`waitUntil`). Through `handleData`, so an MCP tool
+ * call is gated and recorded too.
  */
 async function gatedWrite(
   ctx: RequestContext,
   route: () => Promise<Response> | Response,
 ): Promise<Response> {
-  const admitted = await admitWrite(ctx);
-  let held: HeldBudget[] = admitted.held;
+  const facts = factsOf(ctx);
+  const at = Date.now();
+  let ticket: number | null = null;
+  let held: HeldBudget[] = [];
+  if (onExactPath(ctx)) {
+    const admitted = await admitWrite(ctx);
+    ticket = admitted.ticket;
+    held = admitted.held;
+  } else {
+    await refuseSuspended(ctx, "write");
+  }
   let response: Response;
   try {
     held = [...held, ...(await reserveTokenBudget(ctx, "write", 1))];
@@ -175,24 +190,28 @@ async function gatedWrite(
     if (outcome.status >= 400 && outcome.status < 500) {
       await releaseBudget(ctx, held);
     }
-    ctx.waitUntil(finishWrite(ctx, admitted.ticket, Promise.resolve(outcome)));
+    ctx.waitUntil(
+      finishWrite(ctx, ticket, facts, at, Promise.resolve(outcome)),
+    );
     throw error;
   }
   if (response.status >= 400 && response.status < 500) {
     await releaseBudget(ctx, held);
   }
-  ctx.waitUntil(finishWrite(ctx, admitted.ticket, outcomeOfResponse(response)));
+  ctx.waitUntil(
+    finishWrite(ctx, ticket, facts, at, outcomeOfResponse(response)),
+  );
   return response;
 }
 
 /**
  * Routes an authenticated data request: the key-value, batch, ledger,
- * transaction, lease, queue, token and activity routes. Never /admin,
- * never /mcp. Every request of a named client passes its client's gate
- * first (worker/gate.ts): a write (every request that is not a read:
- * leases, queues and /kv-undo included) is admitted by its client's
- * object (`gatedWrite`); a read, and a dry run, which writes nothing, is
- * refused while the client is suspended, by an answer at most
+ * transaction, lease, queue, token, change set, schema and activity
+ * routes. Never /admin, never /mcp. Every request of a named client passes
+ * its client's gate first (worker/gate.ts): a write (every request that
+ * is not a read: leases, queues, change sets and /kv-undo included) through
+ * `gatedWrite`; a read, and a dry run, which writes nothing, is refused
+ * while the client is suspended from everything, by an answer at most
  * `SUSPENSION_CACHE_MS` old. `GET /whoami` is let through: it is how a
  * suspended agent learns that it is (I45).
  */
@@ -200,7 +219,7 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
   if (!gated(ctx)) {
     return routeData(ctx);
   }
-  // Only a dry run of a route that has one skips admission (dryRunOf
+  // Only a dry run of a route that has one skips the write gate (dryRunOf
   // refuses the header anywhere else), so no write runs ungated.
   if (
     writes(ctx) &&
@@ -211,7 +230,7 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
   if (ctx.url.pathname === WHOAMI_PATH) {
     return routeData(ctx);
   }
-  return refuseSuspended(ctx).then(() => routeData(ctx));
+  return refuseSuspended(ctx, "read").then(() => routeData(ctx));
 }
 
 function routeData(ctx: RequestContext): Promise<Response> | Response {

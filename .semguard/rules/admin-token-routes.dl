@@ -124,10 +124,10 @@ operator_function(T) :-
   matchesRegex(T, "^src/(routes/admin|routes/backup|operator/cluster-restore|operator/restore-keys|operator/audit|shard/promotion)\.ts#").
 operator_function(T) :-
   ref(_, T, _, _, _),
-  matchesRegex(T, "^src/(worker/clients\.ts#(createClient|deleteClient|listClients)|core/config\.ts#(saveConfig|validateConfig)|worker/oidc\.ts#(saveOidcSettings|deleteOidcSettings|validateOidcSettings)|worker/oauth\.ts#(listGrants|revokeGrants)|worker/gate\.ts#(suspendClient|resumeClient|clientActivity|validateTerms|validateReason|activityFilter)|worker/schemas\.ts#(saveSchema|deleteSchema))$").
+  matchesRegex(T, "^src/(worker/clients\.ts#(createClient|deleteClient|listClients)|core/config\.ts#(saveConfig|validateConfig)|worker/oidc\.ts#(saveOidcSettings|deleteOidcSettings|validateOidcSettings)|worker/oauth\.ts#(listGrants|revokeGrants)|worker/gate\.ts#(suspendClient|resumeClient|clearSuspension|suspensionOfProposer|recordApplied|clientActivity|validateTerms|validateReason|activityFilter)|worker/schemas\.ts#(saveSchema|deleteSchema))$").
 operator_method(M) :-
   ts:expr(_, _, call, M, _, _),
-  matchesRegex(M, "^(suspend|resume|oauthGrants|oauthRevokeGrants|decideApproval|listApprovals|decideChangeset|listChangesets|changesetForReview|rebalance|abortMoves|assignSlots|stepMoves|promote|promoteCluster|promoteCopy|fenceForPromotion|purgeAfterPromotion|sweepOrphans|trashOrphans|restoreFrom|advanceRestore|discardCopy|takeSnapshot|flushLog|trimRestoredCopy|settleRestoredHolds|settleRestoredKvParts|beginSlotExport|beginSlotImport|beginSlotTracking|importSlotPage|activateSlot|releaseSlot|abortSlotExport|abortSlotImport)$").
+  matchesRegex(M, "^(gateSuspend|gateResume|oauthGrants|oauthRevokeGrants|decideApproval|listApprovals|decideChangeset|listChangesets|changesetForReview|rebalance|abortMoves|assignSlots|stepMoves|promote|promoteCluster|promoteCopy|fenceForPromotion|purgeAfterPromotion|sweepOrphans|trashOrphans|restoreFrom|advanceRestore|discardCopy|takeSnapshot|flushLog|trimRestoredCopy|settleRestoredHolds|settleRestoredKvParts|beginSlotExport|beginSlotImport|beginSlotTracking|importSlotPage|activateSlot|releaseSlot|abortSlotExport|abortSlotImport)$").
 
 found(File, Line, Target) :-
   ref(_, Target, Kind, File, Line),

@@ -479,22 +479,29 @@ state it needs already lives:
   authentication and before routing, and gives a reservation back only
   when the request did nothing.
 - **The same object is the client's gate** (`src/budget/gate.ts`,
-  `src/worker/gate.ts`): every write of a named client is admitted there
-  before it is routed, in one synchronous step that checks a suspension,
-  counts the write budget and takes a ticket, so an operator's
-  `suspend` is seen by the next write with no cache in between, and
-  waits for the tickets of writes admitted before it. When the write has
-  its answer the ticket becomes one entry of the client's **activity
-  log** (route name, status, ids; never keys), written through
-  `waitUntil`; a ticket never finished lapses after a minute into an
-  entry with an unknown outcome. Reads check the suspension at most every
-  10 seconds per client and isolate. The gate fails closed: if the
-  object cannot be reached, the request is refused. `API_TOKEN` passes no
+  `src/worker/gate.ts`), on one of two paths. On the **exact path** (a
+  client with a write budget, or `exactSuspension` in its policy) every
+  write is admitted there before it is routed, in one synchronous step
+  that checks a suspension, counts the write budget and takes a ticket,
+  so an operator's `suspend` is seen by the next write with no cache in
+  between, and waits for the tickets of writes admitted before it; when
+  the write has its answer the ticket becomes an entry of the client's
+  **activity log** (route name, status, ids; never keys), through
+  `waitUntil`, and a ticket never finished lapses after a minute into an
+  entry with an unknown outcome. This path fails closed. On the **cached
+  path** (every other named client) a write costs no call before it is
+  routed: each isolate keeps the client's suspension answer for 10
+  seconds, for writes and reads alike, and the entry is sent once after
+  the response; if the object cannot be reached the request goes
+  through (fail open) and the entry is dropped and counted. Reads take
+  the cached answer on both paths. Repeats of the newest entry (no
+  `Idempotency-Key`) fold into it with a count. `API_TOKEN` passes no
   gate.
 - **OAuth codes, grants and token digests live in the authorizing
   client's object too** (`src/budget/oauth-records.ts`), so a code is
   redeemed and a refresh token rotated exactly once, and a revocation is
-  seen by the next request; the codes and tokens carry the client's name
+  seen within 10 seconds (each isolate keeps a token's positive answer
+  that long); the codes and tokens carry the client's name
   so the Worker finds the object without a lookup.
 - **Minted tokens are records in Workers KV**, beside the client records:
   a SHA-256 hash, the scope and budget, the expiry and the parent's

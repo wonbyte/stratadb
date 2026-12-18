@@ -43,6 +43,7 @@ import {
   GATE_STATEMENTS,
   lapseTickets,
   readActivity,
+  recordEntry,
   setSuspended,
   suspensionOf,
   takeTicket,
@@ -54,7 +55,7 @@ import {
   type ActivityFilter,
   type Suspension,
   type SuspensionTerms,
-  type SuspendOutcome,
+  type DrainOutcome,
 } from "./gate";
 import {
   insertGrant,
@@ -259,26 +260,51 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     };
   }
 
-  // The gate and the activity log (gate.ts).
+  /**
+   * Whether this object holds anything: false for one never written to,
+   * which a read of it must not create (a client that never wrote, never
+   * had a budget or an OAuth grant, has no storage). Migrates one that
+   * does. Reading `sqlite_master` writes nothing.
+   */
+  private ready(): boolean {
+    const stored =
+      this.sql
+        .exec(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+        )
+        .toArray().length > 0;
+    if (stored) {
+      runMigrations(this.ctx.storage, MIGRATIONS);
+    }
+    return stored;
+  }
+
+  // The gate and the activity log (gate.ts). The methods are named
+  // `gate*` so that semguard's lists of RPCs (idempotent-retries,
+  // admin-token-routes) name these and nothing else.
 
   /**
    * Admits one write of the client, or refuses it: in one synchronous
    * step, so a suspension is seen by every write admitted after it. A
-   * suspended client's write is refused; one over its write budget
-   * (`writeLimit`, the client's `writesPerHour`) too; otherwise one write
-   * is counted against the budget, if any, and a ticket taken, which the
-   * Worker gives back with `finish`. Not idempotent: sent once.
+   * suspended client's write is refused, unless it only lets go of what
+   * the client holds (`cleanup`: a lease release, a queue ack or release,
+   * a minted token's revocation); one over its write budget (`writeLimit`,
+   * the client's `writesPerHour`) too; otherwise one write is counted
+   * against the budget, if any, and a ticket taken, which the Worker gives
+   * back with `gateFinish`. Not idempotent: sent once.
    */
-  admit(request: {
+  gateAdmit(request: {
     readonly facts: ActivityFacts;
     readonly writeLimit: number | null;
+    readonly cleanup?: boolean;
     readonly now?: number;
   }): Admission {
     runMigrations(this.ctx.storage, MIGRATIONS);
     const now = request.now ?? Date.now();
     return this.ctx.storage.transactionSync((): Admission => {
       lapseTickets(this.sql, now);
-      const suspended = suspensionOf(this.sql, now);
+      const suspended =
+        request.cleanup === true ? null : suspensionOf(this.sql, now);
       if (suspended !== null) {
         return {
           admitted: false,
@@ -312,7 +338,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
    * Ends a ticket with how its write ended: one entry of the activity
    * log. Idempotent: a ticket ended before (or lapsed) is left as it is.
    */
-  finish(
+  gateFinish(
     ticket: number,
     outcome: { readonly status: number; readonly error: string | null },
     now?: number,
@@ -325,6 +351,26 @@ export class Budget extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * Records a write that took no ticket (a client off the exact path),
+   * after its answer. Not idempotent: sent once; lost if it fails.
+   */
+  gateRecord(entry: {
+    readonly facts: ActivityFacts;
+    readonly at: number;
+    readonly outcome: {
+      readonly status: number;
+      readonly error: string | null;
+    };
+    readonly now?: number;
+  }): void {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    const now = entry.now ?? Date.now();
+    this.ctx.storage.transactionSync(() =>
+      recordEntry(this.sql, entry.facts, entry.at, entry.outcome, now),
+    );
+  }
+
+  /**
    * Suspends the client: no write of it is admitted from now on (and,
    * with `scope: "all"`, the Worker answers none of its reads), until an
    * operator resumes it or `until` passes. Then waits, up to `drainMs`,
@@ -332,10 +378,10 @@ export class Budget extends DurableObject<Cloudflare.Env> {
    * have. Idempotent: suspending again keeps the first time, takes the
    * new end and scope (and reason, when one is given), and waits again.
    */
-  async suspend(
+  async gateSuspend(
     terms: SuspensionTerms,
     drainMs: number = DRAIN_WAIT_MS,
-  ): Promise<SuspendOutcome> {
+  ): Promise<DrainOutcome> {
     runMigrations(this.ctx.storage, MIGRATIONS);
     const { since, until, scope } = this.ctx.storage.transactionSync(() =>
       setSuspended(this.sql, terms, Date.now()),
@@ -355,26 +401,34 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     }
   }
 
-  /** Lifts the suspension. Idempotent. @returns whether one stood. */
-  resume(): boolean {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+  /**
+   * Lifts the suspension. Idempotent. Creates nothing in an object that
+   * holds nothing. @returns whether one stood.
+   */
+  gateResume(): boolean {
+    if (!this.ready()) {
+      return false;
+    }
     return this.ctx.storage.transactionSync(() =>
       clearSuspended(this.sql, Date.now()),
     );
   }
 
-  /** The client's suspension, if one stands now, or null. Read-only. */
-  suspension(now?: number): Suspension | null {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+  /** The client's suspension, if one stands now, or null. Writes nothing. */
+  gateSuspension(now?: number): Suspension | null {
+    if (!this.ready()) {
+      return null;
+    }
     return suspensionOf(this.sql, now ?? Date.now());
   }
 
   /**
-   * A page of the activity log, newest first; only one minted token's or
-   * one grant's entries when named. Ends lapsed tickets first (as
-   * unknown outcomes), which a repeat finds done: idempotent.
+   * A page of the activity log, newest first, as `readActivity` filters
+   * it. Ends lapsed tickets first (as unknown outcomes), which a repeat
+   * finds done: idempotent. Creates nothing in an object that holds
+   * nothing.
    */
-  activity(query: {
+  gateActivity(query: {
     readonly cursor: number | null;
     readonly limit: number;
     readonly tokenId: string | null;
@@ -384,7 +438,9 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     readonly since?: number | null;
     readonly now?: number;
   }): ActivityPage {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    if (!this.ready()) {
+      return { entries: [], cursor: null };
+    }
     const now = query.now ?? Date.now();
     this.ctx.storage.transactionSync(() => {
       lapseTickets(this.sql, now);
@@ -455,9 +511,15 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     });
   }
 
-  /** The grant of a live access token, or null. Read-only. */
+  /**
+   * The grant of a live access token, or null. Writes only the grant's
+   * last use, at most once a minute (`lastUsedAt`); nothing in an object
+   * that holds nothing.
+   */
   oauthAccess(hash: string): string | null {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    if (!this.ready()) {
+      return null;
+    }
     return this.ctx.storage.transactionSync(() =>
       grantOfAccess(this.sql, hash, Date.now()),
     );
@@ -471,15 +533,19 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     );
   }
 
-  /** The client's live grants, as stored. Read-only. */
+  /** The client's live grants, as stored. Writes nothing. */
   oauthGrants(): StoredGrant[] {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    if (!this.ready()) {
+      return [];
+    }
     return liveGrants(this.sql, Date.now());
   }
 
   /** Revokes one grant, or every grant (`grantId` null). @returns how many. */
   oauthRevokeGrants(grantId: string | null): number {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    if (!this.ready()) {
+      return 0;
+    }
     return this.ctx.storage.transactionSync(() =>
       revokeStoredGrants(this.sql, grantId),
     );

@@ -4107,7 +4107,13 @@
       "Policy": {
         "type": "object",
         "description": "The operator's guard rails on a client (docs/api.md, \"Guard rails for agents\").",
-        "required": ["approval", "budget", "delegation", "requireChangesets"],
+        "required": [
+          "approval",
+          "budget",
+          "delegation",
+          "requireChangesets",
+          "exactSuspension"
+        ],
         "properties": {
           "approval": {
             "type": ["object", "null"],
@@ -4150,6 +4156,10 @@
                 }
               }
             }
+          },
+          "exactSuspension": {
+            "type": "boolean",
+            "description": "Whether a suspension stops this client's writes the moment the operator's call answers (each write is admitted by its Budget object, and fails closed when that object is unreachable). Clients with a write budget always are; others are stopped within about 10 seconds."
           }
         }
       },
@@ -4352,6 +4362,15 @@
           "keys": {
             "type": ["integer", "null"],
             "description": "How many keys it named, where its route says (1 for `/kv/<key>`); null otherwise."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many requests the entry stands for: repeats of the newest entry (same route, method, outcome and credential, without an `Idempotency-Key`) are folded into it."
+          },
+          "lastAt": {
+            "type": "integer",
+            "description": "When the last request the entry stands for was admitted (`at` is the first's)."
           }
         }
       },

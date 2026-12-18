@@ -6,7 +6,11 @@
  * included, is in test/coordinator/approvals.test.ts; the Budget object's
  * windows in test/budget/budget.test.ts.
  */
-import { createExecutionContext, runInDurableObject } from "cloudflare:test";
+import {
+  createExecutionContext,
+  runInDurableObject,
+  waitOnExecutionContext,
+} from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
 import worker from "../../src/index";
@@ -14,6 +18,7 @@ import { budgetFor, type Budget } from "../../src/budget/budget";
 import type { Account } from "../../src/ledger/ledger";
 import { clearChildCache } from "../../src/worker/delegation";
 import { clearClientCache } from "../../src/worker/clients";
+import { clearSuspensionCache } from "../../src/worker/gate";
 import { auditAll } from "../support/cluster";
 import {
   call,
@@ -30,6 +35,7 @@ type WorkerRequest = Parameters<typeof worker.fetch>[0];
 afterEach(() => {
   clearChildCache();
   clearClientCache();
+  clearSuspensionCache();
 });
 
 interface Client {
@@ -550,22 +556,45 @@ describe("budgets", () => {
     expect(refused.result.structuredContent.error).toBe("budget_exceeded");
   });
 
-  it("fails closed for every named client when its object is unreachable, and never calls one for API_TOKEN", async () => {
+  it("fails closed for a budgeted client, never reserves for one without a budget, and never calls one for API_TOKEN", async () => {
     const budgeted = await createClient({ budget: { writesPerHour: 100 } });
     const free = await createClient();
-    let calls = 0;
+    // Each Budget object call, by method name. A budgeted client's object
+    // is unreachable; the other's answers only the cached path's two calls.
+    const calls: string[] = [];
+    let reachable = false;
+    const stub = new Proxy(
+      {},
+      {
+        get: (_target, method) =>
+          typeof method !== "string" || method === "then"
+            ? undefined
+            : (..._args: unknown[]) => {
+                calls.push(method);
+                if (!reachable) {
+                  return Promise.reject(new Error("budget object unreachable"));
+                }
+                if (method === "gateSuspension") {
+                  return Promise.resolve(null);
+                }
+                if (method === "gateRecord") {
+                  return Promise.resolve(undefined);
+                }
+                return Promise.reject(new Error(`unexpected ${method}`));
+              },
+      },
+    );
     const BUDGET = {
-      getByName: () => {
-        calls += 1;
-        throw new Error("budget object unreachable");
-      },
+      getByName: () => stub,
       idFromName: () => {
-        calls += 1;
-        throw new Error("budget object unreachable");
+        throw new Error("budget object addressed by id");
       },
+      get: () => stub,
       jurisdiction: () => BUDGET,
     };
-    const send = (token: string): Promise<Response> => {
+    const send = async (
+      token: string,
+    ): Promise<{ response: Response; ctx: ExecutionContext }> => {
       const request: WorkerRequest = new Request(
         `https://stratadb.test/kv/${unique("closed")}`,
         {
@@ -574,30 +603,54 @@ describe("budgets", () => {
           body: "v",
         },
       );
-      return worker.fetch(
-        request,
-        envWith({ BUDGET }),
-        createExecutionContext(),
-      );
+      const ctx = createExecutionContext();
+      return {
+        response: await worker.fetch(request, envWith({ BUDGET }), ctx),
+        ctx,
+      };
     };
+    clearSuspensionCache();
     const refused = await send(budgeted.token);
-    expect(refused.status).toBe(503);
-    expect((await refused.json<ErrorBody>()).error).toBe("unavailable");
-    expect(calls).toBeGreaterThan(0);
+    expect(refused.response.status).toBe(503);
+    expect((await refused.response.json<ErrorBody>()).error).toBe(
+      "unavailable",
+    );
+    expect(calls).toEqual(["gateAdmit"]);
 
-    // A client without a budget passes its gate there too (worker/gate.ts).
-    calls = 0;
-    const gated = await send(free.token);
-    expect(gated.status).toBe(503);
-    expect((await gated.json<ErrorBody>()).error).toBe("unavailable");
-    expect(calls).toBeGreaterThan(0);
+    // A client without a budget reserves nothing: its write asks only for
+    // the suspension answer (cached per isolate), and hands its entry to
+    // waitUntil, which nothing in the response waits for.
+    calls.length = 0;
+    reachable = true;
+    const first = await send(free.token);
+    expect(first.response.status).toBe(201);
+    await first.response.body?.cancel();
+    await waitOnExecutionContext(first.ctx);
+    expect(calls).toEqual(["gateSuspension", "gateRecord"]);
+    // With the answer cached, only the entry.
+    calls.length = 0;
+    const second = await send(free.token);
+    expect(second.response.status).toBe(201);
+    await second.response.body?.cancel();
+    await waitOnExecutionContext(second.ctx);
+    expect(calls).toEqual(["gateRecord"]);
+    // And when its object is unreachable it fails open, entry dropped.
+    clearSuspensionCache();
+    calls.length = 0;
+    reachable = false;
+    const open = await send(free.token);
+    expect(open.response.status).toBe(201);
+    await open.response.body?.cancel();
+    await waitOnExecutionContext(open.ctx);
+    expect(calls).toEqual(["gateSuspension", "gateRecord"]);
 
     // The shared API_TOKEN has no gate, and never calls one.
-    calls = 0;
+    calls.length = 0;
     const allowed = await send(env.API_TOKEN);
-    expect(allowed.status).toBe(201);
-    await allowed.body?.cancel();
-    expect(calls).toBe(0);
+    expect(allowed.response.status).toBe(201);
+    await allowed.response.body?.cancel();
+    await waitOnExecutionContext(allowed.ctx);
+    expect(calls).toEqual([]);
   });
 
   it("keeps a window's count in the Budget object of the client", async () => {

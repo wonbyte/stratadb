@@ -24,12 +24,12 @@
  *   DELETE /admin/clients/<name>  revoke one, its child tokens and its
  *                            OAuth grants
  *   POST /admin/clients/<name>/suspend  { "reason"?, "scope"?, "until"? |
- *                            "forSeconds"? }: refuse its every write from
- *                            now on, and (scope "all") its reads within
- *                            seconds (worker/gate.ts), until resumed or
- *                            until the end given; waits for its writes in
- *                            flight -> { since, until, scope, drained,
- *                            inFlight }
+ *                            "forSeconds"? }: refuse its writes (at once on
+ *                            the exact path, within 10 s otherwise) and,
+ *                            scope "all", its reads within 10 s
+ *                            (worker/gate.ts), until resumed or until the
+ *                            end given -> { since, until, scope, exact,
+ *                            drained, inFlight, effectiveBy }
  *   POST /admin/clients/<name>/resume   lift it
  *   GET  /admin/clients/<name>/activity[?cursor&limit&token&grant&route
  *                            &outcome&since]
@@ -51,7 +51,7 @@
  *   PUT  /admin/oidc         replace them: issuer, audience, pinned keys,
  *                            subject bindings
  *   DELETE /admin/oidc       turn OIDC tokens off
- *   GET  /admin/oauth/grants[?client=]   OAuth grants for the MCP server
+ *   GET  /admin/oauth/grants[?client=&cursor=] OAuth grants for the MCP server
  *                            (worker/oauth.ts): who authorized which
  *                            application; never a token
  *   DELETE /admin/oauth/grants/<client>[/<grant>]  revoke one grant, or
@@ -98,9 +98,13 @@ import { listGrants, revokeGrants } from "../worker/oauth";
 import {
   activityFilter,
   activityQuery,
+  clearSuspension,
   clientActivity,
+  factsOf,
+  recordApplied,
   resumeClient,
   suspendClient,
+  suspensionOfProposer,
   validateTerms,
 } from "../worker/gate";
 import type { OrphanSweepStatus } from "../directory/orphan-sweep";
@@ -327,15 +331,20 @@ async function deleteClientRoute(
   // Its child tokens stop working with it anyway (their parent's record
   // is gone); their records are deleted too, so none lingers in KV.
   const childTokens: number = await revokeChildren(ctx.env, name);
-  // Its OAuth grants, at once: their tokens are refused by the next
-  // request (I48), not once the client record's deletion has propagated.
+  // Its OAuth grants, now: their tokens are refused by this isolate's
+  // next request and by every other within GRANT_CACHE_MS (I48), not
+  // once the client record's deletion has propagated.
   const grants: number = await revokeGrants(ctx.env, name, null);
+  // And its suspension: a client created again under the name starts
+  // free (its activity log is kept, as the operator's record).
+  const wasSuspended: boolean = await clearSuspension(ctx.env, name);
   const client: string = name;
   log("info", "api client revoked", {
     requestId: ctx.requestId,
     client,
     childTokens,
     grants,
+    wasSuspended,
   });
   return new Response(null, { status: 204 });
 }
@@ -345,10 +354,12 @@ const MAX_SUSPEND_BODY_BYTES = 4_096;
 
 /**
  * POST /admin/clients/<name>/suspend: the kill switch (worker/gate.ts).
- * No write of the client is admitted once it answers; `drained` says
- * whether its writes admitted before have all ended (when false, send it
- * again: it waits again). The reason is stored for operators and never
- * logged: it may name anything.
+ * For a client on the exact path, no write is admitted once it answers,
+ * and `drained` says whether its writes admitted before have all ended
+ * (when false, send it again: it waits again); for any other, its writes
+ * and reads stop within 10 seconds, and `effectiveBy` says by when those
+ * running will have ended. 404 for a name with no client. The reason is
+ * stored for operators and never logged: it may name anything.
  */
 async function suspendRoute(
   ctx: RequestContext,
@@ -360,6 +371,7 @@ async function suspendRoute(
   const terms = validateTerms(raw);
   const outcome = await suspendClient(ctx.env, client, terms);
   const drained: boolean = outcome.drained;
+  const exact: boolean = outcome.exact;
   const inFlight: number = outcome.inFlight;
   const withReason: boolean = terms.reason !== null;
   const writesOnly: boolean = terms.scope === "writes";
@@ -367,6 +379,7 @@ async function suspendRoute(
   log("info", "api client suspended", {
     requestId: ctx.requestId,
     client,
+    exact,
     drained,
     inFlight,
     withReason,
@@ -418,12 +431,17 @@ async function activityRoute(
 /** GET /admin/oauth/grants: every OAuth grant, or one client's. */
 async function getOAuthGrants(ctx: RequestContext): Promise<Response> {
   const client = ctx.url.searchParams.get("client");
+  const cursor = ctx.url.searchParams.get("cursor");
   if (client !== null && !CLIENT_NAME_PATTERN.test(client)) {
     throw new DomainError("invalid_request", "client must be a client name");
   }
-  return jsonResponse(200, {
-    grants: await listGrants(ctx.env, client),
-  });
+  if (cursor !== null && !/^[A-Za-z0-9+/=_.-]{1,1024}$/.test(cursor)) {
+    throw new DomainError(
+      "invalid_request",
+      "cursor must be one an earlier page gave",
+    );
+  }
+  return jsonResponse(200, await listGrants(ctx.env, client, cursor));
 }
 
 /** Revokes one OAuth grant, or every grant of a client (`grant` null). */
@@ -544,6 +562,8 @@ async function decideChangesetRoute(
 ): Promise<Response> {
   const note = noteOf(await readJsonObject(ctx.request));
   const coordinator = changesetCoordinator(ctx, id);
+  let proposer: string | null = null;
+  let keys = 0;
   if (decision === "approve") {
     if ((await loadConfig(ctx.env)).readOnly) {
       throw new DomainError(
@@ -558,6 +578,16 @@ async function decideChangesetRoute(
     if (review === null) {
       throw new DomainError("not_found", "no such change set");
     }
+    // A suspended agent's staged writes are not applied by accident: the
+    // operator resumes it first, or rejects the change set (I45).
+    if ((await suspensionOfProposer(ctx.env, review.client)) !== null) {
+      throw new DomainError(
+        "client_suspended",
+        "the client that proposed this change set is suspended: resume it first to apply its writes, or reject the change set",
+      );
+    }
+    proposer = review.client;
+    keys = review.writes.length;
     const schemas = await loadSchemas(ctx.env);
     throwViolations(
       review.writes
@@ -578,6 +608,16 @@ async function decideChangesetRoute(
   );
   const decided: boolean = result.decided;
   const outcome: string = result.changeset.state;
+  if (proposer !== null && decided && outcome === "applied") {
+    // The writes are the proposer's (`by`): its activity log says so, as
+    // an operator's (`auth: "admin"`) applying of its change set.
+    ctx.waitUntil(
+      recordApplied(ctx.env, proposer, factsOf(ctx, keys), {
+        status: 200,
+        error: null,
+      }),
+    );
+  }
   log("info", "change set decided", {
     requestId: ctx.requestId,
     changesetRef: logRef(id),

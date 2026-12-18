@@ -7,8 +7,11 @@ import { routeNameOf } from "../../src/core/observability";
 import { isOAuthPath } from "../../src/routes/oauth";
 import { sha256Hex } from "../../src/core/digest";
 import { FULL_SCOPE } from "../../src/worker/clients";
+import { budgetFor, budgetName } from "../../src/budget/budget";
 import {
+  GRANT_CACHE_MS,
   type Grant,
+  clearGrantCache,
   pkceChallenge,
   randomSecret,
 } from "../../src/worker/oauth";
@@ -40,6 +43,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  clearGrantCache();
 });
 
 function form(fields: Record<string, string>): string {
@@ -889,6 +893,42 @@ describe("OAuth revocation", () => {
     expect((await empty.json<{ grants: unknown[] }>()).grants).toEqual([]);
   });
 
+  it("lists every client's grants page by page, reading only clients that hold one", async () => {
+    const holders = [
+      await scopedClient({ keys: [`{${unique("p1")}}:`] }),
+      await scopedClient({ keys: [`{${unique("p2")}}:`] }),
+    ];
+    for (const holder of holders) {
+      // semguard: -typescript/no-await-in-loop -- one grant each, in order
+      await exchange(await authorized(holder.token));
+    }
+    const without = await scopedClient({ keys: [`{${unique("p3")}}:`] });
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous one
+      const response: Response = await call(
+        `/admin/oauth/grants${cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`}`,
+      );
+      expect(response.status).toBe(200);
+      // semguard: -typescript/no-await-in-loop -- as above
+      const page: { grants: { client: string }[]; cursor: string | null } =
+        await response.json();
+      seen.push(...page.grants.map((grant) => grant.client));
+      cursor = page.cursor;
+      pages += 1;
+    } while (cursor !== null && pages < 100);
+    expect(cursor).toBeNull();
+    for (const holder of holders) {
+      expect(seen).toContain(holder.name);
+    }
+    expect(seen).not.toContain(without.name);
+    const bad = await call("/admin/oauth/grants?cursor=not%20a%20cursor");
+    expect(bad.status).toBe(400);
+    await bad.body?.cancel();
+  });
+
   it("revokes one grant by its id", async () => {
     const client = await scopedClient({ keys: [`{${unique("one")}}:`] });
     const kept = await exchange(await authorized(client.token));
@@ -1179,7 +1219,7 @@ describe("OAuth records in the authorizing client's object", () => {
     }
   });
 
-  it("refuses a revoked grant's token at once, with no cache to wait out", async () => {
+  it("refuses a revoked grant's token at once in the isolate that revoked it", async () => {
     const grant = await authorized();
     const tokens = await exchange(grant);
     expect((await whoamiOver(tokens.access_token)).status).toBe(200);
@@ -1190,6 +1230,18 @@ describe("OAuth records in the authorizing client's object", () => {
     });
     expect(revoked.status).toBe(200);
     await revoked.body?.cancel();
+    expect((await whoamiOver(tokens.access_token)).status).toBe(401);
+  });
+
+  it("refuses a grant revoked elsewhere once this isolate's answer is older than GRANT_CACHE_MS", async () => {
+    const client = await scopedClient({ keys: null });
+    const tokens = await exchange(await authorized(client.token));
+    expect((await whoamiOver(tokens.access_token)).status).toBe(200);
+    // As from another isolate: this one's cached answer is not cleared.
+    await budgetFor(env, budgetName(client.name)).oauthRevokeGrants(null);
+    expect((await whoamiOver(tokens.access_token)).status).toBe(200);
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + GRANT_CACHE_MS + 1);
     expect((await whoamiOver(tokens.access_token)).status).toBe(401);
   });
 

@@ -8,12 +8,13 @@
  * write of a named client leaves one entry with no key or path in it.
  * The object's side is in test/budget/gate.test.ts.
  */
-import { createExecutionContext } from "cloudflare:test";
+import { createExecutionContext, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../../src/index";
 import { budgetFor, budgetName } from "../../src/budget/budget";
 import {
+  LONGEST_WRITE_MS,
   SUSPENSION_CACHE_MS,
   clearSuspensionCache,
 } from "../../src/worker/gate";
@@ -74,7 +75,13 @@ function as(
 async function suspend(
   name: string,
   reason?: string,
-): Promise<{ since: number; drained: boolean; inFlight: number }> {
+): Promise<{
+  since: number;
+  drained: boolean;
+  inFlight: number;
+  exact: boolean;
+  effectiveBy: number | null;
+}> {
   const response = await callJson(
     "POST",
     `/admin/clients/${name}/suspend`,
@@ -108,6 +115,8 @@ interface Entry {
   clientRequestId: string | null;
   idempotencyKeyRef: string | null;
   keys: number | null;
+  count: number;
+  lastAt: number;
 }
 
 async function myActivity(
@@ -127,11 +136,18 @@ describe("suspending a client", () => {
     expect(before.status).toBe(201);
     await before.body?.cancel();
 
+    const askedAt = Date.now();
     const suspended = await suspend(
       agent.name,
       "loops on refunds; token may be leaked",
     );
-    expect(suspended).toMatchObject({ drained: true, inFlight: 0 });
+    // A client without a budget is on the cached path: every isolate
+    // stops it within the cache time, and its writes in flight end by
+    // `effectiveBy`; `drained` is only ever true on the exact path.
+    expect(suspended).toMatchObject({ exact: false, drained: false });
+    expect(suspended.effectiveBy).toBeGreaterThanOrEqual(
+      askedAt + SUSPENSION_CACHE_MS + LONGEST_WRITE_MS,
+    );
 
     const write = await as(agent.token, "PUT", `/kv/${key}`, "v2");
     expect(write.status).toBe(403);
@@ -224,7 +240,8 @@ describe("suspending a client", () => {
       suspended: true,
       scope: "writes",
       until,
-      drained: true,
+      exact: false,
+      drained: false,
     });
     const write = await as(agent.token, "PUT", `/kv/${key}`, "v2");
     expect(write.status).toBe(403);
@@ -362,8 +379,8 @@ describe("suspending a client", () => {
     await resume(agent.name);
   });
 
-  it("lets no write land after suspend answers: each racing write is before it, and recorded, or refused", async () => {
-    const agent = await createClient();
+  it("lets no write land after suspend answers on the exact path: each racing write is before it, and recorded, or refused", async () => {
+    const agent = await createClient({ exactSuspension: true });
     const keys = Array.from({ length: 24 }, () => unique("ks/race"));
     const writes = keys.map((key, index) =>
       as(agent.token, "PUT", `/kv/${key}`, `v${index}`).then(async (r) => ({
@@ -373,7 +390,8 @@ describe("suspending a client", () => {
       })),
     );
     const suspended = await suspend(agent.name);
-    expect(suspended.drained).toBe(true);
+    expect(suspended).toMatchObject({ exact: true, drained: true });
+    expect(suspended.effectiveBy).not.toBeNull();
     // What exists the moment suspend has answered.
     const landed = async (): Promise<string[]> => {
       const found: string[] = [];
@@ -409,54 +427,65 @@ describe("suspending a client", () => {
     expect(late.status).toBe(403);
     await late.body?.cancel();
 
-    // Each write admitted before the suspension is in the log.
+    // Each write admitted before the suspension is in the log (repeats of
+    // the same request coalesce into one entry with a count).
     const admitted = outcomes.filter((outcome) => outcome.status === 201);
     await resume(agent.name);
     await vi.waitFor(async () => {
       const page = await myActivity(agent.token, "?limit=100");
-      expect(page.entries.filter((entry) => entry.status === 201)).toHaveLength(
-        admitted.length,
-      );
+      const landedCount = page.entries
+        .filter((entry) => entry.status === 201)
+        .reduce((sum, entry) => sum + entry.count, 0);
+      expect(landedCount).toBe(admitted.length);
     });
   });
 
-  it("stops reads within the isolate's cache time, writes at once", async () => {
-    const agent = await createClient();
+  it("stops a cached-path client within the isolate's cache time, an exact one's writes at once", async () => {
+    const suspendBehind = (name: string) =>
+      // As from another isolate: this one's answer is not updated.
+      budgetFor(env, budgetName(name)).gateSuspend(
+        { reason: null, until: null, scope: "all" },
+        0,
+      );
+    const cached = await createClient();
     const key = unique("ks/cache");
-    const read = await as(agent.token, "GET", `/kv/${key}`);
+    const read = await as(cached.token, "GET", `/kv/${key}`);
     expect(read.status).toBe(404);
     await read.body?.cancel();
-    // Suspended behind this isolate's back (as from another isolate).
-    await budgetFor(env, budgetName(agent.name)).suspend(
-      { reason: null, until: null, scope: "all" },
-      0,
-    );
-    const stale = await as(agent.token, "GET", `/kv/${key}`);
-    expect(stale.status).toBe(404);
-    await stale.body?.cancel();
+    await suspendBehind(cached.name);
+    // Within the cache time this isolate still lets it through: reads and
+    // writes alike.
+    const staleRead = await as(cached.token, "GET", `/kv/${key}`);
+    expect(staleRead.status).toBe(404);
+    await staleRead.body?.cancel();
+    const staleWrite = await as(cached.token, "PUT", `/kv/${key}`, "v");
+    expect(staleWrite.status).toBe(201);
+    await staleWrite.body?.cancel();
     const now = Date.now();
     vi.spyOn(Date, "now").mockReturnValue(now + SUSPENSION_CACHE_MS + 1);
-    const fresh = await as(agent.token, "GET", `/kv/${key}`);
-    expect(fresh.status).toBe(403);
-    await fresh.body?.cancel();
+    const freshRead = await as(cached.token, "GET", `/kv/${key}`);
+    expect(freshRead.status).toBe(403);
+    await freshRead.body?.cancel();
+    const freshWrite = await as(cached.token, "PUT", `/kv/${key}`, "w");
+    expect(freshWrite.status).toBe(403);
+    await freshWrite.body?.cancel();
     vi.restoreAllMocks();
-    clearSuspensionCache();
-    // A write is never served from the cache.
-    await budgetFor(env, budgetName(agent.name)).resume();
-    const warm = await as(agent.token, "GET", `/kv/${key}`);
+
+    // On the exact path a write is never served from the cache.
+    const exact = await createClient({ exactSuspension: true });
+    const warm = await as(exact.token, "GET", `/kv/${key}`);
     await warm.body?.cancel();
-    await budgetFor(env, budgetName(agent.name)).suspend(
-      { reason: null, until: null, scope: "all" },
-      0,
-    );
-    const write = await as(agent.token, "PUT", `/kv/${key}`, "v");
+    await suspendBehind(exact.name);
+    const write = await as(exact.token, "PUT", `/kv/${unique("ks/x")}`, "v");
     expect(write.status).toBe(403);
-    await write.body?.cancel();
-    await resume(agent.name);
+    expect((await errorOf(write)).error).toBe("client_suspended");
+    await resume(exact.name);
+    await resume(cached.name);
   });
 
-  it("fails closed for reads and writes when the client's object is unreachable", async () => {
-    const agent = await createClient();
+  it("fails open on the cached path and closed on the exact path when the object is unreachable", async () => {
+    const cached = await createClient();
+    const exact = await createClient({ exactSuspension: true });
     const BUDGET = {
       getByName: () => {
         throw new Error("budget object unreachable");
@@ -467,25 +496,206 @@ describe("suspending a client", () => {
       jurisdiction: () => BUDGET,
     };
     clearSuspensionCache();
-    for (const method of ["GET", "PUT"]) {
+    const send = (token: string, method: string) => {
       const request: WorkerRequest = new Request(
-        `https://stratadb.test/kv/${unique("ks/closed")}`,
+        `https://stratadb.test/kv/${unique("ks/open")}`,
         {
           method,
-          headers: { authorization: `Bearer ${agent.token}` },
+          headers: { authorization: `Bearer ${token}` },
           ...(method === "PUT" ? { body: "v" } : {}),
         },
       );
-      // semguard: -typescript/no-await-in-loop -- one method at a time
-      const response = await worker.fetch(
+      return worker.fetch(
         request,
         envWith({ BUDGET }),
         createExecutionContext(),
       );
-      expect(response.status, method).toBe(503);
+    };
+    const cachedRead = await send(cached.token, "GET");
+    expect(cachedRead.status).toBe(404);
+    await cachedRead.body?.cancel();
+    const cachedWrite = await send(cached.token, "PUT");
+    expect(cachedWrite.status).toBe(201);
+    await cachedWrite.body?.cancel();
+    // Reads fail open on either path; the exact path's writes fail closed.
+    const exactRead = await send(exact.token, "GET");
+    expect(exactRead.status).toBe(404);
+    await exactRead.body?.cancel();
+    const exactWrite = await send(exact.token, "PUT");
+    expect(exactWrite.status).toBe(503);
+    expect((await errorOf(exactWrite)).error).toBe("unavailable");
+  });
+
+  it("lets a suspended client let go of what it holds, but take nothing new", async () => {
+    const agent = await createClient({ delegation: true });
+    const tag = `{${unique("ks-let")}}`;
+    // A lease it holds, a queue item it claimed, a token it minted.
+    const lease = await as(
+      agent.token,
+      "POST",
+      `/leases/${tag}lease/acquire`,
+      JSON.stringify({ holder: "agent", ttlMs: 60_000 }),
+      { "content-type": "application/json", "idempotency-key": unique("la") },
+    );
+    expect(lease.status, await lease.clone().text()).toBe(200);
+    const { token: fence } = await lease.json<{ token: string }>();
+    const queue = `${tag}q`;
+    for (const value of ["a", "b"]) {
+      // semguard: -typescript/no-await-in-loop -- two items, in order
+      const enqueued = await as(
+        agent.token,
+        "POST",
+        `/queues/${queue}/items`,
+        JSON.stringify({ value }),
+        { "content-type": "application/json", "idempotency-key": unique("q") },
+      );
+      expect(enqueued.status, await enqueued.clone().text()).toBe(201);
       // semguard: -typescript/no-await-in-loop -- as above
-      expect((await errorOf(response)).error).toBe("unavailable");
+      await enqueued.body?.cancel();
     }
+    const claimed = await as(
+      agent.token,
+      "POST",
+      `/queues/${queue}/claim`,
+      JSON.stringify({ max: 2 }),
+      { "content-type": "application/json", "idempotency-key": unique("c") },
+    );
+    expect(claimed.status, await claimed.clone().text()).toBe(200);
+    const { items } = await claimed.json<{
+      items: { id: string; claimToken: string }[];
+    }>();
+    expect(items).toHaveLength(2);
+    const minted = await as(
+      agent.token,
+      "POST",
+      "/tokens",
+      JSON.stringify({ label: "sub" }),
+      { "content-type": "application/json" },
+    );
+    expect(minted.status, await minted.clone().text()).toBe(201);
+    const { id: childId } = await minted.json<{ id: string }>();
+
+    await suspend(agent.name);
+    const letGo = async (
+      method: string,
+      path: string,
+      body?: unknown,
+    ): Promise<number> => {
+      const response = await as(
+        agent.token,
+        method,
+        path,
+        body === undefined ? undefined : JSON.stringify(body),
+        {
+          "content-type": "application/json",
+          "idempotency-key": unique("let"),
+        },
+      );
+      await response.body?.cancel();
+      return response.status;
+    };
+    expect(
+      await letGo("POST", `/leases/${tag}lease/release`, { token: fence }),
+    ).toBe(200);
+    expect(
+      await letGo("POST", `/queues/${queue}/items/${items[0]!.id}/ack`, {
+        claimToken: items[0]!.claimToken,
+      }),
+    ).toBe(200);
+    expect(
+      await letGo("POST", `/queues/${queue}/items/${items[1]!.id}/release`, {
+        claimToken: items[1]!.claimToken,
+      }),
+    ).toBe(200);
+    expect(await letGo("DELETE", `/tokens/${childId}`)).toBe(204);
+    // Nothing new: a lease, a claim, an enqueue, a token.
+    expect(
+      await letGo("POST", `/leases/${tag}lease/acquire`, {
+        holder: "agent",
+        ttlMs: 60_000,
+      }),
+    ).toBe(403);
+    expect(await letGo("POST", `/queues/${queue}/claim`, { max: 1 })).toBe(403);
+    expect(await letGo("POST", "/tokens", { label: "again" })).toBe(403);
+    await resume(agent.name);
+  });
+
+  it("clears with the client: deleted then created again, a name starts free; unknown names are 404", async () => {
+    const agent = await createClient();
+    await suspend(agent.name);
+    const deleted = await call(`/admin/clients/${agent.name}`, {
+      method: "DELETE",
+    });
+    expect(deleted.status).toBe(204);
+    await deleted.body?.cancel();
+    clearClientCache();
+    const again = await callJson("POST", "/admin/clients", {
+      name: agent.name,
+    });
+    expect(again.status).toBe(201);
+    const { token } = await again.json<{ token: string }>();
+    const write = await as(token, "PUT", `/kv/${unique("ks/again")}`, "v");
+    expect(write.status).toBe(201);
+    await write.body?.cancel();
+
+    const nobody = unique("nobody").toLowerCase().slice(0, 32);
+    for (const [method, path] of [
+      ["POST", `/admin/clients/${nobody}/suspend`],
+      ["POST", `/admin/clients/${nobody}/resume`],
+      ["GET", `/admin/clients/${nobody}/activity`],
+    ] as const) {
+      // semguard: -typescript/no-await-in-loop -- one at a time
+      const response = await call(path, { method });
+      expect(response.status, path).toBe(404);
+      // semguard: -typescript/no-await-in-loop -- as above
+      await response.body?.cancel();
+    }
+    // None of those made an object for the name.
+    const stored = await runInDurableObject(
+      budgetFor(env, budgetName(nobody)),
+      (_instance, state) =>
+        state.storage.sql
+          .exec("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .toArray().length,
+    );
+    expect(stored).toBe(0);
+  });
+
+  it("takes exactSuspension as a boolean in a client's policy, and shows it", async () => {
+    const bad = await callJson("POST", "/admin/clients", {
+      name: unique("kill").toLowerCase().slice(0, 32),
+      policy: { exactSuspension: "yes" },
+    });
+    expect(bad.status).toBe(400);
+    await bad.body?.cancel();
+    const agent = await createClient({ exactSuspension: true });
+    const whoami = await as(agent.token, "GET", "/whoami");
+    expect(
+      (await whoami.json<{ policy: { exactSuspension: boolean } }>()).policy
+        .exactSuspension,
+    ).toBe(true);
+    const plain = await createClient();
+    const other = await as(plain.token, "GET", "/whoami");
+    expect(
+      (await other.json<{ policy: { exactSuspension: boolean } }>()).policy
+        .exactSuspension,
+    ).toBe(false);
+  });
+
+  it("tells a suspended write with an Idempotency-Key that an earlier attempt may have landed", async () => {
+    const agent = await createClient();
+    await suspend(agent.name);
+    const keyed = await as(agent.token, "PUT", `/kv/${unique("ks/k")}`, "v", {
+      "idempotency-key": unique("idem"),
+    });
+    expect(keyed.status).toBe(403);
+    const body = await errorOf(keyed);
+    expect(body.reason).toContain(
+      "earlier attempt with the same Idempotency-Key",
+    );
+    const bare = await as(agent.token, "PUT", `/kv/${unique("ks/k")}`, "v");
+    expect((await errorOf(bare)).reason).toContain("nothing was done");
+    await resume(agent.name);
   });
 });
 

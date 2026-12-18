@@ -876,6 +876,13 @@ export interface ActivityEntry {
   readonly grantId: string | null;
   /** How many keys it named, where its route says; null otherwise. */
   readonly keys: number | null;
+  /**
+   * How many requests this entry stands for: repeats of the newest entry
+   * (same route, method, outcome, credential, and no Idempotency-Key)
+   * fold into it. `at` is the first one's admission, `lastAt` the last's.
+   */
+  readonly count: number;
+  readonly lastAt: number;
 }
 
 /** A page of the activity log, newest first. */

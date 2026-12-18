@@ -61,7 +61,6 @@ import { withRetry } from "../core/retry";
 import { validatePrefix } from "../core/validation";
 import {
   clientByName,
-  listClients,
   CLIENT_NAME_PATTERN,
   DEFAULT_CLIENT,
   LEDGER_ACCESS,
@@ -468,6 +467,9 @@ export async function saveCode(
   },
 ): Promise<string> {
   const code = `sdbc_${record.grant.client}_${randomSecret()}`;
+  // The operator's listing of every grant asks only the objects marked
+  // here, so it reaches no client that never had OAuth.
+  await markHolder(env.CONFIG, record.grant.client);
   await recordsOf(env, record.grant.client).oauthSaveCode({
     hash: await sha256Hex(code),
     oauthClientId: record.clientId,
@@ -577,6 +579,7 @@ async function issueTokens(
   grant: Grant,
 ): Promise<TokenSet> {
   const tokens = await newTokens(grant.client);
+  await markHolder(env.CONFIG, grant.client);
   await recordsOf(env, grant.client).oauthImportGrant({
     grantId: grant.id,
     oauthClientId: grant.oauthClientId,
@@ -704,6 +707,8 @@ export async function redeemCode(
     tokens: tokens.issue,
   });
   if (!step.ok) {
+    // A reuse revoked the grant: this isolate forgets it at once.
+    clearGrantCache();
     throw refusedGrant(CODE_REFUSALS[step.refusal]);
   }
   await checkIssued(env, kv, JSON.parse(step.grant) as Grant, request.clientId);
@@ -812,6 +817,7 @@ export async function refreshTokens(
     tokens: tokens.issue,
   });
   if (!step.ok) {
+    clearGrantCache();
     throw refusedGrant(REFRESH_REFUSALS[step.refusal]);
   }
   await checkIssued(env, kv, JSON.parse(step.grant) as Grant, request.clientId);
@@ -896,6 +902,7 @@ export async function revokeToken(
         await sha256Hex(token),
         clientId,
       );
+      clearGrantCache();
     }
     return;
   }
@@ -971,18 +978,69 @@ export async function clientOfOAuthToken(
   };
 }
 
+/** How long an isolate trusts a token's grant found standing, in ms. */
+export const GRANT_CACHE_MS = 10_000;
+/** Most access tokens one isolate remembers. */
+const MAX_CACHED_GRANTS = 1_000;
+
+/**
+ * Per isolate: access tokens (by digest) whose grant stood, and till when
+ * that answer is trusted. Only positive answers: an unknown or revoked
+ * token is asked again each time. So a revocation is seen by every
+ * isolate within `GRANT_CACHE_MS` (I48), and an access token's own
+ * expiry within that too.
+ */
+const grantAnswers = new Map<
+  string,
+  { readonly grant: Grant; readonly fresh: number }
+>();
+
+/** For tests, and after a revocation here: forget the remembered grants. */
+export function clearGrantCache(): void {
+  grantAnswers.clear();
+}
+
 async function grantOfAccess(
   env: Cloudflare.Env,
   presented: string,
 ): Promise<Grant | null> {
   const client = clientNamed(ACCESS_TOKEN_PATTERN, presented);
-  if (client === null || !(await clientExists(env, client))) {
+  if (client === null) {
     return null;
   }
   const hash = await sha256Hex(presented);
+  const known = grantAnswers.get(hash);
+  if (known !== undefined && known.fresh > Date.now()) {
+    return known.grant;
+  }
+  if (!(await clientExists(env, client))) {
+    return null;
+  }
   const stub = recordsOf(env, client);
   const record = await withRetry(() => stub.oauthAccess(hash));
-  return record === null ? null : (JSON.parse(record) as Grant);
+  if (record === null) {
+    grantAnswers.delete(hash);
+    return null;
+  }
+  const grant = JSON.parse(record) as Grant;
+  grantAnswers.delete(hash);
+  if (grantAnswers.size >= MAX_CACHED_GRANTS) {
+    const oldest = grantAnswers.keys().next().value;
+    if (oldest !== undefined) {
+      grantAnswers.delete(oldest);
+    }
+  }
+  grantAnswers.set(hash, { grant, fresh: Date.now() + GRANT_CACHE_MS });
+  return grant;
+}
+
+const HOLDER_PREFIX = `${PREFIX}holder:`;
+
+/** Marks a client's object as holding OAuth records (KV, no expiry). */
+async function markHolder(kv: KVNamespace, client: string): Promise<void> {
+  if ((await kv.get(`${HOLDER_PREFIX}${client}`)) === null) {
+    await kv.put(`${HOLDER_PREFIX}${client}`, "1");
+  }
 }
 
 /** An access token from before the records moved (KV, N12). */
@@ -1068,41 +1126,66 @@ export function narrowScope(base: ClientScope, asked: Narrowing): ClientScope {
 
 // Operator views
 
-/** How many clients' objects a listing of every grant asks at a time. */
-const LIST_CONCURRENCY = 16;
+/** How many clients' objects one page of the listing of every grant asks. */
+export const GRANTS_PAGE_CLIENTS = 50;
+
+/** One page of the operator's listing of grants. */
+export interface GrantsPage {
+  readonly grants: GrantSummary[];
+  /** Pass back as `cursor` for the next clients; null at the end. */
+  readonly cursor: string | null;
+}
 
 /**
- * Every grant, or one client's: from the clients' objects, and the legacy
- * ones still in KV (from their keys' metadata, no reads).
+ * One client's grants (`client` named: from its object, which a read
+ * creates nothing in, and the legacy ones still in KV), or a page of
+ * every client's: the objects of at most `GRANTS_PAGE_CLIENTS` clients
+ * marked as holding OAuth records (`markHolder`), so that no client that
+ * never had OAuth is reached; the legacy grants with the first page.
  */
 export async function listGrants(
   env: Cloudflare.Env,
   client: string | null,
-): Promise<GrantSummary[]> {
-  if (client !== null && client !== DEFAULT_CLIENT) {
-    validateClientName(client);
-  }
-  const names =
-    client !== null
-      ? [client]
-      : [DEFAULT_CLIENT, ...(await listClients(env)).map((one) => one.name)];
-  const grants: GrantSummary[] = [];
-  for (let i = 0; i < names.length; i += LIST_CONCURRENCY) {
-    const batch = names.slice(i, i + LIST_CONCURRENCY);
-    // semguard: -typescript/no-await-in-loop -- one bounded batch of LIST_CONCURRENCY objects at a time
-    const records = await Promise.all(
-      batch.map((name) => {
-        const stub = recordsOf(env, name);
-        return withRetry(() => stub.oauthGrants());
-      }),
-    );
-    for (const stored of records.flat()) {
-      grants.push(
-        summaryOf(JSON.parse(stored.record) as Grant, stored.lastUsedAt),
-      );
+  cursor: string | null = null,
+): Promise<GrantsPage> {
+  if (client !== null) {
+    if (client !== DEFAULT_CLIENT) {
+      validateClientName(client);
     }
+    const stub = recordsOf(env, client);
+    const stored = await withRetry(() => stub.oauthGrants());
+    return {
+      grants: [
+        ...stored.map((one) =>
+          summaryOf(JSON.parse(one.record) as Grant, one.lastUsedAt),
+        ),
+        ...(await legacyGrants(env.CONFIG, client)),
+      ],
+      cursor: null,
+    };
   }
-  return [...grants, ...(await legacyGrants(env.CONFIG, client))];
+  const page = await env.CONFIG.list({
+    prefix: HOLDER_PREFIX,
+    limit: GRANTS_PAGE_CLIENTS,
+    ...(cursor === null ? {} : { cursor }),
+  });
+  const names = page.keys.map((key) => key.name.slice(HOLDER_PREFIX.length));
+  const records = await Promise.all(
+    names.map((name) => {
+      const stub = recordsOf(env, name);
+      return withRetry(() => stub.oauthGrants());
+    }),
+  );
+  const grants = records
+    .flat()
+    .map((one) => summaryOf(JSON.parse(one.record) as Grant, one.lastUsedAt));
+  return {
+    grants:
+      cursor === null
+        ? [...grants, ...(await legacyGrants(env.CONFIG, null))]
+        : grants,
+    cursor: page.list_complete ? null : page.cursor,
+  };
 }
 
 /** The grants still in KV, from before the records moved. */
@@ -1154,7 +1237,12 @@ export async function revokeGrants(
   }
   const stub = recordsOf(env, client);
   const inObject = await withRetry(() => stub.oauthRevokeGrants(grantId));
+  // This isolate sees it at once; the others within GRANT_CACHE_MS.
+  clearGrantCache();
   const kv = env.CONFIG;
+  if (grantId === null) {
+    await kv.delete(`${HOLDER_PREFIX}${client}`);
+  }
   if (grantId !== null) {
     const legacy = await kv.get(grantKey(client, grantId));
     if (legacy !== null) {

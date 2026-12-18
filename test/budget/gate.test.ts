@@ -46,7 +46,7 @@ async function admitted(
   over: Partial<ActivityFacts> = {},
   now = T,
 ): Promise<number> {
-  const admission = await stub.admit({
+  const admission = await stub.gateAdmit({
     facts: facts(over),
     writeLimit: null,
     now,
@@ -68,10 +68,10 @@ describe("the client's gate", () => {
   it("admits writes until suspended, refuses them after, and again after a resume", async () => {
     const stub = gate();
     await admitted(stub, {}, Date.now());
-    expect(await stub.suspension()).toBeNull();
-    const suspended = await stub.suspend(terms("rogue loop"), 0);
+    expect(await stub.gateSuspension()).toBeNull();
+    const suspended = await stub.gateSuspend(terms("rogue loop"), 0);
     expect(suspended).toMatchObject({ drained: false, inFlight: 1 });
-    const refused = await stub.admit({
+    const refused = await stub.gateAdmit({
       facts: facts(),
       writeLimit: null,
       now: T,
@@ -84,29 +84,37 @@ describe("the client's gate", () => {
       resetAt: null,
     });
     // Suspending again keeps the first time; a reason replaces the old one.
-    const again = await stub.suspend(terms("still rogue"), 0);
+    const again = await stub.gateSuspend(terms("still rogue"), 0);
     expect(again.since).toBe(suspended.since);
-    expect(await stub.suspension()).toEqual({
+    expect(await stub.gateSuspension()).toEqual({
       since: suspended.since,
       reason: "still rogue",
       until: null,
       scope: "all",
     });
-    expect(await stub.resume()).toBe(true);
-    expect(await stub.resume()).toBe(false);
+    expect(await stub.gateResume()).toBe(true);
+    expect(await stub.gateResume()).toBe(false);
     expect(
-      (await stub.admit({ facts: facts(), writeLimit: null })).admitted,
+      (await stub.gateAdmit({ facts: facts(), writeLimit: null })).admitted,
     ).toBe(true);
   });
 
   it("counts an admitted write against the write budget in the same step", async () => {
     const stub = gate();
-    const first = await stub.admit({ facts: facts(), writeLimit: 1, now: T });
+    const first = await stub.gateAdmit({
+      facts: facts(),
+      writeLimit: 1,
+      now: T,
+    });
     expect(first).toMatchObject({
       admitted: true,
       windowStart: Date.UTC(2026, 2, 4, 10),
     });
-    const second = await stub.admit({ facts: facts(), writeLimit: 1, now: T });
+    const second = await stub.gateAdmit({
+      facts: facts(),
+      writeLimit: 1,
+      now: T,
+    });
     expect(second).toEqual({
       admitted: false,
       suspendedSince: null,
@@ -119,10 +127,12 @@ describe("the client's gate", () => {
   it("waits for the writes admitted before a suspension, and answers drained once they end", async () => {
     const stub = gate();
     const ticket = await admitted(stub, {}, Date.now());
-    const suspending = stub.suspend(terms(null), 5_000);
+    const suspending = stub.gateSuspend(terms(null), 5_000);
     // While it waits, the write it waits for ends.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(await stub.finish(ticket, { status: 201, error: null })).toBe(true);
+    expect(await stub.gateFinish(ticket, { status: 201, error: null })).toBe(
+      true,
+    );
     const outcome = await suspending;
     expect(outcome).toMatchObject({ drained: true, inFlight: 0 });
   });
@@ -130,12 +140,12 @@ describe("the client's gate", () => {
   it("ends a suspension with an end by itself, and a later one starts afresh", async () => {
     const stub = gate();
     const until = Date.now() + 60_000;
-    const suspended = await stub.suspend(
+    const suspended = await stub.gateSuspend(
       terms("cool off", { until, scope: "writes" }),
       0,
     );
     expect(suspended).toMatchObject({ until, scope: "writes", drained: true });
-    const during = await stub.admit({
+    const during = await stub.gateAdmit({
       facts: facts(),
       writeLimit: null,
       now: until - 1,
@@ -145,17 +155,17 @@ describe("the client's gate", () => {
       suspendedUntil: until,
       suspendedScope: "writes",
     });
-    expect(await stub.suspension(until - 1)).toMatchObject({ until });
+    expect(await stub.gateSuspension(until - 1)).toMatchObject({ until });
     // At its end it stops nothing, with no operator and no alarm.
-    expect(await stub.suspension(until)).toBeNull();
+    expect(await stub.gateSuspension(until)).toBeNull();
     expect(
-      (await stub.admit({ facts: facts(), writeLimit: null, now: until }))
+      (await stub.gateAdmit({ facts: facts(), writeLimit: null, now: until }))
         .admitted,
     ).toBe(true);
     // While it stands, a new suspension takes the end and scope given,
     // and keeps its time and reason.
-    await stub.suspend(terms(null, { scope: "all" }), 0);
-    expect(await stub.suspension()).toMatchObject({
+    await stub.gateSuspend(terms(null, { scope: "all" }), 0);
+    expect(await stub.gateSuspension()).toMatchObject({
       since: suspended.since,
       reason: "cool off",
       scope: "all",
@@ -165,24 +175,24 @@ describe("the client's gate", () => {
 
   it("starts afresh once a suspension has ended by itself, and resumes as false", async () => {
     const stub = gate();
-    const ended = await stub.suspend(
+    const ended = await stub.gateSuspend(
       terms("first", { until: Date.now() + 1 }),
       0,
     );
     await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(await stub.suspension()).toBeNull();
+    expect(await stub.gateSuspension()).toBeNull();
     // A new suspension replaces the ended one whole: a new time, and no
     // reason carried over.
-    const later = await stub.suspend(terms(null), 0);
+    const later = await stub.gateSuspend(terms(null), 0);
     expect(later.since).toBeGreaterThan(ended.since);
-    expect(await stub.suspension()).toMatchObject({
+    expect(await stub.gateSuspension()).toMatchObject({
       reason: null,
       until: null,
     });
-    await stub.resume();
-    await stub.suspend(terms(null, { until: Date.now() + 1 }), 0);
+    await stub.gateResume();
+    await stub.gateSuspend(terms(null, { until: Date.now() + 1 }), 0);
     await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(await stub.resume()).toBe(false);
+    expect(await stub.gateResume()).toBe(false);
   });
 });
 
@@ -201,7 +211,7 @@ describe("the activity log", () => {
       const ticket = await admitted(stub, { route }, at);
       if (status !== null) {
         // semguard: -typescript/no-await-in-loop -- as above
-        await stub.finish(ticket, { status, error: null }, at);
+        await stub.gateFinish(ticket, { status, error: null }, at);
       }
     }
     const base = {
@@ -213,7 +223,7 @@ describe("the activity log", () => {
       now: T + 4 + TICKET_LEASE_MS,
     };
     const statuses = async (more: object): Promise<(number | null)[]> =>
-      (await stub.activity({ ...base, ...more })).entries.map(
+      (await stub.gateActivity({ ...base, ...more })).entries.map(
         (entry) => entry.status,
       );
     expect(await statuses({ route: "/kv" })).toEqual([null, 503, 409, 201]);
@@ -225,9 +235,9 @@ describe("the activity log", () => {
       await statuses({ route: "/kv", outcome: "failed", since: T + 2 }),
     ).toEqual([503]);
     // A full filtered page gives a cursor that continues the filter.
-    const first = await stub.activity({ ...base, limit: 1, route: "/kv" });
+    const first = await stub.gateActivity({ ...base, limit: 1, route: "/kv" });
     expect(first.cursor).not.toBeNull();
-    const next = await stub.activity({
+    const next = await stub.gateActivity({
       ...base,
       limit: 2,
       route: "/kv",
@@ -244,16 +254,20 @@ describe("the activity log", () => {
     });
     const two = await admitted(stub, { route: "/ledger/transfers" });
     expect(
-      await stub.finish(two, { status: 409, error: "approval_refused" }, T + 5),
+      await stub.gateFinish(
+        two,
+        { status: 409, error: "approval_refused" },
+        T + 5,
+      ),
     ).toBe(true);
-    expect(await stub.finish(one, { status: 201, error: null }, T + 9)).toBe(
-      true,
-    );
+    expect(
+      await stub.gateFinish(one, { status: 201, error: null }, T + 9),
+    ).toBe(true);
     // A ticket is ended once.
-    expect(await stub.finish(one, { status: 500, error: "internal" })).toBe(
+    expect(await stub.gateFinish(one, { status: 500, error: "internal" })).toBe(
       false,
     );
-    const page = await stub.activity({
+    const page = await stub.gateActivity({
       cursor: null,
       limit: 10,
       tokenId: null,
@@ -284,11 +298,13 @@ describe("the activity log", () => {
         "at",
         "auth",
         "clientRequestId",
+        "count",
         "error",
         "finishedAt",
         "grantId",
         "idempotencyKeyRef",
         "keys",
+        "lastAt",
         "method",
         "outcome",
         "requestId",
@@ -300,14 +316,102 @@ describe("the activity log", () => {
     );
   });
 
+  it("folds a repeat of the newest entry into it, with a count and the last time", async () => {
+    const stub = gate();
+    const page = async () =>
+      (
+        await stub.gateActivity({
+          cursor: null,
+          limit: 10,
+          tokenId: null,
+          grantId: null,
+          now: T + 100,
+        })
+      ).entries;
+    const done = { status: 201, error: null };
+    stub.gateRecord({ facts: facts(), at: T, outcome: done, now: T });
+    stub.gateRecord({ facts: facts(), at: T + 3, outcome: done, now: T + 3 });
+    // The exact path folds the same way once a ticket ends.
+    const ticket = await admitted(stub, {}, T + 5);
+    expect(await stub.gateFinish(ticket, done, T + 6)).toBe(true);
+    let entries = await page();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ count: 3, at: T, lastAt: T + 5 });
+    // A different outcome, route or token starts a new entry; so does any
+    // request with an Idempotency-Key, whose entry must stay its own.
+    stub.gateRecord({
+      facts: facts(),
+      at: T + 7,
+      outcome: { status: 409, error: "conflict" },
+      now: T + 7,
+    });
+    stub.gateRecord({
+      facts: facts({ idempotencyKeyRef: "k1" }),
+      at: T + 8,
+      outcome: done,
+      now: T + 8,
+    });
+    stub.gateRecord({
+      facts: facts({ idempotencyKeyRef: "k1" }),
+      at: T + 9,
+      outcome: done,
+      now: T + 9,
+    });
+    stub.gateRecord({
+      facts: facts({ tokenId: "t1" }),
+      at: T + 10,
+      outcome: done,
+      now: T + 10,
+    });
+    entries = await page();
+    expect(entries.map((entry) => entry.count)).toEqual([1, 1, 1, 1, 3]);
+    // An entry of unknown outcome is never folded into.
+    const lapsed = await admitted(stub, { tokenId: "t1" }, T + 11);
+    expect(lapsed).toBeGreaterThan(0);
+    entries = (
+      await stub.gateActivity({
+        cursor: null,
+        limit: 10,
+        tokenId: "t1",
+        grantId: null,
+        now: T + 11 + TICKET_LEASE_MS + 1,
+      })
+    ).entries;
+    expect(entries.map((entry) => entry.outcome)).toEqual(["unknown", "done"]);
+  });
+
+  it("creates no storage when only read: an unknown client's object stays empty", async () => {
+    const stub = gate();
+    expect(await stub.gateSuspension()).toBeNull();
+    expect(
+      await stub.gateActivity({
+        cursor: null,
+        limit: 10,
+        tokenId: null,
+        grantId: null,
+        now: T,
+      }),
+    ).toEqual({ entries: [], cursor: null });
+    expect(await stub.gateResume()).toBe(false);
+    expect(await stub.oauthGrants()).toEqual([]);
+    const tables = await runInDurableObject(
+      stub,
+      (_instance, state) =>
+        state.storage.sql
+          .exec("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .toArray().length,
+    );
+    expect(tables).toBe(0);
+  });
+
   it("keeps only the listed facts of what it is handed", async () => {
     const stub = gate();
     const ticket = await admitted(stub, {
       // Fields an entry has no place for are dropped, not stored.
       ...({ path: "/kv/secret-key", value: "secret" } as object),
     });
-    await stub.finish(ticket, { status: 204, error: null }, T);
-    const page = await stub.activity({
+    await stub.gateFinish(ticket, { status: 204, error: null }, T);
+    const page = await stub.gateActivity({
       cursor: null,
       limit: 1,
       tokenId: null,
@@ -321,7 +425,7 @@ describe("the activity log", () => {
   it("turns a ticket never finished into an unknown outcome, never a made-up one", async () => {
     const stub = gate();
     const ticket = await admitted(stub, {}, T);
-    const before = await stub.activity({
+    const before = await stub.gateActivity({
       cursor: null,
       limit: 10,
       tokenId: null,
@@ -329,7 +433,7 @@ describe("the activity log", () => {
       now: T + TICKET_LEASE_MS - 1,
     });
     expect(before.entries).toEqual([]);
-    const after = await stub.activity({
+    const after = await stub.gateActivity({
       cursor: null,
       limit: 10,
       tokenId: null,
@@ -343,7 +447,9 @@ describe("the activity log", () => {
       finishedAt: null,
     });
     // Its late answer does not add a second entry.
-    expect(await stub.finish(ticket, { status: 201, error: null })).toBe(false);
+    expect(await stub.gateFinish(ticket, { status: 201, error: null })).toBe(
+      false,
+    );
   });
 
   it("pages by sequence and filters by minted token or grant", async () => {
@@ -355,19 +461,19 @@ describe("the activity log", () => {
         grantId: i === 3 ? "g".repeat(22) : null,
       });
       // semguard: -typescript/no-await-in-loop -- as above
-      await stub.finish(ticket, { status: 200 + i, error: null }, T);
+      await stub.gateFinish(ticket, { status: 200 + i, error: null }, T);
     }
     const query = { tokenId: null, grantId: null, now: T };
-    const first = await stub.activity({ cursor: null, limit: 2, ...query });
+    const first = await stub.gateActivity({ cursor: null, limit: 2, ...query });
     expect(first.entries.map((entry) => entry.status)).toEqual([204, 203]);
     expect(first.cursor).not.toBeNull();
-    const second = await stub.activity({
+    const second = await stub.gateActivity({
       cursor: Number(first.cursor),
       limit: 2,
       ...query,
     });
     expect(second.entries.map((entry) => entry.status)).toEqual([202, 201]);
-    const third = await stub.activity({
+    const third = await stub.gateActivity({
       cursor: Number(second.cursor),
       limit: 2,
       ...query,
@@ -375,7 +481,7 @@ describe("the activity log", () => {
     expect(third.entries.map((entry) => entry.status)).toEqual([200]);
     expect(third.cursor).toBeNull();
 
-    const token = await stub.activity({
+    const token = await stub.gateActivity({
       cursor: null,
       limit: 10,
       tokenId: "00000000000000aa",
@@ -383,7 +489,7 @@ describe("the activity log", () => {
       now: T,
     });
     expect(token.entries.map((entry) => entry.status)).toEqual([204, 202, 200]);
-    const grant = await stub.activity({
+    const grant = await stub.gateActivity({
       cursor: null,
       limit: 10,
       tokenId: null,
@@ -396,14 +502,14 @@ describe("the activity log", () => {
   it("keeps the newest entries, and none older than its age limit", async () => {
     const stub = gate();
     const old = await admitted(stub, {}, T);
-    await stub.finish(old, { status: 201, error: null }, T);
+    await stub.gateFinish(old, { status: 201, error: null }, T);
     const fresh = await admitted(stub, {}, T + ACTIVITY_MAX_AGE_MS);
-    await stub.finish(
+    await stub.gateFinish(
       fresh,
       { status: 204, error: null },
       T + ACTIVITY_MAX_AGE_MS,
     );
-    const page = await stub.activity({
+    const page = await stub.gateActivity({
       cursor: null,
       limit: 10,
       tokenId: null,
@@ -420,12 +526,12 @@ describe("the activity log", () => {
       );
     });
     const last = await admitted(stub, {}, T + ACTIVITY_MAX_AGE_MS);
-    await stub.finish(
+    await stub.gateFinish(
       last,
       { status: 202, error: null },
       T + ACTIVITY_MAX_AGE_MS + 2,
     );
-    const trimmed = await stub.activity({
+    const trimmed = await stub.gateActivity({
       cursor: null,
       limit: 10,
       tokenId: null,

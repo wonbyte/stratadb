@@ -1,37 +1,50 @@
 /**
  * The kill switch and the activity log on the request path: every request
  * of a named client passes its client's gate, kept in the client's Budget
- * object (src/budget/gate.ts).
+ * object (src/budget/gate.ts). Two paths, by what the client already pays
+ * for:
  *
- * Writes. Each write of a named client (every request but a read; a dry
- * run is a read) is admitted by its client's object before it is routed
- * (`admitWrite`): one RPC that refuses it if the client is suspended,
- * counts it against the client's write budget if it has one, and takes a
- * ticket. So a suspension is seen by the next write, everywhere, with no
- * cache in between; and since `suspend` waits for the tickets of writes
- * admitted before it, no write lands after it answers `drained: true`
- * (THREAT-MODEL.md, I45). The gate fails closed: if the object cannot be
- * reached, the write is refused, 503 `unavailable`, nothing done. When
- * the write has its answer, the ticket is ended with it (`finishWrite`,
- * after the response, through `waitUntil`): that is the activity entry.
+ * The exact path: a client with a write budget (whose writes already go
+ * through its object to be counted), or one whose policy asks for it
+ * (`exactSuspension`). Each write is admitted by the object before it is
+ * routed (`admitWrite`): one RPC that refuses it if the client is
+ * suspended, counts it against the write budget, and takes a ticket. So a
+ * suspension is seen by the next write, everywhere, with no cache in
+ * between; and since `suspend` waits for the tickets of writes admitted
+ * before it, no write lands after it answers `drained: true`
+ * (THREAT-MODEL.md, I45). It fails closed: if the object cannot be
+ * reached, the write is refused, 503 `unavailable`, nothing done (as a
+ * budget always has). The ticket is ended with the write's answer after
+ * the response (`finishWrite`, through `waitUntil`): the activity entry.
  *
- * Reads. A read asks the object at most once per `SUSPENSION_CACHE_MS`
- * per client and isolate (`refuseSuspended`): so a suspended client's
- * reads stop within that time of the suspension (at once in the isolate
- * that refused one of its writes since). It fails closed too. A
- * suspension of writes only (`scope: "writes"`) lets reads through; one
- * with an end (`until`) stops nothing once it has passed, here or in the
- * object.
+ * The cached path: every other named client. Its writes, like every
+ * client's reads, check the suspension through this isolate's answer for
+ * the client, asked of the object at most every `SUSPENSION_CACHE_MS`
+ * (`refuseSuspended`): so its writes and reads stop within that time of a
+ * suspension, and go on within it of a resume. No RPC is on its write path
+ * but that one every 10 seconds; its activity entry is sent once after the
+ * response, and dropped (counted and logged) if it does not arrive. It
+ * fails open: if the object cannot be reached and this isolate has no
+ * answer, the request goes on and `client gate unavailable` is logged, so
+ * the gate adds no availability dependency to a client that did not ask
+ * for one. An operator's way to stop a client regardless is to delete it.
+ *
+ * Reads (and dry runs) of every client take the cached path, and fail
+ * open; a suspension of writes only (`scope: "writes"`) lets them through.
+ * One with an end (`until`) stops nothing once it has passed. A request
+ * that only lets go of what the client holds (a lease release, a queue
+ * ack or release, revoking a token it minted) is let through a suspension:
+ * it stops new effects, not cleanup.
  *
  * Who passes it: every client but the shared `API_TOKEN` ("default"), which
  * cannot be suspended (rotate the secret instead) and whose requests are
- * not recorded, so that the shared token's writes are not ordered through
- * one object. A minted token passes its client's gate; an OAuth access
+ * not recorded. A minted token passes its client's gate; an OAuth access
  * token and a Workers OIDC token too: they act as their client.
  */
 
 import { budgetFor, budgetName, type Budget } from "../budget/budget";
 import {
+  DRAIN_WAIT_MS,
   MAX_ACTIVITY_PAGE,
   MAX_SUSPEND_REASON_LENGTH,
   MAX_SUSPENSION_MS,
@@ -53,12 +66,26 @@ import {
   withRetry,
 } from "../core/retry";
 import { validateId } from "../core/validation";
-import { ADMIN_CLIENT, DEFAULT_CLIENT } from "./clients";
+import {
+  ADMIN_CLIENT,
+  clientByName,
+  DEFAULT_CLIENT,
+  type ClientPolicy,
+} from "./clients";
 import { clientRequestIdOf, STATUS_BY_CODE, type RequestContext } from "./http";
 import type { HeldBudget } from "./budget";
 
-/** How long an isolate trusts its client's last suspension answer, for reads. */
+/** How long an isolate trusts its client's last suspension answer. */
 export const SUSPENSION_CACHE_MS = 10_000;
+/** How long an isolate waits to ask again after the object did not answer. */
+const FAILED_LOOKUP_MS = 1_000;
+/**
+ * The longest a write is expected to run once let through: the longest
+ * long poll (25 s) and the router's retries. Not a hard bound: a write
+ * whose outcome is unknown may be settled later by a coordinator, as for
+ * any client.
+ */
+export const LONGEST_WRITE_MS = 30_000;
 /** Most clients one isolate remembers the answer for. */
 const MAX_CACHED = 1_000;
 
@@ -77,7 +104,11 @@ const answers = new Map<
   { readonly suspension: SuspensionView | null; readonly fresh: number }
 >();
 
-function remember(name: string, suspension: SuspensionView | null): void {
+function remember(
+  name: string,
+  suspension: SuspensionView | null,
+  forMs: number = SUSPENSION_CACHE_MS,
+): void {
   answers.delete(name);
   if (answers.size >= MAX_CACHED) {
     const oldest = answers.keys().next().value;
@@ -85,7 +116,7 @@ function remember(name: string, suspension: SuspensionView | null): void {
       answers.delete(oldest);
     }
   }
-  answers.set(name, { suspension, fresh: Date.now() + SUSPENSION_CACHE_MS });
+  answers.set(name, { suspension, fresh: Date.now() + forMs });
 }
 
 function viewOf(suspension: Suspension | null): SuspensionView | null {
@@ -113,15 +144,54 @@ export function gated(ctx: RequestContext): boolean {
   );
 }
 
+/** Whether a client's writes take the exact path (see the module comment). */
+export function exactPolicy(policy: ClientPolicy): boolean {
+  return (
+    (policy.budget?.writesPerHour ?? null) !== null ||
+    policy.exactSuspension === true
+  );
+}
+
+/** Whether this caller's writes take the exact path. */
+export function onExactPath(ctx: RequestContext): boolean {
+  return exactPolicy(ctx.policy);
+}
+
+const LEASE_RELEASE = /^\/leases\/[^/]+\/release$/;
+const QUEUE_LET_GO = /^\/queues\/[^/]+\/items\/[^/]+\/(ack|release)$/;
+const TOKEN_REVOKE = /^\/tokens\/[^/]+$/;
+
+/**
+ * Whether a write only lets go of what the client holds: a lease release,
+ * a queue item's ack or release, a minted token's revocation. A
+ * suspension lets these through (I45): it stops new effects, not cleanup.
+ */
+export function isCleanup(ctx: RequestContext): boolean {
+  const method = ctx.request.method;
+  const path = ctx.url.pathname;
+  return (
+    (method === "POST" &&
+      (LEASE_RELEASE.test(path) || QUEUE_LET_GO.test(path))) ||
+    (method === "DELETE" && TOKEN_REVOKE.test(path))
+  );
+}
+
 function gateOf(ctx: RequestContext): DurableObjectStub<Budget> {
   return budgetFor(ctx.env, budgetName(ctx.client));
 }
 
-/** The refusal of a suspended client's request. */
-export function suspendedError(): DomainError {
+/**
+ * The refusal of a suspended client's request. A write that carried an
+ * Idempotency-Key is told that this attempt did nothing, but an earlier
+ * one with the same key may have landed.
+ */
+export function suspendedError(ctx?: RequestContext): DomainError {
+  const keyed = ctx !== undefined && idempotencyKeyRefOf(ctx) !== null;
   return new DomainError(
     "client_suspended",
-    "an operator suspended this client: nothing was done, and nothing will be until an operator resumes it or the suspension ends (GET /whoami says when)",
+    keyed
+      ? "an operator suspended this client: this request did nothing, but an earlier attempt with the same Idempotency-Key may already have landed; nothing more will be done until an operator resumes it or the suspension ends (GET /whoami says when)"
+      : "an operator suspended this client: nothing was done, and nothing will be until an operator resumes it or the suspension ends (GET /whoami says when)",
   );
 }
 
@@ -132,23 +202,31 @@ function unreachable(): DomainError {
   );
 }
 
+/** `logRef` of the request's Idempotency-Key when it is valid, else null. */
+function idempotencyKeyRefOf(ctx: RequestContext): string | null {
+  const sent = ctx.request.headers.get(IDEMPOTENCY_HEADER);
+  if (sent === null) {
+    return null;
+  }
+  try {
+    validateId(sent, "Idempotency-Key");
+    return logRef(sent);
+  } catch {
+    // The route refuses it; the entry says the request had none usable.
+    return null;
+  }
+}
+
 /**
  * What an activity entry records of this request, from fixed names and
  * ids only (src/budget/gate.ts, I46): never the path, a key or a value.
  */
-export function factsOf(ctx: RequestContext): ActivityFacts {
+export function factsOf(
+  ctx: RequestContext,
+  keys: number | null = null,
+): ActivityFacts {
   const route = routeNameOf(ctx.url.pathname);
-  const sent = ctx.request.headers.get(IDEMPOTENCY_HEADER);
-  let idempotencyKeyRef: string | null = null;
-  if (sent !== null) {
-    try {
-      validateId(sent, "Idempotency-Key");
-      idempotencyKeyRef = logRef(sent);
-    } catch {
-      // The route refuses it; the entry says the request had none usable.
-      idempotencyKeyRef = null;
-    }
-  }
+  const idempotencyKeyRef = idempotencyKeyRefOf(ctx);
   return {
     route,
     method: ctx.request.method,
@@ -159,19 +237,21 @@ export function factsOf(ctx: RequestContext): ActivityFacts {
     tokenId: ctx.delegation?.id ?? null,
     grantId: ctx.grantId ?? null,
     // A single-key route names one key; others are not counted from the
-    // path, and their bodies are not read twice.
-    keys: route === "/kv" ? 1 : null,
+    // path, and their bodies are not read twice (a caller that knows
+    // the count says it).
+    keys: keys ?? (route === "/kv" ? 1 : null),
   };
 }
 
-/** One write admitted: its ticket, and the budget it reserved. */
+/** One write admitted on the exact path: its ticket, and the budget it reserved. */
 export interface AdmittedWrite {
   readonly ticket: number;
   readonly held: HeldBudget[];
 }
 
 /**
- * Admits a write of this caller's client, or refuses it.
+ * Admits a write of this caller's client on the exact path, or refuses
+ * it. A cleanup write (`isCleanup`) is admitted while suspended.
  * @throws DomainError `client_suspended` (403) for a suspended client;
  *   RetryLaterError `budget_exceeded` (429) over the client's write
  *   budget; DomainError `unavailable` (503) when the object cannot be
@@ -182,7 +262,11 @@ export async function admitWrite(ctx: RequestContext): Promise<AdmittedWrite> {
   const writeLimit = ctx.policy.budget?.writesPerHour ?? null;
   let admission;
   try {
-    admission = await gateOf(ctx).admit({ facts: factsOf(ctx), writeLimit });
+    admission = await gateOf(ctx).gateAdmit({
+      facts: factsOf(ctx),
+      writeLimit,
+      cleanup: isCleanup(ctx),
+    });
   } catch (error) {
     log("warn", "client gate unavailable", {
       requestId: ctx.requestId,
@@ -197,7 +281,7 @@ export async function admitWrite(ctx: RequestContext): Promise<AdmittedWrite> {
         until: admission.suspendedUntil ?? null,
         scope: admission.suspendedScope ?? "all",
       });
-      throw suspendedError();
+      throw suspendedError(ctx);
     }
     const resetAt = admission.resetAt ?? Date.now();
     throw new RetryLaterError(
@@ -206,7 +290,6 @@ export async function admitWrite(ctx: RequestContext): Promise<AdmittedWrite> {
       (resetAt - Date.now()) / 1_000,
     );
   }
-  remember(name, null);
   return {
     ticket: admission.ticket,
     held:
@@ -269,68 +352,107 @@ export function outcomeOfResponse(response: Response): Promise<WriteOutcome> {
   })();
 }
 
+/** Activity entries this isolate could not deliver (the cached path). */
+let droppedEntries = 0;
+
+/** For tests: how many entries this isolate dropped. */
+export function droppedEntryCount(): number {
+  return droppedEntries;
+}
+
 /**
- * Ends a write's ticket with its outcome: the activity entry. Best effort,
- * off the response path: if it never arrives, the ticket lapses and the
- * entry says the outcome is unknown (never a made-up one).
+ * Records a write's outcome in its client's log, after the response:
+ * on the exact path by ending its ticket (retried: ending one is
+ * idempotent; if it never arrives the ticket lapses into an unknown
+ * outcome); on the cached path (`ticket` null) as one entry, sent once
+ * (an entry is not idempotent), and dropped, counted and logged if it
+ * does not arrive. The write itself is never affected.
  */
 export async function finishWrite(
   ctx: RequestContext,
-  ticket: number,
+  ticket: number | null,
+  facts: ActivityFacts,
+  at: number,
   outcome: Promise<WriteOutcome>,
 ): Promise<void> {
   try {
     const ended = await outcome;
     const stub = gateOf(ctx);
-    await withRetry(() => stub.finish(ticket, ended));
+    if (ticket !== null) {
+      await withRetry(() => stub.gateFinish(ticket, ended));
+    } else {
+      await stub.gateRecord({ facts, at, outcome: ended });
+    }
   } catch (error) {
+    droppedEntries += 1;
+    const dropped: number = droppedEntries;
     log("warn", "activity entry not recorded", {
       requestId: ctx.requestId,
+      dropped,
       ...errorFields(error),
     });
   }
 }
 
 /**
- * Refuses a read of a client suspended from everything (`scope: "all"`):
- * by this isolate's answer for the client when it is fresh, else by
- * asking its object.
- * @throws DomainError `client_suspended`, or `unavailable` (fail closed).
+ * This caller's client's suspension: this isolate's answer when it is
+ * fresh, else the object's. If the object cannot be reached, the last
+ * answer this isolate had (however old), else none: the cached path fails
+ * open, and logs `client gate unavailable`.
  */
-export async function refuseSuspended(ctx: RequestContext): Promise<void> {
+async function cachedSuspension(
+  ctx: RequestContext,
+): Promise<SuspensionView | null> {
   const name = budgetName(ctx.client);
   const known = answers.get(name);
-  let suspension: SuspensionView | null;
   if (known !== undefined && known.fresh > Date.now()) {
-    suspension = known.suspension;
-  } else {
-    try {
-      const stub = gateOf(ctx);
-      suspension = viewOf(await withRetry(() => stub.suspension()));
-    } catch (error) {
-      log("warn", "client gate unavailable", {
-        requestId: ctx.requestId,
-        ...errorFields(error),
-      });
-      throw unreachable();
-    }
-    remember(name, suspension);
+    return known.suspension;
   }
-  if (
-    suspension !== null &&
-    suspension.scope === "all" &&
-    stands(suspension, Date.now())
-  ) {
-    throw suspendedError();
+  try {
+    const stub = gateOf(ctx);
+    const suspension = viewOf(await withRetry(() => stub.gateSuspension()));
+    remember(name, suspension);
+    return suspension;
+  } catch (error) {
+    log("warn", "client gate unavailable", {
+      requestId: ctx.requestId,
+      ...errorFields(error),
+    });
+    const last = known?.suspension ?? null;
+    remember(name, last, FAILED_LOOKUP_MS);
+    return last;
   }
 }
 
 /**
- * Whether the caller's client is suspended, asked of its object now (for
- * `GET /whoami`, which a suspended client may still call): since when,
- * until when, and what it stops; or null. Never the reason, which is for
+ * Refuses a request of a suspended client on the cached path: a write
+ * while any suspension stands (but a cleanup), a read while one of
+ * everything (`scope: "all"`) stands.
+ * @throws DomainError `client_suspended`.
+ */
+export async function refuseSuspended(
+  ctx: RequestContext,
+  kind: "read" | "write",
+): Promise<void> {
+  if (kind === "write" && isCleanup(ctx)) {
+    return;
+  }
+  const suspension = await cachedSuspension(ctx);
+  if (
+    suspension !== null &&
+    stands(suspension, Date.now()) &&
+    (kind === "write" || suspension.scope === "all")
+  ) {
+    throw suspendedError(ctx);
+  }
+}
+
+/**
+ * Whether the caller's client is suspended (for `GET /whoami`, which a
+ * suspended client may still call): since when, until when, and what it
+ * stops; or null. Asked of the object now; if it cannot be reached, this
+ * isolate's last answer, else null. Never the reason, which is for
  * operators. Null for "default".
- * @throws DomainError `unavailable` when the object cannot be reached.
  */
 export async function suspensionOfCaller(
   ctx: RequestContext,
@@ -338,17 +460,18 @@ export async function suspensionOfCaller(
   if (!gated(ctx)) {
     return null;
   }
+  const name = budgetName(ctx.client);
   try {
     const stub = gateOf(ctx);
-    const suspension = viewOf(await withRetry(() => stub.suspension()));
-    remember(budgetName(ctx.client), suspension);
+    const suspension = viewOf(await withRetry(() => stub.gateSuspension()));
+    remember(name, suspension);
     return suspension;
   } catch (error) {
     log("warn", "client gate unavailable", {
       requestId: ctx.requestId,
       ...errorFields(error),
     });
-    throw unreachable();
+    return answers.get(name)?.suspension ?? null;
   }
 }
 
@@ -400,7 +523,7 @@ export async function callerActivity(
   }
   const stub = gateOf(ctx);
   return withRetry(() =>
-    stub.activity({
+    stub.gateActivity({
       ...query,
       tokenId: ctx.delegation?.id ?? null,
       grantId: ctx.auth === "oauth" ? (ctx.grantId ?? null) : null,
@@ -409,6 +532,22 @@ export async function callerActivity(
 }
 
 // Operator actions (/admin/clients/<name>/..., routes/admin.ts).
+
+/**
+ * The client of that name, which must exist: an operator action on a
+ * name with no client answers 404 and reaches no object.
+ * @throws DomainError `not_found`.
+ */
+async function existing(
+  env: Cloudflare.Env,
+  name: string,
+): Promise<{ readonly policy: ClientPolicy }> {
+  const client = await clientByName(env, name);
+  if (client === null) {
+    throw new DomainError("not_found", "no such client");
+  }
+  return client;
+}
 
 /**
  * An operator's terms for a suspension, from the request body: `reason`
@@ -489,34 +628,117 @@ export function validateReason(raw: unknown): string | null {
 }
 
 /**
- * Suspends a client: none of its writes is admitted once this returns,
- * whichever isolate serves it; and when `drained` is true, none admitted
- * before is still running. Not retried here: the operator sends it again
- * (it is idempotent) when `drained` is false.
+ * Suspends a client. On the exact path, none of its writes is admitted
+ * once this returns, whichever isolate serves it, and it waits for those
+ * admitted before (`drained`); otherwise its writes and reads stop within
+ * `SUSPENSION_CACHE_MS` in every isolate, and `effectiveBy` says by when
+ * those already running will have ended. Not retried here: the operator
+ * sends it again (it is idempotent) when `drained` is false.
+ * @throws DomainError `not_found` for a name with no client.
  */
 export async function suspendClient(
   env: Cloudflare.Env,
   name: string,
   terms: SuspensionTerms,
 ): Promise<SuspendOutcome> {
-  const outcome = await budgetFor(env, budgetName(name)).suspend(terms);
+  const exact = exactPolicy((await existing(env, name)).policy);
+  const outcome = await budgetFor(env, budgetName(name)).gateSuspend(
+    terms,
+    exact ? DRAIN_WAIT_MS : 0,
+  );
   remember(budgetName(name), {
     since: outcome.since,
     until: outcome.until,
     scope: outcome.scope,
   });
-  return outcome;
+  const now = Date.now();
+  return {
+    ...outcome,
+    exact,
+    drained: exact && outcome.drained,
+    effectiveBy: exact
+      ? outcome.drained
+        ? now
+        : null
+      : now + SUSPENSION_CACHE_MS + LONGEST_WRITE_MS,
+  };
 }
 
-/** Lifts a client's suspension. Idempotent. @returns whether it had one. */
+/**
+ * Lifts a client's suspension. Idempotent. Other isolates go on refusing
+ * for up to `SUSPENSION_CACHE_MS` on the cached path (N13).
+ * @returns whether it had one.
+ * @throws DomainError `not_found` for a name with no client.
+ */
 export async function resumeClient(
   env: Cloudflare.Env,
   name: string,
 ): Promise<boolean> {
+  await existing(env, name);
+  return clearSuspension(env, name);
+}
+
+/**
+ * Clears a client's suspension, whether or not a client of that name
+ * exists (deleting a client clears it, so one created again under the
+ * name starts free). Creates nothing in an object that holds nothing.
+ */
+export async function clearSuspension(
+  env: Cloudflare.Env,
+  name: string,
+): Promise<boolean> {
   const stub = budgetFor(env, budgetName(name));
-  const was = await withRetry(() => stub.resume());
+  const was = await withRetry(() => stub.gateResume());
   remember(budgetName(name), null);
   return was;
+}
+
+/**
+ * The suspension of the client that proposed a change set, asked of its
+ * object now (an operator's approval must not apply a suspended agent's
+ * staged writes by accident, I45). Null for "default" and "admin".
+ * @throws DomainError `unavailable` when the object cannot be reached
+ *   (an approval fails closed).
+ */
+export async function suspensionOfProposer(
+  env: Cloudflare.Env,
+  client: string,
+): Promise<Suspension | null> {
+  if (client === DEFAULT_CLIENT || client === ADMIN_CLIENT) {
+    return null;
+  }
+  try {
+    const stub = budgetFor(env, budgetName(client));
+    return await withRetry(() => stub.gateSuspension());
+  } catch (error) {
+    log("warn", "client gate unavailable", errorFields(error));
+    throw unreachable();
+  }
+}
+
+/**
+ * Records, in the proposing client's log, a change set an operator
+ * applied for it: once, after the answer, lost if it does not arrive.
+ */
+export async function recordApplied(
+  env: Cloudflare.Env,
+  client: string,
+  facts: ActivityFacts,
+  outcome: WriteOutcome,
+): Promise<void> {
+  if (client === DEFAULT_CLIENT || client === ADMIN_CLIENT) {
+    return;
+  }
+  try {
+    await budgetFor(env, budgetName(client)).gateRecord({
+      facts,
+      at: Date.now(),
+      outcome,
+    });
+  } catch (error) {
+    droppedEntries += 1;
+    log("warn", "activity entry not recorded", errorFields(error));
+  }
 }
 
 /**
@@ -558,7 +780,10 @@ export function activityFilter(url: URL): ActivityFilter {
   };
 }
 
-/** A client's suspension with its reason, and a page of its log. */
+/**
+ * A client's suspension with its reason, and a page of its log.
+ * @throws DomainError `not_found` for a name with no client.
+ */
 export async function clientActivity(
   env: Cloudflare.Env,
   name: string,
@@ -573,10 +798,11 @@ export async function clientActivity(
     readonly suspension: Suspension | null;
   }
 > {
+  await existing(env, name);
   const stub = budgetFor(env, budgetName(name));
   const [suspension, page] = await Promise.all([
-    withRetry(() => stub.suspension()),
-    withRetry(() => stub.activity(query)),
+    withRetry(() => stub.gateSuspension()),
+    withRetry(() => stub.gateActivity(query)),
   ]);
   return { ...page, suspension };
 }

@@ -5,9 +5,13 @@
  *
  * Suspension. An operator suspends a client (`POST
  * /admin/clients/<name>/suspend`); from then on the object admits none of
- * its writes. Every write of a named client is admitted here before it is
- * routed (src/worker/gate.ts), so the flag is seen by the very next write,
- * wherever it comes from: no cache sits between the two. A suspension
+ * its writes. The writes of a client on the exact path (one with a write
+ * budget, or `policy.exactSuspension`) are admitted here before they are
+ * routed (src/worker/gate.ts), so the flag is seen by the very next one,
+ * wherever it comes from: no cache sits between the two. Every other
+ * client's Worker reads the flag through a per-isolate cache, at most
+ * every 10 seconds, and records its writes here after the fact
+ * (`recordEntry`). A suspension
  * stops everything the client does (`scope: "all"`) or only its writes
  * (`"writes"`), and lasts until an operator resumes the client, or until
  * the time it was given (`until`), when it ends by itself: the clock
@@ -21,8 +25,14 @@
  * the Worker never finishes (its isolate died) lapses after
  * `TICKET_LEASE_MS`.
  *
- * Activity. A finished ticket becomes one entry of the log; a lapsed one
- * becomes an entry with an unknown outcome, never a made-up one. An entry
+ * Activity. A finished ticket becomes one entry of the log, as does a write
+ * recorded after the fact; a lapsed ticket becomes an entry with an
+ * unknown outcome, never a made-up one. A finished write with no
+ * Idempotency-Key that repeats the newest entry (same route, method,
+ * status, error code, credential, minted token and grant: a lease renewal,
+ * an empty claim) is counted into it (`count`, `lastAt`) instead of
+ * taking an entry of its own, so polling does not push the rest out. An
+ * entry
  * holds only what `ActivityFacts` lists: fixed route names and methods,
  * statuses and error codes, ids the service or the caller generated (the
  * request id, the caller's own `x-request-id`, a minted token's id, an
@@ -68,6 +78,10 @@ export interface ActivityEntry extends ActivityFacts {
   readonly error: string | null;
   /** "done": the status is what was answered; "unknown": never reported. */
   readonly outcome: "done" | "unknown";
+  /** How many like writes in a row it stands for (1 but for repeats). */
+  readonly count: number;
+  /** When the last of them was admitted (`at` for a single write). */
+  readonly lastAt: number;
 }
 
 /** A page of the log, newest first. */
@@ -114,7 +128,7 @@ export type Admission =
     };
 
 /** What `suspend` answers. */
-export interface SuspendOutcome {
+export interface DrainOutcome {
   readonly since: number;
   readonly until: number | null;
   readonly scope: SuspensionScope;
@@ -122,6 +136,19 @@ export interface SuspendOutcome {
   readonly drained: boolean;
   /** Writes admitted before the suspension and still running. */
   readonly inFlight: number;
+}
+
+/** What `POST /admin/clients/<name>/suspend` answers (src/worker/gate.ts). */
+export interface SuspendOutcome extends DrainOutcome {
+  /** Whether the client's writes are admitted here (the exact path). */
+  readonly exact: boolean;
+  /**
+   * When no write of the client is running any more, as far as the
+   * service can tell: on the exact path, when the drain ended (null when
+   * it did not); else now plus the isolates' cache time and the longest
+   * write. `drained` is true only on the exact path.
+   */
+  readonly effectiveBy: number | null;
 }
 
 /** The most entries one client's log keeps. */
@@ -166,10 +193,15 @@ export const GATE_STATEMENTS: readonly string[] = [
      error TEXT,
      token_id TEXT,
      grant_id TEXT,
-     facts TEXT NOT NULL
+     facts TEXT NOT NULL,
+     count INTEGER NOT NULL DEFAULT 1,
+     last_at INTEGER
    )`,
   "CREATE INDEX activity_token ON activity (token_id, seq)",
   "CREATE INDEX activity_grant ON activity (grant_id, seq)",
+  // Trimming by age and lapsing tickets read these, not the whole table.
+  "CREATE INDEX activity_at ON activity (at)",
+  "CREATE INDEX tickets_lease ON tickets (lease_until)",
 ];
 
 /** The next value of a counter: 1, 2, 3... never reused. */
@@ -319,6 +351,35 @@ function append(
   now: number,
 ): void {
   const facts = JSON.parse(factsJson) as ActivityFacts;
+  if (outcome !== null && facts.idempotencyKeyRef === null) {
+    const newest = sql
+      .exec<{
+        seq: number;
+        finished_at: number | null;
+        status: number | null;
+        error: string | null;
+        facts: string;
+      }>(
+        "SELECT seq, finished_at, status, error, facts FROM activity ORDER BY seq DESC LIMIT 1",
+      )
+      .toArray()[0];
+    if (
+      newest !== undefined &&
+      newest.finished_at !== null &&
+      newest.status === outcome.status &&
+      newest.error === outcome.error &&
+      repeats(JSON.parse(newest.facts) as ActivityFacts, facts)
+    ) {
+      sql.exec(
+        `UPDATE activity SET count = count + 1, last_at = MAX(COALESCE(last_at, at), ?),
+           finished_at = ? WHERE seq = ?`,
+        admittedAt,
+        now,
+        newest.seq,
+      );
+      return;
+    }
+  }
   const seq = next(sql, "seq");
   sql.exec(
     `INSERT INTO activity (seq, at, finished_at, status, error, token_id, grant_id, facts)
@@ -333,6 +394,52 @@ function append(
     factsJson,
   );
   sql.exec("DELETE FROM activity WHERE seq <= ?", seq - ACTIVITY_MAX_ENTRIES);
+}
+
+/** Whether a write repeats an entry: the same kind of request, by the same caller. */
+function repeats(entry: ActivityFacts, write: ActivityFacts): boolean {
+  return (
+    entry.idempotencyKeyRef === null &&
+    entry.route === write.route &&
+    entry.method === write.method &&
+    entry.auth === write.auth &&
+    entry.tokenId === write.tokenId &&
+    entry.grantId === write.grantId
+  );
+}
+
+/**
+ * Records a write that took no ticket (the Worker's path for a client
+ * without a write budget), as one entry, or counted into the newest.
+ * Not idempotent: sent once, and lost if it does not arrive.
+ */
+export function recordEntry(
+  sql: SqlStorage,
+  facts: ActivityFacts,
+  admittedAt: number,
+  outcome: { status: number; error: string | null },
+  now: number,
+): void {
+  append(
+    sql,
+    admittedAt,
+    JSON.stringify(factsOnly(facts)),
+    outcomeOnly(outcome),
+    now,
+  );
+  trimActivity(sql, now);
+}
+
+/** Only a status and a known-length code of what the Worker reports. */
+function outcomeOnly(outcome: { status: number; error: string | null }): {
+  status: number;
+  error: string | null;
+} {
+  return {
+    status: Number.isSafeInteger(outcome.status) ? outcome.status : 0,
+    error:
+      typeof outcome.error === "string" ? outcome.error.slice(0, 64) : null,
+  };
 }
 
 /** Trims entries older than the log keeps. */
@@ -363,10 +470,7 @@ export function finishTicket(
   if (row === undefined) {
     return false;
   }
-  const status = Number.isSafeInteger(outcome.status) ? outcome.status : 0;
-  const error =
-    typeof outcome.error === "string" ? outcome.error.slice(0, 64) : null;
-  append(sql, row.admitted_at, row.facts, { status, error }, now);
+  append(sql, row.admitted_at, row.facts, outcomeOnly(outcome), now);
   trimActivity(sql, now);
   return true;
 }
@@ -430,8 +534,10 @@ export function readActivity(
       status: number | null;
       error: string | null;
       facts: string;
+      count: number;
+      last_at: number | null;
     }>(
-      `SELECT seq, at, finished_at, status, error, facts FROM activity
+      `SELECT seq, at, finished_at, status, error, facts, count, last_at FROM activity
        WHERE seq < ?
          AND (? IS NULL OR token_id = ?)
          AND (? IS NULL OR grant_id = ?)
@@ -468,6 +574,8 @@ export function readActivity(
       status: row.status,
       error: row.error,
       outcome: row.finished_at === null ? "unknown" : "done",
+      count: row.count,
+      lastAt: row.last_at ?? row.at,
     };
   });
   const last = entries[entries.length - 1];

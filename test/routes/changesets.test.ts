@@ -9,13 +9,14 @@
  */
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG } from "../../src/core/config";
 import {
   coordinatorOfChangeset,
   type Coordinator,
 } from "../../src/coordinator/coordinator";
 import { clearClientCache } from "../../src/worker/clients";
+import { clearSuspensionCache } from "../../src/worker/gate";
 import { clearSchemaCache } from "../../src/worker/schemas";
 import {
   call,
@@ -27,6 +28,7 @@ import {
 
 afterEach(() => {
   clearClientCache();
+  clearSuspensionCache();
   clearSchemaCache();
 });
 
@@ -571,6 +573,75 @@ describe("deciding", () => {
     );
     expect(viaData.status).toBe(401);
     await viaData.body?.cancel();
+  });
+});
+
+describe("a suspended proposer", () => {
+  it("cannot have its change set applied until resumed, and the applied set is in its log", async () => {
+    for (const scope of ["all", "writes"] as const) {
+      // semguard: -typescript/no-await-in-loop -- one scope at a time
+      const agent = await createClient();
+      const key = `{${unique("susp")}}:a`;
+      // semguard: -typescript/no-await-in-loop -- as above
+      const changeset = await staged(
+        { writes: [{ key, value: "v" }] },
+        { token: agent.token },
+      );
+      // semguard: -typescript/no-await-in-loop -- as above
+      const suspended = await callJson(
+        "POST",
+        `/admin/clients/${agent.name}/suspend`,
+        { scope },
+      );
+      expect(suspended.status).toBe(200);
+      // semguard: -typescript/no-await-in-loop -- as above
+      await suspended.body?.cancel();
+      // semguard: -typescript/no-await-in-loop -- as above
+      const refused = await decide(changeset.id, "approve");
+      expect(refused.status, scope).toBe(403);
+      // semguard: -typescript/no-await-in-loop -- as above
+      expect((await refused.json<ErrorBody>()).error).toBe("client_suspended");
+      // semguard: -typescript/no-await-in-loop -- as above
+      expect(await valueOf(key)).toBeNull();
+      // Rejecting it stays possible; here the operator resumes instead.
+      // semguard: -typescript/no-await-in-loop -- as above
+      const resumed = await call(`/admin/clients/${agent.name}/resume`, {
+        method: "POST",
+      });
+      expect(resumed.status).toBe(200);
+      // semguard: -typescript/no-await-in-loop -- as above
+      await resumed.body?.cancel();
+      // semguard: -typescript/no-await-in-loop -- as above
+      const decision = await decided(changeset.id, "approve");
+      expect(decision.changeset.state).toBe("applied");
+      // semguard: -typescript/no-await-in-loop -- as above
+      await vi.waitFor(async () => {
+        const log = await (
+          await call(`/admin/clients/${agent.name}/activity`)
+        ).json<{
+          entries: { route: string; status: number; keys: number | null }[];
+        }>();
+        expect(log.entries).toContainEqual(
+          expect.objectContaining({ status: 200, keys: 1 }),
+        );
+      });
+    }
+  });
+
+  it("can still have its change set rejected", async () => {
+    const agent = await createClient();
+    const changeset = await staged(
+      { writes: [{ key: `{${unique("rej")}}:a`, value: "v" }] },
+      { token: agent.token },
+    );
+    const suspended = await callJson(
+      "POST",
+      `/admin/clients/${agent.name}/suspend`,
+      {},
+    );
+    await suspended.body?.cancel();
+    const decision = await decided(changeset.id, "reject");
+    expect(decision.changeset.state).toBe("rejected");
   });
 });
 
