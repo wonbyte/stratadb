@@ -31,6 +31,9 @@ and the docs site do not ship in the Worker.
 - P6 Repository contributor: opens pull requests, possibly from a fork. Controls: code and the pipeline
   file of the PR. Trusted for: nothing until merged.
 - P7 Cloudflare account and the GitHub repository's admins: trusted (out of scope).
+- P8 OAuth MCP client: an application (a hosted agent such as a claude.ai connector) holding an OAuth
+  access token that a P2 or P3 delegated to it on the consent page (S12). Controls: `POST /mcp` requests
+  with that token. Trusted for: what the delegating token may do, or less, through `/mcp` only.
 
 ## Assets
 
@@ -126,6 +129,13 @@ and the docs site do not ship in the Worker.
   `EXPORT_LEAVES_JURISDICTION` repeats it (`src/backup/export.ts` `exportRefusal`, test/backup/export.test.ts), and
   with it the exported data may leave the jurisdiction. Source: docs/deploying.md "Data residency".
 
+- N12 An OAuth code or refresh token honoured twice when it is redeemed twice at once from two
+  locations, and an OAuth revocation taking up to about two minutes to be seen everywhere. Reason: the
+  records are in Workers KV, which has no conditional write and caches reads (as N4); only the holder of
+  the code and its PKCE verifier, or of the refresh token, can race it, and a reuse seen later revokes the
+  grant. Exact single use would need the records in a Durable Object. Source: `src/worker/oauth.ts` header,
+  docs/api.md "OAuth for MCP".
+
 ## Validation
 
 - V1 A finding names the request (method, path, headers that matter), the token class that sends it
@@ -151,6 +161,8 @@ and the docs site do not ship in the Worker.
     ones, so guesses can neither cost lookups nor evict real clients' records. Accepted: an address over its
     limit is still let in with a correct token, since refusing it would lock out every client behind a shared
     address while one caller keeps guessing; a 256-bit token is not guessable within any budget.
+    The one other exception is the OAuth endpoints of the MCP server, while the operator has turned them
+    on (S12, I40).
     Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes` (which also holds that
     `refuseWritesWhenReadOnly` runs before any routing).
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
@@ -467,7 +479,7 @@ and the docs site do not ship in the Worker.
 
 ### S8 MCP endpoint
 
-- paths: `src/routes/mcp.ts`, `src/routes/data.ts`
+- paths: `src/routes/mcp.ts`, `src/routes/mcp-resources.ts`, `src/routes/mcp-prompts.ts`, `src/routes/data.ts`
 - reached by: P2, P3 (through an AI agent holding their token); P1 only as far as S1 lets it
 - input: one JSON-RPC message per `POST /mcp`: a tool's name and arguments
 - invariants:
@@ -482,7 +494,10 @@ and the docs site do not ship in the Worker.
     (I5, I7, I9, I21, I23) is the data route's own, there is no `fetch` (G3), no path to `/admin` (I11)
     and no new path to a Durable Object. Tool arguments are checked against the tool's schema first, and
     never logged (G1): the log line names the tool and the status. A browser request from another origin
-    is refused (DNS rebinding). Enforced: `src/index.ts` `route`, `src/routes/mcp.ts`
+    is refused (DNS rebinding). A resource read (`resources/read`, `src/routes/mcp-resources.ts`) is made
+    the same way, as a GET of the data route its URI names; `resources/list` lists only the scope's own
+    key prefixes; prompts (`src/routes/mcp-prompts.ts`) are text and call nothing; there are no
+    subscriptions. Enforced: `src/index.ts` `route`, `src/routes/mcp.ts`
     (`answerMcp`, `innerRequest`, `dataRoute`), `src/routes/data.ts` `handleData`; checked by semguard
     `mcp-reaches-data-routes-only` (mcp.ts names no module that reaches an object, R2 or the cache, and no
     handler but `handleData`, which it calls only after the read-only gate; `handleData` is called nowhere
@@ -641,6 +656,89 @@ and the docs site do not ship in the Worker.
     `src/routes/data.ts` (`handleData`, `countedWrite`), `src/routes/ledger.ts` `postTransfer`,
     `src/budget/budget.ts`; tested by test/budget/budget.test.ts and test/routes/guard-rails.test.ts.
 - sinks: the coordinators (S4), the Budget objects, Workers KV (minted tokens' hashes)
+
+### S12 OAuth for MCP clients
+
+- paths: `src/routes/oauth.ts`, `src/worker/oauth.ts`, `src/worker/auth.ts` (`requireConsentToken`,
+  `clientOfOAuthToken`'s call), `src/index.ts` `route`, `src/routes/admin.ts` (`/admin/oauth/grants`)
+- reached by: P1 (the metadata, registration, the consent page, the token and revocation endpoints); P2, P3 by
+  typing their token on the consent page; P8 an MCP client (a hosted agent such as a claude.ai connector)
+  holding an OAuth access token; P5 listing and revoking grants
+- input: registration metadata (redirect URIs, a name), authorization request parameters (client id,
+  redirect URI, PKCE challenge, state, resource), the consent form (a data token, narrowing), token requests
+  (code, verifier, refresh token), the `Authorization` header of `/mcp`
+- off by default: served only while the runtime configuration's `oauthEnabled` is on (an operator action,
+  P5); with it off these paths are routed like any other (401, then 404) and no OAuth token is accepted.
+- threats considered:
+  - Phishing the consent: an attacker registers a client named like a trusted one and sends a person the
+    authorization link. The page names the application as it registered itself and the host it will send
+    the person back to, warns to continue only from an application they just started, and the grant is
+    bounded by the token they type (never wider, I43). Accepted: a person who types a token for an
+    attacker's application delegates it (P2/P3 trusted with their token).
+  - Code interception (another app on the redirect URI, logs, referrers): PKCE `S256` is required for every
+    client (`plain` and none refused), codes live 60 seconds, are single-use, bound to the client id and
+    redirect URI, and a code presented again revokes what it issued.
+  - Token theft: access tokens live an hour, are audience-bound (the origin's `/mcp`, RFC 8707) and open
+    nothing else; refresh tokens rotate, and a reused one revokes the grant; only SHA-256 digests are
+    stored; nothing is logged.
+  - Open redirect: the Worker redirects only to a redirect URI registered for the client, compared whole;
+    an unknown client or URI gets an error page. Registered URIs are `https`, or `http` to loopback only.
+  - CSRF and login CSRF on the consent form: the form's nonce is single-use and names the authorization
+    request (nothing of it is taken from the form), it is bound to a `__Host-`, `HttpOnly`,
+    `SameSite=Strict` cookie of the browser that opened it, and a POST with a foreign `Origin` or
+    `Sec-Fetch-Site` is refused. There are no ambient credentials to ride: the person types the token.
+  - Clickjacking and injection on the consent page: `frame-ancestors 'none'`, `X-Frame-Options: DENY`, no
+    script at all (CSP `default-src 'none'`, styles by nonce), every client-supplied value HTML-escaped,
+    `form-action` limited to this origin and the client's redirect origin, `Referrer-Policy: no-referrer`.
+  - Mix-up: the redirect carries `iss` (RFC 9207), and the metadata says so.
+  - Registration spam: rate limited per address before anything (I40), bounded bodies and fields, and an
+    unused registration expires in a day. Accepted: within the rate limit, an attacker can make KV writes
+    (N1).
+  - Token guessing at the consent form: counted per address like any anonymous request (I40); tokens are
+    256-bit.
+  - Delegation chains: an OAuth token, a minted child token (`sdbt_...`, I33) or a Workers OIDC token is
+    refused on the consent page, so a delegation is only ever made from a token the operator issued; the
+    admin token is refused there (I2). An OAuth caller cannot mint, list or revoke child tokens
+    (`requireDelegation` refuses `auth: "oauth"`), whatever its client's policy says.
+  - Dropping the guard rails: a grant stores a scope but no policy. An OAuth caller is held to its client's
+    policy as it stands at each request (approvals, I32; budgets, I34), read with the check that the
+    client still stands, with `delegation` always false; the consent page offers nothing to loosen.
+- invariants:
+  - I40 The OAuth endpoints are the only paths besides `/health` served without a bearer token, exactly
+    the seven `isOAuthPath` lists, only while `oauthEnabled` is on, each request rate limited per address
+    before it is handled, and they reach no data route, Durable Object, R2 object or `/admin` action.
+    Enforced: `src/index.ts` `route`, `src/routes/oauth.ts` (`OAUTH_PATHS`, `isOAuthPath`, `handleOAuth`);
+    checked by semguard `authenticated-routes` (the exception is an `if` on `isOAuthPath` with
+    `enforceRateLimit` before `handleOAuth`; `OAUTH_PATHS` holds only those literals; `oauth.ts` reaches no
+    other route module and no module of the data) and `admin-token-routes` (no operator function), and by
+    test/routes/oauth.test.ts ("OAuth off", "rate limits every OAuth request").
+  - I41 Codes, access and refresh tokens, form nonces and the consent cookie are stored only as SHA-256
+    digests, under the CONFIG namespace's `oauth:` keys, written only by `src/worker/oauth.ts`; tokens come
+    from `crypto.getRandomValues` (G7); the token typed on the consent page is checked as a bearer token
+    (`requireConsentToken`: constant time, I3) and never stored, echoed or logged; PKCE verifiers are
+    compared as digests in constant time. Checked by semguard `kv-writers`, `kv-writers-typed`,
+    `constant-time-secret-compare`, `crypto-randomness`, `no-logged-secrets`.
+  - I42 An OAuth access token opens only `POST /mcp` of the origin it was issued for, as the client whose
+    token authorized it, while OAuth is on, its grant stands (not revoked, not reused), and that client
+    still exists with the creation time it had when it authorized (so deleting the client, or creating it
+    again, revokes every grant). It acts with that client's policy as it stands at each use (approvals,
+    I32; budgets, I34: its tool calls reach `handleData`, so writes and transfers are counted and reads are
+    not), never with delegation (I33), and its changes name that client (I28). It never opens a data route
+    directly, `/tokens`, `/admin` (I2), or another deployment. Enforced: `src/worker/oauth.ts` `clientOfOAuthToken` (`standingPolicy`), `src/worker/delegation.ts`
+    `requireDelegation`, called from `src/worker/auth.ts` for
+    `scope === "api"` only (semguard `admin-token-routes`), with `oauth` set from the configuration in
+    `route`; test/routes/oauth.test.ts.
+  - I43 A grant's scope is never wider than the token that authorized it: read-only may only be added, the
+    ledger level only lowered, key prefixes only narrowed (each under one of the client's, validated as a
+    request's prefix, semguard `scope-prefixes-validated`); account prefixes are the client's. Every MCP
+    tool call and resource read with it goes through the data route's own checks (I26). Enforced:
+    `src/worker/oauth.ts` `narrowScope`; test/routes/oauth.test.ts ("narrows the scope").
+  - I44 A code is redeemed only by the client it was issued to, with the redirect URI it was asked for and
+    the PKCE verifier of its `S256` challenge, within 60 seconds, once; a refresh token only by its client,
+    once (rotation; a reuse revokes the grant). Enforced: `src/worker/oauth.ts` `redeemCode`,
+    `refreshTokens`; test/routes/oauth.test.ts ("token endpoint refusals", "rotates refresh tokens"). Not
+    exact under races (N12).
+- sinks: Workers KV (CONFIG `oauth:`), and through I42, the data routes via `/mcp` (S8).
 
 ## Global invariants
 

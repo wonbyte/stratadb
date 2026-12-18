@@ -41,6 +41,7 @@ import {
   type BudgetPolicy,
   type ClientPolicy,
   type ClientScope,
+  type CredentialKind,
   type Delegation,
 } from "./clients";
 
@@ -216,12 +217,20 @@ export const MAX_MINT_BODY_BYTES = 16_384;
 /**
  * @throws DomainError `forbidden` unless the caller may manage child
  *   tokens: a client token, or an OIDC token, of a client whose policy
- *   allows delegation; never a child token itself.
+ *   allows delegation; never a child token itself, nor an OAuth access
+ *   token (oauth.ts): a delegation is never made from another one.
  */
 export function requireDelegation(
   delegation: Delegation | null,
   policy: ClientPolicy,
+  auth: CredentialKind | null,
 ): void {
+  if (auth === "oauth") {
+    throw new DomainError(
+      "forbidden",
+      "an OAuth access token may not mint, list or revoke tokens",
+    );
+  }
   if (delegation !== null) {
     throw new DomainError(
       "forbidden",

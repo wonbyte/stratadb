@@ -15,7 +15,22 @@
 % without credentials. A route handler is called only from `route` or from
 % another route module (`handleAdmin` hands /admin/shards to
 % `handleShardAdmin`), so nothing reaches one around the checks.
-% CONTRIBUTING.md, "Security rules".
+%
+% The other exception is the OAuth endpoints of the MCP server
+% (THREAT-MODEL.md, S12, I40): a client registers and gets its token
+% there, so it has none yet. `route` may hand a request to `handleOAuth`
+% before the token check, but only inside an `if` whose condition calls
+% `isOAuthPath` (src/routes/oauth.ts), and only after an `enforceRateLimit`
+% call in that branch: anonymous, but rate limited first. `isOAuthPath`
+% does nothing but `OAUTH_PATHS.has(...)`, and `OAUTH_PATHS` is a
+% `new Set([...])` of string literals, each one of exactly these seven
+% paths: /.well-known/oauth-protected-resource (and its /mcp form),
+% /.well-known/oauth-authorization-server, /oauth/register,
+% /oauth/authorize, /oauth/token and /oauth/revoke. And
+% src/routes/oauth.ts reaches no other route module and no module that
+% reaches a Durable Object, R2 or the data (cluster, coordinator, shard,
+% directory, slots, backup, operator, kv, ledger), so the exception opens
+% no data. CONTRIBUTING.md, "Security rules".
 
 routing_call(E, W, File, Line) :-
   ts:expr(E, W, call, Callee, File, Line),
@@ -48,18 +63,37 @@ in_health_branch(W, Line) :-
   routing_call(_, W, _, Line),
   health_branch(W, From, To), From <= Line, Line <= To.
 
+% The lines of an `if` whose condition calls src/routes/oauth.ts's
+% `isOAuthPath`; a `handleOAuth` call in it after an `enforceRateLimit`
+% call in it.
+oauth_branch(W, From, To) :-
+  ts:statement(S, _, "if", _, From),
+  ts:statement_node(S, Id),
+  ts:node(Id, _, From, To, _),
+  ts:expr(C, W, call, isOAuthPath, "src/index.ts", From),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/routes/oauth.ts#isOAuthPath").
+in_oauth_branch(W, Line) :-
+  routing_call(E, W, _, Line),
+  ts:expr(E, _, call, handleOAuth, _, _),
+  oauth_branch(W, From, To), From <= Line, Line <= To,
+  ts:expr(_, W, call, enforceRateLimit, _, Limit),
+  From <= Limit, Limit < Line.
+
 found(File, Line, Guard) :-
   routing_call(_, W, File, Line),
   router(W),
   guard_at(W, Guard, At),
   Line < At,
-  !in_health_branch(W, Line).
+  !in_health_branch(W, Line),
+  !in_oauth_branch(W, Line).
 found(File, Line, Guard) :-
   routing_call(_, W, File, Line),
   router(W),
   guard(Guard),
   !guarded(W, Guard),
-  !in_health_branch(W, Line).
+  !in_health_branch(W, Line),
+  !in_oauth_branch(W, Line).
 
 % A route handler called from outside the routing function and the route
 % modules.
@@ -71,5 +105,54 @@ found(File, Line, Target) :-
   ts:names(Callee, Target),
   matchesRegex(Target, "^src/routes/[a-z-]+\.ts#handle"),
   !router(W).
+
+% The OAuth paths: only these literals, read only by `isOAuthPath`.
+oauth_path("/.well-known/oauth-protected-resource").
+oauth_path("/.well-known/oauth-protected-resource/mcp").
+oauth_path("/.well-known/oauth-authorization-server").
+oauth_path("/oauth/register").
+oauth_path("/oauth/authorize").
+oauth_path("/oauth/token").
+oauth_path("/oauth/revoke").
+oauth_paths_set(I) :-
+  ts:binding(B, _, "const", "OAUTH_PATHS", "src/routes/oauth.ts", _),
+  ts:binding_init(B, I).
+oauth_paths_array(I, A) :-
+  oauth_paths_set(I),
+  ts:expr(I, _, new, "Set", _, _),
+  ts:argument(I, 0, A),
+  ts:expr(A, _, array, _, _, _).
+set_of_array(I) :- oauth_paths_array(I, _).
+found(File, Line, "OAUTH_PATHS is not a Set of literals") :-
+  oauth_paths_set(I),
+  !set_of_array(I),
+  ts:expr(I, _, _, _, File, Line).
+listed_path(X) :- ts:expr(X, _, string, P, _, _), oauth_path(P).
+found(File, Line, "OAUTH_PATHS") :-
+  oauth_paths_array(_, A),
+  ts:expr_node(A, NA),
+  ts:parent(NX, NA),
+  ts:expr_node(X, NX),
+  !listed_path(X),
+  ts:expr(X, _, _, _, File, Line).
+is_oauth_fn(W) :-
+  ts:binding(W, _, function, "isOAuthPath", "src/routes/oauth.ts", _).
+paths_name(O) :- ts:expr(O, _, name, "OAUTH_PATHS", _, _).
+found(File, Line, "isOAuthPath") :-
+  is_oauth_fn(W),
+  ts:expr(_, W, call, Method, File, Line),
+  Method != "has".
+found(File, Line, "isOAuthPath") :-
+  is_oauth_fn(W),
+  ts:expr(C, W, call, has, File, Line),
+  ts:operand(C, 0, M),
+  ts:operand(M, 0, O),
+  !paths_name(O).
+found(File, Line, Target) :-
+  ref(_, Target, Kind, File, Line),
+  File = "src/routes/oauth.ts",
+  matchesRegex(Kind, "^(call|value|use)$"),
+  matchesRegex(Target, "^src/((cluster|coordinator|shard|directory|slots|backup|operator|kv|ledger)/|routes/[a-z-]+\.ts#)"),
+  !startsWith(Target, "src/routes/oauth.ts#").
 
 found(File, Line, Problem)

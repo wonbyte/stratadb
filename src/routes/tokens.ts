@@ -7,7 +7,8 @@
  *   DELETE /tokens/<id>   revoke one (204, idempotent)
  *
  * Only a client token, or an OIDC token, of a client whose policy allows
- * delegation may use them; a child token may not (no chains). Nothing
+ * delegation may use them; a child token or an OAuth access token may not
+ * (no chains). Nothing
  * here reaches a Durable Object: the records are in Workers KV.
  */
 
@@ -29,7 +30,7 @@ import {
 
 /** The token is in this response only; it is not stored and not logged. */
 async function postToken(ctx: RequestContext): Promise<Response> {
-  requireDelegation(ctx.delegation, ctx.policy);
+  requireDelegation(ctx.delegation, ctx.policy, ctx.auth);
   const body = await readJsonObject(ctx.request, MAX_MINT_BODY_BYTES);
   const minted = await mintChild(
     ctx.env,
@@ -47,12 +48,12 @@ async function postToken(ctx: RequestContext): Promise<Response> {
 }
 
 async function getTokens(ctx: RequestContext): Promise<Response> {
-  requireDelegation(ctx.delegation, ctx.policy);
+  requireDelegation(ctx.delegation, ctx.policy, ctx.auth);
   return jsonResponse(200, { tokens: await listChildren(ctx.env, ctx.client) });
 }
 
 async function deleteToken(ctx: RequestContext, id: string): Promise<Response> {
-  requireDelegation(ctx.delegation, ctx.policy);
+  requireDelegation(ctx.delegation, ctx.policy, ctx.auth);
   await revokeChild(ctx.env, ctx.client, id);
   const tokenId: string = id;
   const client: string = ctx.client;

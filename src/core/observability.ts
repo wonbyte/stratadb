@@ -142,6 +142,19 @@ export function routeNameOf(pathname: string): string {
       return "/admin";
     case "mcp":
       return parts.length === 2 ? "/mcp" : "other";
+    case "oauth":
+      // The OAuth endpoints (routes/oauth.ts): fixed names, no values.
+      return parts.length === 3 &&
+        (second === "register" ||
+          second === "authorize" ||
+          second === "token" ||
+          second === "revoke")
+        ? `/oauth/${second}`
+        : "other";
+    case ".well-known":
+      return second !== undefined && second.startsWith("oauth-")
+        ? "/.well-known/oauth"
+        : "other";
     default:
       return "other";
   }

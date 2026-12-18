@@ -9,6 +9,8 @@
 % bindings that let a Worker's OIDC token act as a client,
 % src/worker/delegation.ts (`mintChild`, `revokeChild`, `revokeChildren`)
 % the hashes of child tokens a client mints within its own scope, and
+% src/worker/oauth.ts the OAuth records of the MCP server (registrations,
+% consent forms, codes, grants and token hashes, I41), and
 % src/cluster/residency.ts (`requireResidency`) the jurisdiction the deployment's
 % data is in, once, when nothing is recorded yet. SHARD_MAP holds the
 % routing hint, written only by the Directory (src/directory/store.ts), which
@@ -22,6 +24,7 @@
 writer("CONFIG", "src/worker/clients.ts").
 writer("CONFIG", "src/core/config.ts").
 writer("CONFIG", "src/worker/oidc.ts").
+writer("CONFIG", "src/worker/oauth.ts").
 writer("CONFIG", "src/worker/delegation.ts").
 writer("CONFIG", "src/cluster/residency.ts").
 writer("SHARD_MAP", "src/directory/store.ts").

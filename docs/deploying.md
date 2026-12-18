@@ -550,6 +550,35 @@ leaves it in shell history):
 Wrangler does not read `cloudflare.config.ts`, so `--name` is required;
 use your Worker's name if you changed it.
 
+### OAuth for MCP clients
+
+Hosted MCP clients, such as claude.ai custom connectors, connect to
+`/mcp` with OAuth rather than a bearer token they are handed
+([OAuth for MCP](api.md#oauth-for-mcp), [agents](agents.md#add-stratadb-to-claudeai)).
+It is off by default. Turn it on in the runtime configuration; nothing
+needs deploying:
+
+```sh
+curl -sS https://<host>/admin/config -H "Authorization: Bearer $ADMIN_TOKEN" \
+  | jq '.oauthEnabled = true' \
+  | curl -sS -X PUT https://<host>/admin/config \
+      -H "Authorization: Bearer $ADMIN_TOKEN" \
+      -H "content-type: application/json" --data @-
+```
+
+It takes effect everywhere within about 90 seconds; setting it back to
+`false` refuses every OAuth token as fast. While it is on, seven paths
+answer without a token (the metadata under `/.well-known`, and
+`/oauth/register`, `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`),
+rate limited per address; anyone can register a client (registrations
+cost a KV write each and expire in a day unless used), but a token is
+only issued after a person types a valid stratadb token on the consent
+page. Give the people who will connect agents client tokens scoped to
+what those agents need: a grant is never wider than the token that made
+it. The metadata names the host the request came in on, so connect
+agents through one host (your custom domain, or `workers.dev`): a token
+issued on one is refused on the other.
+
 ### The docs site
 
 These pages are also published as a static site (`npm run docs` builds

@@ -79,8 +79,11 @@ A request's path:
   `tokens.ts` (`/tokens`, minted tokens), `whoami.ts` (data); `mcp.ts`
   (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
-  `mcp-reaches-data-routes-only`); `admin.ts`, `backup.ts` (`/admin`,
-  admin token only). Helpers:
+  `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,
+  prompts in `mcp-prompts.ts`); `oauth.ts` (the OAuth endpoints for MCP
+  clients, opt-in by `oauthEnabled`, the one routed before the token
+  check besides /health; records in `src/worker/oauth.ts`); `admin.ts`,
+  `backup.ts` (`/admin`, admin token only). Helpers:
   `src/worker/http.ts` (`dispatch`, bounded body reads, `errorResponse`),
   `src/core/validation.ts` (path and body validators), `src/worker/scope.ts`
   (a token's key and ledger scope), `src/worker/dry-run.ts` (the
@@ -156,7 +159,8 @@ Around the code:
 From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
 
 - Every route but `/health` is rate limited and authenticated before it
-  is routed [I1].
+  is routed [I1]; the one exception is the seven OAuth endpoints, rate
+  limited first, served only while `oauthEnabled` is on [I40].
 - `/admin` takes only the admin token; data tokens never reach it, and no
   data route reaches an operator action [I2, I11].
 - Tokens are compared in constant time over SHA-256; client tokens are

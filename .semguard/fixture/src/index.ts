@@ -3,6 +3,7 @@
 
 import { handleAdmin } from "./routes/admin";
 import { handleKv } from "./routes/kv";
+import { handleOAuth, isOAuthPath } from "./routes/oauth";
 
 declare function requireBearerToken(
   r: Request,
@@ -86,4 +87,46 @@ export async function badAdminBranch(request: Request, path: string) {
     return handleAdmin(request, path.split("/"));
   }
   return null;
+}
+// Examples of the OAuth exception (authenticated-routes.dl).
+export async function goodOAuth(request: Request, path: string) {
+  if (path === "/health") {
+    return dispatch(request, { GET: () => new Response("ok") });
+  }
+  if (isOAuthPath(path)) {
+    await enforceRateLimit(request);
+    return handleOAuth(request);
+  }
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  await refuseWritesWhenReadOnly(request);
+  return handleKv(request, path);
+}
+export async function badOAuthUnthrottled(request: Request, path: string) {
+  if (isOAuthPath(path)) {
+    return handleOAuth(request);
+  }
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  await refuseWritesWhenReadOnly(request);
+  return handleKv(request, path);
+}
+export async function badOAuthOther(request: Request, path: string) {
+  if (isOAuthPath(path)) {
+    await enforceRateLimit(request);
+    return handleKv(request, path);
+  }
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  await refuseWritesWhenReadOnly(request);
+  return handleKv(request, path);
 }

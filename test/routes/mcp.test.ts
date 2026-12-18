@@ -251,7 +251,7 @@ describe("MCP protocol", () => {
   });
 
   it("answers protocol errors with JSON-RPC errors", async () => {
-    expect((await rpc("resources/list")).error?.code).toBe(-32601);
+    expect((await rpc("sampling/createMessage")).error?.code).toBe(-32601);
     expect((await rpc("tools/call", { arguments: {} })).error?.code).toBe(
       -32602,
     );
@@ -893,6 +893,246 @@ describe("MCP tool requests (injected route)", () => {
       retryAfter: 1,
       idempotencyKey: "mine-1",
     });
+  });
+});
+
+describe("MCP resources", () => {
+  interface Contents {
+    uri: string;
+    mimeType?: string;
+    text?: string;
+    blob?: string;
+  }
+
+  async function read(uri: string, token: string = env.API_TOKEN) {
+    return rpc("resources/read", { uri }, token);
+  }
+
+  async function contents(
+    uri: string,
+    token: string = env.API_TOKEN,
+  ): Promise<Contents> {
+    const body = await read(uri, token);
+    expect(body.error, JSON.stringify(body.error)).toBeUndefined();
+    const list = body.result?.["contents"] as Contents[];
+    expect(list).toHaveLength(1);
+    expect(list[0]?.uri).toBe(uri);
+    return list[0]!;
+  }
+
+  it("advertises resources and prompts, without subscriptions", async () => {
+    const body = await rpc("initialize", { protocolVersion: "2025-11-25" });
+    expect(body.result?.["capabilities"]).toEqual({
+      tools: { listChanged: false },
+      resources: { subscribe: false, listChanged: false },
+      prompts: { listChanged: false },
+    });
+    for (const method of ["resources/subscribe", "resources/unsubscribe"]) {
+      const refused = await rpc(method, { uri: "stratadb://whoami" });
+      expect(refused.error?.code, method).toBe(-32601);
+      expect(refused.error?.message).toContain("kv_changes");
+    }
+  });
+
+  it("lists whoami and the scope's key prefixes as roots, and no keys", async () => {
+    const full = await rpc("resources/list");
+    expect(full.result?.["resources"]).toEqual([
+      expect.objectContaining({ uri: "stratadb://whoami", name: "whoami" }),
+    ]);
+    const tag = unique("res");
+    const token = await scopedToken({ keys: [`{${tag}}:`, `{${tag}}/b`] });
+    const scoped = await rpc("resources/list", {}, token);
+    const uris = (scoped.result?.["resources"] as { uri: string }[]).map(
+      (resource) => resource.uri,
+    );
+    expect(uris).toEqual([
+      "stratadb://whoami",
+      `stratadb://kv-list/${encodeURIComponent(`{${tag}}:`)}`,
+      `stratadb://kv-list/${encodeURIComponent(`{${tag}}/b`)}`,
+    ]);
+  });
+
+  it("lists the templates", async () => {
+    const body = await rpc("resources/templates/list");
+    const templates = (
+      body.result?.["resourceTemplates"] as { uriTemplate: string }[]
+    ).map((template) => template.uriTemplate);
+    expect(templates).toEqual([
+      "stratadb://kv/{key}",
+      "stratadb://kv-list/{prefix}",
+      "stratadb://ledger/accounts/{account_id}",
+      "stratadb://ledger/accounts/{account_id}/entries",
+    ]);
+  });
+
+  it("reads whoami, a text value, a binary value and a listing through the data routes", async () => {
+    const whoami = await contents("stratadb://whoami");
+    expect(whoami.mimeType).toBe("application/json");
+    expect(JSON.parse(whoami.text!)).toEqual(
+      await (await call("/whoami")).json(),
+    );
+
+    const tag = unique("rd");
+    const key = `{${tag}}:a/b c`;
+    await ok("kv_put", { key, value: "héllo" });
+    const text = await contents(`stratadb://kv/${encodeURIComponent(key)}`);
+    expect(text.text).toBe("héllo");
+    expect(text.mimeType).toContain("text/plain");
+
+    const binaryKey = `{${tag}}:bin`;
+    const put = await call(`/kv/${encodeURIComponent(binaryKey)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: new Uint8Array([0, 1, 2, 255]),
+    });
+    expect(put.status).toBeLessThan(300);
+    const binary = await contents(
+      `stratadb://kv/${encodeURIComponent(binaryKey)}`,
+    );
+    expect(binary.blob).toBe(btoa(String.fromCharCode(0, 1, 2, 255)));
+    expect(binary.text).toBeUndefined();
+
+    const listing = await contents(
+      `stratadb://kv-list/${encodeURIComponent(`{${tag}}:`)}`,
+    );
+    const items = JSON.parse(listing.text!).items as { key: string }[];
+    expect(items.map((item) => item.key).sort()).toEqual(
+      [key, binaryKey].sort(),
+    );
+  });
+
+  it("reads ledger accounts and their entries", async () => {
+    const account = unique("racct");
+    await ok("ledger_create_account", { account_id: account });
+    const read = await contents(`stratadb://ledger/accounts/${account}`);
+    expect(JSON.parse(read.text!)).toMatchObject({
+      accountId: account,
+      balance: 0,
+    });
+    const entries = await contents(
+      `stratadb://ledger/accounts/${account}/entries`,
+    );
+    expect(JSON.parse(entries.text!)).toHaveProperty("entries");
+  });
+
+  it("answers a missing key, an unknown URI and a bad one with JSON-RPC errors", async () => {
+    const missing = await read(
+      `stratadb://kv/${encodeURIComponent(`{${unique("m")}}:none`)}`,
+    );
+    expect(missing.error?.code).toBe(-32002);
+    for (const uri of [
+      "https://example.com/x",
+      "stratadb://nothing",
+      "stratadb://kv/",
+      "stratadb://kv/%E0%A4%A",
+      "stratadb://ledger/accounts/a/b/c",
+    ]) {
+      expect((await read(uri)).error?.code, uri).toBe(-32002);
+    }
+    expect((await read("stratadb://kv/..")).error?.code).toBe(-32602);
+    expect((await rpc("resources/read", { uri: 5 })).error?.code).toBe(-32602);
+  });
+
+  it("refuses a resource outside the token's scope, as the route does", async () => {
+    const tag = unique("sc");
+    const other = `{${unique("other")}}:k`;
+    await ok("kv_put", { key: other, value: "secret" });
+    const token = await scopedToken({ keys: [`{${tag}}:`], ledger: "none" });
+    const refused = await read(
+      `stratadb://kv/${encodeURIComponent(other)}`,
+      token,
+    );
+    expect(refused.error?.code).toBe(-32602);
+    expect(refused.error).toMatchObject({
+      data: { error: "forbidden", status: 403 },
+    });
+    expect(JSON.stringify(refused)).not.toContain("secret");
+    const ledger = await read(
+      `stratadb://ledger/accounts/${unique("acct")}`,
+      token,
+    );
+    expect(ledger.error).toMatchObject({ data: { error: "forbidden" } });
+  });
+
+  it("describes a value over the bound instead of inlining it", async () => {
+    const request = new Request(`${ORIGIN}/mcp`, {
+      method: "POST",
+      headers: { authorization: "Bearer caller-token" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "resources/read",
+        params: { uri: "stratadb://kv/big" },
+      }),
+    });
+    const seen: string[] = [];
+    const response = await answerMcp(
+      {
+        request,
+        env,
+        url: new URL(request.url),
+        requestId: "mcp-test",
+        waitUntil: () => undefined,
+        client: "default",
+        auth: "api-token",
+        scope: FULL_SCOPE,
+        policy: NO_POLICY,
+        delegation: null,
+      },
+      async (ctx) => {
+        seen.push(`${ctx.request.method} ${ctx.url.pathname}`);
+        return new Response("x", {
+          headers: {
+            "content-type": "text/plain",
+            "content-length": String(2 * 1024 * 1024),
+          },
+        });
+      },
+    );
+    expect(seen).toEqual(["GET /kv/big"]);
+    const body = await response.json<RpcBody>();
+    const list = body.result?.["contents"] as Contents[];
+    expect(list[0]?.blob).toBeUndefined();
+    expect(JSON.parse(list[0]!.text!)).toMatchObject({
+      omitted: true,
+      size: 2 * 1024 * 1024,
+    });
+  });
+});
+
+describe("MCP prompts", () => {
+  it("lists and gets the prompts", async () => {
+    const list = await rpc("prompts/list");
+    const names = (list.result?.["prompts"] as { name: string }[]).map(
+      (prompt) => prompt.name,
+    );
+    expect(names).toEqual(["safe_write", "reconcile_ledger", "work_queue"]);
+    const got = await rpc("prompts/get", {
+      name: "safe_write",
+      arguments: { key: "{user:1}:profile", change: "add a field" },
+    });
+    const messages = got.result?.["messages"] as {
+      role: string;
+      content: { type: string; text: string };
+    }[];
+    expect(messages[0]?.role).toBe("user");
+    expect(messages[0]?.content.text).toContain('"{user:1}:profile"');
+    expect(messages[0]?.content.text).toContain("if_version");
+  });
+
+  it("refuses an unknown prompt and missing or bad arguments", async () => {
+    for (const params of [
+      { name: "nope" },
+      { name: "reconcile_ledger" },
+      { name: "reconcile_ledger", arguments: { account_id: 5 } },
+      { name: "reconcile_ledger", arguments: [] },
+      { name: "work_queue", arguments: { queue: "x".repeat(513) } },
+    ]) {
+      expect(
+        (await rpc("prompts/get", params)).error?.code,
+        JSON.stringify(params),
+      ).toBe(-32602);
+    }
   });
 });
 

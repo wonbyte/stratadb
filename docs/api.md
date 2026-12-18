@@ -951,6 +951,7 @@ Streamable HTTP transport with JSON responses only (no SSE stream: `GET
 /mcp` answers 405), protocol version `2025-11-25` (and `2025-06-18`, when
 the client asks for it), and keeps no session: every request carries its
 token. One JSON-RPC message per request; batches are refused.
+It serves tools, [resources and prompts](#mcp-resources-and-prompts).
 
 Connect with the same bearer token an application would use: `API_TOKEN`,
 or better a per-client token whose [scope](#per-client-tokens-and-scopes)
@@ -1051,31 +1052,177 @@ true` and the route's [error body](#errors) as it is (`error`,
 - **Limits.** A request body may be up to 8 MiB plus 64 KiB, room for the
   largest transaction commit.
 
+#### MCP resources and prompts
+
+`resources/read` is answered like a tool call: by the data route below,
+in the Worker, with the caller's token and scope, so a resource outside
+the scope is refused as the route refuses it (a JSON-RPC error `-32602`
+whose `data` is the route's [error body](#errors) and `status`). A key
+that does not exist is `-32002` (resource not found).
+
+| Resource URI                                      | Route                                   |
+| ------------------------------------------------- | --------------------------------------- |
+| `stratadb://whoami`                               | `GET /whoami`                           |
+| `stratadb://kv/{key}`                             | `GET /kv/<key>`                         |
+| `stratadb://kv-list/{prefix}`                     | `GET /kv?prefix=` (100 keys, no values) |
+| `stratadb://ledger/accounts/{account_id}`         | `GET /ledger/accounts/<id>`             |
+| `stratadb://ledger/accounts/{account_id}/entries` | `GET /ledger/accounts/<id>/entries`     |
+
+The key, prefix or account id is percent-encoded in the URI, as
+`resources/templates/list` gives the templates. A value comes as `text`
+when its content type is text, else base64 as `blob`; one over 1 MiB is
+described in a small JSON text (`omitted`, `size`) instead. `resources/list`
+lists `stratadb://whoami` and one `kv-list` resource per key prefix of the
+token's scope (none for a token with every key): browsable roots, never
+every key.
+
+There are no subscriptions (`resources/subscribe` is not offered, and
+answers "method not found"). Notifications would need a long-lived `GET
+/mcp` stream tied to a session, and this server keeps none: an isolate
+holds nothing between requests, and a session kept in KV would be
+eventually consistent. Follow changes with the `kv_changes` tool instead:
+it long-polls for up to 25 seconds from a cursor that survives any
+reconnect.
+
+`prompts/list` offers three prompts, each a short recipe in text that
+names the tools to use: `safe_write` (`key`, optional `change`: read,
+write with `if_version`, retry with the same idempotency key),
+`reconcile_ledger` (`account_id`: page through the entries and compare
+with the balance, moving no money) and `work_queue` (`queue`, optional
+`task`: the queue tools when the server has them, else a claim per item
+with `transaction_commit`). Arguments are strings of at most 512
+characters.
+
+### OAuth for MCP
+
+So that a hosted agent (a claude.ai custom connector, another MCP client
+that follows the
+[MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization))
+can connect to `/mcp` without being handed a token, the Worker can act as
+an OAuth 2.1 authorization server for it. It is off unless the operator
+sets `oauthEnabled` in the [runtime configuration](#operations); while it
+is off, none of the paths below is served (they answer like any unknown
+path: 401 without a token, 404 with one) and no OAuth token is accepted.
+
+An OAuth access token is a delegation of a data token the operator already
+gave out: on the consent page, a person types a client token (or
+`API_TOKEN`), proving they hold it, and the application gets a token that
+acts as that client, with its scope or a narrower one, **on `/mcp`
+only**. It opens no data route, no `/admin`, and no other deployment
+(it is bound to this origin's `/mcp`, RFC 8707). `GET /whoami` (and the
+`whoami` tool) shows `auth: "oauth"`. The client's
+[guard rails](#guard-rails-for-agents) apply unchanged, as they stand at
+each request: its approval threshold (a large `ledger_transfer` answers
+`pending_approval`) and its budget (every write counts, reads do not),
+and its changes are recorded under its name. A grant keeps no policy of
+its own, so consent can narrow the scope but never loosen a guard rail.
+An OAuth token never mints, lists or revokes child tokens (`token_mint`
+and the other token tools answer `forbidden`), whatever the client's
+`delegation`; and a minted `sdbt_` token, like an OAuth or OIDC token,
+is refused on the consent page.
+
+These are the only paths served without a bearer token besides
+`/health`. Each request is rate limited per client address first.
+
+| Method | Path                                          | Purpose                                                                      |
+| ------ | --------------------------------------------- | ---------------------------------------------------------------------------- |
+| GET    | `/.well-known/oauth-protected-resource[/mcp]` | Protected resource metadata (RFC 9728): the resource is `https://<host>/mcp` |
+| GET    | `/.well-known/oauth-authorization-server`     | Authorization server metadata (RFC 8414)                                     |
+| POST   | `/oauth/register`                             | Dynamic client registration (RFC 7591), public clients only                  |
+| GET    | `/oauth/authorize`                            | The consent page: authorization code with PKCE `S256`                        |
+| POST   | `/oauth/authorize`                            | The consent form; redirects back with `code`, `state` and `iss`              |
+| POST   | `/oauth/token`                                | `authorization_code` and `refresh_token` grants                              |
+| POST   | `/oauth/revoke`                               | Revocation (RFC 7009): revokes the token's whole grant                       |
+
+A `401` from `/mcp` carries
+`WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource/mcp"`,
+which is where an MCP client starts.
+
+- **Registration** takes JSON (at most 8 KiB): `redirect_uris` (1 to 5,
+  each `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`, no
+  fragment, at most 512 characters), `client_name` (at most 64
+  characters), and `grant_types` / `response_types` if given only
+  `authorization_code`, `refresh_token` and `code`. Every client is
+  public: the answer's `token_endpoint_auth_method` is `none` whatever was
+  asked, and no secret is issued; PKCE proves the client. A registration
+  no grant uses is kept a day, one in use 90 days from its latest token.
+  Client ids that are URLs (client ID metadata documents) are not
+  supported: the Worker fetches nothing.
+- **Authorization** (a GET of `/oauth/authorize`) requires `response_type=code`,
+  a registered `client_id`, a `redirect_uri` registered for it exactly
+  (it may be left out when only one is registered),
+  `code_challenge_method=S256` and a `code_challenge`; `plain` and a
+  missing challenge are refused. `resource`, when given, must be this
+  server's `https://<host>/mcp`; `state` (printable ASCII, at most 512
+  characters) is returned as it was. An unknown client or a redirect URI
+  it did not register is shown an error page and never redirected to;
+  other mistakes are sent back to the redirect URI as `error`
+  (`invalid_request`, `unsupported_response_type`, `invalid_target`).
+- **The consent page** is plain HTML with no script and no external
+  resource, a strict `Content-Security-Policy` (no framing), and
+  `X-Frame-Options: DENY`. It names the application (as it registered
+  itself) and the host it will send you back to, and takes a stratadb
+  token and optional narrowing: read-only, a lower ledger access, key
+  prefixes that each lie under one of the token's own. The form is bound
+  to the browser that opened it (a `__Host-` cookie, `SameSite=Strict`)
+  and answers once; one posted from another origin is refused. A wrong
+  token shows the form again; the token is never shown back, stored or
+  logged. The admin token and an OAuth token are refused there.
+- **Tokens** (a form-encoded POST to `/oauth/token`, `client_id` in the body):
+  the code lives 60 seconds and is single-use (presenting it again
+  revokes the tokens it gave); `redirect_uri` must be the one the code was
+  asked for and `code_verifier` must match. The answer is
+  `{ "access_token", "token_type": "Bearer", "expires_in": 3600, "refresh_token" }`.
+  An access token (`sdbo_...`) lives an hour; a refresh token (`sdbr_...`)
+  30 days and is rotated at each use: presenting a used one revokes the
+  whole grant. Errors are RFC 6749's JSON (`invalid_grant`,
+  `invalid_client`, `invalid_request`, `unsupported_grant_type`,
+  `invalid_target`) with status 400. Only SHA-256 digests of codes and
+  tokens are stored (in Workers KV).
+- **Revocation**: deleting the client whose token authorized a grant
+  revokes it (`DELETE /admin/clients/<name>`), as do a POST to
+  `/oauth/revoke` (`token` and `client_id`), `DELETE /admin/oauth/grants/<client>` (every
+  grant that client's token made) and `DELETE /admin/oauth/grants/<client>/<grant>`.
+  `GET /admin/oauth/grants` (`?client=` to filter) lists grants: client,
+  grant id, the application's id and name, when, read-only and ledger
+  access, never a token. As for client tokens, a revocation reaches every
+  location within about two minutes. Turning `oauthEnabled` off refuses
+  every OAuth token at once (within the configuration's 90 seconds). A
+  grant made with `API_TOKEN` (client `default`) is revoked only from
+  `/admin` or by turning OAuth off; rotating `API_TOKEN` does not revoke it.
+- **Not exact under races.** Workers KV has no conditional write, so a
+  code or refresh token redeemed twice at the same moment in two places
+  can both succeed; only by someone who holds it (and, for a code, its
+  PKCE verifier).
+
 ### Operations
 
-| Request                                 | Success | Notes                                                       |
-| --------------------------------------- | ------- | ----------------------------------------------------------- |
-| `GET /admin/shard-map`                  | 200     | the authoritative map and moves in progress                 |
-| `POST /admin/rebalance`                 | 202     | body `{ "shardCount": n }`, 1 to 64                         |
-| `DELETE /admin/rebalance`               | 202     | abort the moves that have not committed                     |
-| `POST /admin/restore-keys`              | 200     | `{ "from", "keys" or "prefix" }`: put keys back from a copy |
-| `POST /admin/cluster-restore`           | 200     | `{ "suffix", "time" }`: restore every shard, consistently   |
-| `POST /admin/cluster-restore/promote`   | 200     | `{ "suffix" }`: put those copies into service at once       |
-| `DELETE /admin/cluster-restore?suffix=` | 200     | delete those copies                                         |
-| `GET /admin/audit`                      | 200     | invariant check; `?deep=true` checks transfers              |
-| `GET /admin/config`                     | 200     | the runtime configuration in use                            |
-| `PUT /admin/config`                     | 200     | replace the runtime configuration                           |
-| `GET /admin/orphan-sweep`               | 200     | where the sweep of unreferenced large-value objects stands  |
-| `POST /admin/orphan-sweep`              | 200     | run that sweep now for a bounded time; answers what it did  |
-| `GET /admin/clients`                    | 200     | named API clients (never their tokens)                      |
-| `POST /admin/clients`                   | 201     | create a client; answers its token, once                    |
-| `DELETE /admin/clients/<name>`          | 204     | revoke a client's token, and the tokens it minted           |
-| `GET /admin/approvals`                  | 200     | `{ "approvals" }`: transfers waiting for approval           |
-| `POST /admin/approvals/<id>/approve`    | 200     | let one commit, exactly once                                |
-| `POST /admin/approvals/<id>/reject`     | 200     | abort it: its money released, nothing moved                 |
-| `GET /admin/oidc`                       | 200     | `{ "oidc" }`: the Workers OIDC settings, or `null`          |
-| `PUT /admin/oidc`                       | 200     | replace them: issuer, audience, keys, subject bindings      |
-| `DELETE /admin/oidc`                    | 204     | turn Workers OIDC tokens off                                |
+| Request                                 | Success | Notes                                                        |
+| --------------------------------------- | ------- | ------------------------------------------------------------ |
+| `GET /admin/shard-map`                  | 200     | the authoritative map and moves in progress                  |
+| `POST /admin/rebalance`                 | 202     | body `{ "shardCount": n }`, 1 to 64                          |
+| `DELETE /admin/rebalance`               | 202     | abort the moves that have not committed                      |
+| `POST /admin/restore-keys`              | 200     | `{ "from", "keys" or "prefix" }`: put keys back from a copy  |
+| `POST /admin/cluster-restore`           | 200     | `{ "suffix", "time" }`: restore every shard, consistently    |
+| `POST /admin/cluster-restore/promote`   | 200     | `{ "suffix" }`: put those copies into service at once        |
+| `DELETE /admin/cluster-restore?suffix=` | 200     | delete those copies                                          |
+| `GET /admin/audit`                      | 200     | invariant check; `?deep=true` checks transfers               |
+| `GET /admin/config`                     | 200     | the runtime configuration in use                             |
+| `PUT /admin/config`                     | 200     | replace the runtime configuration                            |
+| `GET /admin/orphan-sweep`               | 200     | where the sweep of unreferenced large-value objects stands   |
+| `POST /admin/orphan-sweep`              | 200     | run that sweep now for a bounded time; answers what it did   |
+| `GET /admin/clients`                    | 200     | named API clients (never their tokens)                       |
+| `POST /admin/clients`                   | 201     | create a client; answers its token, once                     |
+| `DELETE /admin/clients/<name>`          | 204     | revoke a client's token, and the tokens it minted            |
+| `GET /admin/approvals`                  | 200     | `{ "approvals" }`: transfers waiting for approval            |
+| `POST /admin/approvals/<id>/approve`    | 200     | let one commit, exactly once                                 |
+| `POST /admin/approvals/<id>/reject`     | 200     | abort it: its money released, nothing moved                  |
+| `GET /admin/oidc`                       | 200     | `{ "oidc" }`: the Workers OIDC settings, or `null`           |
+| `PUT /admin/oidc`                       | 200     | replace them: issuer, audience, keys, subject bindings       |
+| `DELETE /admin/oidc`                    | 204     | turn Workers OIDC tokens off                                 |
+| `GET /admin/oauth/grants?client=`       | 200     | `{ "grants" }`: [OAuth grants](#oauth-for-mcp), never tokens |
+| `DELETE /admin/oauth/grants/<client>`   | 200     | `{ "revoked" }`: revoke every OAuth grant of a client        |
+| `DELETE /admin/oauth/grants/<c>/<id>`   | 200     | revoke one OAuth grant                                       |
 
 `POST /admin/clients` takes `{ "name", "scope"?, "policy"? }` (a name of
 1 to 32 lowercase letters, digits and `-`, not `default` or `admin`,
@@ -1126,13 +1273,14 @@ The runtime configuration lives in Workers KV and can be changed without a
 deploy. Changes reach all locations within about 90 seconds (KV's edge
 cache of 60 seconds plus each isolate's copy of 30).
 
-| Field                | Default | Meaning                                              |
-| -------------------- | ------- | ---------------------------------------------------- |
-| `cacheEnabled`       | `true`  | whether key-value reads may use the Cache API        |
-| `maxStaleSeconds`    | `30`    | cap on `max-stale` a client may ask for; 0 disables  |
-| `readOnly`           | `false` | maintenance mode: writes answer 503 with Retry-After |
-| `rateLimitEnabled`   | `true`  | whether per-client rate limiting is applied          |
-| `orphanSweepEnabled` | `true`  | whether the orphan sweep runs (may be left out: on)  |
+| Field                | Default | Meaning                                                                  |
+| -------------------- | ------- | ------------------------------------------------------------------------ |
+| `cacheEnabled`       | `true`  | whether key-value reads may use the Cache API                            |
+| `maxStaleSeconds`    | `30`    | cap on `max-stale` a client may ask for; 0 disables                      |
+| `readOnly`           | `false` | maintenance mode: writes answer 503 with Retry-After                     |
+| `rateLimitEnabled`   | `true`  | whether per-client rate limiting is applied                              |
+| `orphanSweepEnabled` | `true`  | whether the orphan sweep runs (may be left out: on)                      |
+| `oauthEnabled`       | `false` | whether [OAuth for MCP](#oauth-for-mcp) is served (may be left out: off) |
 
 The orphan sweep puts the R2 objects of large values that no version
 references (the leftovers of writes that died or ended without knowing
