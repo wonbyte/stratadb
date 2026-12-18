@@ -1,0 +1,380 @@
+// Tenant placement: moving the keys of one placed prefix out of a slot to
+// the placement's own shard (src/directory/placements.ts advance and its
+// carve steps, the shard side in src/shard/placement-carve.ts and
+// src/shard/placement-rpcs.ts), the restrictions every data operation
+// checks with the slot's ownership (requireOwned in src/slots/ownership.ts,
+// which reads the slot_prefixes rows in the same statement), and the guard
+// triggers that make storage refuse what a release from before placements
+// would write (CARVE_GUARD_STATEMENTS, src/shard/slot-data.ts).
+//
+// One slot, two keys of it: P, under the placed prefix, and O, outside it.
+// Shard A owns the slot and keeps it throughout; shard B is the
+// placement's shard. A carve of the slot is
+//   pending    B.beginScopedImport (B holds the slot for the prefix only,
+//              importing), then A.beginCarve (A tracks P's changes)
+//   live       A.exportCarvePage, then B.importSlotPage
+//   freezing   A.freezeCarve (A stops serving P; its guards are made)
+//   frozen     A.exportCarveDelta, then B.importSlotPage; the transition
+//              writes the placement's slot into the map: the point of no
+//              return
+//   committed  B.activateSlot (B serves P)
+//   activated  A.releaseCarve (A deletes P's rows; the restriction stays)
+//   aborting   B.abortSlotImport, then A.abortCarve (A serves P again)
+// and an aborted migration may be started again. A client may send a write
+// of either key to either shard: Workers route with a map that may be old
+// (from before the placement, or from before the commit) and retry after
+// stale_map and slot_migrating, so any attempt may reach any shard. And a
+// Worker of the release before placements (a rollback, OLD) may send a
+// write to A, which that release's code accepts while A owns the slot,
+// knowing nothing of restrictions: only the guard triggers stop it.
+//
+// What must hold:
+// - no acknowledged write is lost: the shard that holds a key by the
+//   Directory's map (A for O, and for P until the commit; B for P after)
+//   holds its latest write (`no_write_lost`);
+// - one owner: at most one shard accepts writes of P at any time
+//   (`one_owner`);
+// - a write is accepted only by the shard that holds its key by the map:
+//   a stale map, or an older release, never gets a write accepted by a
+//   shard that does not hold the key (`writes_at_owner`).
+//
+// The safeguards, each turned off by one bug model:
+// - TRACK_CHANGES: A records P's changes from the start of the carve (the
+//   slot_dirty triggers), and the frozen pass sends them
+//   (`no_change_tracking`: a write during the live copy is lost);
+// - FREEZE: a frozen carve refuses writes of P (`no_freeze`: A goes on
+//   taking writes of P after B has started serving it, two owners);
+// - RESTRICTION_CHECK: the ownership check reads the slot's restrictions
+//   (`no_restriction_check`: a Worker with a map from before the commit
+//   gets a write of P accepted by A, which gave P up, and B, which holds
+//   the slot for P only, takes a write of O);
+// - GUARDS: A's storage refuses P once the carve is frozen, whatever code
+//   writes (`no_guards`: a rolled-back Worker writes P on A after the
+//   carve).
+//
+// Abstracted away: the Directory's crashes, lost replies and late calls
+// (the carve steps take the move's id and a fence from the same counter as
+// a slot move, and refuse an older one in the same way: slot-moves.spock
+// models them; each step here is one atomic transition), pages and cursors
+// (one row per key, one page per pass), other slots (each is carved by its
+// own move of the same steps), leases and queue items (rows like P's, with
+// the same triggers), transactions (a prepared part blocks the freeze,
+// requireNoParts, a retry), reads (refused or answered by the same check),
+// search (the shard side, placedElsewhere, and the router's coverage check
+// are tested, test/routes/placement-search.test.ts), and timing.
+
+// Client writes, at most.
+const WRITES: Int;
+// Migrations the operator may start (the first, and one after an abort).
+const MIGRATIONS: Int;
+// Whether a Worker of the release before placements may write.
+const OLD: Bool;
+// The safeguards (see the header).
+const TRACK_CHANGES: Bool;
+const FREEZE: Bool;
+const RESTRICTION_CHECK: Bool;
+const GUARDS: Bool;
+
+type Ver = 0..=WRITES;
+
+type Shard =
+    | A
+    | B
+
+type Key =
+    | P
+    | O
+
+// A's carve of P (its slot_prefixes row of kind 'carved').
+type Carve =
+    | NoCarve
+    | Tracking
+    | Exporting
+    | Released
+
+// B's hold of the slot for P only (its slot state and 'only' row).
+type Hold =
+    | NoHold
+    | Importing
+    | Serving
+
+type MoveSt =
+    | Idle
+    | Pending
+    | Live
+    | Freezing
+    | Frozen
+    | Committed
+    | Activated
+    | Aborting
+
+struct State {
+    // Each shard's row of each key (0: none).
+    val: Map<Shard, Map<Key, Ver>>,
+    carve: Carve,
+    hold: Hold,
+    // Whether P changed on A since the carve began (slot_dirty).
+    dirty: Bool,
+    // Whether A's guard triggers exist.
+    guarded: Bool,
+    // The Directory's placement move of the slot, and the map: whether the
+    // placement's slot is written (P is B's).
+    st: MoveSt,
+    committed: Bool,
+    started: 0..=MIGRATIONS,
+    writes: 0..=WRITES,
+    // Not in the code: each key's latest acknowledged write, and whether a
+    // write was accepted by a shard that does not hold its key by the map.
+    latest: Map<Key, Ver>,
+    misrouted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            val: {s -> {k -> 0 for k: Key} for s: Shard},
+            carve: NoCarve,
+            hold: NoHold,
+            dirty: false,
+            guarded: false,
+            st: Idle,
+            committed: false,
+            started: 0,
+            writes: 0,
+            latest: {k -> 0 for k: Key},
+            misrouted: false,
+        }
+    }
+
+    // The shard that holds a key by the Directory's map.
+    fn holder(self, k: Key) -> Shard {
+        if k == P && self.committed { B } else { A }
+    }
+
+    // Whether this release's code on a shard accepts a write of a key:
+    // requireOwned, with the slot's restrictions.
+    fn accepts(self, s: Shard, k: Key) -> Bool {
+        if s == A {
+            k == O
+            || self.carve == NoCarve
+            || self.carve == Tracking
+            || (self.carve == Exporting && !FREEZE)
+            || (self.carve == Released && !RESTRICTION_CHECK)
+        } else {
+            self.hold == Serving && (k == P || !RESTRICTION_CHECK)
+        }
+    }
+
+    // Whether the release before placements accepts a write on A: A owns
+    // the slot, so its code does; storage refuses P once the guards exist
+    // and the carve is frozen or released. (It never writes to B: no map
+    // it reads names a placement's shard.)
+    fn old_accepts(self, k: Key) -> Bool {
+        !(k == P && self.guarded && (self.carve == Exporting || self.carve == Released))
+    }
+
+    fn put(self, s: Shard, k: Key) -> State {
+        let v = self.writes + 1;
+        Self {
+            ..self,
+            writes: v,
+            val: self.val.update(s, self.val[s].update(k, v)),
+            latest: self.latest.update(k, v),
+            dirty: self.dirty || (TRACK_CHANGES && s == A && k == P && self.carve != NoCarve),
+            misrouted: self.misrouted || s != self.holder(k),
+        }
+    }
+
+    // ---- Clients --------------------------------------------------------------
+
+    action write(self, s: Shard, k: Key) -> State {
+        require self.writes < WRITES;
+        require self.accepts(s, k);
+        self.put(s, k)
+    }
+
+    action old_write(self, k: Key) -> State {
+        require OLD && self.writes < WRITES;
+        require self.old_accepts(k);
+        self.put(A, k)
+    }
+
+    // ---- The Directory --------------------------------------------------------
+
+    // POST /admin/placements/<id>/migrate.
+    action migrate(self) -> State {
+        require self.st == Idle && !self.committed;
+        require self.started < MIGRATIONS;
+        Self {
+            ..self,
+            st: Pending,
+            started: self.started + 1,
+        }
+    }
+
+    // DELETE /admin/placements/<id>/migrate: moves that have not committed.
+    action abort(self) -> State {
+        require self.st == Pending || self.st == Live || self.st == Freezing || self.st == Frozen;
+        Self {
+            ..self,
+            st: Aborting,
+        }
+    }
+
+    // B's copy of P from A's row.
+    fn copied(self) -> Map<Shard, Map<Key, Ver>> {
+        self.val.update(B, self.val[B].update(P, self.val[A][P]))
+    }
+
+    action step(self) -> State {
+        if self.st == Pending {
+            // beginScopedImport (it drops any copy), beginCarve.
+            Self {
+                ..self,
+                hold: Importing,
+                val: self.val.update(B, {k -> 0 for k: Key}),
+                carve: Tracking,
+                dirty: false,
+                st: Live,
+            }
+        } else if self.st == Live {
+            Self {
+                ..self,
+                val: self.copied(),
+                st: Freezing,
+            }
+        } else if self.st == Freezing {
+            // freezeCarve makes the guard triggers.
+            Self {
+                ..self,
+                carve: Exporting,
+                guarded: self.guarded || GUARDS,
+                st: Frozen,
+            }
+        } else if self.st == Frozen {
+            // The delta pass sends the rows that changed, and the commit
+            // writes the placement's slot.
+            Self {
+                ..self,
+                val: if self.dirty { self.copied() } else { self.val },
+                dirty: false,
+                committed: true,
+                st: Committed,
+            }
+        } else if self.st == Committed {
+            Self {
+                ..self,
+                hold: Serving,
+                st: Activated,
+            }
+        } else if self.st == Activated {
+            // releaseCarve deletes P's rows; the restriction stays.
+            Self {
+                ..self,
+                carve: Released,
+                val: self.val.update(A, self.val[A].update(P, 0)),
+                st: Idle,
+            }
+        } else {
+            require self.st == Aborting;
+            // abortSlotImport drops B's copy and its hold, then abortCarve
+            // lets A serve P again.
+            Self {
+                ..self,
+                hold: NoHold,
+                val: self.val.update(B, {k -> 0 for k: Key}),
+                carve: NoCarve,
+                dirty: false,
+                st: Idle,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Shard {
+                any k: Key {
+                    self.write(s, k)
+                }
+            },
+            any k: Key {
+                self.old_write(k)
+            },
+            self.migrate(),
+            self.abort(),
+            self.step(),
+        }
+    }
+
+    // ---- What must hold -------------------------------------------------------
+
+    fn no_write_lost(self) -> Bool {
+        all k: Key {
+            self.val[self.holder(k)][k] == self.latest[k]
+        }
+    }
+
+    fn one_owner(self) -> Bool {
+        !(self.accepts(A, P) && self.accepts(B, P))
+    }
+
+    fn writes_at_owner(self) -> Bool {
+        !self.misrouted
+    }
+}
+
+// Two migrations (the second after an abort), three writes racing them,
+// from this release and from the one before placements.
+model fixed {
+    const WRITES = 3;
+    const MIGRATIONS = 2;
+    const OLD = true;
+    const TRACK_CHANGES = true;
+    const FREEZE = true;
+    const RESTRICTION_CHECK = true;
+    const GUARDS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_write_lost,
+        State::one_owner,
+        State::writes_at_owner,
+    ];
+    deadlock = false;
+}
+
+// Without change tracking, a write of P after the live copy stays on A:
+// the frozen pass sends nothing, and once B holds P the write is gone.
+model no_change_tracking {
+    ..fixed;
+    const TRACK_CHANGES = false;
+    invariants = [State::no_write_lost];
+    expect = invariant(State::no_write_lost);
+}
+
+// Without the freeze, A still takes writes of P when B starts serving it.
+model no_freeze {
+    ..fixed;
+    const FREEZE = false;
+    invariants = [State::one_owner];
+    expect = invariant(State::one_owner);
+}
+
+// Without the restrictions in the ownership check, a write of P sent with
+// a map from before the commit is accepted by A, which gave P up.
+model no_restriction_check {
+    ..fixed;
+    const RESTRICTION_CHECK = false;
+    const OLD = false;
+    invariants = [State::writes_at_owner];
+    expect = invariant(State::writes_at_owner);
+}
+
+// Without the guard triggers, a Worker of the release before placements
+// writes P on A after the carve, where nobody reads it.
+model no_guards {
+    ..fixed;
+    const GUARDS = false;
+    invariants = [State::writes_at_owner];
+    expect = invariant(State::writes_at_owner);
+}

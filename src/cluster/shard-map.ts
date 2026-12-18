@@ -9,7 +9,120 @@
  * (see slots/ownership.ts), and the Worker then asks the Directory for the truth.
  */
 
-import { SLOT_COUNT } from "../slots/partition";
+import { DomainError } from "../core/errors";
+import { validatePrefix } from "../core/validation";
+import { SLOT_COUNT, slotOf } from "../slots/partition";
+
+/**
+ * A tenant placement (docs/architecture.md, "Tenant placement"): the keys
+ * under `prefix` live on shards of their own,
+ * `placement-<id>-shard-<slot % shards>`. Each slot's keys under the
+ * prefix move there one slot at a time; until slot n has, its bit in
+ * `placed` is clear and those keys stay with the slot's owner in the main
+ * map. Compact, as every Worker parses the map on a cold start: about a
+ * hundred bytes a placement, whatever it holds.
+ */
+export interface PlacementMap {
+  readonly id: number;
+  readonly prefix: string;
+  /** How many shards it has (1 to MAX_PLACEMENT_SHARDS). */
+  readonly shards: number;
+  /**
+   * The slots whose keys under the prefix have moved: 64 lowercase hex
+   * digits, slot n the bit `1 << (n % 4)` of digit `n >> 2`.
+   */
+  readonly placed: string;
+}
+
+/** The `placed` of a placement holding no slot. */
+export const NONE_PLACED = "0".repeat(SLOT_COUNT / 4);
+
+const PLACED_PATTERN = /^[0-9a-f]{64}$/;
+
+/** Whether slot `slot`'s keys under the placement have moved. */
+export function isPlaced(placement: PlacementMap, slot: number): boolean {
+  const digit = parseInt(placement.placed.charAt(slot >> 2), 16);
+  return (digit & (1 << (slot & 3))) !== 0;
+}
+
+/** Encodes, per slot, whether it is placed (see PlacementMap.placed). */
+export function encodePlaced(placed: (slot: number) => boolean): string {
+  let out = "";
+  for (let digit = 0; digit < SLOT_COUNT / 4; digit++) {
+    let value = 0;
+    for (let bit = 0; bit < 4; bit++) {
+      if (placed(digit * 4 + bit)) {
+        value |= 1 << bit;
+      }
+    }
+    out += value.toString(16);
+  }
+  return out;
+}
+
+/** The shard holding the placement's keys of `slot`, or null. */
+export function placedOwner(
+  placement: PlacementMap,
+  slot: number,
+): string | null {
+  return isPlaced(placement, slot)
+    ? placementShardName(placement.id, placement.shards, slot)
+    : null;
+}
+
+/**
+ * The part of a slot a key belongs to, by `map`: its slot (`"12"`), or,
+ * under a placement, its slot and the placement (`"12@3"`), whether or
+ * not the placement's keys of that slot have moved yet. Two parts of one
+ * slot have each their own holder and commit sequence: their snapshots
+ * are never merged, nor their keys read or committed together. With no
+ * placement this is the slot's number, as before placements.
+ */
+export function slotPartOf(map: ShardMap, key: string): string {
+  const slot = slotOf(key);
+  const placement = placementOfKey(map, key);
+  return placement === null ? String(slot) : `${slot}@${placement.id}`;
+}
+
+/**
+ * Refuses keys that a placement's prefix splits within one slot: no one
+ * shard holds them together, nor one commit sequence orders them. Keys of
+ * different slots, and keys with no placement, pass.
+ * @throws DomainError `keys_not_colocated`.
+ */
+export function requireWholeSlotParts(
+  map: ShardMap,
+  keys: readonly string[],
+): void {
+  if (splitsSlotParts(map, keys)) {
+    throw new DomainError(
+      "keys_not_colocated",
+      "keys of one slot on both sides of a tenant placement's prefix are held by different shards: they cannot be read at one snapshot or written together",
+    );
+  }
+}
+
+/** Whether a placement's prefix splits one slot's `keys`, by `map`. */
+export function splitsSlotParts(
+  map: ShardMap,
+  keys: readonly string[],
+): boolean {
+  if (map.placements === undefined || keys.length < 2) {
+    return false;
+  }
+  const parts = new Map<number, string>();
+  for (const key of keys) {
+    const slot = slotOf(key);
+    const part = slotPartOf(map, key);
+    const seen = parts.get(slot);
+    if (seen === undefined) {
+      parts.set(slot, part);
+    } else if (seen !== part) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** A versioned assignment of every slot to a shard. */
 export interface ShardMap {
@@ -17,6 +130,11 @@ export interface ShardMap {
   readonly version: number;
   /** `slots[n]` is the name of the shard that owns slot n. */
   readonly slots: readonly string[];
+  /**
+   * Tenant placements, absent while there are none (as a map from before
+   * placements has none): routing then never looks further than `slots`.
+   */
+  readonly placements?: readonly PlacementMap[];
 }
 
 /** One slot changing owner. */
@@ -71,6 +189,119 @@ export function ownerOfSlot(map: ShardMap, slot: number): string {
     throw new RangeError(`slot ${slot} is outside the shard map`);
   }
   return owner;
+}
+
+/** The placement whose prefix `key` is under, or null. */
+export function placementOfKey(
+  map: ShardMap,
+  key: string,
+): PlacementMap | null {
+  const placements = map.placements;
+  if (placements === undefined) {
+    return null;
+  }
+  for (const placement of placements) {
+    if (key.startsWith(placement.prefix)) {
+      return placement;
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns the shard that holds `key` according to `map`: the owner of its
+ * slot, or, for a key under a placement whose slot has moved there, the
+ * placement's shard. With no placement this is exactly
+ * `ownerOfSlot(map, slotOf(key))`. Lease and queue names route as keys.
+ */
+export function ownerOfKey(map: ShardMap, key: string): string {
+  const slot = slotOf(key);
+  const placement = placementOfKey(map, key);
+  const placed = placement === null ? null : placedOwner(placement, slot);
+  return placed ?? ownerOfSlot(map, slot);
+}
+
+/** The placement shards that hold a slot of some placement. */
+export function placementShards(map: ShardMap): string[] {
+  const names = new Set<string>();
+  for (const placement of map.placements ?? []) {
+    for (let slot = 0; slot < SLOT_COUNT; slot++) {
+      const owner = placedOwner(placement, slot);
+      if (owner !== null) {
+        names.add(owner);
+      }
+    }
+  }
+  return [...names];
+}
+
+/**
+ * Every shard that holds data by `map`: the owners of slots and the
+ * shards of placements. What a sweep, a backup listing or the feed
+ * settings must reach.
+ */
+export function allShards(map: ShardMap): string[] {
+  return [...new Set([...map.slots, ...placementShards(map)])];
+}
+
+/** Most shards one placement may have. */
+export const MAX_PLACEMENT_SHARDS = 16;
+
+/** Most placements a deployment may have. */
+export const MAX_PLACEMENTS = 32;
+
+/**
+ * Checks a placement's prefix: non-empty, a valid prefix, and without
+ * `{` or `}`. A prefix without a hash tag is what keeps every scan and
+ * change feed (which name a whole `{tag}`) either wholly inside a
+ * placement or wholly outside it: a range that names a tag cannot be a
+ * prefix of a placement's prefix.
+ * @throws DomainError `invalid_request`.
+ */
+export function validatePlacementPrefix(prefix: unknown): string {
+  if (typeof prefix !== "string" || prefix.length === 0) {
+    throw new DomainError(
+      "invalid_request",
+      "prefix must be a non-empty string",
+    );
+  }
+  validatePrefix(prefix);
+  if (prefix.includes("{") || prefix.includes("}")) {
+    throw new DomainError(
+      "invalid_request",
+      "a placement's prefix may not contain { or }",
+    );
+  }
+  return prefix;
+}
+
+/**
+ * Checks a placement id from a path: a positive integer.
+ * @throws DomainError `invalid_request`.
+ */
+export function validatePlacementId(segment: string): number {
+  const id = /^[1-9]\d{0,8}$/.test(segment) ? Number(segment) : NaN;
+  if (!Number.isSafeInteger(id)) {
+    throw new DomainError(
+      "invalid_request",
+      "a placement id is a positive integer",
+    );
+  }
+  return id;
+}
+
+/** Whether one of two prefixes is a prefix of the other. */
+export function prefixesNest(a: string, b: string): boolean {
+  return a.startsWith(b) || b.startsWith(a);
+}
+
+/** The shard of placement `id` that takes slot `slot`. */
+export function placementShardName(
+  id: number,
+  shardCount: number,
+  slot: number,
+): string {
+  return `placement-${id}-shard-${slot % shardCount}`;
 }
 
 /** Returns the slots each shard owns, keyed by shard name. */
@@ -156,7 +387,7 @@ export function parseShardMap(value: unknown): ShardMap | null {
   if (typeof value !== "object" || value === null) {
     return null;
   }
-  const { version, slots } = value as Record<string, unknown>;
+  const { version, slots, placements } = value as Record<string, unknown>;
   if (
     typeof version !== "number" ||
     !Number.isSafeInteger(version) ||
@@ -167,5 +398,42 @@ export function parseShardMap(value: unknown): ShardMap | null {
   ) {
     return null;
   }
-  return { version, slots: slots as string[] };
+  if (placements === undefined) {
+    return { version, slots: slots as string[] };
+  }
+  const parsed = parsePlacements(placements);
+  return parsed === null
+    ? null
+    : { version, slots: slots as string[], placements: parsed };
+}
+
+/** Validates the placements of a map, or null. */
+function parsePlacements(value: unknown): PlacementMap[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const out: PlacementMap[] = [];
+  for (const entry of value as unknown[]) {
+    if (typeof entry !== "object" || entry === null) {
+      return null;
+    }
+    const { id, prefix, shards, placed } = entry as Record<string, unknown>;
+    if (
+      typeof id !== "number" ||
+      !Number.isSafeInteger(id) ||
+      id < 1 ||
+      typeof prefix !== "string" ||
+      prefix.length === 0 ||
+      typeof shards !== "number" ||
+      !Number.isSafeInteger(shards) ||
+      shards < 1 ||
+      shards > MAX_PLACEMENT_SHARDS ||
+      typeof placed !== "string" ||
+      !PLACED_PATTERN.test(placed)
+    ) {
+      return null;
+    }
+    out.push({ id, prefix, shards, placed });
+  }
+  return out;
 }

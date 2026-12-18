@@ -219,7 +219,7 @@ export const ERROR_GUIDANCE = {
   },
   keys_not_colocated: {
     retryable: false,
-    hint: "Use only keys of one slot together (a fenced write's keys with its lease): give them the same {hash tag}.",
+    hint: "Use keys of one slot together (a fenced write with its lease): one {hash tag}, all on one side of a tenant placement's prefix.",
   },
   snapshot_expired: {
     retryable: false,

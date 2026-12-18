@@ -61,6 +61,7 @@ import {
   type TextHit,
 } from "../backup/search-index";
 import { capture, DomainError, type Result } from "../core/errors";
+import type { SlotRestriction } from "../slots/ownership";
 import { errorNameFields, log } from "../core/log";
 import { recordFeed } from "../core/observability";
 import { LOG_SHIP_DELAY_MS } from "./base";
@@ -88,10 +89,47 @@ export interface ShardSearchAnswer {
   readonly hits: readonly TextHit[];
   /** The slots this shard serves: the Worker checks every slot answered. */
   readonly servedSlots: readonly number[];
+  /**
+   * The placement restrictions of those slots, when there are any: the
+   * Worker checks that every placement's part of a slot was answered.
+   */
+  readonly restrictions?: readonly SlotRestriction[];
   /** The prefixes indexed, with what for. */
   readonly indexed: readonly SearchPrefix[];
   /** How far the index trails, for the keys asked about only. */
   readonly progress: ScopedProgress;
+}
+
+/**
+ * Whether every key under `prefixes` has left every slot this shard
+ * serves for a placement (a carve released in each: placement-carve.ts).
+ * Such a search is answered without running MATCH here: a Worker whose
+ * map predates the placement asks this shard, and its query's time must
+ * not depend on the other tenants' keys this shard holds (THREAT-MODEL.md
+ * I61, N14). Its answer's restrictions send the Worker to the placement.
+ */
+function placedElsewhere(
+  served: {
+    readonly servedSlots: readonly number[];
+    readonly restrictions?: readonly SlotRestriction[];
+  },
+  prefixes: readonly string[],
+): boolean {
+  const restrictions = served.restrictions ?? [];
+  if (restrictions.length === 0 || prefixes.length === 0) {
+    return false;
+  }
+  return prefixes.every((prefix) =>
+    served.servedSlots.every((slot) =>
+      restrictions.some(
+        (restriction) =>
+          restriction.slot === slot &&
+          restriction.kind === "carved" &&
+          restriction.state === "released" &&
+          prefix.startsWith(restriction.prefix),
+      ),
+    ),
+  );
 }
 
 /** A shard's feed status, for GET /admin/search and /admin/push. */
@@ -165,9 +203,10 @@ export abstract class ShardFeeds extends ShardCoordination {
       ) {
         throw new DomainError("invalid_request", "a malformed search");
       }
+      const served = servedSlots(this.sql);
       return {
         hits:
-          request.query === null
+          request.query === null || placedElsewhere(served, request.prefixes)
             ? []
             : searchTextIndex(
                 this.sql,
@@ -178,7 +217,7 @@ export abstract class ShardFeeds extends ShardCoordination {
                 },
                 Date.now(),
               ),
-        servedSlots: servedSlots(this.sql),
+        ...served,
         indexed: indexedPrefixes(this.sql),
         progress: searchProgressIn(this.sql, request.prefixes),
       };

@@ -238,6 +238,15 @@ call it.
   `snapshot_expired`: read again without one.
 - `POST /batch/get` reads up to 100 keys from any slots, but is not one
   snapshot across slots.
+- **If the operator placed a tenant** (a key prefix on shards of its own,
+  [Tenant placement](api.md#tenant-placement)), a hash tag's keys under
+  that prefix and outside it are held apart: read or write them together
+  (one transaction, one read at a snapshot, a fenced write and its lease,
+  a change set, an undo) and the answer is 422 `keys_not_colocated`; do
+  it once for each side. Their snapshots are counted apart too:
+  `snapshots` names such a part `"<slot>@<placement>"` instead of
+  `"<slot>"`, and a snapshot or cursor of one side means nothing on the
+  other.
 - To follow changes instead of polling, read the change feed
   `GET /kv-changes?prefix=` (MCP `kv_changes`): take a cursor, read the
   data, then ask with the cursor, with `wait` to long-poll. On 410

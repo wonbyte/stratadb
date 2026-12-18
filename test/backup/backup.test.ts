@@ -205,6 +205,9 @@ describe("change capture", () => {
           // Bookkeeping of slot moves, not data (see slot-moves.ts).
           "slot_moves",
           "slot_dirty",
+          // Slots held in part, for placements (ownership.ts): travel
+          // with slot moves, like slot_moves are not restored.
+          "slot_prefixes",
           // Which promotions this shard went through (see promotion.ts).
           "promotions",
           "ended_promotions",

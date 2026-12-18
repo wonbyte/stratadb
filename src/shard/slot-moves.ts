@@ -490,6 +490,8 @@ export function readDelta(
   after: DeltaCursor | null,
   maxRows: number,
   maxBytes: number,
+  /** Which changed rows to send (a carve's: slot-data.ts); null: all. */
+  keep: ((tbl: string, pk: string) => boolean) | null = null,
 ): DeltaPage {
   const changes: RowChange[] = [];
   let bytes = 0;
@@ -514,6 +516,11 @@ export function readDelta(
       exhausted = false;
       break;
     }
+    if (keep !== null && !keep(tbl, pk)) {
+      // Passed over, but the cursor moves past it.
+      last = { tbl, pk };
+      continue;
+    }
     const spec = trackedSpec(tbl);
     // Written by the triggers as a JSON array of the key's column values.
     const key = JSON.parse(pk) as ColumnValue[];
@@ -534,6 +541,11 @@ export function readDelta(
       }
     }
     last = { tbl, pk };
+  }
+  if (exhausted && dirty.length > maxRows) {
+    // Every row read was looked at (rows passed over by `keep` make no
+    // change), and there may be more after the last.
+    exhausted = false;
   }
   return { changes, next: exhausted ? null : last };
 }

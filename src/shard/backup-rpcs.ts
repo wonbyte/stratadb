@@ -49,7 +49,7 @@ import { withRetry } from "../core/retry";
 import { directoryStub } from "../cluster/residency";
 import { listSlots } from "../slots/ownership";
 import { SHARD_MIGRATIONS } from "./schema";
-import { ShardSlots } from "./slot-rpcs";
+import { ShardPlacement } from "./placement-rpcs";
 
 /**
  * A snapshot is taken once this many changes have been logged since the
@@ -102,7 +102,7 @@ export interface BackupStatus extends BackupState {
  * a restore into this shard, and the operations on a restored copy before
  * it is promoted. One class of the Shard's chain (see shard.ts).
  */
-export abstract class ShardBackup extends ShardSlots {
+export abstract class ShardBackup extends ShardPlacement {
   /**
    * Whether this instance is writing a snapshot. In memory only: after an
    * eviction a snapshot in progress is gone too, so there is nothing to

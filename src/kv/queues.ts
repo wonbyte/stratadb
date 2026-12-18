@@ -162,7 +162,7 @@ function requireId(id: number, label: string): void {
 function ownedQueue(sql: SqlStorage, queue: string): number {
   validateKey(queue);
   const slot = slotOf(queue);
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, [queue]);
   return slot;
 }
 

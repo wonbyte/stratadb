@@ -62,7 +62,10 @@ import {
   SLOT_MOVES_MIGRATION_STATEMENTS,
   trackingStatements,
 } from "./slot-moves";
-import { SLOTS_MIGRATION_STATEMENTS } from "../slots/ownership";
+import {
+  SLOT_PREFIXES_MIGRATION_STATEMENTS,
+  SLOTS_MIGRATION_STATEMENTS,
+} from "../slots/ownership";
 
 /**
  * The shard's schema history. Append only; never edit a shipped entry.
@@ -307,5 +310,13 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
       ...SEARCH_MIGRATION_STATEMENTS,
       ...PUSH_MIGRATION_STATEMENTS,
     ],
+  },
+  {
+    version: 33,
+    name: "slots held in part, for tenant placement",
+    // Expand only: a new table, empty until a placement's migration
+    // reaches this shard; code from before it never reads it. Its guard
+    // triggers (placement-carve.ts) are made by the first carve.
+    statements: SLOT_PREFIXES_MIGRATION_STATEMENTS,
   },
 ];

@@ -184,6 +184,9 @@ const FORGET_BATCH = 256;
 /** Refusals that are a definite "no" vote; anything else is retried. */
 const NO_VOTE_CODES: ReadonlySet<string> = new Set([
   "invalid_request",
+  // A part whose keys a tenant placement's prefix splits (shard-map.ts
+  // requireWholeSlotParts): refused by the map, before any shard call.
+  "keys_not_colocated",
   "payload_too_large",
   "idempotency_conflict",
   "transaction_conflict",
@@ -643,18 +646,27 @@ export class KvTxnEngine {
 
   private async vote(record: KvTxnRecord, part: KvTxnPart): Promise<Vote> {
     try {
-      const outcome = await callOwner(this.env, [routingKey(part)], (shard) =>
-        shard.prepareKvPart(
-          {
-            ...this.refOf(record, part),
-            reads: part.reads,
-            writes: part.writes,
-            fingerprint: record.fingerprint,
-            peers: record.parts.map((each) => each.slot),
-            by: part.by ?? null,
-          },
-          record.requestId,
-        ),
+      const outcome = await callOwner(
+        this.env,
+        [routingKey(part)],
+        (shard) =>
+          shard.prepareKvPart(
+            {
+              ...this.refOf(record, part),
+              reads: part.reads,
+              writes: part.writes,
+              fingerprint: record.fingerprint,
+              peers: record.parts.map((each) => each.slot),
+              by: part.by ?? null,
+            },
+            record.requestId,
+          ),
+        {
+          together: [
+            ...part.writes.map((write) => write.key),
+            ...part.reads.map((read) => read.key),
+          ],
+        },
       );
       return { yes: true, outcome };
     } catch (error) {
