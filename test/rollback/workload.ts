@@ -57,6 +57,8 @@ export interface Manifest {
     }
   >;
   readonly approvals: readonly string[];
+  /** Sagas run to their end, by id: the status each must read as. */
+  readonly sagas: Record<string, string>;
   readonly search: { readonly prefix: string; readonly keys: string[] } | null;
   /**
    * An open branch with a key written on it (`key`, which the base must
@@ -158,6 +160,7 @@ export const FEATURES = [
   "placements",
   "shardSuspensions",
   "branches",
+  "sagas",
 ] as const;
 export type Feature = (typeof FEATURES)[number];
 
@@ -668,6 +671,45 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     changesets[id] = { state, token: env.API_TOKEN, key, value: `staged-${n}` };
   }
 
+  // Sagas: one completed, one compensated (its second step's condition
+  // fails, and the first step's key is put back: absent).
+  const sagas: Manifest["sagas"] = {};
+  for (const [n, condition, status, value] of [
+    [0, null, "completed", "saga-0"],
+    [1, 5, "compensated", null],
+  ] as const) {
+    const key = `rb/saga-${n}`;
+    const started = await steps.json(
+      "start a saga",
+      [201],
+      () =>
+        send("POST", "/sagas", {
+          body: {
+            steps: [
+              { kv: { writes: [{ key, value: `saga-${n}` }] } },
+              {
+                kv: {
+                  writes: [{ key: `rb/saga-${n}-next`, value: "next" }],
+                  reads: [{ key: `rb/saga-${n}-next`, version: condition }],
+                },
+                compensation: "none",
+              },
+            ],
+          },
+          headers: { "idempotency-key": `rb-saga-${n}` },
+        }),
+      "sagas",
+    );
+    const id = started === null ? null : stringOf(started, "id");
+    if (id === null || started === null) {
+      continue;
+    }
+    steps.equal(`saga ${n} ends`, started["status"], status);
+    kv[key] = value;
+    kv[`rb/saga-${n}-next`] = condition === null ? "next" : null;
+    sagas[id] = status;
+  }
+
   // Branches: one open with a write on it, which must never reach the
   // base, and one proposed as a change set.
   let branch: Manifest["branch"] = null;
@@ -808,6 +850,7 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     queue,
     changesets,
     approvals,
+    sagas,
     search,
     branch,
     placement,
@@ -983,6 +1026,17 @@ export async function verify(
     );
     if (answer !== null) {
       steps.equal(`change set ${id}`, statusOf(answer), state);
+    }
+  }
+  for (const [id, status] of Object.entries(manifest.sagas)) {
+    const answer = await steps.json(
+      `saga ${id}`,
+      [200],
+      () => send("GET", `/sagas/${id}`),
+      "sagas",
+    );
+    if (answer !== null) {
+      steps.equal(`saga ${id}`, answer["status"], status);
     }
   }
   if (manifest.branch !== null) {

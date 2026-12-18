@@ -89,8 +89,9 @@ A request's path:
 - `src/routes/`: `data.ts` (`handleData`: the data routing, and
   `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
   `ledger.ts`, `undo.ts` (`POST /kv-undo`), `leases.ts`, `queues.ts`,
-  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `search.ts`
-  (`POST /search`; a search no index covers is refused from
+  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `sagas.ts`
+  (`/sagas`: a plan checked, its budget reserved, handed to a
+  coordinator), `search.ts` (`POST /search`; a search no index covers is refused from
   `src/worker/search-coverage.ts`), `branches.ts` (`/branches`, and
   key-value requests on a branch under `/branches/<id>/`; `routeData`
   refuses the `X-Stratadb-Branch` header of an earlier design) (data); `mcp.ts`
@@ -142,7 +143,11 @@ Inside the Durable Objects:
 - Coordinators: `src/coordinator/coordinator.ts` (transfers' two-phase
   commit, transfers waiting for approval, and the Durable Object class) and
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
-  inside it).
+  inside it), `src/coordinator/changesets.ts` (change sets, and the
+  client's gate for the coordinator's own writes) and
+  `src/coordinator/sagas.ts` (sagas: steps run to completion or
+  compensated, driven by the alarm; whether the credential that started
+  one still stands in `src/core/credentials.ts`).
 - Directory (`src/directory/directory.ts`, the class bound; it extends,
   one area per file, `suspensions.ts` (client suspensions, handed to
   every shard), `feeds.ts`, `placements.ts` (tenant placements and

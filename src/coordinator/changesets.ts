@@ -84,6 +84,42 @@ export interface GateFacts {
  */
 const UNGATED_CLIENTS: ReadonlySet<string> = new Set(["default", "admin"]);
 
+/**
+ * Admits a write made on a client's behalf at its gate (src/budget/gate.ts
+ * `gateAdmit`, the exact path's admission, counting no write budget): its
+ * ticket, or "suspended". Sent once, not retried: an admission takes a
+ * ticket. Change sets' applies and sagas' steps (sagas.ts) take one.
+ * @throws when the gate cannot be reached (the outcome is unknown).
+ */
+export async function admitAtGate(
+  env: Cloudflare.Env,
+  client: string,
+  facts: GateFacts,
+): Promise<number | "suspended"> {
+  const admission = await budgetStub(env, client).gateAdmit({
+    facts,
+    writeLimit: null,
+    client,
+  });
+  return admission.admitted ? admission.ticket : "suspended";
+}
+
+/** Gives a ticket back with the outcome. Never throws. */
+export async function finishAtGate(
+  env: Cloudflare.Env,
+  client: string,
+  ticket: number,
+  outcome: { status: number; error: string | null },
+): Promise<void> {
+  try {
+    const stub = budgetStub(env, client);
+    await withRetry(() => stub.gateFinish(ticket, outcome));
+  } catch (error) {
+    // The ticket lapses into an unknown outcome (src/budget/gate.ts).
+    log("warn", "activity entry not recorded", errorFields(error));
+  }
+}
+
 /** The entry of an apply the recovery alarm runs, an operator's approval's. */
 function recoveryFacts(requestId: string, keys: number): GateFacts {
   return {
@@ -742,13 +778,11 @@ export class ChangesetEngine {
     if (UNGATED_CLIENTS.has(row.client)) {
       return null;
     }
-    // Sent once, not retried: an admission takes a ticket.
-    const admission = await budgetStub(this.env, row.client).gateAdmit({
-      facts: facts ?? recoveryFacts(requestId, keys),
-      writeLimit: null,
-      client: row.client,
-    });
-    return admission.admitted ? admission.ticket : "suspended";
+    return admitAtGate(
+      this.env,
+      row.client,
+      facts ?? recoveryFacts(requestId, keys),
+    );
   }
 
   /** Gives the ticket back with the outcome. Never throws. */
@@ -757,13 +791,7 @@ export class ChangesetEngine {
     ticket: number,
     outcome: { status: number; error: string | null },
   ): Promise<void> {
-    try {
-      const stub = budgetStub(this.env, client);
-      await withRetry(() => stub.gateFinish(ticket, outcome));
-    } catch (error) {
-      // The ticket lapses into an unknown outcome (src/budget/gate.ts).
-      log("warn", "activity entry not recorded", errorFields(error));
-    }
+    await finishAtGate(this.env, client, ticket, outcome);
   }
 
   /**

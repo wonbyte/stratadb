@@ -1,0 +1,556 @@
+// A saga: steps an agent declares, each with its compensation, that the
+// server runs in order and either completes or undoes newest first
+// (src/coordinator/sagas.ts: submit, drive, forward, compensateNext,
+// issue, stick and the alarm's recover; src/routes/sagas.ts).
+//
+// Each step's state is stored before anything is sent: `running` is
+// written, then the step's commit or transfer goes out under the step's
+// own idempotency key (`@@saga:<id>:<idx>.<attempt>`, a transfer under its
+// transfer id). An answer settles it: applied (`done`), or refused for
+// good (`failed`, and the saga turns to compensating). No answer (the call
+// failed, the object was evicted) leaves it `running`, in doubt, and the
+// alarm sends the same request again: the shard's record of the key
+// replays it. While a step is in doubt nothing is compensated and no later
+// step starts. Compensating, the done steps are undone newest first, each
+// marked `compensating` before its compensation is sent under a key of
+// its own (`@@saga:<id>:<idx>:undo.<n>`) and resent the same way; a
+// compensation that keeps failing is retried, and after MAX_TRIES failures
+// the saga is `stuck`, stored, for an operator.
+//
+// A shard keeps the record of a key for a day. A step in doubt is sent
+// again only while its first send (`sentAt`, stored just before the
+// request first leaves for a shard: a wait before that sends nothing) is
+// younger than SAGA_RESEND_LIMIT_MS (an hour short of that day: `aged`
+// below); past it, the saga is stuck in doubt for an operator instead
+// (`stuckReason: "in_doubt"`). So is a resend refused for good: the
+// refusal may be about what an earlier attempt wrote. A record expires
+// only once its step has aged.
+//
+// Not modelled: a compensation's record expiring, and a compensation
+// planned again under a new key (`:undo.<n>`). The code handles both as
+// it does a step's: `tooLateToResend` on `comp_sent` (stuck in doubt past
+// the limit), `doubtOnResend` on a compensation's resend, and a re-plan
+// (`comp_sent` cleared, a new key) only after a definite refusal of a
+// send, when nothing landed; an operator's retry of a compensation stuck
+// in doubt re-plans it too. The argument is this model's with the step's
+// `applied` read as the compensation's `undone`.
+//
+// A cancel (by the agent, the operator,
+// the deadline or a lapsed credential) turns a running saga to
+// compensating at any time. The phase is stored with the steps, so an
+// eviction mid-compensation resumes it.
+//
+// What must hold: a step is applied at most once, and its compensation
+// lands at most once; a step marked failed applied nothing; a completed
+// saga applied every step once and undid none; a compensated saga undid
+// every step it applied; and every saga ends, completed, compensated, or
+// stuck where an operator sees it (`ends`, under weak fairness of the
+// alarm).
+//
+// Abstracted away: what a step writes (a counter of times it landed per
+// step, and one of times its compensation landed: the commit and the
+// transfer are atomic, specs/transfer.spock and kv.ts), conflicts and
+// re-planning (a re-plan is a new attempt of the same step, before any of
+// it landed), approvals (a transfer waiting for approval is a step in
+// doubt until decided, specs/approval.spock), suspension (a pause), an
+// operator's retry or abandon of a stuck saga, and the clock but for the
+// retries' count and a step's age.
+
+type Ix = 1..=STEPS;
+
+// Steps in the saga.
+const STEPS: Int;
+// Faults in all: answers lost, sends lost, compensations that fail.
+const FAULTS: Int;
+// Steps refused for good, at most.
+const REFUSALS: Int;
+// Evictions of the coordinator, at most.
+const CRASHES: Int;
+// Compensation failures before the saga is stuck.
+const MAX_TRIES: Int;
+// Whether each send carries the step's (or compensation's) own key.
+const IDEMPOTENT: Bool;
+// Whether a step in doubt is resolved (sent again) before anything is
+// compensated.
+const IN_DOUBT_WAITS: Bool;
+// Whether the compensating phase is stored with the steps.
+const DURABLE_PHASE: Bool;
+// Whether a step in doubt past the resend limit is stuck instead of sent
+// again.
+const RESEND_LIMIT: Bool;
+
+type Phase =
+    | Forward
+    | Compensating
+    | Completed
+    | Compensated
+    | Stuck
+
+type Step =
+    | Pending
+    | Running
+    | Done
+    | Failed
+    | Comping
+    | Undone
+
+struct State {
+    phase: Phase,
+    step: Map<Ix, Step>,
+    // Times each step's action landed on its shard, and its compensation.
+    applied: Map<Ix, 0..=2>,
+    undone: Map<Ix, 0..=2>,
+    // The shard holds the record of the step's key, and of its
+    // compensation's.
+    recorded: Map<Ix, Bool>,
+    comp_recorded: Map<Ix, Bool>,
+    // The step was sent with no answer read (a later answer may be about
+    // that send).
+    tried: Map<Ix, Bool>,
+    // Its first send is older than the resend limit.
+    aged: Map<Ix, Bool>,
+    tries: Int,
+    faults: Int,
+    refusals: Int,
+    crashes: Int,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Forward,
+            step: {i -> Pending for i: Ix},
+            applied: {i -> 0 for i: Ix},
+            undone: {i -> 0 for i: Ix},
+            recorded: {i -> false for i: Ix},
+            comp_recorded: {i -> false for i: Ix},
+            tried: {i -> false for i: Ix},
+            aged: {i -> false for i: Ix},
+            tries: 0,
+            faults: 0,
+            refusals: 0,
+            crashes: 0,
+        }
+    }
+
+    fn fault_left(self) -> Bool {
+        self.faults < FAULTS
+    }
+
+    fn in_doubt(self) -> Bool {
+        exists j: Ix {
+            self.step[j] == Running
+        }
+    }
+
+    // A step whose effect may still stand: applied, or being undone.
+    fn standing(self, j: Ix) -> Bool {
+        self.step[j] == Done || self.step[j] == Comping || self.step[j] == Running
+    }
+
+    fn open(self) -> Bool {
+        self.phase == Forward || self.phase == Compensating
+    }
+
+    fn ended(self) -> Bool {
+        !self.open()
+    }
+
+    // ---- Forward ------------------------------------------------------------
+
+    // The next step is marked running, stored before it is sent.
+    action start_step(self, i: Ix) -> State {
+        require self.phase == Forward && self.step[i] == Pending;
+        require all j: Ix {
+            j < i ==> self.step[j] == Done
+        };
+        Self {
+            ..self,
+            step: self.step.update(i, Running),
+        }
+    }
+
+    // The step's request, sent (again) while it is in doubt: in the
+    // forward phase, or while a cancel waits for it to be resolved.
+    action send_step(self, i: Ix) -> State {
+        require self.open() && self.step[i] == Running;
+        require !RESEND_LIMIT || !self.aged[i];
+        // Bounds the counter in the bug models, which stop at 2.
+        require (self.recorded[i] && IDEMPOTENT) || self.applied[i] < 2;
+        let landed = if self.recorded[i] && IDEMPOTENT {
+            // The shard replays its record: nothing lands again.
+            self
+        } else {
+            Self {
+                ..self,
+                applied: self.applied.update(i, self.applied[i] + 1),
+                recorded: self.recorded.update(i, true),
+            }
+        };
+        any {
+            // Applied (or replayed), and the answer read.
+            landed.settled(i),
+            // Applied, but the answer lost: still in doubt.
+            {
+                require self.fault_left();
+                Self {
+                    ..landed,
+                    faults: self.faults + 1,
+                    tried: self.tried.update(i, true),
+                }
+            },
+            // Lost before it reached the shard.
+            {
+                require self.fault_left();
+                Self {
+                    ..self,
+                    faults: self.faults + 1,
+                    tried: self.tried.update(i, true),
+                }
+            },
+            // Refused for good (a step whose record stands is replayed,
+            // never refused). On a first send nothing landed: failed. On a
+            // resend an earlier send may have landed: in doubt, stuck.
+            //
+            // The code turns only `transaction_conflict` and
+            // `precondition_failed` on a resend into "in doubt"
+            // (`doubtOnResend`); any other refusal of a resend is taken as
+            // definite. That is sound because a landed send is replayed,
+            // never refused: the shard's `commitKeys` looks up the replay
+            // (`findReplay`) before any version check, and a multi-slot
+            // commit (kv-commits.ts `run`) answers a committed `kv_txns`
+            // record first. A check moved ahead of `findReplay` would break
+            // this, and this model would not see it: `recorded` stands for
+            // "replayed before anything else is checked".
+            {
+                require !self.recorded[i] && self.refusals < REFUSALS;
+                if self.tried[i] && RESEND_LIMIT {
+                    Self {
+                        ..self,
+                        phase: Stuck,
+                        refusals: self.refusals + 1,
+                    }
+                } else {
+                    Self {
+                        ..self,
+                        step: self.step.update(i, Failed),
+                        phase: Compensating,
+                        refusals: self.refusals + 1,
+                    }
+                }
+            },
+        }
+    }
+
+    // A step settled done: the saga completes after the last one.
+    fn settled(self, i: Ix) -> State {
+        let done = Self {
+            ..self,
+            step: self.step.update(i, Done),
+        };
+        if self.phase == Forward
+        && all j: Ix {
+            done.step[j] == Done
+        } {
+            Self {
+                ..done,
+                phase: Completed,
+            }
+        } else {
+            done
+        }
+    }
+
+    // Without the in-doubt rule: a step with no answer is taken as
+    // failed, and the saga compensates the others.
+    // (Only compensated_before_outcome_known takes it: the code has no
+    // such step, so the fixed models never do.)
+    action give_up(self, i: Ix) -> State {
+        require !IN_DOUBT_WAITS && self.open() && self.step[i] == Running;
+        Self {
+            ..self,
+            step: self.step.update(i, Failed),
+            phase: Compensating,
+        }
+    }
+
+    // A cancel: the agent's, the operator's, the deadline or a lapsed
+    // credential.
+    action cancel(self) -> State {
+        require self.phase == Forward;
+        Self {
+            ..self,
+            phase: Compensating,
+        }
+    }
+
+    // ---- Compensation -------------------------------------------------------
+
+    // The newest done step's compensation, marked before it is sent, once
+    // no step is in doubt.
+    action start_compensation(self, i: Ix) -> State {
+        require self.phase == Compensating && self.step[i] == Done;
+        require !IN_DOUBT_WAITS || !self.in_doubt();
+        require all j: Ix {
+            j > i ==> !self.standing(j)
+        };
+        Self {
+            ..self,
+            step: self.step.update(i, Comping),
+        }
+    }
+
+    action send_compensation(self, i: Ix) -> State {
+        require self.phase == Compensating && self.step[i] == Comping;
+        require (self.comp_recorded[i] && IDEMPOTENT) || self.undone[i] < 2;
+        let landed = if self.comp_recorded[i] && IDEMPOTENT {
+            self
+        } else {
+            Self {
+                ..self,
+                undone: self.undone.update(i, self.undone[i] + 1),
+                comp_recorded: self.comp_recorded.update(i, true),
+            }
+        };
+        any {
+            Self {
+                ..landed,
+                step: self.step.update(i, Undone),
+            },
+            // Landed, the answer lost: sent again.
+            {
+                require self.fault_left();
+                Self {
+                    ..landed,
+                    faults: self.faults + 1,
+                }
+            },
+            // Failed (refused, or no answer before it landed): retried,
+            // and stuck after MAX_TRIES.
+            {
+                require self.fault_left();
+                let failed = Self {
+                    ..self,
+                    faults: self.faults + 1,
+                    tries: self.tries + 1,
+                };
+                if failed.tries >= MAX_TRIES {
+                    Self {
+                        ..failed,
+                        phase: Stuck,
+                    }
+                } else {
+                    failed
+                }
+            },
+        }
+    }
+
+    // Nothing left standing: the saga is compensated.
+    action finish_compensation(self) -> State {
+        require self.phase == Compensating;
+        require all j: Ix {
+            !self.standing(j)
+        };
+        Self {
+            ..self,
+            phase: Compensated,
+        }
+    }
+
+    // ---- Time ---------------------------------------------------------------
+
+    // A day passes with the step in doubt (a suspension, a wait, an
+    // operator's retry days later).
+    action age(self, i: Ix) -> State {
+        require self.open() && self.step[i] == Running && !self.aged[i];
+        Self {
+            ..self,
+            aged: self.aged.update(i, true),
+        }
+    }
+
+    // Its idempotency record expires: only after the step has aged (the
+    // limit is an hour short of the record's day).
+    action expire(self, i: Ix) -> State {
+        require self.aged[i] && self.recorded[i];
+        Self {
+            ..self,
+            recorded: self.recorded.update(i, false),
+        }
+    }
+
+    // An aged step in doubt is not sent again: stuck, for an operator.
+    action stick_in_doubt(self, i: Ix) -> State {
+        require RESEND_LIMIT && self.open() && self.step[i] == Running;
+        require self.aged[i];
+        Self {
+            ..self,
+            phase: Stuck,
+        }
+    }
+
+    // ---- Evictions ----------------------------------------------------------
+
+    // The coordinator is evicted; the alarm's recover picks the saga up.
+    // Without the stored phase, recovery finds a failed step and ends the
+    // saga, the compensations not yet run skipped.
+    action crash(self) -> State {
+        require self.crashes < CRASHES && self.open();
+        let crashed = Self {
+            ..self,
+            crashes: self.crashes + 1,
+        };
+        if !DURABLE_PHASE && self.phase == Compensating {
+            Self {
+                ..crashed,
+                phase: Compensated,
+            }
+        } else {
+            crashed
+        }
+    }
+
+    action work(self) -> State {
+        any {
+            any i: Ix {
+                self.start_step(i),
+                self.send_step(i),
+                self.give_up(i),
+                self.start_compensation(i),
+                self.send_compensation(i),
+                self.stick_in_doubt(i),
+            },
+            self.finish_compensation(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.work(),
+            self.cancel(),
+            self.crash(),
+            any i: Ix { self.age(i), self.expire(i), },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn applied_at_most_once(self) -> Bool {
+        all j: Ix {
+            self.applied[j] <= 1
+        }
+    }
+
+    fn undone_at_most_once(self) -> Bool {
+        all j: Ix {
+            self.undone[j] <= 1
+        }
+    }
+
+    fn failed_applied_nothing(self) -> Bool {
+        all j: Ix {
+            self.step[j] == Failed ==> self.applied[j] == 0
+        }
+    }
+
+    fn completed_applied_all(self) -> Bool {
+        self.phase == Completed
+        ==> all j: Ix {
+            self.applied[j] == 1 && self.undone[j] == 0
+        }
+    }
+
+    fn compensated_undid_all(self) -> Bool {
+        self.phase == Compensated
+        ==> all j: Ix {
+            self.undone[j] == self.applied[j]
+        }
+    }
+
+    // Stuck, it shows the step in doubt, or whose compensation did not
+    // land.
+    fn stuck_visible(self) -> Bool {
+        self.phase == Stuck
+        ==> exists j: Ix {
+            self.step[j] == Comping || self.step[j] == Running
+        }
+    }
+
+    fn ends() -> Temporal {
+        leads_to(State::open, State::ended)
+    }
+}
+
+// Two steps, two faults, one refusal, one eviction; stuck after two failed
+// compensations.
+model fixed {
+    const STEPS = 2;
+    const FAULTS = 2;
+    const REFUSALS = 1;
+    const CRASHES = 1;
+    const MAX_TRIES = 2;
+    const IDEMPOTENT = true;
+    const IN_DOUBT_WAITS = true;
+    const DURABLE_PHASE = true;
+    const RESEND_LIMIT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::applied_at_most_once,
+        State::undone_at_most_once,
+        State::failed_applied_nothing,
+        State::completed_applied_all,
+        State::compensated_undid_all,
+        State::stuck_visible,
+    ];
+    properties = [State::ends];
+    fairness = [weakly_fair(fn(s: State) { s.work() })];
+    deadlock = false;
+}
+
+// Three steps, so that a compensation runs behind another.
+model fixed_three_steps {
+    ..fixed;
+    const STEPS = 3;
+}
+
+// The compensating phase kept only in memory: an eviction mid-way, and
+// recovery ends the saga with an applied step never undone.
+model compensation_skipped_on_crash {
+    ..fixed;
+    const DURABLE_PHASE = false;
+    invariants = [State::compensated_undid_all];
+    properties = [];
+    expect = invariant(State::compensated_undid_all);
+}
+
+// A step sent again without its idempotency key after its answer was
+// lost: it lands twice.
+model rerun_without_idempotency {
+    ..fixed;
+    const IDEMPOTENT = false;
+    invariants = [State::applied_at_most_once];
+    properties = [];
+    expect = invariant(State::applied_at_most_once);
+}
+
+// No resend limit: a step in doubt for a day is sent again after its
+// record expired, and lands a second time.
+model resend_after_expiry {
+    ..fixed;
+    const RESEND_LIMIT = false;
+    invariants = [State::applied_at_most_once];
+    properties = [];
+    expect = invariant(State::applied_at_most_once);
+}
+
+// A step with no answer taken as failed and the others compensated at
+// once: it had landed, and stays applied in a saga reported compensated.
+model compensated_before_outcome_known {
+    ..fixed;
+    const IN_DOUBT_WAITS = false;
+    invariants = [State::compensated_undid_all];
+    properties = [];
+    expect = invariant(State::compensated_undid_all);
+}

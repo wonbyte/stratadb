@@ -826,6 +826,127 @@ export interface ProposeOptions extends CallOptions {
   readonly dryRun?: boolean;
 }
 
+/** A version a saga step's condition names; `{ step }`: what step n left. */
+export type SagaVersion = number | null | { readonly step: number };
+
+/** A key-value commit of a saga step. */
+export interface SagaKv {
+  readonly writes: readonly TxnWrite[];
+  readonly reads?: readonly {
+    readonly key: string;
+    readonly version: SagaVersion;
+  }[];
+}
+
+/** A transfer of a saga step (a compensation may leave out all but the id). */
+export interface SagaTransfer {
+  readonly transferId: string;
+  readonly fromAccount?: string;
+  readonly toAccount?: string;
+  readonly amount?: number;
+}
+
+/** One step of a saga, and how it is undone. */
+export type SagaStep =
+  | {
+      readonly kv: SagaKv;
+      /** Default "restore": its keys put back, unless written since. */
+      readonly compensation?:
+        | "restore"
+        | "none"
+        | { readonly kv: SagaKv }
+        | { readonly transfer: SagaTransfer };
+    }
+  | {
+      readonly transfer: Required<SagaTransfer>;
+      readonly compensation:
+        "none" | { readonly transfer: SagaTransfer } | { readonly kv: SagaKv };
+    };
+
+/** Where a saga stands. */
+export type SagaStatusName =
+  | "running"
+  | "compensating"
+  | "completed"
+  | "compensated"
+  | "stuck"
+  | "abandoned";
+
+/** A saga as the server answers it: keys and ids, never values. */
+export interface Saga {
+  readonly id: string;
+  readonly client: string;
+  readonly status: SagaStatusName;
+  readonly position: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly expiresAt: number;
+  readonly finishedAt: number | null;
+  readonly waiting: "approval" | "client_suspended" | "read_only" | null;
+  readonly cancel: "agent" | "operator" | "expired" | "credential" | null;
+  readonly failure: {
+    readonly step: number | null;
+    readonly code: string;
+    readonly reason: string;
+  } | null;
+  readonly attempts: number;
+  /**
+   * Why it is stuck (null unless it is): `in_doubt`, a step or
+   * compensation whose outcome is not known and that is no longer sent
+   * again; `failing`, one that failed too many times. An operator decides.
+   */
+  readonly stuckReason: "in_doubt" | "failing" | null;
+  readonly steps: readonly {
+    readonly index: number;
+    readonly kind: "kv" | "transfer";
+    readonly state:
+      | "pending"
+      | "running"
+      | "done"
+      | "failed"
+      | "compensating"
+      | "compensated"
+      | "skipped";
+    readonly keys?: readonly string[];
+    readonly transfer?: Required<SagaTransfer>;
+    readonly versions?: Readonly<Record<string, number | null>>;
+    readonly compensation: "restore" | "kv" | "transfer" | "none";
+    readonly compensationTransferId?: string;
+    /** A key-value compensation's keys (a restore's: the step's). */
+    readonly compensationKeys?: readonly string[];
+    readonly compensationTransfer?: Required<SagaTransfer>;
+    readonly error?: { readonly code: string; readonly reason: string };
+    readonly compensationError?: {
+      readonly code: string;
+      readonly reason: string;
+    };
+  }[];
+  readonly note: string | null;
+  /** True when this answer replays an earlier start with the same key. */
+  readonly replayed?: boolean;
+}
+
+/** A dry run of `sagas.start`: the plan checked, nothing run. */
+export interface SagaDryRun {
+  readonly dryRun: true;
+  readonly outcome: "would_run";
+  readonly steps: readonly {
+    readonly index: number;
+    readonly kind: "kv" | "transfer";
+    readonly compensation: string;
+    readonly wouldPendApproval?: boolean;
+    readonly compensationWouldPendApproval?: boolean;
+  }[];
+}
+
+/** Options of `sagas.start`. */
+export interface SagaOptions extends CallOptions {
+  readonly idempotencyKey?: string;
+  /** How long it may run before it compensates, in seconds (60 to 604800). */
+  readonly ttlSeconds?: number;
+  readonly dryRun?: boolean;
+}
+
 /** Where a branch stands. */
 export type BranchStatusName = "open" | "proposing" | "proposed";
 
@@ -998,6 +1119,7 @@ export type ServerFeature =
   | "mcp"
   | "placements"
   | "queues"
+  | "sagas"
   | "schemas"
   | "search"
   | "tokens"
@@ -1151,6 +1273,7 @@ export class Strata {
   readonly leases: LeasesApi;
   readonly queues: QueuesApi;
   readonly changesets: ChangesetsApi;
+  readonly sagas: SagasApi;
   readonly branches: BranchesApi;
   readonly #options: StrataOptions;
   readonly #origin: string;
@@ -1207,6 +1330,7 @@ export class Strata {
     this.leases = new LeasesApi(this);
     this.queues = new QueuesApi(this);
     this.changesets = new ChangesetsApi(this);
+    this.sagas = new SagasApi(this);
     this.branches = new BranchesApi(this);
   }
 
@@ -2249,6 +2373,108 @@ export class ChangesetsApi {
       signal: options.signal,
     });
     return response.status === 404 ? null : json<Changeset>(response);
+  }
+}
+
+/**
+ * Sagas: steps (key-value commits, transfers) the server runs to the end:
+ * every one applied, or the applied ones compensated, newest first. Not
+ * atomic: other readers see the steps land one by one.
+ */
+export class SagasApi {
+  constructor(private readonly client: Strata) {}
+
+  /**
+   * Starts a saga, and answers where it stands after the server ran what
+   * it could at once. Send it again with the same `idempotencyKey` after
+   * an unknown outcome: it answers the same saga. With `dryRun`, checks
+   * the plan and the token's scope, and runs nothing.
+   */
+  start(
+    steps: readonly SagaStep[],
+    options: SagaOptions & { readonly dryRun: true },
+  ): Promise<SagaDryRun>;
+  start(steps: readonly SagaStep[], options?: SagaOptions): Promise<Saga>;
+  async start(
+    steps: readonly SagaStep[],
+    options: SagaOptions = {},
+  ): Promise<Saga | SagaDryRun> {
+    for (const step of steps) {
+      if ("kv" in step) {
+        for (const write of step.kv.writes) {
+          wellFormed(write.key, "key");
+          if ("value" in write) {
+            wellFormed(write.value, "value");
+          }
+        }
+      }
+    }
+    const response = await this.client.send({
+      method: "POST",
+      path: "/sagas",
+      feature: "sagas",
+      headers: {
+        "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
+        ...dryRunHeader(options.dryRun),
+      },
+      json:
+        options.ttlSeconds === undefined
+          ? { steps }
+          : { steps, ttlSeconds: options.ttlSeconds },
+      signal: options.signal,
+    });
+    if (options.dryRun === true) {
+      return json<SagaDryRun>(response);
+    }
+    return {
+      ...json<Saga>(response),
+      replayed: response.headers.get("idempotent-replayed") === "true",
+    };
+  }
+
+  /** Where one of this client's sagas stands; null when none is known. */
+  async status(id: string, options: CallOptions = {}): Promise<Saga | null> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/sagas/${segment(id, "id")}`,
+      feature: "sagas",
+      accept: [404],
+      signal: options.signal,
+    });
+    return response.status === 404 ? null : json<Saga>(response);
+  }
+
+  /** This client's sagas (100 at most), optionally only those in `status`. */
+  async list(
+    options: CallOptions & { readonly status?: SagaStatusName } = {},
+  ): Promise<readonly Saga[]> {
+    const response = await this.client.send({
+      method: "GET",
+      path: "/sagas",
+      query: { status: options.status },
+      feature: "sagas",
+      signal: options.signal,
+    });
+    return json<{ sagas: Saga[] }>(response).sagas;
+  }
+
+  /**
+   * Stops a running saga: it compensates what it applied (once a step in
+   * doubt, or one waiting for approval, is resolved). `cancelled: false`
+   * when it was not running. Safe to send again.
+   */
+  async cancel(
+    id: string,
+    options: CallOptions = {},
+  ): Promise<Saga & { readonly cancelled: boolean }> {
+    const response = await this.client.send({
+      method: "POST",
+      path: `/sagas/${segment(id, "id")}/cancel`,
+      feature: "sagas",
+      json: {},
+      signal: options.signal,
+    });
+    return json<Saga & { cancelled: boolean }>(response);
   }
 }
 

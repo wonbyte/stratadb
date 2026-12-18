@@ -150,6 +150,18 @@ export function routeNameOf(pathname: string): string {
         : parts.length === 3 && second !== ""
           ? "/changesets/id"
           : "other";
+    case "sagas":
+      if (parts.length === 2) {
+        return "/sagas";
+      }
+      if (second === undefined || second === "") {
+        return "other";
+      }
+      return parts.length === 3
+        ? "/sagas/id"
+        : parts.length === 4 && third === "cancel"
+          ? "/sagas/cancel"
+          : "other";
     case "schemas":
       return parts.length === 2 ? "/schemas" : "other";
     case "branches":

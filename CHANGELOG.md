@@ -51,6 +51,39 @@ changes.
   before it calls a route an older server lacks. The MCP `serverInfo`
   version is the same (0.1.0 before). `/health`, which takes no
   credentials, answers the version only, not the features.
+- **Sagas.** `POST /sagas` runs a plan of up to 16 steps, each a
+  key-value commit or a ledger transfer with its compensation (`restore`,
+  the default for a key-value step: its keys put back unless written
+  since; an explicit commit or transfer; `none` for the last step), to
+  its end: every step applied (`completed`), or the applied ones undone,
+  newest first (`compensated`), or `stuck` for an operator after 8
+  failures in a row. Not atomic. A step's condition may name the version
+  an earlier step wrote (`{ "step": n }`). Each step is stored before it
+  is sent, under its own idempotency key, and one whose answer is lost is
+  sent again, never applied twice; nothing is compensated while a step is
+  in doubt. `GET /sagas/<id>`, `GET /sagas?status=`,
+  `POST /sagas/<id>/cancel`, a dry run (`would_run`), MCP tools
+  `saga_start`, `saga_status`, `saga_list`, `saga_cancel`, and the
+  feature `sagas`. Steps run as the client, through its gate (activity
+  routes `/sagas/step`, `/sagas/compensate`) and the shards' suspension
+  check; a suspended client's saga pauses, as does every saga in
+  maintenance mode; a transfer held for approval waits; a revoked
+  credential (client, minted token, OAuth grant) cancels it and it
+  compensates; a saga may not outlive the minted token starting it. A
+  key-value step in doubt is sent again only within 23 hours (its
+  idempotency record lasts a day); past that, or when a resend is
+  refused on a version, the saga is `stuck` with `stuckReason:
+"in_doubt"` for an operator. Lists are newest first (`/admin/sagas`:
+  stuck ones first). Keys under `requireChangesets` prefixes and branches are
+  refused. Budgets are reserved at submission (a write per key-value
+  step, each transfer's amount), the unused given back. 16 sagas not
+  yet ended per client; ended ones kept a day. Operator routes
+  `/admin/sagas` (list, `?status=stuck`, cancel, retry, abandon;
+  docs/runbook.md, "Stuck sagas"). A pool object's first saga creates
+  the tables `sagas` and `saga_steps` (no coordinator migration); a rollback leaves them untouched
+  (older code answers `/sagas` 404, and sagas resume once this release is
+  back). Free when unused. Modelled in `specs/saga.spock`; THREAT-MODEL
+  S19, I72-I76.
 - **Agent evaluation.** `test/e2e/agent-eval.test.ts` (in the check;
   `node scripts/agent-eval.mjs` prints the scorecard) plays scripted MCP
   sessions in which a deterministic agent, reading only `retryable`,
@@ -1938,6 +1971,14 @@ structured logs, tracing and metrics. See the git history for details.
   (`branch_not_found`) or a server without branches (its 404 for the
   route) is thrown. New `StrataErrorCode`s `branch_not_found`,
   `branch_closed`, `branch_full`.
+
+- **Sagas.** `sagas.start(steps, { idempotencyKey?, ttlSeconds?,
+dryRun? })` (`Saga`, with `replayed`; `SagaDryRun` for a dry run),
+  `sagas.status(id)` (null when unknown), `sagas.list({ status? })` and
+  `sagas.cancel(id)`, under the feature `sagas` (types `SagaStep`,
+  `SagaKv`, `SagaTransfer`, `SagaVersion`, `SagaStatusName`,
+  `SagaOptions`). A `Saga` has `stuckReason` (`in_doubt`, `failing`)
+  and its steps `compensationKeys` and `compensationTransfer`.
 
 ### 0.5.0
 

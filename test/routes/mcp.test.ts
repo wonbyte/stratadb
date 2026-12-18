@@ -211,6 +211,10 @@ describe("MCP protocol", () => {
       "branch_diff",
       "branch_propose",
       "branch_discard",
+      "saga_start",
+      "saga_status",
+      "saga_list",
+      "saga_cancel",
       "schema_get",
       "search",
       "my_activity",
@@ -232,6 +236,8 @@ describe("MCP protocol", () => {
       "my_activity",
       "changeset_status",
       "branch_diff",
+      "saga_status",
+      "saga_list",
       "schema_get",
       "search",
       "whoami",
@@ -254,14 +260,16 @@ describe("MCP protocol", () => {
     ).toBe(false);
     expect(byName.get("kv_undo")?.annotations["destructiveHint"]).toBe(true);
     // Every key-value and ledger write tool takes a dry run; the lease,
-    // queue, token and branch routes have none (a branch is a rehearsal).
+    // queue, token and branch routes have none (a branch is a rehearsal),
+    // nor has saga_cancel (saga_start has one).
     for (const entry of listed.tools) {
       expect(
         entry.inputSchema.properties?.["dry_run"] !== undefined,
         entry.name,
       ).toBe(
         !reads.has(entry.name) &&
-          !/^(lease|queue|token|branch)_/.test(entry.name),
+          !/^(lease|queue|token|branch)_/.test(entry.name) &&
+          entry.name !== "saga_cancel",
       );
     }
     expect(
@@ -1349,6 +1357,50 @@ describe("MCP branches", () => {
     expect(await failed("kv_get", { key, branch: id })).toMatchObject({
       error: "branch_not_found",
     });
+  });
+});
+
+describe("the saga tools", () => {
+  it("start, follow, list and cancel a saga", async () => {
+    const tag = unique("mcpsaga");
+    const [a, b] = [`{${tag}}:a`, `{${tag}}x:b`];
+    const steps = [
+      { kv: { writes: [{ key: a, value: "1" }] } },
+      { kv: { writes: [{ key: b, value: "2" }] } },
+    ];
+    expect(await ok("saga_start", { steps, dry_run: true })).toMatchObject({
+      dryRun: true,
+      outcome: "would_run",
+    });
+    const started = await ok("saga_start", {
+      steps,
+      idempotency_key: `${tag}-k`,
+    });
+    expect(started).toMatchObject({
+      status: "completed",
+      replayed: false,
+      idempotencyKey: `${tag}-k`,
+    });
+    const id = started["id"] as string;
+    expect(await ok("saga_status", { id })).toMatchObject({
+      id,
+      status: "completed",
+    });
+    const listed = await ok("saga_list", { status: "completed" });
+    expect(
+      (listed["sagas"] as { id: string }[]).map((one) => one.id),
+    ).toContain(id);
+    expect(await ok("saga_cancel", { id })).toMatchObject({
+      cancelled: false,
+    });
+    expect(
+      await failed("saga_start", {
+        steps: [
+          { kv: { writes: [{ key: a, value: "1" }] }, compensation: "none" },
+          ...steps,
+        ],
+      }),
+    ).toMatchObject({ error: "invalid_request" });
   });
 });
 

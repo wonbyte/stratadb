@@ -112,6 +112,7 @@ const FEATURE_MARKERS = {
   placements: { file: "src/directory/placements.ts" },
   shardSuspensions: { file: "src/shard/suspensions.ts" },
   branches: { file: "src/kv/branches.ts" },
+  sagas: { file: "src/coordinator/sagas.ts" },
 };
 
 /** The features `tree` has. */

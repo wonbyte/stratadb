@@ -62,6 +62,7 @@ routes that have one:
 | `POST /ledger/transfers`    | `{ "dryRun": true, "outcome", "transfer" }`                   |
 | `POST /kv-undo`             | `{ "dryRun": true, "outcome", "keys", "snapshots" }`          |
 | `POST /changesets`          | `{ "dryRun": true, "outcome": "would_stage", "diff" }`        |
+| `POST /sagas`               | `{ "dryRun": true, "outcome": "would_run", "steps" }`         |
 
 `outcome` is what the write would answer: `created` or `updated` for a
 put (with the `version` it would get), `deleted` or `absent` for a
@@ -92,7 +93,8 @@ header selects a rehearsal that the shard rolls back). A dry run counts
 against the rate limit like any request, but never against a client's
 [budget](#guard-rails-for-agents). The header on a route without a
 dry run (a read, `POST /batch/get`, a lease or queue route, `/tokens`,
-`/branches` and everything under it, an operator route),
+`/branches` and everything under it, `POST /sagas/<id>/cancel`, an
+operator route),
 or with a value
 other than `true` or `false`, answers 400 `invalid_request`, and the
 request is not carried out.
@@ -312,6 +314,7 @@ learning from 403s:
   (`GET /kv-changes`), `changesets` (`/changesets`), `dry-run`
   (`X-Stratadb-Dry-Run`), `leases` (`/leases`), `mcp` (`POST /mcp`),
   `placements` (tenant placement, an operator's), `queues` (`/queues`),
+  `sagas` (`/sagas`),
   `schemas` (`GET /schemas`), `search` (`POST /search`), `tokens`
   (`/tokens`), `undo` (`POST /kv-undo`).
 
@@ -927,6 +930,240 @@ is ever seen outside it.
   backed up**: a promotion or a restore drops it, and a request on it
   then answers 404 `branch_not_found`. A branch is a scratch space for
   minutes or hours; make a new one if it is gone.
+
+### Sagas
+
+A saga is a plan of steps, each a key-value commit or a ledger transfer
+with its **compensation**, that the server runs to its end. Either every
+step is applied, once, or the steps that were applied are undone, newest
+first, by their compensations. An agent hands the plan over once and
+follows it, rather than running each step itself and having to undo by
+hand when one fails halfway.
+
+A saga is **not atomic**. Each step is one atomic commit or transfer, but
+between steps other readers see the first applied and the second not, and
+while a saga compensates they see the compensations land one by one. For
+writes that must land together, use one
+[transaction](#transactions) (a commit across slots is still one
+commit); for writes a person must see first, a [change set](#change-sets).
+A saga is for work that takes several commits or a commit and a
+transfer, where an undo is the honest answer to a failure halfway.
+
+| Request                   | Success | Notes                                                    |
+| ------------------------- | ------- | -------------------------------------------------------- |
+| `POST /sagas`             | 201     | `{ "steps", "ttlSeconds"? }`, `Idempotency-Key` required |
+| `GET /sagas/<id>`         | 200     | where one of the caller's sagas stands                   |
+| `GET /sagas?status=`      | 200     | `{ "sagas" }`: the caller's, newest first, 100 at most   |
+| `POST /sagas/<id>/cancel` | 200     | stop it going forward; it compensates what it applied    |
+
+`steps` holds 1 to 16 steps, run in their order:
+
+```json
+{
+  "steps": [
+    {
+      "kv": {
+        "writes": [{ "key": "{order:42}:state", "value": "reserved" }],
+        "reads": [{ "key": "{order:42}:cart", "version": 7 }]
+      }
+    },
+    {
+      "transfer": {
+        "transferId": "order-42-pay",
+        "fromAccount": "cust-42",
+        "toAccount": "shop",
+        "amount": 1250
+      },
+      "compensation": { "transfer": { "transferId": "order-42-refund" } }
+    },
+    {
+      "kv": {
+        "writes": [{ "key": "{order:42}x:receipt", "value": "paid" }],
+        "reads": [{ "key": "{order:42}:state", "version": { "step": 0 } }]
+      },
+      "compensation": "none"
+    }
+  ],
+  "ttlSeconds": 3600
+}
+```
+
+- A **key-value step** is a commit: `writes` as in
+  [`POST /transactions/commit`](#transactions) (at most 16, values text
+  of up to 64 KiB), and optional `reads`, conditions that each key is at
+  a version when the step runs (`null`: absent). A condition's version
+  may be `{ "step": n }`: the version an earlier step `n` wrote to that
+  key (**read your step**), so a step can require that nothing has
+  touched what the saga wrote before it. A step that names a later step,
+  or a key step `n` did not write, is refused at submission. A condition
+  that no longer holds when the step runs fails the step for good.
+- A **transfer step** is `{ "transferId", "fromAccount", "toAccount",
+"amount" }`, as in [`POST /ledger/transfers`](#ledger); the transfer id
+  is its idempotency key. One that the client's policy holds for
+  [approval](#guard-rails-for-agents) **waits** (`waiting: "approval"`):
+  approved, the saga goes on; rejected or expired, the step has failed
+  and the saga compensates.
+- `compensation` says how a step is undone:
+  - `"restore"` (key-value steps only, and their default): the step's
+    keys are put back as they were before it (deleted where they were
+    absent), as one commit conditioned on each key still being at the
+    version the step wrote. If someone wrote a key since, the
+    compensation is refused rather than undo their write. A step that
+    writes over a large (R2) value cannot be restored and is refused.
+  - `{ "kv": { "writes", "reads"? } }` or `{ "transfer": ... }`: an
+    explicit action. A compensating transfer needs only its
+    `transferId`: the other fields default to the step's reversed
+    (`toAccount` pays `amount` back to `fromAccount`). A transfer step
+    must name its compensation.
+  - `"none"`: the last step only. Once it is applied the saga has
+    completed, so nothing would ever undo it.
+- `ttlSeconds` (60 to 604,800, default 3,600): when it is reached, a saga
+  still going forward is cancelled (`cancel: "expired"`) and compensates.
+  A saga started with a [minted token](#guard-rails-for-agents) may not
+  outlive the token: a `ttlSeconds` past the token's expiry answers 400
+  `invalid_request` (the reason says how long the token has left), since
+  the expiry would cancel the saga halfway.
+- No other field is accepted. A step on a [branch](#branches) is refused
+  (400): a saga writes live keys only.
+
+The answer is the saga, as it stands once the server has run what it
+could at once (most sagas end within the request):
+
+```json
+{
+  "id": "sg_12_5f0c...",
+  "client": "billing-agent",
+  "status": "completed",
+  "position": 3,
+  "createdAt": 1767225600000,
+  "updatedAt": 1767225600150,
+  "expiresAt": 1767229200000,
+  "finishedAt": 1767225600150,
+  "waiting": null,
+  "cancel": null,
+  "failure": null,
+  "attempts": 0,
+  "stuckReason": null,
+  "note": null,
+  "steps": [
+    {
+      "index": 0,
+      "kind": "kv",
+      "state": "done",
+      "keys": ["{order:42}:cart", "{order:42}:state"],
+      "versions": { "{order:42}:state": 18 },
+      "compensation": "restore"
+    }
+  ]
+}
+```
+
+- `status`: `running` (going forward), `compensating`, `completed`
+  (every step applied), `compensated` (every applied step undone, none of
+  the others applied), `stuck` (an operator must act, see below; why in
+  `stuckReason`: `failing`, a step in doubt or a compensation that failed
+  8 times in a row, or `in_doubt`, a key-value step or compensation whose
+  outcome is not known and that is no longer sent again) or `abandoned`
+  (an operator gave up on a stuck saga, with a `note`).
+- Each step's `state`: `pending`, `running` (sent, its answer not known
+  yet), `done`, `failed`, `compensating`, `compensated` or `skipped` (never
+  run). `versions` has each key a key-value step wrote (`null` for a
+  delete); `compensationKeys` the keys its compensation writes (a
+  restore's are the step's), `compensationTransfer` a compensating
+  transfer; `error` and `compensationError` say why the step, or its
+  compensation, failed the last time. Values are never shown.
+- `failure`: the step that failed for good and why (`step: null` for a
+  cancel); `cancel`: `agent`, `operator`, `expired` or `credential` (see
+  below). `waiting`: `approval`, `client_suspended` or `read_only`
+  (maintenance mode: no step or compensation is sent until it is off)
+  while it waits; a wait counts no attempt.
+- **Retries and doubt.** A step whose answer is lost (a network fault, an
+  eviction) is in doubt: it is sent again, exactly as before, under its
+  own idempotency key, and the shard answers what it did the first time.
+  A step is never applied twice and never compensated before its outcome
+  is known: while a step is in doubt, a cancel waits, and so does the
+  deadline. A shard keeps an idempotency record for a day, so a key-value
+  step (or compensation) is sent again only within 23 hours of the moment
+  it first left for a shard (one held before that, by maintenance mode or
+  a suspension at the client's gate, was never sent: its wait does not
+  count, and its first send is not a resend); past that, or if a resend is refused on a version (which may be
+  about what an earlier send wrote), the saga is `stuck` with
+  `stuckReason: "in_doubt"` and an operator decides. A transfer has no
+  such limit: a ledger keeps every transfer id. Other failures are
+  retried with backoff (2 seconds, doubling to 5 minutes), by the
+  coordinator's alarm, without the agent. So a saga's timeline is: going
+  forward until its `ttlSeconds`, then compensating; a key-value step in
+  doubt holds it at most 23 hours; a wait for an approval at most the
+  approval's time limit; a suspension or maintenance mode as long as they
+  last.
+- Sending `POST /sagas` again with the same `Idempotency-Key` answers the
+  same saga, 200 with `Idempotent-Replayed: true`; a different body
+  answers 409 `idempotency_conflict`. A [dry run](#dry-runs) checks the
+  plan, the token's scope, the review prefixes and the values' schemas,
+  and answers `{ "dryRun": true, "outcome": "would_run", "steps" }`
+  (each step's `kind` and `compensation`, and `wouldPendApproval` for a
+  transfer the policy would hold), running and recording nothing.
+- **Scope.** At submission every key a step or a compensation reads or
+  writes must be in the token's scope, each account it debits too, and
+  writes must be allowed (a read-only client, maintenance mode). A key
+  under a prefix the client's policy sends through review
+  (`requireChangesets`) answers 403 `changeset_required`, for a
+  compensation as for a step: a saga writes without a reviewer, so such
+  writes go through a [change set](#change-sets) instead. While it runs,
+  every step and compensation is written as the client (`by` in the
+  change feed), through its [gate](#suspending-a-client): each is an
+  entry of its [activity log](#activity-log) (routes `/sagas/step` and
+  `/sagas/compensate`), and the shards check the client's suspension
+  themselves.
+- **Revoked and suspended.** Before each step starts, the credential that
+  started the saga must still stand: if the client was deleted, the
+  minted token revoked (or expired), or the OAuth grant revoked, the
+  saga is cancelled (`cancel: "credential"`) and compensates; its
+  compensations need only the client. If the client is suspended, the
+  saga **pauses** (`waiting: "client_suspended"`), forward or
+  compensating, and goes on once the client is resumed.
+- **Budgets.** At submission the request counts one write against a
+  `writesPerHour` budget, and each further key-value step one more; each
+  transfer, and each compensating transfer, reserves its amount against
+  `transferMinorPerDay`. What a saga did not use (a compensation that never
+  ran, a step never reached) is given back when it ends. A dry run counts
+  nothing.
+- **Limits.** 16 steps; 16 sagas not yet ended per client (counting
+  stuck ones; a 17th answers 429 `rate_limited`); a body of at most 256
+  KiB. An ended saga is kept, and readable, for a day.
+- `GET /sagas/<id>` and cancel answer only the calling client's own
+  sagas, and only those whose keys and debited accounts the token may
+  reach; any other id is 404. A saga with transfers shows their accounts
+  and amounts only to a token with ledger read (403 otherwise). A cancel
+  writes the compensations, so it also needs the token's scope over their
+  keys and debited accounts (403 otherwise), as the token that started
+  the saga had. `GET /sagas?status=` lists them, newest first, 100 at
+  most, leaving out those the token may not see; `status` is one of the
+  states above.
+- A cancel answers the saga with `cancelled`: `true` when this call
+  cancelled it, `false` when it had ended or was already cancelled. A
+  saga still `running` after a cancel is waiting for a step in doubt or
+  for an approval to be decided.
+
+The operator works through these routes (admin token only):
+
+- `GET /admin/sagas[?status=]` lists every client's sagas, the stuck ones
+  above all, then the newest first, 100 at most; `?status=stuck` lists
+  only those waiting for an operator. `GET /admin/sagas/<id>` shows one.
+- `POST /admin/sagas/<id>/cancel` cancels a running saga
+  (`cancel: "operator"`); it compensates.
+- `POST /admin/sagas/<id>/retry` takes a stuck saga back to where it
+  stood, its attempts reset, and runs it at once (after the operator
+  fixed the cause: resumed the client, approved a transfer, put a key
+  back). For `stuckReason: "in_doubt"` a retry tells the saga that the
+  step (or compensation) in doubt did **not** land: it is planned again,
+  from the keys as they are now, under a new idempotency key. Retry only
+  after checking that; if it did land, abandon the saga instead.
+  `POST /admin/sagas/<id>/abandon` ends a stuck saga as `abandoned`, leaving its applied steps as they are, for the operator to
+  settle by hand. Both take an optional body `{ "note" }` of up to 1,000
+  characters and answer `{ "changed", "saga" }`; `changed` is `false`
+  when the saga was not stuck (retry, abandon) or not running (cancel).
+  The [runbook](runbook.md#stuck-sagas) has the procedure.
 
 ### Key schemas
 
@@ -1816,6 +2053,10 @@ rebinding.
 | `branch_diff`           | `GET /branches/<id>?prefix=`             | yes       | no          | yes        |
 | `branch_propose`        | `POST /branches/<id>/changeset?prefix=`  | no        | no          | yes        |
 | `branch_discard`        | `DELETE /branches/<id>?prefix=`          | no        | yes         | yes        |
+| `saga_start`            | `POST /sagas`                            | no        | yes         | yes        |
+| `saga_status`           | `GET /sagas/<id>`                        | yes       | no          | yes        |
+| `saga_list`             | `GET /sagas?status=`                     | yes       | no          | yes        |
+| `saga_cancel`           | `POST /sagas/<id>/cancel`                | no        | yes         | yes        |
 | `schema_get`            | `GET /schemas?prefix=`                   | yes       | no          | yes        |
 | `whoami`                | `GET /whoami`                            | yes       | no          | yes        |
 
@@ -2061,6 +2302,11 @@ which is where an MCP client starts.
 | `GET /admin/changesets/<id>`              | 200     | one, with its staged values                                                                                                           |
 | `POST /admin/changesets/<id>/approve`     | 200     | `{ "note"? }`: apply its writes as one commit                                                                                         |
 | `POST /admin/changesets/<id>/reject`      | 200     | `{ "note"? }`: drop it; nothing is written                                                                                            |
+| `GET /admin/sagas?status=`                | 200     | `{ "sagas" }`: every client's [sagas](#sagas); `?status=stuck` for those to act on                                                    |
+| `GET /admin/sagas/<id>`                   | 200     | one saga                                                                                                                              |
+| `POST /admin/sagas/<id>/cancel`           | 200     | `{ "note"? }`: stop it going forward; it compensates                                                                                  |
+| `POST /admin/sagas/<id>/retry`            | 200     | `{ "note"? }`: take a stuck saga back to where it stood, and run it                                                                   |
+| `POST /admin/sagas/<id>/abandon`          | 200     | `{ "note"? }`: end a stuck saga as `abandoned`; its applied steps stay                                                                |
 | `GET /admin/schemas`                      | 200     | `{ "schemas" }`: the [key schemas](#key-schemas)                                                                                      |
 | `PUT /admin/schemas/<prefix>`             | 200     | store a prefix's schema; `?mode=warn` as its candidate                                                                                |
 | `DELETE /admin/schemas/<prefix>`          | 200     | remove it; `?mode=warn` only the candidate                                                                                            |

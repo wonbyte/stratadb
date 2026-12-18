@@ -1343,6 +1343,43 @@ describe("client: dry runs, attribution and undo", () => {
   });
 });
 
+describe("client: sagas", () => {
+  it("starts, follows, lists and cancels sagas", async () => {
+    const db = client();
+    const tag = unique("csaga");
+    const [a, b] = [`{${tag}}:a`, `{${tag}}x:b`];
+    const plan = [
+      { kv: { writes: [{ key: a, value: "1" }] } },
+      {
+        kv: {
+          writes: [{ key: b, value: "2" }],
+          reads: [{ key: a, version: { step: 0 } }],
+        },
+      },
+    ] as const;
+    const rehearsed = await db.sagas.start(plan, { dryRun: true });
+    expect(rehearsed).toMatchObject({ dryRun: true, outcome: "would_run" });
+    expect(await db.kv.get(a)).toBeNull();
+
+    const saga = await db.sagas.start(plan, { idempotencyKey: `${tag}-k` });
+    expect(saga).toMatchObject({ status: "completed", replayed: false });
+    expect((await db.kv.get(b))?.value).toBe("2");
+    const again = await db.sagas.start(plan, { idempotencyKey: `${tag}-k` });
+    expect(again).toMatchObject({ id: saga.id, replayed: true });
+    expect(await db.sagas.status(saga.id)).toMatchObject({
+      id: saga.id,
+      status: "completed",
+    });
+    expect(await db.sagas.status(`sg_0_${"0".repeat(24)}`)).toBeNull();
+    const listed = await db.sagas.list({ status: "completed" });
+    expect(listed.map((one) => one.id)).toContain(saga.id);
+    expect(await db.sagas.cancel(saga.id)).toMatchObject({
+      cancelled: false,
+      status: "completed",
+    });
+  });
+});
+
 describe("client: retries", () => {
   it("retries a 503 with the same idempotency key", async () => {
     const seen: (string | null)[] = [];

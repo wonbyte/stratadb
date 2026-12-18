@@ -44,6 +44,7 @@ import { handleSearch, SEARCH_PATH } from "./search";
 import { handleLeases } from "./leases";
 import { handleQueues } from "./queues";
 import { handleChangesets } from "./changesets";
+import { handleSagas } from "./sagas";
 import { handleSchemas } from "./schemas";
 import { handleBranches, isBranchRead } from "./branches";
 import { BRANCH_HEADER } from "../kv/branches";
@@ -58,6 +59,7 @@ const QUEUES_PREFIX = "/queues/";
 const WHOAMI_PATH = "/whoami";
 const ACTIVITY_PATH = "/me/activity";
 const CHANGESETS_PATH = "/changesets";
+const SAGAS_PATH = "/sagas";
 const SCHEMAS_PATH = "/schemas";
 const BRANCHES_PATH = "/branches";
 
@@ -214,8 +216,8 @@ async function gatedWrite(
 
 /**
  * Routes an authenticated data request: the key-value, batch, ledger,
- * transaction, lease, queue, token, change set, schema and activity
- * and branch routes. Never /admin, never /mcp. Every request of a named client passes
+ * transaction, lease, queue, token, change set, saga, schema and
+ * activity and branch routes. Never /admin, never /mcp. Every request of a named client passes
  * its client's gate first (worker/gate.ts): a write (every request that
  * is not a read: leases, queues, change sets and /kv-undo included) through
  * `gatedWrite`; a read, and a dry run, which writes nothing, is refused
@@ -256,6 +258,7 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
     path.startsWith(LEASES_PREFIX) ||
     path.startsWith(QUEUES_PREFIX) ||
     path === CHANGESETS_PATH ||
+    path === SAGAS_PATH ||
     path.startsWith(BRANCHES_PATH)
   ) {
     warmShardMap(ctx.env, ctx.waitUntil);
@@ -304,6 +307,15 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
       handleChangesets(
         ctx,
         path === CHANGESETS_PATH ? [] : rest.split("/").map(decodePath),
+      ) ?? notFound()
+    );
+  }
+  if (path === SAGAS_PATH || path.startsWith(`${SAGAS_PATH}/`)) {
+    const rest = path.slice(SAGAS_PATH.length + 1);
+    return (
+      handleSagas(
+        ctx,
+        path === SAGAS_PATH ? [] : rest.split("/").map(decodePath),
       ) ?? notFound()
     );
   }

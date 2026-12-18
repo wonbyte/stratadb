@@ -261,6 +261,25 @@ const proposed = await db.branches.propose(branch); // a change set, as above
 // A live write since the branch first wrote a key refuses the proposal:
 // rebase the key on it with { branch: branch.id, ifBaseVersion: <live version> }.
 
+// A saga: steps run in order, the applied ones undone newest first if one
+// fails for good. Not atomic: others see each step land.
+const saga = await db.sagas.start(
+  [
+    { kv: { writes: [{ key: "{order:42}:state", value: "reserved" }] } },
+    {
+      transfer: {
+        transferId: "order-42-pay",
+        fromAccount: "cust-42",
+        toAccount: "shop",
+        amount: 1250,
+      },
+      compensation: { transfer: { transferId: "order-42-refund" } },
+    },
+  ],
+  { idempotencyKey: "order-42" },
+); // completed, compensated, or running (waiting)
+await db.sagas.status(saga.id); // ... and sagas.list(), sagas.cancel(id)
+
 // The JSON Schemas that apply under a prefix, with a plain summary.
 const [schema] = await db.schemas("{config}:");
 
@@ -505,6 +524,7 @@ server known to lack dry runs, which would write.
 | `dry-run`            | `dryRun: true` on any write                                  |
 | `leases`             | `leases.*`                                                   |
 | `queues`             | `queues.*`                                                   |
+| `sagas`              | `sagas.*`                                                    |
 | `schemas`            | `schemas`                                                    |
 | `search`             | `search`                                                     |
 | `tokens`             | `mintToken`, `listTokens`, `revokeToken`                     |
@@ -516,10 +536,10 @@ the [changelog](../CHANGELOG.md) ("Server"); servers before 0.2.0 are
 `main` at a commit, and report their version only as the MCP
 `serverInfo.version` 0.1.0.
 
-| Client     | Needs a server                                   | Uses from a newer server                                                            |
-| ---------- | ------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| Unreleased | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | `serverVersion` and `features` (0.2.0): `server()`, `unsupported`; branches (0.2.0) |
-| 0.5.0      | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | nothing more                                                                        |
+| Client     | Needs a server                                   | Uses from a newer server                                                                   |
+| ---------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| Unreleased | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | `serverVersion` and `features` (0.2.0): `server()`, `unsupported`; branches, sagas (0.2.0) |
+| 0.5.0      | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | nothing more                                                                               |
 
 Each pull request runs the client's end-to-end tests against the oldest
 server in the table (`scripts/compat-check.mjs`; CONTRIBUTING.md,

@@ -43,11 +43,12 @@ curl -s "$URL/health"                              # liveness, no auth
 curl -s -H "$AUTH" "$URL/admin/audit"              # invariants
 curl -s -H "$AUTH" "$URL/admin/shard-map" | jq '.moves | length'
 curl -s -H "$AUTH" "$URL/admin/shards/shard-0/backup" | jq .status
+curl -s -H "$AUTH" "$URL/admin/sagas?status=stuck" | jq '.sagas | length'
 ```
 
 Healthy means: `consistent: true`; `pendingHolds` at or near zero and not
 growing; no moves unless a rebalance is running; each shard's `shippedLsn`
-within a second or two of `currentLsn`.
+within a second or two of `currentLsn`; no [stuck sagas](#stuck-sagas).
 
 The audit reads every account of every shard, and each shard serves
 nothing else while it is being read. That is quick on small shards; on
@@ -1160,6 +1161,98 @@ promotion` (`warn`, with the shard, the slot and `branchesDropped`),
   `/branches`, `/branches/id`, `/branches/changeset`, `/branches/kv`,
   `/branches/kv/list` and `/branches/batch/get`; a failed sweep logs
   `expired-branch sweep failed`. No key, prefix or value is logged.
+
+### Stuck sagas
+
+A saga is a plan of key-value commits and transfers that an agent hands
+over, each step with a compensation (docs/api.md, "Sagas"). The
+coordinator runs it to its end: every step applied (`completed`), or the
+applied ones undone, newest first (`compensated`). When a step or a
+compensation fails 8 times in a row (retried with backoff, over a few
+minutes), the saga stops and is `stuck` with `stuckReason: "failing"`.
+When a key-value step or compensation is in doubt (sent, its answer
+lost) for 23 hours, or a resend of it is refused on a version, it is
+`stuck` with `stuckReason: "in_doubt"`: the shard's record of its
+idempotency key lasts a day, so the saga can no longer tell, by sending
+it again, whether it landed. It does nothing more until you act. Its
+steps stay as they are: some applied, some undone. The list puts stuck
+sagas first.
+
+```sh
+curl -s -H "authorization: Bearer $ADMIN_TOKEN" "$URL/admin/sagas?status=stuck"
+curl -s -H "authorization: Bearer $ADMIN_TOKEN" "$URL/admin/sagas/<id>"
+curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H "content-type: application/json" -d '{"note":"key restored by hand"}' \
+  "$URL/admin/sagas/<id>/retry"          # or .../abandon, .../cancel
+```
+
+- **Find what failed.** The step whose `state` is `compensating`
+  (stuck while undoing) or `running` (stuck going forward) has the cause
+  in `compensationError` or `error`:
+  - `transaction_conflict` or `precondition_failed` on a compensation:
+    someone wrote the step's keys after it, and a `restore` would undo
+    their write, so it is refused. Decide what the keys should hold, and
+    write them yourself or ask the agent's owner.
+  - `insufficient_funds` on a refund: the account that was paid has
+    spent the money. Fund it, or settle the refund outside the saga.
+  - `forbidden` with "no longer stands": the client was deleted. Its
+    compensations cannot run as it; settle them by hand.
+  - `unavailable`, `overloaded`, `internal`: a shard or coordinator did
+    not answer for several minutes. Check the cluster (`/admin/audit`,
+    Logs), then retry.
+- **In doubt** (`stuckReason: "in_doubt"`): the step (`running`) or the
+  compensation (`compensating`) may or may not have landed. Read its
+  keys (`keys` or `compensationKeys`, with `GET /kv/<key>` and the
+  change feed): did they get the values the step wrote (its plan is in
+  the agent's request; the saga shows no values), at a version after
+  the saga's `updatedAt`?
+  - It did **not** land: **retry**. The step (or compensation) is planned
+    again from the keys as they are now, under a new idempotency key: a
+    step with conditions checks them again (and fails, so that the saga
+    compensates, if they no longer hold); a `restore` reads the values
+    to put back afresh.
+  - It **did** land, or you cannot tell: **abandon**, and settle the rest
+    by hand (compensate the applied steps yourself, or tell the agent's
+    owner). Do not retry: a retry runs it a second time.
+- **Retry** (`POST /admin/sagas/<id>/retry`) once the cause is fixed: the
+  saga goes back to where it stood, with its attempts reset, and runs at
+  once. A step it had sent is sent again exactly as before, so nothing is
+  applied twice (if it was first sent more than 23 hours ago, the saga is
+  stuck in doubt at once instead; see above). If it fails 8 more times,
+  it is stuck again.
+- **Abandon** (`POST /admin/sagas/<id>/abandon`) when you have settled it
+  by hand, or decided to leave things as they are: it ends `abandoned`,
+  with your `note`, which the agent sees. Nothing is undone or written.
+- **Cancel** (`POST /admin/sagas/<id>/cancel`) stops a running saga that
+  should not go on: it compensates what it applied, as an agent's cancel
+  does (`cancel: "operator"`).
+- **Waiting is not stuck.** A `running` saga with `waiting` is held:
+  `approval` (decide the transfer under `/admin/approvals`; a rejection
+  fails the step and the saga compensates), `client_suspended` (resume
+  the client, or delete it: then its sagas cancel, and their
+  compensations are stuck for you), `read_only` (it goes on once
+  maintenance mode is off). Waits count no attempt.
+- **What runs it.** Each client's sagas live in one pooled coordinator
+  (the id names it, `sg_<pool>_...`). Its alarm runs every due saga, so
+  a saga survives evictions and deploys. Every step is written as the
+  client, through its gate: its activity log shows each one
+  (`/sagas/step`, `/sagas/compensate`), and a suspension stops them.
+  At most 16 sagas per client are not yet ended (stuck ones count, so a
+  client with 16 stuck sagas can start no more: settle them). Ended ones
+  are deleted a day later.
+- **Restores and promotions.** A shard restored or promoted to an earlier
+  point can lose a step a saga recorded as applied. Its `restore`
+  compensation is then refused (the key is not at the version the step
+  wrote), and the saga is stuck: look at the key, then abandon or retry.
+  A transfer step is safe (its id is kept with the ledger, I10).
+- **Rolling back the deploy.** A release before sagas leaves them where
+  they are: its coordinators do not run them, and `/sagas` answers 404.
+  They go on where they stopped once the release with sagas is back.
+- **Logs and metrics.** `saga step failed`, `saga stuck` (`warn`),
+  `saga step outcome unknown`, `saga resolved` (your retry or abandon)
+  and `saga budget not given back`, each with `sagaRef` only; never a
+  key, value or account. The data routes' metric names are `/sagas`,
+  `/sagas/id` and `/sagas/cancel`.
 
 ### Key schemas
 
