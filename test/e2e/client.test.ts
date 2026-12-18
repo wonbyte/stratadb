@@ -1129,6 +1129,7 @@ describe("client: guard rails", () => {
   async function policyClient(
     policy: unknown,
     scope?: unknown,
+    options: Partial<ConstructorParameters<typeof Strata>[0]> = {},
   ): Promise<Strata> {
     const name = unique("client-guard").toLowerCase().slice(0, 32);
     const response = await callJson("POST", "/admin/clients", {
@@ -1138,7 +1139,7 @@ describe("client: guard rails", () => {
     });
     expect(response.status).toBe(201);
     const { token } = await response.json<{ token: string }>();
-    return client({ token });
+    return client({ token, ...options });
   }
 
   it("follows a transfer held for approval", async () => {
@@ -1201,10 +1202,15 @@ describe("client: guard rails", () => {
   });
 
   it("mints, lists and revokes a token for a sub-agent, and stops at its budget", async () => {
-    const db = await policyClient({
-      delegation: true,
-      budget: { writesPerHour: 3 },
-    });
+    // Budgets are counted in UTC-hour windows, and a refusal's Retry-After
+    // is the rest of the hour: a client that waits out 429s would, in the
+    // last 30 seconds of an hour, sleep into the next window and succeed.
+    // So this client does not retry.
+    const db = await policyClient(
+      { delegation: true, budget: { writesPerHour: 3 } },
+      undefined,
+      { retries: 0 },
+    );
     const minted = await db.mintToken({
       label: "helper",
       ttlSeconds: 300,
