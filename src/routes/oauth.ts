@@ -123,7 +123,7 @@ const CHECKBOX_PATTERN = /^on$/;
 const DECISION_PATTERN = /^(allow|deny)$/;
 const WORD_PATTERN = /^[a-z_]{1,32}$/;
 const VERIFIER_FIELD_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
-const GRANT_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const GRANT_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,96}$/;
 
 /** The MCP endpoint's URL on this origin: the resource tokens are for. */
 function resourceOf(ctx: RequestContext): string {
@@ -563,7 +563,7 @@ async function authorizeDecision(ctx: RequestContext): Promise<Response> {
     caller.auth === "api-token"
       ? null
       : await clientCreatedAt(ctx, caller.client);
-  const code = await saveCode(ctx.env.CONFIG, {
+  const code = await saveCode(ctx.env, {
     clientId: pending.clientId,
     redirectUri: pending.redirectUri,
     codeChallenge: pending.codeChallenge,
@@ -690,7 +690,7 @@ async function revoke(ctx: RequestContext): Promise<Response> {
   if (clientId === null || !CLIENT_ID_PATTERN.test(clientId)) {
     return oauthError("invalid_client", "client_id is required");
   }
-  await revokeToken(ctx.env.CONFIG, presented, clientId);
+  await revokeToken(ctx.env, ctx.env.CONFIG, presented, clientId);
   return new Response(null, { status: 200 });
 }
 

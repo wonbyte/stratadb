@@ -10,6 +10,56 @@ changes.
 
 ### Unreleased
 
+- A kill switch for agents: `POST /admin/clients/<name>/suspend` (with an
+  optional `reason`, shown only to operators and never logged) and
+  `.../resume`. Every write of a named client is now admitted by the
+  client's Budget object before it is routed (one RPC; a write budget is
+  counted in the same call, so budgeted clients pay nothing more), so a
+  suspension refuses the next write wherever it comes from: the client
+  token, an OIDC token, a minted token, an OAuth access token, an MCP
+  tool call. `suspend` waits up to 10 s for the writes admitted before it
+  and answers `drained`: when true, no write of the client lands after
+  it. Reads stop within 10 s (one check per client and isolate every
+  10 s). Refusals are 403 `client_suspended` (new error code, not
+  retryable); `GET /whoami` stays open and shows `suspended`. The gate
+  fails closed (503 `unavailable`). `API_TOKEN` has no gate and is not
+  recorded. Latency: one Durable Object round trip more per write of a
+  named client without a write budget; none for reads but one per client
+  and isolate every 10 s; a client's writes are now ordered through its
+  object (as budgeted clients' already were). A suspension may stop
+  writes only (`scope: "writes"`, so an agent under investigation can
+  still read) and may end by itself (`until` or `forSeconds`, at most a
+  year); `whoami` shows `{ since, until, scope }`. THREAT-MODEL.md S13
+  (I45, I46, I49); semguard `gated-data-routes`.
+- An activity log per client, in the same object: one entry per admitted
+  write (route name, method, status or error code, request id, the
+  caller's `x-request-id`, a `logRef` of its `Idempotency-Key`, the
+  minted token's or OAuth grant's id, a key count where the route says),
+  never a key, path, value or account id; written after the response
+  (`waitUntil`); a write whose answer never arrived becomes an
+  `unknown` entry after 60 s, never a made-up one. The newest 10,000
+  entries, 30 days at most. `GET /me/activity` (MCP tool `my_activity`;
+  a minted token sees its own entries, an OAuth caller its grant's; MCP
+  resource `stratadb://me/activity`) and
+  `GET /admin/clients/<name>/activity`, which filters by `token`,
+  `grant`, `route`, `outcome` (`ok`, `failed`, `unknown`) and `since`.
+- OAuth codes, grants, access and refresh tokens move from Workers KV
+  into the authorizing client's Budget object: a code is redeemed
+  exactly once and a refresh token rotates exactly once even under races,
+  a reuse revokes the grant and its tokens in the same step, and a
+  revocation (or deleting the client, which now revokes its grants in
+  the object) is seen by the next request. Codes and tokens carry the
+  client's name (`sdbc_`/`sdbo_`/`sdbr_<client>_...`).
+  `GET /admin/oauth/grants` adds `lastUsedAt` (to the minute), so an
+  operator can see which connectors are live. THREAT-MODEL.md N12
+  narrowed to the legacy records and the consent form; I47, I48. Codes
+  and tokens issued before stay valid until they expire (checked in KV as
+  before); a legacy refresh token's next use moves its grant. Budget
+  migration 2 adds the tables (expand only). Rolling back past this
+  release leaves the grants made since in the objects, where the earlier
+  code does not look: their applications must connect again; suspensions
+  are not enforced by the earlier code.
+
 - OAuth 2.1 for the MCP server, so hosted agents (claude.ai custom
   connectors, other MCP clients) can connect to `/mcp` without being handed
   a token. Off by default: the runtime configuration's new `oauthEnabled`
@@ -1438,6 +1488,10 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `activity({ cursor?, limit? })` reads the caller's own activity log
+  (`GET /me/activity`), newest first. New error code `client_suspended`;
+  `whoami` adds `suspended` (`{ since, until, scope }`).
 
 - `ledger.transfer` answers a transfer held for approval with
   `status: "pending_approval"`, its `approvalId` and `expiresAt` (a

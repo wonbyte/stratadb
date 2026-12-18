@@ -176,6 +176,67 @@
         }
       }
     },
+    "/me/activity": {
+      "get": {
+        "tags": ["service"],
+        "operationId": "myActivity",
+        "summary": "What this client did last: its own recent writes",
+        "description": "The caller's own activity log, newest first: one entry per write of its client (a minted token sees its own entries only, an OAuth caller its grant's). For an agent that restarted: what was done, and how each write ended. See docs/api.md, \"Activity log\".",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "The `cursor` of the previous page, for older entries.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,14}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Entries per page, 1 to 100 (default 50).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/kv/{key}": {
       "parameters": [
         {
@@ -3050,6 +3111,7 @@
               "queue_full",
               "budget_exceeded",
               "approval_refused",
+              "client_suspended",
               "overloaded",
               "unavailable",
               "misconfigured",
@@ -3145,6 +3207,22 @@
           "expiresAt": {
             "type": ["integer", "null"],
             "description": "For a minted token: when it stops working, in milliseconds since the epoch."
+          },
+          "suspended": {
+            "type": ["object", "null"],
+            "description": "An operator's suspension of this client: since when, until when (`null`: until resumed), and what it stops (`\"all\"`: every other request answers 403 `client_suspended`; `\"writes\"`: its writes only). Times are milliseconds since the epoch. Null when it is not suspended; always null for `API_TOKEN`. Never the operator's reason.",
+            "properties": {
+              "since": {
+                "type": "integer"
+              },
+              "until": {
+                "type": ["integer", "null"]
+              },
+              "scope": {
+                "type": "string",
+                "enum": ["all", "writes"]
+              }
+            }
           }
         }
       },
@@ -3906,6 +3984,89 @@
           },
           "delegatedFrom": {
             "type": "string"
+          }
+        }
+      },
+      "ActivityEntry": {
+        "type": "object",
+        "description": "One write of the client, as its activity log recorded it: fixed route names, statuses, codes and ids, never a path, key, value or account id.",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "description": "Its place in the log, increasing."
+          },
+          "at": {
+            "type": "integer",
+            "description": "When it was admitted, in milliseconds since the epoch."
+          },
+          "finishedAt": {
+            "type": ["integer", "null"],
+            "description": "When its outcome was recorded; null when the outcome is unknown."
+          },
+          "route": {
+            "type": "string",
+            "description": "The route's fixed metrics name, such as `/kv` or `/ledger/transfers`."
+          },
+          "method": {
+            "type": "string"
+          },
+          "status": {
+            "type": ["integer", "null"],
+            "description": "The HTTP status answered; null when the outcome is unknown."
+          },
+          "error": {
+            "type": ["string", "null"],
+            "description": "The error code answered, if any."
+          },
+          "outcome": {
+            "type": "string",
+            "enum": ["done", "unknown"],
+            "description": "`unknown`: admitted, but its answer was never recorded (it may have been applied: retry it with the same idempotency key)."
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "clientRequestId": {
+            "type": ["string", "null"],
+            "description": "The caller's own `x-request-id`, when it sent a well-formed one."
+          },
+          "idempotencyKeyRef": {
+            "type": ["string", "null"],
+            "description": "The first 16 hex digits of the SHA-256 of its `Idempotency-Key`, when it sent a valid one."
+          },
+          "auth": {
+            "type": "string"
+          },
+          "tokenId": {
+            "type": ["string", "null"],
+            "description": "The minted token that made it."
+          },
+          "grantId": {
+            "type": ["string", "null"],
+            "description": "The OAuth grant that made it."
+          },
+          "keys": {
+            "type": ["integer", "null"],
+            "description": "How many keys it named, where its route says (1 for `/kv/<key>`); null otherwise."
+          }
+        }
+      },
+      "ActivityPage": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActivityEntry"
+            }
+          },
+          "cursor": {
+            "type": ["string", "null"],
+            "description": "Pass back as `cursor` for older entries; null at the end."
+          },
+          "recorded": {
+            "type": "boolean",
+            "description": "False for `API_TOKEN`, whose requests are not recorded."
           }
         }
       }

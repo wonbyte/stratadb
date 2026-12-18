@@ -14,16 +14,24 @@
 
 import type { RuntimeConfig } from "../core/config";
 import { DomainError } from "../core/errors";
+import { dispatch, jsonResponse, type RequestContext } from "../worker/http";
 import {
-  dispatch,
-  jsonResponse,
-  STATUS_BY_CODE,
-  type RequestContext,
-} from "../worker/http";
-import { hasBudget, releaseBudget, reserveBudget } from "../worker/budget";
+  releaseBudget,
+  reserveTokenBudget,
+  type HeldBudget,
+} from "../worker/budget";
+import {
+  admitWrite,
+  finishWrite,
+  gated,
+  outcomeOfError,
+  outcomeOfResponse,
+  refuseSuspended,
+} from "../worker/gate";
+import { handleActivity } from "./activity";
 import { handleTokens } from "./tokens";
 import { warmShardMap } from "../cluster/router";
-import { dryRunOf, isDryRun } from "../worker/dry-run";
+import { dryRunOf } from "../worker/dry-run";
 import { handleKv, handleKvChanges, handleKvCollection } from "./kv";
 import { handleKvUndo } from "./undo";
 import { handleBatch } from "./batch";
@@ -40,6 +48,8 @@ const BATCH_PREFIX = "/batch/";
 const TOKENS_PATH = "/tokens";
 const LEASES_PREFIX = "/leases/";
 const QUEUES_PREFIX = "/queues/";
+const WHOAMI_PATH = "/whoami";
+const ACTIVITY_PATH = "/me/activity";
 
 /** The operator routes' prefix: the admin token's, and only its. */
 export const ADMIN_PREFIX = "/admin/";
@@ -136,48 +146,68 @@ function writes(ctx: RequestContext): boolean {
 }
 
 /**
- * Counts a write against the client's write budget (`writesPerHour`,
- * worker/budget.ts), before it is routed: over budget, 429
- * `budget_exceeded` and nothing done. A write refused (any 4xx) did
- * nothing and is given back; one that succeeded, or whose outcome is
- * unknown (5xx), stays counted. A client without a write budget does not
- * come here. Through `handleData`, so an MCP tool call is counted too.
+ * A write of a named client, through its client's gate (worker/gate.ts):
+ * admitted first, which refuses it when the client is suspended (403
+ * `client_suspended`) or over its write budget (429 `budget_exceeded`),
+ * and fails closed (503 `unavailable`); then a minted token's own write
+ * budget, if any; then routed. A write refused (any 4xx) did nothing and
+ * its budget is given back; one that succeeded, or whose outcome is
+ * unknown (5xx), stays counted. Its ticket is ended with the outcome after
+ * the response (`waitUntil`): the client's activity entry. Through
+ * `handleData`, so an MCP tool call is admitted and recorded too.
  */
-async function countedWrite(
+async function gatedWrite(
   ctx: RequestContext,
   route: () => Promise<Response> | Response,
 ): Promise<Response> {
-  const held = await reserveBudget(ctx, "write", 1);
+  const admitted = await admitWrite(ctx);
+  let held: HeldBudget[] = admitted.held;
   let response: Response;
   try {
+    held = [...held, ...(await reserveTokenBudget(ctx, "write", 1))];
     response = await route();
   } catch (error) {
-    if (error instanceof DomainError) {
-      const status = STATUS_BY_CODE[error.code];
-      if (status >= 400 && status < 500) {
-        await releaseBudget(ctx, held);
-      }
+    const outcome = outcomeOfError(error);
+    if (outcome.status >= 400 && outcome.status < 500) {
+      await releaseBudget(ctx, held);
     }
+    ctx.waitUntil(finishWrite(ctx, admitted.ticket, Promise.resolve(outcome)));
     throw error;
   }
   if (response.status >= 400 && response.status < 500) {
     await releaseBudget(ctx, held);
   }
+  ctx.waitUntil(finishWrite(ctx, admitted.ticket, outcomeOfResponse(response)));
   return response;
 }
 
 /**
  * Routes an authenticated data request: the key-value, batch, ledger,
- * transaction, lease, queue and token routes. Never /admin, never /mcp.
- * A write of a client with a write budget (every request that is not a
- * read: leases, queues and /kv-undo included) is counted first
- * (`countedWrite`); a dry run writes nothing and is not counted.
+ * transaction, lease, queue, token and activity routes. Never /admin,
+ * never /mcp. Every request of a named client passes its client's gate
+ * first (worker/gate.ts): a write (every request that is not a read:
+ * leases, queues and /kv-undo included) is admitted by its client's
+ * object (`gatedWrite`); a read, and a dry run, which writes nothing, is
+ * refused while the client is suspended, by an answer at most
+ * `SUSPENSION_CACHE_MS` old. `GET /whoami` is let through: it is how a
+ * suspended agent learns that it is (I45).
  */
 export function handleData(ctx: RequestContext): Promise<Response> | Response {
-  if (writes(ctx) && !isDryRun(ctx.request) && hasBudget(ctx, "write")) {
-    return countedWrite(ctx, () => routeData(ctx));
+  if (!gated(ctx)) {
+    return routeData(ctx);
   }
-  return routeData(ctx);
+  // Only a dry run of a route that has one skips admission (dryRunOf
+  // refuses the header anywhere else), so no write runs ungated.
+  if (
+    writes(ctx) &&
+    !dryRunOf(ctx.request.method, ctx.url.pathname, ctx.request)
+  ) {
+    return gatedWrite(ctx, () => routeData(ctx));
+  }
+  if (ctx.url.pathname === WHOAMI_PATH) {
+    return routeData(ctx);
+  }
+  return refuseSuspended(ctx).then(() => routeData(ctx));
 }
 
 function routeData(ctx: RequestContext): Promise<Response> | Response {
@@ -201,8 +231,11 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
       GET: () => jsonResponse(200, { service: "stratadb" }),
     });
   }
-  if (path === "/whoami") {
+  if (path === WHOAMI_PATH) {
     return handleWhoami(ctx);
+  }
+  if (path === ACTIVITY_PATH) {
+    return handleActivity(ctx);
   }
   if (path === TOKENS_PATH || path.startsWith(`${TOKENS_PATH}/`)) {
     const segments = path.slice(TOKENS_PATH.length + 1).split("/");

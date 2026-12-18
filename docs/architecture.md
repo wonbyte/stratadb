@@ -458,8 +458,25 @@ state it needs already lives:
   writes and a day for transfers, one synchronous reservation at a time,
   a transfer counted once per id and window. The Worker reserves after
   authentication and before routing, and gives a reservation back only
-  when the request did nothing. A client without a budget never calls it;
-  one with a budget is refused if it cannot be reached.
+  when the request did nothing.
+- **The same object is the client's gate** (`src/budget/gate.ts`,
+  `src/worker/gate.ts`): every write of a named client is admitted there
+  before it is routed, in one synchronous step that checks a suspension,
+  counts the write budget and takes a ticket, so an operator's
+  `suspend` is seen by the next write with no cache in between, and
+  waits for the tickets of writes admitted before it. When the write has
+  its answer the ticket becomes one entry of the client's **activity
+  log** (route name, status, ids; never keys), written through
+  `waitUntil`; a ticket never finished lapses after a minute into an
+  entry with an unknown outcome. Reads check the suspension at most every
+  10 seconds per client and isolate. The gate fails closed: if the
+  object cannot be reached, the request is refused. `API_TOKEN` passes no
+  gate.
+- **OAuth codes, grants and token digests live in the authorizing
+  client's object too** (`src/budget/oauth-records.ts`), so a code is
+  redeemed and a refresh token rotated exactly once, and a revocation is
+  seen by the next request; the codes and tokens carry the client's name
+  so the Worker finds the object without a lookup.
 - **Minted tokens are records in Workers KV**, beside the client records:
   a SHA-256 hash, the scope and budget, the expiry and the parent's
   creation time. A minted token authenticates as its client, its scope
@@ -740,7 +757,7 @@ requests failed.
 `src/` holds one folder per component. Each folder imports only the ones
 before it in this order, so there is no cycle between them: `core/`,
 `slots/`, `cluster/`, `ledger/`, `kv/`, `backup/`, `coordinator/`,
-`shard/`, `directory/`, `worker/`, `operator/`, `routes/`. `test/` has a
+`shard/`, `directory/`, `budget/`, `worker/`, `operator/`, `routes/`. `test/` has a
 folder of the same name for each, plus `e2e/`, `repo/` and `support/`.
 
 The Worker's entry and the request path, in the order a request meets it:
@@ -753,7 +770,8 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/worker/auth.ts`          | Bearer-token authentication                                               |
 | `src/worker/clients.ts`       | Per-client data tokens: create, check, revoke                             |
 | `src/worker/oidc.ts`          | Workers OIDC tokens as client credentials                                 |
-| `src/worker/oauth.ts`         | OAuth for MCP clients: registrations, codes, grants, token digests in KV  |
+| `src/worker/oauth.ts`         | OAuth for MCP clients: registrations in KV; codes, grants, tokens in DOs  |
+| `src/worker/gate.ts`          | The kill switch and activity log on the request path                      |
 | `src/worker/http.ts`          | Responses, error-to-HTTP mapping, bounded bodies                          |
 | `src/worker/scope.ts`         | A token's scope: key prefixes, ledger level, account prefixes             |
 | `src/worker/dry-run.ts`       | The dry-run header, and which routes have a dry run                       |
@@ -769,6 +787,7 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/routes/leases.ts`        | Lease routes, and the fence header of fenced writes                       |
 | `src/routes/queues.ts`        | Work queue routes                                                         |
 | `src/routes/undo.ts`          | `POST /kv-undo`: keys back to a feed cursor, as one conditional commit    |
+| `src/routes/activity.ts`      | `GET /me/activity`: the caller's own activity log                         |
 | `src/routes/admin.ts`         | Operator routes                                                           |
 | `src/routes/backup.ts`        | Backup and restore operator routes                                        |
 

@@ -87,6 +87,7 @@ describe("GET /whoami", () => {
       expiresAt: null,
       limits: LIMITS,
       readOnly: false,
+      suspended: null,
     });
   });
 
@@ -114,6 +115,7 @@ describe("GET /whoami", () => {
       expiresAt: null,
       limits: LIMITS,
       readOnly: false,
+      suspended: null,
     });
   });
 
@@ -158,6 +160,7 @@ describe("GET /whoami", () => {
         "policy",
         "readOnly",
         "scope",
+        "suspended",
         "token",
       ]),
     );

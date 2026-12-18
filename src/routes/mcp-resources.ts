@@ -2,6 +2,7 @@
  * MCP resources (routes/mcp.ts): stratadb's data as readable resources.
  *
  *   stratadb://whoami                              GET /whoami
+ *   stratadb://me/activity                         GET /me/activity
  *   stratadb://kv/{key}                            GET /kv/<key>
  *   stratadb://kv-list/{prefix}                    GET /kv?prefix=&values=false
  *   stratadb://ledger/accounts/{account_id}        GET /ledger/accounts/<id>
@@ -15,10 +16,11 @@
  * resource outside the token's scope answers `forbidden` as the route
  * does, and nothing here reaches a Durable Object itself.
  *
- * `resources/list` is bounded: `whoami`, and one listing per key prefix
- * of the token's scope (at most MAX_SCOPE_PREFIXES), as browsable roots;
- * never every key. A token with every key lists `whoami` alone and
- * reads the rest through the templates.
+ * `resources/list` is bounded: `whoami`, the caller's own activity log
+ * (its newest page), and one listing per key prefix of the token's scope
+ * (at most MAX_SCOPE_PREFIXES), as browsable roots; never every key. A
+ * token with every key lists those two alone and reads the rest through
+ * the templates.
  *
  * No subscriptions: `resources/subscribe` needs server-to-client
  * notifications, which in Streamable HTTP need a long-lived `GET /mcp`
@@ -56,6 +58,7 @@ const LIST_LIMIT = 100;
 
 const SCHEME = "stratadb://";
 const WHOAMI_URI = "stratadb://whoami";
+const ACTIVITY_URI = "stratadb://me/activity";
 const KV = "stratadb://kv/";
 const KV_LIST = "stratadb://kv-list/";
 const ACCOUNTS = "stratadb://ledger/accounts/";
@@ -81,6 +84,14 @@ export function resourceList(scope: ClientScope): Record<string, unknown> {
         title: "This connection's identity and scope",
         description:
           "The client this token acts as, the credential kind, its scope (key prefixes, ledger access, account prefixes, read-only) and the request limits.",
+        mimeType: JSON_TYPE,
+      },
+      {
+        uri: ACTIVITY_URI,
+        name: "my-activity",
+        title: "What this connection did last",
+        description:
+          "The newest page of this caller's own activity log: its recent writes, newest first, by route name, status and Idempotency-Key reference (never keys or values). Read it after a restart; the my_activity tool pages further back.",
         mimeType: JSON_TYPE,
       },
       ...roots,
@@ -152,6 +163,9 @@ function decode(part: string): string | null {
 function callOf(uri: string): ResourceCall | null {
   if (uri === WHOAMI_URI) {
     return { method: "GET", path: "/whoami" };
+  }
+  if (uri === ACTIVITY_URI) {
+    return { method: "GET", path: "/me/activity" };
   }
   if (uri.startsWith(KV) && uri.length > KV.length) {
     const key = decode(uri.slice(KV.length));

@@ -575,7 +575,9 @@ cost a KV write each and expire in a day unless used), but a token is
 only issued after a person types a valid stratadb token on the consent
 page. Give the people who will connect agents client tokens scoped to
 what those agents need: a grant is never wider than the token that made
-it. The metadata names the host the request came in on, so connect
+it. Codes, grants and token digests are kept in the authorizing
+client's Budget Durable Object (registrations and consent forms in KV),
+so there is nothing more to create. The metadata names the host the request came in on, so connect
 agents through one host (your custom domain, or `workers.dev`): a token
 issued on one is refused on the other.
 

@@ -309,8 +309,8 @@ src/retries.ts:18 objects-in-jurisdiction
 src/retries.ts:25 idempotent-retries
 src/retries.ts:26 idempotent-retries
 src/retries.ts:26 objects-in-jurisdiction
-src/routes/data.ts:15 admin-token-routes
-src/routes/data.ts:15 mcp-reaches-data-routes-only
+src/routes/data.ts:20 admin-token-routes
+src/routes/data.ts:20 mcp-reaches-data-routes-only
 src/routes/data.ts:5 admin-token-routes
 src/routes/data.ts:5 mcp-reaches-data-routes-only
 src/routes/extra.ts:13 data-routes-reach-objects-via-router
@@ -321,6 +321,8 @@ src/routes/extra.ts:29 data-routes-reach-objects-via-router
 src/routes/extra.ts:29 env-never-whole
 src/routes/extra.ts:35 data-routes-reach-objects-via-router
 src/routes/extra.ts:41 mcp-reaches-data-routes-only
+src/routes/gated.ts:11 gated-data-routes
+src/routes/gated.ts:9 gated-data-routes
 src/routes/kv.ts:13 env-never-whole
 src/routes/kv.ts:23 env-never-whole
 src/routes/kv.ts:28 env-never-whole

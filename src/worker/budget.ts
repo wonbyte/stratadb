@@ -5,10 +5,11 @@
  * it back when the request is known to have done nothing.
  *
  * A child token (delegation.ts) is counted twice: against its parent's
- * budget and, when it has one, its own. A client without a budget never
- * calls a Budget object. One with a budget fails closed: if its Budget
- * object cannot be reached, the request is refused, 503 `unavailable`,
- * before it is routed (THREAT-MODEL.md, I34).
+ * budget and, when it has one, its own. A write's count in its client's
+ * budget is reserved with the write's admission by the client's gate
+ * (worker/gate.ts), in the same call; a transfer's amount here. A budget
+ * fails closed: if its Budget object cannot be reached, the request is
+ * refused, 503 `unavailable`, before it is routed (THREAT-MODEL.md, I34).
  */
 
 import { DomainError, RetryLaterError } from "../core/errors";
@@ -83,8 +84,42 @@ export async function reserveBudget(
   amount: number,
   ref?: string,
 ): Promise<HeldBudget[]> {
+  return reserveIn(ctx, countersOf(ctx, kind), kind, amount, ref);
+}
+
+/**
+ * Reserves `amount` of `kind` in a minted token's own budget only, when
+ * it has one: its client's write budget is reserved by the client's gate,
+ * with the admission of the write (worker/gate.ts `admitWrite`).
+ * @throws as reserveBudget.
+ */
+export async function reserveTokenBudget(
+  ctx: RequestContext,
+  kind: BudgetKind,
+  amount: number,
+): Promise<HeldBudget[]> {
+  const own =
+    ctx.delegation === null ? null : limitOf(ctx.delegation.budget, kind);
+  if (ctx.delegation === null || own === null) {
+    return [];
+  }
+  return reserveIn(
+    ctx,
+    [{ name: budgetName(ctx.client, ctx.delegation.id), limit: own }],
+    kind,
+    amount,
+  );
+}
+
+async function reserveIn(
+  ctx: RequestContext,
+  counters: readonly { readonly name: string; readonly limit: number }[],
+  kind: BudgetKind,
+  amount: number,
+  ref?: string,
+): Promise<HeldBudget[]> {
   const held: HeldBudget[] = [];
-  for (const counter of countersOf(ctx, kind)) {
+  for (const counter of counters) {
     let reservation;
     try {
       const asked = {

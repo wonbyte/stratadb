@@ -129,12 +129,22 @@ and the docs site do not ship in the Worker.
   `EXPORT_LEAVES_JURISDICTION` repeats it (`src/backup/export.ts` `exportRefusal`, test/backup/export.test.ts), and
   with it the exported data may leave the jurisdiction. Source: docs/deploying.md "Data residency".
 
-- N12 An OAuth code or refresh token honoured twice when it is redeemed twice at once from two
-  locations, and an OAuth revocation taking up to about two minutes to be seen everywhere. Reason: the
-  records are in Workers KV, which has no conditional write and caches reads (as N4); only the holder of
-  the code and its PKCE verifier, or of the refresh token, can race it, and a reuse seen later revokes the
-  grant. Exact single use would need the records in a Durable Object. Source: `src/worker/oauth.ts` header,
-  docs/api.md "OAuth for MCP".
+- N12 What remains of OAuth in Workers KV: a consent form submitted twice at once from two locations can
+  yield two codes (each a grant of the same person's token, which they typed for that application), and
+  the codes and tokens issued before the records moved into the clients' Budget objects (legacy:
+  without a client name; access tokens for an hour, refresh tokens until their next use, which moves
+  the grant) can be honoured twice under a race and take up to about two minutes to be seen revoked.
+  Reason: the form is not tied to a client until the token is typed, and the legacy records expire or
+  move by themselves; exact single use and instant revocation hold for everything issued since (I47,
+  I48). Source: `src/worker/oauth.ts` header, docs/api.md "OAuth for MCP".
+- N13 A suspended client's reads (not its writes) answered for up to 10 seconds after the suspension in
+  an isolate that checked the client shortly before (each isolate keeps a client's answer that long for
+  reads); `API_TOKEN` cannot be suspended (rotate it), and its requests are not in any activity log; a
+  client's activity log outlives the client, so a client created again under the name reads the
+  earlier one's entries (route names, statuses and ids only, I46). Reason: a read check on every request
+  would put a Durable Object call on every read; the shared token is the operator's own, and its writes
+  are not ordered through one object; the log is the operator's audit trail. Source:
+  `src/worker/gate.ts` header, docs/api.md "Suspending a client", "Activity log".
 
 ## Validation
 
@@ -676,8 +686,8 @@ and the docs site do not ship in the Worker.
     bounded by the token they type (never wider, I43). Accepted: a person who types a token for an
     attacker's application delegates it (P2/P3 trusted with their token).
   - Code interception (another app on the redirect URI, logs, referrers): PKCE `S256` is required for every
-    client (`plain` and none refused), codes live 60 seconds, are single-use, bound to the client id and
-    redirect URI, and a code presented again revokes what it issued.
+    client (`plain` and none refused), codes live 60 seconds, are single-use (exactly, I47), bound to the
+    client id and redirect URI, and a code presented again revokes what it issued.
   - Token theft: access tokens live an hour, are audience-bound (the origin's `/mcp`, RFC 8707) and open
     nothing else; refresh tokens rotate, and a reused one revokes the grant; only SHA-256 digests are
     stored; nothing is logged.
@@ -706,14 +716,19 @@ and the docs site do not ship in the Worker.
 - invariants:
   - I40 The OAuth endpoints are the only paths besides `/health` served without a bearer token, exactly
     the seven `isOAuthPath` lists, only while `oauthEnabled` is on, each request rate limited per address
-    before it is handled, and they reach no data route, Durable Object, R2 object or `/admin` action.
+    before it is handled, and they reach no data route, R2 object or `/admin` action, and no Durable
+    Object but the Budget object of a client that exists (for its OAuth records, through
+    `src/worker/oauth.ts`; a code or token naming a client that does not exist reaches none).
     Enforced: `src/index.ts` `route`, `src/routes/oauth.ts` (`OAUTH_PATHS`, `isOAuthPath`, `handleOAuth`);
     checked by semguard `authenticated-routes` (the exception is an `if` on `isOAuthPath` with
     `enforceRateLimit` before `handleOAuth`; `OAUTH_PATHS` holds only those literals; `oauth.ts` reaches no
-    other route module and no module of the data) and `admin-token-routes` (no operator function), and by
+    other route module and no module of the data or of the Budget object directly) and `admin-token-routes`
+    (no operator function), and by
     test/routes/oauth.test.ts ("OAuth off", "rate limits every OAuth request").
   - I41 Codes, access and refresh tokens, form nonces and the consent cookie are stored only as SHA-256
-    digests, under the CONFIG namespace's `oauth:` keys, written only by `src/worker/oauth.ts`; tokens come
+    digests: codes, grants and tokens in the authorizing client's Budget object
+    (`src/budget/oauth-records.ts`), form nonces and legacy records under the CONFIG namespace's `oauth:`
+    keys, written only by `src/worker/oauth.ts`; tokens come
     from `crypto.getRandomValues` (G7); the token typed on the consent page is checked as a bearer token
     (`requireConsentToken`: constant time, I3) and never stored, echoed or logged; PKCE verifiers are
     compared as digests in constant time. Checked by semguard `kv-writers`, `kv-writers-typed`,
@@ -736,9 +751,75 @@ and the docs site do not ship in the Worker.
   - I44 A code is redeemed only by the client it was issued to, with the redirect URI it was asked for and
     the PKCE verifier of its `S256` challenge, within 60 seconds, once; a refresh token only by its client,
     once (rotation; a reuse revokes the grant). Enforced: `src/worker/oauth.ts` `redeemCode`,
-    `refreshTokens`; test/routes/oauth.test.ts ("token endpoint refusals", "rotates refresh tokens"). Not
-    exact under races (N12).
-- sinks: Workers KV (CONFIG `oauth:`), and through I42, the data routes via `/mcp` (S8).
+    `refreshTokens`; test/routes/oauth.test.ts ("token endpoint refusals", "rotates refresh tokens").
+    Exact under races (I47), but for legacy records (N12).
+  - I47 A code is redeemed, and a refresh token rotated, exactly once, even when requests race: each is
+    one synchronous transaction in the client's Budget object that checks the record and marks it used
+    with the new grant or tokens (a compare-and-set); a code presented again, or a used refresh token,
+    deletes the grant and every token of it in the same transaction. Enforced:
+    `src/budget/oauth-records.ts` `redeemCode`, `refresh`; tested by test/routes/oauth.test.ts ("exactly
+    once").
+  - I48 Revoking a grant (`/oauth/revoke`, `DELETE /admin/oauth/grants/...`), or deleting the client
+    (which revokes its grants in the object), is seen by the next request: an access token is checked
+    against its grant in the object on every use, with no cache. Enforced: `src/worker/oauth.ts`
+    `clientOfOAuthToken`, `revokeGrants`, `src/routes/admin.ts` `deleteClientRoute`; tested by
+    test/routes/oauth.test.ts.
+- sinks: the clients' Budget objects (OAuth records), Workers KV (CONFIG `oauth:`: registrations, consent
+  forms, legacy records), and through I42, the data routes via `/mcp` (S8).
+
+### S13 Kill switch and activity log
+
+- paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`admit`, `finish`, `suspend`,
+  `resume`, `suspension`, `activity`), `src/routes/data.ts` (`handleData`, `gatedWrite`),
+  `src/routes/activity.ts`, `src/routes/whoami.ts`, `src/routes/admin.ts`
+  (`/admin/clients/<name>/suspend|resume|activity`), `src/routes/mcp.ts` (`my_activity`)
+- reached by: P5 (suspend, resume, read any client's log); P2, P3 and the tokens acting for them (minted
+  tokens, OIDC, OAuth: P8) on every data request; their own log on `GET /me/activity`
+- input: a client name and optional terms (operator: a reason, a scope, an end); every data request of a
+  named client; `cursor`, `limit` (and, for operators, `token`, `grant`, `route`, `outcome`, `since`) of a
+  log page
+- threats considered:
+  - A runaway or compromised agent: suspension refuses its writes at once and its reads within seconds,
+    whatever credential of its client it holds (I45), without deleting it (its approvals, log and grants
+    stay for the investigation).
+  - A write racing the suspension: it is admitted before (it holds a ticket, and `suspend` waits for it)
+    or refused; never admitted after (I45).
+  - The log as a leak: it holds no key, path, value or account id (I46), and a caller reads only its own
+    client's entries, a minted token only its own, an OAuth caller only its grant's (I49).
+  - Fabricated or lost history: entries are made only from admitted tickets, by the object; a ticket whose
+    answer never comes becomes an entry with an unknown outcome, never a made-up one (I46).
+  - The object as a single point: one per client, so a busy client slows only itself; if it cannot be
+    reached its client's requests are refused (fail closed), not let through.
+- invariants:
+  - I45 No write of a suspended named client is admitted after `POST /admin/clients/<name>/suspend`
+    answers, and when it answers `drained: true` no write admitted before is still running, so none
+    lands after it (one whose outcome was unknown may still be settled by a coordinator, as for any
+    client). Every write of a named client (every request but a read; a dry run is a read) reaches its
+    client's Budget object first (`admitWrite`, one synchronous step that checks the suspension, counts
+    the write budget and takes a ticket), through `handleData`, so MCP tool calls, minted tokens, OIDC and
+    OAuth callers are covered; a read is refused while the client is suspended from everything (`scope:
+"all"`), by an answer at most 10 seconds old in its isolate (N13); a suspension with an end (`until`)
+    stops nothing once it has passed, in the object and in the isolate alike (the clock decides only
+    whether it stands); `GET /whoami` stays open and shows `suspended`, never the reason. The
+    gate fails closed: an object that cannot be reached refuses the request (503). Only the admin token
+    suspends or resumes (I2). Enforced: `src/worker/gate.ts`, `src/routes/data.ts` `handleData`,
+    `src/budget/budget.ts` `admit`, `suspend`; checked by semguard `admin-token-routes` (no data route
+    reaches `suspendClient`, `resumeClient`, `clientActivity`, `suspend` or `resume`) and
+    `gated-data-routes` (`handleData` routes nothing before its gate), and by test/budget/gate.test.ts and
+    test/routes/kill-switch.test.ts (a racing write is before the suspension and recorded, or refused;
+    none lands after).
+  - I46 An activity entry holds only `ActivityFacts` and its outcome: a fixed route name (`routeNameOf`),
+    method, status, error code, the request id, the caller's well-formed `x-request-id`, a `logRef` of a
+    valid `Idempotency-Key`, the credential kind, a minted token's or grant's id and a key count; the
+    object keeps only those fields of what it is handed (`factsOnly`). It is made only by the object from
+    a ticket it admitted, once (`finish`), or as an unknown outcome when the ticket lapses; at most 10,000
+    entries and 30 days are kept; it is ordered by its own sequence, never by the clock. Enforced:
+    `src/worker/gate.ts` `factsOf`, `src/budget/gate.ts`; tested by test/budget/gate.test.ts and
+    test/routes/kill-switch.test.ts.
+  - I49 `GET /me/activity` answers only the caller's own client's entries: a minted token's own, an OAuth
+    caller's grant's; `API_TOKEN` none. An operator reads any client's with the admin token only.
+    Enforced: `src/worker/gate.ts` `callerActivity`; tested by test/routes/kill-switch.test.ts.
+- sinks: the Budget objects
 
 ## Global invariants
 

@@ -550,7 +550,7 @@ describe("budgets", () => {
     expect(refused.result.structuredContent.error).toBe("budget_exceeded");
   });
 
-  it("fails closed for a budgeted client when its counter is unreachable, and never calls one for others", async () => {
+  it("fails closed for every named client when its object is unreachable, and never calls one for API_TOKEN", async () => {
     const budgeted = await createClient({ budget: { writesPerHour: 100 } });
     const free = await createClient();
     let calls = 0;
@@ -585,8 +585,16 @@ describe("budgets", () => {
     expect((await refused.json<ErrorBody>()).error).toBe("unavailable");
     expect(calls).toBeGreaterThan(0);
 
+    // A client without a budget passes its gate there too (worker/gate.ts).
     calls = 0;
-    const allowed = await send(free.token);
+    const gated = await send(free.token);
+    expect(gated.status).toBe(503);
+    expect((await gated.json<ErrorBody>()).error).toBe("unavailable");
+    expect(calls).toBeGreaterThan(0);
+
+    // The shared API_TOKEN has no gate, and never calls one.
+    calls = 0;
+    const allowed = await send(env.API_TOKEN);
     expect(allowed.status).toBe(201);
     await allowed.body?.cancel();
     expect(calls).toBe(0);

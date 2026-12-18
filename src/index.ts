@@ -188,6 +188,7 @@ async function route(ctx: RequestContext): Promise<Response> {
   ctx.scope = caller.scope;
   ctx.policy = caller.policy;
   ctx.delegation = caller.delegation;
+  ctx.grantId = caller.grantId;
   if (
     path.startsWith(ADMIN_PREFIX) &&
     ctx.request.method !== "GET" &&
@@ -272,6 +273,7 @@ export default {
       scope: NO_SCOPE,
       policy: NO_POLICY,
       delegation: null,
+      grantId: null,
     };
     const trace: Trace = traceOf(request);
     const response = await respond(ctx);

@@ -201,6 +201,7 @@ describe("MCP protocol", () => {
       "queue_stats",
       "queue_dead",
       "kv_undo",
+      "my_activity",
       "whoami",
     ]);
     const reads = new Set([
@@ -216,6 +217,7 @@ describe("MCP protocol", () => {
       "queue_dead",
       "transfer_status",
       "token_list",
+      "my_activity",
       "whoami",
     ]);
     for (const entry of listed.tools) {
@@ -938,6 +940,10 @@ describe("MCP resources", () => {
     const full = await rpc("resources/list");
     expect(full.result?.["resources"]).toEqual([
       expect.objectContaining({ uri: "stratadb://whoami", name: "whoami" }),
+      expect.objectContaining({
+        uri: "stratadb://me/activity",
+        name: "my-activity",
+      }),
     ]);
     const tag = unique("res");
     const token = await scopedToken({ keys: [`{${tag}}:`, `{${tag}}/b`] });
@@ -947,6 +953,7 @@ describe("MCP resources", () => {
     );
     expect(uris).toEqual([
       "stratadb://whoami",
+      "stratadb://me/activity",
       `stratadb://kv-list/${encodeURIComponent(`{${tag}}:`)}`,
       `stratadb://kv-list/${encodeURIComponent(`{${tag}}/b`)}`,
     ]);
@@ -971,6 +978,13 @@ describe("MCP resources", () => {
     expect(JSON.parse(whoami.text!)).toEqual(
       await (await call("/whoami")).json(),
     );
+    // The shared API token's activity is not recorded: the route says so.
+    const activity = await contents("stratadb://me/activity");
+    expect(JSON.parse(activity.text!)).toEqual({
+      entries: [],
+      cursor: null,
+      recorded: false,
+    });
 
     const tag = unique("rd");
     const key = `{${tag}}:a/b c`;

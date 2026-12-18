@@ -43,6 +43,11 @@ export interface RequestContext {
   policy: ClientPolicy;
   /** A child token's own facts (delegation.ts); null for any other. */
   delegation: Delegation | null;
+  /**
+   * An OAuth caller's grant id (oauth.ts; not a secret): which grant its
+   * activity entries name. Absent or null for any other caller.
+   */
+  grantId?: string | null;
 }
 
 /** A function that answers one route. */
@@ -115,6 +120,9 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   // An operator rejected the transfer's approval, or it expired: nothing
   // moved, and the transfer id answers so until it is forgotten.
   approval_refused: 409,
+  // An operator suspended the client (worker/gate.ts): nothing was done,
+  // and nothing of it will be until an operator resumes it.
+  client_suspended: 403,
   overloaded: 503,
   unavailable: 503,
   // The deployment's settings are invalid or contradict its data (the
@@ -293,6 +301,10 @@ export const ERROR_GUIDANCE = {
   approval_refused: {
     retryable: false,
     hint: "Nothing moved: an operator rejected this transfer or its approval expired; ask the operator, then send it again under a new transfer id.",
+  },
+  client_suspended: {
+    retryable: false,
+    hint: "An operator suspended this client and nothing was done: stop, and ask the operator; GET /whoami says since when.",
   },
   overloaded: {
     retryable: true,

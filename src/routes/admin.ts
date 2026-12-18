@@ -21,7 +21,20 @@
  *   GET  /admin/clients      named API clients (never their tokens)
  *   POST /admin/clients      create one: { "name", "scope"?, "policy"? }
  *                            -> its token, once
- *   DELETE /admin/clients/<name>  revoke one, and its child tokens
+ *   DELETE /admin/clients/<name>  revoke one, its child tokens and its
+ *                            OAuth grants
+ *   POST /admin/clients/<name>/suspend  { "reason"?, "scope"?, "until"? |
+ *                            "forSeconds"? }: refuse its every write from
+ *                            now on, and (scope "all") its reads within
+ *                            seconds (worker/gate.ts), until resumed or
+ *                            until the end given; waits for its writes in
+ *                            flight -> { since, until, scope, drained,
+ *                            inFlight }
+ *   POST /admin/clients/<name>/resume   lift it
+ *   GET  /admin/clients/<name>/activity[?cursor&limit&token&grant&route
+ *                            &outcome&since]
+ *                            its activity log, newest first, and its
+ *                            suspension with the reason
  *   GET  /admin/approvals    transfers waiting for an operator's approval
  *   POST /admin/approvals/<id>/approve  let one commit, exactly once
  *   POST /admin/approvals/<id>/reject   abort it: its holds released
@@ -59,6 +72,7 @@ import {
   deleteClient,
   listClients,
   MAX_CREATE_CLIENT_BODY_BYTES,
+  validateName,
   type LedgerAccess,
 } from "../worker/clients";
 import { loadConfig, saveConfig, validateConfig } from "../core/config";
@@ -71,6 +85,14 @@ import {
   validateOidcSettings,
 } from "../worker/oidc";
 import { listGrants, revokeGrants } from "../worker/oauth";
+import {
+  activityFilter,
+  activityQuery,
+  clientActivity,
+  resumeClient,
+  suspendClient,
+  validateTerms,
+} from "../worker/gate";
 import type { OrphanSweepStatus } from "../directory/orphan-sweep";
 import { directoryStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
@@ -277,13 +299,92 @@ async function deleteClientRoute(
   // Its child tokens stop working with it anyway (their parent's record
   // is gone); their records are deleted too, so none lingers in KV.
   const childTokens: number = await revokeChildren(ctx.env, name);
+  // Its OAuth grants, at once: their tokens are refused by the next
+  // request (I48), not once the client record's deletion has propagated.
+  const grants: number = await revokeGrants(ctx.env, name, null);
   const client: string = name;
   log("info", "api client revoked", {
     requestId: ctx.requestId,
     client,
     childTokens,
+    grants,
   });
   return new Response(null, { status: 204 });
+}
+
+/** The largest body POST /admin/clients/<name>/suspend reads. */
+const MAX_SUSPEND_BODY_BYTES = 4_096;
+
+/**
+ * POST /admin/clients/<name>/suspend: the kill switch (worker/gate.ts).
+ * No write of the client is admitted once it answers; `drained` says
+ * whether its writes admitted before have all ended (when false, send it
+ * again: it waits again). The reason is stored for operators and never
+ * logged: it may name anything.
+ */
+async function suspendRoute(
+  ctx: RequestContext,
+  name: string,
+): Promise<Response> {
+  const client: string = validateName(name);
+  // An empty body is no reason.
+  const raw = await readJsonObject(ctx.request, MAX_SUSPEND_BODY_BYTES);
+  const terms = validateTerms(raw);
+  const outcome = await suspendClient(ctx.env, client, terms);
+  const drained: boolean = outcome.drained;
+  const inFlight: number = outcome.inFlight;
+  const withReason: boolean = terms.reason !== null;
+  const writesOnly: boolean = terms.scope === "writes";
+  const withEnd: boolean = terms.until !== null;
+  log("info", "api client suspended", {
+    requestId: ctx.requestId,
+    client,
+    drained,
+    inFlight,
+    withReason,
+    writesOnly,
+    withEnd,
+  });
+  return jsonResponse(200, { client, suspended: true, ...outcome });
+}
+
+/** POST /admin/clients/<name>/resume. Idempotent. */
+async function resumeRoute(
+  ctx: RequestContext,
+  name: string,
+): Promise<Response> {
+  const client: string = validateName(name);
+  const wasSuspended: boolean = await resumeClient(ctx.env, client);
+  log("info", "api client resumed", {
+    requestId: ctx.requestId,
+    client,
+    wasSuspended,
+  });
+  return jsonResponse(200, { client, suspended: false, wasSuspended });
+}
+
+/** GET /admin/clients/<name>/activity: its log, and its suspension. */
+async function activityRoute(
+  ctx: RequestContext,
+  name: string,
+): Promise<Response> {
+  const client = validateName(name);
+  const query = activityQuery(ctx.url);
+  const token = ctx.url.searchParams.get("token");
+  const grant = ctx.url.searchParams.get("grant");
+  if (token !== null && !/^[0-9a-f]{16}$/.test(token)) {
+    throw new DomainError("invalid_request", "token must be a token id");
+  }
+  if (grant !== null && !/^[A-Za-z0-9_-]{22}$/.test(grant)) {
+    throw new DomainError("invalid_request", "grant must be a grant id");
+  }
+  const page = await clientActivity(ctx.env, client, {
+    ...query,
+    ...activityFilter(ctx.url),
+    tokenId: token,
+    grantId: grant,
+  });
+  return jsonResponse(200, { client, ...page });
 }
 
 /** GET /admin/oauth/grants: every OAuth grant, or one client's. */
@@ -293,7 +394,7 @@ async function getOAuthGrants(ctx: RequestContext): Promise<Response> {
     throw new DomainError("invalid_request", "client must be a client name");
   }
   return jsonResponse(200, {
-    grants: await listGrants(ctx.env.CONFIG, client),
+    grants: await listGrants(ctx.env, client),
   });
 }
 
@@ -303,7 +404,7 @@ async function deleteOAuthGrants(
   client: string,
   grant: string | null,
 ): Promise<Response> {
-  const revoked: number = await revokeGrants(ctx.env.CONFIG, client, grant);
+  const revoked: number = await revokeGrants(ctx.env, client, grant);
   log("info", "oauth grants revoked", {
     requestId: ctx.requestId,
     client,
@@ -394,6 +495,25 @@ export function handleAdmin(
     return dispatch(ctx, {
       POST: () => decideApprovalRoute(ctx, approvalId, decision),
     });
+  }
+  if (
+    first === "clients" &&
+    name !== undefined &&
+    action !== undefined &&
+    rest.length === 0
+  ) {
+    // semguard: -validated-path-params -- each route validates the name (clients.ts, validateName) first
+    const client = name;
+    if (action === "suspend") {
+      return dispatch(ctx, { POST: () => suspendRoute(ctx, client) });
+    }
+    if (action === "resume") {
+      return dispatch(ctx, { POST: () => resumeRoute(ctx, client) });
+    }
+    if (action === "activity") {
+      return dispatch(ctx, { GET: () => activityRoute(ctx, client) });
+    }
+    return null;
   }
   if (first === "clients" && name !== undefined && action === undefined) {
     // semguard: -validated-path-params -- deleteClient validates the name (clients.ts, validateName) before it touches KV

@@ -46,6 +46,14 @@ idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).
 % which counts it once (src/worker/budget.ts); their reads too.
 idempotent(propose). idempotent(transferStatus). idempotent(listApprovals).
 idempotent(reserve). idempotent(usage).
+% A client's gate and OAuth records (src/budget/budget.ts): reads; a
+% ticket's `finish`, which ends it once and then finds it gone; `resume`
+% and revoking grants, which find nothing more to do when repeated; and
+% `activity`, which ends lapsed tickets once. Never `admit` (it counts),
+% `suspend` (it waits; the operator repeats it), or the OAuth steps that
+% redeem, rotate or store (each makes a record once).
+idempotent(finish). idempotent(suspension). idempotent(resume). idempotent(activity).
+idempotent(oauthAccess). idempotent(oauthGrants). idempotent(oauthRevokeGrants).
 idempotent(prepareTransfer). idempotent(commitTransfer). idempotent(abortTransfer).
 idempotent(prepareKvPart). idempotent(commitKvPart). idempotent(abortKvPart).
 % Leases and queues: reads, writes keyed by an idempotency key (a claim
@@ -79,7 +87,7 @@ in_retried(G, F) :- in_retried(P, F), ts:function(G, P, _, _, _).
 
 stub_call(E) :-
   ts:expr(E, _, call, N, _, _),
-  matchesRegex(N, "^(getByName|shardStub|directoryStub|coordinatorStub|shard|directory|coordinatorFor)$").
+  matchesRegex(N, "^(getByName|shardStub|directoryStub|coordinatorStub|budgetStub|budgetFor|gateOf|recordsOf|shard|directory|coordinatorFor)$").
 stub(E, F) :- in_retried(W, F), ts:expr(E, W, _, _, _, _), stub_call(E).
 stub(E, F) :-
   in_retried(W, F),

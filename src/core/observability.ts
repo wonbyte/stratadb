@@ -92,6 +92,10 @@ export function routeNameOf(pathname: string): string {
       return parts.length === 2 ? "/kv-undo" : "other";
     case "whoami":
       return parts.length === 2 ? "/whoami" : "other";
+    case "me":
+      return parts.length === 3 && second === "activity"
+        ? "/me/activity"
+        : "other";
     case "batch":
       return parts.length === 3 && second === "get" ? "/batch/get" : "other";
     case "transactions":

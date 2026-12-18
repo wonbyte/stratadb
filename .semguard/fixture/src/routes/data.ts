@@ -8,8 +8,13 @@ import { handleKv } from "./kv";
 export function refuseWritesWhenReadOnly(ctx: object): void {
   void ctx;
 }
+// For gated-data-routes: the one way in to the data routing sends a
+// write through its gate and a read through the suspension check.
+declare const gatedWrite: (ctx: object, go: () => object) => object;
+declare function refuseSuspended(ctx: object): Promise<void>;
 export function handleData(ctx: object) {
-  return handleKv(ctx, "k");
+  if (ctx === null) return gatedWrite(ctx, () => handleKv(ctx, "k"));
+  return refuseSuspended(ctx).then(() => handleKv(ctx, "k"));
 }
 export function badDataToAdmin(request: Request) {
   return handleAdmin(request, []);

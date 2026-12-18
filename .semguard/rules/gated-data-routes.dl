@@ -1,0 +1,47 @@
+% Every data request of a named client passes its gate.
+%
+% An operator suspends a client in its Budget object (src/budget/gate.ts),
+% and the promise is that no write is done after the suspension returns
+% and no read is answered once the Worker has seen it (THREAT-MODEL.md,
+% I45). The Worker keeps it in src/routes/data.ts: `handleData` is the one
+% way in to the data routing (`routeData`), and sends a write through
+% `gatedWrite`, which takes an admission ticket (`admitWrite`) before it
+% routes, and a read through `refuseSuspended`. So in src/routes/, a call
+% of `routeData` outside `handleData` (or a closure written in it) is
+% found, as is a `handleData` that calls neither `gatedWrite` nor
+% `refuseSuspended`, and a `gatedWrite` that does not call `admitWrite`.
+% CONTRIBUTING.md, "Security rules".
+
+entry(F) :-
+  symbol(F, "function", "handleData"),
+  defined_at(F, File, _),
+  startsWith(File, "src/routes/").
+
+in_entry(F, F) :- entry(F).
+in_entry(G, F) :- in_entry(P, F), ts:function(G, P, _, _, _).
+
+found(File, Line, "routeData outside handleData") :-
+  ts:expr(_, W, call, "routeData", File, Line),
+  startsWith(File, "src/routes/"),
+  !in_entry(W, _).
+
+calls_in(F, Name) :-
+  in_entry(W, F),
+  ts:expr(_, W, call, Name, _, _).
+found(File, Line, "handleData without gatedWrite") :-
+  entry(F),
+  !calls_in(F, "gatedWrite"),
+  defined_at(F, File, Line).
+found(File, Line, "handleData without refuseSuspended") :-
+  entry(F),
+  !calls_in(F, "refuseSuspended"),
+  defined_at(F, File, Line).
+
+admits(F) :- ts:expr(_, F, call, "admitWrite", _, _).
+found(File, Line, "gatedWrite without admitWrite") :-
+  symbol(F, "function", "gatedWrite"),
+  defined_at(F, File, Line),
+  startsWith(File, "src/routes/"),
+  !admits(F).
+
+found(File, Line, What)
