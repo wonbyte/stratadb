@@ -37,7 +37,17 @@ import {
 import { directoryStub, shardStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import type { Shard } from "../shard/shard";
-import { validateId } from "../core/validation";
+import { validateId, validatePrefix } from "../core/validation";
+import { changesQueue, vectorBindings } from "../backup/feed-bindings";
+import {
+  parsePushSettings,
+  parseSearchSettings,
+  type FeedsConfig,
+} from "../backup/feeds";
+import type { FeedSync } from "../directory/feeds";
+import type { ShardFeedStatus } from "../shard/feed-rpcs";
+import { log } from "../core/log";
+import { compareKeys } from "../kv/kv";
 
 /** Names the shard map gives its shards (see shardName in shard-map.ts). */
 const SHARD_NAME_PATTERN = /^shard-\d+$/;
@@ -198,4 +208,169 @@ export function handleShardAdmin(
     default:
       return null;
   }
+}
+
+/**
+ * Each shard's feed status (feed-rpcs.ts `feedStatus`), for the shards of
+ * the map; a shard that does not answer is listed with its error code.
+ */
+async function feedStatuses(
+  ctx: RequestContext,
+): Promise<Record<string, unknown>[]> {
+  const map = await withRetry(() => directoryStub(ctx.env).getMap());
+  const names = [...new Set(map.slots)].sort(compareKeys);
+  return Promise.all(
+    names.map(async (name) => {
+      try {
+        const status = unwrap<ShardFeedStatus>(
+          await withRetry<Result<ShardFeedStatus>>(() =>
+            shard(ctx, name).feedStatus(),
+          ),
+        );
+        return { shard: name, ...status };
+      } catch (error) {
+        return {
+          shard: name,
+          error: error instanceof DomainError ? error.code : "unavailable",
+        };
+      }
+    }),
+  );
+}
+
+/**
+ * GET /admin/search, /admin/push: the feed's prefixes, whether its
+ * bindings are there, and each shard's progress.
+ */
+async function getFeed(
+  ctx: RequestContext,
+  feed: "search" | "push",
+): Promise<Response> {
+  const config = await withRetry(() => directoryStub(ctx.env).getFeeds());
+  const shards = await feedStatuses(ctx);
+  return jsonResponse(200, {
+    version: config.version,
+    prefixes: feed === "search" ? config.search : config.push,
+    ...(feed === "search"
+      ? { vectors: vectorBindings(ctx.env) !== null }
+      : { queue: changesQueue(ctx.env) !== null }),
+    shards: shards.map((status) => ({
+      shard: status.shard,
+      ...(status.error !== undefined
+        ? { error: status.error }
+        : {
+            version: status.version,
+            ...(feed === "search"
+              ? { search: status.search }
+              : { push: status.push }),
+          }),
+    })),
+  });
+}
+
+/**
+ * PUT /admin/search/<prefix> (`{text?, embed?}`) and /admin/push/<prefix>
+ * (`{values?}`): enables the prefix, or changes what it does, and hands
+ * the settings to every shard. DELETE turns it off. The answer says
+ * whether the bindings the feed needs are there: without them the
+ * setting is kept, and acts once they are added.
+ */
+async function putFeedPrefix(
+  ctx: RequestContext,
+  feed: "search" | "push",
+  prefix: string,
+): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  const result = await withRetry(() =>
+    directoryStub(ctx.env).setFeedPrefix(
+      feed === "search"
+        ? {
+            feed,
+            prefix,
+            settings: parseSearchSettings(prefix, body),
+          }
+        : { feed, prefix, settings: parsePushSettings(prefix, body) },
+    ),
+  );
+  const count: number = (
+    feed === "search" ? result.config.search : result.config.push
+  ).length;
+  log("info", `${feed} prefix set`, { requestId: ctx.requestId, count });
+  return jsonResponse(200, feedAnswer(ctx, feed, result));
+}
+
+async function deleteFeedPrefix(
+  ctx: RequestContext,
+  feed: "search" | "push",
+  prefix: string,
+): Promise<Response> {
+  validatePrefix(prefix);
+  const result = await withRetry(() =>
+    directoryStub(ctx.env).setFeedPrefix(
+      feed === "search"
+        ? { feed, prefix, settings: null }
+        : { feed, prefix, settings: null },
+    ),
+  );
+  const count: number = (
+    feed === "search" ? result.config.search : result.config.push
+  ).length;
+  log("info", `${feed} prefix removed`, { requestId: ctx.requestId, count });
+  return jsonResponse(200, feedAnswer(ctx, feed, result));
+}
+
+function feedAnswer(
+  ctx: RequestContext,
+  feed: "search" | "push",
+  result: { readonly config: FeedsConfig; readonly sync: FeedSync },
+): Record<string, unknown> {
+  return {
+    version: result.config.version,
+    prefixes: feed === "search" ? result.config.search : result.config.push,
+    ...(feed === "search"
+      ? { vectors: vectorBindings(ctx.env) !== null }
+      : { queue: changesQueue(ctx.env) !== null }),
+    shards: result.sync.shards,
+    synced: result.sync.synced,
+    pending: result.sync.pending,
+  };
+}
+
+/**
+ * Routes /admin/search[/<prefix>] and /admin/push[/<prefix>]: `rest` is
+ * what follows the feed's name (a prefix may hold slashes). Null when no
+ * route matches.
+ */
+export function handleFeedAdmin(
+  ctx: RequestContext,
+  feed: string,
+  rest: readonly string[],
+): Promise<Response> | Response | null {
+  const path = validateFeedPath(feed, rest);
+  if (path === null) {
+    return null;
+  }
+  const { name, prefix } = path;
+  if (prefix === null) {
+    return dispatch(ctx, { GET: () => getFeed(ctx, name) });
+  }
+  return dispatch(ctx, {
+    PUT: () => putFeedPrefix(ctx, name, prefix),
+    DELETE: () => deleteFeedPrefix(ctx, name, prefix),
+  });
+}
+
+/**
+ * The feed a path names, and the prefix after it (null when none). The
+ * prefix is validated by each method's own parser (validatePrefix), with
+ * the body it comes with. Null when `feed` names no feed.
+ */
+function validateFeedPath(
+  feed: string,
+  rest: readonly string[],
+): { name: "search" | "push"; prefix: string | null } | null {
+  if (feed !== "search" && feed !== "push") {
+    return null;
+  }
+  return { name: feed, prefix: rest.length === 0 ? null : rest.join("/") };
 }

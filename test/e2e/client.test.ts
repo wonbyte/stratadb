@@ -11,7 +11,9 @@ import {
   // semguard: -typescript/no-deep-package-imports -- imported by its package name; vitest.config.ts and test/tsconfig.json map that name to the source on purpose, so the tests run the client as written, not a build (semguard reports the import on its last name)
   StrataError,
 } from "@wonbyte/stratadb-client";
-import { resetCluster } from "../support/cluster";
+import { runInDurableObject } from "cloudflare:test";
+import type { Shard } from "../../src/shard/shard";
+import { allShardNames, resetCluster, shardStub } from "../support/cluster";
 import { callJson, present, unique, uniqueOnShard } from "../support/helpers";
 import { compareKeys } from "../../src/kv/kv";
 import { slotOf } from "../../src/slots/partition";
@@ -1127,6 +1129,7 @@ describe("client: guard rails", () => {
   async function policyClient(
     policy: unknown,
     scope?: unknown,
+    options: Partial<ConstructorParameters<typeof Strata>[0]> = {},
   ): Promise<Strata> {
     const name = unique("client-guard").toLowerCase().slice(0, 32);
     const response = await callJson("POST", "/admin/clients", {
@@ -1136,7 +1139,7 @@ describe("client: guard rails", () => {
     });
     expect(response.status).toBe(201);
     const { token } = await response.json<{ token: string }>();
-    return client({ token });
+    return client({ token, ...options });
   }
 
   it("follows a transfer held for approval", async () => {
@@ -1199,10 +1202,15 @@ describe("client: guard rails", () => {
   });
 
   it("mints, lists and revokes a token for a sub-agent, and stops at its budget", async () => {
-    const db = await policyClient({
-      delegation: true,
-      budget: { writesPerHour: 3 },
-    });
+    // Budgets are counted in UTC-hour windows, and a refusal's Retry-After
+    // is the rest of the hour: a client that waits out 429s would, in the
+    // last 30 seconds of an hour, sleep into the next window and succeed.
+    // So this client does not retry.
+    const db = await policyClient(
+      { delegation: true, budget: { writesPerHour: 3 } },
+      undefined,
+      { retries: 0 },
+    );
     const minted = await db.mintToken({
       label: "helper",
       ttlSeconds: 300,
@@ -1774,5 +1782,35 @@ describe("client: what it refuses", () => {
     expect(error).toMatchObject({ code: "bad_response" });
     expect(asError(error).message).toContain("larger than");
     expect(pulled).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("client: search", () => {
+  it("finds keys by their words, and names an unindexed prefix's error", async () => {
+    const db = client();
+    const prefix = `${unique("clientsearch")}/`;
+    const missing = await db
+      .search("anything", { prefix })
+      .catch((error: unknown) => error);
+    expect(asStrataError(missing)).toMatchObject({
+      status: 409,
+      code: "search_unavailable",
+      retryable: false,
+    });
+    const enabled = await callJson("PUT", `/admin/search/${prefix}`, {});
+    expect(enabled.status).toBe(200);
+    await enabled.body?.cancel();
+    await db.kv.put(`${prefix}a`, "juniper berries");
+    await db.kv.put(`${prefix}b`, "oak leaves");
+    for (const name of allShardNames()) {
+      await runInDurableObject(shardStub(name), (instance: Shard) =>
+        instance["runFeeds"](),
+      );
+    }
+    const answer = await db.search("juniper", { prefix, limit: 5 });
+    expect(answer.mode).toBe("text");
+    expect(answer.results.map((hit) => hit.key)).toEqual([`${prefix}a`]);
+    expect(answer.results[0]?.snippet).toContain("**juniper**");
+    expect(answer.index?.lagRecords).toBe(0);
   });
 });

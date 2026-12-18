@@ -334,6 +334,34 @@ sees only its own entries, an OAuth connection only its own grant's.
   `GET /kv-changes?prefix=` (MCP `kv_changes`): take a cursor, read the
   data, then ask with the cursor, with `wait` to long-poll. On 410
   `cursor_expired`, read the data again and start from a new cursor.
+  If an operator pushes the prefix to a queue
+  ([Change push](api.md#change-push)), a consumer of that queue gets
+  each change without asking.
+
+## Find keys by what they say
+
+When you know what you are looking for but not its key, search
+(`POST /search`, MCP `search`, client `search`): `{ "query": "tidal
+energy", "prefix": "notes/", "mode": "text", "limit": 10 }` answers
+keys, their current `version`, a `score` (higher is better, within one
+answer) and, for text, a `snippet` with the matched words in `**`.
+
+- It works only under prefixes an operator indexed; elsewhere it answers
+  409 `search_unavailable`: list or read keys instead, or ask the
+  operator. Without a `prefix` it searches everything your token may read
+  that is indexed.
+- `mode`: `text` (the default) matches words, the last one also as a
+  prefix; `semantic` matches meaning and `hybrid` combines both, when
+  the deployment has semantic search set up (otherwise
+  `search_unavailable`: use `text`).
+- Results are only keys your token may read, each checked against the
+  data as it is now, so a hit is never a deleted or expired key. Read the
+  value with `GET /kv/<key>` (or `kv_get`) before acting on it.
+- The index trails writes by about a second: `index.lagRecords` says how
+  far. A key written just now may not be found yet; to find your own
+  writes at once, read them by key.
+- A search is a read: read-only tokens may search, and it counts toward
+  your rate limit like any request.
 
 ## Coordinating several agents
 
@@ -415,6 +443,14 @@ and accounts its scope names, and a read-only agent changes nothing.
   two minutes. That also revokes every OAuth grant made with its
   token; `GET /admin/oauth/grants` lists them. To rotate, create a second client, move the agent to it,
   then delete the first ([runbook](runbook.md#tokens)).
+- **Let agents search** a prefix with `PUT /admin/search/<prefix>`
+  (text search; semantic search needs Workers AI and Vectorize bindings),
+  and **push its changes** to a Cloudflare Queue for agents that react
+  to them with `PUT /admin/push/<prefix>` and a `CHANGES_QUEUE` binding.
+  Both are off, and cost nothing, until you do
+  ([Deploying](deploying.md#enable-search),
+  [Deploying](deploying.md#enable-change-push),
+  [runbook](runbook.md#search-and-change-push)).
 - **Hold large transfers for a person** with an approval policy, and cap
   what an agent can spend or write with a budget; decide pending
   approvals as in the [runbook](runbook.md#transfer-approvals).

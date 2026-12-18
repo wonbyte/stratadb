@@ -53,6 +53,7 @@ export const ERROR_CODES = [
   "client_suspended",
   "changeset_required",
   "schema_violation",
+  "search_unavailable",
   "overloaded",
   "unavailable",
   "misconfigured",

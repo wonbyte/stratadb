@@ -183,3 +183,23 @@ export function requireDirectWrites(
     }
   }
 }
+
+/**
+ * The key prefixes a search may look under (src/routes/search.ts): the
+ * request's `prefix`, which must lie inside the token's key prefixes as a
+ * listing's must (requirePrefix), or, without one, the token's own key
+ * prefixes ("" for a token that may read every key). A search reaches
+ * nothing outside them: they bound the shards' and the vector index's
+ * queries, and every hit is checked against them again.
+ * @throws DomainError `forbidden` for a prefix outside the token's.
+ */
+export function requireSearchScope(
+  ctx: RequestContext,
+  prefix: string | null,
+): readonly string[] {
+  if (prefix !== null) {
+    requireKeys(ctx, [prefix]);
+    return [prefix];
+  }
+  return ctx.scope.keys ?? [""];
+}

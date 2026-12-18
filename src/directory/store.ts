@@ -3,6 +3,7 @@
  * part of it shares. The module comment of directory.ts has the design.
  */
 
+import { FEEDS_MIGRATION_STATEMENTS } from "./feeds-store";
 import { DurableObject } from "cloudflare:workers";
 import { unwrap, type Result } from "../core/errors";
 import { errorFields, log } from "../core/log";
@@ -282,6 +283,11 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
       // ignored (see abandonPromotion).
       "ALTER TABLE promotion ADD COLUMN abandon_round INTEGER NOT NULL DEFAULT 0",
     ],
+  },
+  {
+    version: 11,
+    name: "feed settings: search and push prefixes",
+    statements: FEEDS_MIGRATION_STATEMENTS,
   },
 ];
 

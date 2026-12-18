@@ -635,16 +635,22 @@ export function readUnshipped(
 
 /**
  * Drops the records every reader of the log is done with: those R2 has
- * (`shipped_lsn`) and, while the export is on, the export stream has too
- * (`exported_lsn`, export.ts). Synchronous.
+ * (`shipped_lsn`) and, while each is on, the export stream has too
+ * (`exported_lsn`, export.ts), the changes queue (`pushed_lsn`, push.ts)
+ * and the search index (`indexed_lsn`, search-index.ts). A reader that is
+ * off holds nothing back. Synchronous.
  */
 export function truncateLog(sql: SqlStorage): void {
   sql.exec(
     `DELETE FROM changelog WHERE lsn <= (
-       SELECT CASE WHEN e.active = 1
-                   THEN MIN(b.shipped_lsn, e.exported_lsn)
-                   ELSE b.shipped_lsn END
-       FROM backup_state AS b, export_state AS e)`,
+       SELECT MIN(
+                CASE WHEN e.active = 1
+                     THEN MIN(b.shipped_lsn, e.exported_lsn)
+                     ELSE b.shipped_lsn END,
+                CASE WHEN p.active = 1 THEN p.pushed_lsn ELSE b.shipped_lsn END,
+                CASE WHEN s.active = 1 THEN s.indexed_lsn ELSE b.shipped_lsn END)
+       FROM backup_state AS b, export_state AS e, push_state AS p,
+            search_state AS s)`,
   );
 }
 

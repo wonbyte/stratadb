@@ -112,6 +112,26 @@ export default defineConfig({
       // EXPORT_LEAVES_JURISDICTION repeats it (the stream is not bound to
       // the jurisdiction):
       // EXPORT_LEAVES_JURISDICTION: bindings.text("eu"),
+      // Search (optional): POST /search finds keys by the words in their
+      // values with a full-text index in each shard's own SQLite, which
+      // needs no binding and nothing created; an operator turns it on per
+      // prefix (PUT /admin/search/<prefix>). Semantic and hybrid search also
+      // need Workers AI (the embeddings) and a Vectorize index of 768
+      // dimensions, cosine, with a string metadata index on `key`
+      // (docs/deploying.md, "Enable search"). Both cost money: create the
+      // index first, then uncomment these and put in its name:
+      // AI: bindings.ai(),
+      // SEARCH_VECTORS: bindings.vectorize({ name: "<INDEX_NAME>" }),
+      // Change push (optional): committed key-value changes under the
+      // prefixes an operator enables (PUT /admin/push/<prefix>) are sent to
+      // a Cloudflare Queue of your own (src/backup/push.ts; docs/deploying.md,
+      // "Enable change push"). Create the queue first and name it here: a
+      // queue binding without a name would be created on deploy.
+      // CHANGES_QUEUE: bindings.queue({ name: "<QUEUE_NAME>" }),
+      // With a JURISDICTION set, the vectors and the push are refused
+      // unless FEEDS_LEAVE_JURISDICTION repeats it (neither Vectorize nor
+      // Queues is bound to the jurisdiction):
+      // FEEDS_LEAVE_JURISDICTION: bindings.text("eu"),
       // SHARD_MAP: the shard map is published here as a routing hint.
       // CONFIG: runtime settings an operator can change without a deploy.
       // No KV `id`: each namespace is created on the first deploy

@@ -2,6 +2,8 @@
  * The Shard's promotion RPCs: one class of its chain (see shard.ts).
  */
 
+import { recordPushMarker, startPromotedPush } from "../backup/push";
+import { rebuildSearchIndex } from "../backup/search-index";
 import { currentLsn, readBackupState } from "../backup/changelog";
 import { capture, type Result } from "../core/errors";
 import {
@@ -10,7 +12,7 @@ import {
   type ExportSink,
 } from "../backup/export";
 import { markRestoredHolds } from "../ledger/holds";
-import { blobIdInUse, trashOrphans } from "../kv/kv";
+import { blobIdInUse, readSlotMeta, trashOrphans } from "../kv/kv";
 import { markRestoredKvParts, requireNoParts } from "../kv/txn";
 import { blobObjectId } from "../kv/large-values";
 import { errorFields, log } from "../core/log";
@@ -212,6 +214,23 @@ export abstract class ShardPromotion extends ShardBackup {
       this.write(() => {
         const first =
           promotionId !== undefined && !hasEnded(this.sql, promotionId);
+        if (promotionId !== undefined && superseded !== undefined) {
+          // The change push's marker, one per slot (push.ts): the slot's
+          // last commit sequence here bounds the versions the promotion
+          // discarded, which the copy's own versions are all above (I20).
+          recordPushMarker(
+            this.sql,
+            {
+              type: "superseded",
+              promotion: promotionId,
+              copy: superseded.copy,
+              restoredLsn: superseded.restoredLsn,
+              slot,
+              maxSeq: readSlotMeta(this.sql, slot).seq,
+            },
+            Date.now(),
+          );
+        }
         purgeFencedSlot(this.sql, slot);
         if (promotionId !== undefined) {
           if (superseded !== undefined && (first || !superseded.everySlot)) {
@@ -388,6 +407,10 @@ export abstract class ShardPromotion extends ShardBackup {
             currentLsn(this.sql),
           );
           startPromotedExport(this.sql, settled - 1, before + 1, exporting);
+          // The push starts after the promotion (the log before it is
+          // gone), and the search index is derived again from the data.
+          startPromotedPush(this.sql);
+          rebuildSearchIndex(this.sql);
           if (restoredFrom !== null && restoredLsn !== null) {
             recordMarker(
               this.sql,

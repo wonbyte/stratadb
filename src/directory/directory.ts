@@ -78,7 +78,8 @@
  * The code is one class chain, one file per area, so that the object keeps
  * one RPC surface: DirectoryStore (store.ts: tables, the map, KV publish,
  * shard calls) -> DirectoryMoves (moves.ts: rebalancing, the move state
- * machine) -> DirectoryPromotions (promotions.ts) -> Directory (this file:
+ * machine) -> DirectoryPromotions (promotions.ts) -> DirectoryFeeds
+ * (feeds.ts: the feed settings) -> Directory (this file:
  * the alarm and the orphan sweep).
  */
 
@@ -99,7 +100,7 @@ import { holdIfStranded } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import { ownerOfSlot, slotsByShard } from "../cluster/shard-map";
 import { ABORT_TARGET_MAX_FAILURES } from "./moves";
-import { DirectoryPromotions } from "./promotions";
+import { DirectoryFeeds, FEED_SYNC_RETRY_MS } from "./feeds";
 import { ALARM_RETRY_DELAY_MS } from "./store";
 
 /** What one call to {@link Directory.stepMoves} did. */
@@ -116,7 +117,7 @@ const MAX_ALARM_RETRY_DELAY_MS = 60_000;
  * RPC surface while splitting it by area: this one runs the alarm, which
  * steps moves and promotions, and the orphan sweep.
  */
-export class Directory extends DirectoryPromotions {
+export class Directory extends DirectoryFeeds {
   /**
    * Whether this instance is running the orphan sweep. In memory only:
    * after an eviction no run is under way.
@@ -140,6 +141,11 @@ export class Directory extends DirectoryPromotions {
           // Re-read inside: a run that held the lock may have moved it on.
           const promotion = this.readPromotion();
           if (promotion !== null) {
+            // The copies have the feed settings before they serve
+            // (feeds.ts); no call until a feed is set.
+            await this.requireFeedsAt(
+              promotion.copies.map((part) => part.shard),
+            );
             await this.advancePromotion(promotion);
           }
         });
@@ -149,6 +155,10 @@ export class Directory extends DirectoryPromotions {
       const move = this.selectNextMove(moves, Date.now());
       if (move !== undefined) {
         try {
+          // The target has the feed settings before it imports, so that
+          // it indexes and pushes the slot from its first change there
+          // (feeds.ts); no call until a feed is set.
+          await this.requireFeedsAt([move.to]);
           await this.advance(move);
           this.moveBackoffs.delete(move.slot);
         } catch (error) {
@@ -202,10 +212,29 @@ export class Directory extends DirectoryPromotions {
     ) {
       return;
     }
-    // A failed move step backs off that move alone (moveBackoffs) and the
-    // run goes on with the moves that are ready, so one unreachable shard
-    // cannot hold up moves that do not touch it. Once only backed-off
-    // moves are left, the alarm is set for the first of them.
+    const stepsAt = await this.runSteps();
+    // Then shards that missed the feed settings (feeds.ts): after the
+    // steps, one bounded try each, so that one unreachable shard holds up
+    // no move or promotion. Never throws; calls nobody until a feed is set.
+    const sync = await this.syncFeeds(true);
+    const at = [
+      stepsAt,
+      sync.pending > 0 ? Date.now() + FEED_SYNC_RETRY_MS : null,
+    ].filter((time): time is number => time !== null);
+    if (at.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...at));
+    }
+  }
+
+  /**
+   * The alarm's move and promotion steps. A failed move step backs off
+   * that move alone (moveBackoffs) and the run goes on with the moves that
+   * are ready, so one unreachable shard cannot hold up moves that do not
+   * touch it. Once only backed-off moves are left, the next alarm is for
+   * the first of them. Returns when the alarm should run again (null:
+   * nothing left to do).
+   */
+  private async runSteps(): Promise<number | null> {
     let alarmAt = Date.now();
     for (let step = 0; step < MAX_STEPS_PER_ALARM; step++) {
       const now = Date.now();
@@ -222,7 +251,7 @@ export class Directory extends DirectoryPromotions {
         // semguard: -typescript/no-await-in-loop -- slot-move steps run in order: each reads the state the previous one stored
         if ((await this.stepMoves()) === "idle") {
           this.alarmFailures = 0;
-          return;
+          return null;
         }
         this.alarmFailures = 0;
       } catch (error) {
@@ -242,7 +271,7 @@ export class Directory extends DirectoryPromotions {
         break;
       }
     }
-    await this.ctx.storage.setAlarm(alarmAt);
+    return alarmAt;
   }
 
   /**

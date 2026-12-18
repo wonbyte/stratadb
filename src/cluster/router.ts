@@ -18,7 +18,7 @@
 
 import { DomainError, type Result } from "../core/errors";
 import { errorFields, log } from "../core/log";
-import { slotOf } from "../slots/partition";
+import { SLOT_COUNT, slotOf } from "../slots/partition";
 import { directoryStub, shardStub, type ShardStub } from "./residency";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
 import {
@@ -406,4 +406,77 @@ export async function callOwner<T>(
     throw new Error("a single key cannot span shards");
   }
   return value;
+}
+
+/** What a shard's answer to {@link callEveryShard} must say. */
+export interface ServedSlots {
+  /** The slots the shard serves reads for, when it answered. */
+  readonly servedSlots: readonly number[];
+}
+
+/**
+ * Calls an IDEMPOTENT read on every shard that owns one of `slots` (every
+ * slot when null), in parallel, and unwraps their Results: for a read
+ * that spans shards, such as a search. Each answer names the slots its
+ * shard serves; a slot no answer served (the map was stale: a slot moved
+ * meanwhile) has its owner asked after reading the Directory's map, once.
+ *
+ * @throws DomainError for a shard's domain failure; `unavailable` when a
+ *   slot was still not served (a move in progress).
+ */
+/** One shard's answer to a call of {@link callEveryShard}, retried. */
+function askShard<T>(
+  env: Cloudflare.Env,
+  owner: string,
+  call: (shard: ShardStub) => Promise<Result<T>>,
+): Promise<Result<T>> {
+  return withRetry(() => call(shardStub(env, owner)));
+}
+
+export async function callEveryShard<T extends ServedSlots>(
+  env: Cloudflare.Env,
+  slots: readonly number[] | null,
+  call: (shard: ShardStub) => Promise<Result<T>>,
+): Promise<T[]> {
+  const source = mapSourceFor(env);
+  const wanted = new Set(
+    slots ?? Array.from({ length: SLOT_COUNT }, (_, slot) => slot),
+  );
+  const asked = new Set<string>();
+  const answers: T[] = [];
+  const ask = async (map: ShardMap): Promise<void> => {
+    const served = new Set(answers.flatMap((answer) => answer.servedSlots));
+    const owners = new Set(
+      [...wanted]
+        .filter((slot) => !served.has(slot))
+        .map((slot) => ownerOfSlot(map, slot))
+        .filter((owner) => !asked.has(owner)),
+    );
+    const results = await Promise.all(
+      [...owners].map(async (owner) => {
+        asked.add(owner);
+        const result = await askShard(env, owner, call);
+        if (!result.ok) {
+          throw new DomainError(result.error.code, result.error.reason);
+        }
+        return result.value;
+      }),
+    );
+    answers.push(...results);
+  };
+  await ask(await hintedMap(source, () => sharedAuthoritativeRead(source)));
+  const missing = (): boolean => {
+    const served = new Set(answers.flatMap((answer) => answer.servedSlots));
+    return [...wanted].some((slot) => !served.has(slot));
+  };
+  if (missing()) {
+    await ask(remember(await sharedAuthoritativeRead(source)));
+    if (missing()) {
+      throw new DomainError(
+        "unavailable",
+        "the data is being moved between shards; retry shortly",
+      );
+    }
+  }
+  return answers;
 }

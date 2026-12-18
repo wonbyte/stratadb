@@ -426,6 +426,121 @@ already has), so that a broken stream cannot fill its storage.
 and `exportPendingRecords` for a shard; the runbook's "Backup and restore"
 says what to do when the export falls behind.
 
+### Enable search
+
+`POST /search` ([Search](api.md#search)) finds keys by the words in their
+values, and, with two optional bindings, by meaning. Nothing is indexed
+until you index a prefix, and a deployment that indexes nothing does no
+extra work and creates nothing.
+
+1. Text search needs nothing created. Index a prefix with the admin
+   token, choosing what to index (the whole value, or JSON fields):
+
+   ```sh
+   curl -X PUT "$STRATADB/admin/search/tickets/" \
+     -H "authorization: Bearer $ADMIN_TOKEN" \
+     -d '{ "text": ["title", "body"] }'
+   ```
+
+   Each shard keeps its index in its own SQLite database (an FTS5 table)
+   and builds it from its alarm: first from the keys already there, then
+   from each change, about a second behind. It costs what that storage
+   and those rows cost in Durable Objects
+   ([Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)):
+   the index (the text itself is not stored a second time), and a few
+   row writes per indexed change. `GET /admin/search` shows each shard's
+   progress.
+
+2. Semantic and hybrid search need Workers AI (the embeddings, with
+   `@cf/baai/bge-base-en-v1.5`) and a Vectorize index. Create the index
+   with that model's dimensions and a metadata index on `key`, which the
+   search filters on to stay within a token's scope:
+
+   ```sh
+   npx wrangler vectorize create stratadb-search --dimensions 768 --metric cosine
+   npx wrangler vectorize create-metadata-index stratadb-search --property-name key --type string
+   ```
+
+   Then uncomment the two bindings in `cloudflare.config.ts`, with the
+   index's name, and deploy:
+
+   ```ts
+   AI: bindings.ai(),
+   SEARCH_VECTORS: bindings.vectorize({ name: "stratadb-search" }),
+   ```
+
+   and index a prefix with `"embed"` (`{ "text": true, "embed": ["summary"] }`).
+   Each shard embeds the indexed text of each changed key (the first
+   2,000 characters) and stores one vector per key; it does not embed a
+   value whose text did not change. A slot move or a promotion embeds
+   the slot's keys again on the shard that takes it (each shard keeps its
+   own vectors, and the one that gave the slot up deletes its own). Costs: Workers AI is billed per
+   neuron, and Vectorize per vector dimension stored and queried. Check
+   [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+   and [Vectorize pricing](https://developers.cloudflare.com/vectorize/platform/pricing/)
+   for the current figures; each search with `semantic` or `hybrid`
+   embeds the query once and queries the index once per prefix searched.
+
+3. With a [data-residency jurisdiction](#data-residency) set, the vectors
+   are refused unless `env.FEEDS_LEAVE_JURISDICTION`
+   (`bindings.text("eu")`) repeats it: Workers AI and Vectorize are not
+   bound to the jurisdiction, and the vectors are made from your values.
+   Text search stays in the shards and is never refused.
+
+Remove a prefix with `DELETE /admin/search/<prefix>`: its entries are
+deleted from the shards (and its vectors, when the bindings are there).
+
+### Enable change push
+
+stratadb can send every committed key-value change under prefixes you
+choose to a [Cloudflare Queue](https://developers.cloudflare.com/queues/)
+of your own, for agents and services that react to changes
+([Change push](api.md#change-push)). It is off unless you add the binding
+and a prefix: without both nothing is sent and nothing is kept for it.
+
+1. Create the queue, and a consumer for it (Workers can consume it;
+   [examples/queue-consumer](../examples/queue-consumer/README.md) keeps
+   an exactly-once copy in D1):
+
+   ```sh
+   npx wrangler queues create stratadb-changes
+   ```
+
+2. Uncomment the binding in `cloudflare.config.ts` with the queue's name
+   and deploy. Name the queue: a queue binding without a name is created
+   on deploy.
+
+   ```ts
+   CHANGES_QUEUE: bindings.queue({ name: "stratadb-changes" }),
+   ```
+
+3. Push a prefix, with values or without (`{ "values": false }` sends
+   keys and versions only):
+
+   ```sh
+   curl -X PUT "$STRATADB/admin/push/orders/" \
+     -H "authorization: Bearer $ADMIN_TOKEN" -d '{}'
+   ```
+
+   Each shard pushes the changes committed from then on, from its alarm,
+   about a second after they commit. `GET /admin/push` shows each shard's
+   cursor and backlog. While the queue refuses sends, a shard keeps the
+   changes, up to 200,000 records or 256 MiB, and then skips ahead with a
+   `gap` message: watch the metric data points with index `push` and
+   outcome `failed` (runbook, "Metrics") and the log line
+   `push to the changes queue failed`.
+
+4. Costs: Queues bills per operation (each message written, read and
+   deleted; a message is one per change), and the shards keep their
+   change log a little longer while the push catches up. Check
+   [Queues pricing](https://developers.cloudflare.com/queues/platform/pricing/)
+   for the current figures. With a [jurisdiction](#data-residency) set,
+   the push is refused unless `env.FEEDS_LEAVE_JURISDICTION` repeats it:
+   queues are not bound to a jurisdiction.
+
+Remove a prefix with `DELETE /admin/push/<prefix>`; remove the binding
+and deploy to turn the push off everywhere.
+
 ### Data residency
 
 A deployment can keep its Durable Objects, and so every key, value,
