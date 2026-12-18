@@ -145,6 +145,7 @@ export const FEATURES = [
   "search",
   "whoami",
   "placements",
+  "shardSuspensions",
 ] as const;
 export type Feature = (typeof FEATURES)[number];
 
@@ -471,6 +472,35 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     if (answer !== null) {
       steps.equal("suspend answers suspended", answer["suspended"], true);
       suspended = "rb-paused";
+    }
+    if (answer !== null && steps.hasFeature("shardSuspensions")) {
+      // Handed to every shard: each refuses the client's writes itself,
+      // and a release without the hand-over still refuses at the gate.
+      const shards = answer["shards"] as { pending?: unknown } | null;
+      steps.equal("suspend reaches every shard", shards?.pending, 0);
+    }
+  }
+  // Suspended and resumed: the shards hold a lifted record, which must
+  // let its writes through in either release (exercise writes by it).
+  const resumed = steps.hasFeature("killSwitch")
+    ? await client("rb-resumed", null, "clients")
+    : null;
+  if (resumed !== null) {
+    for (const action of ["suspend", "resume"]) {
+      const answer = await steps.json(
+        action,
+        [200],
+        () =>
+          send("POST", `/admin/clients/rb-resumed/${action}`, {
+            body: { reason: "rollback check" },
+          }),
+        "killSwitch",
+      );
+      steps.equal(
+        `${action} answers`,
+        answer?.["suspended"],
+        action === "suspend",
+      );
     }
   }
   let minted: string | null = null;
@@ -804,6 +834,33 @@ export async function verify(
         "a suspended client's write is refused as suspended",
         refused["error"],
         "client_suspended",
+      );
+    }
+    if (steps.hasFeature("shardSuspensions")) {
+      // Whichever release suspended it (one before the shards' check
+      // hands nothing over), the client's request just now named it to
+      // its object, whose alarm hands the suspension to the shards.
+      await runEveryAlarm();
+      const scopeIn = async (stub: DurableObjectStub): Promise<unknown> =>
+        runInDurableObject(
+          stub,
+          (_instance, state) =>
+            state.storage.sql
+              .exec(
+                "SELECT scope FROM client_suspensions WHERE client = ?",
+                manifest.suspended,
+              )
+              .toArray()[0]?.["scope"] ?? null,
+        );
+      steps.equal(
+        "a suspended client's suspension is on the Directory",
+        await scopeIn(directoryObject()),
+        "all",
+      );
+      steps.equal(
+        "a suspended client's suspension is on the shards",
+        await scopeIn(env.SHARD.get(env.SHARD.idFromName("shard-0"))),
+        "all",
       );
     }
   }

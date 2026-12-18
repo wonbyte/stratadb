@@ -82,6 +82,14 @@ import { coordinatorStub } from "../cluster/residency";
 import { MAX_BATCH_KEYS } from "../core/validation";
 import { requireOwned, requireOwnedSlot } from "../slots/ownership";
 import { IN_DOUBT_RETRY_DELAY_MS, ShardBase } from "./base";
+import {
+  applyRows,
+  inDoubtOf,
+  noteHeld,
+  type AppliedSuspensions,
+  type ClientSuspensionRow,
+  type SuspensionSpan,
+} from "./suspensions";
 
 /**
  * The longest a change-feed read waits for a commit, in milliseconds
@@ -185,6 +193,33 @@ export type WriteCondition =
  * the last.
  */
 export abstract class ShardData extends ShardBase {
+  // Client suspensions (suspensions.ts)
+
+  /**
+   * Keeps the clients' suspensions the Directory hands over, each row only
+   * if newer than the one held, and from then on refuses the suspended
+   * ones' writes (writeAs). Idempotent. With `countFor`, also says how
+   * many of that client's prepared parts and legs wait for a decision.
+   */
+  applyClientSuspensions(
+    rows: readonly ClientSuspensionRow[],
+    countFor: string | null = null,
+    span: SuspensionSpan | null = null,
+  ): Result<AppliedSuspensions> {
+    return capture(() => {
+      const { applied, held } = this.ctx.storage.transactionSync(() => ({
+        applied: applyRows(this.sql, rows),
+        held: noteHeld(this.sql, span),
+      }));
+      this.forgetWriters();
+      return {
+        applied,
+        inDoubt: countFor === null ? 0 : inDoubtOf(this.sql, countFor),
+        held,
+      };
+    });
+  }
+
   // Key-value
 
   /**
@@ -256,16 +291,20 @@ export abstract class ShardData extends ShardBase {
     const fingerprints = await putFingerprints(key, value, condition, extras);
     return capture(() =>
       // The read of the current version and the write are in one
-      // synchronous transaction, so no other request can slip in between.
-      this.write(() =>
-        this.applyPut(
-          key,
-          value,
-          condition,
-          idempotencyKey,
-          extras,
-          fingerprints,
-        ),
+      // synchronous transaction, so no other request can slip in between;
+      // and so is the check of the writer's suspension (writeAs).
+      this.writeAs(
+        extras.by,
+        () =>
+          this.applyPut(
+            key,
+            value,
+            condition,
+            idempotencyKey,
+            extras,
+            fingerprints,
+          ),
+        (put) => put.replayed,
       ),
     );
   }
@@ -373,8 +412,11 @@ export abstract class ShardData extends ShardBase {
   ): Promise<Result<DeleteResult>> {
     const fingerprint = await writeFingerprint(key, null, condition, null);
     return capture(() =>
-      this.write(() =>
-        this.applyDelete(key, condition, idempotencyKey, extras, fingerprint),
+      this.writeAs(
+        extras.by,
+        () =>
+          this.applyDelete(key, condition, idempotencyKey, extras, fingerprint),
+        (deleted) => deleted.replayed,
       ),
     );
   }
@@ -531,7 +573,11 @@ export abstract class ShardData extends ShardBase {
     fence?: Fence,
   ): Result<KvCommitOutcome> {
     const result = capture(() =>
-      this.write(() => this.applyCommit(commit, fence)),
+      this.writeAs(
+        commit.by,
+        () => this.applyCommit(commit, fence),
+        (outcome) => outcome.replayed,
+      ),
     );
     log("info", "kv commit", {
       requestId,
@@ -590,7 +636,11 @@ export abstract class ShardData extends ShardBase {
     by: string | null = null,
   ): Result<CreateAccountOutcome> {
     return capture(() =>
-      this.write(() => createAccount(this.sql, accountId, kind, by)),
+      this.writeAs(
+        by,
+        () => createAccount(this.sql, accountId, kind, by),
+        (outcome) => !outcome.created,
+      ),
     );
   }
 
@@ -643,7 +693,11 @@ export abstract class ShardData extends ShardBase {
     by: string | null = null,
   ): Result<TransferOutcome> {
     const result = capture(() =>
-      this.write(() => applyTransfer(this.sql, request, by)),
+      this.writeAs(
+        by,
+        () => applyTransfer(this.sql, request, by),
+        (outcome) => outcome.replayed,
+      ),
     );
     const outcome: "replayed" | "committed" | ErrorCode =
       describeTransferResult(result);
@@ -692,9 +746,15 @@ export abstract class ShardData extends ShardBase {
     leg: TransferLeg,
     requestId: string,
   ): Promise<Result<PrepareOutcome>> {
+    // A suspended client's leg is refused unless it is in the ledger
+    // already ("applied"): the coordinator then aborts the transfer, or
+    // learns that it was applied (writeAs). Its commit is never refused:
+    // that is a decision taken (I45).
     const result = capture(() =>
-      this.write(() =>
-        prepareLeg(this.sql, leg, Date.now() + IN_DOUBT_TIMEOUT_MS),
+      this.writeAs(
+        leg.by,
+        () => prepareLeg(this.sql, leg, Date.now() + IN_DOUBT_TIMEOUT_MS),
+        (outcome) => outcome === "applied",
       ),
     );
     this.logLeg("prepare", leg, requestId, result);
@@ -766,14 +826,19 @@ export abstract class ShardData extends ShardBase {
     part: KvPart,
     requestId: string,
   ): Promise<Result<KvPrepareOutcome>> {
+    // As for a transfer's leg: refused while its client is suspended,
+    // unless it committed already; its commit never is (I45).
     const result = capture(() =>
-      this.write(() =>
-        prepareKvPart(
-          this.sql,
-          part,
-          Date.now() + IN_DOUBT_TIMEOUT_MS,
-          Date.now(),
-        ),
+      this.writeAs(
+        part.by,
+        () =>
+          prepareKvPart(
+            this.sql,
+            part,
+            Date.now() + IN_DOUBT_TIMEOUT_MS,
+            Date.now(),
+          ),
+        (outcome) => outcome === "applied",
       ),
     );
     this.logPart("prepare", part, requestId, result);

@@ -115,7 +115,6 @@ import {
   clearSuspension,
   clientActivity,
   factsOf,
-  recordApplied,
   resumeClient,
   suspendClient,
   suspensionOfProposer,
@@ -441,7 +440,7 @@ async function deleteClientRoute(
   const grants: number = await revokeGrants(ctx.env, name, null);
   // And its suspension: a client created again under the name starts
   // free (its activity log is kept, as the operator's record).
-  const wasSuspended: boolean = await clearSuspension(ctx.env, name);
+  const wasSuspended: boolean = (await clearSuspension(ctx.env, name)).was;
   const client: string = name;
   log("info", "api client revoked", {
     requestId: ctx.requestId,
@@ -499,13 +498,19 @@ async function resumeRoute(
   name: string,
 ): Promise<Response> {
   const client: string = validateName(name);
-  const wasSuspended: boolean = await resumeClient(ctx.env, client);
+  const lifted = await resumeClient(ctx.env, client);
+  const wasSuspended: boolean = lifted.was;
   log("info", "api client resumed", {
     requestId: ctx.requestId,
     client,
     wasSuspended,
   });
-  return jsonResponse(200, { client, suspended: false, wasSuspended });
+  return jsonResponse(200, {
+    client,
+    suspended: false,
+    wasSuspended,
+    shards: lifted.shards,
+  });
 }
 
 /** GET /admin/clients/<name>/activity: its log, and its suspension. */
@@ -683,7 +688,9 @@ async function decideChangesetRoute(
       throw new DomainError("not_found", "no such change set");
     }
     // A suspended agent's staged writes are not applied by accident: the
-    // operator resumes it first, or rejects the change set (I45).
+    // operator resumes it first, or rejects the change set (I45). This
+    // answers early; the apply itself is admitted by the proposer's gate,
+    // so a suspension after this check is not missed (changesets.ts).
     if ((await suspensionOfProposer(ctx.env, review.client)) !== null) {
       throw new DomainError(
         "client_suspended",
@@ -707,21 +714,20 @@ async function decideChangesetRoute(
         .slice(0, MAX_VIOLATIONS),
     );
   }
+  // The writes are the proposer's (`by`): its activity log records the
+  // apply, as an operator's applying of its change set, through the
+  // ticket the coordinator takes at its gate.
   const result = unwrap(
-    await coordinator.decideChangeset(id, decision, ctx.requestId, note),
+    await coordinator.decideChangeset(
+      id,
+      decision,
+      ctx.requestId,
+      note,
+      proposer === null ? null : factsOf(ctx, keys),
+    ),
   );
   const decided: boolean = result.decided;
   const outcome: string = result.changeset.state;
-  if (proposer !== null && decided && outcome === "applied") {
-    // The writes are the proposer's (`by`): its activity log says so, as
-    // an operator's (`auth: "admin"`) applying of its change set.
-    ctx.waitUntil(
-      recordApplied(ctx.env, proposer, factsOf(ctx, keys), {
-        status: 200,
-        error: null,
-      }),
-    );
-  }
   log("info", "change set decided", {
     requestId: ctx.requestId,
     changesetRef: logRef(id),

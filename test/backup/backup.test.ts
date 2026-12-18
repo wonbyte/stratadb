@@ -226,6 +226,11 @@ describe("change capture", () => {
           // The operator's feed settings, as the Directory handed them
           // (feeds.ts): the Directory keeps the authoritative copy.
           "feed_config",
+          // The kill switch's suspensions, as the Directory handed them
+          // (shard/suspensions.ts): the Budget objects keep the
+          // authoritative copy, and a restore leaves them in place.
+          "client_suspensions",
+          "suspension_held",
           // The search index and its cursor (search-index.ts): derived
           // from the data, and rebuilt from it after a restore.
           "search_state",

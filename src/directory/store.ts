@@ -4,6 +4,7 @@
  */
 
 import { FEEDS_MIGRATION_STATEMENTS } from "./feeds-store";
+import { SUSPENSIONS_MIGRATION_STATEMENTS } from "./suspensions-store";
 import { DurableObject } from "cloudflare:workers";
 import { unwrap, type Result } from "../core/errors";
 import { errorFields, log } from "../core/log";
@@ -344,6 +345,11 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
          abort_failures INTEGER NOT NULL DEFAULT 0
        )`,
     ],
+  },
+  {
+    version: 13,
+    name: "client suspensions handed to shards",
+    statements: SUSPENSIONS_MIGRATION_STATEMENTS,
   },
 ];
 

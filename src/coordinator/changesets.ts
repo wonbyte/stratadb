@@ -40,15 +40,64 @@
  * CHANGESET_RETENTION_MS after it.
  */
 
-import { capture, DomainError, type Result } from "../core/errors";
+import {
+  capture,
+  DomainError,
+  type Failure,
+  type Result,
+} from "../core/errors";
 import { errorFields, log, logRef } from "../core/log";
 import type { Migration } from "../core/migrations";
-import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "../core/retry";
+import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
 import { callEachSlotPart, callOwner } from "../cluster/router";
+import { budgetStub } from "../cluster/residency";
 import type { FieldDiff } from "../core/json-diff";
 import { MAX_TXN_WRITES, type KvRead, type KvWrite } from "../kv/kv";
 import { slotOf } from "../slots/partition";
-import type { KvTxnOutcome, KvTxnPart, KvTxnRequest } from "./kv-commits";
+import type {
+  KvTxnOutcome,
+  KvTxnPart,
+  KvTxnRequest,
+  KvTxnState,
+} from "./kv-commits";
+
+/**
+ * What a proposer's activity entry records of an apply: the fields of
+ * src/budget/gate.ts `ActivityFacts` (named here, since this folder comes
+ * before the Budget's).
+ */
+export interface GateFacts {
+  readonly route: string;
+  readonly method: string;
+  readonly requestId: string;
+  readonly clientRequestId: string | null;
+  readonly idempotencyKeyRef: string | null;
+  readonly auth: string;
+  readonly tokenId: string | null;
+  readonly grantId: string | null;
+  readonly keys: number | null;
+}
+
+/**
+ * The clients with no gate: "default" (API_TOKEN) and "admin" (as
+ * src/worker/clients.ts names them; this folder comes before it).
+ */
+const UNGATED_CLIENTS: ReadonlySet<string> = new Set(["default", "admin"]);
+
+/** The entry of an apply the recovery alarm runs, an operator's approval's. */
+function recoveryFacts(requestId: string, keys: number): GateFacts {
+  return {
+    route: "/admin",
+    method: "POST",
+    requestId,
+    clientRequestId: null,
+    idempotencyKeyRef: null,
+    auth: "admin-token",
+    tokenId: null,
+    grantId: null,
+    keys,
+  };
+}
 
 /** Most writes one change set stages: one commit's. */
 export const MAX_CHANGESET_WRITES = MAX_TXN_WRITES;
@@ -257,6 +306,9 @@ const DEFINITE_FAILURES: ReadonlySet<string> = new Set([
   "keys_not_colocated",
   "payload_too_large",
   "lease_lost",
+  // The proposer is suspended (a shard refused its commit, or its gate
+  // refused the apply, I45): nothing was applied, nothing is held.
+  "client_suspended",
 ]);
 
 function isTerminal(state: ChangesetState): boolean {
@@ -289,9 +341,19 @@ export class ChangesetEngine {
       request: KvTxnRequest,
       requestId: string,
     ) => Promise<Result<KvTxnOutcome>>,
+    private readonly settleKv: (
+      txnId: string,
+      failure: Failure,
+    ) => Promise<KvTxnState | null>,
   ) {
     this.sql = storage.sql;
   }
+
+  /**
+   * The change sets whose commit runs in this object now. In memory: an
+   * eviction ends the runs with it.
+   */
+  private readonly applying = new Set<string>();
 
   /**
    * Stages a change set, or answers the one its Idempotency-Key staged.
@@ -447,15 +509,43 @@ export class ChangesetEngine {
   }
 
   /**
-   * Runs an approved change set's commit, once more. Applied or a
-   * definite refusal ends it; an unknown outcome leaves it approved, due
-   * again after a backoff (the alarm repeats it). Never throws.
+   * Runs an approved change set's commit, once more, through its
+   * proposer's gate (I45): a ticket of the proposer's Budget object is
+   * taken before the commit and given back with its outcome (the entry of
+   * the proposer's activity log), so the suspension check and the commit
+   * are one admission, which `suspend` waits for, and a suspension that
+   * comes after an operator's check is not missed. A proposer suspended
+   * by then gets nothing applied that was not decided already
+   * (`settleSuspended`). Applied or a definite refusal ends it; an
+   * unknown outcome (the gate or a shard not reached) leaves it approved,
+   * due again after a backoff (the alarm repeats it): it fails closed.
+   * One run at a time per change set in this object. Never throws.
+   * `facts`: the operator's request, for the log entry; the alarm's run
+   * has its own.
    */
-  async apply(id: string, requestId: string): Promise<void> {
+  async apply(
+    id: string,
+    requestId: string,
+    facts: GateFacts | null = null,
+  ): Promise<void> {
     const row = this.row(id);
-    if (row === null || row.state !== "approved") {
+    if (row === null || row.state !== "approved" || this.applying.has(id)) {
       return;
     }
+    this.applying.add(id);
+    try {
+      await this.applyOnce(row, requestId, facts);
+    } finally {
+      this.applying.delete(id);
+    }
+  }
+
+  private async applyOnce(
+    row: ChangesetRow,
+    requestId: string,
+    facts: GateFacts | null,
+  ): Promise<void> {
+    const id = row.id;
     const writes = this.writes(id);
     const reads: KvRead[] = writes.map((write) => ({
       key: write.key,
@@ -473,7 +563,18 @@ export class ChangesetEngine {
           },
     );
     const txnId = changesetCommitKey(id);
+    let ticket: number | null = null;
+    let outcome: { status: number; error: string | null } = {
+      status: 503,
+      error: "unavailable",
+    };
     try {
+      const gate = await this.admit(row, requestId, facts, writes.length);
+      if (gate === "suspended") {
+        await this.settleSuspended(row, txnId, reads, kvWrites, requestId);
+        return;
+      }
+      ticket = gate;
       const versions = await this.commit(
         row,
         txnId,
@@ -482,25 +583,15 @@ export class ChangesetEngine {
         requestId,
       );
       this.finish(id, "applied", { versions });
+      outcome = { status: 200, error: null };
       log("info", "change set applied", {
         requestId,
         changesetRef: logRef(id),
       });
     } catch (error) {
       if (error instanceof DomainError && DEFINITE_FAILURES.has(error.code)) {
-        const changed = await this.changedSince(writes);
-        this.finish(id, "conflicted", {
-          changed,
-          ...(error.code === "transaction_conflict" ||
-          error.code === "precondition_failed"
-            ? {}
-            : { failure: { code: error.code, reason: error.message } }),
-        });
-        log("info", "change set conflicted", {
-          requestId,
-          changesetRef: logRef(id),
-          failure: error.code,
-        });
+        outcome = { status: 409, error: error.code };
+        await this.conflicted(row, writes, error, requestId);
         return;
       }
       const attempts = row.attempts + 1;
@@ -523,7 +614,157 @@ export class ChangesetEngine {
         attempts: attemptCount,
         ...errorFields(error),
       });
+    } finally {
+      if (ticket !== null) {
+        await this.finishTicket(row.client, ticket, outcome);
+      }
     }
+  }
+
+  /** Ends the change set as conflicted by a definite refusal. */
+  private async conflicted(
+    row: ChangesetRow,
+    writes: readonly StagedWrite[],
+    error: DomainError,
+    requestId: string,
+  ): Promise<void> {
+    const changed =
+      error.code === "client_suspended" ? [] : await this.changedSince(writes);
+    this.finish(row.id, "conflicted", {
+      changed,
+      ...(error.code === "transaction_conflict" ||
+      error.code === "precondition_failed"
+        ? {}
+        : { failure: { code: error.code, reason: error.message } }),
+    });
+    log("info", "change set conflicted", {
+      requestId,
+      changesetRef: logRef(row.id),
+      failure: error.code,
+    });
+  }
+
+  /**
+   * Admits the apply at the proposer's gate (src/budget/gate.ts
+   * `gateAdmit`, the exact path's admission): its ticket, "suspended", or
+   * null for "default" and "admin", which have no gate.
+   * @throws when the gate cannot be reached (the outcome is unknown: the
+   *   alarm tries again; nothing is applied meanwhile).
+   */
+  private async admit(
+    row: ChangesetRow,
+    requestId: string,
+    facts: GateFacts | null,
+    keys: number,
+  ): Promise<number | "suspended" | null> {
+    if (UNGATED_CLIENTS.has(row.client)) {
+      return null;
+    }
+    // Sent once, not retried: an admission takes a ticket.
+    const admission = await budgetStub(this.env, row.client).gateAdmit({
+      facts: facts ?? recoveryFacts(requestId, keys),
+      writeLimit: null,
+      client: row.client,
+    });
+    return admission.admitted ? admission.ticket : "suspended";
+  }
+
+  /** Gives the ticket back with the outcome. Never throws. */
+  private async finishTicket(
+    client: string,
+    ticket: number,
+    outcome: { status: number; error: string | null },
+  ): Promise<void> {
+    try {
+      const stub = budgetStub(this.env, client);
+      await withRetry(() => stub.gateFinish(ticket, outcome));
+    } catch (error) {
+      // The ticket lapses into an unknown outcome (src/budget/gate.ts).
+      log("warn", "activity entry not recorded", errorFields(error));
+    }
+  }
+
+  /**
+   * An approved change set whose proposer is suspended: nothing is applied
+   * that was not decided before. Across slots, a commit still preparing is
+   * decided abort and its locks released; one decided commit is finished,
+   * since a part of it may be in already (atomicity, I8), and the change
+   * set is applied. In one slot, a commit already in (a replay, found by a
+   * dry run, which applies nothing) is applied; otherwise nothing is, and
+   * the change set ends conflicted with the failure `client_suspended`
+   * (terminal: resuming the client does not bring it back; the agent
+   * proposes again). An unknown outcome throws, and the alarm tries again.
+   */
+  private async settleSuspended(
+    row: ChangesetRow,
+    txnId: string,
+    reads: readonly KvRead[],
+    writes: readonly KvWrite[],
+    requestId: string,
+  ): Promise<void> {
+    const refusal = new DomainError(
+      "client_suspended",
+      "the client that proposed this change set is suspended, so its writes were not applied; nothing was written",
+    );
+    const slots = new Set(writes.map((write) => slotOf(write.key)));
+    const [first] = writes;
+    if (first === undefined) {
+      throw new DomainError("invalid_request", "a change set writes nothing");
+    }
+    let decided = false;
+    if (slots.size > 1) {
+      const state = await this.settleKv(txnId, {
+        code: refusal.code,
+        reason: refusal.message,
+      });
+      decided = state === "committed";
+    } else {
+      // Whether the one-slot commit is in, by a dry run of it: a replay
+      // or not. Not a durable record: a commit the route sent before this
+      // object was reset, still on its way to a shard the suspension has
+      // not reached, can land after this releases the change set; once
+      // the shard holds the suspension, it refuses it (THREAT-MODEL I64).
+      try {
+        decided = (
+          await callOwner(
+            this.env,
+            [first.key],
+            (shard) =>
+              shard.dryRunCommit({
+                reads,
+                writes,
+                idempotencyKey: txnId,
+                fingerprint: row.fingerprint,
+                by: row.client,
+              }),
+            {
+              together: [
+                ...writes.map((write) => write.key),
+                ...reads.map((read) => read.key),
+              ],
+            },
+          )
+        ).replayed;
+      } catch (error) {
+        if (!(
+          error instanceof DomainError && DEFINITE_FAILURES.has(error.code)
+        )) {
+          throw error;
+        }
+        // A definite refusal of the rehearsal: the commit is not in.
+      }
+    }
+    if (decided) {
+      // Decided before the suspension: its replay gives the versions.
+      const versions = await this.commit(row, txnId, reads, writes, requestId);
+      this.finish(row.id, "applied", { versions });
+      log("info", "change set applied", {
+        requestId,
+        changesetRef: logRef(row.id),
+      });
+      return;
+    }
+    await this.conflicted(row, [], refusal, requestId);
   }
 
   /** The commit: one slot on its shard, several by this object's engine. */

@@ -66,6 +66,7 @@ import {
   SLOT_PREFIXES_MIGRATION_STATEMENTS,
   SLOTS_MIGRATION_STATEMENTS,
 } from "../slots/ownership";
+import { SHARD_SUSPENSIONS_MIGRATION_STATEMENTS } from "./suspensions";
 
 /**
  * The shard's schema history. Append only; never edit a shipped entry.
@@ -318,5 +319,14 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // reaches this shard; code from before it never reads it. Its guard
     // triggers (placement-carve.ts) are made by the first carve.
     statements: SLOT_PREFIXES_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 34,
+    name: "client suspensions",
+    // Expand only: two new tables (suspensions.ts), the clients'
+    // suspensions and which of the Directory's rows this shard holds,
+    // empty until the Directory hands it a suspension; code from before
+    // them never reads them.
+    statements: SHARD_SUSPENSIONS_MIGRATION_STATEMENTS,
   },
 ];

@@ -10,6 +10,47 @@ changes.
 
 ### Unreleased
 
+- The kill switch stops a client's writes at once, on every path:
+  `POST /admin/clients/<name>/suspend` hands the suspension to every
+  shard (placement shards included) before it answers, and each shard
+  refuses the client's writes inside the write's own transaction, from
+  memory, so a write pays no extra call or statement. The answer's new
+  `shards` (`shards`, `reached`, `pending`, `inDoubt`) says how far it
+  got; `drained: true` now means no write of the client lands after the
+  answer for any client once every shard was reached and none held a
+  part of the client's two-phase writes in doubt (before, only exact
+  clients answered `drained: true`). `resume` hands the lifting over the
+  same way and answers `shards` too. A shard the hand-over missed keeps
+  the gate's protection and is reached again from the client object's
+  and the Directory's alarms; the record survives slot moves, carves,
+  promotions and restores (a discarded copy restored again is handed
+  them before it is promoted), and a suspend or resume made by an older
+  release after a rollback, like a suspension that stood before this
+  release, reaches the shards once a request of the client names it to
+  its object. Reads still stop within about 10 seconds. While this
+  release rolls out, writes sent by Workers of the release before are
+  stopped by the gate only (docs/runbook.md, "An agent misbehaves").
+- Fixed: a restored copy discarded and restored again after it had been
+  handed the feed settings was promoted without them, so search and the
+  change push stayed off on it: a promotion now hands its copies the
+  settings whatever was noted before.
+  For a client off the exact path, a drained answer's `effectiveBy` is the
+  call's time plus 10 seconds: what an isolate may still let through
+  until then is reads and requests that write to no shard. THREAT-MODEL.md
+  I63; modelled in `specs/kill-switch.spock`, and checked by the
+  simulation, whose suspend is now served by another isolate half the
+  time.
+- Fixed: a change set approved while its proposer's suspension was
+  landing could be applied after `suspend` answered `drained: true`, and
+  the coordinator's recovery alarm applied an approved change set whose
+  route's commit had failed even while its proposer was suspended. An
+  apply now holds a ticket of the proposer's gate from its check to its
+  commit, by the route and by the alarm, and one refused because the
+  proposer is suspended releases the change set (`conflicted`, failure
+  `client_suspended`), unless its commit was already decided, which is
+  finished. THREAT-MODEL.md I45, I64; modelled in
+  `specs/changeset-approval.spock`.
+
 - Fixed: a promotion (`POST /admin/shards/<copy>/promote`, or a cluster
   restore's) whose Directory instance was reset while it ran (a deploy,
   an eviction) was never finished: nothing had set the Directory's alarm,

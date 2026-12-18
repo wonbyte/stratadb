@@ -20,7 +20,7 @@
 
 import { env } from "cloudflare:workers";
 import { slotOf } from "../../src/slots/partition";
-import { FAILED_LOOKUP_MS } from "../../src/worker/gate";
+import { FAILED_LOOKUP_MS, rememberFreeForTests } from "../../src/worker/gate";
 import { seededRandom } from "../support/helpers";
 import { Model, type PendingWrite } from "./model";
 import {
@@ -412,7 +412,11 @@ export class Sim {
   // ----------------------------------------------------------- requests
 
   /** One attempt of a request, recorded and checked. */
-  async send(actor: Actor, request: Request): Promise<Answer> {
+  async send(
+    actor: Actor,
+    request: Request,
+    firstAt: number | null = null,
+  ): Promise<Answer> {
     this.requests += 1;
     const invokedAt = this.model.tick();
     const sentAt = this.world.now;
@@ -463,6 +467,19 @@ export class Sim {
         this.model.violation(
           `${actor.name} ${request.method} ${request.path}: answered ${answer.status} while ${actor.client} was suspended (${suspension.scope}, sent at tick ${invokedAt}, suspend answered at ${suspension.answeredAt}${suspension.effectiveBy === null ? "" : `, effective by ${suspension.effectiveBy}, sent at ${sentAt}`})`,
         );
+      } else if (!dryRun && checkedByShard(request)) {
+        // Failing open at the gate lets nothing through the shards once
+        // the suspension drained (I63).
+        const onShard = this.model.mustRefuseOnShard(
+          actor.client,
+          firstAt ?? invokedAt,
+          this.model.tick(),
+        );
+        if (onShard !== null) {
+          this.model.violation(
+            `${actor.name} ${request.method} ${request.path}: answered ${answer.status} after ${actor.client}'s suspension drained (${onShard.scope}, first sent at tick ${firstAt ?? invokedAt}, suspend answered at ${onShard.answeredAt}${failedOpen ? ", the gate failing open" : ""})`,
+          );
+        }
       }
       if (request.write && !dryRun) {
         for (const [holder, limit] of actor.budgets) {
@@ -535,7 +552,11 @@ export class Sim {
   ): Promise<Answer> {
     const sentAt = this.world.now;
     const sentTick = this.model.tick();
-    const answer = await this.send(actor, request);
+    const answer = await this.send(
+      actor,
+      request,
+      landing.reached ? landing.sentTick : null,
+    );
     if (!landing.reached) {
       landing.sentAt = sentAt;
       landing.sentTick = sentTick;
@@ -2121,11 +2142,23 @@ export class Sim {
         }
         const exact = answer.json?.["exact"] === true;
         const effectiveBy = answer.json?.["effectiveBy"];
+        if (this.chance(0.5)) {
+          // Served by another isolate: this one keeps answering that the
+          // client is free for up to SUSPENSION_CACHE_MS, so the client's
+          // writes meet the shards' check (or the exact path's gate).
+          // Never past `effectiveBy`, which bounds that.
+          rememberFreeForTests(
+            client,
+            typeof effectiveBy === "number"
+              ? effectiveBy - this.world.now
+              : undefined,
+          );
+        }
         this.model.suspended(client, {
           answeredAt: this.model.tick(),
           effectiveBy:
             !exact && typeof effectiveBy === "number" ? effectiveBy : null,
-          drained: exact && answer.json?.["drained"] === true,
+          drained: answer.json?.["drained"] === true,
           scope,
           resumedAt: null,
           readsUntil: null,
@@ -2814,6 +2847,27 @@ function lettingGo(request: Request): boolean {
       (/^\/leases\/[^/]+\/release$/.test(request.path) ||
         /^\/queues\/[^/]+\/items\/[^/]+\/(ack|release)$/.test(request.path))) ||
     (request.method === "DELETE" && request.path.startsWith("/tokens/"))
+  );
+}
+
+/**
+ * Writes the shards refuse themselves once they hold a suspension
+ * (src/shard/suspensions.ts): those that land a key, an account, a
+ * transfer's legs (a transfer held for approval too: its 202 comes after
+ * its debit leg is held, a prepare the shard refuses), a lease or a queue
+ * item. Not a change set's staging or a minted token (no shard write).
+ */
+function checkedByShard(request: Request): boolean {
+  const { method, path } = request;
+  return (
+    ((method === "PUT" || method === "DELETE") && path.startsWith("/kv/")) ||
+    (method === "POST" && path === "/transactions/commit") ||
+    (method === "PUT" && path.startsWith("/ledger/accounts/")) ||
+    (method === "POST" && path === "/ledger/transfers") ||
+    (method === "POST" &&
+      (/^\/leases\/[^/]+\/(acquire|renew)$/.test(path) ||
+        /^\/queues\/[^/]+\/(items|claim)$/.test(path) ||
+        /^\/queues\/[^/]+\/items\/[^/]+\/extend$/.test(path)))
   );
 }
 

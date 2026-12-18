@@ -228,4 +228,29 @@ describe("feed settings", () => {
     expect(status.version).toBe(1);
     expect(status.search.active).toBe(true);
   });
+
+  it("reach a copy discarded and restored again before it is promoted", async () => {
+    await directory().getMap();
+    await directory().setFeedPrefix(SEARCH);
+    const source = "shard-1";
+    const copy = `${source}-promoted-again`;
+    const restore = async (): Promise<void> => {
+      const { currentLsn } = await shardStub(source).flushLog();
+      unwrap(await shardStub(copy).restoreFrom(source, { lsn: currentLsn }));
+    };
+    await restore();
+    // Handed the settings as a promotion's copy would be, then discarded.
+    await runInDurableObject(directory(), (instance: Directory) =>
+      instance["requireFeedsAt"]([copy]),
+    );
+    expect(unwrap(await shardStub(copy).feedStatus()).version).toBe(1);
+    unwrap(await shardStub(copy).discardCopy());
+    await restore();
+    expect(unwrap(await shardStub(copy).feedStatus()).version).toBe(0);
+    await runInDurableObject(directory(), (_instance, state) =>
+      state.storage.deleteAlarm(),
+    );
+    unwrap(await directory().promote(copy));
+    expect(unwrap(await shardStub(copy).feedStatus()).version).toBe(1);
+  });
 });

@@ -2,50 +2,63 @@
 // it, against a suspension of the agent that proposed it and a write made
 // by someone else (src/routes/admin.ts decideChangesetRoute;
 // src/worker/gate.ts suspensionOfProposer; src/coordinator/changesets.ts
-// decide and apply, and the alarm's recover; specs/changeset.spock has the
-// change set's own life: one decision, replays, the commit's key).
+// decide, apply (admit, settleSuspended) and the alarm's recover;
+// src/shard/suspensions.ts; specs/changeset.spock has the change set's own
+// life: one decision, replays, the commit's key).
 //
 // The route reads the change set, then asks the proposer's object whether
 // it is suspended and refuses the approval if so (I45), then decides: a
 // compare-and-set on the change set still pending, which expires it
-// instead when it is past its expiry. Approved, the writes are applied as
-// one commit conditioned on every staged key still being at its staged
-// version (conflicted otherwise). A commit the route cannot finish (its
-// call failed before reaching the shard) is left approved, and the alarm
-// runs it later. Meanwhile another operator may reject it or suspend the
-// proposer, the alarm may expire it, and anyone may write a staged key.
+// instead when it is past its expiry. Approved, the commit is admitted at
+// the proposer's gate: in one step the gate refuses it if the proposer is
+// suspended (the change set then ends conflicted, `client_suspended`, and
+// nothing is applied) and otherwise takes a ticket, which is given back
+// after the commit's answer. The writes are applied as one commit
+// conditioned on every staged key still being at its staged version
+// (conflicted otherwise), attributed to the proposer, so a shard the
+// suspension has reached refuses it too (I63). A commit the route cannot
+// finish (its call failed before reaching the shard) is left approved,
+// and the alarm runs it later, through the same gate. Meanwhile another
+// operator may reject it or suspend the proposer (the flag, then the
+// hand-over to the shards, which may not reach them, then the answer:
+// drained when no ticket is held), the alarm may expire it, and anyone
+// may write a staged key.
 //
 // What must hold (the `fixed` model):
 // - the writes are never applied over a write made after the staging;
 // - an approval whose suspension check comes after the suspension is
 //   refused;
 // - the outcome says what happened; an approval past the expiry applies
-//   nothing.
+//   nothing;
+// - once a suspension answers `drained: true`, none of the proposer's
+//   staged writes lands (the route's check and its commit are one
+//   admission, which the drain waits for);
+// - the alarm never applies a change set whose proposer was suspended
+//   when its commit was admitted (it ends it, `client_suspended`).
 //
-// What does not hold, and the `approval_races_drain` model shows: the
-// check is a read, not a gate ticket, so a suspension that lands between
-// the route's check and its commit answers `drained: true` (it waits for
-// tickets only) and the change set's writes, which are the proposer's,
-// land after that answer. Two operators acting on one agent at once; the
-// `ticketed` model is a fix (take a ticket of the proposer's gate with
-// the check, end it after the commit's answer, and have the alarm leave a
-// suspended proposer's commit for later), which `ticket_only` shows needs
-// both halves.
+// A commit decided before the suspension still finishes: in this model a
+// commit is one step, so one admitted before the suspension lands, and
+// the drain waits for it. In the code a commit across slots is a
+// two-phase commit: the gate refusing a recovery decides abort only when
+// no decision was taken yet (kv-commits.ts settleUndecided), and finishes
+// one decided commit, since a part may be in already (I8);
+// specs/kill-switch.spock models the shard's side of that.
 //
-// Nor does a second, simpler promise: the alarm's recovery
-// (src/coordinator/changesets.ts recover, then apply) runs the commit of
-// a change set left approved with no look at the proposer's suspension,
-// so a change set approved before the suspension, whose route's commit
-// failed, is applied while its proposer is suspended (the model
-// `known_gap_recovery`, expected to fail). Both gaps are known and left
-// to a later change (batch L), which is to fix the route and the alarm
-// together; `ticketed` is what it must pass.
+// The models of the code before batch L: `approval_races_drain` (the
+// check a read, no ticket: a suspension between the check and the commit
+// answers drained and the writes land after it) and
+// `recovery_ignores_suspension` (the alarm with no look at the
+// suspension). `shard_check_only` shows that the shards' own check does
+// not close the race alone: the hand-over may not reach the shard before
+// the answer; `ticket_only` that the route's ticket without the alarm's
+// gate leaves the recovery open.
 //
 // Abstracted away: the keys (one flag for "a staged key was written by
 // someone else"), schemas (a violation decides nothing), replays and the
 // commit's key (specs/changeset.spock), the proposer's other writes (they
-// only make the drain wait longer), resuming, and the clock but for one
-// step, the expiry passing.
+// only make the drain wait longer), resuming, the lapse of a ticket (as
+// in specs/kill-switch.spock, only once its commit can no longer land),
+// and the clock but for one step, the expiry passing.
 
 type Status =
     | Pending
@@ -60,6 +73,7 @@ type Route =
     | Reviewed
     | Checked
     | Decided
+    | Admitted
     | Done
     | Refused
 
@@ -69,17 +83,25 @@ const SUSPENSION_CHECKED: Bool;
 const VERSION_CONDITIONS: Bool;
 // Whether the decision checks the expiry in its own step.
 const EXPIRY_CHECKED: Bool;
-// Whether the route holds a ticket of the proposer's gate from its check
-// to its commit's answer (a proposed fix; the code holds none).
-const TICKETED: Bool;
-// Whether the alarm leaves a suspended proposer's commit for later.
-const ALARM_RESPECTS_SUSPENSION: Bool;
+// Whether the route's commit is admitted at the proposer's gate: the
+// suspension check and a ticket in one step, the ticket held to the
+// commit's answer.
+const ROUTE_GATED: Bool;
+// Whether the alarm's commit is admitted at the proposer's gate too.
+const ALARM_GATED: Bool;
+// Whether a shard the suspension reached refuses the proposer's commit.
+const SHARD_CHECK: Bool;
 
 struct State {
     status: Status,
     route: Route,
-    ticket: Bool,
+    route_ticket: Bool,
+    // The alarm's run: admitted, its commit not yet answered.
+    alarm_running: Bool,
+    alarm_ticket: Bool,
     suspended: Bool,
+    // The hand-over reached the shard (I63).
+    reached: Bool,
     answered: Bool,
     drained: Bool,
     past_expiry: Bool,
@@ -90,6 +112,7 @@ struct State {
     approved_late: Bool,
     over_other: Bool,
     after_drained: Bool,
+    alarm_admitted_suspended: Bool,
     recovered_while_suspended: Bool,
 }
 
@@ -98,8 +121,11 @@ impl State {
         State {
             status: Pending,
             route: Idle,
-            ticket: false,
+            route_ticket: false,
+            alarm_running: false,
+            alarm_ticket: false,
             suspended: false,
+            reached: false,
             answered: false,
             drained: false,
             past_expiry: false,
@@ -109,13 +135,20 @@ impl State {
             approved_late: false,
             over_other: false,
             after_drained: false,
+            alarm_admitted_suspended: false,
             recovered_while_suspended: false,
         }
     }
 
-    // The commit: conflicted, or the writes applied.
+    // The commit: conflicted (a later write, or a shard refusing a
+    // suspended proposer's commit), or the writes applied.
     fn commit(self) -> State {
         if VERSION_CONDITIONS && self.other_write {
+            Self {
+                ..self,
+                status: Conflicted,
+            }
+        } else if SHARD_CHECK && self.reached {
             Self {
                 ..self,
                 status: Conflicted,
@@ -141,7 +174,7 @@ impl State {
         }
     }
 
-    // suspensionOfProposer, with the ticket when there is one.
+    // suspensionOfProposer: a read, which answers early.
     action check(self) -> State {
         require self.route == Reviewed;
         if SUSPENSION_CHECKED && self.suspended {
@@ -153,7 +186,6 @@ impl State {
             Self {
                 ..self,
                 route: Checked,
-                ticket: TICKETED,
                 suspended_at_check: self.suspended,
             }
         }
@@ -183,11 +215,31 @@ impl State {
         }
     }
 
+    // apply's admission at the proposer's gate (gateAdmit): refused when
+    // the proposer is suspended, the change set ended with nothing
+    // applied; otherwise a ticket. Without the gate, no step of its own.
+    action route_admit(self) -> State {
+        require self.route == Decided;
+        if ROUTE_GATED && self.suspended {
+            Self {
+                ..self,
+                route: Done,
+                status: Conflicted,
+            }
+        } else {
+            Self {
+                ..self,
+                route: Admitted,
+                route_ticket: ROUTE_GATED,
+            }
+        }
+    }
+
     // The route's commit, with its answer. The change set is approved:
     // only this route's commit, or the alarm once the route is done, ends
     // that.
     action route_commit(self) -> State {
-        require self.route == Decided;
+        require self.route == Admitted;
         Self {
             ..self.commit(),
             route: Done,
@@ -197,36 +249,75 @@ impl State {
     // The route's commit call fails before it reaches the shard: the
     // change set stays approved, for the alarm.
     action route_commit_fails(self) -> State {
-        require self.route == Decided;
+        require self.route == Admitted;
         Self {
             ..self,
             route: Done,
         }
     }
 
-    // The ticket ends after the route's answer. Only the models of the
-    // fix hold one (lint warns of it in fixed).
-    action finish(self) -> State {
-        require self.ticket && self.route == Done;
+    // The ticket ends after the route's answer (gateFinish).
+    action route_finish(self) -> State {
+        require self.route_ticket && self.route == Done;
         Self {
             ..self,
-            ticket: false,
+            route_ticket: false,
+        }
+    }
+
+    // ---- The alarm ----------------------------------------------------------
+
+    // recover, then apply's admission: a change set left approved. At the
+    // gate, a suspended proposer's change set ends with nothing applied
+    // (settleSuspended: no decision was taken here).
+    action alarm_admit(self) -> State {
+        require self.status == Approved && self.route == Done && !self.alarm_running;
+        if ALARM_GATED && self.suspended {
+            Self {
+                ..self,
+                status: Conflicted,
+            }
+        } else {
+            Self {
+                ..self,
+                alarm_running: true,
+                alarm_ticket: ALARM_GATED,
+                alarm_admitted_suspended: self.alarm_admitted_suspended || self.suspended,
+            }
+        }
+    }
+
+    // The alarm's commit, with its answer.
+    action alarm_commit(self) -> State {
+        require self.alarm_running;
+        let after = self.commit();
+        Self {
+            ..after,
+            alarm_running: false,
+            recovered_while_suspended:
+                self.recovered_while_suspended
+                || (self.alarm_admitted_suspended && after.status == Applied),
+        }
+    }
+
+    // The alarm's commit fails again: approved, for a later run.
+    action alarm_commit_fails(self) -> State {
+        require self.alarm_running;
+        Self {
+            ..self,
+            alarm_running: false,
+        }
+    }
+
+    action alarm_finish(self) -> State {
+        require self.alarm_ticket && !self.alarm_running;
+        Self {
+            ..self,
+            alarm_ticket: false,
         }
     }
 
     // ---- Everyone else ------------------------------------------------------
-
-    // The alarm's recover: runs the commit of a change set left approved.
-    action alarm_commit(self) -> State {
-        require self.status == Approved && self.route == Done;
-        require !ALARM_RESPECTS_SUSPENSION || !self.suspended;
-        let after = self.commit();
-        Self {
-            ..after,
-            recovered_while_suspended:
-                self.recovered_while_suspended || (self.suspended && after.status == Applied),
-        }
-    }
 
     action reject(self) -> State {
         require self.status == Pending;
@@ -260,13 +351,23 @@ impl State {
         }
     }
 
-    // Another operator suspends the proposer: the flag, then the answer,
-    // drained when no ticket is held (or not, when its wait runs out).
+    // Another operator suspends the proposer: the flag; the hand-over to
+    // the shard, which may come late or never (the shard unreachable);
+    // then the answer, drained when no ticket is held (or not, when its
+    // wait runs out).
     action suspend(self) -> State {
         require !self.suspended;
         Self {
             ..self,
             suspended: true,
+        }
+    }
+
+    action hand_over(self) -> State {
+        require self.suspended && !self.reached;
+        Self {
+            ..self,
+            reached: true,
         }
     }
 
@@ -276,7 +377,7 @@ impl State {
             Self {
                 ..self,
                 answered: true,
-                drained: !self.ticket,
+                drained: !self.route_ticket && !self.alarm_ticket,
             },
             Self {
                 ..self,
@@ -291,15 +392,20 @@ impl State {
             self.review(),
             self.check(),
             self.decide(),
+            self.route_admit(),
             self.route_commit(),
             self.route_commit_fails(),
-            self.finish(),
+            self.route_finish(),
+            self.alarm_admit(),
             self.alarm_commit(),
+            self.alarm_commit_fails(),
+            self.alarm_finish(),
             self.reject(),
             self.expire(),
             self.tick(),
             self.write_elsewhere(),
             self.suspend(),
+            self.hand_over(),
             self.answer(),
         }
     }
@@ -335,12 +441,15 @@ impl State {
     }
 }
 
+// The code as it is: both commits admitted at the gate, and the shards'
+// own check behind it.
 model fixed {
     const SUSPENSION_CHECKED = true;
     const VERSION_CONDITIONS = true;
     const EXPIRY_CHECKED = true;
-    const TICKETED = false;
-    const ALARM_RESPECTS_SUSPENSION = false;
+    const ROUTE_GATED = true;
+    const ALARM_GATED = true;
+    const SHARD_CHECK = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -348,8 +457,16 @@ model fixed {
         State::refused_when_suspended_first,
         State::applied_only_when_approved_in_time,
         State::outcome_says_what_happened,
+        State::nothing_lands_after_drained,
+        State::recovery_waits_for_resume,
     ];
     deadlock = false;
+}
+
+// The gate alone, no shard check: it holds by itself.
+model gate_only {
+    ..fixed;
+    const SHARD_CHECK = false;
 }
 
 // No suspension check: a suspended agent's staged writes are applied by
@@ -357,6 +474,8 @@ model fixed {
 model no_suspension_check {
     ..fixed;
     const SUSPENSION_CHECKED = false;
+    const ROUTE_GATED = false;
+    const SHARD_CHECK = false;
     expect = invariant(State::refused_when_suspended_first);
 }
 
@@ -376,44 +495,44 @@ model approve_after_expiry {
     expect = invariant(State::applied_only_when_approved_in_time);
 }
 
-// The code as it is, held to the drain's promise: the suspension lands
-// between the route's check and its commit, answers drained, and the
-// proposer's staged writes land after (a known gap; see the header).
+// The code before batch L: the check a read, no ticket. The suspension
+// lands between the route's check and its commit, answers drained, and
+// the proposer's staged writes land after.
 model approval_races_drain {
     ..fixed;
+    const ROUTE_GATED = false;
+    const ALARM_GATED = false;
+    const SHARD_CHECK = false;
     invariants = [State::nothing_lands_after_drained];
     expect = invariant(State::nothing_lands_after_drained);
 }
 
-// A known gap (batch L): the alarm's recovery applies an approved change
-// set while its proposer is suspended.
-model known_gap_recovery {
+// The code before batch L: the alarm's recovery applies an approved
+// change set while its proposer is suspended.
+model recovery_ignores_suspension {
     ..fixed;
+    const ALARM_GATED = false;
+    const SHARD_CHECK = false;
     invariants = [State::recovery_waits_for_resume];
     expect = invariant(State::recovery_waits_for_resume);
 }
 
-// Half the fix: a ticket held by the route, but the alarm still runs a
-// suspended proposer's commit, after the drain.
-model ticket_only {
+// The shards' check without the gate's ticket: the answer may come before
+// the hand-over reaches the shard (unreachable), drained, and the commit
+// lands after it.
+model shard_check_only {
     ..fixed;
-    const TICKETED = true;
+    const ROUTE_GATED = false;
+    const ALARM_GATED = false;
     invariants = [State::nothing_lands_after_drained];
     expect = invariant(State::nothing_lands_after_drained);
 }
 
-// The whole fix: the drain waits for the route's ticket, and the alarm
-// waits for a resume.
-model ticketed {
+// Half the fix: the route's commit gated, the alarm's not.
+model ticket_only {
     ..fixed;
-    const TICKETED = true;
-    const ALARM_RESPECTS_SUSPENSION = true;
-    invariants = [
-        State::never_over_a_later_write,
-        State::refused_when_suspended_first,
-        State::applied_only_when_approved_in_time,
-        State::outcome_says_what_happened,
-        State::nothing_lands_after_drained,
-        State::recovery_waits_for_resume,
-    ];
+    const ALARM_GATED = false;
+    const SHARD_CHECK = false;
+    invariants = [State::recovery_waits_for_resume];
+    expect = invariant(State::recovery_waits_for_resume);
 }

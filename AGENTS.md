@@ -130,14 +130,18 @@ Inside the Durable Objects:
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
   inside it).
 - Directory (`src/directory/directory.ts`, the class bound; it extends,
-  one area per file, `feeds.ts`, `placements.ts` (tenant placements and
+  one area per file, `suspensions.ts` (client suspensions, handed to
+  every shard), `feeds.ts`, `placements.ts` (tenant placements and
   their migrations), `promotions.ts` (promotion), `moves.ts`
   (rebalancing, slot moves) and `store.ts` (tables, the map, KV publish,
   shard calls), so the RPC surface stays one): the orphan sweep
   (`src/directory/orphan-sweep.ts`) and the alarm.
 - Budget (`src/budget/budget.ts`): a client's write and spend counters,
   one object per client (and per minted token with a budget), reserved
-  from `src/worker/budget.ts` before a request is routed.
+  from `src/worker/budget.ts` before a request is routed; and its gate
+  (`src/budget/gate.ts`: suspension, tickets, activity log), whose
+  suspensions every shard also checks on each write
+  (`src/shard/suspensions.ts`, `writeAs` in `src/shard/base.ts`).
 - Operator flows (`src/operator/`): `cluster-restore.ts`,
   `restore-keys.ts`, `audit.ts`.
 

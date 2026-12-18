@@ -115,6 +115,7 @@ const FEATURE_MARKERS = {
   search: { file: "src/routes/search.ts" },
   whoami: { file: "src/routes/whoami.ts" },
   placements: { file: "src/directory/placements.ts" },
+  shardSuspensions: { file: "src/shard/suspensions.ts" },
 };
 
 /** The features `tree` has. */

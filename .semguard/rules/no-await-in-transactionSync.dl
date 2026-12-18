@@ -41,6 +41,8 @@ inherited_async(resolvePart). inherited_async(runSnapshot).
 inherited_async(scheduleAlarm). inherited_async(serialisePromotion).
 inherited_async(serialiseStepMoves). inherited_async(withShippingLock).
 inherited_async(runFeeds). inherited_async(syncFeeds). inherited_async(requireFeedsAt).
+inherited_async(syncSuspensions). inherited_async(requireSuspensionsAt).
+inherited_async(prepareCopies).
 inherited_async(publishSearchPrefixes).
 
 % Methods of `this` that run their argument in one transaction.

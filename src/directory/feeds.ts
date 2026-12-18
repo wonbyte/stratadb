@@ -160,14 +160,18 @@ export abstract class DirectoryFeeds extends DirectoryPlacements {
    */
   protected override async requireFeedsAt(
     shards: readonly string[],
+    ask = false,
   ): Promise<void> {
     const config = this.readFeeds();
     if (config.version === 0) {
       return;
     }
+    // `ask`: a promotion's copies, whose storage may have been wiped since
+    // they were handed the settings (a discarded copy restored again):
+    // handed them again whatever was noted (`applyFeeds` is idempotent).
     await Promise.all(
       shards
-        .filter((shard) => this.feedVersionAt(shard) < config.version)
+        .filter((shard) => ask || this.feedVersionAt(shard) < config.version)
         .map((shard) => this.handFeeds(shard, config)),
     );
   }

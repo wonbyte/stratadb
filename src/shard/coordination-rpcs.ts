@@ -70,6 +70,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       readonly ttlMs: number;
     },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<Result<LeaseGrant>> {
     const op = await keyed(idempotencyKey, "lease.acquire", [
       lease.name,
@@ -77,7 +78,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       lease.ttlMs,
     ]);
     return capture(() =>
-      this.write(() => acquireLease(this.sql, lease, op, Date.now())),
+      this.writeAs(by, () => acquireLease(this.sql, lease, op, Date.now())),
     );
   }
 
@@ -89,6 +90,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       readonly ttlMs: number;
     },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<Result<LeaseGrant>> {
     const op = await keyed(idempotencyKey, "lease.renew", [
       lease.name,
@@ -96,7 +98,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       lease.ttlMs,
     ]);
     return capture(() =>
-      this.write(() => renewLease(this.sql, lease, op, Date.now())),
+      this.writeAs(by, () => renewLease(this.sql, lease, op, Date.now())),
     );
   }
 
@@ -125,6 +127,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       readonly maxAttempts: number;
     },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<Result<{ readonly id: number; readonly replayed: boolean }>> {
     const op = await keyed(idempotencyKey, "queue.enqueue", [
       item.queue,
@@ -133,7 +136,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       item.maxAttempts,
     ]);
     return capture(() =>
-      this.write(() => enqueueItem(this.sql, item, op, Date.now())),
+      this.writeAs(by, () => enqueueItem(this.sql, item, op, Date.now())),
     );
   }
 
@@ -145,6 +148,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       readonly max: number;
     },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<Result<ClaimedItem[]>> {
     const op = await keyed(idempotencyKey, "queue.claim", [
       item.queue,
@@ -152,7 +156,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       item.max,
     ]);
     return capture(() =>
-      this.write(() => claimItems(this.sql, item, op, Date.now())),
+      this.writeAs(by, () => claimItems(this.sql, item, op, Date.now())),
     );
   }
 
@@ -211,6 +215,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       readonly visibilityMs: number;
     },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<
     Result<{ readonly claimExpiresAt: number; readonly replayed: boolean }>
   > {
@@ -221,7 +226,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       item.visibilityMs,
     ]);
     return capture(() =>
-      this.write(() => extendClaim(this.sql, item, op, Date.now())),
+      this.writeAs(by, () => extendClaim(this.sql, item, op, Date.now())),
     );
   }
 
@@ -240,22 +245,28 @@ export abstract class ShardCoordination extends ShardPromotion {
   }
 
   /** Makes a dead item visible again. Idempotent. */
-  requeueDead(item: {
-    readonly queue: string;
-    readonly id: number;
-  }): Result<{ readonly requeued: boolean }> {
+  requeueDead(
+    item: {
+      readonly queue: string;
+      readonly id: number;
+    },
+    by: string | null = null,
+  ): Result<{ readonly requeued: boolean }> {
     return capture(() =>
-      this.write(() => requeueDead(this.sql, item, Date.now())),
+      this.writeAs(by, () => requeueDead(this.sql, item, Date.now())),
     );
   }
 
   /** Deletes a dead item. Idempotent. */
-  deleteDead(item: {
-    readonly queue: string;
-    readonly id: number;
-  }): Result<{ readonly deleted: boolean }> {
+  deleteDead(
+    item: {
+      readonly queue: string;
+      readonly id: number;
+    },
+    by: string | null = null,
+  ): Result<{ readonly deleted: boolean }> {
     return capture(() =>
-      this.write(() => deleteDead(this.sql, item, Date.now())),
+      this.writeAs(by, () => deleteDead(this.sql, item, Date.now())),
     );
   }
 }
