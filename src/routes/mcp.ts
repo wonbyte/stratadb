@@ -2168,6 +2168,9 @@ async function callData(
     env: ctx.env,
     url: new URL(request.url),
     requestId: ctx.requestId,
+    // The outer request's trace: a tool call's own logs join the agent's
+    // trace as the outer request's line does [I86].
+    traceId: ctx.traceId,
     waitUntil: ctx.waitUntil,
     client: ctx.client,
     auth: ctx.auth,
@@ -2225,7 +2228,12 @@ async function callTool(
   // The tool's name and how it ended; never its arguments [G1].
   const toolName: McpToolName = tool.name;
   const status: number = response.status;
-  log("info", "mcp tool call", { requestId: ctx.requestId, toolName, status });
+  log("info", "mcp tool call", {
+    requestId: ctx.requestId,
+    traceId: ctx.traceId,
+    toolName,
+    status,
+  });
   return toolResult(value, !outcome.ok);
 }
 
@@ -2399,7 +2407,11 @@ export async function answerMcp(
       );
       // The read's outcome, never its URI (a key or an account id, G1).
       const status: number = answer.ok ? 200 : answer.code;
-      log("info", "mcp resource read", { requestId: ctx.requestId, status });
+      log("info", "mcp resource read", {
+        requestId: ctx.requestId,
+        traceId: ctx.traceId,
+        status,
+      });
       return answer.ok
         ? rpcResult(id, { contents: answer.contents })
         : rpcError(id, answer.code, answer.message, 200, answer.data);

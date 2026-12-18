@@ -47,6 +47,31 @@ export interface StrataOptions {
    * thrown at once, for the caller to pass on. Default 30,000.
    */
   readonly maxRetryAfterMs?: number;
+  /**
+   * Correlation for each call, read when the call is built (its retries
+   * send the same): a W3C `traceparent` (an agent's active span, so
+   * stratadb's logs carry its trace id) and an `x-request-id` (stratadb
+   * logs it beside its own request id). Each is sent only when well
+   * formed: lower-case `00-<32 hex>-<16 hex>-<2 hex>` with neither id all
+   * zeros, and 1 to 64 of `A-Z a-z 0-9 _ -`. Anything else, or a hook that
+   * throws, sends nothing and fails no call. Neither is ever put in an
+   * error. From a Worker traced by Cloudflare:
+   *
+   * ```ts
+   * import { tracing } from "cloudflare:workers";
+   * traceContext: () => {
+   *   const span = tracing.getActiveSpan()?.spanContext();
+   *   return span && { traceparent: `00-${span.traceId}-${span.spanId}-01` };
+   * }
+   * ```
+   */
+  readonly traceContext?: () => TraceContext | null | undefined;
+}
+
+/** What `traceContext` hands a call: see {@link StrataOptions.traceContext}. */
+export interface TraceContext {
+  readonly traceparent?: string;
+  readonly requestId?: string;
 }
 
 /**
@@ -1340,6 +1365,12 @@ export class Strata {
         "stratadb: the caller has characters a header cannot carry",
       );
     }
+    if (
+      options.traceContext !== undefined &&
+      typeof options.traceContext !== "function"
+    ) {
+      throw new TypeError("stratadb: traceContext must be a function");
+    }
     // A binding carries requests inside Cloudflare, but a `fetch` given
     // too is what sends them (see #fetch): over the network.
     if (options.url !== undefined) {
@@ -1777,6 +1808,13 @@ export class Strata {
       if (this.#options.caller !== undefined) {
         headers.set("x-stratadb-caller", this.#options.caller);
       }
+      const correlation = this.#correlation();
+      if (correlation.traceparent !== undefined) {
+        headers.set("traceparent", correlation.traceparent);
+      }
+      if (correlation.requestId !== undefined) {
+        headers.set("x-request-id", correlation.requestId);
+      }
       for (const [name, value] of Object.entries(request.headers ?? {})) {
         if (value !== undefined) {
           headers.set(name, value);
@@ -1811,6 +1849,45 @@ export class Strata {
         null,
         null,
       );
+    }
+  }
+
+  /**
+   * The call's correlation headers from `traceContext`: only well-formed
+   * values; nothing when the hook is absent, throws or answers anything
+   * else. Never throws, and never quotes what the hook gave.
+   */
+  #correlation(): {
+    traceparent?: string | undefined;
+    requestId?: string | undefined;
+  } {
+    const hook = this.#options.traceContext;
+    if (hook === undefined) {
+      return {};
+    }
+    try {
+      // Typed as declared, but checked as unknown: JavaScript callers, and
+      // casts, can hand back anything.
+      const context: TraceContext | null | undefined = hook();
+      if (typeof context !== "object" || context === null) {
+        return {};
+      }
+      const traceparent: unknown = context.traceparent;
+      const requestId: unknown = context.requestId;
+      return {
+        traceparent:
+          typeof traceparent === "string" && isTraceparent(traceparent)
+            ? traceparent
+            : undefined,
+        requestId:
+          typeof requestId === "string" && REQUEST_ID.test(requestId)
+            ? requestId
+            : undefined,
+      };
+    } catch {
+      // Correlation is a convenience: a hook that fails costs the call
+      // its trace id, never the call.
+      return {};
     }
   }
 
@@ -3659,6 +3736,22 @@ const TOKEN = /^[\x21-\x7e]+$/;
 
 /** What a header value may hold: Latin-1 without control characters. */
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+/** A W3C `traceparent` stratadb takes: version 00, lower-case hex. */
+const TRACEPARENT = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
+
+/** An `x-request-id` stratadb logs (the server's own pattern). */
+const REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** A `traceparent` as stratadb reads it: neither id all zeros. */
+function isTraceparent(value: string): boolean {
+  const match = TRACEPARENT.exec(value);
+  return (
+    match !== null &&
+    !/^0+$/.test(match[1] ?? "0") &&
+    !/^0+$/.test(match[2] ?? "0")
+  );
+}
 
 /** Hosts a plain-http URL may name: this machine only. */
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);

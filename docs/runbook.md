@@ -125,7 +125,7 @@ keeping any.
 | `transferRef`                            | one transfer, on the coordinator's and shards' lines                     |
 | `txnRef`                                 | one transaction commit: single-slot (`kv commit`) or multi-slot (below)  |
 | `errorName`, `errorCode`, `errorMessage` | what failed; a domain error has a code, no message (nor a `SyntaxError`) |
-| `traceId`, `spanId`                      | W3C trace context, on the Worker's `request` line                        |
+| `traceId`, `spanId`                      | W3C trace context, on the `request` line; `traceId` on MCP lines too     |
 | `route`, `status`, `durationMs`, `cache` | on the `request` line                                                    |
 | `shard`                                  | which shard logged the line                                              |
 | `moveId`, `fromShard`, `toShard`, `slot` | a slot move, on `slot move committed` / `slot move aborted`              |

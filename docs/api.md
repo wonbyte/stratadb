@@ -13,6 +13,15 @@ Every error has the shape
 `{ "error", "reason", "requestId", "retryable", "hint" }`. Every
 response carries an `x-request-id` header.
 
+Two request headers tie a request to the caller's own records, and
+change nothing else: an `x-request-id` of 1 to 64 of `A-Z a-z 0-9 _ -`
+is logged as `clientRequestId` beside stratadb's own request id (which
+is always new, never the caller's), and a W3C `traceparent`
+(`00-<32 hex>-<16 hex>-<2 hex>`, lower-case, neither id all zeros) is
+logged by its trace id alone, as `traceId`. A malformed one is ignored
+and the request goes on. `tracestate` is not read
+([Observability](#observability-and-limits)).
+
 Every route except `GET /health` requires a bearer token in the
 `Authorization` header: `ADMIN_TOKEN` for operator routes below `/admin`,
 `API_TOKEN` or a per-client token (below) for everything else. Neither
@@ -2057,6 +2066,11 @@ against the [rate limit](#observability-and-limits). Requests that carry
 an `Origin` other than the Worker's own are refused (403), against DNS
 rebinding.
 
+Of the caller's headers, a tool's request is given only its token: the
+`/mcp` request's own `x-request-id` and `traceparent` are logged on its
+`request` line, and its tool calls' and resource reads' lines carry the
+same `requestId` and `traceId`, so one trace id finds them all.
+
 | Tool                    | Route                                    | Read-only | Destructive | Idempotent |
 | ----------------------- | ---------------------------------------- | --------- | ----------- | ---------- |
 | `kv_get`                | `GET /kv/<key>`                          | yes       | no          | yes        |
@@ -2619,8 +2633,17 @@ Things to know:
   the same `requestId` is on the log lines of every Durable Object the
   request changed data in, and a transfer's id is on the coordinator's and
   both shards' lines. Paths are not logged (they contain keys).
-- **Tracing.** An incoming W3C `traceparent` is continued; every response
-  carries `traceparent` and `x-request-id`.
+- **Tracing.** An incoming W3C `traceparent` is continued: its trace id
+  is logged as `traceId` (on the `request` line, and on the `mcp tool
+call` and `mcp resource read` lines of an `/mcp` request), never the
+  header whole, its parent id or `tracestate`. Without one, or with a
+  malformed one, the request gets a trace id of its own. Every response
+  carries `x-request-id` and a `traceparent` naming the Worker's own span
+  (the trace id, a new span id), never the caller's parent id. stratadb
+  records no spans itself: Workers traces are off for its Worker, since
+  the platform's spans record request URLs, which hold keys
+  (`cloudflare.config.ts`). An AI agent's side is in
+  [Tracing your agent](agents.md#tracing-your-agent).
 - **Metrics.** One Analytics Engine data point per request (by route, never
   by key, with the client's name, the kind of credential and the error
   code, so each agent can be charted on its own) and per cross-shard

@@ -810,6 +810,98 @@ describe("MCP read-only mode", () => {
   });
 });
 
+describe("MCP trace correlation [I86]", () => {
+  const TRACE_ID = "0af7651916cd43dd8448eb211c80319c";
+  const PARENT_ID = "b7ad6b7169203331";
+
+  /** The lines logged while `send` runs, parsed, and their raw text. */
+  async function logged(
+    send: () => Promise<Response>,
+  ): Promise<{ lines: Record<string, unknown>[]; raw: string }> {
+    const spy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const response = await send();
+      await response.text();
+      const raw = spy.mock.calls.map((args) => String(args[0])).join("\n");
+      return {
+        lines: spy.mock.calls.map(
+          (args) => JSON.parse(String(args[0])) as Record<string, unknown>,
+        ),
+        raw,
+      };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  function line(
+    lines: Record<string, unknown>[],
+    message: string,
+  ): Record<string, unknown> {
+    const found = lines.find((entry) => entry["message"] === message);
+    if (found === undefined) {
+      throw new Error(`no "${message}" line was logged`);
+    }
+    return found;
+  }
+
+  it("logs a tool call and a resource read under the outer request's trace id", async () => {
+    const key = unique("mcp-trace");
+    const header = `00-${TRACE_ID}-${PARENT_ID}-01`;
+    for (const body of [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "kv_put", arguments: { key, value: "v" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "resources/read",
+        params: { uri: "stratadb://whoami" },
+      },
+    ]) {
+      const { lines, raw } = await logged(() =>
+        post(body, env.API_TOKEN, { traceparent: header }),
+      );
+      const outer = line(lines, "request");
+      const inner = line(
+        lines,
+        body.method === "tools/call" ? "mcp tool call" : "mcp resource read",
+      );
+      expect(outer["traceId"]).toBe(TRACE_ID);
+      expect(inner["traceId"]).toBe(TRACE_ID);
+      expect(inner["requestId"]).toBe(outer["requestId"]);
+      // The trace id only: never the header whole, nor the key.
+      expect(raw).not.toContain(header);
+      expect(raw).not.toContain(PARENT_ID);
+      expect(raw).not.toContain(key);
+    }
+  });
+
+  it("logs a tool call under the request's own trace when the header is malformed", async () => {
+    const { lines, raw } = await logged(() =>
+      post(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "whoami", arguments: {} },
+        },
+        env.API_TOKEN,
+        { traceparent: `00-${TRACE_ID}-${"0".repeat(16)}-01` },
+      ),
+    );
+    const outer = line(lines, "request");
+    const inner = line(lines, "mcp tool call");
+    expect(outer["status"]).toBe(200);
+    expect(inner["traceId"]).toMatch(/^[0-9a-f]{32}$/);
+    expect(inner["traceId"]).toBe(outer["traceId"]);
+    expect(raw).not.toContain(TRACE_ID);
+  });
+});
+
 describe("MCP tool requests (injected route)", () => {
   function context(request: Request): RequestContext {
     return {
@@ -861,6 +953,35 @@ describe("MCP tool requests (injected route)", () => {
       client: "default",
       scope: FULL_SCOPE,
     });
+  });
+
+  it("hands the tool's request the outer request's trace id, not its header", async () => {
+    let traceId: string | undefined;
+    let traceparent: string | null = "unset";
+    const request = new Request(`${ORIGIN}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer caller-token",
+        traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "whoami", arguments: {} },
+      }),
+    });
+    const response = await answerMcp(
+      { ...context(request), traceId: "0af7651916cd43dd8448eb211c80319c" },
+      async (ctx) => {
+        traceId = ctx.traceId;
+        traceparent = ctx.request.headers.get("traceparent");
+        return Response.json({});
+      },
+    );
+    await response.body?.cancel();
+    expect(traceId).toBe("0af7651916cd43dd8448eb211c80319c");
+    expect(traceparent).toBeNull();
   });
 
   it("copies none of the caller's headers but its token", async () => {

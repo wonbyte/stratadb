@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- **MCP tool calls are logged under the agent's trace.** The `mcp tool
+call` and `mcp resource read` log lines carry `traceId`, the trace id of
+  the `/mcp` request's W3C `traceparent` (or the request's own), as its
+  `request` line already did, so an agent traced with Cloudflare's agent
+  tracing finds its tool calls in stratadb's logs. Only the trace id is
+  logged; a malformed header is ignored. docs/agents.md, "Tracing your
+  agent", says how to send it, and why to turn off recording of stratadb's
+  tool calls' content in the agent's traces.
 - **A change set no longer applies over a key created and deleted again
   since it was staged.** A key the diff showed absent had only to be
   absent at the approval; it must now also never have been written since.
@@ -2025,6 +2033,12 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- **`traceContext`**: a hook, read once per call (its retries send the
+  same), that returns the call's W3C `traceparent` and `x-request-id`, so
+  stratadb's logs carry an agent's trace id and step id. A malformed
+  value, or a hook that throws, sends nothing and fails no call; neither
+  value is ever put in an error. The README shows it fed from a Worker's
+  active span.
 - **`branches.create`** sends an `Idempotency-Key` (a new one per call,
   or `idempotencyKey` given) and keeps it across its retries, so a retry
   after a lost answer answers the same branch instead of making a
