@@ -10,6 +10,7 @@ import { CLIENT_KEY_RETENTION_MS } from "../../src/kv/kv";
 import type { EntryLeg, EntryLegPage } from "../../src/ledger/ledger";
 import type { Shard } from "../../src/shard/shard";
 import { ALL_SLOTS, envWith, unique } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 /**
  * An environment whose shards answer `listEntryLegs` from `pages`, one page
@@ -118,7 +119,7 @@ describe("auditCopies", () => {
   }
 
   it("does not ask an expired transaction record for peers a write collected", async () => {
-    const now = Date.now();
+    const now = runtimeNow();
     const copy = await copyWith([
       // Its peer's record in slot 6 expired too and was collected.
       { slot: 5, txnId: "old", expiresAt: now - 1_000, peers: [6] },
@@ -136,7 +137,7 @@ describe("auditCopies", () => {
   });
 
   it("still finds a recent transaction that lost a part", async () => {
-    const now = Date.now();
+    const now = runtimeNow();
     const copy = await copyWith([
       {
         slot: 5,

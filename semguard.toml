@@ -14,6 +14,7 @@
 exclude = [
   ".cloudflare/**",
   "vitest.config.ts",
+  "vitest.rollback.config.ts",
   ".semguard/fixture/**",
 ]
 

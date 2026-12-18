@@ -13,6 +13,7 @@ import {
   type Coordinator,
 } from "../../src/coordinator/coordinator";
 import { call, callJson, unique } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 async function stage(
   writes: object[],
@@ -77,7 +78,7 @@ describe("change set decisions", () => {
       expect(instance["changesets"].decide(id, "approve", null)).toBe(true);
       instance["ctx"].storage.sql.exec(
         "UPDATE changesets SET due_at = ? WHERE id = ?",
-        Date.now() - 1,
+        runtimeNow() - 1,
         id,
       );
     });
@@ -108,7 +109,7 @@ describe("change set decisions", () => {
     await runInDurableObject(stub, (instance: Coordinator) => {
       instance["ctx"].storage.sql.exec(
         "UPDATE changesets SET due_at = ? WHERE id = ?",
-        Date.now() - 1,
+        runtimeNow() - 1,
         id,
       );
     });

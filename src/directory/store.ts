@@ -21,6 +21,11 @@ import {
   type ShardMap,
 } from "../cluster/shard-map";
 import type { SlotCursor } from "../shard/slot-data";
+import {
+  publishedSearchOf,
+  SEARCH_PREFIXES_KV_KEY,
+  type FeedsConfig,
+} from "../backup/feeds";
 
 // The name of the one Directory instance, DIRECTORY_NAME, is in shard-map.ts.
 
@@ -510,6 +515,25 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
       map.version,
     );
     return true;
+  }
+
+  /**
+   * Writes the search prefixes of `config` to KV (SEARCH_PREFIXES_KV_KEY),
+   * for Workers to refuse a search no index covers without asking every
+   * shard (src/worker/search-coverage.ts). A hint like the map: a failure
+   * is logged, and a Worker that reads an old record still asks the
+   * shards at least every SEARCH_REFUSAL_TTL_MS, so it serves a newly
+   * indexed prefix within that time whatever the record says.
+   */
+  protected async publishSearchPrefixes(config: FeedsConfig): Promise<void> {
+    try {
+      await this.env.SHARD_MAP.put(
+        SEARCH_PREFIXES_KV_KEY,
+        JSON.stringify(publishedSearchOf(config)),
+      );
+    } catch (error) {
+      log("warn", "search prefixes publish failed", errorFields(error));
+    }
   }
 
   // Storage and RPC helpers

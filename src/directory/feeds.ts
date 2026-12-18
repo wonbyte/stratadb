@@ -82,6 +82,12 @@ export abstract class DirectoryFeeds extends DirectoryPromotions {
       "UPDATE feeds SET config = ? WHERE id = 1",
       JSON.stringify(next),
     );
+    // Published before the operator is answered, so that a Worker that
+    // reads it after the answer sees the change (as far as KV is
+    // consistent: src/worker/search-coverage.ts).
+    if (change.feed === "search") {
+      await this.publishSearchPrefixes(next);
+    }
     return { config: next, sync: await this.syncFeeds() };
   }
 

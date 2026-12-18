@@ -1,0 +1,300 @@
+// The kill switch on the exact path: a client's writes admitted through
+// its object's gate, and an operator's suspension that drains them
+// (src/budget/budget.ts gateAdmit, gateFinish, gateSuspend;
+// src/budget/gate.ts takeTicket, lapseTickets, ticketsHeld;
+// src/worker/gate.ts, which admits before routing and finishes after the
+// answer).
+//
+// A write of a client on the exact path asks the gate first: in one
+// synchronous step the gate ends lapsed tickets, refuses the write if the
+// client is suspended, and otherwise takes a ticket. The write then runs
+// (it may land: be applied by a shard), and the Worker gives the ticket
+// back once its answer is known, after the write has landed or failed. A
+// Worker that dies leaves its ticket held; the ticket lapses after
+// TICKET_LEASE_MS, longer than a write can run. Suspending sets the flag
+// in one step, then waits for every ticket to end: it answers
+// `drained: true` when none is held, or `drained: false` when its wait
+// runs out first.
+//
+// What must hold (THREAT-MODEL.md, I45):
+// - no write is admitted once the suspension is set;
+// - once the suspension answers `drained: true`, no write of the client
+//   lands, but for one thing this model leaves out: a write whose
+//   outcome its caller saw as unknown (a timeout or a 503 after the
+//   write reached a coordinator) may still be settled later by that
+//   coordinator, a transfer's or a multi-slot commit's two-phase commit
+//   finishing from its record, as for any client (I45 says so). Its
+//   ticket ended with the Worker's answer; the coordinator's settling is
+//   the decision taken before, not a new write.
+//
+// Abstracted away: the clock (a ticket's lease is modelled by when it may
+// lapse: only once its write can no longer land), budgets (a refusal over
+// budget takes no ticket, like a suspended one), several Workers (each
+// write is its own), cleanup writes (they are let through while
+// suspended, but only let go of what the client holds: they land nothing
+// the drain promises), resuming (it starts the story over), and the
+// activity log.
+
+type Write =
+    | W1
+    | W2
+
+type Phase =
+    | Idle
+    // Passed the suspension check, no ticket yet (only in a bug model).
+    | Checked
+    | Admitted
+    | Landed
+    | Finished
+    | Refused
+    // Its Worker died: it never lands, nor finishes.
+    | Dead
+
+// Whether the check and the ticket are one step (one transactionSync).
+const ONE_STEP: Bool;
+// Whether a write on this path takes a ticket at all.
+const TICKETS: Bool;
+// Whether the Worker gives the ticket back only after the write's answer.
+const FINISH_AFTER_LAND: Bool;
+// Whether suspending sets the flag before it counts tickets.
+const FLAG_FIRST: Bool;
+// Whether a ticket lapses only once its write can no longer land.
+const LEASE_OUTLIVES_WRITE: Bool;
+
+struct State {
+    phase: Map<Write, Phase>,
+    ticket: Map<Write, Bool>,
+    suspended: Bool,
+    answered: Bool,
+    drained: Bool,
+    // Ghosts: what went wrong.
+    admitted_while_suspended: Bool,
+    landed_after_drained: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: {w -> Idle for w: Write},
+            ticket: {w -> false for w: Write},
+            suspended: false,
+            answered: false,
+            drained: false,
+            admitted_while_suspended: false,
+            landed_after_drained: false,
+        }
+    }
+
+    fn held(self) -> Bool {
+        !all w: Write {
+            !self.ticket[w]
+        }
+    }
+
+    // ---- The Worker's side --------------------------------------------------
+
+    // gateAdmit: the suspension check, and the ticket in the same step.
+    action admit(self, w: Write) -> State {
+        require self.phase[w] == Idle;
+        if self.suspended {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Refused),
+            }
+        } else if ONE_STEP {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Admitted),
+                ticket: self.ticket.update(w, TICKETS),
+            }
+        } else {
+            Self {
+                ..self,
+                phase: self.phase.update(w, Checked),
+            }
+        }
+    }
+
+    // The ticket taken in a step of its own, after the check: only the
+    // check_then_ticket models take it (lint warns of it in fixed).
+    action take_ticket(self, w: Write) -> State {
+        require !ONE_STEP && self.phase[w] == Checked;
+        Self {
+            ..self,
+            phase: self.phase.update(w, Admitted),
+            ticket: self.ticket.update(w, TICKETS),
+            admitted_while_suspended: self.admitted_while_suspended || self.suspended,
+        }
+    }
+
+    // A shard applies the write.
+    action land(self, w: Write) -> State {
+        require self.phase[w] == Admitted;
+        Self {
+            ..self,
+            phase: self.phase.update(w, Landed),
+            landed_after_drained: self.landed_after_drained || (self.answered && self.drained),
+        }
+    }
+
+    // gateFinish, after the answer: the ticket ends.
+    action finish(self, w: Write) -> State {
+        require self.ticket[w];
+        require self.phase[w] == Landed || (!FINISH_AFTER_LAND && self.phase[w] == Admitted);
+        Self {
+            ..self,
+            phase:
+                if self.phase[w] == Landed { self.phase.update(w, Finished) } else { self.phase },
+            ticket: self.ticket.update(w, false),
+        }
+    }
+
+    // A write that holds no ticket ends without telling the gate.
+    action finish_unticketed(self, w: Write) -> State {
+        require !self.ticket[w] && self.phase[w] == Landed;
+        Self {
+            ..self,
+            phase: self.phase.update(w, Finished),
+        }
+    }
+
+    // The Worker's isolate dies, before or after the write landed.
+    action die(self, w: Write) -> State {
+        require self.phase[w] == Admitted || self.phase[w] == Landed;
+        Self {
+            ..self,
+            phase: self.phase.update(w, Dead),
+        }
+    }
+
+    // lapseTickets: a ticket past its lease ends.
+    action lapse(self, w: Write) -> State {
+        require self.ticket[w];
+        require !LEASE_OUTLIVES_WRITE || self.phase[w] == Dead || self.phase[w] == Landed;
+        Self {
+            ..self,
+            ticket: self.ticket.update(w, false),
+        }
+    }
+
+    // ---- The operator's side ------------------------------------------------
+
+    // gateSuspend's first step: the flag.
+    action suspend(self) -> State {
+        require !self.suspended;
+        require FLAG_FIRST || self.answered;
+        Self {
+            ..self,
+            suspended: true,
+        }
+    }
+
+    // gateSuspend's answer: drained when no ticket is held, or not, when
+    // its wait runs out first.
+    action answer(self) -> State {
+        require !self.answered;
+        require !FLAG_FIRST || self.suspended;
+        any {
+            Self {
+                ..self,
+                answered: true,
+                drained: !self.held(),
+            },
+            Self {
+                ..self,
+                answered: true,
+                drained: false,
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.suspend(),
+            self.answer(),
+            any w: Write {
+                self.admit(w),
+                self.take_ticket(w),
+                self.land(w),
+                self.finish(w),
+                self.finish_unticketed(w),
+                self.die(w),
+                self.lapse(w),
+            },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn none_admitted_once_suspended(self) -> Bool {
+        !self.admitted_while_suspended
+    }
+
+    fn none_lands_after_drained(self) -> Bool {
+        !self.landed_after_drained
+    }
+}
+
+model fixed {
+    const ONE_STEP = true;
+    const TICKETS = true;
+    const FINISH_AFTER_LAND = true;
+    const FLAG_FIRST = true;
+    const LEASE_OUTLIVES_WRITE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::none_admitted_once_suspended,
+        State::none_lands_after_drained,
+    ];
+    deadlock = false;
+}
+
+// The check and the ticket in two steps: a write checks before the
+// suspension, takes its ticket after it.
+model check_then_ticket {
+    ..fixed;
+    const ONE_STEP = false;
+    expect = invariant(State::none_admitted_once_suspended);
+}
+
+// The same, seen from the drain: the suspension counts no ticket between
+// the check and the ticket, answers drained, and the write lands.
+model check_then_ticket_drain {
+    ..fixed;
+    const ONE_STEP = false;
+    invariants = [State::none_lands_after_drained];
+    expect = invariant(State::none_lands_after_drained);
+}
+
+// A client off the exact path takes no ticket: the drain has nothing to
+// wait for, so its promise covers only the exact path.
+model no_ticket {
+    ..fixed;
+    const TICKETS = false;
+    expect = invariant(State::none_lands_after_drained);
+}
+
+// The Worker gives the ticket back when it has sent the write, before the
+// write's answer: the drain sees none held while the write is in flight.
+model finish_before_land {
+    ..fixed;
+    const FINISH_AFTER_LAND = false;
+    expect = invariant(State::none_lands_after_drained);
+}
+
+// Suspending counts tickets before it sets the flag: a write admitted in
+// between is not waited for.
+model drain_before_flag {
+    ..fixed;
+    const FLAG_FIRST = false;
+    expect = invariant(State::none_lands_after_drained);
+}
+
+// A lease shorter than a write can run: the ticket of a write still
+// running lapses, and the drain stops waiting for it.
+model lapse_while_running {
+    ..fixed;
+    const LEASE_OUTLIVES_WRITE = false;
+    expect = invariant(State::none_lands_after_drained);
+}

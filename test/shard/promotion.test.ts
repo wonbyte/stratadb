@@ -27,6 +27,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 function valueOf<T>(result: Result<T>): T {
   if (!result.ok) {
@@ -697,7 +698,7 @@ describe("a promoted copy's in-doubt holds", () => {
   /** A fresh account id that the initial map places on `shard`. */
   function accountOn(prefix: string, shard: string): string {
     for (;;) {
-      const id = `${prefix}-${Date.now()}-${++counter}`;
+      const id = `${prefix}-${runtimeNow()}-${++counter}`;
       if (initialOwner(id) === shard) return id;
     }
   }
@@ -817,7 +818,7 @@ describe("a promoted copy's in-doubt holds", () => {
           .toArray(),
     );
     expect(pending).toHaveLength(1);
-    expect(pending[0]?.check_at).toBeLessThanOrEqual(Date.now());
+    expect(pending[0]?.check_at).toBeLessThanOrEqual(runtimeNow());
     await runInDurableObject(shardStub(COPY), (_instance, state) => {
       state.storage.sql.exec("UPDATE holds SET check_at = 0");
     });
@@ -840,7 +841,7 @@ describe("a promoted copy's prepared key-value parts", () => {
   /** A fresh key that the initial map places on `shard`. */
   function keyOn(prefix: string, shard: string): string {
     for (;;) {
-      const key = `{${prefix}-${Date.now()}-${++counter}}:k`;
+      const key = `{${prefix}-${runtimeNow()}-${++counter}}:k`;
       if (initialOwner(key) === shard) return key;
     }
   }
@@ -924,7 +925,7 @@ describe("a promoted copy's prepared key-value parts", () => {
     valueOf(await shardStub(COPY).abortKvPart(earlier, "r"));
     const pending = await partsOn(COPY);
     expect(pending).toHaveLength(1);
-    expect(pending[0]?.check_at).toBeLessThanOrEqual(Date.now());
+    expect(pending[0]?.check_at).toBeLessThanOrEqual(runtimeNow());
     // The in-doubt check asks about the transaction as it is: attempt 2
     // committed, so the part, with the same writes, is applied.
     await runInDurableObject(shardStub(COPY), (_instance, state) => {
@@ -990,7 +991,7 @@ describe("a promoted copy's prepared key-value parts", () => {
          SELECT txn_id, attempt, fingerprint, ?, ? FROM kv_txns
          WHERE txn_id = ?`,
         JSON.stringify(request.parts.map((part) => part.slot)),
-        Date.now() + 1e9,
+        runtimeNow() + 1e9,
         txnId,
       );
       state.storage.sql.exec("DELETE FROM kv_txns WHERE txn_id = ?", txnId);

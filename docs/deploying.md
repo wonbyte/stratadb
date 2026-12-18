@@ -49,8 +49,16 @@ GitHub Actions builds and tests stratadb and publishes the client; it
 never deploys. `.github/workflows/ci.yml` runs on every pull request and
 every push to `main`: **check** (`npm run check`, on the Node.js of
 `.nvmrc`) and **oldest-node** (the same check on Node.js 22.23, the oldest
-that `package.json` allows). Both run on GitHub-hosted runners with a
-read-only `GITHUB_TOKEN`.
+that `package.json` allows), and **rollback** (`npm run rollback`: the
+previous release, the pull request's base or the commit before a push,
+run on the storage this code wrote and the other way round; a fast slice
+of the old release's tests on pull requests, the full one on `main`).
+`.github/workflows/rollback.yml` runs the rollback check nightly (and on
+demand) against each of the last five merges to `main`, since a deploy
+may be rolled back past more than one.
+All run on GitHub-hosted runners with a read-only `GITHUB_TOKEN`, actions
+pinned by commit and no secret; `test/repo/repo-config.test.ts` checks
+that they stay so.
 
 `.github/workflows/client.yml` publishes the TypeScript client
 (`@wonbyte/stratadb-client`) when a push to `main` changes `client/` and its
@@ -61,7 +69,12 @@ publishing (OIDC), so no npm token is stored anywhere. One-time setup:
 - a repository environment named `npm`, with its deployment branches limited
   to `main`, so no other branch can enter it;
 - on npmjs.com, the package's trusted publisher set to this repository,
-  workflow `client.yml`, environment `npm`.
+  workflow `client.yml`, environment `npm`;
+- on npmjs.com, the package's publishing access set to "Require two-factor
+  authentication and disallow tokens". Trusted publishing still works, and
+  no npm token, including one made to bypass two-factor authentication,
+  can publish the client. The `npm notice` about such tokens that
+  `npm publish` prints then does not concern this package.
 
 No workflow holds a secret, talks to Cloudflare or deploys.
 

@@ -20,6 +20,7 @@ import {
   MAX_PATTERN_LENGTH,
   MAX_PATTERN_STATES,
 } from "../../src/core/safe-regex";
+import { stopwatch } from "../support/clock";
 
 function errors(schema: unknown, value: unknown): string[] {
   return validateJson(compileSchema(schema), value).map(
@@ -282,7 +283,7 @@ describe("safe patterns", () => {
     }
   });
 
-  it("match catastrophic patterns in linear time", () => {
+  it("match catastrophic patterns in linear time", async () => {
     const evil = "a".repeat(5_000) + "!";
     for (const source of [
       "^(a+)+$",
@@ -292,10 +293,10 @@ describe("safe patterns", () => {
       "\\d*\\d*\\d*\\d*\\d*x",
       "^(.*a){12}$",
     ]) {
-      const started = performance.now();
+      const elapsed = await stopwatch();
       const pattern = compilePattern(source);
       expect(pattern.test(evil)).toBe(false);
-      expect(performance.now() - started).toBeLessThan(2_000);
+      expect(await elapsed()).toBeLessThan(2_000);
     }
   });
 

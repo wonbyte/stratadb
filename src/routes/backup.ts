@@ -42,8 +42,10 @@ import { changesQueue, vectorBindings } from "../backup/feed-bindings";
 import {
   parsePushSettings,
   parseSearchSettings,
+  publishedSearchOf,
   type FeedsConfig,
 } from "../backup/feeds";
+import { rememberPublishedSearch } from "../worker/search-coverage";
 import type { FeedSync } from "../directory/feeds";
 import type { ShardFeedStatus } from "../shard/feed-rpcs";
 import { log } from "../core/log";
@@ -292,6 +294,10 @@ async function putFeedPrefix(
         : { feed, prefix, settings: parsePushSettings(prefix, body) },
     ),
   );
+  if (feed === "search") {
+    // This isolate sees the change at once (search-coverage.ts).
+    rememberPublishedSearch(publishedSearchOf(result.config));
+  }
   const count: number = (
     feed === "search" ? result.config.search : result.config.push
   ).length;
@@ -312,6 +318,10 @@ async function deleteFeedPrefix(
         : { feed, prefix, settings: null },
     ),
   );
+  if (feed === "search") {
+    // This isolate sees the change at once (search-coverage.ts).
+    rememberPublishedSearch(publishedSearchOf(result.config));
+  }
   const count: number = (
     feed === "search" ? result.config.search : result.config.push
   ).length;

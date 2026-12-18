@@ -29,6 +29,7 @@ import {
   unassignedShard,
   unique,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -59,7 +60,7 @@ async function index(shard: ShardStub): Promise<void> {
   for (let round = 0; round < 20; round++) {
     const busy = await runInDurableObject(shard, async (instance: Shard) => {
       await instance["runFeeds"]();
-      return instance["feedWakeAt"](Date.now()) !== null;
+      return instance["feedWakeAt"](runtimeNow()) !== null;
     });
     if (!busy) {
       return;
@@ -210,7 +211,7 @@ describe("search index", () => {
       async (instance: Shard, ctx) => {
         await instance["runFeeds"]();
         return {
-          wake: instance["feedWakeAt"](Date.now()),
+          wake: instance["feedWakeAt"](runtimeNow()),
           docs: ctx.storage.sql
             .exec<{ n: number }>("SELECT COUNT(*) AS n FROM search_docs")
             .one().n,
@@ -296,7 +297,7 @@ describe("search index", () => {
         autoKey(),
       ),
     );
-    await clockPast(Date.now() + 2);
+    await clockPast(runtimeNow() + 2);
     const hits = await search(shard, "amber", [prefix]);
     expect(hits).toEqual([
       expect.objectContaining({
@@ -463,7 +464,7 @@ describe("search index", () => {
     const prefix = `${unique("alarm")}/`;
     unwrap(await shard.applyFeeds(searchFeeds({ prefix })));
     unwrap(await put(shard, `${prefix}a`, "saffron"));
-    await clockPast(Date.now() + 1_100);
+    await clockPast(runtimeNow() + 1_100);
     for (let run = 0; run < 5; run++) {
       if ((await search(shard, "saffron", [prefix])).length > 0) {
         break;
@@ -676,7 +677,7 @@ describe("search vectors", () => {
       await instance["runFeeds"]();
       return instance["vectorRetryAt"];
     });
-    expect(retryAt).toBeGreaterThan(Date.now());
+    expect(retryAt).toBeGreaterThan(runtimeNow());
     expect(unwrap(await shard.feedStatus()).search.vectorQueue).toBe(1);
     vectors.failing = false;
     await bindVectors(shard, vectors);

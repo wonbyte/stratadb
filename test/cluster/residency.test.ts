@@ -41,6 +41,7 @@ import { clearMapCache } from "../../src/cluster/router";
 import type { Shard } from "../../src/shard/shard";
 import { SHARD_MAP_KV_KEY } from "../../src/cluster/shard-map";
 import { envWith, unique, uniqueOnShard } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 /** The jurisdictions each namespace double was asked for. */
 interface Asked {
@@ -621,7 +622,7 @@ describe("an object outside the configured jurisdiction", () => {
           // The object runs with an env that names a jurisdiction its id
           // (none, in workerd) is not in.
           Object.defineProperty(instance, "env", { value: placedEnv("eu") });
-          const before = Date.now();
+          const before = runtimeNow();
           await instance.alarm();
           expect(await state.storage.getAlarm()).toBeGreaterThanOrEqual(
             before + STRANDED_SHORT_DELAY_MS,

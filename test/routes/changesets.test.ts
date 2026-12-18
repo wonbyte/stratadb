@@ -25,6 +25,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow, startEarlyInBudgetWindow } from "../support/clock";
 
 afterEach(() => {
   clearClientCache();
@@ -539,8 +540,8 @@ describe("deciding", () => {
         (instance: Coordinator) => {
           instance["ctx"].storage.sql.exec(
             "UPDATE changesets SET expires_at = ?, due_at = ? WHERE id = ?",
-            Date.now() - 1,
-            Date.now() - 1,
+            runtimeNow() - 1,
+            runtimeNow() - 1,
             id,
           );
         },
@@ -783,6 +784,7 @@ describe("requireChangesets", () => {
 
 describe("budgets", () => {
   it("counts staging as the write, and the approval not again", async () => {
+    await startEarlyInBudgetWindow();
     const agent = await createClient({ budget: { writesPerHour: 2 } });
     const tag = unique("bg");
     const changeset = await staged(
