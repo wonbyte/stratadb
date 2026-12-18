@@ -10,3 +10,11 @@ declare const coordinator: {
 export function decideApprovalRoute(id: string) {
   return coordinator.decideApproval(id, "approve", "request");
 }
+
+// The admin route's change set decision is allowed.
+declare const changesets: {
+  decideChangeset(id: string, decision: string, requestId: string): object;
+};
+export function decideChangesetRoute(id: string) {
+  return changesets.decideChangeset(id, "approve", "request");
+}

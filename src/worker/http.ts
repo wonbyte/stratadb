@@ -123,6 +123,8 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   // An operator suspended the client (worker/gate.ts): nothing was done,
   // and nothing of it will be until an operator resumes it.
   client_suspended: 403,
+  changeset_required: 403,
+  schema_violation: 422,
   overloaded: 503,
   unavailable: 503,
   // The deployment's settings are invalid or contradict its data (the
@@ -304,7 +306,15 @@ export const ERROR_GUIDANCE = {
   },
   client_suspended: {
     retryable: false,
-    hint: "An operator suspended this client and nothing was done: stop, and ask the operator; GET /whoami says since when.",
+    hint: "An operator suspended this client and this request did nothing (an earlier attempt with the same Idempotency-Key may have landed): stop, and ask the operator; GET /whoami says since when and until when.",
+  },
+  changeset_required: {
+    retryable: false,
+    hint: "Nothing was written: writes under this prefix need review, so stage them as a change set (POST /changesets) and follow it.",
+  },
+  schema_violation: {
+    retryable: false,
+    hint: "Nothing was written: fix the value at the paths in violations to match its JSON Schema (GET /schemas), then send it again.",
   },
   overloaded: {
     retryable: true,

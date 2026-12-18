@@ -821,6 +821,93 @@ and the docs site do not ship in the Worker.
     Enforced: `src/worker/gate.ts` `callerActivity`; tested by test/routes/kill-switch.test.ts.
 - sinks: the Budget objects
 
+### S14 Change sets and key schemas
+
+- paths: `src/routes/changesets.ts` (`POST /changesets`, `GET /changesets/<id>`),
+  `src/coordinator/changesets.ts` (`ChangesetEngine`), `src/coordinator/coordinator.ts` (`proposeChangeset`,
+  `changesetStatus`, `changesetForReview`, `listChangesets`, `decideChangeset`, the alarm),
+  `src/routes/admin.ts` (`/admin/changesets`, `/admin/schemas`), `src/worker/scope.ts`
+  (`requireDirectWrites`), `src/worker/clients.ts` (a policy's `requireChangesets`), `src/worker/schemas.ts`,
+  `src/core/json-schema.ts`, `src/core/safe-regex.ts`, `src/core/json-diff.ts`, `src/routes/schemas.ts`
+  (`GET /schemas`), `src/routes/kv.ts`, `src/routes/transactions.ts`, `src/routes/undo.ts`
+- reached by: P2, P3 (an AI agent staging writes, following its change sets, reading schemas, writing values
+  that are checked); P5 for the decisions and for storing schemas
+- input: a change set's writes and `ttlSeconds`; a change set id; a decision's `note`; a schema (JSON, up to
+  16 KiB) and its prefix and mode; every value written under a schema's prefix
+- threats considered:
+  - An agent approving its own change set, or reaching a decision through an MCP tool or a minted token:
+    decisions are admin-token routes only (I50).
+  - An approval overwriting a write made after the change set was staged (a lost update the reviewer never
+    saw): the commit is conditioned on every staged version (I51).
+  - An approval applied twice (a retried request, the alarm and the request at once): the commit has one
+    idempotency key, that no client can send (I51).
+  - Writing around review: through another route (a commit, an undo, MCP tools) or under a key the token's
+    scope does not allow (I52).
+  - Reading another client's change set by guessing its id: ids are random, and the coordinator answers
+    only its client's (I52).
+  - A malicious or careless schema stalling writes (catastrophic regular expressions, huge schemas): every
+    check is bounded (I54).
+  - A schema that looks stricter than it is (an ignored keyword): unsupported keywords are refused when it
+    is stored (I53).
+  - Leaking values through errors or logs: violations name a JSON Pointer and a keyword, never the value;
+    nothing of a value, a key or a prefix is logged (G1).
+- not considered a boundary: a schema guards data quality against an agent's mistakes, not access. The
+  operator's `restore-keys` and an undo (which puts back what was accepted before) are not checked
+  (docs/api.md, "Key schemas").
+- invariants:
+  - I50 A change set is decided only by the admin token, and exactly once. `/admin/changesets` is behind
+    the admin token (I2); no data route, MCP tool or minted token reaches `decideChangeset`,
+    `changesetForReview` or `listChangesets`. Approve, reject and expiry are each a compare-and-set on the
+    state still `pending`, in one synchronous storage transaction: exactly one takes effect; an approve at
+    or after `expiresAt` expires the change set instead. An approval is refused in maintenance mode and
+    when a value fails its key's schema as it is now. Enforced: `ChangesetEngine.decide`, `recover`;
+    `src/routes/admin.ts` `decideChangesetRoute`; modelled in `specs/changeset.spock` (one decision; an
+    approve after the expiry and decisions without the compare-and-set as bugs); checked by semguard
+    `approvals-decided-by-operators`, `admin-token-routes`, `data-routes-call-allowed-rpcs`, and by
+    test/routes/changesets.test.ts and test/coordinator/changesets.test.ts (racing decisions).
+  - I51 An approved change set's writes are applied at most once, all or none, and only if every key is
+    still at the version its diff showed (absent where it was absent): ONE commit (on one shard, or a
+    multi-slot commit of the coordinator, I8), with a read condition per key, under the idempotency key
+    `@@changeset:<id>` that no client can send (`idempotency-keys-client-scoped`). Otherwise the change set
+    ends `conflicted` and nothing is written. An unknown outcome leaves it `approved` for the alarm, which
+    repeats the same commit (replayed if it was applied). The writes are attributed to the proposing
+    client (I28). Enforced: `ChangesetEngine.apply`, `commit`; modelled in `specs/changeset.spock` (writes
+    applied at most once and never over a later write; the bugs of a commit without version conditions
+    and of a double approval); tested by test/routes/changesets.test.ts ("conflicts ...") and
+    test/coordinator/changesets.test.ts ("applies it once").
+  - I52 A client whose policy names `requireChangesets` writes under those prefixes only through a change
+    set: `PUT` and `DELETE /kv/<key>`, `POST /transactions/commit` and `POST /kv-undo` (its prefix, keys and
+    planned changes) refuse with `changeset_required` before any shard call, and MCP tool calls reach those
+    routes. Staging checks every key against the token's scope (I5) and is refused for read-only clients
+    and in maintenance (I25), before any coordinator or shard call; a dry run reaches no coordinator.
+    `GET /changesets/<id>` answers only the calling client's own change set (404 otherwise), and checks its
+    keys against the token's scope before answering. Enforced: `src/worker/scope.ts`
+    `requireDirectWrites`, `src/routes/changesets.ts`, `ChangesetEngine.view`; checked by semguard
+    `scoped-data-routes`; tested by test/routes/changesets.test.ts ("requireChangesets", "shows a client
+    only its own").
+  - I53 Key schemas are stored only by the admin token (`PUT`/`DELETE /admin/schemas`, the CONFIG key
+    `key-schemas`, written only by `src/worker/schemas.ts`), only after they compile: an unsupported keyword
+    is refused, never ignored. Every key-value write path checks values before any shard call or R2
+    upload: `PUT /kv/<key>` (with its content type; a large value up to 1 MiB, a larger one refused),
+    every write of a commit, a change set when staged and when approved, and their dry runs. If the
+    schemas cannot be read and the isolate has no copy, writes fail closed (503 `unavailable`). A
+    violation answers 422 `schema_violation` naming the key, a JSON Pointer and a keyword, never the value.
+    A candidate (warn mode) never refuses and never lifts an enforced schema: the two are looked up apart.
+    `GET /schemas` lists only schemas whose prefix overlaps the token's key prefixes. Enforced:
+    `src/worker/schemas.ts` (`saveSchema`, `loadSchemas`, `checkValues`, `schemaVisible`),
+    `src/routes/kv.ts` `requireSchema`, `src/routes/transactions.ts` `postCommit`,
+    `src/routes/changesets.ts`, `src/routes/admin.ts`; checked by semguard `kv-writers`,
+    `kv-writers-typed`, `admin-token-routes`; tested by test/routes/schemas.test.ts.
+  - I54 Checking a value against a schema takes bounded time and memory whatever the schema and the
+    value: a schema has at most 1,000 nodes, 32 levels and 256 `enum` entries, 16 KiB of JSON, and no
+    keyword combines schemas, so each part of a value meets at most one schema node; a `pattern` is
+    matched by a Thompson NFA of at most 512 states (`src/core/safe-regex.ts`: no backtracking, so
+    `(a+)+$` is linear), within a work budget per value; values are walked iteratively, and at most 20
+    violations are kept. The review's field-level diff is bounded likewise (32 changes, 10,000 steps).
+    Enforced: `src/core/json-schema.ts`, `src/core/safe-regex.ts`, `src/core/json-diff.ts`; tested by
+    test/core/json-schema.test.ts ("match catastrophic patterns in linear time", "is bounded").
+- sinks: the coordinators (S4), the shards through one commit (S3), Workers KV (CONFIG `key-schemas`)
+
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry

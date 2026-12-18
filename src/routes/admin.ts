@@ -38,6 +38,15 @@
  *   GET  /admin/approvals    transfers waiting for an operator's approval
  *   POST /admin/approvals/<id>/approve  let one commit, exactly once
  *   POST /admin/approvals/<id>/reject   abort it: its holds released
+ *   GET  /admin/changesets   change sets waiting for review (pending, or
+ *                            approved and being applied)
+ *   GET  /admin/changesets/<id>  one, with its staged values
+ *   POST /admin/changesets/<id>/approve  apply its writes as one commit,
+ *                            if no key changed since it was staged
+ *   POST /admin/changesets/<id>/reject   drop it; nothing is written
+ *   GET  /admin/schemas      the JSON Schemas per key prefix
+ *   PUT  /admin/schemas/<prefix>    store a prefix's schema
+ *   DELETE /admin/schemas/<prefix>  remove it
  *   GET  /admin/oidc         Workers OIDC token settings (oidc.ts), or null
  *   PUT  /admin/oidc         replace them: issuer, audience, pinned keys,
  *                            subject bindings
@@ -63,6 +72,7 @@ import { DomainError, unwrap, type Result } from "../core/errors";
 import {
   dispatch,
   jsonResponse,
+  readBodyText,
   readJsonObject,
   type RequestContext,
 } from "../worker/http";
@@ -76,7 +86,7 @@ import {
   type LedgerAccess,
 } from "../worker/clients";
 import { loadConfig, saveConfig, validateConfig } from "../core/config";
-import { log } from "../core/log";
+import { log, logRef } from "../core/log";
 import {
   deleteOidcSettings,
   loadOidcSettings,
@@ -105,6 +115,24 @@ import {
   type TransferStatus,
 } from "../coordinator/coordinator";
 import { coordinatorStub } from "../cluster/residency";
+import {
+  validateChangesetId,
+  type ChangesetReview,
+  type ChangesetView,
+} from "../coordinator/changesets";
+import { coordinatorOfChangeset } from "../coordinator/coordinator";
+import {
+  deleteSchema,
+  listedSchemas,
+  loadSchemas,
+  MAX_SCHEMA_BYTES,
+  saveSchema,
+  throwViolations,
+  type SchemaMode,
+  violationsOf,
+} from "../worker/schemas";
+import { MAX_VIOLATIONS } from "../core/json-schema";
+import { utf8ByteLength } from "../core/validation";
 
 function directory(env: Cloudflare.Env): DurableObjectStub<Directory> {
   return directoryStub(env);
@@ -462,6 +490,188 @@ async function decideApprovalRoute(
 }
 
 /**
+ * GET /admin/changesets: every change set waiting for review (or being
+ * applied), from every pooled coordinator, oldest first. Previews only.
+ */
+async function getChangesets(ctx: RequestContext): Promise<Response> {
+  const lists = await Promise.all(
+    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, index) =>
+      withRetry(
+        async (): Promise<ChangesetView[]> =>
+          await coordinatorStub(ctx.env, `pool#${index}`).listChangesets(),
+      ),
+    ),
+  );
+  const changesets = lists.flat().sort((a, b) => a.createdAt - b.createdAt);
+  return jsonResponse(200, { changesets });
+}
+
+function changesetCoordinator(ctx: RequestContext, id: string) {
+  return coordinatorOfChangeset(ctx.env, id);
+}
+
+/** GET /admin/changesets/<id>: one, with its staged values. */
+async function getChangeset(
+  ctx: RequestContext,
+  id: string,
+): Promise<Response> {
+  const coordinator = changesetCoordinator(ctx, id);
+  const review = await withRetry(
+    async (): Promise<ChangesetReview | null> =>
+      await coordinator.changesetForReview(id),
+  );
+  if (review === null) {
+    throw new DomainError("not_found", "no such change set");
+  }
+  return jsonResponse(200, { changeset: review });
+}
+
+/**
+ * POST /admin/changesets/<id>/approve or /reject: the operator's
+ * decision. Admin token only (route, src/index.ts): no data token, MCP
+ * tool or minted token reaches it (THREAT-MODEL.md, I50). An approval
+ * writes, so it is refused in maintenance mode, and its values are
+ * checked against the schemas as they are now (a schema may have
+ * changed since they were staged): a violation decides nothing. Sent
+ * once, not retried: a repeat answers `decided: false`. The body may
+ * carry `{ "note": "..." }` (at most MAX_DECISION_NOTE_CHARS), shown to
+ * the agent with the change set; never logged.
+ */
+async function decideChangesetRoute(
+  ctx: RequestContext,
+  id: string,
+  decision: "approve" | "reject",
+): Promise<Response> {
+  const note = noteOf(await readJsonObject(ctx.request));
+  const coordinator = changesetCoordinator(ctx, id);
+  if (decision === "approve") {
+    if ((await loadConfig(ctx.env)).readOnly) {
+      throw new DomainError(
+        "read_only",
+        "the service is in read-only mode for maintenance; approve the change set later",
+      );
+    }
+    const review = await withRetry(
+      async (): Promise<ChangesetReview | null> =>
+        await coordinator.changesetForReview(id),
+    );
+    if (review === null) {
+      throw new DomainError("not_found", "no such change set");
+    }
+    const schemas = await loadSchemas(ctx.env);
+    throwViolations(
+      review.writes
+        .flatMap((write) =>
+          write.value === null
+            ? []
+            : violationsOf(schemas, {
+                key: write.key,
+                text: write.value,
+                size: utf8ByteLength(write.value),
+              }),
+        )
+        .slice(0, MAX_VIOLATIONS),
+    );
+  }
+  const result = unwrap(
+    await coordinator.decideChangeset(id, decision, ctx.requestId, note),
+  );
+  const decided: boolean = result.decided;
+  const outcome: string = result.changeset.state;
+  log("info", "change set decided", {
+    requestId: ctx.requestId,
+    changesetRef: logRef(id),
+    decision,
+    decided,
+    outcome,
+  });
+  return jsonResponse(200, result);
+}
+
+/** Longest note an operator may give with a decision, in characters. */
+export const MAX_DECISION_NOTE_CHARS = 1_000;
+
+/** A decision's body: nothing, or `{ note }`. */
+function noteOf(body: Record<string, unknown>): string | null {
+  const { note, ...rest } = body;
+  if (Object.keys(rest).length > 0) {
+    throw new DomainError("invalid_request", "a decision takes only a note");
+  }
+  if (note === undefined || note === null) {
+    return null;
+  }
+  if (
+    typeof note !== "string" ||
+    note.length > MAX_DECISION_NOTE_CHARS ||
+    !note.isWellFormed()
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `note must be text of at most ${MAX_DECISION_NOTE_CHARS} characters`,
+    );
+  }
+  return note === "" ? null : note;
+}
+
+async function getSchemas(ctx: RequestContext): Promise<Response> {
+  return jsonResponse(200, {
+    schemas: listedSchemas(await loadSchemas(ctx.env)),
+  });
+}
+
+/**
+ * PUT /admin/schemas/<prefix>[?mode=enforce|warn]: stores the body as
+ * the prefix's schema (`enforce`, the default) or as its candidate
+ * (`warn`: checked, violations reported to writers, nothing refused),
+ * after compiling it (an unsupported keyword is refused). Other Workers
+ * apply it within about a minute.
+ */
+async function putSchema(
+  ctx: RequestContext,
+  prefix: string,
+): Promise<Response> {
+  const mode = schemaModeOf(ctx);
+  const schema = await readJsonValue(ctx);
+  const schemas = await saveSchema(ctx.env, prefix, schema, mode);
+  const count: number = schemas.length;
+  log("info", "key schema stored", { requestId: ctx.requestId, count });
+  return jsonResponse(200, { schemas });
+}
+
+/** `?mode=`: `enforce` (the default) or `warn` (the candidate). */
+function schemaModeOf(ctx: RequestContext): SchemaMode {
+  const params = ctx.url.searchParams;
+  if (params.get("mode") === "warn") {
+    return "warn";
+  }
+  if (params.get("mode") === null || params.get("mode") === "enforce") {
+    return "enforce";
+  }
+  throw new DomainError("invalid_request", "mode must be enforce or warn");
+}
+
+/** The body of PUT /admin/schemas/<prefix>: any JSON (true, false, an object). */
+async function readJsonValue(ctx: RequestContext): Promise<unknown> {
+  // Room for whitespace; the schema itself is measured as stored.
+  const text = await readBodyText(ctx.request, MAX_SCHEMA_BYTES * 2);
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new DomainError("invalid_request", "the body is not valid JSON");
+  }
+}
+
+async function deleteSchemaRoute(
+  ctx: RequestContext,
+  prefix: string,
+): Promise<Response> {
+  const mode = schemaModeOf(ctx);
+  const deleted: boolean = await deleteSchema(ctx.env, prefix, mode);
+  log("info", "key schema deleted", { requestId: ctx.requestId, deleted });
+  return jsonResponse(200, { deleted });
+}
+
+/**
  * Routes a path below /admin. Returns null when no admin route matches.
  */
 export function handleAdmin(
@@ -515,6 +725,29 @@ export function handleAdmin(
     }
     return null;
   }
+  if (first === "changesets" && name !== undefined) {
+    const id = validateChangesetId(name);
+    if (action === undefined) {
+      return dispatch(ctx, { GET: () => getChangeset(ctx, id) });
+    }
+    if ((action === "approve" || action === "reject") && rest.length === 0) {
+      const decision = action === "approve" ? "approve" : "reject";
+      return dispatch(ctx, {
+        POST: () => decideChangesetRoute(ctx, id, decision),
+      });
+    }
+    return null;
+  }
+  if (first === "schemas" && name !== undefined) {
+    // A prefix may hold slashes: everything after /admin/schemas/.
+    const prefix = segments.slice(1).join("/");
+    // semguard: -validated-path-params -- saveSchema and deleteSchema validate the prefix (validateSchemaPrefix, worker/schemas.ts) before anything else
+    const target = prefix;
+    return dispatch(ctx, {
+      PUT: () => putSchema(ctx, target),
+      DELETE: () => deleteSchemaRoute(ctx, target),
+    });
+  }
   if (first === "clients" && name !== undefined && action === undefined) {
     // semguard: -validated-path-params -- deleteClient validates the name (clients.ts, validateName) before it touches KV
     return dispatch(ctx, { DELETE: () => deleteClientRoute(ctx, name) });
@@ -540,6 +773,12 @@ export function handleAdmin(
   }
   if (segments[0] === "approvals") {
     return dispatch(ctx, { GET: getApprovals });
+  }
+  if (segments[0] === "changesets") {
+    return dispatch(ctx, { GET: getChangesets });
+  }
+  if (segments[0] === "schemas") {
+    return dispatch(ctx, { GET: getSchemas });
   }
   if (segments[0] === "restore-keys") {
     return dispatch(ctx, {

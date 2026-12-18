@@ -715,6 +715,103 @@ the client (`DELETE /admin/clients/<name>`), which revokes them with it.
 A minted token appears in the request log as `tokenId`, beside its
 client's name.
 
+### Reviewing change sets
+
+A change set is a group of key-value writes an agent proposes and you
+review (docs/api.md, "Change sets"). Nothing is written until you
+approve it. A client whose policy has
+`requireChangesets: { "prefixes": [...] }` can write under those
+prefixes only this way.
+
+```sh
+curl -s -H "authorization: Bearer $ADMIN_TOKEN" "$URL/admin/changesets"
+curl -s -H "authorization: Bearer $ADMIN_TOKEN" "$URL/admin/changesets/<id>"
+curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H "content-type: application/json" -d '{"note":"ok, ship it"}' \
+  "$URL/admin/changesets/<id>/approve"     # or .../reject
+```
+
+- **The list.** It shows each pending change set with its `client` and
+  `expiresAt`, and a `diff` per key:
+  - the version when it was staged;
+  - previews of the value then and of the proposed value;
+  - `change`: `created`, `updated`, `deleted` or `none`;
+  - for a JSON update, the `fields` that change;
+  - any `schemaWarnings`.
+
+  `GET /admin/changesets/<id>` adds the staged values in full, as
+  `writes`. Read them before approving: you are the review.
+
+- **Approving.** The writes are applied as one commit, and only if no
+  key changed since the change set was staged. The answer is the change
+  set's outcome:
+  - `applied`: the writes are recorded as the proposing client's.
+  - `conflicted`: something wrote a key in between, so nothing was
+    written. `changed` lists the keys; the agent has to propose again.
+
+  If a shard could not be reached, the change set stays `approved` and
+  the coordinator's alarm finishes the commit within a minute or so. It
+  never applies twice.
+
+- **Decisions are final.** `decided: false` means the change set was
+  already decided or had expired. An approve at or after `expiresAt`
+  expires it instead. Sending a decision twice is harmless.
+- **The note.** `note` (up to 1,000 characters) is shown to the agent
+  with the outcome. Say why when you reject. The note is never logged.
+- **When an approval is refused.**
+  - In maintenance mode (`readOnly`), approvals answer 503 `read_only`;
+    rejections still work.
+  - An approval re-checks the values against the key schemas as they are
+    now. A violation answers 422 `schema_violation` and the change set
+    stays pending.
+- **Limits.** Each coordinator holds at most 64 pending change sets, so
+  the pool holds 4,096. Past that, agents get 429 `rate_limited`, so do
+  not let them pile up. One left alone expires after its `ttlSeconds`
+  (a day by default) and nothing is written.
+- **Logs.** The log has `change set decided` (with the decision and the
+  outcome), `change set applied` and `change set conflicted`, with only
+  `changesetRef`. A key or value never appears.
+
+### Key schemas
+
+A key schema is a JSON Schema for the values under a key prefix
+(docs/api.md, "Key schemas"). Every key-value write under the prefix is
+checked against it.
+
+```sh
+# Try a schema first: violations are reported to writers, nothing is refused.
+curl -s -X PUT -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H "content-type: application/json" --data @user.schema.json \
+  "$URL/admin/schemas/users/?mode=warn"
+# Enforce it (replaces the enforced schema and clears the candidate).
+curl -s -X PUT -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H "content-type: application/json" --data @user.schema.json \
+  "$URL/admin/schemas/users/"
+curl -s -H "authorization: Bearer $ADMIN_TOKEN" "$URL/admin/schemas"
+curl -s -X DELETE -H "authorization: Bearer $ADMIN_TOKEN" \
+  "$URL/admin/schemas/users/"      # ?mode=warn drops only the candidate
+```
+
+- **Storing a schema.** Only the documented subset of keywords is
+  accepted, and anything else is refused with 400 naming the keyword.
+  Patterns must avoid backreferences and lookaround. Limits: 64
+  prefixes, 16 KiB per schema.
+- **Propagation.** Schemas live in Workers KV and reach every location
+  within about a minute and a half. Until then, some Workers still
+  apply the old schema.
+- **Roll out in two steps.** Store a new schema with `?mode=warn` first.
+  Writers then get `schemaWarnings` and an `X-Stratadb-Schema-Warnings`
+  header but nothing is refused, so agents can fix their values. Then
+  store the same schema without a mode to enforce it.
+- **Rolling back.** To stop rejecting values, `DELETE` the schema.
+- **If KV cannot be read.** A Worker keeps using its last copy of the
+  schemas. A Worker that never read them refuses writes with 503
+  `unavailable` instead of letting them through unchecked; this shows in
+  the log as `key schemas unavailable`.
+- **What is not checked.** Undo and `restore-keys` are not checked, so
+  data restored from before a schema existed comes back as it was.
+- **Logs.** A refused write never logs its key or value.
+
 ## Backup and restore
 
 Each shard ships its change log to R2 about a second after a write. It

@@ -19,10 +19,22 @@
 
 import { ownedBucket } from "../core/bucket-owner";
 import {
+  requireDirectWrites,
   requireKeys,
   requirePrefix,
   storedIdempotencyKey,
 } from "../worker/scope";
+import {
+  jsonMediaType,
+  loadSchemas,
+  MAX_VALIDATED_BYTES,
+  candidateFor,
+  checkValues,
+  throwViolations,
+  schemaFor,
+  withSchemaWarningsInBody,
+  type KeyViolation,
+} from "../worker/schemas";
 import { loadConfig } from "../core/config";
 import { DomainError } from "../core/errors";
 import {
@@ -368,9 +380,24 @@ async function writeIdempotencyKey(ctx: RequestContext): Promise<string> {
 
 /**
  * Answers 201 or 200 with the new version. A retried write (same
- * `Idempotency-Key`) answers 200 with `Idempotent-Replayed: true`.
+ * `Idempotency-Key`) answers 200 with `Idempotent-Replayed: true`. A
+ * value that fails its prefix's candidate schema is written, and the
+ * answer counts the warnings (worker/schemas.ts).
  */
 async function putValue(ctx: RequestContext, key: string): Promise<Response> {
+  const warnings: KeyViolation[] = [];
+  return withSchemaWarningsInBody(
+    await writeValue(ctx, key, warnings),
+    warnings,
+  );
+}
+
+async function writeValue(
+  ctx: RequestContext,
+  key: string,
+  warnings: KeyViolation[],
+): Promise<Response> {
+  requireDirectWrites(ctx, [key]);
   const condition = writeConditionOf(ctx.request);
   const fence = fenceOf(ctx, slotOf(key));
   const idempotencyKey = await writeIdempotencyKey(ctx);
@@ -383,6 +410,7 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const large = bytes.byteLength > MAX_VALUE_BYTES;
   const text = large ? null : tryDecodeUtf8(bytes);
   const binary = large ? !isUtf8(bytes) : text === null;
+  warnings.push(...(await requireSchema(ctx, key, bytes, text)));
   if (isDryRun(ctx.request)) {
     // Nothing is uploaded: the shard is sent the digest the request is
     // fingerprinted by, and a reference that names no object.
@@ -465,6 +493,48 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
       ...(replayed ? { [REPLAYED_HEADER]: "true" } : {}),
     },
   );
+}
+
+/**
+ * Checks a PUT's value against its key's JSON Schema (worker/schemas.ts),
+ * before anything is uploaded or written, dry runs too. Under a schema
+ * the body must be JSON text (Content-Type absent, application/json, a
+ * `+json` type, or text/plain, which `fetch` sends for a string body) of
+ * at most MAX_VALIDATED_BYTES. A candidate schema's violations (and a
+ * wrong Content-Type under one) are returned as warnings.
+ * @throws DomainError `schema_violation`.
+ */
+async function requireSchema(
+  ctx: RequestContext,
+  key: string,
+  bytes: Uint8Array,
+  text: string | null,
+): Promise<KeyViolation[]> {
+  const schemas = await loadSchemas(ctx.env);
+  const enforced = schemaFor(schemas, key) !== null;
+  if (!enforced && candidateFor(schemas, key) === null) {
+    return [];
+  }
+  if (!jsonMediaType(ctx.request.headers.get("content-type"))) {
+    const violation: KeyViolation = {
+      key,
+      path: "",
+      keyword: "contentType",
+      message:
+        "a value under a schema is sent as JSON (Content-Type application/json)",
+    };
+    if (enforced) {
+      throwViolations([violation]);
+    }
+    return [violation];
+  }
+  const decoded =
+    text ??
+    (bytes.byteLength > MAX_VALUE_BYTES &&
+    bytes.byteLength <= MAX_VALIDATED_BYTES
+      ? tryDecodeUtf8(bytes)
+      : null);
+  return checkValues(schemas, [{ key, text: decoded, size: bytes.byteLength }]);
 }
 
 /**
@@ -697,6 +767,7 @@ async function deleteValue(
   ctx: RequestContext,
   key: string,
 ): Promise<Response> {
+  requireDirectWrites(ctx, [key]);
   const condition = writeConditionOf(ctx.request);
   const fence = fenceOf(ctx, slotOf(key));
   const idempotencyKey = await writeIdempotencyKey(ctx);

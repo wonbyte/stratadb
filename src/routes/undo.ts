@@ -69,6 +69,7 @@ import {
   type RequestContext,
 } from "../worker/http";
 import {
+  requireDirectWrites,
   requireKeys,
   requirePrefix,
   storedIdempotencyKey,
@@ -314,6 +315,22 @@ async function planSlot(
   });
 }
 
+/**
+ * An undo of a prefix under which some keys need change sets
+ * (`policy.requireChangesets`) is refused whole: its keys are known only
+ * from the feed, and a reserved key among them must not be written.
+ * @throws DomainError `changeset_required`.
+ */
+function requireReviewFree(ctx: RequestContext, prefix: string): void {
+  const reserved = ctx.policy.requireChangesets?.prefixes ?? [];
+  if (reserved.some((r) => r.startsWith(prefix))) {
+    throw new DomainError(
+      "changeset_required",
+      "keys under this prefix need an operator's review: stage the undo's writes as a change set (POST /changesets)",
+    );
+  }
+}
+
 /** A fingerprint of the request (not the plan, which a retry redoes). */
 function fingerprintOf(undo: UndoRequest): Promise<string> {
   return sha256Hex(
@@ -453,8 +470,13 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
   const undo = parseUndo(ctx, body);
   if (undo.prefix !== null) {
     requirePrefix(ctx, undo.prefix);
+    // A prefix that a reserved prefix starts with, or that starts with
+    // one, may hold reserved keys: refused before the feed is read.
+    requireDirectWrites(ctx, [undo.prefix]);
+    requireReviewFree(ctx, undo.prefix);
   } else {
     requireKeys(ctx, undo.keys ?? []);
+    requireDirectWrites(ctx, undo.keys ?? []);
   }
   let keys: readonly string[];
   if (undo.prefix !== null) {
@@ -462,6 +484,7 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
     keys = await changedKeys(ctx, undo.prefix, from, undo.by);
     // Under the prefix, and so in scope; checked again all the same.
     requireKeys(ctx, keys);
+    requireDirectWrites(ctx, keys);
   } else {
     keys = undo.keys ?? [];
   }

@@ -62,6 +62,10 @@
     {
       "name": "tokens",
       "description": "Short-lived tokens a client mints for its sub-agents"
+    },
+    {
+      "name": "changesets",
+      "description": "Key-value writes staged for an operator's review"
     }
   ],
   "paths": {
@@ -413,6 +417,9 @@
               },
               "Idempotent-Replayed": {
                 "$ref": "#/components/headers/IdempotentReplayed"
+              },
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
               }
             },
             "content": {
@@ -438,6 +445,9 @@
               },
               "x-stratadb-snapshot": {
                 "$ref": "#/components/headers/Snapshot"
+              },
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
               }
             },
             "content": {
@@ -1097,6 +1107,9 @@
             "headers": {
               "Idempotent-Replayed": {
                 "$ref": "#/components/headers/IdempotentReplayed"
+              },
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
               }
             },
             "content": {
@@ -1118,6 +1131,13 @@
                           "description": "Each written key's new version; `null` for a slot whose part was applied more than a day before.",
                           "additionalProperties": {
                             "type": ["integer", "null"]
+                          }
+                        },
+                        "schemaWarnings": {
+                          "type": "array",
+                          "description": "Candidate schemas' violations (warn mode): written anyway. Absent when none.",
+                          "items": {
+                            "$ref": "#/components/schemas/SchemaWarning"
                           }
                         }
                       }
@@ -2777,6 +2797,252 @@
           }
         }
       }
+    },
+    "/changesets": {
+      "post": {
+        "tags": ["changesets"],
+        "operationId": "proposeChangeset",
+        "summary": "Stage key-value writes for an operator's review",
+        "description": "Nothing is written or locked. Answers the change set with a `diff` per key: its version now, previews of its value now and proposed, what the write does (`change`), the JSON fields it changes and any schema warnings. An operator approves (the writes are applied as ONE commit, only if every key is still at its staged version; otherwise `conflicted`) or rejects it; one not decided by `expiresAt` expires. Follow it with `GET /changesets/{id}`. Values are checked against their JSON Schemas now, and again at approval. Counts as one write against a write budget.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required: the same key answers the same change set (200, `Idempotent-Replayed: true`); another body under it is 409 `idempotency_conflict`. Must not start with `auto:` or `@`.",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["writes"],
+                "properties": {
+                  "writes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "type": "object",
+                      "required": ["key"],
+                      "properties": {
+                        "key": {
+                          "$ref": "#/components/schemas/KeyString"
+                        },
+                        "value": {
+                          "type": "string",
+                          "maxLength": 65536
+                        },
+                        "ttl": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "delete": {
+                          "const": true
+                        }
+                      }
+                    }
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 604800,
+                    "default": 86400
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A replay of the change set staged under this Idempotency-Key, or a dry run (`dryRun: true`, `outcome: \"would_stage\"`, the `diff`; nothing staged).",
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              },
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Changeset"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Staged: `status: \"pending\"`.",
+            "headers": {
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Changeset"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/changesets/{id}": {
+      "get": {
+        "tags": ["changesets"],
+        "operationId": "getChangeset",
+        "summary": "Where a change set this client staged stands",
+        "description": "Only the calling client's own change sets (any other id is 404), while they wait and for a day after the decision. With the operator's `note`, if any.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^cs_\\d{1,3}_[0-9a-f]{24}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The change set",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Changeset"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/schemas": {
+      "get": {
+        "tags": ["kv"],
+        "operationId": "listSchemas",
+        "summary": "The JSON Schemas values under your key prefixes must match",
+        "description": "The schemas whose prefix overlaps the token's key prefixes (every schema for a token with every key), each with a plain-language `summary`. With `prefix` (in the token's scope), only those that bear on keys under it. A value under a schema's prefix (the longest that has one) must be JSON that matches it, or the write answers 422 `schema_violation`. Up to about a minute behind an operator's change.",
+        "parameters": [
+          {
+            "name": "prefix",
+            "in": "query",
+            "required": false,
+            "description": "Only the schemas that apply to keys under this prefix.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The schemas, in prefix order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["schemas"],
+                  "properties": {
+                    "schemas": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/KeySchema"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2923,6 +3189,13 @@
         "description": "Seconds to wait before retrying.",
         "schema": {
           "type": "integer"
+        }
+      },
+      "SchemaWarnings": {
+        "description": "How many violations of candidate schemas (warn mode) the written values have; they were written anyway, and the body lists them. Absent when none.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
@@ -3112,6 +3385,8 @@
               "budget_exceeded",
               "approval_refused",
               "client_suspended",
+              "changeset_required",
+              "schema_violation",
               "overloaded",
               "unavailable",
               "misconfigured",
@@ -3134,6 +3409,13 @@
           "hint": {
             "type": "string",
             "description": "One sentence on what to do next."
+          },
+          "violations": {
+            "type": "array",
+            "description": "`schema_violation`: where the value fails its prefix's JSON Schema (at most 20), never the value.",
+            "items": {
+              "$ref": "#/components/schemas/SchemaWarning"
+            }
           }
         }
       },
@@ -3344,6 +3626,13 @@
           },
           "version": {
             "type": "integer"
+          },
+          "schemaWarnings": {
+            "type": "array",
+            "description": "The value's violations of a candidate schema (warn mode): written anyway. Absent when none.",
+            "items": {
+              "$ref": "#/components/schemas/SchemaWarning"
+            }
           }
         }
       },
@@ -3808,6 +4097,7 @@
               "existed",
               "undone",
               "nothing_to_undo",
+              "would_stage",
               "would_replay"
             ]
           }
@@ -3817,7 +4107,7 @@
       "Policy": {
         "type": "object",
         "description": "The operator's guard rails on a client (docs/api.md, \"Guard rails for agents\").",
-        "required": ["approval", "budget", "delegation"],
+        "required": ["approval", "budget", "delegation", "requireChangesets"],
         "properties": {
           "approval": {
             "type": ["object", "null"],
@@ -3846,6 +4136,20 @@
           "delegation": {
             "type": "boolean",
             "description": "Whether the client may mint tokens for sub-agents."
+          },
+          "requireChangesets": {
+            "type": ["object", "null"],
+            "description": "Writes under these key prefixes are refused (403 `changeset_required`) unless staged as a change set (`POST /changesets`) for an operator's review.",
+            "properties": {
+              "prefixes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       },
@@ -4067,6 +4371,259 @@
           "recorded": {
             "type": "boolean",
             "description": "False for `API_TOKEN`, whose requests are not recorded."
+          }
+        }
+      },
+      "SchemaWarning": {
+        "type": "object",
+        "description": "A value's violation of a JSON Schema: the key, a JSON Pointer into the value and the keyword that failed. Never the value.",
+        "required": ["key", "path", "keyword", "message"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "description": "JSON Pointer (RFC 6901); empty for the whole value."
+          },
+          "keyword": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "ChangesetDiffEntry": {
+        "type": "object",
+        "required": ["key", "op", "change", "version", "current", "proposed"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "op": {
+            "type": "string",
+            "enum": ["put", "delete"]
+          },
+          "change": {
+            "type": "string",
+            "enum": ["created", "updated", "deleted", "none"],
+            "description": "What the write does to the key as it was when staged (`none`: a delete of an absent key)."
+          },
+          "version": {
+            "type": ["integer", "null"],
+            "description": "The key's version when staged (null: absent). The commit requires it still."
+          },
+          "current": {
+            "type": ["object", "null"],
+            "description": "A value's size in UTF-8 bytes and its first 200 characters (`truncated` when longer); a large value (R2) only `size` and `large`. null when absent (current) or deleted (proposed).",
+            "properties": {
+              "size": {
+                "type": "integer"
+              },
+              "preview": {
+                "type": "string"
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "large": {
+                "const": true
+              },
+              "ttl": {
+                "type": "integer",
+                "description": "A staged value's time-to-live, in seconds from when it is applied."
+              }
+            }
+          },
+          "proposed": {
+            "type": ["object", "null"],
+            "description": "A value's size in UTF-8 bytes and its first 200 characters (`truncated` when longer); a large value (R2) only `size` and `large`. null when absent (current) or deleted (proposed).",
+            "properties": {
+              "size": {
+                "type": "integer"
+              },
+              "preview": {
+                "type": "string"
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "large": {
+                "const": true
+              },
+              "ttl": {
+                "type": "integer",
+                "description": "A staged value's time-to-live, in seconds from when it is applied."
+              }
+            }
+          },
+          "fields": {
+            "type": "object",
+            "description": "An update of a JSON object or array by one of the same kind: the parts it adds, removes or changes, by JSON Pointer (at most 32; `truncated` when there may be more).",
+            "required": ["changes", "truncated"],
+            "properties": {
+              "changes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["path", "op"],
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "op": {
+                      "type": "string",
+                      "enum": ["added", "removed", "changed"]
+                    }
+                  }
+                }
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            }
+          },
+          "schemaWarnings": {
+            "type": "array",
+            "description": "The value's violations of its prefix's candidate schema (warn mode).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "keyword": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Changeset": {
+        "type": "object",
+        "description": "Key-value writes staged for an operator's review (docs/api.md, \"Change sets\").",
+        "required": [
+          "id",
+          "client",
+          "status",
+          "createdAt",
+          "expiresAt",
+          "decidedAt",
+          "diff",
+          "note"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^cs_\\d{1,3}_[0-9a-f]{24}$"
+          },
+          "client": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "approved",
+              "applied",
+              "rejected",
+              "expired",
+              "conflicted"
+            ],
+            "description": "`pending`: waiting; `approved`: being applied; `applied`: written as one commit; `conflicted`: a key changed since it was staged, nothing written; `rejected`, `expired`: nothing written."
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          },
+          "decidedAt": {
+            "type": ["integer", "null"]
+          },
+          "diff": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangesetDiffEntry"
+            }
+          },
+          "versions": {
+            "type": "object",
+            "description": "`applied`: each written key's new version.",
+            "additionalProperties": {
+              "type": ["integer", "null"]
+            }
+          },
+          "changed": {
+            "type": "array",
+            "description": "`conflicted`: the keys whose version is no longer the staged one.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "staged": {
+                  "type": ["integer", "null"]
+                },
+                "now": {
+                  "type": ["integer", "null"]
+                }
+              }
+            }
+          },
+          "failure": {
+            "type": "object",
+            "description": "`conflicted` for another reason than a changed key.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          "note": {
+            "type": ["string", "null"],
+            "description": "The operator's note with the decision."
+          }
+        }
+      },
+      "KeySchema": {
+        "type": "object",
+        "description": "The JSON Schemas an operator set for a key prefix (docs/api.md, \"Key schemas\").",
+        "required": ["prefix", "schema", "candidate", "updatedAt", "summary"],
+        "properties": {
+          "prefix": {
+            "type": "string"
+          },
+          "schema": {
+            "description": "The enforced JSON Schema; null when the prefix has only a candidate."
+          },
+          "candidate": {
+            "description": "A schema being tried (warn mode): violations are reported, not refused. null for none."
+          },
+          "updatedAt": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the enforced schema asks, in plain lines per JSON Pointer."
+          },
+          "candidateSummary": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

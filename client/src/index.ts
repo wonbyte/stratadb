@@ -139,6 +139,8 @@ export type StrataErrorCode =
   | "budget_exceeded"
   | "approval_refused"
   | "client_suspended"
+  | "changeset_required"
+  | "schema_violation"
   | "overloaded"
   | "unavailable"
   | "misconfigured"
@@ -304,6 +306,11 @@ export interface PutResult {
   readonly replayed: boolean;
   /** True for a dry run: nothing was written. */
   readonly dryRun: boolean;
+  /**
+   * The value's violations of a candidate schema (one an operator is
+   * trying before enforcing it): written anyway; empty for none.
+   */
+  readonly schemaWarnings: readonly SchemaWarning[];
 }
 
 export interface DeleteOptions extends CallOptions {
@@ -478,6 +485,8 @@ export interface CommitResult {
    * takes no versions).
    */
   readonly dryRun: boolean;
+  /** Candidate schemas' violations: written anyway; empty for none. */
+  readonly schemaWarnings: readonly SchemaWarning[];
 }
 
 /** Options of `transactions.commit`. */
@@ -695,6 +704,109 @@ export interface QueueStats {
 /** A lease or queue write's options; a key is made when none is given. */
 export type KeyedOptions = { readonly idempotencyKey?: string } & CallOptions;
 
+/** A value as a change set's diff previews it. */
+export interface ValuePreview {
+  readonly size: number;
+  readonly preview?: string;
+  readonly truncated?: boolean;
+  readonly large?: true;
+  /** A staged value's time-to-live, in seconds from when it is applied. */
+  readonly ttl?: number;
+}
+
+/** A violation of a JSON Schema, by JSON Pointer and keyword. */
+export interface SchemaProblem {
+  readonly path: string;
+  readonly keyword: string;
+  readonly message: string;
+}
+
+/** A candidate schema's violation of a written value: a warning. */
+export interface SchemaWarning extends SchemaProblem {
+  readonly key: string;
+}
+
+/** One key of a change set: its version now, its value now and proposed. */
+export interface ChangesetDiffEntry {
+  readonly key: string;
+  readonly op: "put" | "delete";
+  /** What the write does to the key as it was when staged. */
+  readonly change: "created" | "updated" | "deleted" | "none";
+  readonly version: number | null;
+  readonly current: ValuePreview | null;
+  readonly proposed: ValuePreview | null;
+  /** An update of a JSON object or array: the parts it changes. */
+  readonly fields?: {
+    readonly changes: readonly {
+      readonly path: string;
+      readonly op: "added" | "removed" | "changed";
+    }[];
+    readonly truncated: boolean;
+  };
+  /** The value's violations of its prefix's candidate schema. */
+  readonly schemaWarnings?: readonly SchemaProblem[];
+}
+
+/** Where a change set stands. */
+export type ChangesetStatusName =
+  "pending" | "approved" | "applied" | "rejected" | "expired" | "conflicted";
+
+/** A change set: writes staged for an operator's review. */
+export interface Changeset {
+  readonly id: string;
+  readonly client: string;
+  readonly status: ChangesetStatusName;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly decidedAt: number | null;
+  readonly diff: readonly ChangesetDiffEntry[];
+  /** Applied: each key's new version. */
+  readonly versions?: Readonly<Record<string, number | null>>;
+  /** Conflicted: the keys that changed since they were staged. */
+  readonly changed?: readonly {
+    readonly key: string;
+    readonly staged: number | null;
+    readonly now: number | null;
+  }[];
+  readonly failure?: { readonly code: string; readonly reason: string };
+  /** The operator's note with the decision; null for none. */
+  readonly note: string | null;
+  /** The proposal was answered by an earlier one with the same key. */
+  readonly replayed?: boolean;
+}
+
+/** What a dry run of a proposal answers: the diff, nothing staged. */
+export interface ChangesetDryRun {
+  readonly dryRun: true;
+  readonly outcome: "would_stage";
+  readonly diff: readonly ChangesetDiffEntry[];
+}
+
+/** Options of `changesets.propose`. */
+export interface ProposeOptions extends CallOptions {
+  readonly idempotencyKey?: string;
+  /** How long it waits for a decision, in seconds (60 to 604800). */
+  readonly ttlSeconds?: number;
+  readonly dryRun?: boolean;
+}
+
+/** The JSON Schemas an operator set for a key prefix. */
+export interface KeySchema {
+  readonly prefix: string;
+  /** The enforced schema; null when the prefix has only a candidate. */
+  readonly schema: unknown;
+  /**
+   * A schema being tried: a value violating it is written, with
+   * `schemaWarnings` in the answer. null for none.
+   */
+  readonly candidate: unknown;
+  readonly updatedAt: number;
+  /** What the enforced schema asks, in plain lines per JSON Pointer. */
+  readonly summary: readonly string[];
+  /** The candidate's, when there is one. */
+  readonly candidateSummary?: readonly string[];
+}
+
 /** What the calling token may do (`whoami`). */
 export interface Whoami {
   /** "default" for `API_TOKEN`, otherwise the client's name. */
@@ -834,6 +946,7 @@ export class Strata {
   readonly ledger: LedgerApi;
   readonly leases: LeasesApi;
   readonly queues: QueuesApi;
+  readonly changesets: ChangesetsApi;
   readonly #options: StrataOptions;
   readonly #origin: string;
 
@@ -875,6 +988,28 @@ export class Strata {
     this.ledger = new LedgerApi(this);
     this.leases = new LeasesApi(this);
     this.queues = new QueuesApi(this);
+    this.changesets = new ChangesetsApi(this);
+  }
+
+  /**
+   * The JSON Schemas that apply to keys this token may touch (with
+   * `prefix`, to keys under it): a value written under a schema's prefix
+   * must match it, or the write fails with "schema_violation".
+   */
+  async schemas(
+    prefix?: string,
+    options: CallOptions = {},
+  ): Promise<KeySchema[]> {
+    if (prefix !== undefined) {
+      wellFormed(prefix, "prefix");
+    }
+    const response = await this.send({
+      method: "GET",
+      path: "/schemas",
+      query: { prefix },
+      signal: options.signal,
+    });
+    return json<{ schemas: KeySchema[] }>(response).schemas;
   }
 
   /** Whether stratadb answers its health check. Never throws. */
@@ -1280,6 +1415,7 @@ export class KvApi {
       outcome: string;
       version: number;
       dryRun?: boolean;
+      schemaWarnings?: SchemaWarning[];
     }>(response);
     return {
       key: body.key,
@@ -1289,6 +1425,7 @@ export class KvApi {
         body.outcome === "would_replay" ||
         response.headers.get("idempotent-replayed") === "true",
       dryRun: body.dryRun === true,
+      schemaWarnings: body.schemaWarnings ?? [],
     };
   }
 
@@ -1670,6 +1807,75 @@ export class KvApi {
   }
 }
 
+/**
+ * Change sets: key-value writes staged for an operator's review, applied
+ * as one commit when approved, only if no key changed since.
+ */
+export class ChangesetsApi {
+  constructor(private readonly client: Strata) {}
+
+  /**
+   * Stages writes; nothing is written. With `dryRun`, validates and
+   * answers the diff without staging.
+   */
+  propose(
+    writes: readonly TxnWrite[],
+    options: ProposeOptions & { readonly dryRun: true },
+  ): Promise<ChangesetDryRun>;
+  propose(
+    writes: readonly TxnWrite[],
+    options?: ProposeOptions,
+  ): Promise<Changeset>;
+  async propose(
+    writes: readonly TxnWrite[],
+    options: ProposeOptions = {},
+  ): Promise<Changeset | ChangesetDryRun> {
+    for (const write of writes) {
+      wellFormed(write.key, "key");
+      if ("value" in write) {
+        wellFormed(write.value, "value");
+      }
+    }
+    const response = await this.client.send({
+      method: "POST",
+      path: "/changesets",
+      headers: {
+        "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
+        ...dryRunHeader(options.dryRun),
+      },
+      json:
+        options.ttlSeconds === undefined
+          ? { writes }
+          : { writes, ttlSeconds: options.ttlSeconds },
+      signal: options.signal,
+    });
+    if (options.dryRun === true) {
+      return json<ChangesetDryRun>(response);
+    }
+    return {
+      ...json<Changeset>(response),
+      replayed: response.headers.get("idempotent-replayed") === "true",
+    };
+  }
+
+  /**
+   * Where one of this client's change sets stands; null when none is
+   * known (another client's, or purged a day after its decision).
+   */
+  async status(
+    id: string,
+    options: CallOptions = {},
+  ): Promise<Changeset | null> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/changesets/${segment(id, "id")}`,
+      accept: [404],
+      signal: options.signal,
+    });
+    return response.status === 404 ? null : json<Changeset>(response);
+  }
+}
+
 /** Transactions over several keys. */
 export class TransactionsApi {
   constructor(private readonly client: Strata) {}
@@ -1729,6 +1935,7 @@ export class TransactionsApi {
       versions?: Record<string, number>;
       outcome?: string;
       dryRun?: boolean;
+      schemaWarnings?: SchemaWarning[];
     }>(response);
     return {
       snapshot: body.snapshot ?? null,
@@ -1738,6 +1945,7 @@ export class TransactionsApi {
         body.outcome === "would_replay" ||
         response.headers.get("idempotent-replayed") === "true",
       dryRun: body.dryRun === true,
+      schemaWarnings: body.schemaWarnings ?? [],
     };
   }
 

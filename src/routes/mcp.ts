@@ -125,6 +125,8 @@ const INSTRUCTIONS = [
   "Several agents coordinate with leases and queues. `lease_acquire` gives a fencing `token`: renew before `expiresAt`, pass `fence: {lease, token}` on every write the lease guards (a lease named with the keys' {hash tag}), and stop at once on `lease_lost`. `queue_claim` hands out items with a `claimToken`: finish, then `queue_ack`; `queue_extend` for long work; `claim_lost` means another worker has it. Delivery is at least once, so make each item's work idempotent.",
   "Every key-value and ledger write tool (not the lease, queue and token tools) takes `dry_run: true`: it runs every check the write would (scope, conditions, balances, the idempotency key's earlier use) and answers `dryRun: true` with the `outcome` it would have, writing nothing, and spending no budget. It is a check at one moment, not a reservation: the real write may still be refused.",
   "Every change is recorded with the client that made it (`by` in kv_changes and ledger entries). `kv_undo` puts keys back as they were at a kv_changes cursor, as one conditional commit that never overwrites a later write; it reaches back five minutes at most and never undoes ledger entries.",
+  "Some key prefixes may need an operator's review: a write there answers `changeset_required`. Then stage the same writes with `changeset_propose` (nothing is written yet) and follow it with `changeset_status`: `applied` means written as one commit; `conflicted` means a key changed meanwhile (re-read, then propose again); `rejected` or `expired` means nothing was written.",
+  "Values under some key prefixes must match a JSON Schema: `schema_get` (or the resource `stratadb://schema/{prefix}`) shows the schemas that apply to your keys; a value that does not match answers `schema_violation`, whose `violations` give a JSON Pointer and keyword for each problem; `schemaWarnings` in a write's answer are the same for a schema not yet enforced, worth fixing before it is.",
   "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
 ].join(" ");
 
@@ -206,6 +208,9 @@ type McpToolName =
   | "queue_dead"
   | "kv_undo"
   | "my_activity"
+  | "changeset_propose"
+  | "changeset_status"
+  | "schema_get"
   | "whoami";
 
 interface Tool {
@@ -1415,6 +1420,110 @@ const TOOLS: readonly Tool[] = [
     read: async (response) => ({
       ok: true,
       value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "changeset_propose",
+    title: "Stage writes for review",
+    description: `Stages key-value writes (\`{key, value}\`, optionally with \`ttl\` seconds, or \`{key, delete: true}\`; at most ${MAX_TXN_WRITES}, values text up to 64 KiB) for an operator to review: nothing is written or locked. Returns the change set's \`id\`, \`status: "pending"\`, \`expiresAt\` and a \`diff\` (per key its \`change\`: created, updated, deleted or none; its version now; previews of the value now and proposed; for a JSON object or array, the \`fields\` changed by JSON Pointer; and any \`schemaWarnings\`). Once approved the writes are applied as one commit, only if no key changed since: follow with changeset_status. Use it where a direct write answers \`changeset_required\`, or for any change a person should see first. \`ttl_seconds\` (60 to 604800, default a day) is how long it waits.`,
+    inputSchema: object(
+      {
+        writes: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_TXN_WRITES,
+          items: object(
+            {
+              key: KEY,
+              value: { type: "string" },
+              ttl: { type: "integer", minimum: 1, maximum: MAX_TTL_SECONDS },
+              delete: { type: "boolean" },
+            },
+            ["key"],
+          ),
+        },
+        ttl_seconds: {
+          type: "integer",
+          minimum: 60,
+          maximum: 604_800,
+          description: "How long the change set waits for a decision.",
+        },
+        idempotency_key: IDEMPOTENCY_KEY,
+        dry_run: DRY_RUN,
+      },
+      ["writes"],
+    ),
+    outputSchema: output({
+      id: { type: "string" },
+      status: { type: "string" },
+      expiresAt: { type: "integer" },
+      diff: { type: "array" },
+      dryRun: { type: "boolean" },
+      replayed: { type: "boolean" },
+      idempotencyKey: { type: "string" },
+    }),
+    annotations: write(false, true),
+    build: (args) => {
+      const idempotencyKey = idempotencyKeyOf(args);
+      return {
+        method: "POST",
+        path: "/changesets",
+        json: {
+          writes: args["writes"],
+          ...(args["ttl_seconds"] === undefined
+            ? {}
+            : { ttlSeconds: args["ttl_seconds"] }),
+        },
+        headers: {
+          ...dryRunHeaders(args),
+          [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
+        },
+        idempotencyKey,
+      };
+    },
+    read: async (response) => ({
+      ok: true,
+      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "changeset_status",
+    title: "Follow a change set",
+    description:
+      "Where a change set this client staged stands: `pending` (waiting for an operator), `approved` (being applied), `applied` (written; `versions` has each key's new version), `conflicted` (a key changed since it was staged, listed in `changed`; nothing written: re-read and propose again), `rejected` or `expired` (nothing written). An operator's `note` with the decision says why. Known while it waits and for a day after it is decided.",
+    inputSchema: object(
+      {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "The change set's id, from changeset_propose.",
+        },
+      },
+      ["id"],
+    ),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: `/changesets/${encode(str(args, "id"))}`,
+    }),
+  },
+  {
+    name: "schema_get",
+    title: "Read the JSON Schemas for keys",
+    description:
+      "The JSON Schemas an operator set for key prefixes this token may touch: a value written under a prefix with a schema must be JSON that matches it (the longest matching prefix's), or the write answers `schema_violation`. Each has a `summary`: what the schema asks, in plain lines per JSON Pointer, to shape a value by. A `candidate` (with `candidateSummary`) is a schema being tried: violating it writes anyway, with `schemaWarnings` in the answer; it may soon be enforced. With `prefix`, only the schemas that bear on keys under it.",
+    inputSchema: object({
+      prefix: {
+        ...PREFIX,
+        description: "Only the schemas that apply to keys under this prefix.",
+      },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: "/schemas",
+      query: { prefix: opt(args, "prefix") },
     }),
   },
   {

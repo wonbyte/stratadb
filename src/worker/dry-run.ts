@@ -56,7 +56,8 @@ const ACCOUNT_PATH = /^\/ledger\/accounts\/[^/]+$/;
 /**
  * Whether a route has a dry run: `PUT` and `DELETE /kv/<key>`, `POST
  * /transactions/commit`, `PUT /ledger/accounts/<id>`, `POST
- * /ledger/transfers` and `POST /kv-undo`. `path` is the URL's path as
+ * /ledger/transfers`, `POST /kv-undo` and `POST /changesets` (which
+ * validates and builds its diff, and stages nothing). `path` is the URL's path as
  * sent (percent-encoded).
  */
 export function hasDryRun(method: string, path: string): boolean {
@@ -69,7 +70,8 @@ export function hasDryRun(method: string, path: string): boolean {
       return (
         path === "/transactions/commit" ||
         path === "/ledger/transfers" ||
-        path === "/kv-undo"
+        path === "/kv-undo" ||
+        path === "/changesets"
       );
     default:
       return false;
@@ -92,7 +94,7 @@ export function dryRunOf(
   if (!hasDryRun(method, path)) {
     throw new DomainError(
       "invalid_request",
-      "this route has no dry run; X-Stratadb-Dry-Run is for PUT and DELETE /kv/<key>, POST /transactions/commit, PUT /ledger/accounts/<id>, POST /ledger/transfers and POST /kv-undo",
+      "this route has no dry run; X-Stratadb-Dry-Run is for PUT and DELETE /kv/<key>, POST /transactions/commit, PUT /ledger/accounts/<id>, POST /ledger/transfers, POST /kv-undo and POST /changesets",
     );
   }
   return true;

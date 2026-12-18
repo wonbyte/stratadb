@@ -8,3 +8,11 @@ declare const coordinator: {
 export function badSelfApproval(id: string) {
   return coordinator.decideApproval(id, "approve", "request");
 }
+
+// A change set decided anywhere but the admin route is caught too.
+declare const changesets: {
+  decideChangeset(id: string, decision: string, requestId: string): object;
+};
+export function badSelfReview(id: string) {
+  return changesets.decideChangeset(id, "approve", "request");
+}

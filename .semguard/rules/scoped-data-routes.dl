@@ -3,7 +3,8 @@
 % A per-client token may hold a scope: key prefixes and a ledger level
 % (src/worker/clients.ts). The data routes (src/routes/kv.ts, routes/batch.ts,
 % routes/transactions.ts, routes/ledger.ts, routes/undo.ts,
-% routes/leases.ts, routes/queues.ts) check it with `requireKeys`,
+% routes/leases.ts, routes/queues.ts, routes/changesets.ts, routes/schemas.ts)
+% check it with `requireKeys`,
 % `requirePrefix` or `requireLedger` (src/worker/scope.ts) before any shard,
 % coordinator, read cache or R2 object is reached, so a refused request
 % changes nothing and reveals nothing (THREAT-MODEL.md, I5, I7, I9).
@@ -11,7 +12,8 @@
 % those modules that it calls or hands on (`{ POST: postTransfer }`): a
 % function that calls a scope check covers what it calls or hands on
 % after that line, and what it reaches that way. A call to a shard
-% (`callOwner`, `callSharedOwner`, `groupByOwner`, `coordinatorFor`, a
+% (`callOwner`, `callSharedOwner`, `groupByOwner`, `coordinatorFor`,
+% `coordinatorOfChangeset`, a
 % stub's `getByName`), to the read cache (`readThroughCache`) or to an R2
 % object (`readBlob`, `uploadBlob`, `discardBlob`, `ownedBucket`, or any
 % method called on the BACKUPS bucket itself, as `ctx.env.BACKUPS.head`;
@@ -21,7 +23,7 @@
 
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|undo|leases|queues)\.ts$").
+  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|undo|leases|queues|changesets|schemas)\.ts$").
 
 scope_check("src/worker/scope.ts#requireKeys").
 scope_check("src/worker/scope.ts#requirePrefix").
@@ -31,6 +33,7 @@ sink("src/cluster/router.ts#callOwner").
 sink("src/cluster/router.ts#callSharedOwner").
 sink("src/cluster/router.ts#groupByOwner").
 sink("src/coordinator/coordinator.ts#coordinatorFor").
+sink("src/coordinator/coordinator.ts#coordinatorOfChangeset").
 sink("src/kv/read-cache.ts#readThroughCache").
 sink("src/kv/large-values.ts#readBlob").
 sink("src/kv/large-values.ts#uploadBlob").
