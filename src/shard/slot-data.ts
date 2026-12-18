@@ -1112,6 +1112,7 @@ export function purgeSlot(sql: SqlStorage, slot: number): number {
   sql.exec("DELETE FROM kv_versions WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_slots WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_commits WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_commit_notes WHERE slot = ?", slot);
   sql.exec("DELETE FROM entries WHERE slot = ?", slot);
   sql.exec("DELETE FROM holds WHERE slot = ?", slot);
   sql.exec("DELETE FROM lost_legs WHERE slot = ?", slot);
@@ -1124,6 +1125,7 @@ export function purgeSlot(sql: SqlStorage, slot: number): number {
   // them; a promotion's copy never had them.
   const branches = dropBranchesOfSlot(sql, slot, Date.now());
   clearRestrictions(sql, slot);
+  dropCarveGuardsWhenUnused(sql);
   return branches;
 }
 
@@ -1173,7 +1175,8 @@ export function purgeRange(
  * of carves, from writing a placed key on the shard that gave it up, or
  * another key on a placement's shard (THREAT-MODEL.md, I62). Made by the
  * first carve or placement import that needs them (none before: a shard
- * with no placement pays nothing on its writes), and never dropped.
+ * with no placement pays nothing on its writes), and dropped again once
+ * the shard holds no restriction at all (dropCarveGuardsWhenUnused).
  */
 const CARVE_GUARD_STATEMENTS: readonly string[] = [
   `CREATE TRIGGER IF NOT EXISTS kv_versions_carve_guard_insert
@@ -1231,6 +1234,53 @@ const CARVE_GUARD_STATEMENTS: readonly string[] = [
                           AND substr(NEW.queue, 1, length(p.prefix)) <> p.prefix)))
      BEGIN SELECT RAISE(ABORT, 'the queue is not this shard''s to write'); END`,
 ];
+
+/**
+ * Drops the guard triggers, in the same order as made. Each guards only
+ * keys a row of `slot_prefixes` names (its WHEN clause), so with that
+ * table empty they refuse nothing, and dropping them changes no answer:
+ * the release before placements (a rollback) writes as it would with
+ * them. Any later restriction that needs them makes them again first
+ * (ensureCarveGuards, in the same transaction as it is written).
+ */
+const DROP_CARVE_GUARD_STATEMENTS: readonly string[] = [
+  "DROP TRIGGER IF EXISTS kv_versions_carve_guard_insert",
+  "DROP TRIGGER IF EXISTS kv_versions_carve_guard_update",
+  "DROP TRIGGER IF EXISTS leases_carve_guard_insert",
+  "DROP TRIGGER IF EXISTS leases_carve_guard_update",
+  "DROP TRIGGER IF EXISTS queue_items_carve_guard_insert",
+  "DROP TRIGGER IF EXISTS queue_items_carve_guard_update",
+];
+
+/**
+ * Drops the guard triggers once no restriction is left on this shard
+ * (every carve aborted, every carved or placed slot gone from it), so
+ * that its writes stop paying their probe (review). Cheap when there is
+ * nothing to drop: one read of `slot_prefixes`, one of `sqlite_master` (the triggers
+ * are made and dropped together, so the first stands for all).
+ * Must run inside the `transactionSync` that removed the last
+ * restriction, so that no write sees the restriction gone and the
+ * triggers still there, or the reverse (both refuse nothing then).
+ */
+export function dropCarveGuardsWhenUnused(sql: SqlStorage): void {
+  if (sql.exec("SELECT 1 FROM slot_prefixes LIMIT 1").toArray().length > 0) {
+    return;
+  }
+  const made =
+    sql
+      .exec(
+        `SELECT 1 FROM sqlite_master
+         WHERE type = 'trigger' AND name = 'kv_versions_carve_guard_insert'`,
+      )
+      .toArray().length > 0;
+  if (!made) {
+    return;
+  }
+  for (const statement of DROP_CARVE_GUARD_STATEMENTS) {
+    // semguard: -sql-text-from-constants -- the guard triggers' drops are module constants
+    sql.exec(statement);
+  }
+}
 
 /** Makes the guard triggers when one of `restrictions` needs them. */
 export function ensureCarveGuards(

@@ -34,7 +34,12 @@
  * when committed again; finish takes that as done.
  */
 
-import { DomainError, type Failure, type Result } from "../core/errors";
+import {
+  DomainError,
+  type ErrorCode,
+  type Failure,
+  type Result,
+} from "../core/errors";
 import type { KvRead, KvWrite } from "../kv/kv";
 import type { KvPartRef, KvPrepareOutcome } from "../kv/txn";
 import { errorFields, log, logRef } from "../core/log";
@@ -54,6 +59,12 @@ export interface KvTxnPart {
    * it on too. Absent from older Workers and records: null.
    */
   readonly by?: string | null;
+  /**
+   * A summary the Worker keeps with the transaction for its replay (an
+   * undo's plan, routes/undo.ts), on the first part only. Kept in the
+   * stored request's JSON, never handed to a shard. Absent: none.
+   */
+  readonly note?: string;
 }
 
 /** A multi-slot transaction to run. */
@@ -71,6 +82,13 @@ export interface KvTxnOutcome {
   readonly sequences: Readonly<Record<number, number>>;
   /** True when this was a retry of a committed transaction. */
   readonly replayed: boolean;
+  /**
+   * Present when the commit was decided but some part had neither a
+   * prepared row nor a commit record left (`transaction_not_prepared`):
+   * its slot has no sequence here, and whether its writes landed is not
+   * confirmed. Absent from older coordinators: none.
+   */
+  readonly incomplete?: Failure;
 }
 
 export type KvTxnState =
@@ -182,7 +200,7 @@ export const KV_COMMITTED_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const FORGET_BATCH = 256;
 
 /** Refusals that are a definite "no" vote; anything else is retried. */
-const NO_VOTE_CODES: ReadonlySet<string> = new Set([
+const NO_VOTE_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "invalid_request",
   // A part whose keys a tenant placement's prefix splits (shard-map.ts
   // requireWholeSlotParts): refused by the map, before any shard call.
@@ -245,6 +263,32 @@ function routingKey(part: KvTxnPart): string {
 }
 
 /**
+ * The answer for a committed transaction: its sequences, and, when some
+ * part had neither a prepared row nor a record left, why those slots have
+ * none (`incomplete`); when no part has one, that failure itself.
+ */
+function committedOutcome(
+  record: KvTxnRecord,
+  replayed: boolean,
+): Result<KvTxnOutcome> {
+  const sequences = record.sequences ?? {};
+  const unconfirmed = record.failure?.code === "transaction_not_prepared";
+  if (unconfirmed && Object.keys(sequences).length === 0) {
+    return { ok: false, error: record.failure };
+  }
+  return {
+    ok: true,
+    value: {
+      sequences,
+      replayed,
+      ...(unconfirmed && record.failure !== null
+        ? { incomplete: record.failure }
+        : {}),
+    },
+  };
+}
+
+/**
  * The multi-slot transaction protocol of one Coordinator object. Holds no
  * state of its own besides the table; the object passes in its storage.
  */
@@ -284,16 +328,7 @@ export class KvTxnEngine {
       throw error;
     }
     if (begun.state === "committed") {
-      if (
-        Object.keys(begun.sequences ?? {}).length === 0 &&
-        begun.failure?.code === "transaction_not_prepared"
-      ) {
-        return { ok: false, error: begun.failure };
-      }
-      return {
-        ok: true,
-        value: { sequences: begun.sequences ?? {}, replayed: true },
-      };
+      return committedOutcome(begun, true);
     }
     await this.armAlarm();
     let final: KvTxnRecord;
@@ -325,19 +360,7 @@ export class KvTxnEngine {
       };
     }
     if (final.state === "committed") {
-      if (
-        Object.keys(final.sequences ?? {}).length === 0 &&
-        final.failure?.code === "transaction_not_prepared"
-      ) {
-        return { ok: false, error: final.failure };
-      }
-      return {
-        ok: true,
-        value: {
-          sequences: final.sequences ?? {},
-          replayed: final.replayed,
-        },
-      };
+      return committedOutcome(final, final.replayed);
     }
     return {
       ok: false,
@@ -430,6 +453,36 @@ export class KvTxnEngine {
       );
     }
     return (await this.drive(txnId)).state;
+  }
+
+  /**
+   * A committed transaction's sequences and the note it was run with,
+   * when `fingerprint` is its own and every part's sequence is known;
+   * otherwise null (not committed, forgotten, another request under the
+   * id, or a part whose record was gone at commit). Read-only.
+   */
+  committedNote(
+    txnId: string,
+    fingerprint: string,
+  ): {
+    readonly sequences: Readonly<Record<number, number>>;
+    readonly note: string | null;
+  } | null {
+    const record = this.read(txnId);
+    if (
+      record === null ||
+      record.state !== "committed" ||
+      record.fingerprint !== fingerprint ||
+      record.failure !== null ||
+      record.sequences === null ||
+      record.parts.some((part) => record.sequences?.[part.slot] === undefined)
+    ) {
+      return null;
+    }
+    return {
+      sequences: record.sequences,
+      note: record.parts[0]?.note ?? null,
+    };
   }
 
   /** The stored state of a transaction, or null. For operators and tests. */

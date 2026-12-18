@@ -13,7 +13,13 @@ import {
   coordinatorOfChangeset,
   type Coordinator,
 } from "../../src/coordinator/coordinator";
-import { call, callJson, unique } from "../support/helpers";
+import {
+  ChangesetEngine,
+  changesetCommitKey,
+} from "../../src/coordinator/changesets";
+import { slotOf } from "../../src/slots/partition";
+import { shardStub } from "../support/cluster";
+import { call, callJson, initialOwner, unique } from "../support/helpers";
 import { runtimeNow } from "../support/clock";
 
 async function stage(
@@ -100,6 +106,133 @@ describe("change set decisions", () => {
       )
     ).json<{ changes: { key: string }[] }>();
     expect(feed.changes).toHaveLength(1);
+  });
+
+  it("ends applied, with the failure, when a commit across slots was decided but its parts' records are gone", async () => {
+    const tag = unique("np");
+    const [a, b] = [`{${tag}-a}:k`, `{${tag}-b}:k`];
+    const { id } = await stage([
+      { key: a, value: "v" },
+      { key: b, value: "v" },
+    ]);
+    const stub = coordinatorOfChangeset(env, id);
+    let commits = 0;
+    await runInDurableObject(stub, async (instance: Coordinator, state) => {
+      // kv-commits' answer for a transaction it decided committed whose
+      // parts' prepared rows and records are gone: every resend gets it.
+      const engine = new ChangesetEngine(
+        state.storage,
+        env,
+        () => instance["poolIndex"](),
+        () => {
+          commits += 1;
+          return Promise.resolve({
+            ok: false,
+            error: {
+              code: "transaction_not_prepared",
+              reason: "committed; the part in slot 1 had no prepared part",
+            },
+          });
+        },
+        () => Promise.resolve(null),
+      );
+      expect(engine.decide(id, "approve", null)).toBe(true);
+      await engine.apply(id, "test");
+      // Review: it stayed approved, tried again by the alarm without end.
+      await engine.apply(id, "again");
+    });
+    expect(commits).toBe(1);
+    const seen = await stub.changesetStatus(id, "default");
+    expect(seen).toMatchObject({
+      state: "applied",
+      versions: { [a]: null, [b]: null },
+      failure: { code: "transaction_not_prepared" },
+    });
+  });
+
+  it("ends applied, with the failure, when only some parts' records are gone", async () => {
+    const tag = unique("np-some");
+    const [a, b] = [`{${tag}-a}:k`, `{${tag}-b}:k`];
+    const { id } = await stage([
+      { key: a, value: "v" },
+      { key: b, value: "v" },
+    ]);
+    const stub = coordinatorOfChangeset(env, id);
+    await runInDurableObject(stub, async (instance: Coordinator, state) => {
+      // kv-commits' answer for a transaction decided committed whose part
+      // in a's slot had no prepared row and no record left: b's sequence
+      // only, and why a's is missing.
+      const engine = new ChangesetEngine(
+        state.storage,
+        env,
+        () => instance["poolIndex"](),
+        () =>
+          Promise.resolve({
+            ok: true,
+            value: {
+              sequences: { [slotOf(b)]: 7 },
+              replayed: false,
+              incomplete: {
+                code: "transaction_not_prepared",
+                reason: "committed; the part in slot 1 had no prepared part",
+              },
+            },
+          }),
+        () => Promise.resolve(null),
+      );
+      expect(engine.decide(id, "approve", null)).toBe(true);
+      await engine.apply(id, "test");
+    });
+    const seen = await stub.changesetStatus(id, "default");
+    // Review: it ended applied with a null version and no failure, which
+    // read as written.
+    expect(seen).toMatchObject({
+      state: "applied",
+      versions: { [a]: null, [b]: 7 },
+      failure: { code: "transaction_not_prepared" },
+    });
+  });
+
+  it("ends conflicted as suspended, when its commit was settled on its shard before a resume", async () => {
+    const key = `{${unique("settled")}}:k`;
+    const { id } = await stage([{ key, value: "v" }]);
+    const stub = coordinatorOfChangeset(env, id);
+    const fingerprint = await runInDurableObject(
+      stub,
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{
+            fingerprint: string;
+          }>("SELECT fingerprint FROM changesets WHERE id = ?", id)
+          .one().fingerprint,
+    );
+    // A release while the client was suspended left its stand-in on the
+    // shard, and the change set stayed approved (the coordinator went away
+    // before ending it); the client was resumed before the alarm.
+    expect(
+      await shardStub(initialOwner(key)).settleCommitKey(
+        key,
+        changesetCommitKey(id),
+        fingerprint,
+      ),
+    ).toEqual({ ok: true, value: false });
+    await runInDurableObject(stub, async (instance: Coordinator, state) => {
+      const engine = new ChangesetEngine(
+        state.storage,
+        env,
+        () => instance["poolIndex"](),
+        () => Promise.reject(new Error("one slot: no coordinator commit")),
+        () => Promise.resolve(null),
+      );
+      expect(engine.decide(id, "approve", null)).toBe(true);
+      await engine.apply(id, "test");
+    });
+    // Review: it read `idempotency_conflict`, which tells the agent
+    // nothing true; the release meant client_suspended.
+    expect(await stub.changesetStatus(id, "default")).toMatchObject({
+      state: "conflicted",
+      failure: { code: "client_suspended" },
+    });
   });
 
   it("deletes a decided change set's record after it is kept", async () => {

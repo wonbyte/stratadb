@@ -31,7 +31,10 @@ idempotent(readLatest). idempotent(readSlots). idempotent(resolve).
 idempotent(resolveKv). idempotent(restoredEntries). idempotent(restoredHolds).
 idempotent(restoredItems). idempotent(restoredKvCommits).
 idempotent(restoredKvParts). idempotent(restoredScan). idempotent(scanKeys).
-idempotent(kvChanges).
+idempotent(kvChanges). idempotent(commitNote). idempotent(kvCommittedNote).
+% Settles a one-slot commit's key for good; asked again, answers the same
+% (kv.ts settleCommitKey).
+idempotent(settleCommitKey).
 idempotent(status). idempotent(promotionOf). idempotent(committedLeg).
 idempotent(hasPromotion). idempotent(endPromotion). idempotent(reopenPromotion).
 % Dry runs: each rehearses a write in a transaction it rolls back

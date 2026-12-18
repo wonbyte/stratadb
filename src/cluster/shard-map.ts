@@ -221,6 +221,36 @@ export function ownerOfKey(map: ShardMap, key: string): string {
   return placed ?? ownerOfSlot(map, slot);
 }
 
+/** Whether `name` is a placement's shard (see placementShardName). */
+export function isPlacementShardName(name: string): boolean {
+  return /^placement-\d+-shard-\d+$/.test(name);
+}
+
+/**
+ * Whether a restored copy of `source` speaks for `key` (or for every key
+ * under a prefix that names a whole hash tag, which `key` then is), by
+ * `map`. A copy holds its slots whole: the restrictions that split a
+ * slot between its owner and a placement's shard are not restored with
+ * it. So a copy of a slot's owner says nothing true about the keys a
+ * placement holds, and a copy of a placement's shard nothing about the
+ * keys outside it: either would read as "absent" and be deleted. A key
+ * placed by `map` needs a copy of exactly its placement's shard (those
+ * never change); any other key a copy of a main shard (which one held
+ * the slot then is the copy's own check, as slots move between them).
+ * A prefix with a whole tag lies wholly inside or wholly outside each
+ * placement (validatePlacementPrefix), so its own route decides it.
+ */
+export function copySpeaksFor(
+  map: ShardMap,
+  source: string,
+  key: string,
+): boolean {
+  const placement = placementOfKey(map, key);
+  const placed =
+    placement === null ? null : placedOwner(placement, slotOf(key));
+  return placed === null ? !isPlacementShardName(source) : source === placed;
+}
+
 /** The placement shards that hold a slot of some placement. */
 export function placementShards(map: ShardMap): string[] {
   const names = new Set<string>();

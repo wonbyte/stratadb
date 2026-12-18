@@ -1,4 +1,7 @@
+import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { coordinatorFor } from "../../src/coordinator/coordinator";
 import type { KvSnapshot } from "../../src/kv/kv";
 import { routingKey, slotOf } from "../../src/slots/partition";
 import { MAX_COMMIT_BODY_BYTES } from "../../src/routes/transactions";
@@ -388,6 +391,46 @@ describe("POST /transactions/read and /transactions/commit", () => {
     const read = await callJson("POST", "/transactions/read", { keys: [a, b] });
     expect(read.status).toBe(422);
     await read.body?.cancel();
+  });
+
+  it("says so when a commit across slots was decided but a part's record is gone", async () => {
+    const t = unique("gone");
+    const [a, b] = [`{${t}-a}:k`, `{${t}-b}:k`];
+    expect(slotOf(a)).not.toBe(slotOf(b));
+    const body = {
+      writes: [
+        { key: a, value: "1" },
+        { key: b, value: "2" },
+      ],
+    };
+    const key = unique("txn");
+    const first = await commit(body, key);
+    expect(first.status).toBe(200);
+    expect(await first.json()).not.toHaveProperty("failure");
+    // As the coordinator records a commit whose part in a's slot had no
+    // prepared row and no record left (kv-commits.ts finish): a restored
+    // copy rolled back to before its prepare, or a record expired.
+    await runInDurableObject(coordinatorFor(env, key), (_instance, state) => {
+      state.storage.sql.exec(
+        `UPDATE kv_txns SET sequences = json_remove(sequences, '$."' || ? || '"'),
+                            failure_code = 'transaction_not_prepared',
+                            failure_reason = 'committed; a part had no record left'
+         WHERE txn_id = ?`,
+        String(slotOf(a)),
+        key,
+      );
+    });
+    const retry = await commit(body, key);
+    expect(retry.status).toBe(200);
+    // Review: the answer dropped it, a null version with nothing to say
+    // that the write was not confirmed.
+    const answer = await retry.json<{
+      versions: Record<string, number | null>;
+      failure?: { code: string };
+    }>();
+    expect(answer.versions[a]).toBeNull();
+    expect(answer.versions[b]).toBeTypeOf("number");
+    expect(answer.failure?.code).toBe("transaction_not_prepared");
   });
 
   it("requires the Idempotency-Key header on commit", async () => {

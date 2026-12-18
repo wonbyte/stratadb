@@ -68,7 +68,12 @@
  */
 
 import { loadConfig } from "../core/config";
-import { DomainError, type Failure, type Result } from "../core/errors";
+import {
+  DomainError,
+  type ErrorCode,
+  type Failure,
+  type Result,
+} from "../core/errors";
 import {
   credentialLapse,
   type CredentialLapse,
@@ -299,7 +304,11 @@ export interface SagaStepView {
   readonly keys?: readonly string[];
   /** A transfer step's transfer. */
   readonly transfer?: TransferRequest;
-  /** Applied key-value step: each written key's new version (null: deleted). */
+  /**
+   * Applied key-value step: each written key's new version. Null for a
+   * delete, or for a value written across slots whose part's record was
+   * gone (KvTxnOutcome.incomplete): decided, but not confirmed.
+   */
   readonly versions?: Readonly<Record<string, number | null>>;
   readonly compensation: "restore" | "kv" | "transfer" | "none";
   /** A compensating transfer's id. */
@@ -552,23 +561,25 @@ type Outcome =
   | { readonly kind: "unknown"; readonly failure: Failure }
   | { readonly kind: "in_doubt"; readonly failure: Failure };
 
-/** Refusals after which a key-value commit certainly wrote nothing. */
-const KV_DEFINITE: ReadonlySet<string> = new Set([
+/**
+ * Refusals after which a key-value commit certainly wrote nothing: those a
+ * shard's commit or this object's kv-commits engine answers (the Worker's
+ * own refusals, scope and schemas, are made before a saga is started).
+ * Not `transaction_not_prepared`: kv-commits answers it for a transaction
+ * it decided committed whose parts' records are gone, so the writes may
+ * have landed (sendKv makes it in doubt).
+ */
+const KV_DEFINITE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "invalid_request",
   "idempotency_conflict",
   "keys_not_colocated",
   "payload_too_large",
   "lease_lost",
-  "forbidden",
-  "schema_violation",
-  "changeset_required",
-  "transaction_not_prepared",
 ]);
 
 /** Refusals after which a transfer certainly moved nothing. */
-const TRANSFER_DEFINITE: ReadonlySet<string> = new Set([
+const TRANSFER_DEFINITE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "invalid_request",
-  "forbidden",
   "account_not_found",
   "insufficient_funds",
   "balance_limit_exceeded",
@@ -1634,6 +1645,13 @@ export class SagaEngine {
           ? { kind: "replan", failure }
           : { kind: "failed", failure };
       }
+      if (error.code === "transaction_not_prepared") {
+        // Decided committed, with no record of its parts left: the writes
+        // may have landed, and a resend can only answer the same. In
+        // doubt, for an operator: never failed, which would skip
+        // compensating it (review).
+        return { kind: "in_doubt", failure };
+      }
       if (KV_DEFINITE.has(error.code)) {
         return { kind: "failed", failure };
       }
@@ -1951,7 +1969,10 @@ export class SagaEngine {
 
   /**
    * Gives back, once, the budget reserved for what never ran: the action
-   * of a step not applied, the compensation of a step not compensated.
+   * of a step not applied, the compensation of a step whose compensation
+   * was never sent. A step still `compensating` (an abandoned saga's) may
+   * have had its compensation applied, its outcome unknown: its
+   * reservation stays counted, as the budget must never under-count.
    * Best effort: a reservation not given back stays counted.
    */
   private async releaseUnused(row: SagaRow): Promise<void> {
@@ -1971,7 +1992,7 @@ export class SagaEngine {
         const state = steps[reservation.step]?.state ?? "skipped";
         return reservation.part === "action"
           ? state === "pending" || state === "failed" || state === "skipped"
-          : state !== "compensated";
+          : state !== "compensated" && state !== "compensating";
       },
     );
     await Promise.all(

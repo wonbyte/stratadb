@@ -514,6 +514,84 @@ describe("a saga that fails", () => {
   });
 });
 
+describe("an abandoned saga's budget", () => {
+  it("keeps counted a compensation that was sent (review: it was given back)", async () => {
+    const agent = await createClient({
+      approval: { transferOverMinor: 100 },
+      budget: { transferMinorPerDay: 10_000 },
+    });
+    const { bank, user } = await funded(1_000);
+    const shop = await account("shop", "shard-2");
+    const big = unique("big");
+    const saga = await started(
+      {
+        steps: [
+          {
+            transfer: {
+              transferId: unique("pay"),
+              fromAccount: user,
+              toAccount: shop,
+              amount: 50,
+            },
+            compensation: { transfer: { transferId: unique("refund") } },
+          },
+          {
+            transfer: {
+              transferId: big,
+              fromAccount: user,
+              toAccount: shop,
+              amount: 200,
+            },
+            compensation: "none",
+          },
+        ],
+      },
+      { token: agent.token },
+    );
+    expect(saga.waiting).toBe("approval");
+    // The shop spends what it was paid: the refund is refused each time.
+    const spent = await callJson(
+      "POST",
+      "/ledger/transfers",
+      { fromAccount: shop, toAccount: bank, amount: 50 },
+      { "idempotency-key": unique("spend") },
+    );
+    expect(spent.status, await spent.clone().text()).toBe(201);
+    await spent.body?.cancel();
+    const held = await (
+      await call(`/ledger/transfers/${big}`)
+    ).json<{ approvalId: string }>();
+    await (
+      await call(`/admin/approvals/${held.approvalId}/reject`, {
+        method: "POST",
+      })
+    ).body?.cancel();
+    let view = await recover(saga.id);
+    for (let tries = 0; view.status === "compensating"; tries += 1) {
+      expect(tries).toBeLessThan(MAX_SAGA_ATTEMPTS + 2);
+      // semguard: -typescript/no-await-in-loop -- one retry after another
+      view = await recover(saga.id);
+    }
+    expect(view.status).toBe("stuck");
+    expect(view.steps[0]).toMatchObject({ state: "compensating" });
+    const abandoned = await callJson(
+      "POST",
+      `/admin/sagas/${saga.id}/abandon`,
+      {},
+    );
+    expect(abandoned.status).toBe(200);
+    await abandoned.body?.cancel();
+    // The recovery alarm gives back what an ended saga did not use. Kept:
+    // the payment (applied) and its refund (sent, its outcome not known
+    // to be nothing). Given back: the big transfer, never applied.
+    await recover(saga.id);
+    const whoami = await (
+      await as(agent.token, "GET", "/whoami")
+    ).json<{ budget: { client: { transfer: { used: number } } } }>();
+    expect(whoami.budget.client.transfer.used).toBe(100);
+  });
+});
+
 describe("guard rails mid-saga", () => {
   const POLICY = { approval: { transferOverMinor: 100 }, delegation: true };
 

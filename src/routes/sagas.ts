@@ -40,7 +40,12 @@
  */
 
 import { sha256Hex } from "../core/digest";
-import { DomainError, unwrap, type Result } from "../core/errors";
+import {
+  DomainError,
+  type ErrorCode,
+  unwrap,
+  type Result,
+} from "../core/errors";
 import { withRetry } from "../core/retry";
 import { requireWholeParts } from "../cluster/router";
 import {
@@ -600,7 +605,7 @@ async function reserveSagaBudget(
 }
 
 /** Refusals after which nothing of the saga was recorded. */
-const NOT_STARTED: ReadonlySet<string> = new Set([
+const NOT_STARTED: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "invalid_request",
   "idempotency_conflict",
   "rate_limited",

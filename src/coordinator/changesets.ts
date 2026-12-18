@@ -43,6 +43,8 @@
 import {
   capture,
   DomainError,
+  isMissingMethod,
+  type ErrorCode,
   type Failure,
   type Result,
 } from "../core/errors";
@@ -220,6 +222,13 @@ export interface StagedWrite {
 
 /** What the Worker hands a coordinator to stage. */
 export interface ChangesetProposal {
+  /**
+   * Where it was proposed from: `branch:<id>` for a branch's proposal
+   * (routes/branches.ts), `direct` for POST /changesets. Absent from an
+   * older Worker: stored as unknown, which a discard counts as possibly
+   * the branch's own (`reserveDiscard`).
+   */
+  readonly proposedFrom?: string;
   readonly client: string;
   /** The client-scoped Idempotency-Key (scope.ts storedIdempotencyKey). */
   readonly idempotencyKey: string;
@@ -246,7 +255,13 @@ export interface ChangesetView {
     readonly staged: number | null;
     readonly now: number | null;
   }[];
-  /** Conflicted for another reason than a changed key. */
+  /**
+   * Conflicted for another reason than a changed key; or applied with
+   * `transaction_not_prepared`: the commit across slots was decided, but
+   * the record of some or every part is gone (expired, or a restored copy
+   * rolled back to before its prepare), so its keys' versions are null and
+   * their writes are not confirmed: read the keys to check.
+   */
   readonly failure?: { readonly code: string; readonly reason: string };
   /** The operator's note with the decision, for the agent; null for none. */
   readonly note: string | null;
@@ -285,6 +300,15 @@ export function validateChangesetId(id: string): string {
  * PROPOSING_GRACE_MS, the same hour).
  */
 export const DISCARD_HOLD_MS = 3_600_000;
+
+/**
+ * The coordinator migration that records where a change set was proposed
+ * from (version 12; ChangesetProposal.proposedFrom): a nullable column, which
+ * code from before never names. NULL for rows staged before it.
+ */
+export const PROPOSED_FROM_MIGRATION: Migration["statements"] = [
+  "ALTER TABLE changesets ADD COLUMN proposed_from TEXT",
+];
 
 /**
  * The coordinator migration that adds discarded proposals' keys
@@ -357,7 +381,7 @@ type WriteRow = {
 };
 
 /** Commit failures that are a definite "no": the change set conflicted. */
-const DEFINITE_FAILURES: ReadonlySet<string> = new Set([
+const DEFINITE_FAILURES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "transaction_conflict",
   "precondition_failed",
   "invalid_request",
@@ -369,6 +393,42 @@ const DEFINITE_FAILURES: ReadonlySet<string> = new Set([
   // refused the apply, I45): nothing was applied, nothing is held.
   "client_suspended",
 ]);
+
+/** A change set's commit: each key's version, and why some are unknown. */
+interface Committed {
+  readonly versions: Record<string, number | null>;
+  readonly failure?: { readonly code: string; readonly reason: string };
+}
+
+/**
+ * A commit refused for its own key: under `@@changeset:<id>`, which no
+ * client can send and which carries one fingerprint, the only record that
+ * refuses it is the stand-in a release while the client was suspended
+ * left on its shard (settleSuspended; kv.ts settleCommitKey). The change
+ * set then ends as that release meant: `client_suspended`.
+ */
+function settledOrAs(
+  error: DomainError,
+  id: string,
+  requestId: string,
+): DomainError {
+  if (error.code !== "idempotency_conflict") {
+    return error;
+  }
+  // The shard's own answer, kept in the log: the change set shows only
+  // what it means. Its code only: a domain error's reason is not logged
+  // (errorFields), as it may name what the request carried (G1).
+  const errorCode: ErrorCode = error.code;
+  log("warn", "change set commit refused by its settled key", {
+    requestId,
+    changesetRef: logRef(id),
+    errorCode,
+  });
+  return new DomainError(
+    "client_suspended",
+    "the change set's commit was settled as not applied while its client was suspended",
+  );
+}
 
 function isTerminal(state: ChangesetState): boolean {
   return (
@@ -474,8 +534,8 @@ export class ChangesetEngine {
         const expiresAt = now + proposal.ttlMs;
         this.sql.exec(
           `INSERT INTO changesets (id, client, idempotency_key, fingerprint,
-             state, created_at, expires_at, diff, due_at)
-           VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+             state, created_at, expires_at, diff, due_at, proposed_from)
+           VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
           id,
           proposal.client,
           proposal.idempotencyKey,
@@ -484,6 +544,7 @@ export class ChangesetEngine {
           expiresAt,
           JSON.stringify(proposal.diff),
           expiresAt,
+          proposal.proposedFrom ?? null,
         );
         proposal.writes.forEach((write, index) => {
           this.sql.exec(
@@ -511,9 +572,18 @@ export class ChangesetEngine {
    * held for DISCARD_HOLD_MS so that `propose` refuses it, and a
    * proposal still in flight can no longer stage. Repeating it answers
    * the same. Another client's change set under the key does not count:
-   * this client's proposal could never replay it.
+   * this client's proposal could never replay it. Nor, with `branch`,
+   * does one proposed from elsewhere (POST /changesets, or another
+   * branch, by where it was proposed from), which the client staged under a key it used
+   * again: the branch's proposal could never replay that either. One of
+   * unknown provenance (staged by code from before it was kept) counts.
    */
-  reserveDiscard(idempotencyKey: string, client: string, now: number): boolean {
+  reserveDiscard(
+    idempotencyKey: string,
+    client: string,
+    now: number,
+    branch?: string,
+  ): boolean {
     return this.storage.transactionSync(() => {
       this.sql.exec(
         `DELETE FROM changeset_discards WHERE (idempotency_key, client) IN
@@ -521,14 +591,19 @@ export class ChangesetEngine {
             WHERE expires_at <= ? ORDER BY expires_at LIMIT 16)`,
         now,
       );
-      const staged =
-        this.sql
-          .exec(
-            "SELECT 1 FROM changesets WHERE idempotency_key = ? AND client = ?",
-            idempotencyKey,
-            client,
-          )
-          .toArray().length > 0;
+      const staged = this.sql
+        .exec<{ proposed_from: string | null }>(
+          "SELECT proposed_from FROM changesets WHERE idempotency_key = ? AND client = ?",
+          idempotencyKey,
+          client,
+        )
+        .toArray()
+        .some(
+          ({ proposed_from: from }) =>
+            branch === undefined ||
+            from === null ||
+            from === `branch:${branch}`,
+        );
       if (staged) {
         return false;
       }
@@ -693,23 +768,47 @@ export class ChangesetEngine {
         return;
       }
       ticket = gate;
-      const versions = await this.commit(
+      const committed = await this.commit(
         row,
         txnId,
         reads,
         kvWrites,
         requestId,
       );
-      this.finish(id, "applied", { versions });
+      this.applied(id, committed, requestId);
       outcome = { status: 200, error: null };
-      log("info", "change set applied", {
-        requestId,
-        changesetRef: logRef(id),
-      });
     } catch (error) {
+      if (
+        error instanceof DomainError &&
+        error.code === "transaction_not_prepared"
+      ) {
+        // The commit across slots was decided committed, but some part's
+        // prepared row and record are gone (its record expired, or a
+        // restore lost it): every resend answers the same, and its
+        // versions are not known. Ended `applied`, with the failure for
+        // an operator to check those keys, instead of tried again
+        // without end (review).
+        outcome = { status: 500, error: error.code };
+        this.finish(id, "applied", {
+          versions: Object.fromEntries(
+            writes.map((write) => [write.key, null]),
+          ),
+          failure: { code: error.code, reason: error.message },
+        });
+        log("warn", "change set applied without its parts' records", {
+          requestId,
+          changesetRef: logRef(id),
+        });
+        return;
+      }
       if (error instanceof DomainError && DEFINITE_FAILURES.has(error.code)) {
         outcome = { status: 409, error: error.code };
-        await this.conflicted(row, writes, error, requestId);
+        await this.conflicted(
+          row,
+          writes,
+          settledOrAs(error, id, requestId),
+          requestId,
+        );
         return;
       }
       const attempts = row.attempts + 1;
@@ -799,8 +898,10 @@ export class ChangesetEngine {
    * that was not decided before. Across slots, a commit still preparing is
    * decided abort and its locks released; one decided commit is finished,
    * since a part of it may be in already (atomicity, I8), and the change
-   * set is applied. In one slot, a commit already in (a replay, found by a
-   * dry run, which applies nothing) is applied; otherwise nothing is, and
+   * set is applied. In one slot, a commit already in (its record, which
+   * the shard settles for good: kv.ts settleCommitKey) is applied;
+   * otherwise nothing is, ever (the shard refuses the commit from then
+   * on), and
    * the change set ends conflicted with the failure `client_suspended`
    * (terminal: resuming the client does not bring it back; the agent
    * proposes again). An unknown outcome throws, and the alarm tries again.
@@ -829,52 +930,86 @@ export class ChangesetEngine {
       });
       decided = state === "committed";
     } else {
-      // Whether the one-slot commit is in, by a dry run of it: a replay
-      // or not. Not a durable record: a commit the route sent before this
-      // object was reset, still on its way to a shard the suspension has
-      // not reached, can land after this releases the change set; once
-      // the shard holds the suspension, it refuses it (THREAT-MODEL I64).
+      // Whether the one-slot commit is in, settled on its shard for good
+      // (kv.ts settleCommitKey): its record, or else a stand-in under its
+      // key that refuses the commit should it still arrive (sent before
+      // this object was reset, on its way to a shard the suspension has
+      // not reached; THREAT-MODEL I64).
+      const together = [
+        ...writes.map((write) => write.key),
+        ...reads.map((read) => read.key),
+      ];
       try {
-        decided = (
-          await callOwner(
-            this.env,
-            [first.key],
-            (shard) =>
-              shard.dryRunCommit({
-                reads,
-                writes,
-                idempotencyKey: txnId,
-                fingerprint: row.fingerprint,
-                by: row.client,
-              }),
-            {
-              together: [
-                ...writes.map((write) => write.key),
-                ...reads.map((read) => read.key),
-              ],
-            },
-          )
-        ).replayed;
+        decided = await callOwner(
+          this.env,
+          [first.key],
+          (shard) => shard.settleCommitKey(first.key, txnId, row.fingerprint),
+          { together },
+        );
       } catch (error) {
-        if (!(
-          error instanceof DomainError && DEFINITE_FAILURES.has(error.code)
-        )) {
+        if (!isMissingMethod(error)) {
           throw error;
         }
-        // A definite refusal of the rehearsal: the commit is not in.
+        // A shard from before it, during a deploy: a dry run, a replay or
+        // not, as before, which leaves that window open.
+        decided = await this.rehearsedReplay(
+          row,
+          txnId,
+          reads,
+          writes,
+          together,
+        );
       }
     }
     if (decided) {
       // Decided before the suspension: its replay gives the versions.
-      const versions = await this.commit(row, txnId, reads, writes, requestId);
-      this.finish(row.id, "applied", { versions });
-      log("info", "change set applied", {
-        requestId,
-        changesetRef: logRef(row.id),
-      });
+      const committed = await this.commit(row, txnId, reads, writes, requestId);
+      this.applied(row.id, committed, requestId);
       return;
     }
     await this.conflicted(row, [], refusal, requestId);
+  }
+
+  /**
+   * Whether a one-slot commit is in, by a dry run of it (a replay or
+   * not): for a shard from before settleCommitKey. Not a durable record.
+   */
+  private async rehearsedReplay(
+    row: ChangesetRow,
+    txnId: string,
+    reads: readonly KvRead[],
+    writes: readonly KvWrite[],
+    together: readonly string[],
+  ): Promise<boolean> {
+    const [first] = writes;
+    if (first === undefined) {
+      return false;
+    }
+    try {
+      return (
+        await callOwner(
+          this.env,
+          [first.key],
+          (shard) =>
+            shard.dryRunCommit({
+              reads,
+              writes,
+              idempotencyKey: txnId,
+              fingerprint: row.fingerprint,
+              by: row.client,
+            }),
+          { together },
+        )
+      ).replayed;
+    } catch (error) {
+      if (!(
+        error instanceof DomainError && DEFINITE_FAILURES.has(error.code)
+      )) {
+        throw error;
+      }
+      // A definite refusal of the rehearsal: the commit is not in.
+      return false;
+    }
   }
 
   /** The commit: one slot on its shard, several by this object's engine. */
@@ -884,7 +1019,7 @@ export class ChangesetEngine {
     reads: readonly KvRead[],
     writes: readonly KvWrite[],
     requestId: string,
-  ): Promise<Record<string, number | null>> {
+  ): Promise<Committed> {
     const slots = new Set(writes.map((write) => slotOf(write.key)));
     const [first] = writes;
     if (first === undefined) {
@@ -912,9 +1047,11 @@ export class ChangesetEngine {
           ],
         },
       );
-      return Object.fromEntries(
-        writes.map((write) => [write.key, outcome.snapshot]),
-      );
+      return {
+        versions: Object.fromEntries(
+          writes.map((write) => [write.key, outcome.snapshot]),
+        ),
+      };
     }
     const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
     const partOf = (key: string) => {
@@ -938,10 +1075,19 @@ export class ChangesetEngine {
     if (!result.ok) {
       throw new DomainError(result.error.code, result.error.reason);
     }
-    const sequences = result.value.sequences;
-    return Object.fromEntries(
-      writes.map((write) => [write.key, sequences[slotOf(write.key)] ?? null]),
-    );
+    const { sequences, incomplete } = result.value;
+    return {
+      versions: Object.fromEntries(
+        writes.map((write) => [
+          write.key,
+          sequences[slotOf(write.key)] ?? null,
+        ]),
+      ),
+      // Some parts' records were gone (kv-commits.ts finish): their keys'
+      // versions are null, and the failure says the commit is decided but
+      // not confirmed for them.
+      ...(incomplete === undefined ? {} : { failure: incomplete }),
+    };
   }
 
   /** The staged keys whose version is no longer the staged one. */
@@ -1052,6 +1198,22 @@ export class ChangesetEngine {
   }
 
   /** An approved change set to its outcome. */
+  /** Ends a change set applied, and logs it: at warn when unconfirmed. */
+  private applied(id: string, committed: Committed, requestId: string): void {
+    this.finish(id, "applied", { ...committed });
+    if (committed.failure === undefined) {
+      log("info", "change set applied", {
+        requestId,
+        changesetRef: logRef(id),
+      });
+    } else {
+      log("warn", "change set applied without its parts' records", {
+        requestId,
+        changesetRef: logRef(id),
+      });
+    }
+  }
+
   private finish(
     id: string,
     to: "applied" | "conflicted",

@@ -313,7 +313,11 @@ async function discardUnstaged(
   // flight under the key can no longer stage.
   const reserved = await withRetry(
     async (): Promise<boolean> =>
-      await coordinatorFor(ctx.env, key).reserveBranchDiscard(key, ctx.client),
+      await coordinatorFor(ctx.env, key).reserveBranchDiscard(
+        key,
+        ctx.client,
+        id,
+      ),
   );
   if (!reserved) {
     throw new DomainError(
@@ -331,9 +335,9 @@ async function discardUnstaged(
  * as a change set (routes/changesets.ts), each key required to be still
  * at the base version the branch's write was made over. The branch is
  * closed to writes first, so the change set holds exactly what it wrote;
- * a refusal (a base write since, a schema violation, nothing to propose)
- * opens it again, and the same request again (its Idempotency-Key)
- * finishes or answers what the first did.
+ * a refusal (a base write since, a schema violation, nothing to propose,
+ * a coordinator's limit) opens it again, and the same request again (its
+ * Idempotency-Key) finishes or answers what the first did.
  */
 async function proposeBranch(
   ctx: RequestContext,
@@ -371,9 +375,10 @@ async function proposeBranch(
     planned = await plan(ctx, id, contents, ttl);
   } catch (error) {
     // Refused before the coordinator was asked: nothing can have been
-    // staged, so the branch takes writes again. Once it was asked, the
-    // branch stays closed whatever the answer: the same request again
-    // finishes the proposal or answers what the first did.
+    // staged, so the branch takes writes again. Once it was asked, only
+    // its definite refusal opens it (below): after an unknown outcome the
+    // same request again finishes the proposal or answers what the first
+    // did.
     if (error instanceof DomainError && error.code !== "unavailable") {
       await callOwner(ctx.env, [prefix], (shard) =>
         shard.reopenBranch(id, ctx.client, prefix, proposalKey),
@@ -381,7 +386,28 @@ async function proposeBranch(
     }
     throw error;
   }
-  const changeset = await submit(ctx, proposalKey, planned);
+  let changeset: ChangesetView;
+  try {
+    changeset = await submit(ctx, id, proposalKey, planned);
+  } catch (error) {
+    // A definite refusal by the coordinator (a limit, a malformed
+    // proposal): it staged nothing, so the branch takes writes again
+    // (review: it stayed closed). Not an unknown outcome, which may have
+    // staged it; nor `idempotency_conflict`, whose change set under the
+    // key may be this branch's own, proposed before with another
+    // ttlSeconds: a discard settles that one (by where it was proposed
+    // from, which the coordinator compares).
+    if (
+      error instanceof DomainError &&
+      error.code !== "unavailable" &&
+      error.code !== "idempotency_conflict"
+    ) {
+      await callOwner(ctx.env, [prefix], (shard) =>
+        shard.reopenBranch(id, ctx.client, prefix, proposalKey),
+      );
+    }
+    throw error;
+  }
   let view: BranchView | null;
   try {
     view = await callOwner(ctx.env, [prefix], (shard) =>
@@ -498,6 +524,7 @@ async function plan(
 /** Stages a planned proposal as a change set. */
 async function submit(
   ctx: RequestContext,
+  id: string,
   proposalKey: string,
   proposal: Proposal,
 ): Promise<ChangesetView> {
@@ -507,6 +534,7 @@ async function submit(
         Result<{ changeset: ChangesetView; replayed: boolean }>
       > =>
         await coordinatorFor(ctx.env, proposalKey).proposeChangeset({
+          proposedFrom: `branch:${id}`,
           client: ctx.client,
           idempotencyKey: proposalKey,
           fingerprint: proposal.fingerprint,

@@ -951,7 +951,8 @@ rebalance of the placement's share of the data. While it runs, a
 rebalance, a promotion and another migration are refused (409); once any
 placement holds keys, promotions and cluster restores are refused (409
 `promotion_refused`): put keys back with `restore-keys` instead (it
-routes each key to its holder, placed or not). A rebalance after a
+routes each key to its holder, placed or not; restore the placement's
+shard for its keys, see "Putting back a few keys"). A rebalance after a
 migration moves the slots' other keys and keeps the placement's where
 they are.
 
@@ -1095,7 +1096,13 @@ curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
 
   If a shard could not be reached, the change set stays `approved` and
   the coordinator's alarm finishes the commit within a minute or so. It
-  never applies twice.
+  never applies twice. Rarely, a change set across slots ends `applied`
+  with `failure` `transaction_not_prepared` and some or every version
+  `null` (log: `change set applied without its parts' records`): its
+  commit was decided, but the record of those parts was gone (purged
+  before the coordinator could confirm it, or lost to a restored copy
+  rolled back to before its prepare). It is not sent again; read the
+  keys whose version is null to check what they hold.
 
 - **Decisions are final.** `decided: false` means the change set was
   already decided or had expired. An approve at or after `expiresAt`
@@ -1174,7 +1181,9 @@ When a key-value step or compensation is in doubt (sent, its answer
 lost) for 23 hours, or a resend of it is refused on a version, it is
 `stuck` with `stuckReason: "in_doubt"`: the shard's record of its
 idempotency key lasts a day, so the saga can no longer tell, by sending
-it again, whether it landed. It does nothing more until you act. Its
+it again, whether it landed. A step across slots whose coordinator
+answers `transaction_not_prepared` (its commit decided, its parts'
+records gone) is in doubt the same way. It does nothing more until you act. Its
 steps stay as they are: some applied, some undone. The list puts stuck
 sagas first.
 
@@ -1692,7 +1701,19 @@ is copied to a new object); a key the copy lacks is deleted. With a
 prefix, live keys in the same range that the copy lacks are deleted
 too, so the tag ends up exactly as the copy has it. A key whose slot the
 copy does not hold is skipped and listed as such: restore the shard that
-owned it at that time. A large value older than the grace period (32
+owned it at that time.
+
+Under a tenant placement, restore the shard that holds the keys now: for
+keys the placement holds (its slot is placed, `GET /admin/placements`),
+a copy of the placement's shard (`placement-<id>-shard-<n>`); for every
+other key, including the keys of a placed slot outside the placement's
+prefix, a copy of the slot's shard. A copy holds its slots whole (a
+carve's split of a slot is not restored with it), so a copy of the other
+shard would read the keys as absent and delete them: restore-keys
+refuses such a request whole (400 `invalid_request`), before it reads or
+changes anything. A point in time before the migration placed the slot
+cannot be restored into its placement this way: the placement's shard
+had not got the keys yet, and the slot's shard no longer holds them. A large value older than the grace period (32
 days) has no bytes left and is skipped too. A `prefix` and an `after`
 are checked as `GET /kv` checks them (no longer than a key; `after` a
 valid key or empty), and the body may carry 100 keys of the longest

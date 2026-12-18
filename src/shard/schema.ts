@@ -45,6 +45,7 @@ import {
   KV_GC_INDEX_MIGRATION_STATEMENTS,
   KV_MIGRATION_STATEMENTS,
   KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
+  KV_COMMIT_NOTES_MIGRATION_STATEMENTS,
   KV_V15_MIGRATION_STATEMENTS,
 } from "../kv/kv";
 import {
@@ -337,5 +338,13 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // from before it never reads them, and a rollback leaves them to the
     // next release's sweep (kv/branches.ts).
     statements: BRANCHES_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 36,
+    name: "notes kept with commit records",
+    // Expand only: a new table, not logged and not moved, which code from
+    // before never reads; a rollback leaves it, and its notes are dropped
+    // when this release's next note is kept (kv/kv.ts keepNote).
+    statements: KV_COMMIT_NOTES_MIGRATION_STATEMENTS,
   },
 ];

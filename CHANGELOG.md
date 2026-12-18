@@ -10,6 +10,48 @@ changes.
 
 ### Unreleased
 
+- **`POST /kv-undo` replays from its record.** A retry with the same
+  `Idempotency-Key` is answered from the first attempt's commit record:
+  the same keys and versions and `Idempotent-Replayed: true`, even after
+  the keys changed or the cursor aged (a dry run answers `would_replay`);
+  it used to plan again and could answer `nothing_to_undo` or
+  `cursor_expired`. An undo committed by an older release still plans
+  again. The `cursor_expired` message now says that this request undid
+  nothing. A shard migration (36, `kv_commit_notes`, not backed up) keeps
+  the summary for a day beside the record.
+- **`POST /admin/restore-keys` refuses a copy that does not hold the
+  keys** by the current map (400 `invalid_request`, before any read): keys
+  a tenant placement holds come back only from a copy of the placement's
+  shard, all others only from a copy of a main-map shard.
+- **Branches.** A proposal the change set's coordinator refused outright
+  (429, say) opens the branch again for writes; only an unknown outcome or
+  an `idempotency_conflict` leaves it being proposed. A discard is no
+  longer blocked by a change set the same key staged directly or from
+  another branch (coordinator migration 12 stores where a change set was
+  proposed from; change sets stored before it still count).
+- **Change sets.** One across slots whose commit was decided but the
+  record of some or every part is gone (purged before it was confirmed,
+  or lost to a restored copy) ends `applied` with `failure`
+  `transaction_not_prepared` and a `null` version for those parts' keys:
+  decided, not confirmed, read those keys to check. It used to be sent
+  again every alarm when no part was left, and to end `applied` with no
+  failure when some were. A change set whose commit was settled while its
+  client was suspended, and approved again after a resume, ends
+  `conflicted` with `client_suspended`, not `idempotency_conflict`.
+- **`POST /transactions/commit` across slots** answers an optional
+  `failure` (`transaction_not_prepared`) when the commit was decided but
+  the record of some part is gone: the keys answered `null` in `versions`
+  are not confirmed. A saga step's `null` version can mean the same. A change set
+  whose pending commit was settled as conflicted can no longer be
+  committed by a late part on a shard that has not seen it
+  (`settleCommitKey` leaves a stand-in record that refuses it).
+- **Sagas.** A key-value step the coordinator answers
+  `transaction_not_prepared` is in doubt (stuck `in_doubt`), never taken
+  as failed and compensated. A compensating transfer whose outcome is unknown
+  keeps its budget reservation when a saga is abandoned.
+- **Tenant placements.** A carve's guard triggers are dropped once no
+  slot restriction is left on the shard (an aborted carve, a purged
+  slot), so later writes pay nothing for them.
 - **Operator console.** `GET /admin/console` serves a web page over the
   `/admin` API, off unless the deployment sets `ADMIN_CONSOLE` to `on`
   (`cloudflare.config.ts`; a deploy, not a request, turns it on). It shows
@@ -1942,6 +1984,9 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- **`transactions.commit`** answers `failure` when the server does (a
+  commit across slots decided but not confirmed for the keys whose
+  version is null).
 - **Feature detection.** `server()` answers the server's version and
   features (`ServerInfo`: `version`, `features`, `reported`), from one
   `whoami`, kept for the client's life; `whoami()` refreshes it and

@@ -281,7 +281,9 @@ What a placement means elsewhere:
   placement shards included); rows deleted by a carve's release are not
   changes and are not exported or pushed.
 - **Backups and restores**: placement shards are backed up like any
-  shard. `restore-keys` routes each key to its holder. A promotion and a
+  shard. `restore-keys` routes each key to its holder, and takes keys only
+  from a copy of the shard that holds them by the current map (a copy holds
+  its slots whole, so a copy of the other side would delete them). A promotion and a
   cluster restore assume whole slots, and are refused while any
   placement holds keys.
 - **Rebalancing** moves slots with their carves (the restrictions travel
@@ -292,7 +294,8 @@ What a placement means elsewhere:
 - **Rollback**: a release from before placements ignores the map's
   `placements`, the new table and column. Its writes of a placed key on
   the shard that gave it up are refused by storage (guard triggers made
-  by the first carve: THREAT-MODEL.md I62), but it would read those keys
+  by the first carve and dropped once the shard has no restriction left,
+  after an aborted carve or a purged slot: THREAT-MODEL.md I62), but it would read those keys
   as missing, and it knows nothing of a carve under way (a frozen one
   keeps refusing its writes, a tracking one keeps recording changes it
   never sends). So from the first migration on, roll back only to a

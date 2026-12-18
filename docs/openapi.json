@@ -1141,9 +1141,21 @@
                         },
                         "versions": {
                           "type": "object",
-                          "description": "Each written key's new version; `null` for a slot whose part was applied more than a day before.",
+                          "description": "Each written key's new version; `null` for a slot whose part's record is gone (applied more than a day before, or lost to a restored copy): see `failure`.",
                           "additionalProperties": {
                             "type": ["integer", "null"]
+                          }
+                        },
+                        "failure": {
+                          "type": "object",
+                          "description": "Present only when the commit was decided but the record of some part is gone (`transaction_not_prepared`): the keys whose version is null are not confirmed; read them to check.",
+                          "properties": {
+                            "code": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            }
                           }
                         },
                         "schemaWarnings": {
@@ -6131,7 +6143,7 @@
               "expired",
               "conflicted"
             ],
-            "description": "`pending`: waiting; `approved`: being applied; `applied`: written as one commit; `conflicted`: a key changed since it was staged, nothing written; `rejected`, `expired`: nothing written."
+            "description": "`pending`: waiting; `approved`: being applied; `applied`: written as one commit (with a `failure`, `transaction_not_prepared`: decided but not confirmed, read the keys whose version is null to check); `conflicted`: a key changed since it was staged, nothing written; `rejected`, `expired`: nothing written."
           },
           "createdAt": {
             "type": "integer"
@@ -6150,7 +6162,7 @@
           },
           "versions": {
             "type": "object",
-            "description": "`applied`: each written key's new version.",
+            "description": "`applied`: each written key's new version; `null` for a key whose write was decided but not confirmed (see `failure`).",
             "additionalProperties": {
               "type": ["integer", "null"]
             }
@@ -6175,7 +6187,7 @@
           },
           "failure": {
             "type": "object",
-            "description": "`conflicted` for another reason than a changed key.",
+            "description": "`conflicted` for another reason than a changed key; or, on `applied`, `transaction_not_prepared`: the commit was decided but the record of some part is gone, so the keys whose version is null are not confirmed (read them to check).",
             "properties": {
               "code": {
                 "type": "string"
@@ -6344,7 +6356,7 @@
             "additionalProperties": {
               "type": ["integer", "null"]
             },
-            "description": "An applied key-value step: each key's new version (null: deleted)."
+            "description": "An applied key-value step: each key's new version (null: deleted, or, rarely, a value written across slots whose write is not confirmed: read the key to check)."
           },
           "compensation": {
             "enum": ["restore", "kv", "transfer", "none"]

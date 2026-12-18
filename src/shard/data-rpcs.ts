@@ -50,7 +50,9 @@ import {
   commonSlot,
   liveBefore,
   readChanges,
+  findCommitNote,
   readKeys,
+  settleCommitKey,
   scanKeys,
   type KvChangePage,
   type KvScanPage,
@@ -469,6 +471,39 @@ export abstract class ShardData extends ShardBase {
     snapshot: number | null,
   ): Result<KvSnapshot> {
     return capture(() => readKeys(this.sql, keys, snapshot, this.reading()));
+  }
+
+  /**
+   * The record of an applied commit under `idempotencyKey` in the slot of
+   * `key`, with the note it kept (kv.ts findCommitNote): for a replay
+   * that answers from what the first attempt did (routes/undo.ts). Null
+   * when there is none of that fingerprint. Read-only.
+   */
+  commitNote(
+    key: string,
+    idempotencyKey: string,
+    fingerprint: string,
+  ): Result<{ readonly seq: number; readonly note: string | null } | null> {
+    return capture(() =>
+      findCommitNote(this.sql, key, idempotencyKey, fingerprint, Date.now()),
+    );
+  }
+
+  /**
+   * For a coordinator only (never a data route): settles whether a
+   * one-slot commit under `idempotencyKey` is in, refusing it for good if
+   * not (kv.ts settleCommitKey). Idempotent.
+   */
+  settleCommitKey(
+    key: string,
+    idempotencyKey: string,
+    fingerprint: string,
+  ): Result<boolean> {
+    return capture(() =>
+      this.write(() =>
+        settleCommitKey(this.sql, key, idempotencyKey, fingerprint, Date.now()),
+      ),
+    );
   }
 
   /**

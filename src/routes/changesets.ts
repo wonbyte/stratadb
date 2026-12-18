@@ -216,6 +216,7 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
         Result<{ changeset: ChangesetView; replayed: boolean }>
       > =>
         await coordinatorFor(ctx.env, idempotencyKey).proposeChangeset({
+          proposedFrom: "direct",
           client: ctx.client,
           idempotencyKey,
           fingerprint,

@@ -19,7 +19,11 @@
  * are copied to a new object); a key the copy does not have (absent or
  * expired) is deleted. With a prefix, the live keys of the same range the
  * copy lacks are deleted too, so the page ends up as the copy has it.
- * A key whose slot the copy does not hold is skipped.
+ * A key whose slot the copy does not hold is skipped. A request for keys
+ * the copy's source does not hold by the current map's placements is
+ * refused whole (copySpeaksFor, shard-map.ts): a copy holds its slots
+ * whole, so it would read a placement's keys, or the keys outside one,
+ * as absent, and they would be deleted.
  *
  * A page answers `next` when the copy has more keys under the prefix:
  * send it as `after` to go on.
@@ -38,7 +42,13 @@ import {
   uploadBlob,
 } from "../kv/large-values";
 import { shardStub } from "../cluster/residency";
-import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
+import {
+  callOwner,
+  callSharedOwner,
+  mapSourceFor,
+  NOT_COLOCATED,
+} from "../cluster/router";
+import { copySpeaksFor } from "../cluster/shard-map";
 import { withRetry } from "../core/retry";
 import type { Result } from "../core/errors";
 import { unwrap } from "../core/errors";
@@ -186,6 +196,11 @@ export async function restoreKeys(
     await readJsonObject(ctx.request, MAX_RESTORE_KEYS_BODY_BYTES),
   );
   const copy = shardStub(ctx.env, request.from);
+  await requireCopySpeaksFor(
+    ctx,
+    request.from,
+    request.keys ?? [request.prefix],
+  );
   const now = Date.now();
 
   // What the copy has: the keys asked for, or a page of the prefix.
@@ -321,6 +336,35 @@ export async function restoreKeys(
     results,
     next,
   };
+}
+
+/**
+ * Refuses keys, or a prefix, that the copy's source does not hold by the
+ * current map's placements (shard-map.ts copySpeaksFor): the copy would
+ * read their live keys as absent, and they would be deleted. Read from
+ * the Directory, not the hint: a placement migrated since the hint was
+ * published must count. A copy that is not a finished one is refused by
+ * its own RPCs right after.
+ */
+async function requireCopySpeaksFor(
+  ctx: RequestContext,
+  from: string,
+  keys: readonly string[],
+): Promise<void> {
+  const { restoredFrom } = await withRetry(() =>
+    shardStub(ctx.env, from).backupStatus(),
+  );
+  if (restoredFrom === null) {
+    return;
+  }
+  const map = await mapSourceFor(ctx.env).readAuthoritative();
+  const foreign = keys.filter((key) => !copySpeaksFor(map, restoredFrom, key));
+  if (foreign.length > 0) {
+    throw new DomainError(
+      "invalid_request",
+      `a copy of ${restoredFrom} does not speak for ${foreign.length === 1 ? "this key" : `${foreign.length} of these keys`} by the current map: keys a tenant placement holds are restored from a copy of the placement's shard (GET /admin/placements), all other keys from a copy of their slot's shard`,
+    );
+  }
 }
 
 function isLive(item: KvItem, now: number): boolean {
