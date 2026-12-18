@@ -21,6 +21,7 @@
 <p align="center">
   <a href="#documentation">Docs</a> &middot;
   <a href="#quickstart">Quickstart</a> &middot;
+  <a href="docs/agents.md">AI agents</a> &middot;
   <a href="#a-tour-of-the-api">Tour</a> &middot;
   <a href="docs/api.md">API reference</a> &middot;
   <a href="docs/architecture.md">How it works</a> &middot;
@@ -57,6 +58,7 @@ no runtime dependencies.
 | 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                                                                               |
 | 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                                                                         |
 | 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and a latency check for your alerts.                                                                              |
+| 🤖 **Built for agents**   | An MCP server, scoped and minted tokens, dry runs, change sets, approvals, budgets, an activity log, undo and a kill switch: [see below](#built-for-ai-agents).                       |
 
 **Good fit:** application state, user settings, carts and orders, feature
 data, balances and credits: anything that needs correctness more than
@@ -66,6 +68,55 @@ complex queries, from code already running on Cloudflare.
 stratadb finds data by key, or by key prefix within a hash tag. It is
 called from servers and Workers, not from browsers: tokens must stay
 secret.
+
+## Built for AI agents
+
+An AI agent can use stratadb directly, over MCP or HTTP, with the same
+guarantees as any program, and an operator keeps the means to review,
+cap, stop and undo what it does:
+
+```text
+                     operator: suspend / resume · approve · review
+                            |                           |
+ agent ──► scoped ──► MCP or ──► dry run ──► change set or ──► write
+           token      HTTP       (nothing    approval          (Idempotency-Key,
+           (whoami)              written)    (a person)         lease fence)
+                                                                  │
+           undo (5 min) ◄──── activity log · change feed, by client ◄┘
+```
+
+- **[MCP server](docs/api.md#mcp)** at `POST /mcp`: tools, resources and
+  prompts, each answered by a data route with the caller's token; for a
+  hosted agent such as a claude.ai connector, [OAuth](docs/api.md#oauth-for-mcp).
+- **[Scoped, read-only and minted tokens](docs/api.md#per-client-tokens-and-scopes)**:
+  each agent its own client, limited to key and account prefixes; an
+  agent can [mint a narrower, short-lived token](docs/api.md#guard-rails-for-agents)
+  for a sub-agent. [`GET /whoami`](docs/api.md#who-am-i) says what a
+  token may do.
+- **[Errors an agent can act on](docs/api.md#errors)**: every error says
+  whether to retry (`retryable`) and what to do next (`hint`).
+- **[Dry runs](docs/api.md#dry-runs)** of every write, and
+  **[JSON Schemas per key prefix](docs/api.md#key-schemas)** that refuse a
+  malformed value before it is written.
+- **[Leases with fencing tokens](docs/api.md#leases)** and
+  **[work queues](docs/api.md#work-queues)** for agents that share work.
+- **[Change sets](docs/api.md#change-sets)** and
+  **[transfer approvals](docs/api.md#guard-rails-for-agents)**: a person
+  decides before the write lands; **budgets** cap writes and spending.
+- **[An activity log](docs/api.md#activity-log)** of each agent's writes,
+  **[attribution](docs/api.md#who-wrote-what)** of every change, and
+  **undo** of the last five minutes (`POST /kv-undo`).
+- **[A kill switch](docs/api.md#suspending-a-client)**: suspend a client,
+  instantly if you ask for it, and resume it; and
+  **[metrics per agent](docs/runbook.md#per-agent)**.
+
+<!-- Batch H (opt-in search, and changes pushed to a Cloudflare Queue): its feature line goes here once it is on main. -->
+
+Start with the [agent guide](docs/agents.md): a five-minute quickstart on
+your machine, then the whole walkthrough. `node scripts/playground.mjs`
+plays a narrated multi-agent demo against `npm run dev`, and
+`node scripts/agent-conformance.mjs` checks the agent contract step by
+step ([Try it locally](docs/agents.md#try-it-locally)).
 
 ## Quickstart
 
@@ -372,16 +423,16 @@ design trade-offs and how it is tested, is in
 
 ## Documentation
 
-| Read this                                     | For                                                          |
-| --------------------------------------------- | ------------------------------------------------------------ |
-| [API reference](docs/api.md)                  | Every route, header, status code and limit                   |
-| [AI agents](docs/agents.md)                   | Pointing an AI agent at stratadb, over MCP or HTTP, safely   |
-| [How stratadb works](docs/architecture.md)    | Architecture, protocols, guarantees, design decisions, tests |
-| [Developing and deploying](docs/deploying.md) | Local development, CI, deploying by hand, token rotation     |
-| [Runbook](docs/runbook.md)                    | Operating, monitoring, backups, restores and incidents       |
-| [TypeScript client](client/README.md)         | Calling stratadb from an app, with typed calls and retries   |
-| [Changelog](CHANGELOG.md)                     | What changed in each release of the server and the client    |
-| [Security](SECURITY.md)                       | Reporting a vulnerability, and the security model            |
+| Read this                                     | For                                                           |
+| --------------------------------------------- | ------------------------------------------------------------- |
+| [API reference](docs/api.md)                  | Every route, header, status code and limit                    |
+| [AI agents](docs/agents.md)                   | A 5-minute agent quickstart, then the whole agent walkthrough |
+| [How stratadb works](docs/architecture.md)    | Architecture, protocols, guarantees, design decisions, tests  |
+| [Developing and deploying](docs/deploying.md) | Local development, CI, deploying by hand, token rotation      |
+| [Runbook](docs/runbook.md)                    | Operating, monitoring, backups, restores and incidents        |
+| [TypeScript client](client/README.md)         | Calling stratadb from an app, with typed calls and retries    |
+| [Changelog](CHANGELOG.md)                     | What changed in each release of the server and the client     |
+| [Security](SECURITY.md)                       | Reporting a vulnerability, and the security model             |
 
 ## Contributing
 

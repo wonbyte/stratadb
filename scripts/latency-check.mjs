@@ -76,7 +76,7 @@ if (!account) {
   fail("CLOUDFLARE_ACCOUNT_ID is not set");
 }
 
-// index1 = 'transfer' rows are transfer outcomes, not requests.
+// index1 = 'transfer', 'export', 'search' and 'push' rows are not requests.
 const query = `
   SELECT blob1 AS route,
     SUM(_sample_interval) AS requests,
@@ -86,7 +86,7 @@ const query = `
     quantileWeighted(0.99)(double1, _sample_interval) AS p99
   FROM ${DATASET}
   WHERE timestamp > NOW() - INTERVAL '${WINDOW_MINUTES}' MINUTE
-    AND index1 != 'transfer'
+    AND index1 NOT IN ('transfer', 'export', 'search', 'push')
   GROUP BY route
   ORDER BY requests DESC`;
 

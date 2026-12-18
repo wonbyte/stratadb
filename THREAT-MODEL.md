@@ -939,7 +939,12 @@ and the docs site do not ship in the Worker.
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
-  a fixed route name. Nor does the platform log them: Workers Logs' invocation logs (on by default, one per
+  a fixed route name, and besides it only the method, status, cache status, the caller's own name
+  (`x-stratadb-caller`, at most 32 of `a-z 0-9 -`), the data centre, the client's name (a label the operator
+  chose when creating the client, which the `request` log line carries too), the kind of credential and the
+  error code (`src/core/observability.ts`
+  `recordRequest`; tested by test/core/observability.test.ts, "names the client, its kind of credential
+  and the error code, never a key or token"). Nor does the platform log them: Workers Logs' invocation logs (on by default, one per
   request, with its URL and headers) and traces (which record URLs) are turned off in `cloudflare.config.ts`
   (`observability.logs.invocationLogs` and `observability.traces.enabled` false), as are real-time
   Issues, query strings are redacted from any URL still recorded, and no Logpush job or Tail Worker

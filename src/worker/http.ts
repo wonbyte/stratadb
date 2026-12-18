@@ -384,7 +384,7 @@ export function errorResponse(
   details: Readonly<Record<string, unknown>> = {},
 ): Response {
   const guidance: ErrorGuidance = ERROR_GUIDANCE[code];
-  return jsonResponse(
+  const response = jsonResponse(
     STATUS_BY_CODE[code],
     {
       // Before the standard fields, which always win.
@@ -397,6 +397,24 @@ export function errorResponse(
     },
     headers,
   );
+  ERROR_CODE_OF.set(response, code);
+  return response;
+}
+
+/**
+ * The code of each error response `errorResponse` built, for the request's
+ * metric (`errorCodeOf`), without reading its body. Weak: an entry goes
+ * with its response.
+ */
+const ERROR_CODE_OF = new WeakMap<Response, ErrorCode>();
+
+/**
+ * The error code a response was built with by `errorResponse`, or "" for
+ * any other response (a success, a JSON-RPC error of /mcp, a response
+ * rebuilt from another). A fixed code, never anything the request named.
+ */
+export function errorCodeOf(response: Response): ErrorCode | "" {
+  return ERROR_CODE_OF.get(response) ?? "";
 }
 
 /** Extra headers some statuses require. */
