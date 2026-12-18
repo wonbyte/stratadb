@@ -80,7 +80,7 @@ import { withRetry } from "../core/retry";
 import { callOwner } from "../cluster/router";
 import { coordinatorStub } from "../cluster/residency";
 import { MAX_BATCH_KEYS } from "../core/validation";
-import { requireOwned } from "../slots/ownership";
+import { requireOwned, requireOwnedSlot } from "../slots/ownership";
 import { IN_DOUBT_RETRY_DELAY_MS, ShardBase } from "./base";
 
 /**
@@ -937,7 +937,7 @@ export abstract class ShardData extends ShardBase {
           } else if (decision === "abort") {
             abortKvPart(this.sql, part, { by: "inquiry", now: Date.now() });
           } else {
-            requireOwned(this.sql, part.slot);
+            requireOwnedSlot(this.sql, part.slot);
             deferPart(this.sql, part, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
           }
         }),
@@ -968,7 +968,7 @@ export abstract class ShardData extends ShardBase {
       abortLeg(this.sql, holdLeg(hold), { by: "inquiry", now: Date.now() });
     } else {
       // Still undecided: look again later, and let other holds go first.
-      requireOwned(this.sql, slotOf(hold.accountId));
+      requireOwned(this.sql, slotOf(hold.accountId), null);
       deferHold(this.sql, hold, Date.now() + IN_DOUBT_RETRY_DELAY_MS);
     }
   }

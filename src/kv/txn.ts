@@ -47,7 +47,7 @@ import {
 } from "./kv";
 import type { Migration } from "../core/migrations";
 import { slotOf } from "../slots/partition";
-import { requireOwned } from "../slots/ownership";
+import { requireOwned, requireOwnedSlot } from "../slots/ownership";
 
 /** The part of a multi-slot transaction that falls in one slot. */
 export interface KvPart {
@@ -262,7 +262,7 @@ export function prepareKvPart(
       `a key of this part is not in slot ${part.slot}`,
     );
   }
-  requireOwned(sql, part.slot);
+  requireOwned(sql, part.slot, keys);
   const committed = findCommitted(sql, part.txnId, part.slot, now);
   if (committed !== null) {
     if (committed.fingerprint !== part.fingerprint) {
@@ -434,7 +434,7 @@ export function commitKvPart(
   // with an outdated map) must answer `stale_map` so the coordinator
   // reroutes, never `transaction_not_prepared`, which it would record as a
   // part already committed and forgotten.
-  requireOwned(sql, ref.slot);
+  requireOwnedSlot(sql, ref.slot);
   const committed = findCommitted(sql, ref.txnId, ref.slot, now);
   const part = findPart(sql, ref.txnId, ref.slot);
   if (committed !== null) {
@@ -541,7 +541,7 @@ export function abortKvPart(
   by: AbortBy | null,
 ): void {
   // As in commitKvPart: an abort that reached a former owner is rerouted.
-  requireOwned(sql, ref.slot);
+  requireOwnedSlot(sql, ref.slot);
   const part = findPart(sql, ref.txnId, ref.slot);
   if (part === null || part.attempt !== ref.attempt) {
     return;

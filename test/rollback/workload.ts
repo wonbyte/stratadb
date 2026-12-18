@@ -58,6 +58,20 @@ export interface Manifest {
   >;
   readonly approvals: readonly string[];
   readonly search: { readonly prefix: string; readonly keys: string[] } | null;
+  /**
+   * A tenant placement whose migration was stopped mid-way (one slot's
+   * carve frozen, its tracking on, the guard triggers made) and aborted,
+   * every move of it ended, no slot placed: what docs/runbook.md "Tenant
+   * placement" lets an operator roll back from. `keys`: keys of that
+   * slot, under the prefix and outside it, which a release before
+   * placements must read and write again. (A placement holding keys is
+   * past the release floor, and not here.)
+   */
+  readonly placement: {
+    readonly id: number;
+    readonly prefix: string;
+    readonly keys: readonly string[];
+  } | null;
   /** Steps a release without their routes skipped. */
   readonly skipped: string[];
 }
@@ -130,6 +144,7 @@ export const FEATURES = [
   "schemas",
   "search",
   "whoami",
+  "placements",
 ] as const;
 export type Feature = (typeof FEATURES)[number];
 
@@ -642,6 +657,47 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     await put("rb-doc/c", "nothing to find here");
     search = { prefix: "rb-doc/", keys };
   }
+  let placement: Manifest["placement"] = null;
+  const placed = await steps.json(
+    "placement",
+    [201],
+    () =>
+      send("POST", "/admin/placements", {
+        body: { prefix: "rb-tenant/", shards: 1 },
+      }),
+    "placements",
+  );
+  if (placed !== null) {
+    const id = placed["id"] as number;
+    // Both in slot 0 (one hash tag), the first slot a migration moves.
+    const keys = ["rb-tenant/{rb-p87}:doc", "rb/{rb-p87}:doc"];
+    for (const key of keys) {
+      await put(key, `before-${key}`);
+    }
+    await stopMidMigration(id);
+    const midway = await steps.json(
+      "placement migration stopped",
+      [200],
+      () => send("GET", `/admin/placements/${id}`),
+      "placements",
+    );
+    if (midway !== null) {
+      steps.equal(
+        "one carve frozen",
+        (midway["moves"] as Json | undefined)?.["frozen"],
+        1,
+      );
+    }
+    const aborted = await steps.run(
+      "placement migration aborted",
+      [202],
+      () => send("DELETE", `/admin/placements/${id}/migrate`),
+      "placements",
+    );
+    await aborted?.body?.cancel();
+    await drainPlacementMoves(id, steps);
+    placement = { id, prefix: "rb-tenant/", keys };
+  }
   await runEveryAlarm();
   return {
     kv,
@@ -655,6 +711,7 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     changesets,
     approvals,
     search,
+    placement,
     skipped: steps.skipped,
   };
 }
@@ -840,6 +897,25 @@ export async function verify(
       );
     }
   }
+  if (manifest.placement !== null) {
+    const listed = await steps.json(
+      "placements",
+      [200],
+      () => send("GET", "/admin/placements"),
+      "placements",
+    );
+    if (listed !== null) {
+      const placements = (listed["placements"] as Json[] | undefined) ?? [];
+      steps.equal(
+        "placements",
+        placements.map((entry) => ({
+          id: entry["id"],
+          prefix: entry["prefix"],
+        })),
+        [{ id: manifest.placement.id, prefix: manifest.placement.prefix }],
+      );
+    }
+  }
   await audit(steps);
   return steps.skipped;
 }
@@ -865,6 +941,20 @@ export async function exercise(
   steps = new Steps(),
 ): Promise<Manifest> {
   const kv = { ...manifest.kv };
+  // The slot an aborted placement migration froze takes writes again,
+  // under the prefix and outside it (plain writes: no feature needed).
+  for (const key of manifest.placement?.keys ?? []) {
+    const done = await steps.run(
+      "write after an aborted placement",
+      [200],
+      () =>
+        send("PUT", `/kv/${encodeURIComponent(key)}`, { body: `after-${key}` }),
+    );
+    await done?.body?.cancel();
+    if (done !== null) {
+      kv[key] = `after-${key}`;
+    }
+  }
   for (let i = 0; i < 24; i += 2) {
     const key = `rb/key-${i}`;
     const done = await steps.run("update", [200, 201], () =>
@@ -1028,6 +1118,68 @@ export async function exercise(
  * Runs the alarm of every object there is, due now, whether or not one
  * is set: an alarm must cope with whatever storage it finds.
  */
+/** The Directory, by the name every release gives it. */
+function directoryObject(): DurableObjectStub {
+  return env.DIRECTORY.get(env.DIRECTORY.idFromName("directory"));
+}
+
+/**
+ * Starts placement `id`'s migration and stops it with slot 0's carve
+ * frozen: the Directory's state machine stepped (pending, live,
+ * freezing), in the object with its alarm removed, so that nothing else
+ * moves. Only for a release with placements.
+ */
+async function stopMidMigration(id: number): Promise<void> {
+  await runInDurableObject(directoryObject(), async (instance, state) => {
+    const call = async (method: string, ...args: unknown[]) => {
+      const fn: unknown = Reflect.get(instance, method);
+      if (typeof fn !== "function") {
+        throw new Error(`the Directory has no ${method}`);
+      }
+      return (await Reflect.apply(fn, instance, args)) as unknown;
+    };
+    const planned = (await call("migratePlacement", id)) as { ok: boolean };
+    expect(planned.ok, "placement migration planned").toBe(true);
+    await state.storage.deleteAlarm();
+    const slotZero = async (): Promise<unknown> => {
+      const status = (await call("status")) as {
+        moves: { slot: number; state: string }[];
+      };
+      return status.moves.find((move) => move.slot === 0)?.state;
+    };
+    for (let step = 0; step < 50 && (await slotZero()) !== "frozen"; step++) {
+      await call("stepMoves");
+    }
+  });
+}
+
+/** Runs the Directory's alarm until placement `id` has no move left. */
+async function drainPlacementMoves(id: number, steps: Steps): Promise<void> {
+  for (let run = 0; run < 1_000; run++) {
+    const status = await steps.json(
+      "placement status",
+      [200],
+      () => send("GET", `/admin/placements/${id}`),
+      "placements",
+    );
+    if (status === null) {
+      return;
+    }
+    if (Object.keys((status["moves"] as Json | undefined) ?? {}).length === 0) {
+      steps.equal("no placed slot after the abort", status["slotsPlaced"], 0);
+      return;
+    }
+    await runInDurableObject(directoryObject(), async (_instance, state) => {
+      if ((await state.storage.getAlarm()) === null) {
+        // semguard: -tests-inject-time -- an alarm due now, by the runtime's clock; this file runs in the other release's tree too, which may have no test/support/clock.ts
+        await state.storage.setAlarm(Date.now());
+      }
+    });
+    await runDurableObjectAlarm(directoryObject());
+  }
+  throw new Error("the placement's aborted moves never ended");
+}
+
 export async function runEveryAlarm(): Promise<void> {
   for (const binding of OBJECT_BINDINGS) {
     const ns = (env as unknown as Record<string, DurableObjectNamespace>)[

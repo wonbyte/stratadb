@@ -28,6 +28,7 @@
  *  - data-rpcs.ts, ShardData: key-value, ledger, two-phase commit parts,
  *    in-doubt resolution, audits;
  *  - slot-rpcs.ts, ShardSlots: slot ownership and moves;
+ *  - placement-rpcs.ts, ShardPlacement: a placement's carves of slots;
  *  - backup-rpcs.ts, ShardBackup: backups, restores, restored copies;
  *  - promotion-rpcs.ts, ShardPromotion: promotions, large values' heirs,
  *    the orphan sweep's questions;

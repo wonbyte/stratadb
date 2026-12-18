@@ -78,7 +78,8 @@
  * The code is one class chain, one file per area, so that the object keeps
  * one RPC surface: DirectoryStore (store.ts: tables, the map, KV publish,
  * shard calls) -> DirectoryMoves (moves.ts: rebalancing, the move state
- * machine) -> DirectoryPromotions (promotions.ts) -> DirectoryFeeds
+ * machine) -> DirectoryPromotions (promotions.ts) -> DirectoryPlacements
+ * (placements.ts: tenant placements, their carves) -> DirectoryFeeds
  * (feeds.ts: the feed settings) -> Directory (this file:
  * the alarm and the orphan sweep).
  */
@@ -98,7 +99,7 @@ import {
 import { slotOf } from "../slots/partition";
 import { holdIfStranded } from "../cluster/residency";
 import { withRetry } from "../core/retry";
-import { ownerOfSlot, slotsByShard } from "../cluster/shard-map";
+import { allShards, ownerOfSlot } from "../cluster/shard-map";
 import { ABORT_TARGET_MAX_FAILURES } from "./moves";
 import { DirectoryFeeds, FEED_SYNC_RETRY_MS } from "./feeds";
 import { ALARM_RETRY_DELAY_MS } from "./store";
@@ -168,7 +169,9 @@ export class Directory extends DirectoryFeeds {
           const updated =
             move.state === "aborting" &&
             move.abortFailures < ABORT_TARGET_MAX_FAILURES
-              ? this.readMove(move.slot)
+              ? move.placement === undefined
+                ? this.readMove(move.slot)
+                : this.readPlacementMove(move.slot)
               : undefined;
           if (
             updated !== undefined &&
@@ -319,7 +322,8 @@ export class Directory extends DirectoryFeeds {
           version: map.version,
           changing:
             this.readMoves().length > 0 || this.readPromotion() !== null,
-          shards: [...slotsByShard(map).keys()],
+          // Placements' shards too: their versions refer to objects.
+          shards: allShards(map),
           trashOf: (id) => ownerOfSlot(map, slotOf(id)),
         };
       },

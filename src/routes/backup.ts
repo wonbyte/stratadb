@@ -50,9 +50,13 @@ import type { FeedSync } from "../directory/feeds";
 import type { ShardFeedStatus } from "../shard/feed-rpcs";
 import { log } from "../core/log";
 import { compareKeys } from "../kv/kv";
+import { allShards } from "../cluster/shard-map";
 
-/** Names the shard map gives its shards (see shardName in shard-map.ts). */
-const SHARD_NAME_PATTERN = /^shard-\d+$/;
+/**
+ * Names the shard map gives its shards (shardName in shard-map.ts) and
+ * placements give theirs (placementShardName).
+ */
+const SHARD_NAME_PATTERN = /^(shard-\d+|placement-\d+-shard-\d+)$/;
 
 function shard(ctx: RequestContext, name: string): DurableObjectStub<Shard> {
   // A fresh stub per call: a stub may be broken after an exception.
@@ -220,7 +224,7 @@ async function feedStatuses(
   ctx: RequestContext,
 ): Promise<Record<string, unknown>[]> {
   const map = await withRetry(() => directoryStub(ctx.env).getMap());
-  const names = [...new Set(map.slots)].sort(compareKeys);
+  const names = allShards(map).sort(compareKeys);
   return Promise.all(
     names.map(async (name) => {
       try {

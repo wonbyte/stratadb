@@ -20,12 +20,14 @@ import {
   type RequestContext,
 } from "../worker/http";
 import type { KvItem, KvSnapshot } from "../kv/kv";
-import { slotOf } from "../slots/partition";
 import {
+  bySlotPart,
   callSharedOwner,
   groupByOwner,
   NOT_COLOCATED,
+  routingMap,
 } from "../cluster/router";
+import { slotPartOf } from "../cluster/shard-map";
 import { itemJson } from "./kv";
 import {
   MAX_BATCH_KEYS,
@@ -37,28 +39,17 @@ import {
 /** Largest request body: the keys, at their longest (escaped JSON), and wrapper. */
 const MAX_BATCH_BODY_BYTES = 256 + maxJsonArray(MAX_BATCH_KEYS, MAX_KEY_BYTES);
 
-/** Splits keys into one array per slot. */
-function bySlot(keys: readonly string[]): string[][] {
-  const groups = new Map<number, string[]>();
-  for (const key of keys) {
-    const slot = slotOf(key);
-    const group = groups.get(slot);
-    if (group === undefined) {
-      groups.set(slot, [key]);
-    } else {
-      group.push(key);
-    }
-  }
-  return [...groups.values()];
-}
-
-/** Reads the keys of one shard (by the plan), one snapshot per slot. */
+/**
+ * Reads the keys of one shard (by the plan), one snapshot per slot, or
+ * per part of a slot a tenant placement splits (each part has its own
+ * holder and sequence).
+ */
 async function readGroup(
   env: Cloudflare.Env,
   keys: readonly string[],
   allowRegroup = true,
 ): Promise<KvSnapshot[]> {
-  const slots = bySlot(keys);
+  const slots = bySlotPart(await routingMap(env), keys);
   const together = await callSharedOwner(env, keys, (shard) =>
     shard.readSlots(slots),
   );
@@ -113,11 +104,14 @@ async function batchGet(ctx: RequestContext): Promise<Response> {
     await Promise.all(groups.map((group) => readGroup(ctx.env, group)))
   ).flat();
   const found = new Map<string, KvItem>();
+  // Keyed by slot ("12"), or, under a placement, by slot and placement
+  // ("12@3"): one slot's two holders count their snapshots apart.
+  const map = await routingMap(ctx.env);
   const snapshots: Record<string, number> = {};
   for (const view of views) {
     for (const item of view.items) {
       found.set(item.key, item);
-      snapshots[String(slotOf(item.key))] = view.snapshot;
+      snapshots[slotPartOf(map, item.key)] = view.snapshot;
     }
   }
   return jsonResponse(200, {

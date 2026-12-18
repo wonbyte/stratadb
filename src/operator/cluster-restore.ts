@@ -59,7 +59,7 @@ import {
   type LogMark,
   type RestoreReport,
 } from "../backup/backup";
-import { slotsByShard } from "../cluster/shard-map";
+import { NONE_PLACED, slotsByShard } from "../cluster/shard-map";
 import type { SlotRecord } from "../slots/ownership";
 
 /** A suffix names one cluster restore: its copies are `<shard>-<suffix>`. */
@@ -168,6 +168,17 @@ async function plan(
     throw new DomainError(
       "rebalance_in_progress",
       "slots are being moved or promoted; try again once that is done",
+    );
+  }
+  if (
+    (status.map.placements ?? []).some(
+      (placement) => placement.placed !== NONE_PLACED,
+    )
+  ) {
+    // Its copies could not be promoted (promotions.ts): say so first.
+    throw new DomainError(
+      "promotion_refused",
+      "tenant placements hold keys: a cluster restore is not supported with placements yet; restore single keys with POST /admin/restore-keys",
     );
   }
   // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII: UTF-16 order is SQLite's

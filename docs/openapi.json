@@ -964,7 +964,7 @@
         "tags": ["transactions"],
         "operationId": "transactionRead",
         "summary": "Read keys of one slot at one snapshot",
-        "description": "Every key must share a slot: give them the same `{hash tag}` (422 `keys_not_colocated` otherwise). Body up to 197,057 bytes.",
+        "description": "Every key must share a slot: give them the same `{hash tag}`, all on one side of a tenant placement's prefix (422 `keys_not_colocated` otherwise). Body up to 197,057 bytes.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3898,7 +3898,7 @@
       },
       "Snapshots": {
         "type": "object",
-        "description": "Each slot's snapshot (commit sequence), by slot number.",
+        "description": "Each slot's snapshot (commit sequence), keyed by slot number (\"12\"); a part of a slot a tenant placement splits is keyed \"<slot>@<placement id>\" (\"12@3\"), since the slot's two parts have separate holders and sequences. With no placement, every key is a slot number.",
         "additionalProperties": {
           "type": "integer"
         }

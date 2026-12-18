@@ -38,7 +38,7 @@
 import { DomainError, type ErrorCode } from "../core/errors";
 import type { Migration } from "../core/migrations";
 import { slotOf } from "../slots/partition";
-import { findSlot, requireOwned } from "../slots/ownership";
+import { findSlot, requireOwned, requireServes } from "../slots/ownership";
 import { validateId, validateKey, validateValue } from "../core/validation";
 
 /** A key as a reader sees it. `value` and `version` are null when absent. */
@@ -547,7 +547,7 @@ export function readKeys(
     );
   }
   const slot = commonSlot(keys);
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, keys);
   // A read at a named snapshot is of the past: a transaction still being
   // committed lands at a later sequence, so it need not wait.
   if (options.waitForCommits && snapshot === null) {
@@ -690,13 +690,17 @@ export function scanKeys(
       `limit must be between 1 and ${MAX_SCAN_LIMIT}`,
     );
   }
+  // A placement's prefix never splits a scan's range (it names no hash
+  // tag, the range does), so the range is checked as one key.
   if (options.allowExporting) {
-    const state = findSlot(sql, slot)?.state;
-    if (state !== "owned" && state !== "exporting") {
-      requireOwned(sql, slot);
+    const record = findSlot(sql, slot);
+    if (record?.state === "exporting") {
+      requireServes(record, [scan.prefix]);
+    } else {
+      requireOwned(sql, slot, [scan.prefix]);
     }
   } else {
-    requireOwned(sql, slot);
+    requireOwned(sql, slot, [scan.prefix]);
   }
   const upper = prefixUpperBound(scan.prefix);
   const from =
@@ -1254,11 +1258,12 @@ export function commitKeys(
   now: number,
 ): KvCommitOutcome {
   validateCommit(commit);
-  const slot = commonSlot([
+  const committed = [
     ...commit.writes.map((write) => write.key),
     ...commit.reads.map((read) => read.key),
-  ]);
-  requireOwned(sql, slot);
+  ];
+  const slot = commonSlot(committed);
+  requireOwned(sql, slot, committed);
 
   const replay = findReplay(sql, slot, commit, now);
   if (replay !== null) {
@@ -1420,7 +1425,7 @@ export function readChanges(
       `limit must be between 1 and ${MAX_CHANGES_LIMIT}`,
     );
   }
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, [request.prefix]);
   const meta = readSlotMeta(sql, slot);
   const from = request.from;
   if (from === null) {

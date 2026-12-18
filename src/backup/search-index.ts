@@ -58,7 +58,13 @@ import {
   type SearchPrefix,
 } from "./feeds";
 import { compareKeys, latestItem, prefixUpperBound } from "../kv/kv";
-import { findSlot } from "../slots/ownership";
+import {
+  findSlot,
+  requireOwned,
+  requireServes,
+  servedSlotRecords,
+  type SlotRestriction,
+} from "../slots/ownership";
 import { hash32, slotOf } from "../slots/partition";
 
 /**
@@ -953,8 +959,13 @@ export interface CheckedHit {
 
 /**
  * Checks hits from the vector index against the data and the scope: each
- * under one of `prefixes` and under an indexed prefix with vectors, in a
- * slot this shard serves, live now. What fails is dropped.
+ * under one of `prefixes` and under an indexed prefix with vectors, live
+ * now; what fails is dropped. The keys were routed here by the Worker's
+ * map: one this shard does not serve (a slot or a placement's keys moved
+ * since that map) is refused as for a read, `stale_map` or
+ * `slot_migrating`, so that the Worker asks its holder instead of
+ * dropping the hit unsaid. A slot being exported still serves reads.
+ * @throws DomainError `stale_map`, `slot_migrating`.
  */
 export function checkVectorHits(
   sql: SqlStorage,
@@ -962,6 +973,19 @@ export function checkVectorHits(
   prefixes: readonly string[],
   now: number,
 ): CheckedHit[] {
+  const bySlot = new Map<number, string[]>();
+  for (const key of keys) {
+    const slot = slotOf(key);
+    bySlot.set(slot, [...(bySlot.get(slot) ?? []), key]);
+  }
+  for (const [slot, slotKeys] of bySlot) {
+    const record = findSlot(sql, slot);
+    if (record?.state === "exporting") {
+      requireServes(record, slotKeys);
+    } else {
+      requireOwned(sql, slot, slotKeys);
+    }
+  }
   const indexed = indexedPrefixes(sql).filter((entry) => entry.embed !== null);
   const out: CheckedHit[] = [];
   for (const key of keys) {
@@ -1167,12 +1191,19 @@ export function searchProgressIn(
   };
 }
 
-/** The slots this shard serves reads for. */
-export function servedSlots(sql: SqlStorage): number[] {
-  return sql
-    .exec<{
-      slot: number;
-    }>("SELECT slot FROM slots WHERE state IN ('owned', 'exporting')")
-    .toArray()
-    .map((row) => row.slot);
+/**
+ * The slots this shard serves reads for, and the placement restrictions
+ * of those it serves only in part (slots/ownership.ts): what a search
+ * spanning shards checks it covered (router.ts callEveryShard).
+ */
+export function servedSlots(sql: SqlStorage): {
+  readonly servedSlots: number[];
+  readonly restrictions?: SlotRestriction[];
+} {
+  const records = servedSlotRecords(sql);
+  const restrictions = records.flatMap((record) => record.restrictions ?? []);
+  return {
+    servedSlots: records.map((record) => record.slot),
+    ...(restrictions.length === 0 ? {} : { restrictions }),
+  };
 }

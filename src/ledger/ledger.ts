@@ -307,7 +307,7 @@ export function findEntry(
 export function ownedAccountSlot(sql: SqlStorage, accountId: string): number {
   validateId(accountId, "accountId");
   const slot = slotOf(accountId);
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, null);
   return slot;
 }
 

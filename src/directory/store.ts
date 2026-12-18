@@ -17,6 +17,7 @@ import {
   INITIAL_SHARD_COUNT,
   initialShardMap,
   SHARD_MAP_KV_KEY,
+  encodePlaced,
   slotsByShard,
   type ShardMap,
 } from "../cluster/shard-map";
@@ -62,6 +63,27 @@ export interface Move {
    * this move or any other aborting move to the same shard.
    */
   readonly abortFailures: number;
+  /**
+   * For a move of a placement's keys out of the slot (a carve,
+   * placements.ts): the placement. Absent for a move of the whole slot.
+   */
+  readonly placement?: { readonly id: number; readonly prefix: string };
+}
+
+/** One placement as the Directory stores it (shard_map.placements). */
+export interface StoredPlacement {
+  readonly id: number;
+  readonly prefix: string;
+  readonly shardCount: number;
+  /** Per slot, the placement's shard that holds its keys there, or null. */
+  readonly slots: readonly (string | null)[];
+}
+
+/** The placements column of shard_map. */
+export interface StoredPlacements {
+  /** The id the next placement gets: ids, and so shard names, never repeat. */
+  readonly next: number;
+  readonly list: readonly StoredPlacement[];
 }
 
 /** What the Directory knows, for operators and tests. */
@@ -294,6 +316,35 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
     name: "feed settings: search and push prefixes",
     statements: FEEDS_MIGRATION_STATEMENTS,
   },
+  {
+    version: 12,
+    name: "tenant placements",
+    statements: [
+      // JSON StoredPlacements; null while no placement was ever made. In
+      // the map's row, so that the map and its placements change in one
+      // write under one version, and reading the map costs no statement
+      // more. Code from before it never names the column.
+      "ALTER TABLE shard_map ADD COLUMN placements TEXT",
+      // The moves of placements' keys (placements.ts): a table of their
+      // own, which code from before placements never reads, so that a
+      // rollback cannot take one for a move of a whole slot.
+      `CREATE TABLE placement_moves (
+         slot INTEGER PRIMARY KEY,
+         placement_id INTEGER NOT NULL,
+         prefix TEXT NOT NULL,
+         move_id TEXT NOT NULL,
+         from_shard TEXT NOT NULL,
+         to_shard TEXT NOT NULL,
+         state TEXT NOT NULL
+           CHECK (state IN ('pending', 'live', 'freezing', 'frozen',
+                            'committed', 'activated', 'aborting')),
+         cursor TEXT NOT NULL,
+         commit_version INTEGER,
+         fence INTEGER NOT NULL,
+         abort_failures INTEGER NOT NULL DEFAULT 0
+       )`,
+    ],
+  },
 ];
 
 type MapRow = {
@@ -301,6 +352,7 @@ type MapRow = {
   slots: string;
   state: string;
   published_version: number;
+  placements: string | null;
 };
 
 type MoveRow = {
@@ -313,6 +365,8 @@ type MoveRow = {
   commit_version: number | null;
   fence: number;
   abort_failures: number;
+  placement_id?: number | null;
+  prefix?: string | null;
 };
 
 const MOVE_STATES: readonly MoveState[] = [
@@ -343,7 +397,24 @@ function toMove(row: MoveRow): Move {
     commitVersion: row.commit_version,
     fence: row.fence,
     abortFailures: row.abort_failures,
+    ...(row.placement_id === undefined ||
+    row.placement_id === null ||
+    row.prefix === undefined ||
+    row.prefix === null
+      ? {}
+      : { placement: { id: row.placement_id, prefix: row.prefix } }),
   };
+}
+
+/** The columns of a move, in both move tables. */
+const MOVE_COLUMNS = `slot, move_id, from_shard, to_shard, state, cursor,
+                commit_version, fence, abort_failures`;
+
+/** Reads the placements column (written only by writePlacements). */
+function parseStoredPlacements(json: string | null): StoredPlacements {
+  return json === null
+    ? { next: 1, list: [] }
+    : (JSON.parse(json) as StoredPlacements);
 }
 
 /**
@@ -364,6 +435,14 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
    * throttling: losing it on eviction just allows one early write.
    */
   private lastPublishAt = 0;
+
+  /**
+   * The KV write of the map under way, if any: one at a time, so that an
+   * older map's write never lands after a newer one's (KV keeps the last
+   * write, and published_version would then claim the newer). In memory
+   * only.
+   */
+  private publishing: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
@@ -503,17 +582,37 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
    * @returns whether a write happened.
    */
   protected async publishIfBehind(): Promise<boolean> {
+    // One write at a time: wait for the one under way, then look again,
+    // since the map may have changed while it was written.
+    while (this.publishing !== null) {
+      // semguard: -typescript/no-await-in-loop -- publishes are serialised: each waits for the write before it
+      await this.publishing.catch(() => undefined);
+    }
     const map = this.readMap();
     if (this.readMapRow().published_version >= map.version) {
       return false;
     }
     this.lastPublishAt = Date.now();
-    await this.env.SHARD_MAP.put(SHARD_MAP_KV_KEY, JSON.stringify(map));
-    // MAX guards against an older publish finishing after a newer one.
-    this.sql.exec(
-      "UPDATE shard_map SET published_version = MAX(published_version, ?)",
-      map.version,
-    );
+    const write = this.env.SHARD_MAP.put(
+      SHARD_MAP_KV_KEY,
+      JSON.stringify(map),
+    ).then(() => {
+      // MAX: published_version never goes back.
+      this.sql.exec(
+        "UPDATE shard_map SET published_version = MAX(published_version, ?)",
+        map.version,
+      );
+    });
+    this.publishing = write;
+    try {
+      await write;
+    } finally {
+      if (this.publishing === write) {
+        this.publishing = null;
+      }
+    }
+    // A change made while this one was written is published too.
+    await this.publishIfBehind();
     return true;
   }
 
@@ -541,7 +640,7 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
   private readMapRow(): MapRow {
     return this.sql
       .exec<MapRow>(
-        "SELECT version, slots, state, published_version FROM shard_map",
+        "SELECT version, slots, state, published_version, placements FROM shard_map",
       )
       .one();
   }
@@ -553,18 +652,82 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
     if (slots.length !== SLOT_COUNT) {
       throw new Error("stored shard map has the wrong number of slots");
     }
-    return { version: row.version, slots };
+    const placements = parseStoredPlacements(row.placements).list;
+    return placements.length === 0
+      ? { version: row.version, slots }
+      : {
+          version: row.version,
+          slots,
+          placements: placements.map(
+            ({ id, prefix, shardCount, slots: placed }) => ({
+              id,
+              prefix,
+              shards: shardCount,
+              placed: encodePlaced((slot) => (placed[slot] ?? null) !== null),
+            }),
+          ),
+        };
   }
 
+  /**
+   * Whether any placement holds keys of some slot: what promotions refuse
+   * (promotions.ts), as the copies of a shard would not carry its
+   * placement restrictions.
+   */
+  protected hasPlacedSlots(): boolean {
+    return this.readPlacements().list.some((placement) =>
+      placement.slots.some((owner) => owner !== null),
+    );
+  }
+
+  /** The stored placements (none: an empty list). */
+  protected readPlacements(): StoredPlacements {
+    return parseStoredPlacements(this.readMapRow().placements);
+  }
+
+  /**
+   * Writes the placements and a new map version, in the caller's
+   * transaction: every change of a placement is a change of the map, so
+   * that Workers' caches learn of it as of any other.
+   * @returns the new map version.
+   */
+  protected writePlacements(placements: StoredPlacements): number {
+    const version = this.readMapRow().version + 1;
+    this.sql.exec(
+      "UPDATE shard_map SET version = ?, placements = ?",
+      version,
+      JSON.stringify(placements),
+    );
+    return version;
+  }
+
+  /**
+   * Every move in progress, of whole slots (`moves`) and of placements'
+   * keys (`placement_moves`, placements.ts), ordered by slot: at most one
+   * per slot, as the two never run together.
+   */
   protected readMoves(): Move[] {
     return this.sql
       .exec<MoveRow>(
-        `SELECT slot, move_id, from_shard, to_shard, state, cursor,
-                commit_version, fence, abort_failures
-         FROM moves ORDER BY slot`,
+        `SELECT ${MOVE_COLUMNS}, NULL AS placement_id, NULL AS prefix FROM moves
+         UNION ALL
+         SELECT ${MOVE_COLUMNS}, placement_id, prefix FROM placement_moves
+         ORDER BY slot`,
       )
       .toArray()
       .map(toMove);
+  }
+
+  /** The move of a placement's keys of `slot`, if any. */
+  protected readPlacementMove(slot: number): Move | undefined {
+    const row = this.sql
+      .exec<MoveRow>(
+        `SELECT ${MOVE_COLUMNS}, placement_id, prefix FROM placement_moves
+         WHERE slot = ?`,
+        slot,
+      )
+      .toArray()[0];
+    return row === undefined ? undefined : toMove(row);
   }
 
   protected readMove(slot: number): Move | undefined {
