@@ -33,6 +33,8 @@ npm run sim -- --from 42 --seeds 1   # replay one failing seed (the failure prin
 scripts/spock.sh                                   # specs formatted, then every model
 scripts/spock.sh check specs/transfer.spock --model fixed   # one model
 scripts/spock.sh fmt specs                         # format the specs
+npm run compat             # this client against the oldest supported server
+node scripts/agent-eval.mjs  # the agent evaluation's scorecard, per error code
 scripts/semguard.sh check  # the security rules and their fixture
 SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
                            # rewrite .semguard/fixture/expected.txt after a rule change
@@ -73,7 +75,9 @@ reported by semguard (`structure/no-module-cycles`).
 
 A request's path:
 
-- `src/index.ts` `route`: `/health` without credentials; otherwise
+- `src/index.ts` `route`: `/health` without credentials (the version
+  only: `src/core/version.ts` holds `SERVER_VERSION` and
+  `SERVER_FEATURES`, which `/whoami` lists); otherwise
   `enforceRateLimit` (`src/worker/rate-limit.ts`), `requireBearerToken`
   (`src/worker/auth.ts`, client tokens and their `policy` in
   `src/worker/clients.ts`, tokens a client minted in
@@ -159,7 +163,10 @@ Around the code:
   `test/repo/` (the repository's own configuration) and `test/support/`
   (shared helpers, fault injection, the linearizability checker; `clock.ts`
   the only clock and real waits, `fuzz.ts` seeded property inputs, `cost.ts`
-  per-request cost counting), `test/rollback/` (the rollback check's
+  per-request cost counting, `agent-eval.ts` the agent evaluation's
+  scripted agent and scorer), `test/compat/` (what the client must do
+  against any supported server; `scripts/compat-check.mjs` runs it
+  against the oldest), `test/rollback/` (the rollback check's
   workload, snapshot and phases; `rpc.ts` records and replays Durable
   Object RPCs, `cache.ts` carries Cache API entries, `mixed.phase.ts`
   runs this Worker before older objects; `contract.test.ts` runs in the
@@ -171,7 +178,10 @@ Around the code:
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.
 - `scripts/`: `tool.sh`, `semguard.sh`, `semguard-fixture.mjs`,
-  `spock.sh`, `build-docs.mjs` (used by the check); `setup.mjs`
+  `spock.sh`, `build-docs.mjs` (used by the check); `rollback-check.mjs`
+  and `compat-check.mjs` (another release beside this one, unpacked by
+  `release-tree.mjs`); `agent-eval.mjs` (prints the agent evaluation's
+  scorecard); `setup.mjs`
   (`npm run dev` creates `.dev.vars` with it; `npm run setup` prepares a
   first deploy, and deploys nothing); `smoke.mjs`,
   `load.mjs`, `readme-tour.mjs`, `restore-drill.mjs`, `latency-check.mjs`
@@ -240,8 +250,10 @@ And in the code:
 - A new error code goes in `ERROR_CODES` (`src/core/errors.ts`), gets a
   `STATUS_BY_CODE` and an `ERROR_GUIDANCE` entry (`retryable`, `hint`;
   `src/worker/http.ts`), a row in the docs/api.md
-  "Errors" table, a place in the client's `StrataErrorCode`, and a line
-  in `.semguard/rules/error-codes-complete.dl`.
+  "Errors" table, a place in the client's `StrataErrorCode`, a line
+  in `.semguard/rules/error-codes-complete.dl`, an `EXPECTED_RECOVERY`
+  entry (`test/support/agent-eval.ts`) its hint leads the scripted agent
+  to, and a place in docs/agents.md, "Every error, and what to do".
 - No `await` inside a `transactionSync` callback (ledger, key-value and
   slot changes): it must run to completion synchronously (semguard
   `no-await-in-transactionSync`).
@@ -279,7 +291,9 @@ it, check the scope (`requireKeys`, `requirePrefix`, `requireLedger`,
 guards; give it a fixed metrics name in `routeNameOf`
 (`src/core/observability.ts`); if it is a `POST` that writes nothing, add it to
 `READ_ONLY_POST_PATHS`. Document it in `docs/api.md` and `docs/openapi.json`, add tests, and a
-line in `CHANGELOG.md` under "Unreleased".
+line in `CHANGELOG.md` under "Unreleased". A new family of routes (or
+of MCP tools) adds a name to `SERVER_FEATURES` (`src/core/version.ts`)
+and to the client's `ServerFeature` and feature table.
 
 **Add a semguard rule.** One invariant per file,
 `.semguard/rules/<name>.dl`, starting with a `%` comment that says what

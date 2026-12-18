@@ -83,9 +83,10 @@ const prefixPath = (prefix) => prefix.split("/").map(enc).join("/");
 /**
  * A caller with one token: `call(method, path, { json, body, headers })`
  * answers `{ status, headers, body }`, the body parsed as JSON when it
- * is JSON. Never follows a redirect.
+ * is JSON. Never follows a redirect. Also used by the agent evaluation
+ * (test/support/agent-eval.ts).
  */
-function caller(origin, fetchFn, token) {
+export function caller(origin, fetchFn, token) {
   return async (method, path, options = {}) => {
     const headers = new Headers(options.headers ?? {});
     headers.set("authorization", `Bearer ${token}`);

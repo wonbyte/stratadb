@@ -4381,6 +4381,10 @@
             "type": ["string", "null"],
             "description": "The Worker version that answered."
           },
+          "serverVersion": {
+            "type": "string",
+            "description": "The server's release (Semantic Versioning); absent before 0.2.0. Its features are listed only by the authenticated `GET /whoami`."
+          },
           "jurisdiction": {
             "type": ["string", "null"],
             "enum": ["eu", "us", "fedramp", null]
@@ -4455,6 +4459,17 @@
                 "enum": ["all", "writes"]
               }
             }
+          },
+          "serverVersion": {
+            "type": "string",
+            "description": "The server's release (Semantic Versioning); absent before 0.2.0."
+          },
+          "features": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What this server serves, by stable names (`activity`, `approvals`, `branches`, `changes`, `changesets`, `dry-run`, `leases`, `mcp`, `placements`, `queues`, `schemas`, `search`, `tokens`, `undo`; new names are added). Depends on the code, not the configuration. Absent before 0.2.0."
           }
         }
       },

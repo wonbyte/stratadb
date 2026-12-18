@@ -10,6 +10,56 @@ changes.
 
 ### Unreleased
 
+- **Server versions.** The server has a release version, `0.2.0`, kept in
+  `src/core/version.ts` (`SERVER_VERSION`) and held to this changelog's
+  headings by a test: while this section starts with "Unreleased" it is
+  the version these changes ship as. `GET /health` answers it as
+  `serverVersion` (beside `version`, the Worker version id); `GET /whoami`
+  (and the MCP tool `whoami`) answers `serverVersion` and `features`, the
+  names of what this server serves (`activity`, `approvals`, `branches`,
+  `changes`, `changesets`, `dry-run`, `leases`, `mcp`, `placements`, `queues`,
+  `schemas`, `search`, `tokens`, `undo`), so that a client can tell
+  before it calls a route an older server lacks. The MCP `serverInfo`
+  version is the same (0.1.0 before). `/health`, which takes no
+  credentials, answers the version only, not the features.
+- **Agent evaluation.** `test/e2e/agent-eval.test.ts` (in the check;
+  `node scripts/agent-eval.mjs` prints the scorecard) plays scripted MCP
+  sessions in which a deterministic agent, reading only `retryable`,
+  `hint`, `Retry-After` and the routes a hint names, must decide the right
+  recovery for every error code (and recovers for real from the 19 a test
+  can bring about), and fails on guidance an agent cannot act on: no
+  concrete action, no wait for a retryable code, or a new key where the
+  outcome may be unknown. What it
+  found changed seven hints (each client-visible, docs/api.md "Errors"):
+  - `unauthorized`: "Send a valid token as Authorization: Bearer; a
+    revoked or expired one stays refused: ask its operator for a new
+    one." (it named no way forward for a revoked token);
+  - `lease_held`: "Another holder has the lease: GET /leases/<name> shows
+    its expiresAt; acquire again after it, or do other work meanwhile."
+    (it named `expiresAt`, which the error does not carry, without
+    saying where to read it);
+  - `promotion_refused`: "The copy cannot be put into service as it is:
+    fix what the reason names, or choose another copy." (it named no
+    action).
+  - `internal`, `transaction_not_prepared` and `transfer_not_prepared`:
+    "An internal error with the outcome unknown: back off, retry with the
+    same Idempotency-Key, and report the requestId if it repeats." (they
+    named no wait before the retry);
+  - `read_only`: "The deployment is in maintenance mode and nothing was
+    written: retry the write after Retry-After; reads still work." ("retry
+    the write later" named no wait).
+  - `branch_not_found`, `branch_closed` and `branch_full` (new in this
+    release, below) were reworded before release to name what to do
+    first: "create a new branch with POST /branches first"; "an operator
+    must decide its change set (GET /changesets/<id>); write on a new
+    branch" (it offered to send the proposal again, which another error's
+    guidance covers); "Propose or discard a branch first".
+- docs/agents.md, "Every error, and what to do": every error code by the
+  recovery it needs.
+- CI checks the client against the oldest server it supports
+  (`npm run compat`, `scripts/compat-check.mjs`), on every pull request,
+  and against more servers nightly. The rollback check no longer
+  reinstalls dependencies when only the root package's version differs.
 - Branches for agents: `POST /branches` makes a private, copy-on-write
   branch of a key prefix in the token's scope;
   `GET`/`HEAD`/`PUT`/`DELETE /branches/<id>/kv/<key>`,
@@ -1829,6 +1879,22 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- **Feature detection.** `server()` answers the server's version and
+  features (`ServerInfo`: `version`, `features`, `reported`), from one
+  `whoami`, kept for the client's life; `whoami()` refreshes it and
+  answers `serverVersion` and `features`. A call of a feature the server
+  is known to lack (`ServerFeature`) fails at once with the new code
+  `unsupported` (status 0, `retryable: false`), without being sent, and a
+  feature's route answering 404 or 405 is checked with one `whoami`
+  first, so a missing route is told from a missing key. A server before
+  0.2.0, which lists no features, is taken to serve `BASELINE_FEATURES`.
+  No call waits for any of it: nothing is asked before the first 404.
+  A dry run is never sent to a server known to lack dry runs.
+  Branch calls, and `kv` calls with `branch`, need `branches`.
+- client/README.md, "Server compatibility": which server each client
+  release needs (0.5.0 and this one: `main` from 2026-12-17 on), checked
+  in CI against that server.
 
 - **Branches.** `branches.create(prefix, { ttlSeconds? })`,
   `branches.get(branch)` (with its `diff`, or null once it is gone),

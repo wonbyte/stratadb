@@ -1,5 +1,6 @@
-# The rollback check against several releases: the last five commits of
-# main's history before the one checked out, each in turn
+# Nightly checks against older releases. The rollback check against
+# several releases: the last five commits of main's history before the
+# one checked out, each in turn
 # (scripts/rollback-check.mjs --bases). CI's rollback job checks against
 # the one release before a change; a contract step that lands several
 # pull requests after its expand step (a column dropped while a release
@@ -39,3 +40,21 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --version && npm run rollback -- --bases 5 --slice fast
+
+  # The client against the oldest supported server and every fifth
+  # commit of main since (scripts/compat-check.mjs --servers all); CI's
+  # compat job checks the oldest only.
+  client-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: node --version && npm run compat -- --servers all

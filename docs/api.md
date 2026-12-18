@@ -27,9 +27,12 @@ CORS headers.
 
 Every `GET` route also answers `HEAD`, with the same status and headers
 and no body. `GET /health` answers
-`{ "status": "ok", "version": "<id>", "jurisdiction": null }`: the id of
-the Worker version that served it, or `null` where the runtime gives none
-(`npm run dev`, or a Worker without the version metadata binding), and
+`{ "status": "ok", "version": "<id>", "serverVersion": "0.2.0", "jurisdiction": null }`:
+the id of the Worker version that served it, or `null` where the runtime
+gives none (`npm run dev`, or a Worker without the version metadata
+binding), the server's release (`serverVersion`, from 0.2.0 on; the
+features it serves are only in the authenticated
+[`GET /whoami`](#who-am-i)), and
 the jurisdiction its data is kept in (`"eu"`, `"us"`, `"fedramp"`, or
 `null` for none; [deploying](deploying.md#data-residency)). It answers 503
 with `"status": "misconfigured"` and a `reason` when the jurisdiction
@@ -249,7 +252,9 @@ learning from 403s:
     "maxEntryPageSize": 200
   },
   "readOnly": false,
-  "suspended": null
+  "suspended": null,
+  "serverVersion": "0.2.0",
+  "features": ["activity", "approvals", "changes", "changesets", "..."]
 }
 ```
 
@@ -294,6 +299,21 @@ learning from 403s:
   `API_TOKEN`). A suspended client may still call
   `/whoami`, to learn why it is refused; it never shows the operator's
   reason.
+- `serverVersion`: the server's release, in Semantic Versioning (the
+  [changelog](../CHANGELOG.md) lists them; also on `GET /health` and in
+  the MCP `serverInfo`). Absent from servers before 0.2.0.
+- `features`: what this server serves, by stable names, so that a client
+  can tell before it calls instead of meeting a 404. They depend on the
+  code only, never on the configuration: a feature an operator has not
+  set up still answers its own error (`search_unavailable`). Absent
+  before 0.2.0; a name keeps its meaning, and new ones are added:
+  `activity` (`GET /me/activity`), `approvals` (transfers held for
+  approval, `GET /ledger/transfers/<id>`), `branches` (`/branches`), `changes`
+  (`GET /kv-changes`), `changesets` (`/changesets`), `dry-run`
+  (`X-Stratadb-Dry-Run`), `leases` (`/leases`), `mcp` (`POST /mcp`),
+  `placements` (tenant placement, an operator's), `queues` (`/queues`),
+  `schemas` (`GET /schemas`), `search` (`POST /search`), `tokens`
+  (`/tokens`), `undo` (`POST /kv-undo`).
 
 It is a data route like the others: authenticated (any data token; the
 admin token answers 401, as on every data route) and rate limited, and it
@@ -2289,15 +2309,15 @@ one. Reads never change anything, so for a read every error is "known".
 | Code                       | Status | Retry?                      | Meaning                                                                                                                                | `retryable` | `hint`                                                                                                                                      |
 | -------------------------- | ------ | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `invalid_request`          | 400    | no, fix the request         | malformed input; `reason` says what                                                                                                    | `false`     | Fix the request as the reason says, then send it again.                                                                                     |
-| `unauthorized`             | 401    | no                          | missing or wrong token                                                                                                                 | `false`     | Send a valid token as Authorization: Bearer; a revoked client token stays refused.                                                          |
+| `unauthorized`             | 401    | no                          | missing or wrong token                                                                                                                 | `false`     | Send a valid token as Authorization: Bearer; a revoked or expired one stays refused: ask its operator for a new one.                        |
 | `forbidden`                | 403    | no                          | the token's scope does not allow this key or ledger action                                                                             | `false`     | This token's scope does not allow this; GET /whoami lists what it may use.                                                                  |
 | `client_suspended`         | 403    | no, ask the operator        | an operator suspended the client; nothing was done                                                                                     | `false`     | Suspended by an operator; this request did nothing (an earlier one with its Idempotency-Key may have). Stop, ask the operator; see /whoami. |
 | `changeset_required`       | 403    | no, stage a change set      | the token's policy routes writes under this prefix through review (`requireChangesets`); nothing was written                           | `false`     | Nothing was written: writes under this prefix need review, so stage them as a change set (POST /changesets) and follow it.                  |
 | `not_found`                | 404    | no                          | no such key, route, shard or client                                                                                                    | `false`     | Nothing exists there; check the route, or create the resource first.                                                                        |
 | `account_not_found`        | 404    | no                          | no such ledger account                                                                                                                 | `false`     | Open the account first (PUT on the account), then send this again.                                                                          |
-| `branch_not_found`         | 404    | no, make a new branch       | no such branch of this client: discarded, expired, dropped by a promotion or a restore, or another client's                            | `false`     | The branch is gone (discarded, expired, dropped by a promotion or a restore) or not yours: make a new one with POST /branches.              |
-| `branch_closed`            | 409    | no                          | the branch is proposed or being proposed and takes no writes, nor a discard once a change set was staged; nothing was done             | `false`     | Nothing was written: the branch is proposed, or being proposed. Follow its change set, or send the same proposal again.                     |
-| `branch_full`              | 409    | no, propose or discard one  | a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones; nothing was done                                    | `false`     | Nothing was done: a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones. Propose or discard one.                |
+| `branch_not_found`         | 404    | no, make a new branch       | no such branch of this client: discarded, expired, dropped by a promotion or a restore, or another client's                            | `false`     | The branch is gone (discarded, expired, dropped by a promotion or a restore) or not yours: create a new branch with POST /branches first.   |
+| `branch_closed`            | 409    | no                          | the branch is proposed or being proposed and takes no writes, nor a discard once a change set was staged; nothing was done             | `false`     | Nothing was written: the branch is proposed, and an operator must decide its change set (GET /changesets/<id>); write on a new branch.      |
+| `branch_full`              | 409    | no, propose or discard one  | a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones; nothing was done                                    | `false`     | Nothing was done: a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones. Propose or discard a branch first.     |
 | `method_not_allowed`       | 405    | no                          | see the `Allow` header                                                                                                                 | `false`     | Use one of the methods the Allow header lists.                                                                                              |
 | `account_conflict`         | 409    | no                          | the account exists with a different kind                                                                                               | `false`     | The account exists with another kind; use it as it is or choose another id.                                                                 |
 | `idempotency_conflict`     | 409    | no, use a new key           | the key was used before for a different request                                                                                        | `false`     | That Idempotency-Key was used for a different request; send this one under a new key.                                                       |
@@ -2307,8 +2327,8 @@ one. Reads never change anything, so for a read every error is "known".
 | `snapshot_in_progress`     | 409    | later                       | operator: a snapshot is already running                                                                                                | `true`      | A snapshot is already running: retry once it has finished.                                                                                  |
 | `restore_target_not_empty` | 409    | no                          | operator: restore only into a new shard                                                                                                | `false`     | Restore only into a new, empty shard.                                                                                                       |
 | `client_exists`            | 409    | no                          | operator: that client name is taken                                                                                                    | `false`     | That client name is taken: delete the client first or choose another name.                                                                  |
-| `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason`                                                                            | `false`     | The copy cannot be put into service as it is; the reason says why.                                                                          |
-| `lease_held`               | 409    | after its `expiresAt`       | another grant holds the lease; nothing was done                                                                                        | `true`      | Another holder has the lease: acquire again after its expiresAt, or work on something else meanwhile.                                       |
+| `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason`                                                                            | `false`     | The copy cannot be put into service as it is: fix what the reason names, or choose another copy.                                            |
+| `lease_held`               | 409    | after its `expiresAt`       | another grant holds the lease; nothing was done                                                                                        | `true`      | Another holder has the lease: GET /leases/<name> shows its expiresAt; acquire again after it, or do other work meanwhile.                   |
 | `lease_lost`               | 409    | no, acquire again           | the token no longer holds the lease; nothing was done                                                                                  | `false`     | This token no longer holds the lease and nothing was done: stop the work it guarded, then acquire the lease again for a new token.          |
 | `claim_lost`               | 409    | no, claim again             | the claim no longer holds the item; nothing was done                                                                                   | `false`     | This claim no longer holds the item and nothing was done: the item may be with another worker; claim again for new work.                    |
 | `queue_full`               | 409    | later                       | the queue holds 10,000 items; nothing was added                                                                                        | `true`      | The queue is at its size limit and nothing was added: retry once workers have acked items, or delete dead items.                            |
@@ -2324,7 +2344,7 @@ one. Reads never change anything, so for a read every error is "known".
 | `schema_violation`         | 422    | no, fix the value           | the value does not match its prefix's JSON Schema; `details.violations` lists where; nothing was written                               | `false`     | Nothing was written: fix the value at the paths in violations to match its JSON Schema (GET /schemas), then send it again.                  |
 | `rate_limited`             | 429    | after `Retry-After`         | too many requests; nothing was done                                                                                                    | `true`      | Slow down: retry after the Retry-After header's seconds, a write with the same Idempotency-Key.                                             |
 | `budget_exceeded`          | 429    | after `Retry-After`         | the client's spend or write budget is used up; nothing done                                                                            | `true`      | Nothing was done: the budget is used up until its window resets; retry after the Retry-After header's seconds.                              |
-| `read_only`                | 503    | after `Retry-After`         | maintenance mode; nothing was written                                                                                                  | `true`      | The deployment is in maintenance mode and nothing was written: retry the write later; reads still work.                                     |
+| `read_only`                | 503    | after `Retry-After`         | maintenance mode; nothing was written                                                                                                  | `true`      | The deployment is in maintenance mode and nothing was written: retry the write after Retry-After; reads still work.                         |
 | `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done                                                                                | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                                             |
 | `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                                                                                                  | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                                             |
 | `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                                                                                                   | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                                             |
@@ -2332,10 +2352,10 @@ one. Reads never change anything, so for a read every error is "known".
 | `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)                                                                                 | `true`      | The outcome is unknown until the first attempt finishes: retry after Retry-After with the same Idempotency-Key.                             |
 | `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied                                                                                     | `true`      | The outcome is unknown: retry after Retry-After with the same Idempotency-Key.                                                              |
 | `misconfigured`            | 503    | after the operator fixes it | the deployment's settings are invalid; nothing was done                                                                                | `false`     | The deployment's settings are invalid and nothing was done; an operator must fix them.                                                      |
-| `transaction_not_prepared` | 500    | same key, then report it    | internal: a commit's part was not prepared                                                                                             | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.                    |
-| `transfer_not_prepared`    | 500    | same key, then report it    | internal: a transfer's leg was not prepared                                                                                            | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.                    |
+| `transaction_not_prepared` | 500    | same key, then report it    | internal: a commit's part was not prepared                                                                                             | `true`      | An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.          |
+| `transfer_not_prepared`    | 500    | same key, then report it    | internal: a transfer's leg was not prepared                                                                                            | `true`      | An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.          |
 | `slot_state_conflict`      | 500    | no                          | internal: a slot was not in the state a step needed                                                                                    | `false`     | The slot is not in the state this step needs; read the shard map, and report the requestId if a data request sees this.                     |
-| `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more                                                                                     | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.                    |
+| `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more                                                                                     | `true`      | An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.          |
 
 The Worker already retries internal hiccups (a moved slot, a restarted
 shard) before answering, so a 503 reaching you means they persisted. The

@@ -1336,6 +1336,48 @@ and the docs site do not ship in the Worker.
     route, writing nothing") and test/e2e/client.test.ts (a 404 of a server without branches is an error).
 - sinks: the shards' `kv_branches` and `kv_branch_keys`; the coordinators' change sets
 
+### S18 Server version, features and error guidance
+
+- paths: `src/core/version.ts`, `src/index.ts` (`health`), `src/routes/whoami.ts`, `src/routes/mcp.ts`
+  (`serverInfo`), `src/worker/http.ts` (`ERROR_GUIDANCE`), `client/src/index.ts` (`server()`, `unsupported`)
+- reached by: P1 (`/health`), every data credential (`/whoami`, the MCP tool `whoami`), P4 (the client)
+- input: none from the request: both answers are constants of the code
+- threats considered:
+  - An anonymous caller fingerprinting a deployment from what `/health` tells it, to aim at what an older
+    release or an opt-in feature lacks (I70).
+  - Guidance that misleads an agent into a harmful retry: a write retried under a new key after an
+    unknown outcome, a refusal retried forever, a suspension worked around (I71).
+  - A client that decides from a cached feature list sending a request elsewhere or with other
+    credentials (I71: it only ever asks `whoami` of the same origin, with the same token).
+- invariants:
+  - I70 `/health`, which takes no credentials, answers only `status`, `version` (the Worker version id,
+    already public there), `serverVersion` (a constant) and `jurisdiction`, and reads no stored record.
+    `features` is answered only to an authenticated caller (`GET /whoami`, the MCP tool `whoami`).
+    Accepted: `serverVersion` tells an anonymous caller which release runs, as `version` already did by
+    its deploy id; the code is public, so the release names nothing an attacker could not try; the
+    features add nothing the version does not imply (they depend on the code only, never on the
+    configuration, so they reveal no operator setting: not which prefixes are indexed, nor whether OAuth or
+    placements are in use). Enforced: `src/index.ts` `health`; tested by test/worker/worker.test.ts (the
+    exact fields of `/health`) and test/routes/whoami.test.ts.
+  - I71 Every error code's guidance is fixed per code (it never repeats the request) and leads an agent
+    that reads only `retryable`, `hint`, `Retry-After` and the routes a hint names to the recovery the code
+    needs: never a retry under a new key where the outcome may be unknown, never a retry of a refusal that
+    needs a person (`client_suspended`, `approval_refused`, `misconfigured`). Every hint is at most 140
+    characters, names only routes, headers and fields that exist, and docs/agents.md names every code.
+    The client's own `unsupported` is built from a feature name (a constant) and sends nothing; the
+    `whoami` behind `server()` goes to the client's own origin with its own token; the probe after a 404
+    or 405 is sent once, never retried, and not again for a minute after it fails. Enforced: `src/worker/http.ts` `ERROR_GUIDANCE`, `client/src/index.ts` `send`; checked by
+    test/e2e/agent-eval.test.ts (scripted MCP sessions over every code: a live scenario, recovered for
+    real, where a test can bring the error about; otherwise the Worker's own answer injected once into a
+    live session, which tests the decision and that the request it leads to is accepted, not that the
+    condition would end; a hint for a code whose outcome may be unknown must keep the same
+    Idempotency-Key, a retryable one must name a wait, and a retry must resend the same call) and
+    test/core/errors.test.ts, and the client's by test/compat/client-compat.test.ts, which CI also runs
+    against the oldest supported server (`npm run compat`).
+- Free: `/health` and `/whoami` read constants; the client asks nothing before a feature's route answers
+  404 or 405, then one `whoami` for its life.
+- sinks: the `/health` and `/whoami` answers; the client's requests to its own origin
+
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry

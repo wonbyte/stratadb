@@ -240,6 +240,67 @@ last five merges. A failure means a contract step (a renamed or dropped
 column or table, a changed RPC) came before the release that stopped
 using the old shape: split the change, expand now and contract later.
 
+### Compatibility check
+
+```sh
+npm run compat                           # this client against the oldest supported server
+npm run compat -- --servers <a>,<b>      # against these server revisions
+npm run compat -- --servers all          # the oldest and every fifth merge since (nightly in CI)
+```
+
+`scripts/compat-check.mjs` exports a server release from git history
+(as the rollback check does, `scripts/release-tree.mjs`), puts this
+branch's `client/src` in it in place of its own, and runs, inside that
+release's workerd setup, this branch's `test/compat/` (what the client
+must do against any supported server, feature detection included) and
+that release's own `test/e2e/client.test.ts` (the client must still
+pass the tests of its time). The oldest supported server is
+`OLDEST_SERVER` in the script; client/README.md, "Server
+compatibility", names it, and `test/repo/server-version.test.ts` holds
+the two together. CI runs it on every pull request (about 20 seconds
+after `npm ci`), and `.github/workflows/rollback.yml` nightly with
+`--servers all`. A failure means the client broke something an
+application written against an older server relies on: keep the old
+behaviour behind feature detection (`server()`), or raise the oldest
+supported server in a client release that says so.
+
+### Server versions
+
+The server's release is `SERVER_VERSION` in `src/core/version.ts`, bumped
+by hand with the CHANGELOG (`package.json`'s `version` is the same):
+while "Server" starts with `### Unreleased`, it is the version those
+changes will ship as; a release renames that heading to
+`### <version> (<YYYY-MM-DD>)`, and the next change adds
+`### Unreleased` back and bumps the version (minor for a new feature or
+route, patch for a fix). A new route family or MCP tool family adds a
+name to `SERVER_FEATURES` there (and to the client's `ServerFeature`
+and the README's table). `test/repo/server-version.test.ts` checks all
+of it.
+
+### Agent evaluation
+
+`test/e2e/agent-eval.test.ts` (in `npm run check`; `node
+scripts/agent-eval.mjs` prints the scorecard) plays scripted MCP
+sessions in which a deterministic agent policy
+(`test/support/agent-eval.ts` `decide`) reads only an error's
+`retryable`, `hint`, `Retry-After` and the routes its hint names, and
+must reach the recovery `EXPECTED_RECOVERY` sets for every code in
+`ERROR_CODES`, within a few tool calls. Codes it can bring about are
+recovered from for real; the others are answered once as the Worker
+would, which tests the decision and the request it leads to, not that
+the condition ends. A retry, or a resend after a person stepped in, must
+send the same call again, with its idempotency key. It also fails when a
+code's guidance is not actionable: a non-retryable hint that names no
+concrete action on a concrete thing (a bare "Fix it." does not count), a
+retryable hint that names no wait (`Retry-After`, an `expiresAt`, a job
+finishing), a code whose outcome may be unknown whose hint does not keep
+the same Idempotency-Key or suggests a new one, a hint over 140 characters, a route, header or field a hint
+names that docs/openapi.json or docs/api.md does not have, or a code
+docs/agents.md does not name. A new error code needs an
+`EXPECTED_RECOVERY` entry (the compiler asks for it), a hint the policy
+reads the same way, and a row in docs/agents.md, "Every error, and what
+to do". No model is called: nothing leaves the process.
+
 ### Cost budgets
 
 `test/routes/cost-budgets.test.ts` counts, for each main request path
@@ -296,7 +357,9 @@ Merging deploys nothing: the maintainer deploys by hand
 
 The TypeScript client lives in `client/`. Bump its version in
 `client/package.json` (Semantic Versioning) and add a `CHANGELOG.md`
-entry; merging to `main` publishes it.
+entry; merging to `main` publishes it. A release adds its row to
+client/README.md, "Server compatibility" (the test asks for it): the
+oldest server it needs, and what it uses from newer ones.
 
 ## Security issues
 

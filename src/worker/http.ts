@@ -167,7 +167,7 @@ export const ERROR_GUIDANCE = {
   },
   unauthorized: {
     retryable: false,
-    hint: "Send a valid token as Authorization: Bearer; a revoked client token stays refused.",
+    hint: "Send a valid token as Authorization: Bearer; a revoked or expired one stays refused: ask its operator for a new one.",
   },
   forbidden: {
     retryable: false,
@@ -219,7 +219,7 @@ export const ERROR_GUIDANCE = {
   },
   transaction_not_prepared: {
     retryable: true,
-    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+    hint: "An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.",
   },
   keys_not_colocated: {
     retryable: false,
@@ -239,7 +239,7 @@ export const ERROR_GUIDANCE = {
   },
   transfer_not_prepared: {
     retryable: true,
-    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+    hint: "An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.",
   },
   rebalance_in_progress: {
     retryable: true,
@@ -263,7 +263,7 @@ export const ERROR_GUIDANCE = {
   },
   read_only: {
     retryable: true,
-    hint: "The deployment is in maintenance mode and nothing was written: retry the write later; reads still work.",
+    hint: "The deployment is in maintenance mode and nothing was written: retry the write after Retry-After; reads still work.",
   },
   backup_incomplete: {
     retryable: false,
@@ -283,11 +283,11 @@ export const ERROR_GUIDANCE = {
   },
   promotion_refused: {
     retryable: false,
-    hint: "The copy cannot be put into service as it is; the reason says why.",
+    hint: "The copy cannot be put into service as it is: fix what the reason names, or choose another copy.",
   },
   lease_held: {
     retryable: true,
-    hint: "Another holder has the lease: acquire again after its expiresAt, or work on something else meanwhile.",
+    hint: "Another holder has the lease: GET /leases/<name> shows its expiresAt; acquire again after it, or do other work meanwhile.",
   },
   lease_lost: {
     retryable: false,
@@ -323,15 +323,15 @@ export const ERROR_GUIDANCE = {
   },
   branch_not_found: {
     retryable: false,
-    hint: "The branch is gone (discarded, expired, dropped by a promotion or a restore) or not yours: make a new one with POST /branches.",
+    hint: "The branch is gone (discarded, expired, dropped by a promotion or a restore) or not yours: create a new branch with POST /branches first.",
   },
   branch_closed: {
     retryable: false,
-    hint: "Nothing was written: the branch is proposed, or being proposed. Follow its change set, or send the same proposal again.",
+    hint: "Nothing was written: the branch is proposed, and an operator must decide its change set (GET /changesets/<id>); write on a new branch.",
   },
   branch_full: {
     retryable: false,
-    hint: "Nothing was done: a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones. Propose or discard one.",
+    hint: "Nothing was done: a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones. Propose or discard a branch first.",
   },
   search_unavailable: {
     retryable: false,
@@ -351,7 +351,7 @@ export const ERROR_GUIDANCE = {
   },
   internal: {
     retryable: true,
-    hint: "An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.",
+    hint: "An internal error with the outcome unknown: back off, retry with the same Idempotency-Key, and report the requestId if it repeats.",
   },
 } as const satisfies Readonly<Record<ErrorCode, ErrorGuidance>>;
 

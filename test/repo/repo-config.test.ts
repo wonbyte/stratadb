@@ -442,4 +442,20 @@ describe("workflows", () => {
     expect(nightly).toMatch(/npm run rollback -- --bases [0-9]+/);
     expect(nightly).toMatch(/fetch-depth: 0/);
   });
+
+  // The client against the oldest server it supports (client/README.md,
+  // "Server compatibility"): on every pull request, bounded, and against
+  // more servers nightly.
+  it("runs the client's compatibility check on pull requests and nightly", () => {
+    const ci = files["../../.github/workflows/ci.yml"] ?? "";
+    const compat = workflowJobs(ci).jobs.find((job) => job.name === "compat");
+    expect(compat?.text).toMatch(/npm run compat\b/);
+    expect(compat?.text).toMatch(/fetch-depth: 0/);
+    expect(compat?.text).toMatch(/timeout-minutes: (10|[1-9])$/m);
+    expect(JSON.parse(packageText).scripts.compat).toBe(
+      "node scripts/compat-check.mjs",
+    );
+    const nightly = files["../../.github/workflows/rollback.yml"] ?? "";
+    expect(nightly).toMatch(/npm run compat -- --servers all/);
+  });
 });

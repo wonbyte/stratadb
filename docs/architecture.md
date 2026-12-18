@@ -970,6 +970,8 @@ flowchart LR
 | Models                  | `specs/*.spock`                    | every interleaving of the riskiest protocols, at a small size  |
 | Security rules          | `.semguard/rules/*.dl`             | the security invariants, over the code's syntax                |
 | Rollback check          | `npm run rollback`                 | the previous release on storage the new code wrote, and back   |
+| Compatibility check     | `npm run compat`                   | this client against the oldest supported server's Worker       |
+| Agent evaluation        | `test/e2e/agent-eval.test.ts`      | a scripted agent recovers from every error code through MCP    |
 | Cost budgets            | `test/routes/cost-budgets.test.ts` | per request: object RPCs, SQL statements, KV, R2, Cache calls  |
 | Property tests          | `test/support/fuzz.ts`             | schemas, patterns, validators and key order, on seeded inputs  |
 | Cluster simulation      | `test/sim/`                        | every feature at once, under seeded faults: see below          |
