@@ -447,8 +447,9 @@ extra work and creates nothing.
    from each change, about a second behind. It costs what that storage
    and those rows cost in Durable Objects
    ([Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)):
-   roughly the indexed text again, and a few row writes per indexed
-   change. `GET /admin/search` shows each shard's progress.
+   the index (the text itself is not stored a second time), and a few
+   row writes per indexed change. `GET /admin/search` shows each shard's
+   progress.
 
 2. Semantic and hybrid search need Workers AI (the embeddings, with
    `@cf/baai/bge-base-en-v1.5`) and a Vectorize index. Create the index
@@ -471,7 +472,9 @@ extra work and creates nothing.
    and index a prefix with `"embed"` (`{ "text": true, "embed": ["summary"] }`).
    Each shard embeds the indexed text of each changed key (the first
    2,000 characters) and stores one vector per key; it does not embed a
-   value whose text did not change. Costs: Workers AI is billed per
+   value whose text did not change. A slot move or a promotion embeds
+   the slot's keys again on the shard that takes it (each shard keeps its
+   own vectors, and the one that gave the slot up deletes its own). Costs: Workers AI is billed per
    neuron, and Vectorize per vector dimension stored and queried. Check
    [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/)
    and [Vectorize pricing](https://developers.cloudflare.com/vectorize/platform/pricing/)

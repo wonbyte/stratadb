@@ -299,6 +299,29 @@ describe("POST /search", () => {
     ).toHaveLength(2);
   });
 
+  it("tells a token nothing of keys outside its scope: not by score, order or lag", async () => {
+    const base = unique("leak");
+    await enable("search", `${base}/`);
+    await putKey(`${base}/mine/1`, "zebra in the long grass");
+    await putKey(`${base}/mine/2`, "zebra zebra");
+    await indexAll();
+    const token = await createClient({ keys: [`${base}/mine/`] });
+    const before = await results({ query: "zebra" }, token);
+    for (let i = 0; i < 5; i++) {
+      await putKey(`${base}/theirs/${i}`, "zebra zebra zebra");
+    }
+    await indexAll();
+    // Written, not indexed yet: no lag for this token.
+    await putKey(`${base}/theirs/late`, "zebra");
+    const after = await results({ query: "zebra" }, token);
+    expect(after.results).toEqual(before.results);
+    expect(after.results.map((hit) => hit.key)).toEqual([
+      `${base}/mine/2`,
+      `${base}/mine/1`,
+    ]);
+    expect(after.index?.lagRecords).toBe(0);
+  });
+
   it("is a read: read-only tokens may search", async () => {
     const prefix = `${unique("ro")}/`;
     await enable("search", prefix);

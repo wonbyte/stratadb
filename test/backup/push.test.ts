@@ -1,5 +1,5 @@
 import { runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { FeedsConfig } from "../../src/backup/feeds";
 import {
   chunkMessages,
@@ -250,6 +250,64 @@ describe("change push", () => {
       "4",
     ]);
     expect(unwrap(await shard.feedStatus()).push.retrying).toBe(false);
+  });
+
+  it("measures the backlog only when a retry is due, not on every alarm run", async () => {
+    const shard = await freshShard();
+    const queue = new FakeQueue();
+    await bind(shard, queue);
+    const prefix = `${unique("measure")}/`;
+    unwrap(await shard.applyFeeds(pushFeeds({ prefix })));
+    queue.failing = true;
+    unwrap(await put(shard, `${prefix}a`, "v"));
+    const calls = await runInDurableObject(shard, async (instance: Shard) => {
+      let measured = 0;
+      const cap = instance["capPushBacklog"].bind(instance);
+      instance["capPushBacklog"] = () => {
+        measured += 1;
+        return cap();
+      };
+      await instance["runFeeds"](); // the send fails: backoff
+      // Alarm runs before the retry is due (other work woke it).
+      for (let run = 0; run < 5; run++) {
+        await instance["runFeeds"]();
+      }
+      const before = measured;
+      instance["pushRetryAt"] = Date.now() - 1;
+      await instance["runFeeds"](); // due: measured once, then tried
+      return { before, after: measured };
+    });
+    expect(calls).toEqual({ before: 0, after: 1 });
+  });
+
+  it("is alerted on when it trails the log, though its sends succeed", async () => {
+    const shard = await freshShard();
+    const queue = new FakeQueue();
+    await bind(shard, queue);
+    const prefix = `${unique("slow")}/`;
+    unwrap(await shard.applyFeeds(pushFeeds({ prefix })));
+    for (let i = 0; i < 4; i++) {
+      unwrap(await put(shard, `${prefix}${i}`, "v"));
+    }
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await runInDurableObject(shard, (instance: Shard) => {
+        instance["feedLagAlertRecords"] = () => 4;
+        instance["alertFeedLag"]();
+      });
+      await runFeeds(shard);
+      await runInDurableObject(shard, (instance: Shard) => {
+        instance["alertFeedLag"]();
+      });
+      const lines = logged.mock.calls.map((call) => String(call[0]));
+      expect(
+        lines.filter((line) =>
+          line.includes("push backlog: changes are not reaching the queue"),
+        ),
+      ).toHaveLength(1);
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it("past the backlog bound, skips ahead and says so with a gap", async () => {

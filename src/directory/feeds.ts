@@ -8,11 +8,13 @@
  *  a slot move and every copy of a promotion, as far as they answer: a
  *  shard that does not is tried again from the Directory's alarm, about a
  *  minute later, until it has them (`syncFeeds`, which never throws).
- *  Before a move or a promotion takes its next step, its target or its
- *  copies must have them (`requireFeedsAt`, which throws like any failed
- *  step, and is backed off like one): so a shard indexes and pushes the
- *  changes to a slot from the moment it serves it. A shard that cannot
- *  be reached holds up nothing but its own move.
+ *  The alarm does so after its move and promotion steps, one try per
+ *  shard with no retry, all within FEED_SYNC_DEADLINE_MS. Before a move or
+ *  a promotion takes its next step, its target or its copies must have
+ *  them (`requireFeedsAt`, which throws like any failed step, and is
+ *  backed off like one): so a shard indexes and pushes the changes to a
+ *  slot from the moment it serves it. A shard that cannot be reached holds
+ *  up nothing but its own move (or the promotion it is a copy of).
  *
  * Off by default
  *  Until an operator sets a feed (the version is 0) this reads one row and
@@ -32,15 +34,18 @@ import {
   initialShardMap,
   slotsByShard,
 } from "../cluster/shard-map";
+import { unwrap } from "../core/errors";
 import { errorFields, log } from "../core/log";
 import { DirectoryPromotions } from "./promotions";
 
 /** How long before shards that missed the settings are tried again. */
 export const FEED_SYNC_RETRY_MS = 60_000;
+/** How long the alarm waits for the shards it hands the settings to. */
+export const FEED_SYNC_DEADLINE_MS = 5_000;
 
 /** What {@link DirectoryFeeds.syncFeeds} did. */
 export interface FeedSync {
-  /** Shards that hold, or are about to hold, data. */
+  /** Shards that hold, or are about to hold, data (0 while no feed is set). */
   readonly shards: number;
   /** Shards given the settings by this call. */
   readonly synced: number;
@@ -84,10 +89,15 @@ export abstract class DirectoryFeeds extends DirectoryPromotions {
    * Gives the settings to every shard that has not had this version and
    * answers: the shards of the map, the targets of moves, the copies of a
    * promotion. Never throws: a shard that does not answer is logged, and
-   * the alarm is set to try again.
+   * the alarm is set to try again. Until a feed is set, reads one row.
+   * `fromAlarm`: one try per shard, no retry, within FEED_SYNC_DEADLINE_MS,
+   * and the alarm sets itself again (the caller, from `pending`).
    */
-  async syncFeeds(): Promise<FeedSync> {
+  async syncFeeds(fromAlarm = false): Promise<FeedSync> {
     const config = this.readFeeds();
+    if (config.version === 0) {
+      return { shards: 0, synced: 0, pending: 0 };
+    }
     // Before the first data request the map does not exist yet: the
     // shards it will be made of get the settings now, as they would after.
     const map =
@@ -101,15 +111,15 @@ export abstract class DirectoryFeeds extends DirectoryPromotions {
     for (const part of this.readPromotion()?.copies ?? []) {
       shards.add(part.shard);
     }
-    if (config.version === 0) {
-      return { shards: shards.size, synced: 0, pending: 0 };
-    }
     const behind = [...shards].filter(
       (shard) => this.feedVersionAt(shard) < config.version,
     );
     const handed = await Promise.all(
       behind.map((shard) =>
-        this.handFeeds(shard, config)
+        (fromAlarm
+          ? this.handFeedsOnce(shard, config)
+          : this.handFeeds(shard, config)
+        )
           .then(() => true)
           .catch((error: unknown) => {
             log(
@@ -126,8 +136,7 @@ export abstract class DirectoryFeeds extends DirectoryPromotions {
       log("warn", "feed settings not handed to every shard; retrying", {
         pending,
       });
-      const alarm = await this.ctx.storage.getAlarm();
-      if (alarm === null) {
+      if (!fromAlarm && (await this.ctx.storage.getAlarm()) === null) {
         await this.ctx.storage.setAlarm(Date.now() + FEED_SYNC_RETRY_MS);
       }
     }
@@ -167,6 +176,39 @@ export abstract class DirectoryFeeds extends DirectoryPromotions {
 
   private async handFeeds(shard: string, config: FeedsConfig): Promise<void> {
     await this.callShard(shard, (stub) => stub.applyFeeds(config));
+    this.noteFeedsAt(shard, config);
+  }
+
+  /** One try, no retry, given up after FEED_SYNC_DEADLINE_MS. */
+  private async handFeedsOnce(
+    shard: string,
+    config: FeedsConfig,
+  ): Promise<void> {
+    let timer: number | null = null;
+    try {
+      unwrap(
+        await Promise.race([
+          this.shard(shard).applyFeeds(config),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error("feed settings: no answer in time")),
+              this.feedSyncDeadlineMs(),
+            );
+          }),
+        ]),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    this.noteFeedsAt(shard, config);
+  }
+
+  /** The alarm's wait for a shard (a method, so that a test can shorten it). */
+  protected feedSyncDeadlineMs(): number {
+    return FEED_SYNC_DEADLINE_MS;
+  }
+
+  private noteFeedsAt(shard: string, config: FeedsConfig): void {
     this.sql.exec(
       `INSERT INTO feed_synced (shard, version) VALUES (?, ?)
        ON CONFLICT (shard) DO UPDATE

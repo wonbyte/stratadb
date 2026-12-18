@@ -611,22 +611,31 @@ and hands them to every shard, and to a move's target or a promotion's
 copies before they serve; a shard keeps its copy (`feed_config`) and does
 the work from its alarm, never on the write path.
 
-- **Search** (`src/backup/search-index.ts`). Each shard keeps an FTS5
-  table of the text of the values under the indexed prefixes, in its own
-  SQLite database beside the data. A new prefix is built from the data a
+- **Search** (`src/backup/search-index.ts`). Each shard keeps a
+  contentless FTS5 table (the index only, not the text again) of the
+  values under the indexed prefixes, in its own SQLite database beside
+  the data. A new prefix is built from the data a
   page at a time; then the alarm reads the log above `indexed_lsn` in
   batches and refreshes each key it names from the data as it is now, so
   replaying a record twice changes nothing, and a delete or an expiry
   removes the entry. Records missing from the log (the log was trimmed
-  past the cursor, a promotion, a restore) rebuild the index from the
-  data. With the `AI` and `SEARCH_VECTORS` bindings, keys whose text
-  changed are queued, embedded by Workers AI and upserted into Vectorize
-  with the key as metadata, with backoff when either refuses.
+  past the cursor, a promotion, a restore), or an index more than 200,000
+  records behind (which would keep the log from being trimmed), rebuild
+  the index from the data. With the `AI` and `SEARCH_VECTORS` bindings,
+  keys whose text changed are queued, embedded by Workers AI and upserted
+  into Vectorize with the key as metadata, with backoff when either
+  refuses. A vector's id names the shard that made it, so a shard can
+  always delete its own: when a key goes, when its slot moves away or is
+  purged after a promotion, and when a prefix is removed (the index stays
+  on until those deletes are done).
   `POST /search` (`src/routes/search.ts`) narrows the request to the
   token's prefixes first, asks every shard (text) or Vectorize with a key
   range filter per prefix (semantic), checks every hit on the slot's
   owner (`searchCheck`: live, in scope, its current version), and fuses
-  the two rankings by reciprocal rank for `hybrid`.
+  the two rankings by reciprocal rank for `hybrid`. A text hit is scored
+  from its own text (the query's words it has, then their share of its
+  words), never by bm25, whose weights come from every key in the shard:
+  nothing in an answer depends on keys outside the caller's scope.
 - **Change push** (`src/backup/push.ts`). With a `CHANGES_QUEUE` binding,
   each shard turns its log records of the pushed prefixes into messages
   (the export's records, with the key's `slot` and `seq` and the writer)

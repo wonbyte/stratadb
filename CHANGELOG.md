@@ -12,18 +12,24 @@ changes.
 
 - Search for agents, opt-in per prefix: `PUT /admin/search/<prefix>`
   (`{ "text"?, "embed"? }`: the JSON fields to index, or the whole value)
-  has each shard keep an FTS5 index of the values under it, built from
+  has each shard keep an FTS5 index (contentless: the text is not stored
+  twice) of the values under it, built from
   what is there, then kept up from the change log by the shard's alarm
   (resumable, in bounded batches, with backoff; deletes and expiry remove
   entries; a promotion, a restore or records missing from the log
-  rebuild it from the data; a slot move's target indexes the slot).
+  rebuild it from the data, as does an index more than 200,000 records
+  behind, so that it never holds the log back for good; a slot move's
+  target indexes the slot).
   `POST /search` `{ query, prefix?, mode?, limit? }` answers `{ key,
-version, score, snippet? }` best first and the index's lag: `text`
-  (bm25), `semantic` (Workers AI embeddings in Vectorize, when the
-  operator binds `AI` and `SEARCH_VECTORS`) or `hybrid` (reciprocal rank
-  fusion). The token's scope is applied before anything is asked, the
-  vector query is filtered to its prefixes, and every hit is checked
-  against the data as it is now. A read: allowed for read-only tokens and
+version, score, snippet? }` best first and the index's lag for the
+  keys searched: `text` (each hit scored from its own text, never from
+  keys outside the token's scope), `semantic` (Workers AI embeddings in
+  Vectorize, when the operator binds `AI` and `SEARCH_VECTORS`; each
+  shard keeps and deletes its own vectors, removed prefixes and moved
+  slots included) or `hybrid` (reciprocal rank fusion). The token's scope
+  is applied before anything is asked, the vector query is filtered to
+  its prefixes, and every hit is checked against the data as it is now;
+  a snippet comes only from the version the index read. A read: allowed for read-only tokens and
   in maintenance, refused for a suspended client. New error code
   `search_unavailable` (409); MCP tool `search`.
 - Change push, opt-in per prefix: with a queue producer bound as
@@ -44,7 +50,10 @@ true, size }`. Never silent: a backlog past 200,000 records or 256 MiB
   which shards have them (expand only: the previous release ignores
   them; the change log keeps what is not yet indexed or pushed only while
   a feed is on). `GET /admin/search` and `GET /admin/push` show each
-  shard's progress; metrics `search` and `push` (blob2 the outcome). With
+  shard's progress; metrics `search` and `push` (blob2 the outcome); log
+  lines `search backlog` and `push backlog` when either trails the log by
+  10,000 records. The Directory hands settings to shards that missed them
+  after its move and promotion steps, one try of at most 5 s each. With
   `JURISDICTION` set, the bindings are not used unless
   `FEEDS_LEAVE_JURISDICTION` repeats it. THREAT-MODEL.md S15 (I55-I59);
   semguard `feed-bindings-confined`. The runbook's latency queries and

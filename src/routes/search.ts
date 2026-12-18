@@ -15,11 +15,15 @@
  *  shard that owns it, against them and against the data: live now, with
  *  its current version. A hit outside the scope is never fetched, and
  *  would be dropped if it were.
+ *  Nor does anything else in the answer owe to keys outside the scope:
+ *  text hits are scored from their own text, ties go by key, and `index`
+ *  counts only the scope's keys (search-index.ts `scoreText`,
+ *  `searchProgressIn`).
  *
  * Lag
  *  The index follows the data from each shard's alarm, about a second
  *  behind, more while a prefix is rebuilt; the answer's `index` says how
- *  far (`lagRecords`, `rebuilding`, `vectorQueue`). A hit is checked
+ *  far for the keys searched (`lagRecords`, `rebuilding`, `vectorQueue`). A hit is checked
  *  against the data, so it is never a deleted key or an old version, but
  *  a key written a moment ago may not be found yet.
  */
@@ -34,7 +38,7 @@ import {
   groupByOwner,
   NOT_COLOCATED,
 } from "../cluster/router";
-import { prefixUpperBound } from "../kv/kv";
+import { compareKeys, prefixUpperBound } from "../kv/kv";
 import { slotOf } from "../slots/partition";
 import { dispatch, jsonResponse, readJsonObject } from "../worker/http";
 import type { RequestContext } from "../worker/http";
@@ -220,9 +224,12 @@ async function search(ctx: RequestContext): Promise<Response> {
   }
 
   // Text hits, best first, one per key (a slot mid-move may answer twice).
+  // Each score comes from the hit's own text (search-index.ts
+  // `scoreText`), so it is comparable across shards and owes nothing to
+  // keys outside the scope; ties go by key.
   const textHits = new Map<
     string,
-    { key: string; version: number; score: number; snippet: string }
+    { key: string; version: number; score: number; snippet?: string }
   >();
   for (const answer of answers) {
     for (const hit of answer.hits) {
@@ -235,7 +242,9 @@ async function search(ctx: RequestContext): Promise<Response> {
       }
     }
   }
-  const textRanked = [...textHits.values()].sort((a, b) => b.score - a.score);
+  const textRanked = [...textHits.values()].sort(
+    (a, b) => b.score - a.score || compareKeys(a.key, b.key),
+  );
 
   // Vector hits, checked by their owners.
   let vectorRanked: { key: string; version: number; score: number }[] = [];
@@ -285,7 +294,7 @@ async function search(ctx: RequestContext): Promise<Response> {
         const version = checked.get(key);
         return version === undefined ? [] : [{ key, version, score }];
       })
-      .sort((a, b) => b.score - a.score);
+      .sort((a, b) => b.score - a.score || compareKeys(a.key, b.key));
   }
 
   let results: SearchResult[];
@@ -300,7 +309,7 @@ async function search(ctx: RequestContext): Promise<Response> {
       versions.set(hit.key, Math.max(versions.get(hit.key) ?? 0, hit.version));
     }
     results = [...fused.entries()]
-      .sort((a, b) => b[1] - a[1])
+      .sort((a, b) => b[1] - a[1] || compareKeys(a[0], b[0]))
       .map(([key, score]) => {
         const snippet = textHits.get(key)?.snippet;
         return {
@@ -320,15 +329,14 @@ async function search(ctx: RequestContext): Promise<Response> {
       score: result.score,
       ...(result.snippet === undefined ? {} : { snippet: result.snippet }),
     })),
+    // Each counts only keys in the scope (search-index.ts
+    // `searchProgressIn`): nothing here tells of other keys' writes.
     index: {
-      // Change records the index has not read yet, over the shards asked.
-      lagRecords: progress.reduce(
-        (sum, item) => sum + Math.max(0, item.currentLsn - item.indexedLsn),
-        0,
-      ),
-      // Prefixes being derived again from the data (a rebuild).
+      // Change records of these keys the index has not read yet.
+      lagRecords: progress.reduce((sum, item) => sum + item.lagRecords, 0),
+      // Indexed prefixes overlapping the scope being derived again.
       rebuilding: progress.reduce((sum, item) => sum + item.rebuilding, 0),
-      // Keys whose vector is not made yet.
+      // These keys' vectors not made (or deleted) yet.
       vectorQueue: progress.reduce((sum, item) => sum + item.vectorQueue, 0),
       shards: answers.length,
     },

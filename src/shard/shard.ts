@@ -241,6 +241,8 @@ export class Shard extends ShardFeeds {
         );
       }
     }
+    // The search index and the push, when either trails the log.
+    this.alertFeedLag();
     const backlog: number = unshippedCount(this.sql);
     if (backlog >= BACKUP_BACKLOG_ALERT_RECORDS) {
       log("error", "backup backlog: change records are not reaching R2", {

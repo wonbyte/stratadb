@@ -165,6 +165,14 @@ and the docs site do not ship in the Worker.
   budget, which pays that call already). The shared token is the operator's own, and its writes are
   not ordered through one object; the log is the operator's audit trail. Source: `src/worker/gate.ts`
   header, docs/api.md "Suspending a client", "Activity log".
+- N14 The time a text search takes. FTS5 runs a query's `MATCH` over the shard's whole index before the
+  key ranges of the caller's scope narrow it, so its time grows with the matches outside the scope too:
+  a caller who times many searches could estimate how common a word is among indexed keys it may not
+  read. Reason: accepted risk, bounded by a query's 16 words and the per-request rate limit; capping the
+  rows `MATCH` visits would make which in-scope keys are found depend on keys outside the scope, which
+  I55 rules out. The index of a shard holds every indexed prefix, so an operator for whom this matters
+  indexes only one client's data per deployment, or does not give search to clients that must not learn
+  about each other.
 
 ## Validation
 
@@ -959,7 +967,8 @@ and the docs site do not ship in the Worker.
   `{ values }`; the change log and the values committed under the prefixes
 - threats considered:
   - A token reading through the index what it may not read: keys outside its prefixes, deleted or expired
-    values, values it could read once (I55).
+    values, values it could read once; or learning about keys outside its scope from the scores, the order
+    or the index's lag (I55), or from a query's time (N14).
   - Query injection: FTS5 syntax in a query (`NEAR`, column filters, `*` on everything) or a query that
     makes the index work without bound (I55).
   - A data token or an MCP tool turning a feed on, choosing what is indexed or pushed, or where (I56).
@@ -976,13 +985,19 @@ and the docs site do not ship in the Worker.
     (`prefix`, when given, must lie inside one: 403 otherwise); the shards are asked only for those ranges,
     and Vectorize is queried with a key range filter of each. Every hit, text or vector, is then checked
     against the data by `searchCheck` on the slot's owner: live, unexpired, still under an indexed and
-    asked prefix, with its current version; anything else is dropped. A search is a read: through
+    asked prefix, with its current version; anything else is dropped. Nothing the answer holds depends on
+    a key outside the scope: a text hit is scored from its own text alone (never bm25, whose weights come
+    from the whole index), the candidates ranked are the first by key within the scope's ranges, ties go
+    by key, and `index` counts only the scope's keys (`searchProgressIn`); what remains is timing (N14).
+    A snippet is shown only from the version the index read. A search is a read: through
     `handleData`, so the kill switch (I45) applies, and it writes nothing. The query is reduced to at most 16 words, each quoted for FTS5 (no operator gets through),
     and `limit` to 50. Enforced: `src/worker/scope.ts` `requireSearchScope`, `src/routes/search.ts`,
     `src/backup/search-index.ts` `ftsQuery`, `src/shard/feed-rpcs.ts` `searchCheck`; checked by semguard
     `scoped-data-routes`, `data-routes-call-allowed-rpcs`; tested by test/routes/search.test.ts ("never
-    shows a token a key outside its scope", "passes the kill switch") and test/backup/search.test.ts
-    ("escapes the query", "answers the current version, never a deleted or expired key").
+    shows a token a key outside its scope", "tells a token nothing of keys outside its scope", "passes the
+    kill switch") and test/backup/search.test.ts ("escapes the query", "answers the current version, never
+    a deleted or expired key", "scores a hit from its own text", "gives a snippet only from the version it
+    indexed").
   - I56 Only the admin token sets the feeds: `/admin/search/<prefix>` and `/admin/push/<prefix>` (I2); no
     data route, MCP tool or minted token reaches `setFeedPrefix`, `getFeeds`, `applyFeeds` or `feedStatus`.
     The Directory keeps the one copy and hands it to the shards (and to a move's target and a promotion's
@@ -1009,8 +1024,8 @@ and the docs site do not ship in the Worker.
     name (G1). Enforced: `src/backup/feed-bindings.ts`; checked by semguard `feed-bindings-confined`,
     `no-outbound-requests`, `log-fields-flat`.
   - I59 Off by default, and free when off: until the operator sets a prefix, the Directory calls no shard
-    for the feeds, a shard's write path does nothing more (no extra statement, no call), its alarm reads
-    two one-row tables, and no binding is called; an absent binding is never an error (a search in mode
+    for the feeds (its alarm reads one row), a shard's write path does nothing more (no extra statement,
+    no call), its alarm reads three one-row tables (and scheduling it two), and no binding is called; an absent binding is never an error (a search in mode
     `semantic` or `hybrid` answers 409 `search_unavailable`; without a queue the push stays off and keeps
     nothing). Enforced: `src/backup/feeds.ts`, `src/directory/feeds.ts`,
     `src/shard/feed-rpcs.ts`; tested by test/backup/search.test.ts ("does nothing, and keeps nothing, until

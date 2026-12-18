@@ -826,7 +826,10 @@ POST /search
 
 - `query`: 1 to 1,000 characters. In `text` mode a key matches when its
   value holds any of the words (the last one also as the start of a
-  word), ranked by bm25 with English stemming.
+  word), with English stemming. A hit is scored from its own text only:
+  the number of the query's words it holds, plus the share of its words
+  that match (so a short value full of them ranks first). Of each
+  prefix's matches on one shard, the first 500 by key are ranked.
 - `prefix` (optional): only keys under it. It must lie inside the
   token's key prefixes, as a listing's must (403 otherwise, before
   anything is read); without it, every prefix of the token is searched.
@@ -855,7 +858,11 @@ It answers the results, best first:
 ```
 
 `score` is higher for a better match and compares only within one
-answer. `snippet` (text matches) shows the matching words between `**`.
+answer. Nothing about keys outside the token's scope goes into it, nor
+into the order or `index`: a key another client writes never changes
+your results. `snippet` (text matches) shows the matching words between
+`**`, from the returned version; it is left out while the index has not
+read that version yet.
 Every result is checked, by the shard that owns the key, against the
 data as it is at that moment: the key exists, has not expired, is inside
 the token's scope, and `version` is its current version, so a result
@@ -866,15 +873,18 @@ one found).
 The index follows the data from each shard's alarm, about a second
 behind; more while an operator has just indexed a prefix and the shards
 are reading it whole, or after a promotion, which rebuilds it. `index`
-says how far behind the shards asked are: change records not read yet
-(`lagRecords`), prefixes being rebuilt (`rebuilding`) and keys waiting
-for their vector (`vectorQueue`). A key written a moment ago may not be
+says how far behind it is for the keys you searched: their change records
+not read yet (`lagRecords`, counted up to 10,000 per prefix and shard),
+indexed prefixes overlapping them being rebuilt (`rebuilding`) and their
+keys waiting for their vector (`vectorQueue`). A key written a moment ago may not be
 found yet; one deleted a moment ago is never returned.
 
 The token's scope bounds the search before it runs: each shard's
 full-text query is limited to the token's key ranges in SQL, the vector
 query is filtered to them, and every hit is checked again; a token for
-`a/` never sees a key under `b/`, even one the index holds. A search is
+`a/` never sees a key under `b/`, even one the index holds. One thing
+does depend on other keys: the time a text query takes grows with the
+matches the shard's whole index holds, in or out of the scope. A search is
 a read: read-only tokens and maintenance mode allow it, it counts as a
 read in a client's limits, and the [MCP server](#mcp) offers it as the
 `search` tool. It answers 409 `search_unavailable` when no index covers
@@ -886,7 +896,10 @@ returned as if they were whole.
 Text is taken from the indexed fields of each value: every string and
 number of a JSON value (or the text itself when it is not JSON), or only
 the JSON fields the operator named. Values stored in R2 (large values)
-are not indexed. The first 2,000 characters are embedded.
+are not indexed. The first 2,000 characters are embedded. Each shard
+keeps vectors of its own (their ids name the shard), so a slot move or a
+promotion embeds the slot's keys again on the shard that takes it, and
+the shard that gave it up deletes its own.
 
 The operator's routes (admin token only):
 
@@ -900,7 +913,8 @@ The operator's routes (admin token only):
   semantic search, or both. Changing it rebuilds that prefix. Prefixes
   may be nested: a key follows the longest one it is under. At most 64.
 - `DELETE /admin/search/<prefix>` stops indexing it and removes its
-  entries.
+  entries and their vectors (the index stays on in a shard until they are
+  deleted).
 
 Each answers what is stored and how many shards were given it
 (`shards`, `synced`, and `pending` for those that did not answer, which

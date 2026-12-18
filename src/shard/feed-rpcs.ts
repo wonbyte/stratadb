@@ -5,7 +5,9 @@
  * searches, and the part of the alarm that keeps both up to date.
  *
  * Both are off until an operator enables a prefix. Off, the alarm's part
- * here reads two one-row tables and returns; a write never comes here.
+ * here reads three one-row tables (`search_state`, `feed_config`,
+ * `push_state`) and returns, and scheduling the alarm reads two of them;
+ * a write never comes here.
  */
 
 import {
@@ -37,18 +39,24 @@ import {
 import {
   applySearchPrefixes,
   backfillStep,
+  capSearchLag,
   checkVectorHits,
   finishVectorWork,
   hasSearchWork,
+  hasVectors,
   indexedPrefixes,
   indexLog,
   readSearchState,
+  SEARCH_MAX_LAG_RECORDS,
   searchProgress,
+  searchProgressIn,
   searchTextIndex,
   servedSlots,
   setVectorsOn,
+  syncSearchActive,
   vectorWork,
   type CheckedHit,
+  type ScopedProgress,
   type SearchProgress,
   type TextHit,
 } from "../backup/search-index";
@@ -68,6 +76,12 @@ const VECTOR_ROUNDS_PER_ALARM = 5;
 /** Waits after a failed vector round or push, doubling to the maximum. */
 export const FEED_RETRY_MIN_MS = 15_000;
 export const FEED_RETRY_MAX_MS = 10 * 60_000;
+/**
+ * Change records the search index or the push may trail the log by
+ * before the alarm logs it as an error each run (as for the export and
+ * R2 backlogs).
+ */
+export const FEED_LAG_ALERT_RECORDS = 10_000;
 
 /** A shard's answer to a text search. */
 export interface ShardSearchAnswer {
@@ -76,7 +90,8 @@ export interface ShardSearchAnswer {
   readonly servedSlots: readonly number[];
   /** The prefixes indexed, with what for. */
   readonly indexed: readonly SearchPrefix[];
-  readonly progress: SearchProgress;
+  /** How far the index trails, for the keys asked about only. */
+  readonly progress: ScopedProgress;
 }
 
 /** A shard's feed status, for GET /admin/search and /admin/push. */
@@ -165,7 +180,7 @@ export abstract class ShardFeeds extends ShardCoordination {
               ),
         servedSlots: servedSlots(this.sql),
         indexed: indexedPrefixes(this.sql),
-        progress: searchProgress(this.sql),
+        progress: searchProgressIn(this.sql, request.prefixes),
       };
     });
   }
@@ -287,11 +302,30 @@ export abstract class ShardFeeds extends ShardCoordination {
     }
     const vectors = this.feedVectors();
     const config = readFeedConfig(this.sql);
+    // Vectors stay on while this shard has some of its own, so that a
+    // prefix removed has its vectors deleted (search-index.ts, "Vectors").
     const wantsVectors =
-      vectors !== null && config.search.some((entry) => entry.embed !== null);
+      vectors !== null &&
+      (config.search.some((entry) => entry.embed !== null) ||
+        hasVectors(this.sql));
     this.ctx.storage.transactionSync(() =>
       setVectorsOn(this.sql, wantsVectors),
     );
+    const lagMax = this.searchLagLimit();
+    const gaveUp = this.ctx.storage.transactionSync(() => {
+      const capped = capSearchLag(this.sql, lagMax);
+      if (capped) {
+        truncateLog(this.sql);
+      }
+      return capped;
+    });
+    if (gaveUp) {
+      log(
+        "error",
+        "search index too far behind the log; rebuilding from the data",
+        { shard: this.shardName() },
+      );
+    }
     let gap = false;
     let caughtUp = false;
     for (let batch = 0; batch < SEARCH_LOG_BATCHES_PER_ALARM; batch++) {
@@ -328,6 +362,48 @@ export abstract class ShardFeeds extends ShardCoordination {
     this.searchBehind = !caughtUp || backfilled > 0;
     if (vectors !== null && wantsVectors && Date.now() >= this.vectorRetryAt) {
       await this.runVectors(vectors);
+    }
+    // Off once no prefix is left and its vectors are deleted.
+    this.ctx.storage.transactionSync(() => syncSearchActive(this.sql));
+  }
+
+  /** The lag that is alerted on (a method, for tests). */
+  protected feedLagAlertRecords(): number {
+    return FEED_LAG_ALERT_RECORDS;
+  }
+
+  /** The search lag past which it rebuilds (a method, for tests). */
+  protected searchLagLimit(): number {
+    return SEARCH_MAX_LAG_RECORDS;
+  }
+
+  /**
+   * Logs the feeds that trail the log by FEED_LAG_ALERT_RECORDS or more,
+   * each alarm run (shard.ts, beside the export and R2 backlogs): a
+   * search index or a push that keeps up too slowly, though it succeeds.
+   * Off, reads two one-row tables.
+   */
+  protected alertFeedLag(): void {
+    const alertAt = this.feedLagAlertRecords();
+    const search = readSearchState(this.sql);
+    if (search.active) {
+      const lagRecords: number = currentLsn(this.sql) - search.indexedLsn;
+      if (lagRecords >= alertAt) {
+        log("error", "search backlog: the index trails the change log", {
+          shard: this.shardName(),
+          lagRecords,
+        });
+      }
+    }
+    const push = readPushState(this.sql);
+    if (push.active) {
+      const lagRecords: number = currentLsn(this.sql) - push.pushedLsn;
+      if (lagRecords >= alertAt) {
+        log("error", "push backlog: changes are not reaching the queue", {
+          shard: this.shardName(),
+          lagRecords,
+        });
+      }
     }
   }
 
@@ -366,7 +442,8 @@ export abstract class ShardFeeds extends ShardCoordination {
     const ids = new Map(
       await Promise.all(
         tasks.map(
-          async (task) => [task.key, await vectorId(task.key)] as const,
+          async (task) =>
+            [task.key, await vectorId(this.shardName(), task.key)] as const,
         ),
       ),
     );
@@ -374,8 +451,8 @@ export abstract class ShardFeeds extends ShardCoordination {
     const upserts = tasks.flatMap((task) =>
       task.action === "upsert" ? [task] : [],
     );
-    // A vector the index has already (a slot that moved here, a rebuild)
-    // is not embedded again.
+    // A vector of this shard's the index has already (a rebuild) is not
+    // embedded again.
     const existing = new Map(
       (
         await vectors.index.metadataOf(upserts.map((task) => idOf(task.key)))
@@ -441,9 +518,14 @@ export abstract class ShardFeeds extends ShardCoordination {
         shard: this.shardName(),
       });
     }
+    if (Date.now() < this.pushRetryAt) {
+      return;
+    }
+    // Only while sends fail, and once per try: measuring the backlog
+    // reads all of it.
     if (this.pushRetryAt > 0) {
       const skipped = this.ctx.storage.transactionSync(() => {
-        const gap = capPushBacklog(this.sql, Date.now(), this.pushLimits());
+        const gap = this.capPushBacklog();
         if (gap !== null) {
           truncateLog(this.sql);
         }
@@ -461,9 +543,6 @@ export abstract class ShardFeeds extends ShardCoordination {
         });
         recordFeed(this.env.METRICS, "push", "skipped", toLsn - fromLsn + 1);
       }
-    }
-    if (Date.now() < this.pushRetryAt) {
-      return;
     }
     let records = 0;
     let caughtUp = false;
@@ -518,6 +597,11 @@ export abstract class ShardFeeds extends ShardCoordination {
     this.pushRetryAt = 0;
     this.pushRetryDelay = FEED_RETRY_MIN_MS;
     this.pushBehind = !caughtUp && hasPushPending(this.sql);
+  }
+
+  /** Caps the push backlog (a method, so that a test can count calls). */
+  protected capPushBacklog(): ReturnType<typeof capPushBacklog> {
+    return capPushBacklog(this.sql, Date.now(), this.pushLimits());
   }
 
   /** The push backlog's bounds (a method, so that a test can shrink them). */

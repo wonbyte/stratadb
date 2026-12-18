@@ -31,18 +31,22 @@ describe("feed settings", () => {
     const sync = await runInDurableObject(
       directory(),
       async (instance: Directory) => {
-        instance["callShard"] = () => {
-          throw new Error("no shard may be called");
+        const refuse = (): never => {
+          throw new Error("not while no feed is set");
         };
+        instance["callShard"] = refuse;
+        instance["shard"] = refuse;
+        // Nothing but the settings' one row is read.
+        instance["readMap"] = refuse;
+        instance["readMoves"] = refuse;
         await instance["requireFeedsAt"](["shard-1"]);
-        return instance.syncFeeds();
+        return [await instance.syncFeeds(), await instance.syncFeeds(true)];
       },
     );
-    expect(sync).toEqual({
-      shards: INITIAL_SHARD_COUNT,
-      synced: 0,
-      pending: 0,
-    });
+    expect(sync).toEqual([
+      { shards: 0, synced: 0, pending: 0 },
+      { shards: 0, synced: 0, pending: 0 },
+    ]);
     expect((await directory().getFeeds()).version).toBe(0);
   });
 
@@ -120,5 +124,51 @@ describe("feed settings", () => {
     const retried = await directory().syncFeeds();
     expect(retried).toMatchObject({ synced: 1, pending: 0 });
     expect(unwrap(await shardStub(down).feedStatus()).version).toBe(1);
+  });
+
+  it("from the alarm, come after the move and promotion steps, one bounded try per shard", async () => {
+    await directory().getMap();
+    await directory().setFeedPrefix(SEARCH);
+    await directory().setFeedPrefix({ ...SEARCH, prefix: "more/" });
+    const run = await runInDurableObject(
+      directory(),
+      async (instance: Directory, state) => {
+        const order: string[] = [];
+        const step = instance["stepMoves"].bind(instance);
+        instance["stepMoves"] = () => {
+          order.push("steps");
+          return step();
+        };
+        // Every shard is behind, and none answers: each try is given up
+        // at the deadline, never retried.
+        instance["sql"].exec("DELETE FROM feed_synced");
+        let tries = 0;
+        instance["shard"] = (() => ({
+          applyFeeds: () => {
+            tries += 1;
+            order.push("sync");
+            return new Promise(() => undefined);
+          },
+        })) as unknown as Directory["shard"];
+        instance["feedSyncDeadlineMs"] = () => 20;
+        await state.storage.deleteAlarm();
+        const started = Date.now();
+        await instance.alarm();
+        return {
+          order,
+          tries,
+          took: Date.now() - started,
+          alarm: await state.storage.getAlarm(),
+        };
+      },
+    );
+    expect(run.order[0]).toBe("steps");
+    expect(run.order.filter((what) => what === "sync")).toHaveLength(
+      INITIAL_SHARD_COUNT,
+    );
+    expect(run.tries).toBe(INITIAL_SHARD_COUNT);
+    expect(run.took).toBeLessThan(2_000);
+    // Tried again about a minute later.
+    expect(run.alarm).not.toBeNull();
   });
 });

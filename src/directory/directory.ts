@@ -100,7 +100,7 @@ import { holdIfStranded } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import { ownerOfSlot, slotsByShard } from "../cluster/shard-map";
 import { ABORT_TARGET_MAX_FAILURES } from "./moves";
-import { DirectoryFeeds } from "./feeds";
+import { DirectoryFeeds, FEED_SYNC_RETRY_MS } from "./feeds";
 import { ALARM_RETRY_DELAY_MS } from "./store";
 
 /** What one call to {@link Directory.stepMoves} did. */
@@ -212,13 +212,29 @@ export class Directory extends DirectoryFeeds {
     ) {
       return;
     }
-    // A failed move step backs off that move alone (moveBackoffs) and the
-    // run goes on with the moves that are ready, so one unreachable shard
-    // cannot hold up moves that do not touch it. Once only backed-off
-    // moves are left, the alarm is set for the first of them.
-    // Shards that missed the feed settings (feeds.ts) are tried again;
-    // never throws, and calls nobody until a feed is set.
-    await this.syncFeeds();
+    const stepsAt = await this.runSteps();
+    // Then shards that missed the feed settings (feeds.ts): after the
+    // steps, one bounded try each, so that one unreachable shard holds up
+    // no move or promotion. Never throws; calls nobody until a feed is set.
+    const sync = await this.syncFeeds(true);
+    const at = [
+      stepsAt,
+      sync.pending > 0 ? Date.now() + FEED_SYNC_RETRY_MS : null,
+    ].filter((time): time is number => time !== null);
+    if (at.length > 0) {
+      await this.ctx.storage.setAlarm(Math.min(...at));
+    }
+  }
+
+  /**
+   * The alarm's move and promotion steps. A failed move step backs off
+   * that move alone (moveBackoffs) and the run goes on with the moves that
+   * are ready, so one unreachable shard cannot hold up moves that do not
+   * touch it. Once only backed-off moves are left, the next alarm is for
+   * the first of them. Returns when the alarm should run again (null:
+   * nothing left to do).
+   */
+  private async runSteps(): Promise<number | null> {
     let alarmAt = Date.now();
     for (let step = 0; step < MAX_STEPS_PER_ALARM; step++) {
       const now = Date.now();
@@ -235,7 +251,7 @@ export class Directory extends DirectoryFeeds {
         // semguard: -typescript/no-await-in-loop -- slot-move steps run in order: each reads the state the previous one stored
         if ((await this.stepMoves()) === "idle") {
           this.alarmFailures = 0;
-          return;
+          return null;
         }
         this.alarmFailures = 0;
       } catch (error) {
@@ -255,7 +271,7 @@ export class Directory extends DirectoryFeeds {
         break;
       }
     }
-    await this.ctx.storage.setAlarm(alarmAt);
+    return alarmAt;
   }
 
   /**

@@ -29,16 +29,35 @@
  *  change, so the target indexes them as they arrive (a slot still
  *  importing is indexed but not searched); the source's purge of the slot
  *  removes its entries. A search reads only slots the shard owns, so a key
- *  is found on one shard at a time. Vectors are keyed by the key alone, so
- *  the target's upsert replaces the source's vector, which the source
- *  never deletes: it only deletes a vector of a slot it owns.
+ *  is found on one shard at a time.
+ *
+ * Vectors
+ *  Each shard keeps its own vectors: a vector's id is made of the shard's
+ *  name and the key (feed-bindings.ts `vectorId`), so a shard may always
+ *  delete what it made, whoever owns the slot now. A slot move's target
+ *  and a promoted copy embed the slot's keys again under their own ids;
+ *  the source's purge removes its entries, which queues the deletes of its
+ *  vectors. A search checks every vector hit with the slot's owner, so a
+ *  key found twice meanwhile is answered once. Removing a prefix queues
+ *  the deletes of its vectors, and the index stays on until they are done.
+ *
+ * Ranking (THREAT-MODEL.md, I55)
+ *  FTS5's bm25 weighs a word by how rare it is in the whole table, so its
+ *  scores would change with keys outside the caller's scope. A hit is
+ *  scored instead from its own text alone ({@link scoreText}): how many of
+ *  the query's words it has, then how dense they are in it.
  *
  * There must never be an `await` in this module.
  */
 
 import { currentLsn, readLogAfter } from "./changelog";
-import { coveringPrefix, type FieldSpec, type SearchPrefix } from "./feeds";
-import { latestItem, prefixUpperBound } from "../kv/kv";
+import {
+  coveringPrefix,
+  prefixesOverlap,
+  type FieldSpec,
+  type SearchPrefix,
+} from "./feeds";
+import { compareKeys, latestItem, prefixUpperBound } from "../kv/kv";
 import { findSlot } from "../slots/ownership";
 import { hash32, slotOf } from "../slots/partition";
 
@@ -82,7 +101,10 @@ export const SEARCH_MIGRATION_STATEMENTS: readonly string[] = [
      vector_hash TEXT
    )`,
   "CREATE INDEX search_docs_by_prefix ON search_docs (prefix)",
-  "CREATE VIRTUAL TABLE search_fts USING fts5(body, tokenize = 'porter unicode61')",
+  "CREATE INDEX search_docs_with_vectors ON search_docs (id) WHERE vector_hash IS NOT NULL",
+  // Contentless: only the index is stored, not the text a second time (a
+  // snippet is made from the value when it is read).
+  "CREATE VIRTUAL TABLE search_fts USING fts5(body, content = '', contentless_delete = 1, tokenize = 'porter unicode61')",
   // Keys whose vector is to be made, replaced or deleted. `gen` rises each
   // time a key is queued again, so a run finishing old work keeps it.
   `CREATE TABLE search_vector_queue (
@@ -102,6 +124,21 @@ export const EMBED_MAX_CHARS = 2_000;
 const PREVIEW_CHARS = 160;
 /** Most terms of a text query. */
 export const MAX_QUERY_TERMS = 16;
+/**
+ * Most matching keys of one prefix a shard ranks for one query, the first
+ * in key order (ranking reads each one's value).
+ */
+export const SEARCH_TEXT_CANDIDATES = 500;
+/** Words of a snippet. */
+const SNIPPET_WORDS = 16;
+/**
+ * Change records the index may trail the log by before it gives up
+ * following it and derives itself again from the data: past this, it
+ * would keep the log from being trimmed.
+ */
+export const SEARCH_MAX_LAG_RECORDS = 200_000;
+/** The most records of a search's own lag counted (`lagRecords`). */
+export const SEARCH_LAG_COUNT_MAX = 10_000;
 
 /** Slot states whose data a shard holds: indexed. */
 const HELD_STATES: ReadonlySet<string> = new Set([
@@ -221,10 +258,15 @@ export function applySearchPrefixes(
   syncSearchActive(sql);
 }
 
-/** On while any prefix row is left (removals included). */
-function syncSearchActive(sql: SqlStorage): void {
+/**
+ * On while any prefix row is left (removals included), or vector deletes
+ * wait: a removed prefix's vectors go before the index turns off.
+ * Synchronous.
+ */
+export function syncSearchActive(sql: SqlStorage): void {
   const any =
-    sql.exec("SELECT 1 FROM search_prefixes LIMIT 1").toArray().length > 0;
+    sql.exec("SELECT 1 FROM search_prefixes LIMIT 1").toArray().length > 0 ||
+    sql.exec("SELECT 1 FROM search_vector_queue LIMIT 1").toArray().length > 0;
   const { active } = readSearchState(sql);
   if (any && !active) {
     sql.exec(
@@ -233,8 +275,41 @@ function syncSearchActive(sql: SqlStorage): void {
     );
   } else if (!any && active) {
     sql.exec("UPDATE search_state SET active = 0");
-    sql.exec("DELETE FROM search_vector_queue");
   }
+}
+
+/**
+ * Whether this shard has vector work or vectors of its own: queued keys,
+ * or entries whose vector the index holds. Vectors stay on while it has,
+ * so that what it made is deleted when its prefix goes.
+ */
+export function hasVectors(sql: SqlStorage): boolean {
+  return (
+    sql.exec("SELECT 1 FROM search_vector_queue LIMIT 1").toArray().length >
+      0 ||
+    sql
+      .exec("SELECT 1 FROM search_docs WHERE vector_hash IS NOT NULL LIMIT 1")
+      .toArray().length > 0
+  );
+}
+
+/**
+ * Gives up following the log when the index trails it by more than
+ * `maxLag` records (it would keep the log from being trimmed): moves the
+ * cursor to the head and derives every prefix again from the data, as
+ * after a gap. Synchronous; the caller truncates the log.
+ * @returns whether it did.
+ */
+export function capSearchLag(
+  sql: SqlStorage,
+  maxLag: number = SEARCH_MAX_LAG_RECORDS,
+): boolean {
+  const state = readSearchState(sql);
+  if (!state.active || currentLsn(sql) - state.indexedLsn <= maxLag) {
+    return false;
+  }
+  rebuildSearchIndex(sql);
+  return true;
 }
 
 /**
@@ -249,10 +324,12 @@ export function rebuildSearchIndex(sql: SqlStorage): void {
 }
 
 /**
- * Turns vector upkeep on or off from whether the bindings are there and
- * allowed. Turned on, every prefix is derived again so that the vectors of
- * keys written meanwhile are made; turned off, the queue is dropped.
- * Synchronous.
+ * Turns vector upkeep on or off: on while the bindings are there and
+ * allowed and a prefix is embedded or this shard still has vectors (see
+ * {@link hasVectors}). Turned on, every embedded prefix is derived again
+ * so that the vectors of keys written meanwhile are made; turned off, the
+ * queue is dropped (it is empty unless the bindings went away, and then
+ * nothing can be done with it). Synchronous.
  */
 export function setVectorsOn(sql: SqlStorage, on: boolean): void {
   const { vectors } = readSearchState(sql);
@@ -627,16 +704,54 @@ export function vectorQueueLength(sql: SqlStorage): number {
     .one().n;
 }
 
+/** The words of `text`, normalized as the index's tokenizer does. */
+function wordsOf(text: string): { word: string; start: number; end: number }[] {
+  return [...text.matchAll(/[\p{L}\p{N}_]+/gu)].map((match) => ({
+    word: normalizeWord(match[0]),
+    start: match.index,
+    end: match.index + match[0].length,
+  }));
+}
+
+/** Lower case, without diacritics (as `unicode61` folds them). */
+function normalizeWord(word: string): string {
+  return word.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+/**
+ * A rough stem, close to what `porter` makes of common endings, so that a
+ * hit's own words are matched as the index matched them: "energies" and
+ * "energy" are one word. Only for scoring and snippets.
+ */
+function stemOf(word: string): string {
+  for (const [ending, replacement] of [
+    ["ies", "i"],
+    ["sses", "ss"],
+    ["ing", ""],
+    ["ed", ""],
+    ["es", ""],
+    ["s", ""],
+    ["y", "i"],
+  ] as const) {
+    if (word.length - ending.length >= 3 && word.endsWith(ending)) {
+      return word.slice(0, -ending.length) + replacement;
+    }
+  }
+  return word;
+}
+
+/** A query's words: at most MAX_QUERY_TERMS. */
+export function queryTerms(query: string): string[] {
+  return (query.match(/[\p{L}\p{N}_]+/gu) ?? []).slice(0, MAX_QUERY_TERMS);
+}
+
 /**
  * Turns a free-text query into an FTS5 expression: its words, each quoted
  * (so no FTS5 syntax gets through), any of them matching, the last also as
  * a prefix. Null when it has no word.
  */
 export function ftsQuery(query: string): string | null {
-  const terms = (query.match(/[\p{L}\p{N}_]+/gu) ?? []).slice(
-    0,
-    MAX_QUERY_TERMS,
-  );
+  const terms = queryTerms(query);
   if (terms.length === 0) {
     return null;
   }
@@ -647,21 +762,99 @@ export function ftsQuery(query: string): string | null {
     .join(" OR ");
 }
 
+/** Which of `text`'s words match a query's terms (the last as a prefix). */
+function matchedWords(
+  text: string,
+  query: string,
+): { words: ReturnType<typeof wordsOf>; hits: boolean[]; terms: number } {
+  const terms = queryTerms(query).map(normalizeWord);
+  const stems = terms.map(stemOf);
+  const last = terms.at(-1) ?? "";
+  const words = wordsOf(text);
+  const matched = new Set<number>();
+  const hits = words.map(({ word }) => {
+    const stem = stemOf(word);
+    let hit = false;
+    stems.forEach((termStem, index) => {
+      if (
+        stem === termStem ||
+        (index === terms.length - 1 && word.startsWith(last))
+      ) {
+        matched.add(index);
+        hit = true;
+      }
+    });
+    return hit;
+  });
+  return { words, hits, terms: matched.size };
+}
+
+/**
+ * A text hit's score, from its own text alone (never from other keys, so
+ * a caller learns nothing of keys outside its scope from it): the number
+ * of the query's words it has, plus the share of its words that match
+ * (below 1). Higher is better.
+ */
+export function scoreText(text: string, query: string): number {
+  const { words, hits, terms } = matchedWords(text, query);
+  if (words.length === 0) {
+    return 0;
+  }
+  return terms + hits.filter(Boolean).length / words.length;
+}
+
+/**
+ * The words of `text` around its first match, matches in `**`, with `…`
+ * where it was cut; null when nothing matches.
+ */
+export function snippetOf(text: string, query: string): string | null {
+  const { words, hits } = matchedWords(text, query);
+  const first = hits.indexOf(true);
+  if (first === -1) {
+    return null;
+  }
+  const from = Math.max(0, Math.min(first - 3, words.length - SNIPPET_WORDS));
+  const to = Math.min(words.length, from + SNIPPET_WORDS);
+  let out = from > 0 ? "…" : "";
+  for (let index = from; index < to; index++) {
+    const word = words[index];
+    if (word === undefined) {
+      break;
+    }
+    if (index > from) {
+      out += text.slice(words[index - 1]?.end ?? word.start, word.start);
+    }
+    const shown = text.slice(word.start, word.end);
+    out += hits[index] === true ? `**${shown}**` : shown;
+  }
+  if (to < words.length) {
+    out += "…";
+  }
+  return out.replace(/\s+/g, " ");
+}
+
 /** One hit of the text index, checked against the data. */
 export interface TextHit {
   readonly key: string;
   readonly version: number;
-  /** Higher is better (FTS5's bm25, negated). */
+  /** Higher is better: {@link scoreText}. */
   readonly score: number;
-  readonly snippet: string;
+  /**
+   * The matching words in context, from the returned version: only when
+   * the index holds that version (otherwise the hit may be stale).
+   */
+  readonly snippet?: string;
 }
 
 /**
  * Full-text search of the keys under `prefixes` (the request's scope,
  * already narrowed to the token's) that this shard serves. The scope is
- * applied in the query, as a key range per prefix, and every hit is then
- * checked again: under one of `prefixes`, in a served slot, live now, and
- * returned with its current version.
+ * applied in the query, as a key range per prefix; of each prefix's
+ * matches, the first SEARCH_TEXT_CANDIDATES by key are checked again
+ * (under one of `prefixes`, in a served slot, live now, with the current
+ * version) and scored from their own text. Nothing returned, nor its
+ * order, depends on a key outside `prefixes`; what remains is the time
+ * MATCH takes over the shard's whole index (THREAT-MODEL.md, N14).
  */
 export function searchTextIndex(
   sql: SqlStorage,
@@ -676,53 +869,60 @@ export function searchTextIndex(
   if (match === null || request.limit < 1) {
     return [];
   }
+  const indexed = indexedPrefixes(sql);
   const found = new Map<string, TextHit>();
   for (const prefix of request.prefixes) {
     const upper = prefixUpperBound(prefix);
     const rows = (
       upper === null
-        ? sql.exec<{ key: string; score: number; snippet: string }>(
-            `SELECT d.key AS key, bm25(search_fts) AS score,
-                    snippet(search_fts, 0, '**', '**', '…', 16) AS snippet
+        ? sql.exec<{ key: string; seq: number }>(
+            `SELECT d.key AS key, d.seq AS seq
              FROM search_fts JOIN search_docs AS d ON d.id = search_fts.rowid
              WHERE search_fts MATCH ? AND d.key >= ?
-             ORDER BY score LIMIT ?`,
+             ORDER BY d.key LIMIT ?`,
             match,
             prefix,
-            request.limit,
+            SEARCH_TEXT_CANDIDATES,
           )
-        : sql.exec<{ key: string; score: number; snippet: string }>(
-            `SELECT d.key AS key, bm25(search_fts) AS score,
-                    snippet(search_fts, 0, '**', '**', '…', 16) AS snippet
+        : sql.exec<{ key: string; seq: number }>(
+            `SELECT d.key AS key, d.seq AS seq
              FROM search_fts JOIN search_docs AS d ON d.id = search_fts.rowid
              WHERE search_fts MATCH ? AND d.key >= ? AND d.key < ?
-             ORDER BY score LIMIT ?`,
+             ORDER BY d.key LIMIT ?`,
             match,
             prefix,
             upper,
-            request.limit,
+            SEARCH_TEXT_CANDIDATES,
           )
     ).toArray();
     for (const row of rows) {
-      const hit = checkHit(sql, row.key, request.prefixes, now);
-      if (hit !== null && !found.has(row.key)) {
-        found.set(row.key, {
-          key: row.key,
-          version: hit.version,
-          score: -row.score,
-          snippet: row.snippet,
-        });
+      if (found.has(row.key)) {
+        continue;
       }
+      const hit = checkHit(sql, row.key, request.prefixes, now);
+      const spec = coveringPrefix(indexed, row.key)?.text ?? null;
+      if (hit === null || spec === null) {
+        continue;
+      }
+      const text = extractText(hit.preview, spec);
+      const snippet =
+        row.seq === hit.version ? snippetOf(text, request.query) : null;
+      found.set(row.key, {
+        key: row.key,
+        version: hit.version,
+        score: scoreText(text, request.query),
+        ...(snippet === null ? {} : { snippet }),
+      });
     }
   }
   return [...found.values()]
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => b.score - a.score || compareKeys(a.key, b.key))
     .slice(0, request.limit);
 }
 
 /**
  * Whether `key` may be returned: under one of `prefixes`, in a slot this
- * shard serves, live now. Its current version and a preview, or null.
+ * shard serves, live now. Its current version and value, or null.
  */
 function checkHit(
   sql: SqlStorage,
@@ -790,14 +990,13 @@ export type VectorTask =
       readonly textSum: string;
       readonly slot: number;
     }
-  | { readonly key: string; readonly gen: number; readonly action: "delete" }
-  | { readonly key: string; readonly gen: number; readonly action: "skip" };
+  | { readonly key: string; readonly gen: number; readonly action: "delete" };
 
 /**
  * The next vector work: up to `limit` queued keys, each to upsert (an
- * entry with text to embed, in a slot this shard holds), delete (no such
- * entry, in a slot this shard owns), or skip (a slot it does not own: the
- * owner keeps that vector).
+ * entry with text to embed, in a slot this shard holds) or delete (no
+ * such entry: this shard's own vector of the key goes, whoever owns the
+ * slot now).
  */
 export function vectorWork(
   sql: SqlStorage,
@@ -838,9 +1037,7 @@ export function vectorWork(
           };
         }
       }
-      return state === "owned"
-        ? { key: row.key, gen: row.gen, action: "delete" }
-        : { key: row.key, gen: row.gen, action: "skip" };
+      return { key: row.key, gen: row.gen, action: "delete" };
     });
 }
 
@@ -892,6 +1089,81 @@ export function searchProgress(sql: SqlStorage): SearchProgress {
     documents: sql
       .exec<{ n: number }>("SELECT COUNT(*) AS n FROM search_docs")
       .one().n,
+  };
+}
+
+/**
+ * The index's progress as far as `prefixes` (a search's scope) go, so that
+ * a caller learns nothing of the writes of keys outside them: change
+ * records of keys under them the index has not read yet (counted up to
+ * SEARCH_LAG_COUNT_MAX), indexed prefixes overlapping them being derived
+ * again, and their keys waiting for a vector.
+ */
+export interface ScopedProgress {
+  readonly lagRecords: number;
+  readonly rebuilding: number;
+  readonly vectorQueue: number;
+}
+
+export function searchProgressIn(
+  sql: SqlStorage,
+  prefixes: readonly string[],
+): ScopedProgress {
+  const { indexedLsn } = readSearchState(sql);
+  let lagRecords = 0;
+  let vectorQueue = 0;
+  for (const prefix of prefixes) {
+    const upper = prefixUpperBound(prefix);
+    lagRecords += (
+      upper === null
+        ? sql.exec<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM (
+               SELECT 1 FROM changelog
+               WHERE lsn > ? AND tbl = 'kv_versions'
+                 AND json_extract(row, '$[0]') >= ?
+               LIMIT ?)`,
+            indexedLsn,
+            prefix,
+            SEARCH_LAG_COUNT_MAX,
+          )
+        : sql.exec<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM (
+               SELECT 1 FROM changelog
+               WHERE lsn > ? AND tbl = 'kv_versions'
+                 AND json_extract(row, '$[0]') >= ?
+                 AND json_extract(row, '$[0]') < ?
+               LIMIT ?)`,
+            indexedLsn,
+            prefix,
+            upper,
+            SEARCH_LAG_COUNT_MAX,
+          )
+    ).one().n;
+    vectorQueue += (
+      upper === null
+        ? sql.exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM search_vector_queue WHERE key >= ?",
+            prefix,
+          )
+        : sql.exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM search_vector_queue WHERE key >= ? AND key < ?",
+            prefix,
+            upper,
+          )
+    ).one().n;
+  }
+  const rebuilding = sql
+    .exec<{ prefix: string }>(
+      "SELECT prefix FROM search_prefixes WHERE backfill_after IS NOT NULL OR removing = 1",
+    )
+    .toArray()
+    .filter((row) =>
+      prefixes.some((prefix) => prefixesOverlap(prefix, row.prefix)),
+    ).length;
+  return {
+    lagRecords: Math.min(lagRecords, SEARCH_LAG_COUNT_MAX),
+    rebuilding,
+    vectorQueue,
   };
 }
 

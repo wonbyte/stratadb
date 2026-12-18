@@ -860,28 +860,38 @@ curl -s -X DELETE -H "$AUTH" "$URL/admin/push/orders/"
 
 - **Settings reach every shard.** Each answer has `shards`, `synced`
   and `pending`. A shard that did not answer is tried again from the
-  Directory's alarm about a minute later (log `feed settings not handed
-to every shard; retrying`); a slot move to it, or a promotion of it,
-  waits until it has them. `GET` shows each shard's `version`: all
+  Directory's alarm about a minute later, after the alarm's move and
+  promotion steps, once and for at most 5 seconds (log `feed settings not
+handed to every shard; retrying`); a slot move to it, or a promotion of
+  it, waits until it has them. `GET` shows each shard's `version`: all
   should match the answer's.
 - **Search progress.** Per shard: `indexedLsn` against `currentLsn` (the
   log records still to index), `rebuilding` (prefixes being built from
   the data), `vectorQueue` (keys waiting to be embedded) and `documents`.
-  Agents see the same lag in each answer's `index`. A new prefix is
+  Agents see the lag of the keys they search in each answer's `index`. A new prefix is
   built from what is there, a few hundred keys per alarm run, so a large
   one takes a while. `search indexing failed` (by the error's name) means
   a run failed and is tried again with backoff, from 15 seconds up to 10
   minutes; with vectors, the usual cause is Workers AI or Vectorize
   refusing (check their limits in the dashboard). `search found change
 records missing from the log; rebuilding` is not an error to act on:
-  the shard rebuilds its index from the data.
+  the shard rebuilds its index from the data. `search backlog: the index
+trails the change log` (each alarm run, from 10,000 records behind)
+  means indexing does not keep up with writes, and holds the log back;
+  past 200,000 records the shard stops following the log and rebuilds
+  from the data instead (`search index too far behind the log; rebuilding
+from the data`), so the log can be trimmed again. Removing a prefix
+  deletes its vectors first: the index stays `active` in a shard until
+  they are gone.
 - **Push progress.** Per shard: `active` (a prefix and the binding are
   both there), `pushedLsn`, `backlogRecords` and `retrying`. `push to the
 changes queue failed` means the queue refused a send: the changes are
   kept and sent again with backoff, up to 200,000 records or 256 MiB per
   shard. Past that, `push backlog too large: changes skipped, gap sent`:
   consumers get a `gap` message and read those slots again. Fix the queue
-  (its limits, its consumer's backlog) before that point.
+  (its limits, its consumer's backlog) before that point. `push backlog:
+changes are not reaching the queue` (each alarm run, from 10,000 records
+  behind) means the push trails the log even though its sends succeed.
 - **Metrics.** `index1 = 'search'` and `index1 = 'push'` data points,
   `blob2` the outcome (`sent`, `failed`, `skipped`) and `double1` how
   many keys, messages or records:

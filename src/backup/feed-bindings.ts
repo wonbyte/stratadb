@@ -209,10 +209,17 @@ export function changesQueue(env: Cloudflare.Env): PushSink | null {
   };
 }
 
-/** The id of `key`'s vector: base64url of its SHA-256 (43 characters). */
-export async function vectorId(key: string): Promise<string> {
+/**
+ * The id of the vector `shard` made of `key`: base64url of the SHA-256 of
+ * both (43 characters). Each shard has its own, so that it can always
+ * delete what it made (search-index.ts, "Vectors").
+ */
+export async function vectorId(shard: string, key: string): Promise<string> {
   const digest = new Uint8Array(
-    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)),
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(`${shard}\n${key}`),
+    ),
   );
   return btoa(String.fromCharCode(...digest))
     .replaceAll("+", "-")

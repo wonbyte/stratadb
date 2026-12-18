@@ -3053,7 +3053,7 @@
         "tags": ["search"],
         "operationId": "search",
         "summary": "Find keys by text or meaning",
-        "description": "Searches the values of the keys this token may read, under prefixes an operator indexed (`PUT /admin/search/<prefix>`). `text` matches words (any of them, the last also as a prefix, ranked by bm25); `semantic` matches meaning through the deployment's vectors (Workers AI and Vectorize, when configured); `hybrid` fuses both by reciprocal rank. The request's `prefix` must lie inside the token's key prefixes; without one, the token's own prefixes are searched. Every result is checked against the data as it is now: live, in scope, with its current version. The index trails writes by about a second (`index`). A read: allowed for read-only tokens and in maintenance mode. 409 `search_unavailable` when no index covers the prefix, or (semantic, hybrid) when vectors are not set up.",
+        "description": "Searches the values of the keys this token may read, under prefixes an operator indexed (`PUT /admin/search/<prefix>`). `text` matches words (any of them, the last also as a prefix), each hit scored from its own text only; `semantic` matches meaning through the deployment's vectors (Workers AI and Vectorize, when configured); `hybrid` fuses both by reciprocal rank. The request's `prefix` must lie inside the token's key prefixes; without one, the token's own prefixes are searched. Every result is checked against the data as it is now: live, in scope, with its current version. The index trails writes by about a second (`index`). A read: allowed for read-only tokens and in maintenance mode. 409 `search_unavailable` when no index covers the prefix, or (semantic, hybrid) when vectors are not set up.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3121,26 +3121,26 @@
                           },
                           "snippet": {
                             "type": "string",
-                            "description": "For a text match: the matching words in context, between `**`."
+                            "description": "For a text match: the matching words in context, between `**`, from the returned version; absent while the index has not read that version."
                           }
                         }
                       }
                     },
                     "index": {
                       "type": ["object", "null"],
-                      "description": "How far the index trails the data; null when the token may read no key.",
+                      "description": "How far the index trails the data for the keys searched (nothing about other keys); null when the token may read no key.",
                       "properties": {
                         "lagRecords": {
                           "type": "integer",
-                          "description": "Change records the index has not read yet, over the shards asked."
+                          "description": "Change records of the keys searched that the index has not read yet (counted up to 10,000 per prefix and shard)."
                         },
                         "rebuilding": {
                           "type": "integer",
-                          "description": "Prefixes being derived again from the data."
+                          "description": "Indexed prefixes overlapping the search being derived again from the data."
                         },
                         "vectorQueue": {
                           "type": "integer",
-                          "description": "Keys whose vector is not made yet."
+                          "description": "Keys searched whose vector is not made (or deleted) yet."
                         },
                         "shards": {
                           "type": "integer"

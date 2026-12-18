@@ -811,7 +811,10 @@ export interface SearchHit {
   readonly version: number;
   /** Higher is better; comparable within one answer only. */
   readonly score: number;
-  /** For a text match, the matching words in context (`**` around them). */
+  /**
+   * For a text match, the matching words in context (`**` around them),
+   * from this version; absent while the index has not read it yet.
+   */
   readonly snippet?: string;
 }
 
@@ -821,9 +824,9 @@ export interface SearchAnswer {
   /** Best first. */
   readonly results: SearchHit[];
   /**
-   * How far the index trails the data: change records not read yet,
-   * prefixes being rebuilt, keys whose vector is not made yet. Null when
-   * the token may read no key.
+   * How far the index trails the data for the keys searched: their change
+   * records not read yet, indexed prefixes over them being rebuilt, their
+   * keys whose vector is not made yet. Null when the token may read no key.
    */
   readonly index: {
     readonly lagRecords: number;

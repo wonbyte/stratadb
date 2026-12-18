@@ -1,5 +1,5 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   VectorBindings,
   VectorMetadata,
@@ -12,10 +12,15 @@ import {
 } from "../../src/backup/search-index";
 import { unwrap } from "../../src/core/errors";
 import type { Shard } from "../../src/shard/shard";
+import {
+  FIRST_DELTA_CURSOR,
+  FIRST_SLOT_CURSOR,
+} from "../../src/shard/slot-data";
 import { slotOf } from "../../src/slots/partition";
 import {
   autoKey,
   clockPast,
+  copySlot,
   del,
   freshShard,
   keysInSlot,
@@ -68,7 +73,7 @@ async function search(
   query: string,
   prefixes: string[],
   limit = 10,
-): Promise<{ key: string; version: number; snippet: string }[]> {
+): Promise<{ key: string; version: number; snippet: string | undefined }[]> {
   const answer = unwrap(await shard.searchText({ query, prefixes, limit }));
   return answer.hits.map((hit) => ({
     key: hit.key,
@@ -499,6 +504,121 @@ describe("search index", () => {
     expect(answer.servedSlots).toContain(slot);
     expect(keysInSlot(slot, 1, prefix)).toHaveLength(1);
   });
+
+  it("scores a hit from its own text: keys outside the scope change neither the scores nor the order", async () => {
+    const shard = await freshShard();
+    const base = unique("tenant");
+    const mine = `${base}/mine/`;
+    const theirs = `${base}/theirs/`;
+    unwrap(await shard.applyFeeds(searchFeeds({ prefix: `${base}/` })));
+    unwrap(await put(shard, `${mine}a`, "zebra crossing on the zebra road"));
+    unwrap(
+      await put(shard, `${mine}b`, "a zebra among many other animals here"),
+    );
+    unwrap(await put(shard, `${mine}c`, "zebra stripes and lions"));
+    await index(shard);
+    const ask = async (): Promise<{ key: string; score: number }[]> =>
+      unwrap(
+        await shard.searchText({
+          query: "zebra lions",
+          prefixes: [mine],
+          limit: 10,
+        }),
+      ).hits.map((hit) => ({ key: hit.key, score: hit.score }));
+    const before = await ask();
+    expect(before.map((hit) => hit.key)).toEqual([
+      `${mine}c`,
+      `${mine}a`,
+      `${mine}b`,
+    ]);
+    for (let i = 0; i < 5; i++) {
+      unwrap(await put(shard, `${theirs}${i}`, "zebra zebra lions lions"));
+    }
+    for (let i = 0; i < 30; i++) {
+      unwrap(await put(shard, `${theirs}x${i}`, "lions only"));
+    }
+    await index(shard);
+    expect(await ask()).toEqual(before);
+    // The index's progress counts only the keys asked about.
+    unwrap(await put(shard, `${theirs}late`, "zebra"));
+    const answer = unwrap(
+      await shard.searchText({ query: "zebra", prefixes: [mine], limit: 1 }),
+    );
+    expect(answer.progress).toEqual({
+      lagRecords: 0,
+      rebuilding: 0,
+      vectorQueue: 0,
+    });
+  });
+
+  it("gives a snippet only from the version it indexed", async () => {
+    const shard = await freshShard();
+    const prefix = `${unique("snip")}/`;
+    unwrap(await shard.applyFeeds(searchFeeds({ prefix })));
+    unwrap(await put(shard, `${prefix}k`, "walnut table and chairs"));
+    await index(shard);
+    const [fresh] = await search(shard, "walnut", [prefix]);
+    expect(fresh?.snippet).toBe("**walnut** table and chairs");
+    // A newer version the index has not read: no snippet of it yet.
+    const newer = unwrap(
+      await shard.putValue(
+        `${prefix}k`,
+        "oak table",
+        { kind: "any" },
+        autoKey(),
+      ),
+    );
+    const [stale] = await search(shard, "walnut", [prefix]);
+    expect(stale).toEqual({
+      key: `${prefix}k`,
+      version: newer.version,
+      snippet: undefined,
+    });
+  });
+
+  it("gives up following the log past its lag limit, rebuilds from the data, and says so", async () => {
+    const shard = await freshShard();
+    const prefix = `${unique("lag")}/`;
+    unwrap(await shard.applyFeeds(searchFeeds({ prefix })));
+    await index(shard);
+    for (let i = 0; i < 6; i++) {
+      unwrap(await put(shard, `${prefix}${i}`, `basalt ${i}`));
+    }
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const after = await runInDurableObject(
+        shard,
+        async (instance: Shard, ctx) => {
+          instance["feedLagAlertRecords"] = () => 3;
+          instance["alertFeedLag"]();
+          instance["searchLagLimit"] = () => 3;
+          await instance["runFeeds"]();
+          return ctx.storage.sql
+            .exec<{ lsn: number }>(
+              "SELECT indexed_lsn AS lsn FROM search_state",
+            )
+            .one().lsn;
+        },
+      );
+      const lines = logged.mock.calls.map((call) => String(call[0]));
+      expect(
+        lines.some((line) =>
+          line.includes("search backlog: the index trails the change log"),
+        ),
+      ).toBe(true);
+      expect(
+        lines.some((line) =>
+          line.includes("search index too far behind the log; rebuilding"),
+        ),
+      ).toBe(true);
+      const status = unwrap(await shard.feedStatus());
+      expect(after).toBe(status.search.currentLsn);
+    } finally {
+      logged.mockRestore();
+    }
+    await index(shard);
+    expect(await search(shard, "basalt", [prefix], 20)).toHaveLength(6);
+  });
 });
 
 describe("search vectors", () => {
@@ -563,5 +683,70 @@ describe("search vectors", () => {
     await index(shard);
     expect(vectors.keys()).toEqual([`${prefix}a`]);
     expect(unwrap(await shard.feedStatus()).search.vectorQueue).toBe(0);
+  });
+
+  it("deletes a removed prefix's vectors before the index turns off", async () => {
+    const shard = await freshShard();
+    const vectors = new FakeVectors();
+    await bindVectors(shard, vectors);
+    const prefix = `${unique("drop")}/`;
+    unwrap(await shard.applyFeeds(searchFeeds({ prefix, embed: "value" })));
+    for (let i = 0; i < 5; i++) {
+      unwrap(await put(shard, `${prefix}${i}`, `river stone ${i}`));
+    }
+    await index(shard);
+    expect(vectors.keys()).toHaveLength(5);
+    version += 1;
+    unwrap(await shard.applyFeeds({ ...NO_FEEDS, version }));
+    await index(shard);
+    expect(vectors.keys()).toEqual([]);
+    const status = unwrap(await shard.feedStatus());
+    expect(status.search).toMatchObject({
+      active: false,
+      vectorQueue: 0,
+      documents: 0,
+    });
+  });
+
+  it("deletes its own vectors of a slot that moves away, a delete during the move included", async () => {
+    const source = await freshShard();
+    const target = unassignedShard();
+    await target.assignSlots([], 1);
+    const vectors = new FakeVectors();
+    await bindVectors(source, vectors);
+    await bindVectors(target, vectors);
+    const prefix = `{${unique("vmove")}}/`;
+    const slot = slotOf(prefix);
+    const feeds = searchFeeds({ prefix, text: null, embed: "value" });
+    unwrap(await source.applyFeeds(feeds));
+    unwrap(await target.applyFeeds(feeds));
+    unwrap(await put(source, `${prefix}kept`, "copper kettle"));
+    unwrap(await put(source, `${prefix}gone`, "copper pot"));
+    await index(source);
+    expect(vectors.keys().sort()).toEqual([`${prefix}gone`, `${prefix}kept`]);
+    // The move, step by step: the delete is made while the source still
+    // serves the slot, and its vector work runs once it is exporting.
+    const moveId = `move-${slot}-2`;
+    unwrap(await target.beginSlotImport(slot, moveId, 21));
+    unwrap(await source.beginSlotTracking(slot, moveId, 21));
+    await copySlot(source, target, slot, moveId, FIRST_SLOT_CURSOR, 22);
+    await index(target);
+    unwrap(await del(source, `${prefix}gone`));
+    unwrap(await source.beginSlotExport(slot, moveId, 23));
+    await index(source);
+    // The source's vector of it is gone; the target's own (made from the
+    // copy) waits for the delete to reach it.
+    expect(
+      vectors.keys().filter((key) => key === `${prefix}gone`),
+    ).toHaveLength(1);
+    await copySlot(source, target, slot, moveId, FIRST_DELTA_CURSOR, 24);
+    // The target takes the delete while it is still importing.
+    await index(target);
+    unwrap(await target.activateSlot(slot, 2, moveId, 25));
+    unwrap(await source.releaseSlot(slot, 2, moveId, 26));
+    await index(source);
+    await index(target);
+    // The target's own vector of the key that stayed, and nothing else.
+    expect(vectors.keys()).toEqual([`${prefix}kept`]);
   });
 });
