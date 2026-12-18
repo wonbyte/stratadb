@@ -55,6 +55,9 @@ code("approval_refused", "\"approval_refused\"").
 code("client_suspended", "\"client_suspended\"").
 code("changeset_required", "\"changeset_required\"").
 code("schema_violation", "\"schema_violation\"").
+code("branch_not_found", "\"branch_not_found\"").
+code("branch_closed", "\"branch_closed\"").
+code("branch_full", "\"branch_full\"").
 code("search_unavailable", "\"search_unavailable\"").
 code("overloaded", "\"overloaded\"").
 code("unavailable", "\"unavailable\"").

@@ -4,7 +4,7 @@
 % (src/worker/clients.ts). The data routes (src/routes/kv.ts, routes/batch.ts,
 % routes/transactions.ts, routes/ledger.ts, routes/undo.ts,
 % routes/leases.ts, routes/queues.ts, routes/changesets.ts, routes/schemas.ts,
-% routes/search.ts) check it with `requireKeys`, `requirePrefix`,
+% routes/search.ts, routes/branches.ts) check it with `requireKeys`, `requirePrefix`,
 % `requireLedger` or `requireSearchScope` (src/worker/scope.ts) before any shard,
 % coordinator, read cache or R2 object is reached, so a refused request
 % changes nothing and reveals nothing (THREAT-MODEL.md, I5, I7, I9).
@@ -23,7 +23,7 @@
 
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|undo|leases|queues|changesets|schemas|search)\.ts$").
+  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|undo|leases|queues|changesets|schemas|search|branches)\.ts$").
 
 scope_check("src/worker/scope.ts#requireKeys").
 scope_check("src/worker/scope.ts#requirePrefix").

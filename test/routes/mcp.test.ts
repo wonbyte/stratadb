@@ -207,6 +207,10 @@ describe("MCP protocol", () => {
       "kv_undo",
       "changeset_propose",
       "changeset_status",
+      "branch_create",
+      "branch_diff",
+      "branch_propose",
+      "branch_discard",
       "schema_get",
       "search",
       "my_activity",
@@ -227,6 +231,7 @@ describe("MCP protocol", () => {
       "token_list",
       "my_activity",
       "changeset_status",
+      "branch_diff",
       "schema_get",
       "search",
       "whoami",
@@ -249,13 +254,14 @@ describe("MCP protocol", () => {
     ).toBe(false);
     expect(byName.get("kv_undo")?.annotations["destructiveHint"]).toBe(true);
     // Every key-value and ledger write tool takes a dry run; the lease,
-    // queue and token routes have none.
+    // queue, token and branch routes have none (a branch is a rehearsal).
     for (const entry of listed.tools) {
       expect(
         entry.inputSchema.properties?.["dry_run"] !== undefined,
         entry.name,
       ).toBe(
-        !reads.has(entry.name) && !/^(lease|queue|token)_/.test(entry.name),
+        !reads.has(entry.name) &&
+          !/^(lease|queue|token|branch)_/.test(entry.name),
       );
     }
     expect(
@@ -1283,6 +1289,66 @@ describe("MCP dry runs, attribution and undo", () => {
         )
       )["error"],
     ).toBe("forbidden");
+  });
+});
+
+describe("MCP branches", () => {
+  it("branches, writes, reads through, proposes and discards", async () => {
+    const prefix = `{${unique("mcpbr")}}:`;
+    const key = `${prefix}k`;
+    await ok("kv_put", { key: `${prefix}base`, value: "base" });
+    const branch = await ok("branch_create", { prefix });
+    const id = branch["id"] as string;
+    expect(branch).toMatchObject({ prefix, status: "open" });
+    expect(
+      await ok("kv_put", { key, value: "mine", branch: id }),
+    ).toMatchObject({ outcome: "created" });
+    const read = await ok("kv_get", { key, branch: id });
+    expect(read).toMatchObject({ found: true, value: "mine", branched: true });
+    // if_version on a branch is the branch's own version of the key.
+    expect(
+      await ok("kv_put", {
+        key,
+        value: "mine2",
+        branch: id,
+        if_version: read["version"],
+      }),
+    ).toMatchObject({ outcome: "updated" });
+    const base = await ok("kv_get", { key: `${prefix}base`, branch: id });
+    expect(base).toMatchObject({ value: "base", branched: false });
+    // if_base_version names the live version (a rebase): a wrong one fails.
+    expect(
+      await failed("kv_put", {
+        key: `${prefix}base`,
+        value: "x",
+        branch: id,
+        if_base_version: (base["version"] as number) + 1,
+      }),
+    ).toMatchObject({ error: "precondition_failed" });
+    expect(await ok("kv_get", { key })).toMatchObject({ found: false });
+    const listed = await ok("kv_list", { prefix, branch: id });
+    expect(
+      (listed["items"] as { key: string }[]).map((item) => item.key),
+    ).toEqual([`${prefix}base`, key]);
+    expect(
+      await ok("kv_delete", { key: `${prefix}base`, branch: id }),
+    ).toMatchObject({ outcome: "deleted" });
+    const diff = await ok("branch_diff", { id, prefix });
+    expect((diff["diff"] as unknown[]).length).toBe(2);
+    expect(
+      await failed("kv_put", { key, value: "x", branch: id, dry_run: true }),
+    ).toMatchObject({ error: "invalid_request" });
+    const proposed = await ok("branch_propose", { id, prefix });
+    expect(proposed).toMatchObject({ status: "pending" });
+    expect(
+      await failed("kv_put", { key, value: "x", branch: id }),
+    ).toMatchObject({ error: "branch_closed" });
+    expect(await ok("branch_discard", { id, prefix })).toMatchObject({
+      discarded: true,
+    });
+    expect(await failed("kv_get", { key, branch: id })).toMatchObject({
+      error: "branch_not_found",
+    });
   });
 });
 

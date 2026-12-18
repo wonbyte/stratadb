@@ -19,6 +19,8 @@ export async function badRpcs(key: string, call: (shard: never) => string) {
   await callOwner(env, [key], call);
   const coordinator = coordinatorFor(env, key);
   await coordinator.purge(key);
+  // A branch discard's reservation, outside src/routes/branches.ts.
+  await coordinatorFor(env, key).reserveBranchDiscard(key, "c");
 }
 export async function goodRpcs(key: string) {
   await callOwner(env, [key], (shard) => shard.getValue(key));

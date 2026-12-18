@@ -472,6 +472,82 @@ there answers 403 `changeset_required`.
    another route: the commit, the undo and the MCP tools all check the
    same policy.
 
+**Branches: try it first, then propose it.** When an agent needs to
+work through a change (write a few keys, read them back, list the
+prefix as it would be, adjust) before a person sees it, it makes a
+[branch](api.md#branches): a private, copy-on-write copy of a prefix in
+its scope. Writes on the branch change only the branch; reads on it see
+the branch's writes and the live value of every other key. Nothing
+reaches the live keys until the branch is proposed as a change set and
+an operator approves it. The whole flow, over HTTP (MCP:
+`branch_create`, then `kv_put`, `kv_get`, `kv_list` and `kv_batch_get`
+with `branch`, then `branch_diff`, `branch_propose`, `changeset_status`,
+or `branch_discard`):
+
+```sh
+# 1. Make a branch of a prefix in your scope (a whole {hash tag}).
+curl -sX POST "$URL/branches" -H "authorization: Bearer $TOKEN" \
+  -d '{"prefix":"{config}:","ttlSeconds":3600}'
+# {"id":"br_9f1c...","prefix":"{config}:","status":"open","keys":0,...}
+
+# 2. Write and read on it: the key-value routes, under /branches/<id>/.
+curl -sX PUT "$URL/branches/br_9f1c.../kv/%7Bconfig%7D%3Abatch-size" \
+  -H "authorization: Bearer $TOKEN" -d '50'
+# {"key":"{config}:batch-size","outcome":"updated","version":1,"branch":"br_9f1c..."}
+curl -s "$URL/branches/br_9f1c.../kv?prefix=%7Bconfig%7D%3A" \
+  -H "authorization: Bearer $TOKEN"
+# the prefix as the branch sees it: "branched": true on its own keys
+
+# 3. See what it would change, against the live keys now.
+curl -s "$URL/branches/br_9f1c...?prefix=%7Bconfig%7D%3A" -H "authorization: Bearer $TOKEN"
+# {"status":"open","diff":[{"key":"{config}:batch-size","change":"updated","version":3,...}]}
+
+# 4. Propose it: a change set, for an operator to decide.
+curl -sX POST "$URL/branches/br_9f1c.../changeset?prefix=%7Bconfig%7D%3A" \
+  -H "authorization: Bearer $TOKEN" -H "idempotency-key: tune-batch-1" -d '{}'
+# {"id":"cs_7_...","status":"pending","diff":[...],"branch":{"status":"proposed",...}}
+
+# 5. Follow the change set as any other.
+curl -s "$URL/changesets/cs_7_..." -H "authorization: Bearer $TOKEN"
+```
+
+- A branch's own versions (1, 2, ... on the branch) have ETags of
+  their own, `"b1"`, `"b2"`: `If-Match: "b2"` requires the branch's
+  version of a key it wrote. The first write of a key remembers the
+  live version it was made over, and the proposal requires every key
+  to be still there; writing the key on the branch again keeps that
+  version.
+- If a live key changed since, the diff marks it `baseChanged: true`,
+  and the proposal answers 409 `transaction_conflict` with `changed`,
+  staging nothing. Read the key on the base (`GET /kv/<key>`), write it
+  on the branch with `If-Match` set to that live version (`"7"`, MCP
+  `if_base_version`), which **rebases** it, and propose again. The
+  branch takes writes again after a proposal refused this way.
+- Once proposed, the branch takes no writes (409 `branch_closed`) and
+  holds only the change set's id. While a proposal is being made, and
+  after one the coordinator refused, the branch takes no writes: send
+  the same proposal again (its `Idempotency-Key`). A discard of it is
+  refused (409 `branch_closed`) only if the proposal staged a change
+  set; one the coordinator refused for good, staging nothing, can be
+  discarded. `DELETE /branches/<id>?prefix=...` (MCP
+  `branch_discard`) throws an open or proposed branch away; an
+  unproposed one also expires (a day by default).
+- A branch covers key-value reads and writes only: no transactions,
+  undo, ledger, leases, queues, search, change feed or dry runs (400),
+  values of up to 64 KiB of text, at most 16 keys (409 `branch_full`),
+  and 8 open branches of yours per shard (64 with proposed ones). The
+  `X-Stratadb-Branch` header of an earlier design answers 400 on every
+  route. It is yours alone: your minted
+  tokens share it within their own scope; any other client gets 404
+  `branch_not_found`.
+- A branch is scratch space, not storage: it moves with its slot, but
+  it is not backed up, and an operator's promotion or restore drops it
+  (404 `branch_not_found`). Make a new one and write again.
+- A branch under a prefix in your `requireChangesets` is allowed: what
+  it writes reaches the live keys only through review anyway. Every
+  write on a branch counts against your `writesPerHour` budget, and is
+  refused while you are suspended or read-only, as any write.
+
 **Transfer approvals.** A transfer of more than `transferOverMinor`
 answers 202 `status: "pending_approval"`: the money is held, nothing has
 moved. Follow it with `GET /ledger/transfers/<id>` (MCP
@@ -639,7 +715,7 @@ runs a scripted agent that reads only `retryable`, `hint`,
 `Retry-After` and the routes a hint names, through MCP
 (`test/e2e/agent-eval.test.ts`; `node scripts/agent-eval.mjs` prints its
 scorecard): it must decide this recovery for every code, and recovers
-for real from the 18 it can bring about in a test (a stale version, a
+for real from the 19 it can bring about in a test (a stale version, a
 suspension, read-only mode, a lease taken over...). The others (the
 internal and operator codes, a slot mid-move) are answered once as the
 Worker would, and only the decision and the request it leads to are
@@ -651,12 +727,12 @@ tested.
 | Wait for the other job or holder, then try again          | `lease_held` (`GET /leases/<name>`, MCP `lease_get`, shows its `expiresAt`), `queue_full`, `rebalance_in_progress`, `snapshot_in_progress`                                                                                                                                       |
 | Re-read, then send a new request based on what you read   | `precondition_failed`, `transaction_conflict`, `snapshot_expired`, `cursor_expired`                                                                                                                                                                                              |
 | Fix the request as `reason` (and `violations`) says       | `invalid_request`, `schema_violation`, `keys_not_colocated`, `payload_too_large`, `method_not_allowed`, `account_conflict`, `balance_limit_exceeded`, and the operator's `backup_incomplete`, `restore_target_not_empty`, `promotion_refused`                                    |
-| Create what is missing first                              | `account_not_found`, `insufficient_funds` (credit it, then a new transfer id), `not_found`, `client_exists` (an operator's)                                                                                                                                                      |
+| Create what is missing first                              | `account_not_found`, `insufficient_funds` (credit it, then a new transfer id), `not_found`, `client_exists` (an operator's), `branch_not_found` (a new branch), `branch_full` (propose or discard a branch)                                                                      |
 | Send it under a new `Idempotency-Key`                     | `idempotency_conflict`                                                                                                                                                                                                                                                           |
 | Take the lease or the work again                          | `lease_lost`, `claim_lost`                                                                                                                                                                                                                                                       |
 | Stage a change set for a person (`changeset_propose`)     | `changeset_required`                                                                                                                                                                                                                                                             |
 | See what the token may do (`whoami`), then stop or narrow | `forbidden`                                                                                                                                                                                                                                                                      |
-| Stop and ask a person                                     | `client_suspended`, `approval_refused`, `unauthorized` (a new token), `search_unavailable` (index the prefix), `misconfigured`                                                                                                                                                   |
+| Stop and ask a person                                     | `client_suspended`, `approval_refused`, `unauthorized` (a new token), `search_unavailable` (index the prefix), `misconfigured`, `branch_closed` (its change set waits for an operator)                                                                                           |
 | Stop and report the `requestId`                           | `slot_state_conflict`                                                                                                                                                                                                                                                            |
 
 `unsupported` is the TypeScript client's own: the server lacks the
@@ -668,7 +744,7 @@ The numbers are in `GET /whoami` `limits`. The ones an agent meets most:
 keys of at most 512 bytes; values of at most 65,536 bytes in a
 transaction, a change set or a queue item, and 25 MiB in a `PUT`; 100
 keys in a batch read, 64 in a transaction read, 16 writes in a commit, a
-change set or an undo; a listing or feed page of at most 1,000; 600
+change set, an undo or a branch; a listing or feed page of at most 1,000; 600
 requests a minute per client (429 `rate_limited` with `Retry-After`
 beyond). A search (not in `limits`) takes a query of 1 to 1,000
 characters and answers at most 50 results.

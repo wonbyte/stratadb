@@ -102,6 +102,17 @@ idempotent(promote). idempotent(promoteCluster). idempotent(promoteCopy).
 idempotent(fenceForPromotion). idempotent(purgeAfterPromotion).
 idempotent(trimRestoredCopy). idempotent(settleRestoredHolds).
 idempotent(settleRestoredKvParts). idempotent(unfenceAfterPromotion).
+% Branches (src/shard/branch-rpcs.ts): a branch is made under the id the
+% Worker drew once per request, a write is replayed under its
+% idempotency key, a proposal's steps are keyed by its key, a discard
+% finds nothing more to do; the rest are reads.
+idempotent(createBranch). idempotent(branchRead). idempotent(branchScan).
+idempotent(branchWrite). idempotent(branchDiff). idempotent(freezeBranch).
+idempotent(reopenBranch). idempotent(markBranchProposed). idempotent(discardBranch).
+idempotent(branchProposalKey).
+% A discard's reservation answers the same when repeated (changesets.ts
+% reserveDiscard).
+idempotent(reserveBranchDiscard).
 idempotent(searchText). idempotent(searchCheck). idempotent(feedStatus).
 idempotent(applyFeeds). idempotent(getFeeds). idempotent(setFeedPrefix).
 

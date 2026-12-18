@@ -1824,3 +1824,156 @@ describe("client: search", () => {
     expect(answer.index?.lagRecords).toBe(0);
   });
 });
+
+describe("client: branches", () => {
+  it("writes a branch, reads through it, proposes it, and the approval lands", async () => {
+    const db = client();
+    const prefix = `{${unique("cbranch")}}:`;
+    await db.kv.put(`${prefix}live`, "base");
+    await db.kv.put(`${prefix}gone`, "base");
+    const branch = await db.branches.create(prefix, { ttlSeconds: 600 });
+    expect(branch).toMatchObject({ prefix, status: "open", keys: 0 });
+
+    await db.kv.put(`${prefix}new`, "mine", { branch: branch.id });
+    await db.kv.delete(`${prefix}gone`, { branch: branch.id });
+    expect(
+      await db.kv.get(`${prefix}new`, { branch: branch.id }),
+    ).toMatchObject({ value: "mine", branched: true });
+    expect(
+      await db.kv.get(`${prefix}live`, { branch: branch.id }),
+    ).toMatchObject({ value: "base", branched: false });
+    expect(await db.kv.get(`${prefix}gone`, { branch: branch.id })).toBeNull();
+    // The live keys are untouched.
+    expect(await db.kv.get(`${prefix}new`)).toBeNull();
+    expect((await db.kv.get(`${prefix}gone`))?.value).toBe("base");
+
+    const listed = [];
+    for await (const item of db.kv.listAll(prefix, {
+      branch: branch.id,
+      limit: 1,
+    })) {
+      listed.push(item.key);
+    }
+    expect(listed).toEqual([`${prefix}live`, `${prefix}new`]);
+    const batch = await db.kv.getMany([`${prefix}new`, `${prefix}live`], {
+      branch: branch.id,
+    });
+    expect(batch.items.map((item) => item.branched)).toEqual([true, undefined]);
+
+    const seen = await db.branches.get(branch);
+    expect(seen?.diff.map((entry) => [entry.key, entry.change])).toEqual([
+      [`${prefix}gone`, "deleted"],
+      [`${prefix}new`, "created"],
+    ]);
+    const proposed = await db.branches.propose(branch, {
+      idempotencyKey: "cb-1",
+    });
+    expect(proposed).toMatchObject({
+      status: "pending",
+      replayed: false,
+      branch: { status: "proposed", changeset: proposed.id },
+    });
+    expect(
+      await db.branches.propose(branch, { idempotencyKey: "cb-1" }),
+    ).toMatchObject({ id: proposed.id, replayed: true });
+    const refused = asStrataError(
+      await db.kv
+        .put(`${prefix}new`, "again", { branch: branch.id })
+        .catch((error: unknown) => error),
+    );
+    expect(refused.code).toBe("branch_closed");
+
+    const approved = await callJson(
+      "POST",
+      `/admin/changesets/${proposed.id}/approve`,
+      {},
+    );
+    expect(approved.status).toBe(200);
+    expect((await db.kv.get(`${prefix}new`))?.value).toBe("mine");
+    expect(await db.kv.get(`${prefix}gone`)).toBeNull();
+    expect(await db.branches.discard(branch)).toBe(true);
+    expect(await db.branches.get(branch)).toBeNull();
+    expect(await db.branches.discard(branch)).toBe(false);
+  });
+
+  it("reads a gone branch, or a server without branches, as an error, never as absent", async () => {
+    const db = client();
+    const prefix = `{${unique("cgone")}}:`;
+    await db.kv.put(`${prefix}k`, "base");
+    const branch = await db.branches.create(prefix, { ttlSeconds: 600 });
+    expect(await db.branches.discard(branch)).toBe(true);
+    const gone = asStrataError(
+      await db.kv
+        .get(`${prefix}k`, { branch: branch.id })
+        .catch((error: unknown) => error),
+    );
+    expect(gone.code).toBe("branch_not_found");
+    // A server from before branches: its 404 is for the route.
+    const old = client({
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ error: "not_found", reason: "no such route" }),
+          { status: 404, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const unserved = asStrataError(
+      await old.kv
+        .get(`${prefix}k`, { branch: branch.id })
+        .catch((error: unknown) => error),
+    );
+    expect(unserved.code).toBe("not_found");
+    const noRoute = asStrataError(
+      await old.branches.get(branch).catch((error: unknown) => error),
+    );
+    expect(noRoute.code).toBe("not_found");
+    // The key's own absence is still null, on the base and a branch.
+    const live = await db.branches.create(prefix, { ttlSeconds: 600 });
+    expect(await db.kv.get(`${prefix}none`, { branch: live.id })).toBeNull();
+    expect(await db.kv.get(`${prefix}none`)).toBeNull();
+  });
+
+  it("conditions a branch write on the branch's version, or rebases it on the live one", async () => {
+    const db = client();
+    const prefix = `{${unique("crebase")}}:`;
+    const key = `${prefix}k`;
+    await db.kv.put(key, "v1");
+    const branch = await db.branches.create(prefix, { ttlSeconds: 600 });
+    const mine = await db.kv.put(key, "mine", { branch: branch.id });
+    const read = await db.kv.get(key, { branch: branch.id });
+    expect(read).toMatchObject({ version: mine.version, branched: true });
+    await db.kv.put(key, "mine2", {
+      branch: branch.id,
+      ifVersion: mine.version,
+    });
+    const theirs = await db.kv.put(key, "theirs");
+    const conflict = asStrataError(
+      await db.branches
+        .propose(branch, { idempotencyKey: "rb-1" })
+        .catch((error: unknown) => error),
+    );
+    expect(conflict.code).toBe("transaction_conflict");
+    await db.kv.put(key, "rebased", {
+      branch: branch.id,
+      ifBaseVersion: theirs.version,
+    });
+    const proposed = await db.branches.propose(branch, {
+      idempotencyKey: "rb-2",
+    });
+    expect(proposed.status).toBe("pending");
+    await expect(db.kv.put(key, "x", { ifBaseVersion: 1 })).rejects.toThrow(
+      TypeError,
+    );
+  });
+
+  it("refuses an id branches.create cannot have answered, sending nothing", async () => {
+    const sent = vi.fn(worker);
+    const db = client({ fetch: sent });
+    await expect(db.kv.get("{k}:a", { branch: "br_x\r\nx" })).rejects.toThrow(
+      TypeError,
+    );
+    await expect(
+      db.branches.discard({ id: "../admin", prefix: "{k}:" }),
+    ).rejects.toThrow(TypeError);
+    expect(sent).not.toHaveBeenCalled();
+  });
+});

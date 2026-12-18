@@ -48,6 +48,13 @@ export interface PromotionReport {
   readonly slots: number;
   /** The map version that handed them over. */
   readonly mapVersion: number;
+  /**
+   * Live branches (kv/branches.ts) the sources' purges dropped: a copy
+   * restored from R2 has none. Counted by this Directory instance; one
+   * reset during the purge counts only the slots it purged after (each
+   * purge also logs its count, "live branches dropped by a promotion").
+   */
+  readonly branchesDropped: number;
 }
 
 /** Maximum concurrent purgeAfterPromotion calls during a promotion's purging stage. */
@@ -162,6 +169,12 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
    * promotion id, so a mid-way failure does not re-purge them from scratch.
    */
   private readonly purgedPromotionSlots = new Map<string, Set<string>>();
+
+  /**
+   * Live branches the purges of a promotion dropped, keyed by promotion
+   * id: counted while it purges, answered with its report.
+   */
+  private readonly promotionBranchesDropped = new Map<string, number>();
 
   /**
    * The id of the promotion in progress if it names `shard` as a copy, or
@@ -398,6 +411,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
         source: promotion.source,
         slots: promotion.slots.length,
         mapVersion: promotion.version,
+        branchesDropped: this.promotionBranchesDropped.get(promotion.id) ?? 0,
       },
     };
   }
@@ -637,6 +651,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       const oldest = this.promotionOutcomes.keys().next().value;
       if (oldest !== undefined) {
         this.promotionOutcomes.delete(oldest);
+        this.promotionBranchesDropped.delete(oldest);
       }
     }
   }
@@ -822,6 +837,18 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
             const item = batch[index];
             if (result?.status === "fulfilled" && item !== undefined) {
               completed.add(item.key);
+              // A shard from before branches answers nothing.
+              const dropped = (
+                result.value as
+                  { readonly branchesDropped?: number } | undefined
+              )?.branchesDropped;
+              if (typeof dropped === "number" && dropped > 0) {
+                this.promotionBranchesDropped.set(
+                  promotion.id,
+                  (this.promotionBranchesDropped.get(promotion.id) ?? 0) +
+                    dropped,
+                );
+              }
             } else if (result?.status === "rejected" && !failed) {
               firstError = result.reason;
               failed = true;

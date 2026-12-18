@@ -52,6 +52,7 @@ import {
   KV_PART_ADOPTED_MIGRATION_STATEMENTS,
 } from "../kv/txn";
 import type { Migration } from "../core/migrations";
+import { BRANCHES_MIGRATION_STATEMENTS } from "../kv/branches";
 import {
   PROMOTION_MIGRATION_STATEMENTS,
   PROMOTION_END_MIGRATION_STATEMENTS,
@@ -328,5 +329,13 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // empty until the Directory hands it a suspension; code from before
     // them never reads them.
     statements: SHARD_SUSPENSIONS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 35,
+    name: "branches of key prefixes",
+    // Expand only: two new tables, empty until a branch is made; code
+    // from before it never reads them, and a rollback leaves them to the
+    // next release's sweep (kv/branches.ts).
+    statements: BRANCHES_MIGRATION_STATEMENTS,
   },
 ];

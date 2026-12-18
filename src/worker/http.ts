@@ -125,6 +125,10 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   client_suspended: 403,
   changeset_required: 403,
   schema_violation: 422,
+  // Branches of key prefixes (kv/branches.ts).
+  branch_not_found: 404,
+  branch_closed: 409,
+  branch_full: 409,
   search_unavailable: 409,
   overloaded: 503,
   unavailable: 503,
@@ -316,6 +320,18 @@ export const ERROR_GUIDANCE = {
   schema_violation: {
     retryable: false,
     hint: "Nothing was written: fix the value at the paths in violations to match its JSON Schema (GET /schemas), then send it again.",
+  },
+  branch_not_found: {
+    retryable: false,
+    hint: "The branch is gone (discarded, expired, dropped by a promotion or a restore) or not yours: create a new branch with POST /branches first.",
+  },
+  branch_closed: {
+    retryable: false,
+    hint: "Nothing was written: the branch is proposed, and an operator must decide its change set (GET /changesets/<id>); write on a new branch.",
+  },
+  branch_full: {
+    retryable: false,
+    hint: "Nothing was done: a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones. Propose or discard a branch first.",
   },
   search_unavailable: {
     retryable: false,

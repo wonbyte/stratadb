@@ -59,6 +59,17 @@ export interface Manifest {
   readonly approvals: readonly string[];
   readonly search: { readonly prefix: string; readonly keys: string[] } | null;
   /**
+   * An open branch with a key written on it (`key`, which the base must
+   * read as absent: kv), and one proposed as a change set (in
+   * changesets, pending until `exercise` approves it).
+   */
+  readonly branch: {
+    readonly id: string;
+    readonly prefix: string;
+    readonly key: string;
+    readonly value: string;
+  } | null;
+  /**
    * A tenant placement whose migration was stopped mid-way (one slot's
    * carve frozen, its tracking on, the guard triggers made) and aborted,
    * every move of it ended, no slot placed: what docs/runbook.md "Tenant
@@ -146,6 +157,7 @@ export const FEATURES = [
   "whoami",
   "placements",
   "shardSuspensions",
+  "branches",
 ] as const;
 export type Feature = (typeof FEATURES)[number];
 
@@ -656,6 +668,62 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     changesets[id] = { state, token: env.API_TOKEN, key, value: `staged-${n}` };
   }
 
+  // Branches: one open with a write on it, which must never reach the
+  // base, and one proposed as a change set.
+  let branch: Manifest["branch"] = null;
+  const prefix = "{rb-branch}:";
+  for (const [n, propose] of [
+    [0, false],
+    [1, true],
+  ] as const) {
+    const made = await steps.json(
+      "make a branch",
+      [201],
+      () => send("POST", "/branches", { body: { prefix } }),
+      "branches",
+    );
+    const id = made === null ? null : stringOf(made, "id");
+    if (id === null) {
+      continue;
+    }
+    const key = `${prefix}k-${n}`;
+    const written = await steps.run(
+      "write on a branch",
+      [201],
+      () =>
+        send("PUT", `/branches/${id}/kv/${encodeURIComponent(key)}`, {
+          body: `branched-${n}`,
+        }),
+      "branches",
+    );
+    await written?.body?.cancel();
+    kv[key] = null;
+    if (!propose) {
+      branch = { id, prefix, key, value: `branched-${n}` };
+      continue;
+    }
+    const staged = await steps.json(
+      "propose a branch",
+      [201],
+      () =>
+        send(
+          "POST",
+          `/branches/${id}/changeset?prefix=${encodeURIComponent(prefix)}`,
+          { body: {}, headers: { "idempotency-key": `rb-branch-${n}` } },
+        ),
+      "branches",
+    );
+    const changeset = staged === null ? null : stringOf(staged, "id");
+    if (changeset !== null) {
+      changesets[changeset] = {
+        state: "pending",
+        token: env.API_TOKEN,
+        key,
+        value: `branched-${n}`,
+      };
+    }
+  }
+
   // A key schema, and the search index of a prefix.
   if (
     (await steps.json(
@@ -741,6 +809,7 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     changesets,
     approvals,
     search,
+    branch,
     placement,
     skipped: steps.skipped,
   };
@@ -914,6 +983,32 @@ export async function verify(
     );
     if (answer !== null) {
       steps.equal(`change set ${id}`, statusOf(answer), state);
+    }
+  }
+  if (manifest.branch !== null) {
+    const { id, prefix, key, value } = manifest.branch;
+    const read = await steps.run(
+      "read on the branch",
+      [200],
+      () => send("GET", `/branches/${id}/kv/${encodeURIComponent(key)}`),
+      "branches",
+    );
+    if (read !== null) {
+      steps.equal("read on the branch", await read.text(), value);
+    }
+    const seen = await steps.json(
+      "the branch",
+      [200],
+      () => send("GET", `/branches/${id}?prefix=${encodeURIComponent(prefix)}`),
+      "branches",
+    );
+    if (seen !== null) {
+      steps.equal(
+        "the branch",
+        // Its key, and the one exercise writes when it ran.
+        { status: seen["status"], keys: (seen["keys"] as number) >= 1 },
+        { status: "open", keys: true },
+      );
     }
   }
   if (manifest.approvals.length > 0) {
@@ -1124,6 +1219,23 @@ export async function exercise(
     if (claimed !== null) {
       queue = { ...queue, claimed: queue.claimed + 1 };
     }
+  }
+  // The open branch takes a write again; the base still never sees it.
+  if (manifest.branch !== null) {
+    const { id, prefix } = manifest.branch;
+    const key = `${prefix}again`;
+    const written = await steps.run(
+      "write on the branch again",
+      [200, 201],
+      () =>
+        send("PUT", `/branches/${id}/kv/${encodeURIComponent(key)}`, {
+          body: "again",
+          headers: { "idempotency-key": "rb-again" },
+        }),
+      "branches",
+    );
+    await written?.body?.cancel();
+    kv[key] = null;
   }
   const changesets = { ...manifest.changesets };
   for (const [id, entry] of Object.entries(manifest.changesets)) {

@@ -42,13 +42,13 @@ import {
   requireState,
   type SlotRecord,
 } from "../slots/ownership";
-import { ShardData } from "./data-rpcs";
+import { ShardBranches } from "./branch-rpcs";
 
 /**
  * Ownership of this shard's slots, and the source's and the target's
  * steps of a slot move. One class of the Shard's chain (see shard.ts).
  */
-export abstract class ShardSlots extends ShardData {
+export abstract class ShardSlots extends ShardBranches {
   // Slot ownership and migration. Called only by the Directory, which
   // drives the transitions in the order documented in slots/ownership.ts. Every
   // method is idempotent so the Directory can retry after any failure.

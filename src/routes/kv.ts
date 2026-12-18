@@ -307,6 +307,21 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
     snapshot === null
       ? await readLatest(ctx, key)
       : await readAtSnapshot(ctx, key, snapshot);
+  return answerRead(ctx, read);
+}
+
+/**
+ * The answer to a read of one key: its value (from R2 for a large one)
+ * with its ETag, 304 for a matching If-None-Match, or 404. Also how a
+ * read through a branch answers (routes/branches.ts), with `extra`
+ * headers.
+ */
+export async function answerRead(
+  ctx: RequestContext,
+  read: CachedRead,
+  extra: Readonly<Record<string, string>> = {},
+  tagOf: (version: number) => string = etag,
+): Promise<Response> {
   const cache: CacheStatus = read.cache;
   log("info", "kv read", {
     requestId: ctx.requestId,
@@ -318,6 +333,7 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
     [SNAPSHOT_HEADER]: String(read.snapshot),
     [CACHE_STATUS_HEADER]: read.cache,
     "cache-control": "private, no-cache",
+    ...extra,
   };
   const { value, version } = read.item;
   if (value === null || version === null) {
@@ -328,7 +344,7 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
       headers,
     );
   }
-  headers["etag"] = etag(version);
+  headers["etag"] = tagOf(version);
   const expiresAt = read.item.expiresAt ?? null;
   if (expiresAt !== null) {
     headers[EXPIRES_AT_HEADER] = String(expiresAt);
@@ -336,7 +352,7 @@ async function getValue(ctx: RequestContext, key: string): Promise<Response> {
   if (
     etagMatchesIfNoneMatch(
       ctx.request.headers.get("if-none-match"),
-      etag(version),
+      tagOf(version),
     )
   ) {
     return new Response(null, { status: 304, headers });

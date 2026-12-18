@@ -16,8 +16,8 @@ changes.
   the version these changes ship as. `GET /health` answers it as
   `serverVersion` (beside `version`, the Worker version id); `GET /whoami`
   (and the MCP tool `whoami`) answers `serverVersion` and `features`, the
-  names of what this server serves (`activity`, `approvals`, `changes`,
-  `changesets`, `dry-run`, `leases`, `mcp`, `placements`, `queues`,
+  names of what this server serves (`activity`, `approvals`, `branches`,
+  `changes`, `changesets`, `dry-run`, `leases`, `mcp`, `placements`, `queues`,
   `schemas`, `search`, `tokens`, `undo`), so that a client can tell
   before it calls a route an older server lacks. The MCP `serverInfo`
   version is the same (0.1.0 before). `/health`, which takes no
@@ -26,7 +26,7 @@ changes.
   `node scripts/agent-eval.mjs` prints the scorecard) plays scripted MCP
   sessions in which a deterministic agent, reading only `retryable`,
   `hint`, `Retry-After` and the routes a hint names, must decide the right
-  recovery for every error code (and recovers for real from the 18 a test
+  recovery for every error code (and recovers for real from the 19 a test
   can bring about), and fails on guidance an agent cannot act on: no
   concrete action, no wait for a retryable code, or a new key where the
   outcome may be unknown. What it
@@ -48,13 +48,59 @@ changes.
   - `read_only`: "The deployment is in maintenance mode and nothing was
     written: retry the write after Retry-After; reads still work." ("retry
     the write later" named no wait).
+  - `branch_not_found`, `branch_closed` and `branch_full` (new in this
+    release, below) were reworded before release to name what to do
+    first: "create a new branch with POST /branches first"; "an operator
+    must decide its change set (GET /changesets/<id>); write on a new
+    branch" (it offered to send the proposal again, which another error's
+    guidance covers); "Propose or discard a branch first".
 - docs/agents.md, "Every error, and what to do": every error code by the
   recovery it needs.
 - CI checks the client against the oldest server it supports
   (`npm run compat`, `scripts/compat-check.mjs`), on every pull request,
   and against more servers nightly. The rollback check no longer
   reinstalls dependencies when only the root package's version differs.
-
+- Branches for agents: `POST /branches` makes a private, copy-on-write
+  branch of a key prefix in the token's scope;
+  `GET`/`HEAD`/`PUT`/`DELETE /branches/<id>/kv/<key>`,
+  `GET /branches/<id>/kv?prefix=` and `POST /branches/<id>/batch/get`
+  read and write the branch (its own writes, the live value of every
+  other key; listings merged in key order) and never the live keys; a
+  branch's versions have ETags of their own (`"b<n>"`).
+  `GET /branches/<id>?prefix=` shows its diff against the live keys,
+  `POST /branches/<id>/changeset?prefix=` proposes it as a change set
+  (each key conditioned on the live version the branch first wrote it
+  over, kept when the key is written again, so a live write since is
+  never overwritten: 409 `transaction_conflict` with `changed`; a write
+  with `If-Match` naming the live version rebases a key), and
+  `DELETE /branches/<id>?prefix=` throws it away. MCP tools
+  `branch_create`, `branch_diff`, `branch_propose`, `branch_discard`, and
+  a `branch` argument on `kv_get`, `kv_put`, `kv_delete`, `kv_list` and
+  `kv_batch_get` (`if_base_version` to rebase). A branch is its client's
+  (shared with its minted tokens, each within its own scope), holds at
+  most 16 keys of text up to 64 KiB, lives 60 seconds to 7 days (a day by
+  default; the shard's alarm deletes it), 8 open per client per shard
+  and 64 with proposed ones; it moves with its slot (a rebalance or a
+  placement's carve), is not backed up, and a promotion or restore drops
+  it (a promotion's answer counts the live ones, `branchesDropped`). A
+  branch being proposed takes no writes, and no discard once its
+  proposal staged a change set (one the coordinator refused without
+  staging can be discarded: the discard holds the proposal's key at its
+  coordinator, coordinator migration 11, so a proposal still in flight
+  stages nothing); the change set it staged is answered even
+  if the branch is dropped meanwhile. Writes on a branch pass the gate
+  like any write (suspension, budgets, the kill switch, maintenance,
+  read-only clients), are checked against suspensions on the shard
+  (`writeAs`), and take no dry run. New error codes `branch_not_found` (404),
+  `branch_closed` and `branch_full` (409). Shard migration 35 adds
+  `kv_branches` and `kv_branch_keys`. A move to a shard still on an
+  earlier release, or a legacy `copying` move, drops a slot's branches
+  rather than carrying them. Free when unused: a request off a
+  branch does nothing more. A rollback past this release fails closed:
+  older code answers the branch paths 404 (docs/runbook.md,
+  "Deploying"). THREAT-MODEL.md S17 (I65-I69), `specs/branches.spock`,
+  semguard `branch-tables-confined`, and branches in the simulation and
+  the rollback check's workload.
 - The kill switch stops a client's writes at once, on every path:
   `POST /admin/clients/<name>/suspend` hands the suspension to every
   shard (placement shards included) before it answers, and each shard
@@ -1845,9 +1891,24 @@ structured logs, tracing and metrics. See the git history for details.
   0.2.0, which lists no features, is taken to serve `BASELINE_FEATURES`.
   No call waits for any of it: nothing is asked before the first 404.
   A dry run is never sent to a server known to lack dry runs.
+  Branch calls, and `kv` calls with `branch`, need `branches`.
 - client/README.md, "Server compatibility": which server each client
   release needs (0.5.0 and this one: `main` from 2026-12-17 on), checked
   in CI against that server.
+
+- **Branches.** `branches.create(prefix, { ttlSeconds? })`,
+  `branches.get(branch)` (with its `diff`, or null once it is gone),
+  `branches.propose(branch, { idempotencyKey?, ttlSeconds? })` (a
+  `Changeset` with its `branch`) and `branches.discard(branch)`. The
+  `kv` calls `get`, `getBytes`, `getJson`, `put`, `putJson`, `delete`,
+  `list`, `listAll` and `getMany` take `branch` (a branch's id) to read
+  and write that branch, under `/branches/<id>/`; a read on one says
+  `branched`. On a branch, `ifVersion` is the branch's own version of
+  the key, and `ifBaseVersion` the live one, which rebases the key. A
+  read answers null only for the key's own absence: a gone branch
+  (`branch_not_found`) or a server without branches (its 404 for the
+  route) is thrown. New `StrataErrorCode`s `branch_not_found`,
+  `branch_closed`, `branch_full`.
 
 ### 0.5.0
 

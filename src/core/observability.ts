@@ -152,6 +152,26 @@ export function routeNameOf(pathname: string): string {
           : "other";
     case "schemas":
       return parts.length === 2 ? "/schemas" : "other";
+    case "branches":
+      if (parts.length === 2) {
+        return "/branches";
+      }
+      if (second === undefined || second === "") {
+        return "other";
+      }
+      if (parts.length === 3) {
+        return "/branches/id";
+      }
+      if (parts.length === 4 && third === "changeset") {
+        return "/branches/changeset";
+      }
+      // Key-value requests on a branch: never the key or the id.
+      if (third === "kv") {
+        return parts.length === 4 ? "/branches/kv/list" : "/branches/kv";
+      }
+      return parts.length === 5 && third === "batch" && fourth === "get"
+        ? "/branches/batch/get"
+        : "other";
     case "admin":
       return "/admin";
     case "mcp":

@@ -1227,7 +1227,116 @@ and the docs site do not ship in the Worker.
     ownership check's own statement), checked by test/routes/cost-budgets.test.ts.
 - sinks: the Directory's `shard_map` and `placement_moves`, the shards' `slot_prefixes`, the KV map hint
 
-### S17 Server version, features and error guidance
+### S17 Branches
+
+- paths: `src/routes/branches.ts` (`/branches`, and the key-value requests under `/branches/<id>/`),
+  `src/routes/data.ts` (`routeData`: the header of an earlier design refused first), `src/kv/branches.ts`
+  (`kv_branches`, `kv_branch_keys`), `src/shard/branch-rpcs.ts`, `src/shard/slot-data.ts` (the frozen pass's
+  branch pages, `importSlotPage`, `purgeSlot`, `purgeRange`), `src/shard/promotion-rpcs.ts`
+  (`purgeAfterPromotion`), `src/shard/shard.ts` (the alarm's sweep), `src/worker/dry-run.ts`,
+  `src/routes/mcp.ts` (`branch_*`, the `branch` argument)
+- reached by: P2, P3 (an application or an AI agent trying writes out before proposing them); P5 decides the
+  change set a branch becomes
+- input: a prefix and `ttlSeconds`; a branch id (`br_` and 24 hex digits); every key, value, condition and
+  idempotency key of a key-value request on a branch
+- threats considered:
+  - A branch write reaching the base without review: through the key-value store, a slot copy, a restore,
+    the change log, the read cache, or a proposal that overwrites a base write made after the branch first
+    wrote the key, or one the agent never saw (I66).
+  - Reading or changing another client's branch by guessing or learning its id, or a token reaching a key
+    of a branch outside its own scope (I65).
+  - A proposal staging something other than what the branch held when it was proposed: a write racing the
+    proposal; a change set staged and then lost track of (a discard, an expiry or a drop while it was
+    being made) (I67).
+  - Branches as a way around the guard rails: a read-only, suspended or over-budget client writing one, a
+    write in maintenance, a dry run on one (I68).
+  - Storage growth and orphans: branches never proposed or discarded, left on a shard that gave the slot
+    up, or one client filling a shard for the others (I68).
+  - A rollback to a release from before branches, or a client still sending the header of an earlier
+    design: a request on a branch must never be served as one on the base. A branch is read and written
+    only under `/branches/<id>/`, which no such release serves (it answers 404, and the client library
+    throws that as an error, never an absent key), and the header `X-Stratadb-Branch` is refused (400) on
+    every route (I69; docs/runbook.md, "Rolling back past branches").
+  - Keys and values in logs (G1): log lines name a branch by nothing but its count in a sweep or a
+    promotion's purge.
+- invariants:
+  - I65 A branch is its client's. The prefix of a new branch, and of every request on one (`?prefix=`), is
+    validated and checked against the token's scope, and a key-value request on one checks its keys, before
+    any shard is called (I5, I7); the shard holding it answers only the client that made it (and that
+    client's minted tokens and OAuth grants, which act as the client, each still within its own scope); for
+    any other client, an expired branch or a prefix that is not the branch's, it answers
+    `branch_not_found`, as for a branch that does not exist. A proposal checks the keys it stages against
+    the proposing token's scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
+    `requireBranch`; checked by semguard `scoped-data-routes` and `data-routes-call-allowed-rpcs`; tested by
+    test/routes/branches.test.ts ("stays in the token's scope and with its client").
+  - I66 What a branch writes reaches the base only through a change set an operator approves (I50, I51). A
+    branch write changes only `kv_branches` and `kv_branch_keys` rows, which only `src/kv/branches.ts` writes,
+    and which writes no other table (checked by semguard `branch-tables-confined`, which also sees quoted and
+    `main.`-qualified names; a table name built at run time or behind a comment is beyond it, noted in the
+    rule); the branch tables have no change-log triggers, so nothing reaches the change feed, an export, the
+    search index or the push, and reads on a branch are never cached, with ETags of their own form
+    (`"b<n>"`), which the base refuses. The first branch write of a key records the base version it was made
+    over, and writing the key again keeps it: only a write whose `If-Match` names the base's version now
+    moves it (a rebase). A proposal requires every key to be still at that version (refused with
+    `transaction_conflict` and `changed` otherwise), and the change set's approval checks the same versions
+    again, so a base write made after the branch first wrote a key, and not rebased on, is never
+    overwritten. The base is read live, never as a snapshot: no branch outlives the five minutes of version
+    history. Enforced: `src/kv/branches.ts` `writeBranch`, `src/routes/branches.ts` `plan`; modelled in
+    `specs/branches.spock` (`leak`, `stale_merge`, `reset_on_rewrite`); tested by
+    test/routes/branches.test.ts (a base write before the proposal, between two branch writes, and before
+    the approval; ETags; the linearizability checker over base and branch writes racing) and by the
+    simulation (test/sim/run.ts `branchFlow`: no read of the base returns a branch's value before its change
+    set is approved).
+  - I67 A proposal stages exactly what the branch held, and its change set is never lost track of: the
+    branch is closed to writes (`proposing`, under the proposal's idempotency key) in the same synchronous
+    step of the shard that reads its keys, before anything is staged; a write meanwhile is refused with
+    `branch_closed`. A refusal before the coordinator is called opens it again; once the coordinator was
+    called, it stays `proposing` whatever the answer and outlives its expiry by an hour, and the same key
+    again finishes the proposal or replays the change set. It takes a discard only once the key's
+    coordinator has reserved the key (`reserveBranchDiscard`): in one step, it answers that nothing of the
+    client's is staged under the key and holds the key for an hour, so that a proposal still in flight is
+    refused (`idempotency_conflict`) instead of staging after the discard answered. A proposal the
+    coordinator refused for good is therefore not stuck; anything staged, or no answer, and the discard is
+    refused (`branch_closed`; an older shard or coordinator refuses too). A branch dropped meanwhile (a
+    promotion, a restore) does not lose the staged change set: the proposal answers it.
+    Enforced: `src/kv/branches.ts` `freezeBranch`, `discardBranch`, `sweepBranches`,
+    `src/routes/branches.ts` `proposeBranch`, `discardUnstaged`, `src/shard/branch-rpcs.ts`,
+    `src/coordinator/changesets.ts` `reserveDiscard`, `propose`; modelled in `specs/branches.spock`
+    (`unfrozen`, `orphan`, `unreserved`); tested by test/routes/branches.test.ts ("closes a branch to
+    writes while it is proposed", "a branch being proposed", among them "is discarded when its coordinator
+    refused it and staged nothing" and "refuses a proposal still in flight once a discard has answered")
+    and test/coordinator/changesets.test.ts ("a branch discard's reservation").
+  - I68 Branches stay inside the guard rails and their bounds. Every request on a branch but its reads is a
+    write: it passes the client's gate (suspension, the kill switch, budgets), is refused for a read-only
+    client and in maintenance, and has no dry run; making, writing and proposing one goes through the
+    shard's `writeAs`, so a suspension is enforced on the shard (I63) even while a Worker's gate cache
+    still says free, and on the target of a slot move, which the suspensions reach before the branches
+    do. A branch holds at most 16 keys of text up to 64 KiB, a
+    client 8 branches open or being proposed per shard and 64 with proposed ones, which hold no values
+    (`branch_full`), for 60 seconds to 7 days; there is no shared limit per shard that one client could fill
+    for the others: the clients an operator creates bound the total. The shard's alarm deletes expired
+    ones. A slot move or a placement's carve carries a slot's branches to the target in its frozen pass
+    (whole, while the freeze refuses requests on them) and the source's purge deletes them. Two moves do
+    not carry them, and the source's purge drops them: one to a target still on a release from before
+    branches (mid-deploy: it ignores the pages' branches), and a move in the legacy `copying` pass of a
+    Directory from before live copies (src/directory/moves.ts `copyPage`), which reads no frozen pass;
+    the agent gets 404 `branch_not_found` and starts again; a promotion's
+    purge drops them (counting the live ones in the promotion's answer, `branchesDropped`, and logging them), and a restore starts without any.
+    Enforced: `src/kv/branches.ts`, `src/shard/slot-data.ts`, `src/shard/promotion-rpcs.ts`,
+    `src/shard/shard.ts`; tested by test/routes/branches.test.ts (caps, expiry, a slot move, a carve, a
+    purge's count, a shard rebuilt from R2, a suspended client refused on the shard),
+    test/shard/promotion.test.ts ("answers how many live branches the source's purge dropped") and
+    test/directory/placements.test.ts (a carve, a rebalance, a suspended client's carried branches).
+  - I69 Off by default, free when off, and closed to releases without it: a request off a branch runs as
+    before, with no statement or call more (the shard's alarm spends one index step on branches, and is
+    armed for them only once one exists); checked by test/routes/cost-budgets.test.ts and
+    test/routes/branches.test.ts ("costs a shard without a branch due one statement of its alarm"). A
+    request on a branch has paths no earlier release serves, and the header of an earlier design is
+    refused on every route; tested by test/routes/branches.test.ts ("refuses the branch header on every
+    route, writing nothing") and test/e2e/client.test.ts (a 404 of a server without branches is an error).
+- sinks: the shards' `kv_branches` and `kv_branch_keys`; the coordinators' change sets
+
+### S18 Server version, features and error guidance
 
 - paths: `src/core/version.ts`, `src/index.ts` (`health`), `src/routes/whoami.ts`, `src/routes/mcp.ts`
   (`serverInfo`), `src/worker/http.ts` (`ERROR_GUIDANCE`), `client/src/index.ts` (`server()`, `unsupported`)
@@ -1240,7 +1349,7 @@ and the docs site do not ship in the Worker.
     unknown outcome, a refusal retried forever, a suspension worked around (I71).
   - A client that decides from a cached feature list sending a request elsewhere or with other
     credentials (I71: it only ever asks `whoami` of the same origin, with the same token).
-- invariants (ids from I70 on; they may be renumbered when concurrent work merges):
+- invariants:
   - I70 `/health`, which takes no credentials, answers only `status`, `version` (the Worker version id,
     already public there), `serverVersion` (a constant) and `jurisdiction`, and reads no stored record.
     `features` is answered only to an authenticated caller (`GET /whoami`, the MCP tool `whoami`).

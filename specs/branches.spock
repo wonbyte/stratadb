@@ -1,0 +1,431 @@
+// A branch of a key prefix (src/kv/branches.ts, src/routes/branches.ts):
+// an agent's copy-on-write overlay, proposed as a change set
+// (src/coordinator/changesets.ts) that an operator approves.
+//
+// A branch write goes to the branch's own row only, and records the base
+// version the branch first wrote the key over. Writing the key again
+// keeps that version; only a rebase (a write with If-Match naming the
+// base's version now) moves it, so the agent has seen every base write
+// its proposal would replace. Proposing closes the branch to writes
+// (`freezeBranch`), checks that no key moved on the base since the
+// recorded version (a moved key refuses the proposal and opens the
+// branch again), and stages one change set holding exactly what the
+// branch wrote, each key conditioned on that version. The approval
+// applies it as one commit only if every key is still at that version:
+// otherwise the change set is `conflicted` and nothing is written.
+// Anyone else may write the base at any time; the branch may be
+// discarded or expire while it is open, and a promotion or a restore
+// may drop it at any time but once it is proposed (a slot move carries
+// it). A change set staged after the branch was dropped is still
+// answered to the agent. The agent may also discard a branch being
+// proposed whose proposal staged nothing (a refusal that would repeat):
+// the discard first reserves the proposal's key at its coordinator,
+// which refuses when anything is staged and otherwise holds the key so
+// that a proposal still in flight can no longer stage.
+//
+// What must hold:
+//  - isolation: a branch's value reaches the base only through an
+//    approved change set's commit;
+//  - no stale merge: an approval never writes over a base write made
+//    after the branch wrote the key;
+//  - nothing lost: the change set holds every write the branch
+//    acknowledged;
+//  - nothing overwritten unseen: an approval replaces only the base
+//    version the agent wrote over or rebased on;
+//  - nothing orphaned: a staged change set is answered to the agent;
+//  - an honest discard: once a discard of a branch being proposed
+//    answered that it went, no change set of it is ever staged.
+//
+// Abstracted away: the keys (one key stands for each: the commit is
+// atomic across them, specs/changeset.spock and specs/transfer.spock);
+// the change set's own decisions and expiry (specs/changeset.spock,
+// specs/changeset-approval.spock: here it is approved or rejected once);
+// the reads, which merge the branch's row over the base's on one shard
+// in one synchronous block and so see one state; expiry, which is a
+// discard; and the worker's retries of each step, which are keyed and
+// repeat their first answer.
+//
+// Not modelled: a coordinator answer lost after it staged (the branch
+// stays proposing and the same request finishes it; reopening the branch
+// then, the bug that rule avoids, is not a model here), and a branch
+// dropped by a promotion between such a lost answer and the request sent
+// again, which then answers 404 while the change set waits for review.
+
+const MAX_VER: Int;
+const MAX_WRITES: Int;
+// Whether a branch write also writes the base (the leak this rules out).
+const WRITE_THROUGH: Bool;
+// Whether the approval's commit is conditioned on the recorded version.
+const CONDITIONED: Bool;
+// Whether proposing closes the branch to writes first.
+const FROZEN: Bool;
+// Whether writing a key again records the base version now (the bug this
+// rules out) instead of keeping the first.
+const RESET_ON_REWRITE: Bool;
+// Whether a change set staged after the branch was dropped is answered
+// (else the proposal answers 404, and the change set is orphaned).
+const ANSWER_ORPHAN: Bool;
+// Whether a discard of a branch being proposed reserves the proposal's
+// key at its coordinator (else it only checks that nothing is staged).
+const RESERVED: Bool;
+
+type Ver = 0..=MAX_VER;
+
+type Writer =
+    | Initial
+    | Other
+    | Branched
+
+type Life =
+    | Open
+    | Proposing
+    | Proposed
+    | Gone
+
+type Outcome =
+    | NoChangeset
+    | Pending
+    | Applied
+    | Conflicted
+    | Rejected
+
+struct State {
+    base_ver: Ver,
+    // Who wrote the base's current value.
+    base_by: Writer,
+    life: Life,
+    // The base version the branch's write of the key was made over.
+    branched_over: Option<Ver>,
+    // The base version the agent wrote over, or rebased on: what it saw.
+    seen: Option<Ver>,
+    // Writes the branch acknowledged.
+    writes: 0..=MAX_WRITES,
+    // What the proposal froze: the writes and the recorded version.
+    frozen: Option<(Int, Ver)>,
+    outcome: Outcome,
+    // The version the change set requires, and the writes it holds.
+    staged: Option<(Ver, Int)>,
+    // An approval wrote over a base write made after the branch's.
+    stale_merge: Bool,
+    // An approval required a base version the agent never saw (with the
+    // conditioned commit, the version it replaced).
+    unseen: Bool,
+    // The staged change set was answered to the agent.
+    answered: Bool,
+    // The coordinator holds the proposal's key against staging.
+    reserved: Bool,
+    // A discard of the branch while it was being proposed answered that
+    // it went.
+    discarded: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            base_ver: 0,
+            base_by: Initial,
+            life: Open,
+            branched_over: None,
+            seen: None,
+            writes: 0,
+            frozen: None,
+            outcome: NoChangeset,
+            staged: None,
+            stale_merge: false,
+            unseen: false,
+            answered: false,
+            reserved: false,
+            discarded: false,
+        }
+    }
+
+    // ---- The world ----------------------------------------------------------
+
+    // Anyone else writes the key on the base.
+    action other_write(self) -> State {
+        require self.base_ver < MAX_VER;
+        Self {
+            ..self,
+            base_ver: self.base_ver + 1,
+            base_by: Other,
+        }
+    }
+
+    // A discard or an expiry (while open), or a promotion or a restore
+    // (open or being proposed: the copy has no branches). What a
+    // proposal froze is the worker's, and survives.
+    action drop(self) -> State {
+        require self.life == Open || self.life == Proposing;
+        Self {
+            ..self,
+            life: Gone,
+            branched_over: None,
+        }
+    }
+
+    // The agent discards a branch being proposed whose proposal staged
+    // nothing: the coordinator answers that (and, with RESERVED, holds
+    // the key in the same step), then the shard deletes the branch.
+    action discard_proposing(self) -> State {
+        require self.life == Proposing;
+        // The coordinator's answer: implied here by Proposing, as a
+        // lost answer after staging is not modelled (`spock lint` notes
+        // it as redundant).
+        require self.outcome == NoChangeset;
+        Self {
+            ..self,
+            life: Gone,
+            branched_over: None,
+            reserved: RESERVED,
+            discarded: true,
+        }
+    }
+
+    // ---- The branch ---------------------------------------------------------
+
+    action branch_write(self) -> State {
+        require self.life == Open || (!FROZEN && self.life == Proposing);
+        require self.writes < MAX_WRITES;
+        let first = self.branched_over == None;
+        let written = Self {
+            ..self,
+            branched_over:
+                if first || RESET_ON_REWRITE { Some(self.base_ver) } else { self.branched_over },
+            seen: if first { Some(self.base_ver) } else { self.seen },
+            writes: self.writes + 1,
+        };
+        if WRITE_THROUGH && self.base_ver < MAX_VER {
+            Self {
+                ..written,
+                base_ver: self.base_ver + 1,
+                base_by: Branched,
+            }
+        } else {
+            written
+        }
+    }
+
+    // A write with If-Match naming the base's version now: the agent read
+    // the base, and rebases the key on it.
+    action rebase(self) -> State {
+        require self.life == Open;
+        require self.writes < MAX_WRITES;
+        require self.branched_over != None;
+        Self {
+            ..self,
+            branched_over: Some(self.base_ver),
+            seen: Some(self.base_ver),
+            writes: self.writes + 1,
+        }
+    }
+
+    // Proposing, step 1: close to writes (or not, in the bug) and read
+    // what the branch wrote.
+    action freeze(self) -> State {
+        require self.life == Open;
+        require let Some(over) = self.branched_over;
+        Self {
+            ..self,
+            life: Proposing,
+            frozen: Some((self.writes, over)),
+        }
+    }
+
+    // Step 2, refused: the key moved on the base since the branch wrote
+    // it. Nothing staged; the branch takes writes again.
+    // A branch dropped meanwhile stays gone.
+    action refuse(self) -> State {
+        require self.life == Proposing || self.life == Gone;
+        require self.outcome == NoChangeset;
+        require let Some((_, over)) = self.frozen;
+        require over != self.base_ver;
+        Self {
+            ..self,
+            life: if self.life == Proposing { Open } else { Gone },
+            frozen: None,
+        }
+    }
+
+    // Step 2: stage the change set from what was frozen.
+    // The branch may have been dropped since it was frozen: the change
+    // set is staged all the same, and answered (or, in the bug, not).
+    action stage(self) -> State {
+        require self.life == Proposing || self.life == Gone;
+        require self.outcome == NoChangeset;
+        require let Some((held, over)) = self.frozen;
+        require over == self.base_ver;
+        // The coordinator refuses a key held for a discard.
+        require !self.reserved;
+        Self {
+            ..self,
+            life: if self.life == Proposing { Proposed } else { Gone },
+            outcome: Pending,
+            staged: Some((over, held)),
+            answered: self.life == Proposing || ANSWER_ORPHAN,
+        }
+    }
+
+    // Step 2, refused by the coordinator: the key was held for a
+    // discard. Nothing staged; the branch is gone.
+    action refuse_held(self) -> State {
+        require self.reserved;
+        require self.frozen != None;
+        Self {
+            ..self,
+            frozen: None,
+        }
+    }
+
+    // ---- The operator -------------------------------------------------------
+
+    action approve(self) -> State {
+        require self.outcome == Pending;
+        // Only stage makes the outcome Pending, and it sets `staged` too,
+        // so `spock lint` reports the `None` arm as never taken.
+        require let Some((required, _)) = self.staged;
+        if !CONDITIONED || required == self.base_ver {
+            if self.base_ver < MAX_VER {
+                Self {
+                    ..self,
+                    base_ver: self.base_ver + 1,
+                    base_by: Branched,
+                    outcome: Applied,
+                    stale_merge: self.stale_merge || required != self.base_ver,
+                    unseen: self.unseen || self.seen != Some(required),
+                }
+            } else {
+                self
+            }
+        } else {
+            Self {
+                ..self,
+                outcome: Conflicted,
+            }
+        }
+    }
+
+    action reject(self) -> State {
+        require self.outcome == Pending;
+        Self {
+            ..self,
+            outcome: Rejected,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.other_write(),
+            self.drop(),
+            self.discard_proposing(),
+            self.branch_write(),
+            self.rebase(),
+            self.freeze(),
+            self.refuse(),
+            self.stage(),
+            self.refuse_held(),
+            self.approve(),
+            self.reject(),
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn isolated(self) -> Bool {
+        self.base_by != Branched || self.outcome == Applied
+    }
+
+    fn no_stale_merge(self) -> Bool {
+        !self.stale_merge
+    }
+
+    fn nothing_unseen(self) -> Bool {
+        !self.unseen
+    }
+
+    fn nothing_orphaned(self) -> Bool {
+        self.outcome == NoChangeset || self.answered
+    }
+
+    fn honest_discard(self) -> Bool {
+        !self.discarded || self.outcome == NoChangeset
+    }
+
+    fn nothing_lost(self) -> Bool {
+        match self.staged {
+            None => true,
+            Some((_, held)) => held == self.writes,
+        }
+    }
+}
+
+model fixed {
+    const MAX_VER = 3;
+    const MAX_WRITES = 3;
+    const WRITE_THROUGH = false;
+    const CONDITIONED = true;
+    const FROZEN = true;
+    const RESET_ON_REWRITE = false;
+    const ANSWER_ORPHAN = true;
+    const RESERVED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::isolated,
+        State::no_stale_merge,
+        State::nothing_lost,
+        State::nothing_unseen,
+        State::nothing_orphaned,
+        State::honest_discard,
+    ];
+    deadlock = false;
+}
+
+// A branch write that also writes the base: the agent's experiment is
+// live before anyone approved it.
+model leak {
+    ..fixed;
+    const WRITE_THROUGH = true;
+    expect = invariant(State::isolated);
+}
+
+// An approval that does not check the recorded version: a base write
+// made after the proposal is overwritten by the branch's older view.
+model stale_merge {
+    ..fixed;
+    const CONDITIONED = false;
+    expect = invariant(State::no_stale_merge);
+}
+
+// A branch that still takes writes while it is proposed: a write
+// acknowledged after the freeze is in no change set.
+model unfrozen {
+    ..fixed;
+    const FROZEN = false;
+    expect = invariant(State::nothing_lost);
+}
+
+// Writing a key again records the base version now: a base write made
+// between the branch's two writes is replaced by an approval, though the
+// agent never saw it.
+model reset_on_rewrite {
+    ..fixed;
+    const RESET_ON_REWRITE = true;
+    expect = invariant(State::nothing_unseen);
+}
+
+// The branch dropped while it was being proposed: the change set staged
+// all the same, and the proposal answered 404.
+model orphan {
+    ..fixed;
+    const ANSWER_ORPHAN = false;
+    expect = invariant(State::nothing_orphaned);
+}
+
+// A discard of a branch being proposed that only checks that nothing is
+// staged: a proposal frozen and planned before the check stages after
+// the discard answered that the branch went.
+model unreserved {
+    ..fixed;
+    const RESERVED = false;
+    expect = invariant(State::honest_discard);
+}

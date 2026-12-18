@@ -231,6 +231,10 @@ describe("change capture", () => {
           // authoritative copy, and a restore leaves them in place.
           "client_suspensions",
           "suspension_held",
+          // Agents' branches (branches.ts): scratch overlays, never
+          // backed up, dropped with their slot (THREAT-MODEL.md, I68).
+          "kv_branches",
+          "kv_branch_keys",
           // The search index and its cursor (search-index.ts): derived
           // from the data, and rebuilt from it after a restore.
           "search_state",

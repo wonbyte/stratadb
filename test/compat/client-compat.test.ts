@@ -197,6 +197,47 @@ describe("the client against a supported server", () => {
     expect(noDryRun.paths).toEqual(["/whoami"]);
   });
 
+  it("never sends a branch call, or a key-value call on a branch, to a server without branches", async () => {
+    const lacking = withFeatures(BASELINE_FEATURES);
+    const db = client(lacking.fetch);
+    await db.server();
+    const key = unique("branch");
+    const prefix = key.slice(0, key.indexOf(":") + 1);
+    const branch = "br_000000000000000000000000";
+    for (const call of [
+      () => db.branches.create(prefix),
+      () => db.kv.get(key, { branch }),
+      () => db.kv.put(key, "v", { branch }),
+      () => db.kv.delete(key, { branch }),
+      () => db.kv.list(prefix, { branch }),
+    ]) {
+      // semguard: -typescript/no-await-in-loop -- each refusal is checked in turn
+      await expect(call()).rejects.toMatchObject({ code: "unsupported" });
+    }
+    expect(lacking.paths).toEqual(["/whoami"]);
+    // Off a branch, the same calls are sent.
+    await db.kv.put(key, "v");
+    expect(await db.kv.get(key)).toMatchObject({ value: "v" });
+  });
+
+  it("finds out about branches from a 404, then refuses or serves them", async () => {
+    // Against a server before branches, the route's 404 is told from a
+    // missing branch by one whoami; against this one, branches work.
+    const db = client();
+    const key = unique("branch-live");
+    const prefix = key.slice(0, key.indexOf(":") + 1);
+    const created = await db.branches.create(prefix).then(
+      (branch) => branch,
+      (caught: unknown) => caught,
+    );
+    const info = await db.server();
+    if (info.features.includes("branches")) {
+      expect(created).toMatchObject({ prefix });
+    } else {
+      expect(created).toMatchObject({ code: "unsupported" });
+    }
+  });
+
   it("probes the server once after a 404, never retried, and remembers a failure", async () => {
     let whoamis = 0;
     const db = client(async (request) => {

@@ -134,7 +134,7 @@ const CUES: readonly (readonly [Recovery, RegExp])[] = [
   ["new_id", /\bunder a new (key|Idempotency-Key)\b/i],
   [
     "prerequisite",
-    /\b(open|create|credit|delete) the (account|resource|client)( first)?\b[^.]*\bfirst\b|\bcreate the resource first\b/i,
+    /\b(open|create|credit|delete) the (account|resource|client)( first)?\b[^.]*\bfirst\b|\bcreate the resource first\b|\b(create a new|propose or discard a) branch\b[^.]*\bfirst\b/i,
   ],
   [
     "fix",
@@ -245,6 +245,9 @@ export const EXPECTED_RECOVERY: Readonly<Record<ErrorCode, Recovery>> = {
   client_suspended: "ask_human",
   changeset_required: "changeset",
   schema_violation: "fix",
+  branch_not_found: "prerequisite",
+  branch_closed: "ask_human",
+  branch_full: "prerequisite",
   search_unavailable: "ask_human",
   overloaded: "retry",
   unavailable: "retry",
@@ -1174,6 +1177,32 @@ const LIVE: readonly Scenario[] = [
               account_id: to,
               kind: "user",
             });
+            return "again";
+          },
+        },
+        3,
+      );
+    },
+  },
+  {
+    code: "branch_not_found",
+    name: "a write on a branch that is gone: create a new branch first",
+    maxSteps: 3,
+    async play(c) {
+      const agent = c.session();
+      const prefix = `${c.tag("branch")}:`;
+      // An id of the right shape that no branch has (or a discarded one's).
+      let branch = "br_000000000000000000000000";
+      return play(
+        agent,
+        "branch_not_found",
+        () => agent.tool("kv_put", { key: `${prefix}k`, value: "v", branch }),
+        {
+          prerequisite: async () => {
+            const created = await agent.tool("branch_create", { prefix });
+            if (created.ok && typeof created.value["id"] === "string") {
+              branch = created.value["id"];
+            }
             return "again";
           },
         },

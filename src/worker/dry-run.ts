@@ -23,6 +23,7 @@
  */
 
 import { DomainError } from "../core/errors";
+import { BRANCH_HEADER } from "../kv/branches";
 
 /** Request header: "true" asks for a dry run, "false" (or none) not. */
 export const DRY_RUN_HEADER = "x-stratadb-dry-run";
@@ -90,6 +91,12 @@ export function dryRunOf(
 ): boolean {
   if (!isDryRun(request)) {
     return false;
+  }
+  if (request.headers.get(BRANCH_HEADER) !== null) {
+    throw new DomainError(
+      "invalid_request",
+      "a branch has no dry run: it is a rehearsal already, and nothing on it reaches the base until its change set is approved",
+    );
   }
   if (!hasDryRun(method, path)) {
     throw new DomainError(

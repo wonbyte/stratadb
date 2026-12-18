@@ -80,6 +80,23 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Shard.deleteValue": 1,
     "sql Shard": 17,
   },
+  // On a branch (routes/branches.ts): one RPC, the branch's rows and
+  // the base's merged on the shard; never the read cache.
+  "PUT /kv (branch)": {
+    "objects Shard": 1,
+    "rpc Shard.branchWrite": 1,
+    "sql Shard": 11,
+  },
+  "GET /kv (branch)": {
+    "objects Shard": 1,
+    "rpc Shard.branchRead": 1,
+    "sql Shard": 7,
+  },
+  "GET /kv?prefix= (branch)": {
+    "objects Shard": 1,
+    "rpc Shard.branchScan": 1,
+    "sql Shard": 7,
+  },
   "GET /kv?prefix= (default)": {
     "objects Shard": 1,
     "rpc Shard.scanKeys": 1,
@@ -106,7 +123,9 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Coordinator.runKv": 1,
     "rpc Shard.commitKvPart": 2,
     "rpc Shard.prepareKvPart": 2,
-    "sql Coordinator": 64,
+    // A fresh coordinator per commit: its migrations count (11, a
+    // discarded branch proposal's keys, added 3 statements).
+    "sql Coordinator": 67,
     "sql Shard": 82,
   },
   "POST /ledger/transfers (two shards)": {
@@ -115,7 +134,8 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Coordinator.run": 1,
     "rpc Shard.commitTransfer": 2,
     "rpc Shard.prepareTransfer": 2,
-    "sql Coordinator": 91,
+    // A fresh coordinator per transfer: its migrations count (11 added 3).
+    "sql Coordinator": 94,
     "sql Shard": 56,
   },
   "POST /ledger/transfers (one shard)": {
@@ -505,6 +525,40 @@ describe("key-value", () => {
       request(
         "DELETE",
         `/kv/${encodeURIComponent("{cost}:same")}`,
+        env.API_TOKEN,
+      ),
+    );
+  });
+
+  // A branch (routes/branches.ts) costs its own requests one Shard RPC
+  // each, as the base does, and the base's paths nothing (above).
+  it("on a branch: PUT, GET and GET /kv?prefix=", async () => {
+    const made = await callJson("POST", "/branches", { prefix: "{cost}:br-" });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const { id } = await made.json<{ id: string }>();
+    const on = `/branches/${id}`;
+    await costOf(
+      "PUT /kv (branch)",
+      () =>
+        request(
+          "PUT",
+          `${on}/kv/${encodeURIComponent("{cost}:br-k")}`,
+          env.API_TOKEN,
+          "v",
+        ),
+      expectStatus(200, 201),
+    );
+    await costOf("GET /kv (branch)", () =>
+      request(
+        "GET",
+        `${on}/kv/${encodeURIComponent("{cost}:br-k")}`,
+        env.API_TOKEN,
+      ),
+    );
+    await costOf("GET /kv?prefix= (branch)", () =>
+      request(
+        "GET",
+        `${on}/kv?prefix=${encodeURIComponent("{cost}:br-")}`,
         env.API_TOKEN,
       ),
     );

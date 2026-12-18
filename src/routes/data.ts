@@ -45,6 +45,8 @@ import { handleLeases } from "./leases";
 import { handleQueues } from "./queues";
 import { handleChangesets } from "./changesets";
 import { handleSchemas } from "./schemas";
+import { handleBranches, isBranchRead } from "./branches";
+import { BRANCH_HEADER } from "../kv/branches";
 
 const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
@@ -57,6 +59,7 @@ const WHOAMI_PATH = "/whoami";
 const ACTIVITY_PATH = "/me/activity";
 const CHANGESETS_PATH = "/changesets";
 const SCHEMAS_PATH = "/schemas";
+const BRANCHES_PATH = "/branches";
 
 /** The operator routes' prefix: the admin token's, and only its. */
 export const ADMIN_PREFIX = "/admin/";
@@ -150,7 +153,9 @@ function writes(ctx: RequestContext): boolean {
   }
   return !(
     ctx.request.method === "POST" &&
-    READ_ONLY_POST_PATHS.has(decodePath(ctx.url.pathname))
+    (READ_ONLY_POST_PATHS.has(decodePath(ctx.url.pathname)) ||
+      // POST /branches/<id>/batch/get: a batch read on a branch.
+      isBranchRead(ctx.url.pathname))
   );
 }
 
@@ -210,7 +215,7 @@ async function gatedWrite(
 /**
  * Routes an authenticated data request: the key-value, batch, ledger,
  * transaction, lease, queue, token, change set, schema and activity
- * routes. Never /admin, never /mcp. Every request of a named client passes
+ * and branch routes. Never /admin, never /mcp. Every request of a named client passes
  * its client's gate first (worker/gate.ts): a write (every request that
  * is not a read: leases, queues, change sets and /kv-undo included) through
  * `gatedWrite`; a read, and a dry run, which writes nothing, is refused
@@ -250,9 +255,24 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
     path.startsWith(BATCH_PREFIX) ||
     path.startsWith(LEASES_PREFIX) ||
     path.startsWith(QUEUES_PREFIX) ||
-    path === CHANGESETS_PATH
+    path === CHANGESETS_PATH ||
+    path.startsWith(BRANCHES_PATH)
   ) {
     warmShardMap(ctx.env, ctx.waitUntil);
+  }
+  // Branches are read and written under /branches/<id>/... only, a path
+  // no release before them serves (it answers 404, never a write of the
+  // live keys). The header of the first design names a branch on the
+  // base's own paths: refused on every route, so that a client still
+  // sending it learns so, instead of writing the live keys.
+  if (ctx.request.headers.get(BRANCH_HEADER) !== null) {
+    throw new DomainError(
+      "invalid_request",
+      "X-Stratadb-Branch is not taken: read and write a branch under /branches/<id>/kv/<key>, /branches/<id>/kv?prefix= and /branches/<id>/batch/get",
+    );
+  }
+  if (path === BRANCHES_PATH || path.startsWith(`${BRANCHES_PATH}/`)) {
+    return handleBranches(ctx, path, decodePath) ?? notFound();
   }
   if (path === "/") {
     return dispatch(ctx, {
