@@ -1244,6 +1244,37 @@ describe("a restored copy", () => {
     expect((await copy.backupStatus()).restoredFrom).toBeNull();
   });
 
+  it("keeps its name through a discard, and stores none it does not know", async () => {
+    // An instance started without its name (an old alarm, a stub by id)
+    // files its backups under the name it kept (base.ts shardName).
+    const nameless = async (
+      copy: DurableObjectStub<Shard>,
+    ): Promise<DurableObjectStub<Shard>> => {
+      await runInDurableObject(copy, (_instance, state) => {
+        state.abort("a new instance");
+      }).catch(() => undefined);
+      return env.SHARD.get(env.SHARD.idFromString(copy.id.toString()));
+    };
+    const storedName = (copy: DurableObjectStub<Shard>) =>
+      runInDurableObject(copy, (_instance: Shard, state) =>
+        state.storage.kv.get<string>("shard-name"),
+      );
+    const kept = await restoredCopy();
+    const name = await nameOf(kept);
+    const keptNameless = await nameless(kept);
+    valueOf(await keptNameless.discardCopy());
+    expect(await storedName(keptNameless)).toBe(name);
+    expect((await keptNameless.backupStatus()).shard).toBe(name);
+    // With no name stored, the discard stores none (not the id).
+    const unknown = await restoredCopy();
+    await runInDurableObject(unknown, (_instance: Shard, state) => {
+      state.storage.kv.delete("shard-name");
+    });
+    const unknownNameless = await nameless(unknown);
+    valueOf(await unknownNameless.discardCopy());
+    expect(await storedName(unknownNameless)).toBeUndefined();
+  });
+
   it("refuses a snapshot instead of waiting for a log it does not keep", async () => {
     const copy = await restoredCopy();
     const result = await copy.takeSnapshot();

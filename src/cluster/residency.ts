@@ -87,6 +87,19 @@ export function coordinatorStub(
 }
 
 /**
+ * Whether `id` is the id of the coordinator object named `name`, in the
+ * deployment's jurisdiction: for an instance the runtime started without
+ * its name (coordinator.ts `poolIndex`).
+ */
+export function isCoordinatorNamed(
+  env: Cloudflare.Env,
+  id: DurableObjectId,
+  name: string,
+): boolean {
+  return scoped(env, env.COORDINATOR).idFromName(name).equals(id);
+}
+
+/**
  * A stub for the Budget object named `name`, in the deployment's
  * jurisdiction. Clients name theirs with `budgetFor` (budget.ts).
  */

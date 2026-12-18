@@ -101,6 +101,12 @@ export function isMissingMethod(error: unknown): boolean {
  */
 export abstract class DirectoryPromotions extends DirectoryMoves {
   /**
+   * Hands the feed settings to `shards` that lack them (feeds.ts).
+   * @throws when one cannot be reached.
+   */
+  protected abstract requireFeedsAt(shards: readonly string[]): Promise<void>;
+
+  /**
    * The tail of the promotion steps under way: every step of a promotion
    * (a caller's run and the alarm's) waits for the one before it, so two
    * runs never act on the same promotion at once. In memory only: after an
@@ -272,6 +278,10 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
   private async runPromotion(
     promotion: Promotion,
   ): Promise<Result<PromotionReport>> {
+    // The alarm first: this instance may be reset mid-step (a deploy, an
+    // eviction), and then nothing else would finish the promotion, with
+    // the source's slots fenced until an operator sent the request again.
+    await this.armPromotionAlarm();
     let outcome: PromotionOutcome;
     try {
       outcome = await this.serialisePromotion(
@@ -284,6 +294,12 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
             step !== null && step.id === promotion.id;
             step = this.readPromotion()
           ) {
+            // The copies have the feed settings before they serve, as in
+            // the alarm's steps (directory.ts stepMoves, feeds.ts); no
+            // call until a feed is set. A copy that cannot be reached
+            // fails the step: the alarm carries on.
+            // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
+            await this.requireFeedsAt(step.copies.map((part) => part.shard));
             // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
             terminal = await this.advancePromotion(step);
           }
@@ -450,6 +466,19 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       slots,
     }));
     return this.insertPromotion(copies, sources, map.version + 1);
+  }
+
+  /**
+   * Sets the alarm, unless one is due sooner, so that it carries on with
+   * a promotion under way. Once the promotion ends, the alarm finds
+   * nothing to do.
+   */
+  private async armPromotionAlarm(): Promise<void> {
+    const at = Date.now() + ALARM_RETRY_DELAY_MS;
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at) {
+      await this.ctx.storage.setAlarm(at);
+    }
   }
 
   /** Persists a new promotion plan, state `fencing`. */

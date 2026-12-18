@@ -27,6 +27,12 @@ import { SHARD_MIGRATIONS } from "./schema";
  * short enough that little is at risk if the object's storage were lost.
  */
 export const LOG_SHIP_DELAY_MS = 1_000;
+/**
+ * Where a shard keeps its own name, in the object's synchronous key-value
+ * storage (not a table: no migration, and no part of the data a digest,
+ * a backup or a restore covers).
+ */
+const SHARD_NAME_KEY = "shard-name";
 /** Pause between inquiries about a hold that is still undecided. */
 export const IN_DOUBT_RETRY_DELAY_MS = 10_000;
 
@@ -83,6 +89,8 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
     this.sql = ctx.storage.sql;
     // Synchronous, so the schema is current before the first request runs.
     runMigrations(ctx.storage, SHARD_MIGRATIONS);
+    // The name, kept for an instance started without it (see shardName).
+    if (ctx.id.name !== undefined) this.keepName(ctx.id.name);
   }
 
   /**
@@ -153,6 +161,11 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
         this.writeWaiters.delete(wake);
         resolve();
       };
+      // Note: the cluster simulation (test/sim/world.ts) fires a timer of
+      // two seconds or less on the next turn of the event loop, so there
+      // the deadline can come before a write that would have landed in
+      // time; the waiter then answers with nothing new, as at any
+      // deadline, and is asked again.
       const timer = setTimeout(wake, Math.max(0, deadline - Date.now()));
       this.writeWaiters.add(wake);
     });
@@ -255,13 +268,33 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
     return null;
   }
 
+  /** Stores the shard's name for `shardName`, unless it is there already. */
+  protected keepName(name: string): void {
+    if (this.ctx.storage.kv.get<string>(SHARD_NAME_KEY) !== name) {
+      this.ctx.storage.kv.put(SHARD_NAME_KEY, name);
+    }
+  }
+
   /**
-   * The name this shard was addressed by; its prefix in the backup bucket.
-   * Shards are always reached by name, so the fallback to the id is only
-   * for completeness.
+   * The shard's name: what its backups in R2 are filed under. `ctx.id.name`
+   * is missing from an instance started by an alarm that was set before the
+   * platform kept names with alarms (2026-03-15), or by a stub made from
+   * the id's string, and such an instance keeps serving the calls that
+   * reach it by name. The name it had when it was last started by name
+   * stands in: without it, that instance would ship its log under its id,
+   * where a restore by name never looks.
    */
   protected shardName(): string {
-    return this.ctx.id.name ?? this.ctx.id.toString();
+    return this.knownName() ?? this.ctx.id.toString();
+  }
+
+  /** The shard's name if this instance knows it, or null. */
+  protected knownName(): string | null {
+    return (
+      this.ctx.id.name ??
+      this.ctx.storage.kv.get<string>(SHARD_NAME_KEY) ??
+      null
+    );
   }
 
   protected slotIs(slot: number, state: SlotRecord["state"]): boolean {

@@ -381,11 +381,27 @@ describe("deciding", () => {
     // Listed for the operator, with the staged values in the review.
     const listed = await (
       await call("/admin/changesets")
-    ).json<{ changesets: { id: string }[] }>();
+    ).json<{ changesets: { id: string; status: string; state: string }[] }>();
     expect(listed.changesets.map((c) => c.id)).toContain(changeset.id);
+    // The admin routes say `status`, as the data routes do; `state` is
+    // its deprecated earlier name, kept for one release.
+    expect(listed.changesets.find((c) => c.id === changeset.id)).toMatchObject({
+      status: "pending",
+      state: "pending",
+    });
     const review = await (
       await call(`/admin/changesets/${changeset.id}`)
-    ).json<{ changeset: { writes: { key: string; value: string }[] } }>();
+    ).json<{
+      changeset: {
+        status: string;
+        state: string;
+        writes: { key: string; value: string }[];
+      };
+    }>();
+    expect(review.changeset).toMatchObject({
+      status: "pending",
+      state: "pending",
+    });
     expect(review.changeset.writes.map((w) => w.value)).toEqual([
       "v0",
       "v1",
@@ -395,6 +411,7 @@ describe("deciding", () => {
     const decision = await decided(changeset.id, "approve", "looks right");
     expect(decision.decided).toBe(true);
     expect(decision.changeset.state).toBe("applied");
+    expect(decision.changeset.status).toBe("applied");
     expect(await Promise.all(keys.map(valueOf))).toEqual(["v0", "v1", "v2"]);
     const seen = await (
       await status(changeset.id, agent.token)

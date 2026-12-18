@@ -276,6 +276,17 @@ export function answerOf(changeset: ChangesetView): Record<string, unknown> {
 }
 
 /**
+ * A change set as the admin routes answer it: `status`, as the data
+ * routes and the docs say, and `state`, its earlier name, kept for one
+ * release (deprecated: read `status`).
+ */
+export function adminAnswerOf(
+  changeset: ChangesetView,
+): Record<string, unknown> {
+  return { ...answerOf(changeset), state: changeset.state };
+}
+
+/**
  * GET /changesets/<id>: the caller's own change set (its client's; any
  * other id is 404, as one that does not exist), while it waits and for a
  * day after it is decided.

@@ -117,3 +117,27 @@ describe("change set decisions", () => {
     expect(await stub.changesetForReview(id)).toBeNull();
   });
 });
+
+describe("a pool coordinator started without its name", () => {
+  // An alarm set before the platform kept names with alarms (2026-03-15),
+  // or a stub made from the id's string, starts an instance whose ctx.id
+  // has no name; calls by name then reach that same instance, and it
+  // must still know its index to name approvals and change sets.
+  it("still knows its pool index", async () => {
+    const named = env.COORDINATOR.getByName("pool#7");
+    await runInDurableObject(named, (_instance, state) => {
+      state.abort("a new instance");
+    }).catch(() => undefined);
+    const nameless = env.COORDINATOR.get(
+      env.COORDINATOR.idFromString(named.id.toString()),
+    );
+    const index = await runInDurableObject(
+      nameless,
+      (instance: Coordinator, state) => {
+        expect(state.id.name).toBeUndefined();
+        return instance["poolIndex"]();
+      },
+    );
+    expect(index).toBe(7);
+  });
+});

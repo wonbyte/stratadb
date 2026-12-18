@@ -478,7 +478,10 @@ and the docs site do not ship in the Worker.
     state with a missing log taken as nothing to replay, and every point inside the retention window stays
     restorable: a snapshot is complete only once the log to its end is in R2, a restore replays from the
     snapshot's start, and pruning keeps the log after the base's start. Enforced: `src/backup/backup.ts`
-    `writeSnapshot`, `restoreFromBackup`, `pruneBackups`; modelled in `specs/backup-restore.spock`.
+    `writeSnapshot`, `restoreFromBackup`, `pruneBackups`, and every instance files its backups under the
+    shard's name even when the runtime starts it without one (`ShardBase.shardName`, `src/shard/base.ts`);
+    modelled in `specs/backup-restore.spock`; checked, with every other feature running under faults, by the
+    cluster simulation (`test/sim/`), which restores every shard at the end of each seed.
   - I19 A cluster restore's copies, whatever points of their logs each stops at within `MAX_CLOCK_SKEW_MS`,
     end with no hold and every transfer either whole or absent, so the audit passes; otherwise they are not
     promotable. Enforced: `src/operator/cluster-restore.ts` (`closeCut`, settling, `auditCopies`); modelled in
@@ -1075,7 +1078,11 @@ and the docs site do not ship in the Worker.
     the log lost records): the cursor moves only past what was sent or reported. A change imported by a
     slot move is not pushed again (its source pushed it); after a promotion, a `superseded` message per
     slot gives the highest sequence of the discarded history, so a consumer ignores it and rereads the
-    slot. Enforced: `src/backup/push.ts` `pushBatch`, `capPushBacklog`, `src/shard/feed-rpcs.ts`
+    slot. A shard has the settings before it serves a slot: a move's target before it imports, a
+    promotion's copies before each step, whether the alarm or the operator's request runs it
+    (`src/directory/feeds.ts` `requireFeedsAt`; tested by test/directory/feeds.test.ts, and the cluster
+    simulation, `test/sim/`, checks the index against the data after every seed).
+    Enforced: `src/backup/push.ts` `pushBatch`, `capPushBacklog`, `src/shard/feed-rpcs.ts`
     `runPush`, `src/shard/promotion-rpcs.ts`, `src/backup/changelog.ts` `truncateLog` (keeps what is not
     yet pushed); modelled in `specs/push.spock` (a cursor moved before the send, a silent cap, a consumer
     without sequences, imports pushed, an unmarked promotion and a superseded marker without a floor as

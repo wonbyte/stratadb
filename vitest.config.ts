@@ -25,6 +25,29 @@ const { config: cloudflareConfig } = await loadAndParseConfig(
   { mode: "production" },
 );
 
+/** The seeds scripts/sim.mjs asks for, from its environment variables. */
+function simRequest(): {
+  seeds: number;
+  from: number;
+  steps: number;
+  concurrency: number;
+} | null {
+  const seeds = process.env["STRATADB_SIM_SEEDS"];
+  if (seeds === undefined) {
+    return null;
+  }
+  const number = (name: string, fallback: number): number => {
+    const value = Number(process.env[name] ?? fallback);
+    return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+  };
+  return {
+    seeds: number("STRATADB_SIM_SEEDS", 1),
+    from: number("STRATADB_SIM_FROM", 1),
+    steps: number("STRATADB_SIM_STEPS", 0),
+    concurrency: Math.max(1, number("STRATADB_SIM_CONCURRENCY", 1)),
+  };
+}
+
 export default defineConfig({
   // The client's tests import it by its package name, as an app does, but
   // run its source: the package's `exports` point at a build (dist/) that
@@ -59,7 +82,12 @@ export default defineConfig({
   ],
   test: {
     include: ["test/**/*.test.ts"],
-    provide: { cloudflareConfig: JSON.parse(JSON.stringify(cloudflareConfig)) },
+    provide: {
+      cloudflareConfig: JSON.parse(JSON.stringify(cloudflareConfig)),
+      // A long simulation run (`npm run sim`, scripts/sim.mjs); null runs
+      // the few seeds of test/sim/sim.test.ts that every check runs.
+      sim: simRequest(),
+    },
     // Several tests drive hundreds of Durable Object round trips (a whole
     // rebalance, a crash matrix). The default of 5 seconds is too tight on
     // a small CI machine.

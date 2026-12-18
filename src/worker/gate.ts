@@ -78,7 +78,7 @@ import type { HeldBudget } from "./budget";
 /** How long an isolate trusts its client's last suspension answer. */
 export const SUSPENSION_CACHE_MS = 10_000;
 /** How long an isolate waits to ask again after the object did not answer. */
-const FAILED_LOOKUP_MS = 1_000;
+export const FAILED_LOOKUP_MS = 1_000;
 /**
  * The longest a write is expected to run once let through: the longest
  * long poll (25 s) and the router's retries. Not a hard bound: a write

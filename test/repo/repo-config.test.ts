@@ -213,7 +213,40 @@ describe("workflows", () => {
       "../../.github/workflows/ci.yml",
       "../../.github/workflows/client.yml",
       "../../.github/workflows/rollback.yml",
+      "../../.github/workflows/sim.yml",
     ]);
+  });
+
+  // An action's tag can be moved to other code later; a commit SHA cannot.
+  it("pins every action to a full commit SHA", () => {
+    for (const [path, text] of Object.entries(files)) {
+      for (const line of text.split("\n")) {
+        const used = /^\s*-?\s*uses:\s*(\S+)/.exec(line)?.[1];
+        if (used !== undefined && !used.startsWith("./")) {
+          expect(used, path).toMatch(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/);
+        }
+      }
+    }
+  });
+
+  // The nightly simulation only reads the code and runs the tests: a
+  // read-only token, no secret, no deployment, bounded in time, and no
+  // install scripts (the npm ci above checks its jobs too).
+  it("keeps the nightly simulation read-only and secret-free", () => {
+    const sim = files["../../.github/workflows/sim.yml"] ?? "";
+    expect(sim).toMatch(/^on:\n  schedule:\n/m);
+    expect(sim).toMatch(/^permissions:\n  contents: read\n\n/m);
+    expect(sim).not.toMatch(/secrets\.|id-token|write-all|cf deploy|wrangler/);
+    expect(sim).toMatch(/^\s+timeout-minutes: \d+$/m);
+    expect(sim).toMatch(/npm run sim --/);
+    // One run at a time, and a run by hand reaches the shell only through
+    // variables: an input is never text of a script.
+    expect(sim).toMatch(/^concurrency:\n  group: \S+\n/m);
+    for (const line of sim.split("\n")) {
+      if (/\$\{\{\s*inputs\./.test(line)) {
+        expect(line).toMatch(/^\s+[A-Z_]+: \$\{\{ inputs\.[\w ||']+ \}\}$/);
+      }
+    }
   });
 
   // A job that holds id-token can publish the client (trusted publishing);

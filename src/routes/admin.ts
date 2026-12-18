@@ -125,6 +125,7 @@ import type { OrphanSweepStatus } from "../directory/orphan-sweep";
 import { directoryStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import { handleFeedAdmin, handleShardAdmin } from "./backup";
+import { adminAnswerOf } from "./changesets";
 import { revokeChildren } from "../worker/delegation";
 import {
   COORDINATOR_POOL_SIZE,
@@ -624,7 +625,7 @@ async function getChangesets(ctx: RequestContext): Promise<Response> {
     ),
   );
   const changesets = lists.flat().sort((a, b) => a.createdAt - b.createdAt);
-  return jsonResponse(200, { changesets });
+  return jsonResponse(200, { changesets: changesets.map(adminAnswerOf) });
 }
 
 function changesetCoordinator(ctx: RequestContext, id: string) {
@@ -644,7 +645,7 @@ async function getChangeset(
   if (review === null) {
     throw new DomainError("not_found", "no such change set");
   }
-  return jsonResponse(200, { changeset: review });
+  return jsonResponse(200, { changeset: adminAnswerOf(review) });
 }
 
 /**
@@ -728,7 +729,10 @@ async function decideChangesetRoute(
     decided,
     outcome,
   });
-  return jsonResponse(200, result);
+  return jsonResponse(200, {
+    ...result,
+    changeset: adminAnswerOf(result.changeset),
+  });
 }
 
 /** Longest note an operator may give with a decision, in characters. */

@@ -271,6 +271,43 @@ describe("promoting a restored copy", () => {
   }, 30_000);
 });
 
+describe("a promotion whose Directory is reset while it runs", () => {
+  // Found by the cluster simulation: the request's own run was all that
+  // drove the promotion, so once that instance was gone nothing finished
+  // it, and the source's slots stayed fenced.
+  it("is finished by the Directory's alarm", async () => {
+    await restoreBeforeSecondRound();
+    await runInDurableObject(directory(), async (instance: Directory) => {
+      // The run stops at its first step, as an instance reset there would.
+      let reached: () => void = () => undefined;
+      const atStep = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      Reflect.set(instance, "advancePromotion", () => {
+        reached();
+        return new Promise(() => undefined);
+      });
+      void instance.promote(COPY);
+      await atStep;
+    });
+    expect((await status()).promotion).not.toBeNull();
+    try {
+      await runInDurableObject(directory(), (_instance, state) => {
+        state.abort("a reset mid-promotion");
+      });
+    } catch {
+      // The abort rejects the call that made it.
+    }
+    // A new instance: only the alarm can carry on.
+    expect(await runDurableObjectAlarm(directory())).toBe(true);
+    const after = await status();
+    expect(after.promotion).toBeNull();
+    expect(after.map.slots).toContain(COPY);
+    expect(after.map.slots).not.toContain(SOURCE);
+    expect((await getKey(KEY)).value).toBe(`${KEY}-first`);
+  });
+});
+
 describe("a promotion whose copy goes away", () => {
   /** Plans the promotion of COPY from these facts, without running it. */
   async function plan(backup: unknown, records: unknown): Promise<void> {
