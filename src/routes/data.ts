@@ -16,16 +16,22 @@ import type { RuntimeConfig } from "../core/config";
 import { DomainError } from "../core/errors";
 import { dispatch, jsonResponse, type RequestContext } from "../worker/http";
 import { warmShardMap } from "../cluster/router";
+import { dryRunOf } from "../worker/dry-run";
 import { handleKv, handleKvChanges, handleKvCollection } from "./kv";
+import { handleKvUndo } from "./undo";
 import { handleBatch } from "./batch";
 import { handleLedger } from "./ledger";
 import { handleTransactions } from "./transactions";
 import { handleWhoami } from "./whoami";
+import { handleLeases } from "./leases";
+import { handleQueues } from "./queues";
 
 const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
 const TRANSACTIONS_PREFIX = "/transactions/";
 const BATCH_PREFIX = "/batch/";
+const LEASES_PREFIX = "/leases/";
+const QUEUES_PREFIX = "/queues/";
 
 /** The operator routes' prefix: the admin token's, and only its. */
 export const ADMIN_PREFIX = "/admin/";
@@ -77,12 +83,22 @@ const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
  * it calls: routes/mcp.ts checks each tool call's own request with this
  * same function before it reaches a data route, so a write tool is
  * refused and a read tool answered.
+ *
+ * A dry run (worker/dry-run.ts) of a route that has one writes nothing
+ * and is let through: a read-only client and a deployment in maintenance
+ * may rehearse a write. Its route calls only the Shard's `dryRun*` RPCs,
+ * which roll back whatever they did; a request asking for a dry run of a
+ * route without one is refused here (400), for every token and path, so
+ * that no route ever runs for real a request meant as a rehearsal.
  */
 export function refuseWritesWhenReadOnly(
   ctx: RequestContext,
   config: RuntimeConfig,
 ): void {
   const path = ctx.url.pathname;
+  if (dryRunOf(ctx.request.method, path, ctx.request)) {
+    return;
+  }
   if (
     READ_METHODS.has(ctx.request.method) ||
     path.startsWith(ADMIN_PREFIX) ||
@@ -111,8 +127,8 @@ export function refuseWritesWhenReadOnly(
 }
 
 /**
- * Routes an authenticated data request: the key-value, batch, ledger and
- * transaction routes. Never /admin, never /mcp.
+ * Routes an authenticated data request: the key-value, batch, ledger,
+ * transaction, lease and queue routes. Never /admin, never /mcp.
  */
 export function handleData(ctx: RequestContext): Promise<Response> | Response {
   const path = ctx.url.pathname;
@@ -122,8 +138,11 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
     path.startsWith(KV_PREFIX) ||
     path === "/kv" ||
     path === "/kv-changes" ||
+    path === "/kv-undo" ||
     path.startsWith(TRANSACTIONS_PREFIX) ||
-    path.startsWith(BATCH_PREFIX)
+    path.startsWith(BATCH_PREFIX) ||
+    path.startsWith(LEASES_PREFIX) ||
+    path.startsWith(QUEUES_PREFIX)
   ) {
     warmShardMap(ctx.env, ctx.waitUntil);
   }
@@ -141,6 +160,9 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
   if (path === "/kv-changes") {
     return handleKvChanges(ctx);
   }
+  if (path === "/kv-undo") {
+    return handleKvUndo(ctx);
+  }
   if (path.startsWith(BATCH_PREFIX)) {
     const segments = path.slice(BATCH_PREFIX.length).split("/");
     return handleBatch(ctx, segments.map(decodePath)) ?? notFound();
@@ -156,6 +178,14 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
   if (path.startsWith(TRANSACTIONS_PREFIX)) {
     const segments = path.slice(TRANSACTIONS_PREFIX.length).split("/");
     return handleTransactions(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  if (path.startsWith(LEASES_PREFIX)) {
+    const segments = path.slice(LEASES_PREFIX.length).split("/");
+    return handleLeases(ctx, segments.map(decodePath)) ?? notFound();
+  }
+  if (path.startsWith(QUEUES_PREFIX)) {
+    const segments = path.slice(QUEUES_PREFIX.length).split("/");
+    return handleQueues(ctx, segments.map(decodePath)) ?? notFound();
   }
   return notFound();
 }

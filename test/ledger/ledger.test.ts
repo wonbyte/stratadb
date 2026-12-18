@@ -66,8 +66,14 @@ async function balanceOf(
 describe("accounts", () => {
   it("creates an account with a zero balance and version 0", async () => {
     const shard = await freshShard();
-    expect(valueOf(await shard.createAccount("alice", "user"))).toEqual({
-      account: { accountId: "alice", kind: "user", balance: 0, version: 0 },
+    expect(valueOf(await shard.createAccount("alice", "user", "app"))).toEqual({
+      account: {
+        accountId: "alice",
+        kind: "user",
+        balance: 0,
+        version: 0,
+        createdBy: "app",
+      },
       created: true,
     });
   });
@@ -116,6 +122,7 @@ describe("transfers", () => {
           amount: 250,
         },
         REQUEST_ID,
+        "payments",
       ),
     );
     expect(outcome.replayed).toBe(false);
@@ -142,6 +149,7 @@ describe("transfers", () => {
       counterparty: "bob",
       amount: -250,
       balanceAfter: 750,
+      by: "payments",
     });
     const bobEntries = valueOf(await shard.listEntries("bob", 0, 10));
     expect(bobEntries.entries.at(-1)).toEqual({
@@ -150,6 +158,7 @@ describe("transfers", () => {
       counterparty: "alice",
       amount: 250,
       balanceAfter: 1_250,
+      by: "payments",
     });
   });
 

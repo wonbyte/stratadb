@@ -13,7 +13,8 @@
 %
 % A transaction callback is a function literal passed to
 % `transactionSync`, or to a wrapper that runs its argument in one:
-% `this.write(...)` (the Shard's write path, src/shard/base.ts), and the
+% `this.write(...)` (the Shard's write path, src/shard/base.ts) and
+% `this.rehearse(...)` (its dry runs, rolled back), and the
 % `transaction` parameter of `restoreFromBackup` (src/backup/backup.ts)
 % and the `commit` parameter of `exportBatch` (src/backup/export.ts),
 % which the Shard binds to `transactionSync`. `write` also refuses a
@@ -41,7 +42,7 @@ inherited_async(scheduleAlarm). inherited_async(serialisePromotion).
 inherited_async(serialiseStepMoves). inherited_async(withShippingLock).
 
 % Methods of `this` that run their argument in one transaction.
-tx_method(write).
+tx_method(write). tx_method(rehearse).
 % Parameters that do, bound to `transactionSync` by their caller.
 tx_param("src/backup/backup.ts#restoreFromBackup~transaction").
 tx_param("src/backup/export.ts#exportBatch~commit").

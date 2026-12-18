@@ -109,6 +109,9 @@ const TRACKED_AFTER_MIGRATION_11: readonly {
 }[] = [
   // Shard migration 22.
   { name: "lost_legs", primaryKey: ["account_id", "transfer_id"] },
+  // Shard migration 31.
+  { name: "leases", primaryKey: ["name"] },
+  { name: "queue_items", primaryKey: ["queue", "id"] },
 ];
 
 /** The names of the tracked tables. */
@@ -462,6 +465,8 @@ export interface DeltaPage {
 const GENERATION_COLUMNS: ReadonlyMap<string, string> = new Map([
   ["holds", "attempt"],
   ["kv_commits", "seq"],
+  // A lease released (or expired) and acquired again: a new token.
+  ["leases", "token"],
 ]);
 
 function trackedSpec(table: string): TableSpec {

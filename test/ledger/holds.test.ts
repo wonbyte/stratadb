@@ -55,6 +55,7 @@ function debit(transferId: string, amount: number): TransferLeg {
     counterparty: "remote",
     amount: -amount,
     attempt: 1,
+    by: "agent",
   };
 }
 
@@ -205,6 +206,8 @@ describe("commit and abort", () => {
       counterparty: "remote",
       amount: -70,
       balanceAfter: 30,
+      // The client recorded with the hold at prepare, carried to the entry.
+      by: "agent",
     });
     const audit = await shard.auditLedger();
     expect(audit.pendingHolds).toBe(0);

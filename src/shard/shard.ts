@@ -31,6 +31,7 @@
  *  - backup-rpcs.ts, ShardBackup: backups, restores, restored copies;
  *  - promotion-rpcs.ts, ShardPromotion: promotions, large values' heirs,
  *    the orphan sweep's questions;
+ *  - coordination-rpcs.ts, ShardCoordination: leases and work queues;
  *  - here, Shard: the alarm and the background work it runs.
  * Workers RPC serves every public method of the prototype chain, so
  * callers see one class, as before the split. Members a later class
@@ -69,7 +70,7 @@ import { recordExport } from "../core/observability";
 import { withRetry } from "../core/retry";
 import { directoryStub, holdIfStranded, shardStub } from "../cluster/residency";
 import { slotsByShard } from "../cluster/shard-map";
-import { ShardPromotion } from "./promotion-rpcs";
+import { ShardCoordination } from "./coordination-rpcs";
 
 /** Log segments one alarm run uploads before yielding to a fresh run. */
 const SHIP_SEGMENTS_PER_ALARM = 8;
@@ -116,7 +117,7 @@ const IN_DOUBT_BATCH_SIZE = 50;
  * A SQLite-backed shard: the class the SHARD binding serves, the last of
  * the chain in the module comment. See there for its concurrency rules.
  */
-export class Shard extends ShardPromotion {
+export class Shard extends ShardCoordination {
   /** The next wait of the trash (blobRetryAt), doubling up to the maximum. */
   private blobRetryDelay = BLOB_RETRY_MIN_MS;
   /** The same for the export stream (see exportRetryAt). */

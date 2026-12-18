@@ -132,6 +132,10 @@ export type StrataErrorCode =
   | "restore_target_not_empty"
   | "client_exists"
   | "promotion_refused"
+  | "lease_held"
+  | "lease_lost"
+  | "claim_lost"
+  | "queue_full"
   | "overloaded"
   | "unavailable"
   | "misconfigured"
@@ -203,6 +207,12 @@ export class StrataError extends Error {
      * every error of its code. Null when the server sent none.
      */
     readonly hint: string | null = null,
+    /**
+     * The error body's fields other than the standard ones: what a few
+     * errors add, such as `changed` (the keys a `kv.undo` found changed)
+     * on a "transaction_conflict" from an undo. Empty when there are none.
+     */
+    readonly details: Readonly<Record<string, unknown>> = {},
   ) {
     super(`${status} ${code}: ${reason}`);
   }
@@ -270,20 +280,44 @@ export interface PutOptions extends CallOptions {
   readonly ttlSeconds?: number;
   /** Defaults to a fresh UUID per call, reused by this call's retries. */
   readonly idempotencyKey?: string;
+  /** Write only while this lease is held with this token (`leases`). */
+  readonly fence?: Fence;
+  /**
+   * Check the write and answer what it would do, writing nothing: every
+   * check the write makes (scope, conditions, the idempotency key's
+   * earlier use) at this moment. Not a reservation: the real write may
+   * still be refused.
+   */
+  readonly dryRun?: boolean;
 }
 
 export interface PutResult {
   readonly key: string;
+  /** The new version; for a dry run, the version the write would get. */
   readonly version: number;
   /** True when the key did not exist before. */
   readonly created: boolean;
   /** True when this was a replay of an earlier write with the same key. */
   readonly replayed: boolean;
+  /** True for a dry run: nothing was written. */
+  readonly dryRun: boolean;
 }
 
 export interface DeleteOptions extends CallOptions {
   readonly ifVersion?: number;
   readonly idempotencyKey?: string;
+  /** Delete only while this lease is held with this token (`leases`). */
+  readonly fence?: Fence;
+  /** Check the delete, deleting nothing (see `PutOptions.dryRun`). */
+  readonly dryRun?: boolean;
+}
+
+/** What a dry run of a delete found. */
+export interface DeleteDryRun {
+  readonly dryRun: true;
+  readonly key: string;
+  /** "absent": the key does not exist (the delete would still succeed). */
+  readonly outcome: "deleted" | "absent" | "would_replay";
 }
 
 /** One key in a listing, a batch read or a transaction read. */
@@ -336,9 +370,20 @@ export interface KvChange {
   readonly large?: true;
   readonly size?: number;
   readonly expiresAt?: number;
+  /**
+   * The client whose token made the change ("default" for `API_TOKEN`,
+   * "admin" for an operator's restore); null for changes made before
+   * stratadb recorded it.
+   */
+  readonly by?: string | null;
 }
 
 export interface ChangesOptions extends CallOptions {
+  /**
+   * Only the changes this client made. The cursor still moves past the
+   * others, so a page may hold none and have `more`.
+   */
+  readonly by?: string;
   /**
    * Where to go on from: a `cursor` an earlier page or batch gave.
    * Without one the feed starts now: no changes, and the cursor of now.
@@ -366,6 +411,8 @@ export interface ChangesPage {
 }
 
 export interface WatchOptions extends CallOptions {
+  /** Only the changes this client made (see `ChangesOptions.by`). */
+  readonly by?: string;
   /** Where to go on from (a batch's `cursor`); default: from now. */
   readonly cursor?: string;
   /** Changes per page, 1 to 1,000. Default 100. */
@@ -420,7 +467,75 @@ export interface CommitResult {
   readonly snapshots: Readonly<Record<string, number>>;
   /** Each written key's new version. */
   readonly versions: Readonly<Record<string, number>>;
+  /** For a dry run: an earlier commit with the key would be replayed. */
   readonly replayed: boolean;
+  /**
+   * True for a dry run: nothing was written, and `versions` and
+   * `snapshot`/`snapshots` are empty or null (a dry run across slots
+   * takes no versions).
+   */
+  readonly dryRun: boolean;
+}
+
+/** Options of `transactions.commit`. */
+export interface CommitOptions extends CallOptions {
+  readonly idempotencyKey?: string;
+  /** Check the commit, writing nothing (see `PutOptions.dryRun`). */
+  readonly dryRun?: boolean;
+  /** Commit only while this lease is held (keys of its one slot). */
+  readonly fence?: Fence;
+}
+
+/** What `kv.undo` puts back. */
+export type UndoRequest = {
+  /**
+   * The point to go back to: a change-feed cursor (`changes`) for each
+   * slot of the keys undone (one for a prefix). Kept five minutes.
+   */
+  readonly cursors: readonly string[];
+} & (
+  | {
+      /** Every key under it changed since the cursor... */
+      readonly prefix: string;
+      /** ...only by this client, when given. */
+      readonly by?: string;
+    }
+  | {
+      /** These keys (at most 16). */
+      readonly keys: readonly string[];
+    }
+);
+
+export interface UndoOptions extends CallOptions {
+  /** Defaults to a fresh UUID per call, reused by this call's retries. */
+  readonly idempotencyKey?: string;
+  /** Answer the plan, writing nothing (see `PutOptions.dryRun`). */
+  readonly dryRun?: boolean;
+}
+
+/** One key of an undo. */
+export interface UndoKey {
+  readonly key: string;
+  /**
+   * "restored": its value at the point is back; "deleted": it did not
+   * exist then; "unchanged": it is as it was then, left alone.
+   */
+  readonly action: "restored" | "deleted" | "unchanged";
+  /** Its version at the point (null: absent then). */
+  readonly restoredVersion: number | null;
+  /** Its version before the undo (null: absent). */
+  readonly fromVersion: number | null;
+  /** Its version after the undo; null for a deleted key or a dry run. */
+  readonly version?: number | null;
+}
+
+export interface UndoResult {
+  /** "would_replay" only for a dry run. */
+  readonly outcome: "undone" | "nothing_to_undo" | "would_replay";
+  readonly keys: readonly UndoKey[];
+  readonly snapshots: Readonly<Record<string, number>>;
+  readonly replayed: boolean;
+  readonly dryRun: boolean;
 }
 
 export type AccountKind = "user" | "system";
@@ -431,6 +546,16 @@ export interface Account {
   /** In minor units, such as cents. */
   readonly balance: number;
   readonly version: number;
+  /** The client that opened it; null when opened before this was kept. */
+  readonly createdBy?: string | null;
+}
+
+/** What a dry run of `openAccount` found. */
+export interface AccountDryRun {
+  readonly dryRun: true;
+  readonly outcome: "created" | "existed";
+  /** The account as it is, or as it would be opened. */
+  readonly account: Account;
 }
 
 export interface Entry {
@@ -440,6 +565,8 @@ export interface Entry {
   /** Negative for a debit. */
   readonly amount: number;
   readonly balanceAfter: number;
+  /** The client that made the transfer; null before this was kept. */
+  readonly by?: string | null;
 }
 
 export interface EntryPage {
@@ -467,8 +594,70 @@ export interface Transfer {
   readonly fromAccount: string;
   readonly toAccount: string;
   readonly amount: number;
+  /** For a dry run: the transfer id's earlier transfer would be replayed. */
+  readonly replayed: boolean;
+  /**
+   * True for a dry run: nothing moved. A dry run checks each account's
+   * side at this moment; it reserves no funds.
+   */
+  readonly dryRun: boolean;
+}
+
+/** Apply a write only while `lease` is held with `token` (`lease_lost`). */
+export interface Fence {
+  readonly lease: string;
+  readonly token: number;
+}
+
+/** A lease's state (`leases.get`). */
+export interface LeaseState {
+  readonly name: string;
+  readonly held: boolean;
+  readonly holder: string | null;
+  readonly token: number | null;
+  readonly expiresAt: number | null;
+}
+
+/** A held lease, as acquire and renew answer it. */
+export interface LeaseGrant {
+  readonly name: string;
+  readonly holder: string;
+  /** The fencing token: pass it to renew, release and fenced writes. */
+  readonly token: number;
+  readonly expiresAt: number;
   readonly replayed: boolean;
 }
+
+/** An item a claim took (`queues.claim`). */
+export interface ClaimedItem<T = unknown> {
+  readonly id: number;
+  readonly value: T;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly claimToken: number;
+  readonly claimExpiresAt: number;
+  readonly enqueuedAt: number;
+}
+
+/** An item that used up its attempts (`queues.dead`). */
+export type DeadItem<T = unknown> = Omit<
+  ClaimedItem<T>,
+  "claimToken" | "claimExpiresAt"
+>;
+
+/** A queue's counts (`queues.stats`). */
+export interface QueueStats {
+  readonly queue: string;
+  readonly ready: number;
+  readonly delayed: number;
+  readonly claimed: number;
+  readonly dead: number;
+  readonly total: number;
+  readonly oldestReadyEnqueuedAt: number | null;
+}
+
+/** A lease or queue write's options; a key is made when none is given. */
+export type KeyedOptions = { readonly idempotencyKey?: string } & CallOptions;
 
 /** What the calling token may do (`whoami`). */
 export interface Whoami {
@@ -549,6 +738,8 @@ export class Strata {
   readonly kv: KvApi;
   readonly transactions: TransactionsApi;
   readonly ledger: LedgerApi;
+  readonly leases: LeasesApi;
+  readonly queues: QueuesApi;
   readonly #options: StrataOptions;
   readonly #origin: string;
 
@@ -588,6 +779,8 @@ export class Strata {
     this.kv = new KvApi(this);
     this.transactions = new TransactionsApi(this);
     this.ledger = new LedgerApi(this);
+    this.leases = new LeasesApi(this);
+    this.queues = new QueuesApi(this);
   }
 
   /** Whether stratadb answers its health check. Never throws. */
@@ -919,6 +1112,8 @@ export class KvApi {
           options.ttlSeconds === undefined
             ? undefined
             : String(options.ttlSeconds),
+        "x-stratadb-fence": fenceHeader(options.fence),
+        ...dryRunHeader(options.dryRun),
       },
       // A Uint8Array is a valid body; recent DOM typings narrow it to
       // ArrayBuffer-backed arrays, which this API need not demand.
@@ -929,12 +1124,16 @@ export class KvApi {
       key: string;
       outcome: string;
       version: number;
+      dryRun?: boolean;
     }>(response);
     return {
       key: body.key,
       version: body.version,
       created: body.outcome === "created",
-      replayed: response.headers.get("idempotent-replayed") === "true",
+      replayed:
+        body.outcome === "would_replay" ||
+        response.headers.get("idempotent-replayed") === "true",
+      dryRun: body.dryRun === true,
     };
   }
 
@@ -947,9 +1146,20 @@ export class KvApi {
     return this.put(key, JSON.stringify(value), options);
   }
 
-  /** Deletes a key. Succeeds whether or not it existed. */
-  async delete(key: string, options: DeleteOptions = {}): Promise<void> {
-    await this.client.send({
+  /**
+   * Deletes a key. Succeeds whether or not it existed. With `dryRun`,
+   * deletes nothing and answers what the delete would do.
+   */
+  delete(
+    key: string,
+    options: DeleteOptions & { readonly dryRun: true },
+  ): Promise<DeleteDryRun>;
+  delete(key: string, options?: DeleteOptions): Promise<void>;
+  async delete(
+    key: string,
+    options: DeleteOptions = {},
+  ): Promise<void | DeleteDryRun> {
+    const response = await this.client.send({
       method: "DELETE",
       path: keyPath(key),
       headers: {
@@ -958,9 +1168,69 @@ export class KvApi {
           options.ifVersion === undefined
             ? undefined
             : `"${options.ifVersion}"`,
+        "x-stratadb-fence": fenceHeader(options.fence),
+        ...dryRunHeader(options.dryRun),
       },
       signal: options.signal,
     });
+    if (options.dryRun === true) {
+      return json<DeleteDryRun>(response);
+    }
+  }
+
+  /**
+   * Puts keys back as they were at a point of the change feed (a cursor
+   * of `changes`), as one commit: keys created since are deleted, deleted
+   * ones come back. Nothing written since the undo read the keys is ever
+   * overwritten: then nothing is undone, and the StrataError
+   * "transaction_conflict" lists the keys in `details.changed`.
+   * @throws StrataError "invalid_request" with `details.changedKeys` when
+   *   a prefix has more than 16 changed keys (undo them by `keys`, a page
+   *   at a time), or `details.unrestorableKeys` when a large value's
+   *   object is gone; "cursor_expired" past the five minutes of history.
+   */
+  async undo(
+    request: UndoRequest,
+    options: UndoOptions = {},
+  ): Promise<UndoResult> {
+    const body: Record<string, unknown> = { cursors: request.cursors };
+    if ("prefix" in request) {
+      wellFormed(request.prefix, "prefix");
+      body["prefix"] = request.prefix;
+      if (request.by !== undefined) {
+        body["by"] = request.by;
+      }
+    } else {
+      for (const key of request.keys) {
+        wellFormed(key, "key");
+      }
+      body["keys"] = request.keys;
+    }
+    const response = await this.client.send({
+      method: "POST",
+      path: "/kv-undo",
+      headers: {
+        "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
+        ...dryRunHeader(options.dryRun),
+      },
+      json: body,
+      signal: options.signal,
+    });
+    const answer = json<{
+      outcome: UndoResult["outcome"];
+      keys: UndoKey[];
+      snapshots?: Record<string, number>;
+      dryRun?: boolean;
+    }>(response);
+    return {
+      outcome: answer.outcome,
+      keys: answer.keys,
+      snapshots: answer.snapshots ?? {},
+      replayed:
+        answer.outcome === "would_replay" ||
+        response.headers.get("idempotent-replayed") === "true",
+      dryRun: answer.dryRun === true,
+    };
   }
 
   /**
@@ -1028,6 +1298,7 @@ export class KvApi {
       options.limit,
       options.waitSeconds,
       options.signal,
+      options.by,
     );
   }
 
@@ -1037,6 +1308,7 @@ export class KvApi {
     limit: number | undefined,
     waitSeconds: number | undefined,
     signal: AbortSignal | undefined,
+    by: string | undefined,
   ): Promise<ChangesPage> {
     // A query string carries UTF-8, where a lone surrogate would become
     // U+FFFD and follow another prefix.
@@ -1044,7 +1316,7 @@ export class KvApi {
     const response = await this.client.send({
       method: "GET",
       path: "/kv-changes",
-      query: { prefix, cursor, limit, wait: waitSeconds },
+      query: { prefix, cursor, limit, wait: waitSeconds, by },
       signal,
       holdSeconds: waitSeconds,
     });
@@ -1090,6 +1362,7 @@ export class KvApi {
           options.limit,
           waited,
           options.signal,
+          options.by,
         );
       } catch (error) {
         // Sent again: one that got no answer, or a 429 or 503, once
@@ -1273,7 +1546,7 @@ export class TransactionsApi {
    */
   async commit(
     commit: { reads?: readonly TxnRead[]; writes: readonly TxnWrite[] },
-    options: { readonly idempotencyKey?: string } & CallOptions = {},
+    options: CommitOptions = {},
   ): Promise<CommitResult> {
     for (const read of commit.reads ?? []) {
       wellFormed(read.key, "key");
@@ -1289,6 +1562,8 @@ export class TransactionsApi {
       path: "/transactions/commit",
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
+        "x-stratadb-fence": fenceHeader(options.fence),
+        ...dryRunHeader(options.dryRun),
       },
       json: { reads: commit.reads ?? [], writes: commit.writes },
       signal: options.signal,
@@ -1297,12 +1572,17 @@ export class TransactionsApi {
       snapshot?: number;
       snapshots?: Record<string, number>;
       versions?: Record<string, number>;
+      outcome?: string;
+      dryRun?: boolean;
     }>(response);
     return {
       snapshot: body.snapshot ?? null,
       snapshots: body.snapshots ?? {},
       versions: body.versions ?? {},
-      replayed: response.headers.get("idempotent-replayed") === "true",
+      replayed:
+        body.outcome === "would_replay" ||
+        response.headers.get("idempotent-replayed") === "true",
+      dryRun: body.dryRun === true,
     };
   }
 
@@ -1359,19 +1639,35 @@ export class TransactionsApi {
 export class LedgerApi {
   constructor(private readonly client: Strata) {}
 
-  /** Opens an account, or returns it if it exists. */
+  /**
+   * Opens an account, or returns it if it exists. With `dryRun`, opens
+   * nothing and answers whether it would be created.
+   */
+  openAccount(
+    accountId: string,
+    kind: AccountKind | undefined,
+    options: CallOptions & { readonly dryRun: true },
+  ): Promise<AccountDryRun>;
+  openAccount(
+    accountId: string,
+    kind?: AccountKind,
+    options?: CallOptions & { readonly dryRun?: boolean },
+  ): Promise<Account>;
   async openAccount(
     accountId: string,
     kind: AccountKind = "user",
-    options: CallOptions = {},
-  ): Promise<Account> {
+    options: CallOptions & { readonly dryRun?: boolean } = {},
+  ): Promise<Account | AccountDryRun> {
     const response = await this.client.send({
       method: "PUT",
       path: `/ledger/accounts/${segment(accountId, "accountId")}`,
+      headers: dryRunHeader(options.dryRun),
       json: { kind },
       signal: options.signal,
     });
-    return json<Account>(response);
+    return options.dryRun === true
+      ? json<AccountDryRun>(response)
+      : json<Account>(response);
   }
 
   /** An account and its balance. Null when it does not exist. */
@@ -1408,12 +1704,21 @@ export class LedgerApi {
   /** Moves money, exactly once per transfer id. */
   async transfer(
     request: TransferRequest,
-    options: CallOptions = {},
+    options: CallOptions & {
+      /**
+       * Check the transfer (scope, accounts, funds, the id's earlier use)
+       * on each account's shard, moving nothing. Not a reservation.
+       */
+      readonly dryRun?: boolean;
+    } = {},
   ): Promise<Transfer> {
     const response = await this.client.send({
       method: "POST",
       path: "/ledger/transfers",
-      headers: { "idempotency-key": request.id ?? defaultTransferId(request) },
+      headers: {
+        "idempotency-key": request.id ?? defaultTransferId(request),
+        ...dryRunHeader(options.dryRun),
+      },
       json: {
         fromAccount: request.from,
         toAccount: request.to,
@@ -1421,12 +1726,280 @@ export class LedgerApi {
       },
       signal: options.signal,
     });
-    const body = json<Omit<Transfer, "replayed">>(response);
+    if (options.dryRun === true) {
+      const rehearsed = json<{
+        outcome: string;
+        transfer: Omit<Transfer, "replayed" | "dryRun">;
+      }>(response);
+      return {
+        ...rehearsed.transfer,
+        replayed: rehearsed.outcome === "would_replay",
+        dryRun: true,
+      };
+    }
+    const body = json<Omit<Transfer, "replayed" | "dryRun">>(response);
     return {
       ...body,
       replayed: response.headers.get("idempotent-replayed") === "true",
+      dryRun: false,
     };
   }
+}
+
+/**
+ * Leases: locks that expire, each grant with a fencing token that only
+ * grows, for `fence` on `kv.put`, `kv.delete` and `transactions.commit`.
+ */
+export class LeasesApi {
+  constructor(private readonly client: Strata) {}
+
+  /** The lease's state: who holds it, with which token, until when. */
+  async get(name: string, options: CallOptions = {}): Promise<LeaseState> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/leases/${segment(name, "lease")}`,
+      signal: options.signal,
+    });
+    return json<LeaseState>(response);
+  }
+
+  /** Takes the lease for `ttlMs`, with a new token (or `lease_held`). */
+  async acquire(
+    name: string,
+    holder: string,
+    ttlMs: number,
+    options: KeyedOptions = {},
+  ): Promise<LeaseGrant> {
+    return grantOf(
+      await this.#post(name, "acquire", { holder, ttlMs }, options),
+    );
+  }
+
+  /** Extends a held lease, keeping its token; `lease_lost` once it is not. */
+  async renew(
+    name: string,
+    token: number,
+    ttlMs: number,
+    options: KeyedOptions = {},
+  ): Promise<LeaseGrant> {
+    return grantOf(await this.#post(name, "renew", { token, ttlMs }, options));
+  }
+
+  /** Gives the lease up; `lease_lost` when the token no longer holds it. */
+  async release(
+    name: string,
+    token: number,
+    options: KeyedOptions = {},
+  ): Promise<void> {
+    await this.#post(name, "release", { token }, options);
+  }
+
+  #post(
+    name: string,
+    action: string,
+    body: Record<string, unknown>,
+    options: KeyedOptions,
+  ): Promise<Answer> {
+    return this.client.send({
+      method: "POST",
+      path: `/leases/${segment(name, "lease")}/${segment(action, "action")}`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: body,
+      signal: options.signal,
+    });
+  }
+}
+
+/** A claimed item, as ack, release and extend name it. */
+export type ClaimRef = Pick<ClaimedItem, "id" | "claimToken">;
+
+/** Work queues: each item handed to one claimer at a time, in order. */
+export class QueuesApi {
+  constructor(private readonly client: Strata) {}
+
+  /** Adds an item (any JSON value); once per `idempotencyKey` (24 h). */
+  async enqueue(
+    queue: string,
+    value: unknown,
+    options: {
+      /** Hidden for this long first, in milliseconds. */
+      readonly delayMs?: number;
+      /** Claims without an ack before it is dead (default 5). */
+      readonly maxAttempts?: number;
+    } & KeyedOptions = {},
+  ): Promise<{ readonly id: number; readonly replayed: boolean }> {
+    const response = await this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/items`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: {
+        value,
+        delayMs: options.delayMs,
+        maxAttempts: options.maxAttempts,
+      },
+      signal: options.signal,
+    });
+    return {
+      id: json<{ id: number }>(response).id,
+      replayed: response.headers.get("idempotent-replayed") === "true",
+    };
+  }
+
+  /** Claims up to `max` ready items (default 1), oldest first, hidden
+   * for `visibilityTimeoutMs` (default 30 s). Empty when none is ready. */
+  async claim<T = unknown>(
+    queue: string,
+    options: {
+      readonly max?: number;
+      readonly visibilityTimeoutMs?: number;
+    } & KeyedOptions = {},
+  ): Promise<readonly ClaimedItem<T>[]> {
+    const response = await this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/claim`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: {
+        max: options.max,
+        visibilityTimeoutMs: options.visibilityTimeoutMs,
+      },
+      signal: options.signal,
+    });
+    return json<{ items: ClaimedItem<T>[] }>(response).items;
+  }
+
+  /** Deletes a claimed item; `claim_lost` once its claim lapsed. */
+  async ack(
+    queue: string,
+    item: ClaimRef,
+    options: KeyedOptions = {},
+  ): Promise<void> {
+    await this.#item(queue, item, "ack", {}, options);
+  }
+
+  /** Hands a claimed item back (dead after its last attempt). */
+  async release(
+    queue: string,
+    item: ClaimRef,
+    options: { readonly delayMs?: number } & KeyedOptions = {},
+  ): Promise<{ readonly dead: boolean; readonly visibleAt: number | null }> {
+    const delayMs = options.delayMs;
+    const response = await this.#item(
+      queue,
+      item,
+      "release",
+      { delayMs },
+      options,
+    );
+    return json<{ dead: boolean; visibleAt: number | null }>(response);
+  }
+
+  /** Keeps a claimed item hidden for `visibilityTimeoutMs` from now. */
+  async extend(
+    queue: string,
+    item: ClaimRef,
+    visibilityTimeoutMs: number,
+    options: KeyedOptions = {},
+  ): Promise<{ readonly claimExpiresAt: number }> {
+    const extra = { visibilityTimeoutMs };
+    const response = await this.#item(queue, item, "extend", extra, options);
+    return json<{ claimExpiresAt: number }>(response);
+  }
+
+  /** The queue's counts. */
+  async stats(queue: string, options: CallOptions = {}): Promise<QueueStats> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/queues/${segment(queue, "queue")}`,
+      signal: options.signal,
+    });
+    return json<QueueStats>(response);
+  }
+
+  /** One page of dead items, by id; pass `next` as `after` for the next. */
+  async dead<T = unknown>(
+    queue: string,
+    options: {
+      readonly after?: number;
+      readonly limit?: number;
+    } & CallOptions = {},
+  ): Promise<{
+    readonly items: readonly DeadItem<T>[];
+    readonly next: number | null;
+  }> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/queues/${segment(queue, "queue")}/dead`,
+      query: { after: options.after, limit: options.limit },
+      signal: options.signal,
+    });
+    return json<{ items: DeadItem<T>[]; next: number | null }>(response);
+  }
+
+  /** Makes a dead item ready again, its attempts reset. */
+  async requeue(
+    queue: string,
+    id: number,
+    options: CallOptions = {},
+  ): Promise<void> {
+    await this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/dead/${segment(String(id), "id")}/requeue`,
+      signal: options.signal,
+    });
+  }
+
+  /** Deletes a dead item. */
+  async deleteDead(
+    queue: string,
+    id: number,
+    options: CallOptions = {},
+  ): Promise<void> {
+    await this.client.send({
+      method: "DELETE",
+      path: `/queues/${segment(queue, "queue")}/dead/${segment(String(id), "id")}`,
+      signal: options.signal,
+    });
+  }
+
+  #item(
+    queue: string,
+    item: ClaimRef,
+    action: string,
+    body: Record<string, unknown>,
+    options: KeyedOptions,
+  ): Promise<Answer> {
+    return this.client.send({
+      method: "POST",
+      path: `/queues/${segment(queue, "queue")}/items/${segment(String(item.id), "id")}/${segment(action, "action")}`,
+      headers: { "idempotency-key": keyOf(options) },
+      json: { ...body, claimToken: item.claimToken },
+      signal: options.signal,
+    });
+  }
+}
+
+function grantOf(response: Answer): LeaseGrant {
+  return {
+    ...json<Omit<LeaseGrant, "replayed">>(response),
+    replayed: response.headers.get("idempotent-replayed") === "true",
+  };
+}
+
+function keyOf(options: KeyedOptions): string {
+  return options.idempotencyKey ?? crypto.randomUUID();
+}
+
+/**
+ * The `x-stratadb-fence` header of a fence, or undefined without one. The
+ * server refuses a token that is not a positive integer.
+ */
+function fenceHeader(fence: Fence | undefined): string | undefined {
+  return fence && `${segment(fence.lease, "lease")}=${fence.token}`;
+}
+
+/** The header that asks for a dry run, when one is asked for. */
+function dryRunHeader(dryRun: boolean | undefined): Record<string, string> {
+  return dryRun === true ? { "x-stratadb-dry-run": "true" } : {};
 }
 
 /** Longest transfer id the server accepts. */
@@ -1597,6 +2170,7 @@ function errorOf(response: Answer): StrataError {
   let requestId = response.headers.get("x-request-id");
   let retryable: boolean | null = null;
   let hint: string | null = null;
+  let details: Record<string, unknown> = {};
   try {
     const body = json<{
       error?: string;
@@ -1605,6 +2179,15 @@ function errorOf(response: Answer): StrataError {
       retryable?: unknown;
       hint?: unknown;
     }>(response);
+    const {
+      error: _error,
+      reason: _reason,
+      requestId: _requestId,
+      retryable: _retryable,
+      hint: _hint,
+      ...rest
+    } = body;
+    details = rest;
     code = body.error ?? code;
     reason = body.reason ?? reason;
     requestId = body.requestId ?? requestId;
@@ -1625,6 +2208,7 @@ function errorOf(response: Answer): StrataError {
     false,
     retryable,
     hint,
+    details,
   );
 }
 
@@ -1642,6 +2226,7 @@ function afterUnknown(error: StrataError): StrataError {
     true,
     error.retryable,
     error.hint,
+    error.details,
   );
 }
 

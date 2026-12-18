@@ -43,9 +43,12 @@ import {
   type KvChange,
   type KvItem,
 } from "../kv/kv";
+import { isDryRun } from "../worker/dry-run";
+import { validateClientName } from "../worker/clients";
 import {
   blobObjectKey,
   blobSize,
+  describeBlob,
   discardBlob,
   MAX_LARGE_VALUE_BYTES,
   readBlob,
@@ -62,6 +65,8 @@ import {
 import { jurisdictionOf } from "../core/jurisdiction";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { fenceOf } from "./leases";
+import { slotOf } from "../slots/partition";
 import {
   MAX_CHANGES_WAIT_MS,
   type PutOutcome,
@@ -367,6 +372,7 @@ async function writeIdempotencyKey(ctx: RequestContext): Promise<string> {
  */
 async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
+  const fence = fenceOf(ctx, slotOf(key));
   const idempotencyKey = await writeIdempotencyKey(ctx);
   const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
   const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
@@ -377,6 +383,26 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   const large = bytes.byteLength > MAX_VALUE_BYTES;
   const text = large ? null : tryDecodeUtf8(bytes);
   const binary = large ? !isUtf8(bytes) : text === null;
+  if (isDryRun(ctx.request)) {
+    // Nothing is uploaded: the shard is sent the digest the request is
+    // fingerprinted by, and a reference that names no object.
+    const described = large || binary ? await describeBlob(bytes) : null;
+    const result = await callOwner(ctx.env, [key], (shard) =>
+      shard.dryRunPut(key, text ?? "", condition, idempotencyKey, {
+        ttlMs,
+        by: ctx.client,
+        ...(fence === null ? {} : { fence }),
+        ...(described === null
+          ? {}
+          : { blob: { ref: described.blob, digest: described.digest } }),
+      }),
+    );
+    return dryRunAnswer({
+      key,
+      outcome: result.replayed ? "would_replay" : result.outcome,
+      version: result.version,
+    });
+  }
   const uploaded =
     large || binary
       ? await uploadBlob(
@@ -401,6 +427,8 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
           idempotencyKey,
           {
             ttlMs,
+            by: ctx.client,
+            ...(fence === null ? {} : { fence }),
             ...(uploaded === null
               ? {}
               : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
@@ -437,6 +465,14 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
       ...(replayed ? { [REPLAYED_HEADER]: "true" } : {}),
     },
   );
+}
+
+/**
+ * The answer to a dry run: 200 with `dryRun: true` and what the write
+ * would have done. No ETag, no snapshot header: nothing was written.
+ */
+export function dryRunAnswer(body: Record<string, unknown>): Response {
+  return jsonResponse(200, { dryRun: true, ...body });
 }
 
 /**
@@ -530,7 +566,7 @@ const DEFAULT_CHANGES_LIMIT = 100;
  * 36 ("1.2f.k3"). Opaque to clients; the version lets a later format
  * (several slots, say) be told apart.
  */
-const CHANGE_CURSOR_PATTERN = /^1\.[0-9a-z]{1,2}\.[0-9a-z]{1,11}$/;
+export const CHANGE_CURSOR_PATTERN = /^1\.[0-9a-z]{1,2}\.[0-9a-z]{1,11}$/;
 
 /** Encodes a change-feed cursor (see CHANGE_CURSOR_PATTERN). */
 export function encodeChangeCursor(slot: number, seq: number): string {
@@ -556,7 +592,7 @@ export function decodeChangeCursor(cursor: string, slot: number): number {
 }
 
 /** A change as the API returns it. */
-function changeJson(change: KvChange): Record<string, unknown> {
+export function changeJson(change: KvChange): Record<string, unknown> {
   const blob = change.blob ?? null;
   return {
     key: change.key,
@@ -567,6 +603,9 @@ function changeJson(change: KvChange): Record<string, unknown> {
         ? { value: change.value }
         : { large: true, size: blobSize(blob) }),
     ...(change.expiresAt === undefined ? {} : { expiresAt: change.expiresAt }),
+    // Who wrote it (attribution): null for a change from before it was
+    // recorded, or from a shard that does not record it yet.
+    by: change.by ?? null,
   };
 }
 
@@ -614,6 +653,8 @@ async function listChanges(ctx: RequestContext): Promise<Response> {
     );
   }
   const from = cursor === null ? null : decodeChangeCursor(cursor, slot);
+  const rawBy = params.get("by");
+  const by = rawBy === null ? null : validateClientName(rawBy);
   // Date.now() is used for the wait's length only, never for ordering.
   const deadline = Date.now() + waitSeconds * MILLISECONDS_PER_SECOND;
   const page = await callSharedOwner(ctx.env, [prefix], (shard) =>
@@ -622,6 +663,7 @@ async function listChanges(ctx: RequestContext): Promise<Response> {
       from,
       limit,
       waitMs: Math.max(0, deadline - Date.now()),
+      by,
     }),
   );
   if (page === NOT_COLOCATED) {
@@ -630,7 +672,11 @@ async function listChanges(ctx: RequestContext): Promise<Response> {
   return jsonResponse(200, {
     slot,
     cursor: encodeChangeCursor(slot, page.cursor),
-    changes: page.changes.map(changeJson),
+    // Filtered here as well: a shard of code from before the filter
+    // ignores it, and sends every change (with no `by`).
+    changes: page.changes
+      .filter((change) => by === null || change.by === by)
+      .map(changeJson),
     more: page.more,
   });
 }
@@ -652,9 +698,24 @@ async function deleteValue(
   key: string,
 ): Promise<Response> {
   const condition = writeConditionOf(ctx.request);
+  const fence = fenceOf(ctx, slotOf(key));
   const idempotencyKey = await writeIdempotencyKey(ctx);
+  const extras = { by: ctx.client, ...(fence === null ? {} : { fence }) };
+  if (isDryRun(ctx.request)) {
+    const rehearsed = await callOwner(ctx.env, [key], (shard) =>
+      shard.dryRunDelete(key, condition, idempotencyKey, extras),
+    );
+    return dryRunAnswer({
+      key,
+      outcome: rehearsed.replayed
+        ? "would_replay"
+        : rehearsed.existed
+          ? "deleted"
+          : "absent",
+    });
+  }
   const result = await callOwner(ctx.env, [key], (shard) =>
-    shard.deleteValue(key, condition, idempotencyKey),
+    shard.deleteValue(key, condition, idempotencyKey, extras),
   );
   const existed: boolean = result.existed;
   const replayed: boolean = result.replayed;

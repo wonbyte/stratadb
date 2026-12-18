@@ -25,6 +25,11 @@
 -- its new shard, by servers from before 2026-12-17) carries its own, so
 -- leave it out of the dedupe key and take its min(); for a key-value
 -- version, `written_at` is the version's own time.
+--
+-- `written_by` (a version, an entry) and `created_by` (an account) name the
+-- client whose token made the change; null for rows written before
+-- stratadb recorded it (2026-12-17). A sink created before then needs the
+-- column added to its schema first.
 
 INSERT INTO stratadb_kv_sink
 SELECT
@@ -38,7 +43,8 @@ SELECT
   value,
   to_timestamp_millis(written_at) AS written_at,
   to_timestamp_millis(expires_at) AS expires_at,
-  blob
+  blob,
+  written_by
 FROM stratadb_export
 WHERE tbl = 'kv_versions';
 
@@ -50,7 +56,8 @@ SELECT
   account_id,
   kind,
   balance,
-  version
+  version,
+  created_by
 FROM stratadb_export
 WHERE tbl = 'accounts';
 
@@ -64,7 +71,8 @@ SELECT
   transfer_id,
   counterparty,
   amount,
-  balance_after
+  balance_after,
+  written_by
 FROM stratadb_export
 WHERE tbl = 'entries';
 

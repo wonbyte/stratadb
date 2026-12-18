@@ -5,6 +5,7 @@
 
 import { SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS } from "../backup/backup";
 import {
+  ATTRIBUTED_COLUMNS_AT_MIGRATION_30,
   CHANGELOG_MIGRATION_STATEMENTS,
   CHANGELOG_TXN_MIGRATION_STATEMENTS,
   RESTORE_REPLACED_AT_MIGRATION_STATEMENTS,
@@ -30,6 +31,11 @@ import {
   LOST_LEGS_MIGRATION_STATEMENTS,
 } from "../ledger/holds";
 import { LEDGER_MIGRATION_STATEMENTS } from "../ledger/ledger";
+import { LEASES_COLUMNS, LEASES_MIGRATION_STATEMENTS } from "../kv/leases";
+import {
+  QUEUE_ITEMS_COLUMNS,
+  QUEUE_ITEMS_MIGRATION_STATEMENTS,
+} from "../kv/queues";
 import {
   BLOB_ID_MIGRATION_STATEMENTS,
   KV_CHANGES_INDEX_MIGRATION_STATEMENTS,
@@ -260,5 +266,34 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     version: 29,
     name: "promotion markers waiting for the export",
     statements: EXPORT_MARKERS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 30,
+    name: "the client that wrote each version, entry, hold, part and account",
+    // Attribution (THREAT-MODEL.md, I28). Expand only: every column is
+    // nullable, rows from before it read as written by no one known, and
+    // code from before it never names the column, so a rollback runs.
+    statements: [
+      "ALTER TABLE kv_versions ADD COLUMN written_by TEXT",
+      "ALTER TABLE accounts ADD COLUMN created_by TEXT",
+      "ALTER TABLE entries ADD COLUMN written_by TEXT",
+      "ALTER TABLE holds ADD COLUMN written_by TEXT",
+      "ALTER TABLE kv_parts ADD COLUMN written_by TEXT",
+      ...Object.entries(ATTRIBUTED_COLUMNS_AT_MIGRATION_30).flatMap(
+        ([table, columns]) => retriggerStatements(table, columns),
+      ),
+    ],
+  },
+  {
+    version: 31,
+    name: "leases and work queues",
+    statements: [
+      ...LEASES_MIGRATION_STATEMENTS,
+      ...triggerStatements("leases", LEASES_COLUMNS),
+      ...trackingStatements("leases"),
+      ...QUEUE_ITEMS_MIGRATION_STATEMENTS,
+      ...triggerStatements("queue_items", QUEUE_ITEMS_COLUMNS),
+      ...trackingStatements("queue_items"),
+    ],
   },
 ];
