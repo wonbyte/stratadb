@@ -1898,12 +1898,14 @@ migration runs; a promotion and a cluster restore are refused (409
 `promotion_refused`) once any placement holds keys. Removing a placement
 whose keys have moved is not supported yet.
 
-What clients see, only once a placement exists (from when it is made,
-not when its keys move, so that the answer does not change while they
-move; a Worker that still holds the map from before it was made, for up
-to the map's five-minute cache, lets a request across its parts through
-until the first key moves, which is safe: until then one shard holds
-both): a slot is then in two parts, its keys under the placement's
+What clients see, only once a placement exists, as the Worker's map
+knows it: from when it is made, not when its keys move, so that the
+answer does not change while they move. Making or removing a placement
+publishes the map at once, but a Worker holds its copy for up to five
+minutes: until it refreshes, it lets a request across the parts through
+(safe: until the first key moves, one shard holds both), and after a
+removal it asks the Directory before refusing one, so it never refuses
+keys a removed placement no longer splits. A slot is then in two parts, its keys under the placement's
 prefix and the rest (`{t}:a` and `tenant/{t}:a`, or two untagged keys
 that hash to one slot), each with its own holder and its own commit
 sequence.

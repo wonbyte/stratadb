@@ -94,8 +94,21 @@ export function requireWholeSlotParts(
   map: ShardMap,
   keys: readonly string[],
 ): void {
+  if (splitsSlotParts(map, keys)) {
+    throw new DomainError(
+      "keys_not_colocated",
+      "keys of one slot on both sides of a tenant placement's prefix are held by different shards: they cannot be read at one snapshot or written together",
+    );
+  }
+}
+
+/** Whether a placement's prefix splits one slot's `keys`, by `map`. */
+export function splitsSlotParts(
+  map: ShardMap,
+  keys: readonly string[],
+): boolean {
   if (map.placements === undefined || keys.length < 2) {
-    return;
+    return false;
   }
   const parts = new Map<number, string>();
   for (const key of keys) {
@@ -105,12 +118,10 @@ export function requireWholeSlotParts(
     if (seen === undefined) {
       parts.set(slot, part);
     } else if (seen !== part) {
-      throw new DomainError(
-        "keys_not_colocated",
-        "keys of one slot on both sides of a tenant placement's prefix are held by different shards: they cannot be read at one snapshot or written together",
-      );
+      return true;
     }
   }
+  return false;
 }
 
 /** A versioned assignment of every slot to a shard. */

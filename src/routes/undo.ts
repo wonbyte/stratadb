@@ -47,7 +47,7 @@ import {
   callOwner,
   callSharedOwner,
   NOT_COLOCATED,
-  routingMap,
+  requireWholeParts,
 } from "../cluster/router";
 import {
   compareKeys,
@@ -66,7 +66,6 @@ import {
   uploadBlob,
 } from "../kv/large-values";
 import { slotOf } from "../slots/partition";
-import { requireWholeSlotParts } from "../cluster/shard-map";
 import { validateClientName } from "../worker/clients";
 import { isDryRun } from "../worker/dry-run";
 import {
@@ -496,7 +495,7 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
   // One cursor per slot is one point of one history: keys of a slot on
   // both sides of a tenant placement's prefix have two (and one commit
   // could not undo them together).
-  requireWholeSlotParts(await routingMap(ctx.env), keys);
+  await requireWholeParts(ctx.env, keys);
   const bySlot = new Map<number, string[]>();
   for (const key of keys) {
     const slot = slotOf(key);

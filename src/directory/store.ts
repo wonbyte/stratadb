@@ -436,6 +436,14 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
    */
   private lastPublishAt = 0;
 
+  /**
+   * The KV write of the map under way, if any: one at a time, so that an
+   * older map's write never lands after a newer one's (KV keeps the last
+   * write, and published_version would then claim the newer). In memory
+   * only.
+   */
+  private publishing: Promise<void> | null = null;
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -574,17 +582,37 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
    * @returns whether a write happened.
    */
   protected async publishIfBehind(): Promise<boolean> {
+    // One write at a time: wait for the one under way, then look again,
+    // since the map may have changed while it was written.
+    while (this.publishing !== null) {
+      // semguard: -typescript/no-await-in-loop -- publishes are serialised: each waits for the write before it
+      await this.publishing.catch(() => undefined);
+    }
     const map = this.readMap();
     if (this.readMapRow().published_version >= map.version) {
       return false;
     }
     this.lastPublishAt = Date.now();
-    await this.env.SHARD_MAP.put(SHARD_MAP_KV_KEY, JSON.stringify(map));
-    // MAX guards against an older publish finishing after a newer one.
-    this.sql.exec(
-      "UPDATE shard_map SET published_version = MAX(published_version, ?)",
-      map.version,
-    );
+    const write = this.env.SHARD_MAP.put(
+      SHARD_MAP_KV_KEY,
+      JSON.stringify(map),
+    ).then(() => {
+      // MAX: published_version never goes back.
+      this.sql.exec(
+        "UPDATE shard_map SET published_version = MAX(published_version, ?)",
+        map.version,
+      );
+    });
+    this.publishing = write;
+    try {
+      await write;
+    } finally {
+      if (this.publishing === write) {
+        this.publishing = null;
+      }
+    }
+    // A change made while this one was written is published too.
+    await this.publishIfBehind();
     return true;
   }
 

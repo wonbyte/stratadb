@@ -229,10 +229,16 @@ prefix and the rest, each with its own holder and commit sequence. The
 Worker, not the shard, refuses keys of both parts used together (a
 transaction, a read at one snapshot, a fenced write and its lease, a
 change set, an undo: 422 `keys_not_colocated`), by the placement's
-prefix, from the moment the placement is made, so the answer does not
-depend on how far its migration has gone; it checks again with every
-map it routes with, so a map that learns of the placement mid-request
-refuses rather than retrying for ever. Batch reads read each part on
+prefix, from when its map has the placement (the map is published when
+a placement is made or removed, and an isolate keeps its copy up to five
+minutes), so the answer does not depend on how far its migration has
+gone; it checks again with every map it routes with, so a map that
+learns of the placement mid-request refuses rather than retrying for
+ever. It refuses only on a map just read from the Directory (on the way
+to a refusal it reads one, at most once in five seconds an isolate), so
+a placement's removal never leaves an isolate refusing legal requests.
+The Directory writes the map to KV one write at a time, so an older
+map never lands after a newer one. Batch reads read each part on
 its own, and answers name a part's snapshot `"<slot>@<placement>"`, so
 that two sequences are never merged into one number
 (`src/cluster/shard-map.ts` `slotPartOf`, `requireWholeSlotParts`).

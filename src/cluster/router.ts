@@ -31,6 +31,7 @@ import {
   requireWholeSlotParts,
   SHARD_MAP_KV_KEY,
   slotPartOf,
+  splitsSlotParts,
   type ShardMap,
 } from "./shard-map";
 
@@ -137,6 +138,68 @@ async function readHintSafely(source: MapSource): Promise<ShardMap | null> {
 function cacheIsFresh(): boolean {
   // Date.now() is used for cache expiry only, never for ordering.
   return cached !== null && Date.now() - cached.loadedAt < MAP_CACHE_TTL_MS;
+}
+
+/**
+ * The map version last read from the Directory, and when: a refusal of
+ * keys a placement splits (requireWholeParts) is made on a map so
+ * confirmed, not on a cached one that may predate the placement's
+ * removal. The clock only throttles those reads.
+ */
+let confirmed: { version: number; at: number } | null = null;
+
+/**
+ * How long a map read from the Directory counts as confirmed for a
+ * refusal: a client sending refused requests in a loop costs one
+ * Directory read per isolate this often at most.
+ */
+const CONFIRMED_FOR_MS = 5_000;
+
+/** Remembers a map read from the Directory, as confirmed now. */
+function rememberAuthoritative(map: ShardMap): ShardMap {
+  confirmed = { version: map.version, at: Date.now() };
+  return remember(map);
+}
+
+/**
+ * Refuses (`keys_not_colocated`) keys a placement's prefix splits within
+ * one slot, by `map`. Nothing more on the way through; only on the way to
+ * a refusal, if `map` is not one just read from the Directory, the
+ * Directory's map decides (the placement may have been removed since the
+ * isolate cached `map`), and that map is returned for routing.
+ */
+async function requireWholePartsOf(
+  map: ShardMap,
+  keys: readonly string[],
+  readAuthoritative: () => Promise<ShardMap>,
+): Promise<ShardMap> {
+  if (!splitsSlotParts(map, keys)) {
+    return map;
+  }
+  const recent =
+    confirmed !== null &&
+    confirmed.version === map.version &&
+    Date.now() - confirmed.at < CONFIRMED_FOR_MS;
+  const decisive = recent
+    ? map
+    : rememberAuthoritative(await readAuthoritative());
+  requireWholeSlotParts(decisive, keys);
+  return decisive;
+}
+
+/**
+ * The commit-side check of keys a placement splits (shard-map.ts
+ * requireWholeSlotParts), on the routing map, confirmed with the
+ * Directory before it refuses.
+ * @throws DomainError `keys_not_colocated`.
+ */
+export async function requireWholeParts(
+  env: Cloudflare.Env,
+  keys: readonly string[],
+): Promise<void> {
+  const source = mapSourceFor(env);
+  const read = (): Promise<ShardMap> => sharedAuthoritativeRead(source);
+  await requireWholePartsOf(await hintedMap(source, read), keys, read);
 }
 
 /** Returns the best map available without asking the Directory if possible. */
@@ -333,7 +396,8 @@ export async function callSharedOwner<T>(
   let lockWaits = 0;
   for (let attempt = 1; attempt <= MAX_ROUTING_ATTEMPTS; attempt++) {
     if (options.together !== undefined) {
-      requireWholeSlotParts(map, options.together);
+      // semguard: -typescript/no-await-in-loop -- reads the Directory only on the way to a refusal, once per attempt at most
+      map = await requireWholePartsOf(map, options.together, readAuthoritative);
     }
     const shardName = sharedOwner(map, keys);
     if (shardName === null) {
@@ -374,7 +438,7 @@ export async function callSharedOwner<T>(
     }
     if (attempt < MAX_ROUTING_ATTEMPTS) {
       // semguard: -typescript/no-await-in-loop -- the map is read again only after the previous attempt found it stale
-      map = remember(await readAuthoritative());
+      map = rememberAuthoritative(await readAuthoritative());
       freshReads += 1;
     }
   }

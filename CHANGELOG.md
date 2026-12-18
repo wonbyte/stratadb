@@ -23,7 +23,9 @@ changes.
   (THREAT-MODEL.md N14, I61). With no placement, routing, every
   request's statements and every answer are as before; the map grows by
   about a hundred bytes a placement, and making or removing one
-  publishes the map at once. What clients see once a placement exists:
+  publishes the map at once. What clients see once a placement exists
+  (and their Worker's copy of the map, kept up to five minutes, has it;
+  a removal is confirmed with the Directory before any refusal):
   keys of one slot on both sides of its prefix (one hash tag, or
   two untagged keys of one slot) cannot be used together in a
   transaction, a read at one snapshot, a fenced write and its lease, a

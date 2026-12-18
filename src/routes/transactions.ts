@@ -46,8 +46,8 @@ import {
 } from "../kv/kv";
 import type { KvTxnOutcome, KvTxnPart } from "../coordinator/kv-commits";
 import { slotOf } from "../slots/partition";
-import { callOwner, routingMap } from "../cluster/router";
-import { requireWholeSlotParts, slotPartOf } from "../cluster/shard-map";
+import { callOwner, requireWholeParts, routingMap } from "../cluster/router";
+import { slotPartOf } from "../cluster/shard-map";
 import { withRetry } from "../core/retry";
 import {
   MAX_KEY_BYTES,
@@ -295,7 +295,7 @@ export async function runCommit(
   // One commit sequence per part of a slot: keys a tenant placement's
   // prefix splits within one slot cannot commit together (checked again
   // by each map a call routes with, and by the coordinator's).
-  requireWholeSlotParts(await routingMap(ctx.env), keys);
+  await requireWholeParts(ctx.env, keys);
   if (new Set(keys.map(slotOf)).size > 1) {
     if (fence !== undefined) {
       // fenceOf refuses this first; a fence is checked on one shard only.

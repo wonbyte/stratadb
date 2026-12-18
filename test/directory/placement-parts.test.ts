@@ -305,6 +305,113 @@ describe("one slot's keys on both sides of a placement's prefix", () => {
   }, 120_000);
 });
 
+describe("a placement removed while an isolate holds the map that had it", () => {
+  const tag = tagInSlotZero("u");
+  const placed = `${PREFIX}{${tag}}:a`;
+  const unplaced = `{${tag}}:b`;
+
+  it("lets keys of both sides be used together again at once", async () => {
+    const made = await createPlacement();
+    // The isolate caches the map with the placement.
+    clearMapCache();
+    await put(unplaced, "0");
+    const removed = await call(`/admin/placements/${made.id}`, {
+      method: "DELETE",
+    });
+    expect(removed.status).toBe(200);
+    await removed.body?.cancel();
+    // Its cached map still splits the keys; the Directory's does not.
+    const commit = await callJson(
+      "POST",
+      "/transactions/commit",
+      {
+        reads: [],
+        writes: [
+          { key: placed, value: "1" },
+          { key: unplaced, value: "2" },
+        ],
+      },
+      { "idempotency-key": "after-removal" },
+    );
+    expect(commit.status, await commit.clone().text()).toBe(200);
+    await commit.body?.cancel();
+    const together = await callJson("POST", "/transactions/read", {
+      keys: [placed, unplaced],
+    });
+    expect(together.status, await together.clone().text()).toBe(200);
+    await together.body?.cancel();
+  });
+
+  it("still refuses them while the placement exists", async () => {
+    await createPlacement();
+    clearMapCache();
+    await put(unplaced, "0");
+    await expectRefused(
+      await callJson("POST", "/transactions/read", {
+        keys: [placed, unplaced],
+      }),
+      422,
+      "keys_not_colocated",
+    );
+  });
+});
+
+describe("publishing the map", () => {
+  it("never leaves KV with an older map than the one recorded as published", async () => {
+    await runInDurableObject(directory(), async (instance: Directory) => {
+      const realEnv: unknown = Reflect.get(instance, "env");
+      if (typeof realEnv !== "object" || realEnv === null) {
+        throw new Error("the Directory has no env");
+      }
+      const kv = env.SHARD_MAP;
+      let release = (): void => undefined;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reached = (): void => undefined;
+      const firstPut = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      let holding = true;
+      // The write of the map with the first placement only (not yet the
+      // second) is slow; the others are not.
+      const slowFirst = {
+        get: kv.get.bind(kv),
+        put: async (key: string, value: string) => {
+          if (holding && value.includes('"acme/"')) {
+            holding = false;
+            reached();
+            await held;
+          }
+          return kv.put(key, value);
+        },
+      };
+      Reflect.set(instance, "env", { ...realEnv, SHARD_MAP: slowFirst });
+      try {
+        const first = instance.createPlacement("acme/", 1);
+        await firstPut;
+        const second = instance.createPlacement("beta/", 1);
+        // Let the second go as far as it can before the first's write ends.
+        for (let turn = 0; turn < 50; turn++) {
+          await Promise.resolve();
+        }
+        release();
+        expect((await first).ok).toBe(true);
+        expect((await second).ok).toBe(true);
+      } finally {
+        Reflect.set(instance, "env", realEnv);
+      }
+    });
+    const published = await env.SHARD_MAP.get<ShardMap>(
+      SHARD_MAP_KV_KEY,
+      "json",
+    );
+    const current = await directory().getMap();
+    expect(published?.version).toBe(current.version);
+    expect(published).toEqual(current);
+  });
+});
+
 describe("a placement move aborted with its target unreachable", () => {
   it("clears the backoffs of the target's moves once it gives up on it", async () => {
     const made = await createPlacement();

@@ -31,8 +31,7 @@
 import { sha256Hex } from "../core/digest";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import { withRetry } from "../core/retry";
-import { callEachSlotPart, routingMap } from "../cluster/router";
-import { requireWholeSlotParts } from "../cluster/shard-map";
+import { callEachSlotPart, requireWholeParts } from "../cluster/router";
 import {
   coordinatorFor,
   coordinatorOfChangeset,
@@ -178,7 +177,7 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
   requireKeys(ctx, keys);
   // Applied as one commit: keys a tenant placement's prefix splits within
   // one slot cannot be (refused now, not at the approval).
-  requireWholeSlotParts(await routingMap(ctx.env), keys);
+  await requireWholeParts(ctx.env, keys);
   const warnings = await requireValidValues(ctx, valuesOf(writes));
   const items = await currentItems(ctx, keys);
   const staged: StagedWrite[] = proposal.writes.map(({ write, ttlMs }) => ({
