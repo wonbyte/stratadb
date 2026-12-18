@@ -152,7 +152,10 @@ Around the code:
   (operator tools that talk to a deployment). `load.mjs` and
   `readme-tour.mjs` refuse a non-local host unless `LOAD_CONFIRM` /
   `TOUR_CONFIRM` repeats its name; `smoke.mjs` and `restore-drill.mjs`
-  have no such guard.
+  have no such guard. `agent-conformance.mjs` and `playground.mjs`
+  (the agent contract's checks and a narrated multi-agent demo; their
+  steps in `agents-local.mjs`, which `test/e2e/agents-local.test.ts`
+  runs) refuse any host but `localhost` and `127.0.0.1`.
 - `docs/`: API reference (`api.md`), the agent guide (`agents.md`),
   architecture, deploying, runbook, and `openapi.json` (the data routes
   as OpenAPI 3.1, by hand; `test/repo/openapi.test.ts` checks it against

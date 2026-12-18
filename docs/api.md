@@ -255,7 +255,9 @@ learning from 403s:
 - `client`: the client's name, or `"default"` for `API_TOKEN`.
 - `auth`: `"api-token"` (`API_TOKEN` or `API_TOKEN_NEXT`),
   `"client-token"` (`sdb_...`), `"delegated-token"` (a token a client
-  minted, `sdbt_...`) or `"oidc"` (a Workers OIDC token, below).
+  minted, `sdbt_...`), `"oidc"` (a Workers OIDC token, below) or
+  `"oauth"` (an [OAuth](#oauth-for-mcp) access token, through the MCP
+  tool `whoami` or the resource `stratadb://whoami`).
 - `scope`: as in [Per-client tokens and scopes](#per-client-tokens-and-scopes),
   every field filled in: `null` means every key or every account.
   `API_TOKEN` has every key and account, ledger `"system"`, and may write.
@@ -1963,14 +1965,17 @@ Things to know:
 ## Observability and limits
 
 - **Logs.** One JSON object per line. The Worker's `request` line has the
-  route name, status, duration, cache status, `requestId` and `traceId`;
+  route name, status, duration, cache status, the client, the kind of
+  credential, the error code, `requestId` and `traceId`;
   the same `requestId` is on the log lines of every Durable Object the
   request changed data in, and a transfer's id is on the coordinator's and
   both shards' lines. Paths are not logged (they contain keys).
 - **Tracing.** An incoming W3C `traceparent` is continued; every response
   carries `traceparent` and `x-request-id`.
 - **Metrics.** One Analytics Engine data point per request (by route, never
-  by key) and per cross-shard transfer. Queries are in the runbook.
+  by key, with the client's name, the kind of credential and the error
+  code, so each agent can be charted on its own) and per cross-shard
+  transfer. Queries are in the [runbook](runbook.md#metrics).
 - **Rate limiting.** 600 requests per minute per client (the one its
   token belongs to), and 600 failed authentications per minute per client
   address, so guessing tokens is throttled; 429 with `Retry-After` beyond

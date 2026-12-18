@@ -16,6 +16,7 @@ import {
   REQUEST_ID_HEADER,
   callerOf,
   clientRequestIdOf,
+  errorCodeOf,
   requestIdFor,
   toErrorResponse,
   type RequestContext,
@@ -173,6 +174,14 @@ async function route(ctx: RequestContext): Promise<Response> {
     }
     throw error;
   }
+  // Before the rate limit, so that its 429 is counted against the client
+  // in the request's metric and log line, as every later refusal is.
+  ctx.client = caller.client;
+  ctx.auth = caller.auth;
+  ctx.scope = caller.scope;
+  ctx.policy = caller.policy;
+  ctx.delegation = caller.delegation;
+  ctx.grantId = caller.grantId;
   if (edge) {
     // Per client, not per address: callers can share an address.
     await enforceRateLimit(
@@ -183,12 +192,6 @@ async function route(ctx: RequestContext): Promise<Response> {
       caller.client,
     );
   }
-  ctx.client = caller.client;
-  ctx.auth = caller.auth;
-  ctx.scope = caller.scope;
-  ctx.policy = caller.policy;
-  ctx.delegation = caller.delegation;
-  ctx.grantId = caller.grantId;
   if (
     path.startsWith(ADMIN_PREFIX) &&
     ctx.request.method !== "GET" &&
@@ -298,6 +301,8 @@ export default {
       caller: callerOf(request),
       client: ctx.client,
       colo: typeof request.cf?.colo === "string" ? request.cf.colo : "",
+      credential: ctx.auth ?? "",
+      errorCode: errorCodeOf(response),
     };
     recordRequest(env, metric);
     const tokenId: string = ctx.delegation?.id ?? "";
@@ -311,7 +316,7 @@ export default {
       tokenId,
       traceId: trace.traceId,
       spanId: trace.spanId,
-      // semguard: -log-fields-flat -- the request's metric: route name, method, status, duration, cache, caller, colo and client name
+      // semguard: -log-fields-flat -- the request's metric: route name, method, status, duration, cache, caller, colo, client name, credential kind and error code
       ...metric,
     });
     return response;

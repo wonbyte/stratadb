@@ -59,6 +59,43 @@ true, size }`. Never silent: a backlog past 200,000 records or 256 MiB
   semguard `feed-bindings-confined`. The runbook's latency queries and
   `scripts/latency-check.mjs` leave out the `export`, `search` and `push`
   data points, which are not requests.
+- Per-agent metrics: each request's Analytics Engine data point adds
+  `blob9`, the kind of credential (`api-token`, `client-token`,
+  `delegated-token`, `oidc`, `oauth`, `admin-token`), and `blob10`, the
+  error code of an error answer (`""` otherwise), after the existing
+  fields, whose positions are unchanged (a rollback writes the old eight;
+  older points read the new ones as `""`). With `blob8`, the client,
+  requests, error rates, budget and suspended refusals chart per agent;
+  the runbook's [Per agent](docs/runbook.md#per-agent) has the queries.
+  The `request` log line adds `credential` and `errorCode`. A request
+  refused by the per-client rate limit now names its client (in the
+  metric and the log line) instead of `""`. No key, path, token or id is
+  a field (THREAT-MODEL.md G1, which now lists what metrics carry).
+- `scripts/agent-conformance.mjs`: checks the agent contract against a
+  local Worker (`npm run dev`; it refuses any other host) and prints PASS
+  or FAIL per step: whoami, a dry run, an idempotent retry, a schema
+  violation's shape, `retryable` and `hint`, MCP `tools/list`, a change
+  set, a lease and its fence, a text search (on a prefix it indexes and
+  removes again; text search needs no binding), the activity log. Its steps
+  (`scripts/agents-local.mjs`) run in the test suite too.
+- `scripts/playground.mjs`: a narrated multi-agent demo against a local
+  Worker: a planner mints tokens for two workers, which claim from a
+  queue, take leases and write with fences; one is fenced out, one is
+  refused outside its scope, one stages a change set the operator
+  approves; the operator suspends, reads the activity, undoes and
+  resumes. Same guard, same test.
+- Docs for agents: a "Built for AI agents" section near the top of the
+  README (and so of the docs site's home page), with a diagram and a
+  linked list of the features; docs/agents.md reorganised as one
+  walkthrough that opens with a five-minute local quickstart, with one
+  search step and the change push for consumers; llms.txt names the
+  agent features, search and the change push; client/README.md has
+  agent examples, search among them.
+- Docs fixes: the README no longer lists full-text search as "not a
+  fit"; `GET /whoami`'s `auth` can be `"oauth"` (through MCP); the
+  runbook's request metrics queries and `scripts/latency-check.mjs` no
+  longer count the export's data points as requests (with the feeds
+  below: they leave out `transfer`, `export`, `search` and `push`).
 
 - A kill switch for agents: `POST /admin/clients/<name>/suspend` (with an
   optional `reason`, shown only to operators and never logged) and
@@ -1591,70 +1628,76 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
-### Unreleased
+### 0.5.0
 
-- `search(query, { prefix?, mode?, limit? })` (`POST /search`):
-  `SearchAnswer` with `results` (`SearchHit`: `key`, `version`, `score`,
-  `snippet?`) and the index's lag. New error code `search_unavailable`.
+Everything an agent needs from the client, matching the server's agent
+features. Nothing is removed; one change of behaviour, marked.
 
-- `activity({ cursor?, limit? })` reads the caller's own activity log
-  (`GET /me/activity`), newest first; `ActivityEntry` has `count` and
-  `lastAt` for folded repeats. New error code `client_suspended`;
-  `whoami` adds `suspended` (`{ since, until, scope }`).
-- `changesets.propose(writes, { ttlSeconds?, idempotencyKey?, dryRun? })`
-  and `changesets.status(id)`: stage writes for an operator's review and
-  follow them (`Changeset`, `ChangesetDiffEntry`); `schemas(prefix?)`
-  lists the key schemas that apply (`KeySchema`, with `summary`). New
-  error codes `changeset_required` and `schema_violation` (its
-  `details.violations`). `put` and `transactions.commit` results carry
-  `schemaWarnings` (empty unless a candidate schema reported some).
-
-- `ledger.transfer` answers a transfer held for approval with
-  `status: "pending_approval"`, its `approvalId` and `expiresAt` (a
-  committed one has `status: "committed"`); `ledger.transferStatus(id)`
-  follows it. `mintToken`, `listTokens` and `revokeToken` manage tokens
-  for sub-agents. New error codes `budget_exceeded` and
-  `approval_refused`; `whoami` adds `policy`, `budget`, `delegatedFrom`
-  and `expiresAt`, and `auth` may be `"delegated-token"`.
-
-- `dryRun: true` on `kv.put`, `kv.delete`, `transactions.commit`,
-  `ledger.openAccount`, `ledger.transfer` and `kv.undo` checks the write
-  and writes nothing; results carry `dryRun` (`kv.delete` and
-  `ledger.openAccount` answer a `DeleteDryRun` / `AccountDryRun`).
-- `kv.undo({ cursors, prefix, by } | { cursors, keys })` (`POST /kv-undo`).
-- `KvChange.by`, `Entry.by`, `Account.createdBy`, and a `by` filter on
-  `kv.changes` and `kv.watchPrefix`.
-- `StrataError.details`: an error body's fields beside the standard ones.
-- `strata.leases` (`acquire`, `renew`, `release`, `get`) and
-  `strata.queues` (`enqueue`, `claim`, `ack`, `release`, `extend`,
-  `stats`, `dead`, `requeue`, `deleteDead`), and a `fence` option on
-  `kv.put`, `kv.delete` and `transactions.commit`. `StrataErrorCode` has
-  `lease_held`, `lease_lost`, `claim_lost` and `queue_full`.
-- `StrataError` has `retryable` and `hint`, the server's guidance for its
-  code, or `null` from a server that sends none. A 429 or 503 marked
+- **Who am I and what did I do.** `whoami()` answers what the token may
+  do (`GET /whoami`): client name, kind of credential (`auth`, including
+  `"delegated-token"` and `"oauth"`), scope (with `readOnly`), `policy`,
+  `budget`, `delegatedFrom`, `expiresAt`, `suspended`
+  (`{ since, until, scope }`), limits, and whether the deployment is
+  read-only (`Whoami`). `activity({ cursor?, limit? })` reads the
+  caller's own activity log (`GET /me/activity`), newest first
+  (`ActivityPage`, `ActivityEntry` with `count` and `lastAt` for folded
+  repeats).
+- **Actionable errors.** `StrataError` has `retryable` and `hint`, the
+  server's guidance for its code (`null` from a server that sends none),
+  and `details`, an error body's other fields (a schema violation's
+  `violations`, an undo's `changed`). Changed: a 429 or 503 marked
   `retryable: false` (such as `misconfigured`) is no longer retried; the
-  client retries nothing it did not before.
-- `strata.whoami()` answers what the token may do (`GET /whoami`): client
-  name, kind of credential, scope (with `readOnly`), limits, and whether
-  the deployment is read-only.
-
-- `kv.watchPrefix` with a wait of 0 (`waitSeconds: 0`, or a `timeoutMs`
-  under 3,000) asked a quiet prefix again at once, without end, until it
-  was rate limited. An empty page that did not wait is now followed by a
-  pause (the retry backoff, at least a second).
-- `kv.changes` with a `waitSeconds` at or above `timeoutMs` timed out on
-  every attempt instead of answering an empty page. A long poll's attempt
-  now has `timeoutMs` plus its wait as its time limit.
-- `misconfigured` (503: the deployment's settings are invalid; nothing
-  was done) is a `StrataErrorCode`, and `outcomeUnknown` is false after
-  it.
-- `kv.changes(prefix, { cursor, limit, waitSeconds })` reads one page of
-  the change feed, and `kv.watchPrefix(prefix, { cursor, signal })`
-  follows it as an async iterator of `{ changes, cursor }` batches,
-  long-polling within the attempt time limit and retrying network errors,
-  429s and 503s with the same cursor. `cursor_expired` is a new
-  `StrataErrorCode`; `LIMITS` gains `changeItems` and
+  client retries nothing it did not before. New `StrataErrorCode`s:
+  `cursor_expired`, `misconfigured` (after which `outcomeUnknown` is
+  false), `lease_held`, `lease_lost`, `claim_lost`, `queue_full`,
+  `budget_exceeded`, `approval_refused`, `client_suspended`,
+  `changeset_required`, `schema_violation` and `search_unavailable`.
+- **Dry runs.** `dryRun: true` on `kv.put`, `kv.delete`,
+  `transactions.commit`, `ledger.openAccount`, `ledger.transfer`,
+  `kv.undo` and `changesets.propose` checks the write and writes nothing;
+  results carry `dryRun` (`DeleteDryRun`, `AccountDryRun`,
+  `ChangesetDryRun`).
+- **The change feed, attribution and undo.** `kv.changes(prefix,
+{ cursor, limit, waitSeconds })` reads a page of the change feed
+  (`ChangesPage`, `KvChange`), and `kv.watchPrefix(prefix,
+{ cursor, signal })` follows it as an async iterator of
+  `{ changes, cursor }` batches, long-polling and retrying with the same
+  cursor. `KvChange.by`, `Entry.by`, `Account.createdBy`, and a `by`
+  filter on both. `kv.undo({ cursors, prefix, by } | { cursors, keys })`
+  (`POST /kv-undo`; `UndoResult`). `LIMITS` gains `changeItems` and
   `changesWaitSeconds`.
+- **Leases and queues.** `strata.leases` (`acquire`, `renew`, `release`,
+  `get`; `LeaseGrant`, `LeaseState`) and `strata.queues` (`enqueue`,
+  `claim`, `ack`, `release`, `extend`, `stats`, `dead`, `requeue`,
+  `deleteDead`; `ClaimedItem`, `QueueStats`), and a `fence` option
+  (`Fence`) on `kv.put`, `kv.delete` and `transactions.commit`.
+- **Change sets and schemas.** `changesets.propose(writes,
+{ ttlSeconds?, idempotencyKey?, dryRun? })` and
+  `changesets.status(id)` stage writes for an operator's review and
+  follow them (`Changeset`, `ChangesetDiffEntry`); `schemas(prefix?)`
+  lists the key schemas that apply (`KeySchema`, with `summary`). `put`
+  and `transactions.commit` results carry `schemaWarnings` (empty unless
+  a candidate schema reported some).
+- **Approvals and minted tokens.** `ledger.transfer` answers a transfer
+  held for approval with `status: "pending_approval"`, its `approvalId`
+  and `expiresAt` (a committed one has `status: "committed"`);
+  `ledger.transferStatus(id)` follows it (`TransferStatus`). `mintToken`,
+  `listTokens` and `revokeToken` manage tokens for sub-agents
+  (`ChildToken`).
+- **Search.** `search(query, { prefix?, mode?, limit? })`
+  (`POST /search`, opt-in per prefix on the server) answers a
+  `SearchAnswer`: `mode`, `results` (`SearchHit`: `key`, `version`,
+  `score`, and `snippet` for a text match, optional: absent while the
+  index has not read that version yet) and `index`, how far the index
+  trails the data (`null` when the token may read no key)
+  (`SearchOptions`). New error code `search_unavailable`.
+- **Fixes.** `kv.watchPrefix` with a wait of 0 (`waitSeconds: 0`, or a
+  `timeoutMs` under 3,000) asked a quiet prefix again at once, without
+  end, until it was rate limited; an empty page that did not wait is now
+  followed by a pause (the retry backoff, at least a second).
+  `kv.changes` with a `waitSeconds` at or above `timeoutMs` timed out on
+  every attempt instead of answering an empty page; a long poll's
+  attempt now has `timeoutMs` plus its wait as its time limit.
 
 ### 0.4.0
 

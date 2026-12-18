@@ -859,7 +859,12 @@ export interface Whoami {
   readonly client: string;
   /** Which kind of credential the request authenticated with. */
   readonly auth:
-    "api-token" | "client-token" | "delegated-token" | "oidc" | (string & {});
+    | "api-token"
+    | "client-token"
+    | "delegated-token"
+    | "oidc"
+    | "oauth"
+    | (string & {});
   readonly scope: {
     /** Key prefixes it may read and write; null for every key. */
     readonly keys: readonly string[] | null;

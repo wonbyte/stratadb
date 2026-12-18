@@ -164,9 +164,113 @@ more because of them.
 
 `await db.whoami()` answers what the token may do: its client name, the
 kind of credential, its scope (`keys`, `ledger`, `accounts`, and
-`readOnly` for a client that may only read), the server's `limits`, and
-whether the deployment is in read-only maintenance mode. An agent can
-call it first instead of learning its limits from 403s.
+`readOnly` for a client that may only read), its client's `policy` and
+`budget`, the server's `limits`, whether the deployment is in read-only
+maintenance mode, and whether an operator suspended the client. An agent
+can call it first instead of learning its limits from 403s.
+
+### For AI agents
+
+The calls behind stratadb's [agent features](../docs/agents.md), for an
+agent (or the code it writes) that uses the client:
+
+```ts
+// What may I do? Plan from this instead of from 403s.
+const me = await db.whoami(); // { client, auth, scope, policy, budget, limits, suspended, ... }
+
+// Where the prefix's change feed stands now: the point to undo back to.
+const { cursor } = await db.kv.changes("{notes}:");
+
+// Check a write first: the same checks, nothing written.
+const plan = await db.kv.put("{notes}:todo", "buy milk", {
+  idempotencyKey: "note-1",
+  dryRun: true,
+}); // { dryRun: true, created: true, version, ... }
+await db.kv.put("{notes}:todo", "buy milk", { idempotencyKey: "note-1" });
+
+// Take back every change this client made under the prefix since then,
+// in one commit (within five minutes; never over someone else's write).
+await db.kv.undo({ cursors: [cursor], prefix: "{notes}:", by: me.client });
+
+// After a restart: what did I already do? Routes and outcomes, never keys.
+const { entries } = await db.activity({ limit: 20 });
+```
+
+Find keys by what their values say, under prefixes an operator indexed
+for search (elsewhere a `StrataError` with code `search_unavailable`):
+
+```ts
+const { results, index } = await db.search("late delivery refund", {
+  prefix: "{tickets}:",
+  limit: 5,
+}); // mode "text" by default; "semantic" or "hybrid" if the deployment has vectors
+for (const hit of results) {
+  // `snippet` (the words in `**`) is absent while the index has not read
+  // this version yet; the index trails writes by about a second
+  // (`index?.lagRecords`). Read the value itself before acting on it.
+  console.log(hit.key, hit.score, hit.snippet ?? "");
+  const ticket = await db.kv.get(hit.key);
+}
+```
+
+Leases with fencing tokens, and work queues, for agents that share work:
+
+```ts
+const job = "{job:42}";
+const lease = await db.leases.acquire(job, "worker-1", 30_000); // or lease_held
+// Lands only while this token still holds the lease (else lease_lost).
+await db.kv.put(`${job}:output`, "done", {
+  fence: { lease: job, token: lease.token },
+});
+await db.leases.release(job, lease.token);
+
+await db.queues.enqueue(
+  "{jobs}:inbox",
+  { job: 42 },
+  { idempotencyKey: "job-42" },
+);
+const [item] = await db.queues.claim("{jobs}:inbox", {
+  visibilityTimeoutMs: 60_000,
+});
+if (item !== undefined) {
+  // ... do the work, idempotently: a lapsed claim is handed out again ...
+  await db.queues.ack("{jobs}:inbox", item); // or claim_lost
+}
+```
+
+Changes a person decides, and tokens for sub-agents:
+
+```ts
+// Stage writes for an operator's review; nothing is written yet.
+const staged = await db.changesets.propose([
+  { key: "{config}:batch-size", value: "50" },
+]); // { id, status: "pending", diff, expiresAt, ... }
+const now = await db.changesets.status(staged.id); // applied, conflicted, rejected, expired...
+
+// The JSON Schemas that apply under a prefix, with a plain summary.
+const [schema] = await db.schemas("{config}:");
+
+// A narrower, short-lived token for a sub-agent (a client with delegation).
+const child = await db.mintToken({
+  label: "researcher",
+  ttlSeconds: 900,
+  scope: { keys: ["{notes}:research:"] },
+  budget: { writesPerHour: 100 },
+});
+const researcher = new Strata({
+  url: "https://db.example.com",
+  token: child.token,
+});
+await db.revokeToken(child.id); // when it is done
+```
+
+A transfer over the client's approval threshold answers
+`status: "pending_approval"`: follow it with
+`db.ledger.transferStatus(id)` and never send it again under a new id.
+Errors an agent meets here are `StrataError`s with their own codes
+(`lease_held`, `lease_lost`, `claim_lost`, `changeset_required`,
+`schema_violation` with `details.violations`, `budget_exceeded`,
+`client_suspended`, ...), each with `retryable` and `hint`.
 
 ## Recipes
 

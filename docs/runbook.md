@@ -269,6 +269,110 @@ WHERE index1 = 'transfer' AND timestamp > NOW() - INTERVAL '1' DAY
 GROUP BY outcome, failure
 ```
 
+### Per agent
+
+Each request's data point also names who made it: `blob8` the client
+(`default` for `API_TOKEN`, `admin` for the admin token, `""` when the
+request did not authenticate), `blob9` the kind of credential
+(`api-token`, `client-token`, `delegated-token` for a token a client
+minted, `oidc`, `oauth`, `admin-token`) and `blob10` the error code of
+an error answer (`""` for a success). Give each agent its own client and
+these chart it on its own. A client name is a label an operator chose,
+already in the `request` log line; the dataset never holds a key, path,
+token or id (THREAT-MODEL.md, G1). Data points written before these
+fields existed read them as `""`.
+
+One caveat: an MCP request is one data point for `/mcp`, whatever tools
+it called, and a tool's error is answered inside a 200 (`isError`), so
+`blob10` is `""` for it. Errors of MCP tool calls are in the client's
+[activity log](#an-agent-misbehaves) (writes) and the `request` log
+lines, not here.
+
+Requests, errors and latency per agent and credential, last hour:
+
+```sql
+SELECT
+  blob8 AS client,
+  blob9 AS credential,
+  SUM(_sample_interval) AS requests,
+  SUM(IF(blob4 = '4xx', _sample_interval, 0)) AS refused,
+  SUM(IF(blob4 = '5xx', _sample_interval, 0)) AS failed,
+  quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+  quantileExactWeighted(0.99)(double1, _sample_interval) AS p99_ms
+FROM stratadb_requests
+WHERE index1 NOT IN ('transfer', 'export', 'search', 'push') AND blob8 != ''
+  AND timestamp > NOW() - INTERVAL '1' HOUR
+GROUP BY client, credential
+ORDER BY requests DESC
+```
+
+Error rate per agent, and which errors, last day (a high `forbidden` or
+`changeset_required` count is an agent trying what its scope or policy
+does not allow; `lease_lost` and `claim_lost` one that stalls):
+
+```sql
+SELECT
+  blob8 AS client,
+  blob10 AS error,
+  SUM(_sample_interval) AS answers
+FROM stratadb_requests
+WHERE index1 NOT IN ('transfer', 'export', 'search', 'push') AND blob8 != ''
+  AND blob10 != '' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY client, error
+ORDER BY answers DESC
+```
+
+```sql
+SELECT
+  blob8 AS client,
+  SUM(_sample_interval) AS requests,
+  SUM(IF(blob10 != '', _sample_interval, 0)) / SUM(_sample_interval) AS error_rate
+FROM stratadb_requests
+WHERE index1 NOT IN ('transfer', 'export', 'search', 'push') AND blob8 != ''
+  AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY client
+ORDER BY error_rate DESC
+```
+
+Spend and budget refusals per agent, last day: transfers accepted
+(committed, or held for approval: 2xx), and requests refused by a
+budget, an approval decision or the rate limit. The dataset counts
+transfers, not amounts: what a client has moved today, and what its
+budget leaves, is in its `GET /whoami` (`budget`), and each transfer's
+amount in its accounts' entries, which name the client (`by`).
+
+```sql
+SELECT
+  blob8 AS client,
+  SUM(IF(blob1 = '/ledger/transfers' AND blob2 = 'POST' AND blob4 = '2xx',
+    _sample_interval, 0)) AS transfers,
+  SUM(IF(blob10 = 'budget_exceeded', _sample_interval, 0)) AS budget_refusals,
+  SUM(IF(blob10 = 'approval_refused', _sample_interval, 0)) AS approvals_refused,
+  SUM(IF(blob10 = 'rate_limited', _sample_interval, 0)) AS rate_limited
+FROM stratadb_requests
+WHERE index1 NOT IN ('transfer', 'export', 'search', 'push') AND blob8 != ''
+  AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY client
+ORDER BY budget_refusals DESC
+```
+
+Refusals of suspended clients, by credential, last day: an agent that
+keeps knocking after its [suspension](#an-agent-misbehaves) (it should
+stop at the first `client_suspended`), or a minted token or OAuth
+connector you did not know it had:
+
+```sql
+SELECT
+  blob8 AS client,
+  blob9 AS credential,
+  SUM(_sample_interval) AS refused
+FROM stratadb_requests
+WHERE index1 NOT IN ('transfer', 'export', 'search', 'push')
+  AND blob10 = 'client_suspended' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY client, credential
+ORDER BY refused DESC
+```
+
 ## Deploying
 
 Nothing deploys automatically: GitHub Actions only runs the checks. Deploy
@@ -407,7 +511,9 @@ it; stratadb keeps only its SHA-256 hash. A client token never opens
 reference explains scopes); without one it may use every key and the
 ledger, except creating system accounts. Logs and metrics name the client the
 token belongs to (`client` in the `request` line, `blob8` in the dataset;
-`default` is `API_TOKEN`). A revoked token can keep working for up to about
+`default` is `API_TOKEN`), with the kind of credential (`credential`,
+`blob9`) and an error's code (`errorCode`, `blob10`): see
+[Per agent](#per-agent). A revoked token can keep working for up to about
 two minutes while Workers' cached copies expire. To rotate a client's
 token, create a second client (say `myapp-2`), move the application to it,
 then delete the first. Two creations of one name at once usually answer

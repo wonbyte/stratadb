@@ -220,6 +220,14 @@ export interface RequestMetric {
   readonly colo: string;
   /** Who the request authenticated as (see RequestContext.client). */
   readonly client: string;
+  /**
+   * The kind of credential it authenticated with (`CredentialKind`,
+   * worker/clients.ts: "client-token", "delegated-token", "oauth", ...),
+   * or "" when unauthenticated.
+   */
+  readonly credential: string;
+  /** The error code it was answered with (`ErrorCode`), or "". */
+  readonly errorCode: string;
 }
 
 /**
@@ -231,7 +239,23 @@ export interface RequestMetric {
  *   blob6    caller (x-stratadb-caller), or ""  blob7  data centre
  *   blob8    client the token belongs to ("default", a client name,
  *            "admin"), or "" when unauthenticated
+ *   blob9    kind of credential ("api-token", "client-token",
+ *            "delegated-token", "oidc", "oauth", "admin-token"), or ""
+ *            when unauthenticated
+ *   blob10   error code of an error answer ("budget_exceeded",
+ *            "client_suspended", ...), or "" (a success, or an answer
+ *            that names no code: a JSON-RPC error of /mcp, whose tool
+ *            errors are answered 200)
  *   double1  duration in milliseconds
+ *
+ * Fields are only ever added at the end: queries name them by position,
+ * and a data point written before a field existed reads it as "". So a
+ * rollback to code that writes fewer is safe too.
+ *
+ * A client name is an operator-chosen label (worker/clients.ts), already
+ * in the request log; the credential kind and error code are fixed
+ * strings. No key, path, token or id is ever a field (THREAT-MODEL.md,
+ * G1).
  *
  * Never throws: losing a metric must not fail the request it describes.
  */
@@ -251,6 +275,8 @@ export function recordRequest(
         metric.caller,
         metric.colo,
         metric.client,
+        metric.credential,
+        metric.errorCode,
       ],
       doubles: [metric.durationMs],
     });

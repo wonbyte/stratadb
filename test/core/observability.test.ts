@@ -36,8 +36,18 @@ function callWith(
   path: string,
   init: RequestInit = {},
 ): Promise<Response> {
+  return callAs(env.API_TOKEN, path, init, overrides);
+}
+
+/** As callWith, with `token` as the bearer token. */
+function callAs(
+  token: string,
+  path: string,
+  init: RequestInit = {},
+  overrides: Partial<Cloudflare.Env> = {},
+): Promise<Response> {
   const headers = new Headers(init.headers);
-  headers.set("authorization", `Bearer ${env.API_TOKEN}`);
+  headers.set("authorization", `Bearer ${token}`);
   // The handler only uses standard Request features.
   const request = new Request(`https://stratadb.test${path}`, {
     ...init,
@@ -236,7 +246,13 @@ describe("request metrics", () => {
       ["/kv", "GET", "200", "2xx", "miss", ""],
       ["other", "GET", "404", "4xx", "", ""],
     ]);
-    expect(points.every((point) => point.blobs?.length === 8)).toBe(true);
+    // blob8 the client, blob9 the kind of credential, blob10 the error code.
+    expect(points.map((point) => point.blobs?.slice(7))).toEqual([
+      ["default", "api-token", ""],
+      ["default", "api-token", ""],
+      ["default", "api-token", "not_found"],
+    ]);
+    expect(points.every((point) => point.blobs?.length === 10)).toBe(true);
     for (const point of points) {
       expect(point.indexes).toHaveLength(1);
       expect(point.doubles?.[0]).toBeGreaterThanOrEqual(0);
@@ -260,6 +276,79 @@ describe("request metrics", () => {
       "401",
       "4xx",
       "",
+    ]);
+    // No client and no credential: only the error code says why.
+    expect(points[0]?.blobs?.slice(7)).toEqual(["", "", "unauthorized"]);
+  });
+
+  it("names the client, its kind of credential and the error code, never a key or token", async () => {
+    const name = unique("metrics-agent");
+    const created = await callJson("POST", "/admin/clients", {
+      name,
+      scope: { keys: [`{${name}}:`], ledger: "none" },
+      policy: { delegation: true },
+    });
+    expect(created.status).toBe(201);
+    const { token } = await created.json<{ token: string }>();
+    const minted = await callAs(token, "/tokens", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ label: "worker" }),
+    });
+    expect(minted.status).toBe(201);
+    const child = await minted.json<{ token: string }>();
+
+    const { points, METRICS } = recordingMetrics();
+    const mine = `{${name}}:a`;
+    const theirs = unique("{elsewhere}:b");
+    for (const [credential, path] of [
+      [token, `/kv/${encodeURIComponent(mine)}`],
+      [token, `/kv/${encodeURIComponent(theirs)}`],
+      [child.token, `/kv/${encodeURIComponent(mine)}`],
+    ] as const) {
+      const response = await callAs(
+        credential,
+        path,
+        {
+          method: "PUT",
+          body: "v",
+          headers: { "idempotency-key": unique("m") },
+        },
+        { METRICS },
+      );
+      await response.body?.cancel();
+    }
+    expect(
+      points.map((point) => [
+        point.blobs?.[2],
+        ...(point.blobs?.slice(7) ?? []),
+      ]),
+    ).toEqual([
+      ["201", name, "client-token", ""],
+      ["403", name, "client-token", "forbidden"],
+      ["200", name, "delegated-token", ""],
+    ]);
+    for (const point of points) {
+      const text = JSON.stringify(point);
+      expect(text).not.toContain(mine);
+      expect(text).not.toContain(theirs);
+      expect(text).not.toContain(token);
+      expect(text).not.toContain(child.token);
+    }
+  });
+
+  it("counts a rate-limited request against its client", async () => {
+    const { points, METRICS } = recordingMetrics();
+    const { RATE_LIMITER } = fixedLimiter(false);
+    const response = await callWith({ METRICS, RATE_LIMITER }, "/", {
+      headers: FROM_INTERNET,
+    });
+    expect(response.status).toBe(429);
+    await response.body?.cancel();
+    expect(points[0]?.blobs?.slice(7)).toEqual([
+      "default",
+      "api-token",
+      "rate_limited",
     ]);
   });
 
