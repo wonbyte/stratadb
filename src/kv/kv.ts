@@ -40,6 +40,7 @@ import type { Migration } from "../core/migrations";
 import { slotOf } from "../slots/partition";
 import { findSlot, requireOwned, requireServes } from "../slots/ownership";
 import { validateId, validateKey, validateValue } from "../core/validation";
+import { MAX_CHANGESET_TTL_SECONDS } from "../core/limits";
 
 /** A key as a reader sees it. `value` and `version` are null when absent. */
 export interface KvItem {
@@ -68,6 +69,13 @@ export interface KvSnapshot {
 export interface KvRead {
   readonly key: string;
   readonly version: number | null;
+  /**
+   * For an absent key (`version` null): the slot sequence it was read
+   * absent at. The commit then also requires that nothing wrote the key
+   * after it, not even a write deleted again since (see
+   * {@link writtenSince}). Absent: absent now is enough, as before.
+   */
+  readonly since?: number;
 }
 
 /** One key a transaction writes. A null value deletes the key. */
@@ -270,6 +278,123 @@ export const KV_COMMIT_NOTES_MIGRATION_STATEMENTS: Migration["statements"] = [
    ) WITHOUT ROWID`,
   "CREATE INDEX kv_commit_notes_by_expiry ON kv_commit_notes (expires_at)",
 ];
+
+/**
+ * Shard migration 38: holds on keys a change set staged as absent
+ * (holdAbsent). While a hold stands, garbage collection keeps every
+ * tombstone or expired value of the key written after `since`, so a
+ * commit can tell "never written since" from "written and deleted again"
+ * (writtenSince). Expand only: a new table, which code from before never
+ * reads; under it a hold protects nothing, and the commit check, finding
+ * the slot's floor above `since`, refuses rather than guess. Not logged,
+ * not backed up and not moved with a slot (a hold is a fact about this
+ * shard's own garbage collection): it is dropped with its slot
+ * (slot-data.ts purgeSlot), and swept by a later hold once past `until`.
+ */
+export const ABSENT_HOLDS_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE TABLE kv_absent_holds (
+     key TEXT PRIMARY KEY,
+     slot INTEGER NOT NULL,
+     since INTEGER NOT NULL,
+     until INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  "CREATE INDEX kv_absent_holds_by_slot ON kv_absent_holds (slot, until)",
+];
+
+/**
+ * How long past a change set's own expiry its holds stand: the approval
+ * can come at the last moment, and its commit then runs from the alarm,
+ * retried. A commit later still is checked without the hold (refused once
+ * the slot's floor passed `since`).
+ */
+export const ABSENT_HOLD_GRACE_MS = 24 * 60 * 60 * 1_000;
+
+/** The latest a hold may stand: the longest change set, and its grace. */
+export const MAX_ABSENT_HOLD_MS =
+  MAX_CHANGESET_TTL_SECONDS * 1_000 + ABSENT_HOLD_GRACE_MS;
+
+/**
+ * Holds each of `keys` (of `slot`) that is absent at `since` until
+ * `until`: garbage collection keeps every version of it written after
+ * `since` (collectGarbage), which writtenSince needs. Repeating it, or
+ * holding a key held already, keeps the earliest `since` and the latest
+ * `until`; a hold already past its time kept nothing since it ended, so
+ * it is replaced, not widened. Sweeps some of the slot's expired holds. Only for `since` at
+ * or above the slot's floor: below it,
+ * versions written since may be gone already, and the hold could prove
+ * nothing (callers hold at the snapshot they just read).
+ */
+export function holdAbsent(
+  sql: SqlStorage,
+  slot: number,
+  keys: readonly string[],
+  since: number,
+  until: number,
+  now: number,
+): void {
+  if (since < readSlotMeta(sql, slot).snapshotFloor) {
+    return;
+  }
+  // Holds past their time keep nothing (collectGarbage, writtenSince
+  // compare `until`); the next hold sweeps some, so that writes pay
+  // nothing for them.
+  sql.exec(
+    `DELETE FROM kv_absent_holds WHERE key IN (
+       SELECT key FROM kv_absent_holds WHERE slot = ? AND until <= ? LIMIT ?
+     )`,
+    slot,
+    now,
+    GC_BATCH_ROWS,
+  );
+  for (const key of keys) {
+    sql.exec(
+      `INSERT INTO kv_absent_holds (key, slot, since, until) VALUES (?, ?, ?, ?)
+       ON CONFLICT (key) DO UPDATE
+         SET slot = excluded.slot,
+             since = CASE WHEN until <= ? THEN excluded.since
+                          ELSE MIN(since, excluded.since) END,
+             until = MAX(until, excluded.until)`,
+      key,
+      slot,
+      since,
+      until,
+      now,
+    );
+  }
+}
+
+/**
+ * Whether `key`, absent at slot sequence `since`, may have been written
+ * after it: a version of it above `since` (a value, or a tombstone of a
+ * write deleted again), or, with none left and no hold that kept them,
+ * a floor above `since` (garbage collection may have removed them).
+ */
+export function writtenSince(
+  sql: SqlStorage,
+  key: string,
+  since: number,
+  now: number,
+): boolean {
+  const latest = sql
+    .exec<{ seq: number | null }>(
+      "SELECT MAX(seq) AS seq FROM kv_versions WHERE key = ?",
+      key,
+    )
+    .one().seq;
+  if (latest !== null && latest > since) {
+    return true;
+  }
+  const held =
+    sql
+      .exec(
+        "SELECT 1 FROM kv_absent_holds WHERE key = ? AND since <= ? AND until > ?",
+        key,
+        since,
+        now,
+      )
+      .toArray().length > 0;
+  return !held && readSlotMeta(sql, slotOf(key)).snapshotFloor > since;
+}
 
 /** Expired notes the next note's commit deletes, at most. */
 const NOTE_GC_BATCH = 16;
@@ -1005,6 +1130,17 @@ export function validateCommit(commit: KvCommit): void {
         "a read version must be a positive integer, or null for an absent key",
       );
     }
+    if (
+      read.since !== undefined &&
+      (read.version !== null ||
+        !Number.isSafeInteger(read.since) ||
+        read.since < 0)
+    ) {
+      throw new DomainError(
+        "invalid_request",
+        "a read's since is a slot sequence, and only for an absent key",
+      );
+    }
   }
   validateId(commit.idempotencyKey, "Idempotency-Key");
 }
@@ -1081,6 +1217,15 @@ export function validateReads(
       throw new DomainError(
         onMismatch,
         `key ${read.key} is at version ${current.version ?? "none"}, not ${read.version ?? "none"}`,
+      );
+    }
+    if (
+      read.since !== undefined &&
+      writtenSince(sql, read.key, read.since, now)
+    ) {
+      throw new DomainError(
+        onMismatch,
+        `key ${read.key} is absent, but was written after ${read.since}`,
       );
     }
   }
@@ -1184,9 +1329,14 @@ export function collectGarbage(
         `SELECT key, seq, superseded_seq, blob FROM kv_versions
          WHERE slot = ? AND superseded_seq IS NULL AND value IS NULL
            AND written_at < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM kv_absent_holds h
+             WHERE h.key = kv_versions.key AND h.since < kv_versions.seq
+               AND h.until > ?)
          ORDER BY written_at LIMIT ?`,
         slot,
         cutoff,
+        now,
         GC_BATCH_ROWS - expired.length,
       )
       .toArray();
@@ -1198,10 +1348,15 @@ export function collectGarbage(
         `SELECT key, seq, superseded_seq, blob FROM kv_versions
          WHERE slot = ? AND superseded_seq IS NULL AND expires_at IS NOT NULL
            AND expires_at < ? AND written_at < ?
+           AND NOT EXISTS (
+             SELECT 1 FROM kv_absent_holds h
+             WHERE h.key = kv_versions.key AND h.since < kv_versions.seq
+               AND h.until > ?)
          LIMIT ?`,
         slot,
         cutoff,
         cutoff,
+        now,
         GC_BATCH_ROWS - expired.length,
       )
       .toArray();

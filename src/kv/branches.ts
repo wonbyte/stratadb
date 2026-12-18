@@ -53,6 +53,8 @@ import { slotOf } from "../slots/partition";
 import {
   compareKeys,
   CLIENT_KEY_RETENTION_MS,
+  holdAbsent,
+  MAX_ABSENT_HOLD_MS,
   MAX_SCAN_LIMIT,
   MAX_TXN_WRITES,
   prefixSlot,
@@ -218,6 +220,11 @@ export interface BranchContents {
   readonly entries: readonly BranchEntry[];
   /** The base's latest item of each entry's key, in the same order. */
   readonly base: readonly KvItem[];
+  /**
+   * The slot sequence `base` was read at, when a freeze held its absent
+   * keys there (kv.ts holdAbsent): the proposal's `since` for them.
+   */
+  readonly snapshot?: number;
 }
 
 /** An item read through a branch: `branched` when it is the branch's. */
@@ -800,16 +807,51 @@ function contentsOf(
       version: entry.version,
     }),
   );
-  const base =
-    entries.length === 0
-      ? []
-      : readKeys(
-          sql,
-          entries.map((entry) => entry.key),
-          null,
-          options,
-        ).items;
-  return { branch: viewOf(sql, row), entries, base };
+  if (entries.length === 0) {
+    return { branch: viewOf(sql, row), entries, base: [] };
+  }
+  const read = readKeys(
+    sql,
+    entries.map((entry) => entry.key),
+    null,
+    options,
+  );
+  return {
+    branch: viewOf(sql, row),
+    entries,
+    base: read.items,
+    snapshot: read.snapshot,
+  };
+}
+
+/**
+ * Holds the keys a frozen branch's proposal would stage as absent (kv.ts
+ * holdAbsent), at the snapshot its base was read at, for as long as the
+ * longest change set may wait: its commit then requires them never
+ * written since the freeze (KvRead.since).
+ */
+function holdProposed(
+  sql: SqlStorage,
+  contents: BranchContents,
+  now: number,
+): void {
+  const absent = contents.entries
+    .filter((entry, index) => {
+      const base = contents.base[index];
+      return entry.baseVersion === null && base?.version === null;
+    })
+    .map((entry) => entry.key);
+  const [first] = absent;
+  if (first !== undefined && contents.snapshot !== undefined) {
+    holdAbsent(
+      sql,
+      slotOf(first),
+      absent,
+      contents.snapshot,
+      now + MAX_ABSENT_HOLD_MS,
+      now,
+    );
+  }
 }
 
 /**
@@ -850,7 +892,9 @@ export function freezeBranch(
       proposalKey,
       id,
     );
-    return contentsOf(sql, rowOf(sql, id) as BranchRow, options);
+    const contents = contentsOf(sql, rowOf(sql, id) as BranchRow, options);
+    holdProposed(sql, contents, options.now);
+    return contents;
   }
   if (row.proposal_key !== proposalKey) {
     throw new DomainError(
@@ -858,9 +902,12 @@ export function freezeBranch(
       "the branch is already proposed (or being proposed) under another Idempotency-Key",
     );
   }
-  return row.state === "proposed"
-    ? { branch: viewOf(sql, row), entries: [], base: [] }
-    : contentsOf(sql, row, options);
+  if (row.state === "proposed") {
+    return { branch: viewOf(sql, row), entries: [], base: [] };
+  }
+  const contents = contentsOf(sql, row, options);
+  holdProposed(sql, contents, options.now);
+  return contents;
 }
 
 /**

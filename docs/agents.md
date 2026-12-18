@@ -467,8 +467,10 @@ there answers 403 `changeset_required`.
      `null` may not have been written. Read those keys to check before
      acting on them.
    - `conflicted`: a key changed after you staged, and nothing was
-     written. `changed` lists the keys that moved. Re-read them, then
-     propose again if the change still makes sense.
+     written. `changed` lists the keys that moved. It can be empty: a
+     key you staged as absent was created and deleted again, so it reads
+     as absent now. Re-read the keys, then propose again if the change
+     still makes sense.
    - `rejected` or `expired`: nothing was written. Read the operator's
      `note`; it may say why.
 3. Never write around a refusal. Do not split the writes, and do not try

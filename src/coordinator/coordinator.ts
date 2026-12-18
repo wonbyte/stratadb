@@ -113,6 +113,7 @@ import {
   CHANGESETS_MIGRATION,
   DISCARDS_MIGRATION,
   PROPOSED_FROM_MIGRATION,
+  WRITE_SINCE_MIGRATION,
   CHANGESET_ID_PATTERN,
   type ChangesetProposal,
   type ChangesetReview,
@@ -554,6 +555,14 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     // code from before never names it, and a row it stages reads as of
     // unknown origin (expand-then-contract).
     statements: PROPOSED_FROM_MIGRATION,
+  },
+  {
+    version: 13,
+    name: "where a change set's absent keys were read",
+    // A nullable column only (coordinator/changesets.ts WRITE_SINCE_MIGRATION):
+    // code from before never names it, and commits on the versions alone,
+    // as it did (expand-then-contract).
+    statements: WRITE_SINCE_MIGRATION,
   },
 ];
 

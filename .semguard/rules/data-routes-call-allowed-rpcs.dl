@@ -22,6 +22,9 @@
 % only on the calling client's branch and writes only the branch tables, I65, I66);
 % `commitNote` (a read of the record and note of the caller's own commit,
 % under its client-scoped Idempotency-Key, for an undo's replay);
+% `readKeysHeld` (a read of keys the route checked, which keeps those read
+% absent from garbage collection for a change set's time: it writes only
+% the hold table, kv.ts holdAbsent);
 % dry runs, which write nothing (src/shard/base.ts `rehearse`, semguard
 % dry-runs-write-nothing): `dryRunPut`, `dryRunDelete`, `dryRunCommit`,
 % `dryRunKvPart`, `dryRunCreateAccount`, `dryRunTransfer` and
@@ -56,6 +59,7 @@ data_route(File) :-
 
 allowed("getValue"). allowed("readLatest"). allowed("putValue").
 allowed("deleteValue"). allowed("readKeys"). allowed("readSlots").
+allowed("readKeysHeld").
 allowed("scanKeys"). allowed("kvChanges"). allowed("commitKeys"). allowed("createAccount").
 allowed("getAccount"). allowed("listEntries"). allowed("transfer").
 allowed("dryRunPut"). allowed("dryRunDelete"). allowed("dryRunCommit").

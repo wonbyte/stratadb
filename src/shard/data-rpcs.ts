@@ -51,6 +51,8 @@ import {
   liveBefore,
   readChanges,
   findCommitNote,
+  holdAbsent,
+  MAX_ABSENT_HOLD_MS,
   readKeys,
   settleCommitKey,
   scanKeys,
@@ -471,6 +473,44 @@ export abstract class ShardData extends ShardBase {
     snapshot: number | null,
   ): Result<KvSnapshot> {
     return capture(() => readKeys(this.sql, keys, snapshot, this.reading()));
+  }
+
+  /**
+   * Reads several keys of one slot now, as {@link readKeys}, and holds
+   * each one read absent until `until` (kv.ts holdAbsent), at the
+   * snapshot it was read at: a change set staging them (routes/
+   * changesets.ts) commits on "still absent, and never written since"
+   * (KvRead.since). Idempotent: a repeat reads again and holds again.
+   * `until` is cut to MAX_ABSENT_HOLD_MS from now.
+   * @throws DomainError as readKeys; `invalid_request` for an `until` past.
+   */
+  readKeysHeld(keys: readonly string[], until: number): Result<KvSnapshot> {
+    return capture(() => {
+      const now = Date.now();
+      if (!Number.isSafeInteger(until) || until <= now) {
+        throw new DomainError(
+          "invalid_request",
+          "a hold must end in the future",
+        );
+      }
+      const view = readKeys(this.sql, keys, null, this.reading());
+      const absent = view.items
+        .filter((item) => item.version === null)
+        .map((item) => item.key);
+      if (absent.length > 0) {
+        // At most the longest change set's time: the Worker's clock is not this
+        // object's.
+        holdAbsent(
+          this.sql,
+          slotOf(keys[0] as string),
+          absent,
+          view.snapshot,
+          Math.min(until, now + MAX_ABSENT_HOLD_MS),
+          now,
+        );
+      }
+      return view;
+    });
   }
 
   /**

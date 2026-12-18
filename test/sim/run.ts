@@ -2419,23 +2419,18 @@ export class Sim {
     );
     const approvedAt = pending[0]?.invokedAt ?? this.model.tick();
     for (const { key } of changeset.writes) {
-      // The commit is conditioned on each key's staged version, or, for
-      // a key the diff showed absent, on its being absent (docs/api.md,
-      // "Change sets"): a key created and deleted again since staging is
-      // absent, so the commit may apply over it.
+      // The commit is conditioned on each key's staged version, and, for
+      // a key the diff showed absent, on its never written since
+      // (docs/api.md, "Change sets"): a put since conflicts, even one
+      // deleted again. A delete of the absent key writes nothing.
       const absent = changeset.staged.get(key) === null;
       if (
-        absent
-          ? this.model.definitelyPresentUntil(
-              key,
-              changeset.stagedAt,
-              approvedAt,
-            )
-          : this.model.definitelyWrittenBetween(
-              key,
-              changeset.stagedAt,
-              approvedAt,
-            )
+        this.model.definitelyWrittenBetween(
+          key,
+          changeset.stagedAt,
+          approvedAt,
+          absent,
+        )
       ) {
         this.model.violation(
           `change set ${changeset.id} was applied though ${key} was written after it was staged`,

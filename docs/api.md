@@ -728,14 +728,20 @@ how long the change set waits for a decision: 60 to 604,800, default
   (see [Key schemas](#key-schemas)).
 - **Approval** applies every write in one commit. The commit succeeds
   only if every key is still at the version the diff showed, and still
-  absent where the diff said absent. If any key changed, the change set
-  ends `conflicted`, nothing is written, and `changed` lists
-  `{ "key", "staged", "now" }` for each key that moved. A value written
-  after the change set was staged is therefore never overwritten. The
-  check compares versions only: a key the diff showed absent that was
-  created and deleted again before the approval is still absent, and the
-  change set applies. Stage the change set again if you still want the
-  writes. The writes are
+  absent where the diff said absent, and never written since. If any
+  key changed, the change set ends `conflicted`, nothing is written, and
+  `changed` lists `{ "key", "staged", "now" }` for each key that moved. A
+  value written after the change set was staged is therefore never
+  overwritten. That includes a key the diff showed absent that was created
+  and deleted again before the approval: its shard keeps that key's
+  deletion while the change set waits, and the change set conflicts.
+  Such a key reads as absent again, so `changed` does not list it (it can
+  be empty). If that record is no longer there (the key's slot moved to
+  another shard since, or the commit came more than a day after the
+  change set's expiry), and the shard has collected older versions since
+  the staging, the change set conflicts too: it is not applied on a
+  guess. Stage the change set again if you still want the writes. The
+  writes are
   recorded as the proposing client's (`by` in the
   [change feed](#key-value)), and each time-to-live is counted from the
   commit.

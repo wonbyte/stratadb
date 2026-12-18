@@ -46,6 +46,7 @@ import {
   KV_MIGRATION_STATEMENTS,
   KV_COMMIT_EXISTED_MIGRATION_STATEMENTS,
   KV_COMMIT_NOTES_MIGRATION_STATEMENTS,
+  ABSENT_HOLDS_MIGRATION_STATEMENTS,
   KV_V15_MIGRATION_STATEMENTS,
 } from "../kv/kv";
 import {
@@ -357,5 +358,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // before never reads; a rollback leaves it, and its rows are dropped
     // by this release's next keyed branch request (kv/branches.ts).
     statements: BRANCH_REQUESTS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 38,
+    name: "holds on keys a change set staged as absent",
+    // Expand only: a new table, not logged and not moved, which code from
+    // before never reads; under it a hold keeps nothing, and a commit
+    // that names one refuses once the slot's floor has passed it
+    // (kv/kv.ts writtenSince). A rollback leaves the rows to this
+    // release's next hold, or to their slot's purge.
+    statements: ABSENT_HOLDS_MIGRATION_STATEMENTS,
   },
 ];

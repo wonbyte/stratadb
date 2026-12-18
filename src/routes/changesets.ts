@@ -29,7 +29,12 @@
  */
 
 import { sha256Hex } from "../core/digest";
-import { DomainError, unwrap, type Result } from "../core/errors";
+import {
+  DomainError,
+  isMissingMethod,
+  unwrap,
+  type Result,
+} from "../core/errors";
 import { withRetry } from "../core/retry";
 import { callEachSlotPart, requireWholeParts } from "../cluster/router";
 import {
@@ -47,7 +52,7 @@ import {
   type StagedWrite,
   type ValuePreview,
 } from "../coordinator/changesets";
-import { type KvItem } from "../kv/kv";
+import { ABSENT_HOLD_GRACE_MS, type KvItem } from "../kv/kv";
 import { blobSize } from "../kv/large-values";
 import { utf8ByteLength, validateKey, validateValue } from "../core/validation";
 import { isDryRun } from "../worker/dry-run";
@@ -152,16 +157,42 @@ function parseProposal(body: Record<string, unknown>): Proposal {
   return { writes: parsed, ttlSeconds: ttl };
 }
 
-/** Reads every key's item now, one call per slot (per part of one). */
+/** A key's item now, and the slot sequence it was read at. */
+interface ReadNow {
+  readonly item: KvItem;
+  readonly snapshot: number;
+}
+
+/**
+ * Reads every key's item now, one call per slot (per part of one). With
+ * `holdUntil`, each key read absent is held on its shard until then
+ * (kv.ts holdAbsent), so that the commit can require it never written
+ * since (KvRead.since); a dry run holds nothing.
+ */
 async function currentItems(
   ctx: RequestContext,
   keys: readonly string[],
-): Promise<Map<string, KvItem>> {
-  const views = await callEachSlotPart(ctx.env, keys, (shard, group) =>
-    shard.readKeys(group, null),
-  );
+  holdUntil: number | null,
+): Promise<Map<string, ReadNow>> {
+  const views = await callEachSlotPart(ctx.env, keys, async (shard, group) => {
+    if (holdUntil === null) {
+      return shard.readKeys(group, null);
+    }
+    try {
+      return await shard.readKeysHeld(group, holdUntil);
+    } catch (error) {
+      // A shard of the release before, during a deploy: no hold. The
+      // commit's check stays safe without one (kv.ts writtenSince).
+      if (isMissingMethod(error)) {
+        return shard.readKeys(group, null);
+      }
+      throw error;
+    }
+  });
   return new Map(
-    views.flatMap(({ value }) => value.items.map((item) => [item.key, item])),
+    views.flatMap(({ value }) =>
+      value.items.map((item) => [item.key, { item, snapshot: value.snapshot }]),
+    ),
   );
 }
 
@@ -178,15 +209,31 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
   // one slot cannot be (refused now, not at the approval).
   await requireWholeParts(ctx.env, keys);
   const warnings = await requireValidValues(ctx, valuesOf(writes));
-  const items = await currentItems(ctx, keys);
-  const staged: StagedWrite[] = proposal.writes.map(({ write, ttlMs }) => ({
-    key: write.key,
-    value: write.value,
-    ttlMs,
-    version: items.get(write.key)?.version ?? null,
-  }));
+  const reads = await currentItems(
+    ctx,
+    keys,
+    dryRun
+      ? null
+      : Date.now() +
+          proposal.ttlSeconds * MILLISECONDS_PER_SECOND +
+          ABSENT_HOLD_GRACE_MS,
+  );
+  const staged: StagedWrite[] = proposal.writes.map(({ write, ttlMs }) => {
+    const read = reads.get(write.key);
+    const version = read?.item.version ?? null;
+    return {
+      key: write.key,
+      value: write.value,
+      ttlMs,
+      version,
+      // Absent: the commit requires it never written after this read.
+      ...(version === null && read !== undefined
+        ? { since: read.snapshot }
+        : {}),
+    };
+  });
   const diff: DiffEntry[] = proposal.writes.map(({ write, ttlMs }) =>
-    diffEntryOf(write, ttlMs, items.get(write.key), warnings),
+    diffEntryOf(write, ttlMs, reads.get(write.key)?.item, warnings),
   );
   if (dryRun) {
     return withSchemaWarnings(

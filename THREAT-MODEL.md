@@ -1062,16 +1062,24 @@ and the docs site do not ship in the Worker.
     semguard `approvals-decided-by-operators`, `admin-token-routes`, `data-routes-call-allowed-rpcs`, and by
     test/routes/changesets.test.ts and test/coordinator/changesets.test.ts (racing decisions).
   - I51 An approved change set's writes are applied at most once, all or none, and only if every key is
-    still at the version its diff showed (absent where it was absent): ONE commit (on one shard, or a
+    still at the version its diff showed (absent where it was absent, and never written since: a key created
+    and deleted again counts as changed): ONE commit (on one shard, or a
     multi-slot commit of the coordinator, I8), with a read condition per key, under the idempotency key
     `@@changeset:<id>` that no client can send (`idempotency-keys-client-scoped`). Otherwise the change set
     ends `conflicted` and nothing is written. An unknown outcome leaves it `approved` for the alarm, which
     repeats the same commit (replayed if it was applied). A commit across slots that the coordinator
     answers `transaction_not_prepared` (decided, but the record of some part gone: purged, or lost to a restored copy rolled back before its prepare) is not sent again: the
     change set ends `applied` with that `failure` and a null version for each key of a part whose record is gone (some parts or all), for the operator to check those keys; a resume that finds the stand-in record of a release while the client was suspended (I64) ends it `conflicted` with `client_suspended`. The writes are attributed to the proposing
-    client (I28). Enforced: `ChangesetEngine.apply`, `commit`; modelled in `specs/changeset.spock` (writes
+    client (I28). A key staged absent is held on its shard from the snapshot it was read at (`readKeysHeld`;
+    a branch's at its freeze, `holdProposed`): while the hold stands, garbage collection keeps every version
+    of it written after that snapshot, and the commit's read condition carries the snapshot (`KvRead.since`)
+    and refuses a key with a version above it. Without the hold (a slot moved since, or past it), the
+    commit refuses once the slot's floor is above the snapshot, as such a version may have been collected
+    (kv.ts `writtenSince`). Enforced: `ChangesetEngine.apply`, `commit`; modelled in `specs/changeset.spock` (writes
     applied at most once and never over a later write; the bugs of a commit without version conditions
-    and of a double approval); tested by test/routes/changesets.test.ts ("conflicts ...") and
+    and of a double approval); tested by test/routes/changesets.test.ts ("conflicts ...", "keeps a
+    staged-absent key's tombstone ...", "applies over a staged-absent key never written ..."),
+    test/routes/branches.test.ts ("never applies over a base key written and deleted again ...") and
     test/coordinator/changesets.test.ts ("applies it once", "ends applied, with the failure").
   - I52 A client whose policy names `requireChangesets` writes under those prefixes only through a change
     set: `PUT` and `DELETE /kv/<key>`, `POST /transactions/commit` and `POST /kv-undo` (its prefix, keys and

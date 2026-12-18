@@ -796,6 +796,21 @@ describe("proposing a branch", () => {
     expect(await baseValue(key)).toBe("theirs");
   });
 
+  it("never applies over a base key written and deleted again after the proposal", async () => {
+    const prefix = `{${unique("aba")}}:`;
+    const key = `${prefix}k`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, key, "mine");
+    const proposal = await propose(branch);
+    const { id } = await proposal.json<{ id: string }>();
+    await basePut(key, "theirs");
+    const removed = await call(kvPath(key), { method: "DELETE" });
+    expect(removed.status).toBeLessThan(300);
+    await removed.body?.cancel();
+    expect((await approve(id)).status).toBe("conflicted");
+    expect(await baseValue(key)).toBeNull();
+  });
+
   it("refuses an empty proposal and opens the branch again", async () => {
     const prefix = `{${unique("empty")}}:`;
     const branch = await makeBranch(prefix);
