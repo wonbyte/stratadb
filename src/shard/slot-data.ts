@@ -1113,6 +1113,9 @@ export function purgeSlot(sql: SqlStorage, slot: number): number {
   sql.exec("DELETE FROM kv_slots WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_commits WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_commit_notes WHERE slot = ?", slot);
+  // Holds are this shard's own (kv.ts holdAbsent): a slot that comes
+  // back must not find one that kept nothing while it was away.
+  sql.exec("DELETE FROM kv_absent_holds WHERE slot = ?", slot);
   sql.exec("DELETE FROM entries WHERE slot = ?", slot);
   sql.exec("DELETE FROM holds WHERE slot = ?", slot);
   sql.exec("DELETE FROM lost_legs WHERE slot = ?", slot);

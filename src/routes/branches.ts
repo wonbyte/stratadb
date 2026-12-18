@@ -499,11 +499,17 @@ async function plan(
           ],
     ),
   );
+  const snapshot = contents.snapshot;
   const writes: StagedWrite[] = kept.map(({ entry }) => ({
     key: entry.key,
     value: entry.value,
     ttlMs: entry.ttlMs,
     version: entry.baseVersion,
+    // Held absent by the freeze (kv/branches.ts holdProposed): the commit
+    // requires it never written since.
+    ...(entry.baseVersion === null && snapshot !== undefined
+      ? { since: snapshot }
+      : {}),
   }));
   const diff = diffOf(
     {

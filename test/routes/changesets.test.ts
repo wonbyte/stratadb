@@ -22,6 +22,7 @@ import {
 import { budgetFor, budgetName } from "../../src/budget/budget";
 import { unwrap } from "../../src/core/errors";
 import { slotOf } from "../../src/slots/partition";
+import { collectGarbage, VERSION_RETENTION_MS } from "../../src/kv/kv";
 import { clearClientCache } from "../../src/worker/clients";
 import { clearSuspensionCache } from "../../src/worker/gate";
 import { clearSchemaCache } from "../../src/worker/schemas";
@@ -517,6 +518,146 @@ describe("deciding", () => {
     expect(decision.changeset.changed?.map((c) => c.key)).toEqual([two]);
     expect(await valueOf(one)).toBeNull();
     expect(await valueOf(two)).toBe("first");
+  });
+
+  it("conflicts when a staged-absent key was created and deleted again meanwhile", async () => {
+    const tag = unique("aba");
+    const [key, other] = [`{${tag}}:k`, `{${tag}}:o`];
+    const changeset = await staged({
+      writes: [
+        { key, value: "mine" },
+        { key: other, value: "o" },
+      ],
+    });
+    await put(key, "theirs");
+    const removed = await call(kvPath(key), { method: "DELETE" });
+    expect(removed.status).toBeLessThan(300);
+    await removed.body?.cancel();
+    const decision = await decided(changeset.id, "approve");
+    expect(decision.changeset.state).toBe("conflicted");
+    expect(await valueOf(key)).toBeNull();
+    expect(await valueOf(other)).toBeNull();
+  });
+
+  it("keeps a staged-absent key's tombstone from collection, so the conflict holds after it", async () => {
+    const tag = unique("abg");
+    const key = `{${tag}}:k`;
+    const changeset = await staged({ writes: [{ key, value: "mine" }] });
+    await put(key, "theirs");
+    const removed = await call(kvPath(key), { method: "DELETE" });
+    await removed.body?.cancel();
+    const shard = shardStub(initialOwner(key));
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      // Long after the delete: without the hold, both versions would go.
+      const later = runtimeNow() + VERSION_RETENTION_MS + 60_000;
+      state.storage.transactionSync(() => {
+        collectGarbage(sql, slotOf(key), later);
+        collectGarbage(sql, slotOf(key), later);
+      });
+      const kept = sql
+        .exec<{
+          value: string | null;
+        }>(
+          "SELECT value FROM kv_versions WHERE key = ? AND superseded_seq IS NULL",
+          key,
+        )
+        .toArray();
+      expect(kept).toEqual([{ value: null }]);
+    });
+    const decision = await decided(changeset.id, "approve");
+    expect(decision.changeset.state).toBe("conflicted");
+    expect(await valueOf(key)).toBeNull();
+  });
+
+  it("conflicts rather than guess when a staged-absent key's hold is gone and its slot was collected", async () => {
+    const tag = unique("abn");
+    const [key, busy] = [`{${tag}}:k`, `{${tag}}:busy`];
+    const changeset = await staged({ writes: [{ key, value: "mine" }] });
+    await put(busy, "1");
+    await put(busy, "2");
+    const shard = shardStub(initialOwner(key));
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      // As after a slot move, or a rollback to code without holds.
+      sql.exec("DELETE FROM kv_absent_holds WHERE key = ?", key);
+      const later = runtimeNow() + VERSION_RETENTION_MS + 60_000;
+      state.storage.transactionSync(() =>
+        collectGarbage(sql, slotOf(key), later),
+      );
+    });
+    const decision = await decided(changeset.id, "approve");
+    expect(decision.changeset.state).toBe("conflicted");
+    expect(await valueOf(key)).toBeNull();
+  });
+
+  it("applies over a staged-absent key never written, though its slot was collected since", async () => {
+    const tag = unique("abk");
+    const [key, busy] = [`{${tag}}:k`, `{${tag}}:busy`];
+    const changeset = await staged({ writes: [{ key, value: "mine" }] });
+    await put(busy, "1");
+    await put(busy, "2");
+    const shard = shardStub(initialOwner(key));
+    await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      const later = runtimeNow() + VERSION_RETENTION_MS + 60_000;
+      state.storage.transactionSync(() =>
+        collectGarbage(sql, slotOf(key), later),
+      );
+      expect(
+        sql
+          .exec("SELECT since FROM kv_absent_holds WHERE key = ?", key)
+          .toArray(),
+      ).toHaveLength(1);
+    });
+    const decision = await decided(changeset.id, "approve");
+    expect(decision.changeset.state).toBe("applied");
+    expect(await valueOf(key)).toBe("mine");
+  });
+
+  it("replaces a hold past its time rather than widen it to its old sequence", async () => {
+    const key = `{${unique("abx")}}:k`;
+    const shard = shardStub(initialOwner(key));
+    await staged({ writes: [{ key, value: "first" }] });
+    const old = await runInDurableObject(shard, (_i, state) => {
+      const sql = state.storage.sql;
+      // As if its time were up, and not swept yet.
+      sql.exec("UPDATE kv_absent_holds SET until = 1 WHERE key = ?", key);
+      return sql
+        .exec<{
+          since: number;
+        }>("SELECT since FROM kv_absent_holds WHERE key = ?", key)
+        .one().since;
+    });
+    await put(`{${key.slice(1, key.indexOf("}"))}}:other`, "x");
+    await staged({ writes: [{ key, value: "second" }] });
+    await runInDurableObject(shard, (_i, state) => {
+      const row = state.storage.sql
+        .exec<{
+          since: number;
+          until: number;
+        }>("SELECT since, until FROM kv_absent_holds WHERE key = ?", key)
+        .one();
+      expect(row.since).toBeGreaterThan(old);
+      expect(row.until).toBeGreaterThan(runtimeNow());
+    });
+  });
+
+  it("holds nothing for a dry run", async () => {
+    const key = `{${unique("abd")}}:k`;
+    const response = await propose(
+      { writes: [{ key, value: "1" }] },
+      { headers: { "x-stratadb-dry-run": "true" } },
+    );
+    expect(response.status, await response.clone().text()).toBe(200);
+    await response.body?.cancel();
+    await runInDurableObject(shardStub(initialOwner(key)), (_i, state) => {
+      expect(
+        state.storage.sql
+          .exec("SELECT 1 FROM kv_absent_holds WHERE key = ?", key)
+          .toArray(),
+      ).toHaveLength(0);
+    });
   });
 
   it("rejects with a note, writing nothing; an approval after it decides nothing", async () => {

@@ -32,6 +32,9 @@ idempotent(resolveKv). idempotent(restoredEntries). idempotent(restoredHolds).
 idempotent(restoredItems). idempotent(restoredKvCommits).
 idempotent(restoredKvParts). idempotent(restoredScan). idempotent(scanKeys).
 idempotent(kvChanges). idempotent(commitNote). idempotent(kvCommittedNote).
+% A read that holds the keys it read absent; again, it holds them again
+% (the earliest sequence, the latest end: kv.ts holdAbsent).
+idempotent(readKeysHeld).
 % Settles a one-slot commit's key for good; asked again, answers the same
 % (kv.ts settleCommitKey).
 idempotent(settleCommitKey).

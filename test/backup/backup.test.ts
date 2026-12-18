@@ -241,6 +241,11 @@ describe("change capture", () => {
           // Which branch an Idempotency-Key made (branches.ts): a request
           // sent again after a restore makes a new branch.
           "kv_branch_requests",
+          // Holds on keys a change set staged as absent (kv.ts
+          // holdAbsent): this shard's own garbage collection, so a
+          // restored copy has none, and its change sets refuse rather
+          // than guess.
+          "kv_absent_holds",
           // The search index and its cursor (search-index.ts): derived
           // from the data, and rebuilt from it after a restore.
           "search_state",

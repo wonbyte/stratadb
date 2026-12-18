@@ -10,6 +10,17 @@ changes.
 
 ### Unreleased
 
+- **A change set no longer applies over a key created and deleted again
+  since it was staged.** A key the diff showed absent had only to be
+  absent at the approval; it must now also never have been written since.
+  The shard keeps such a key's deletion while the change set waits (a
+  new hold, shard migration 38, `kv_absent_holds`: not backed up and not
+  moved with a slot), and the change set conflicts. Where that record is
+  gone (a slot moved since), the change set conflicts once older versions
+  were collected rather than guess. A proposal from a branch is held from
+  its proposal on. The coordinator keeps where each absent key was read
+  (coordinator migration 13); a change set staged before this release
+  commits as before.
 - **Sagas are shown only to a token that reaches all of them.** `GET`
   and `POST /sagas/<id>/cancel` and `GET /sagas` check the compensations'
   keys and the accounts a refund debits too, not only the steps'; a saga

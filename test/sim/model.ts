@@ -200,40 +200,23 @@ export class Model {
     list.push(entry);
   }
 
-  /** True when a write of `key` was answered as applied between the ticks. */
-  definitelyWrittenBetween(key: string, from: number, to: number): boolean {
+  /**
+   * True when a write of `key` was answered as applied between the ticks;
+   * with `putsOnly`, a put (a delete of an absent key writes nothing).
+   */
+  definitelyWrittenBetween(
+    key: string,
+    from: number,
+    to: number,
+    putsOnly = false,
+  ): boolean {
     return (this.registers.get(key) ?? []).some(
       (operation) =>
         operation.kind === "write" &&
+        (!putsOnly || operation.value !== null) &&
         operation.returnedAt !== null &&
         operation.invokedAt > from &&
         operation.returnedAt < to,
-    );
-  }
-
-  /**
-   * True when `key` was definitely present at some point between the
-   * ticks and stayed so: a put answered as applied inside the window with
-   * no delete that may have followed it before `to` (a delete open, or
-   * answered after the put was sent, and sent before `to`).
-   */
-  definitelyPresentUntil(key: string, from: number, to: number): boolean {
-    const operations = (this.registers.get(key) ?? []).filter(
-      (operation) => operation.kind === "write",
-    );
-    return operations.some(
-      (put) =>
-        put.value !== null &&
-        put.returnedAt !== null &&
-        put.invokedAt > from &&
-        put.returnedAt < to &&
-        !operations.some(
-          (deletion) =>
-            deletion.value === null &&
-            deletion.invokedAt < to &&
-            (deletion.returnedAt === null ||
-              deletion.returnedAt > put.invokedAt),
-        ),
     );
   }
 

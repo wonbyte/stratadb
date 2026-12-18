@@ -160,6 +160,14 @@ export interface StagedWrite {
   readonly ttlMs: number | null;
   /** The version the diff showed; null for absent. */
   readonly version: number | null;
+  /**
+   * For a key read absent: the slot sequence it was read at, and held
+   * from (kv.ts holdAbsent). The commit then also requires it never
+   * written since (KvRead.since). A branch's proposal gives the snapshot
+   * of its freeze (kv/branches.ts holdProposed). Absent from an older
+   * Worker or shard: absent at the commit is enough, as before.
+   */
+  readonly since?: number;
 }
 
 /** What the Worker hands a coordinator to stage. */
@@ -241,6 +249,15 @@ export const PROPOSED_FROM_MIGRATION: Migration["statements"] = [
 ];
 
 /**
+ * The coordinator migration that keeps where each absent key was read
+ * (version 13; StagedWrite.since): a nullable column, which code from
+ * before never names; a row it stages commits as before.
+ */
+export const WRITE_SINCE_MIGRATION: Migration["statements"] = [
+  "ALTER TABLE changeset_writes ADD COLUMN since INTEGER",
+];
+
+/**
  * The coordinator migration that adds discarded proposals' keys
  * (version 11): a new table only, which code from before ignores.
  */
@@ -308,6 +325,7 @@ type WriteRow = {
   value: string | null;
   ttl_ms: number | null;
   version: number | null;
+  since: number | null;
 };
 
 /** Commit failures that are a definite "no": the change set conflicted. */
@@ -479,14 +497,15 @@ export class ChangesetEngine {
         proposal.writes.forEach((write, index) => {
           this.sql.exec(
             `INSERT INTO changeset_writes
-               (changeset_id, idx, key, value, ttl_ms, version)
-             VALUES (?, ?, ?, ?, ?, ?)`,
+               (changeset_id, idx, key, value, ttl_ms, version, since)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
             id,
             index,
             write.key,
             write.value,
             write.ttlMs,
             write.version,
+            write.version === null ? (write.since ?? null) : null,
           );
         });
         return { changeset: this.require(id), replayed: false };
@@ -566,7 +585,18 @@ export class ChangesetEngine {
   /** One change set with its staged values, for the operator. */
   review(id: string): ChangesetReview | null {
     const row = this.row(id);
-    return row === null ? null : { ...viewOf(row), writes: this.writes(id) };
+    // Where an absent key was read is this object's own, not the review's.
+    return row === null
+      ? null
+      : {
+          ...viewOf(row),
+          writes: this.writes(id).map(({ key, value, ttlMs, version }) => ({
+            key,
+            value,
+            ttlMs,
+            version,
+          })),
+        };
   }
 
   /** The pending and approved change sets, oldest first. */
@@ -670,9 +700,12 @@ export class ChangesetEngine {
   ): Promise<void> {
     const id = row.id;
     const writes = this.writes(id);
+    // An absent key read with its sequence: absent now, and never written
+    // since (kv.ts writtenSince), not merely absent again.
     const reads: KvRead[] = writes.map((write) => ({
       key: write.key,
       version: write.version,
+      ...(write.since === undefined ? {} : { since: write.since }),
     }));
     // A time-to-live counts from the commit, not from the staging.
     const now = Date.now();
@@ -1117,7 +1150,7 @@ export class ChangesetEngine {
   private writes(id: string): StagedWrite[] {
     return this.sql
       .exec<WriteRow>(
-        `SELECT key, value, ttl_ms, version FROM changeset_writes
+        `SELECT key, value, ttl_ms, version, since FROM changeset_writes
          WHERE changeset_id = ? ORDER BY idx`,
         id,
       )
@@ -1127,6 +1160,7 @@ export class ChangesetEngine {
         value: row.value,
         ttlMs: row.ttl_ms,
         version: row.version,
+        ...(row.since === null ? {} : { since: row.since }),
       }));
   }
 
