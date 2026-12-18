@@ -61,7 +61,13 @@ method, path, status, and a digest of the answer) and the one line that
 replays it, such as `npm run sim -- --from 1042 --seeds 1`; each seed
 starts from an empty cluster, so it replays the same alone as after
 others (each seed's result logs a digest of its history to compare). A
-seed that runs over 100 seconds is stopped and fails with the same line.
+seed that runs over 100 seconds is stopped and fails with the same line
+(and if it still has not stopped ten seconds later, its replacements of
+`Date.now`, timers and the rest are undone anyway). The check's output
+holds a few hundred lines `uncaught exception ... broken.outputGateBroken;
+jsg.Error: sim: evicted` (or `a fresh start`): workerd logs each object
+the simulation aborts, and the test pool gives no way to filter them.
+They are expected; a failure shows as a failed test, not as these lines.
 With `--concurrency` above 1 the
 actors' steps interleave as the event loop has them, so such a failure may
 not replay: rerun it at concurrency 1 first. To see what happened, pass

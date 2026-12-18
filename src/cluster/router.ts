@@ -301,6 +301,11 @@ export function sharedAuthoritativeRead(
     source.readAuthoritative().then(resolve).catch(reject);
   };
   return new Promise<ShardMap>((resolve, reject) => {
+    // Note: the cluster simulation (test/sim/world.ts) fires a timer of
+    // two seconds or less on the next turn of the event loop, so there
+    // this one can beat a joined read that would have won in time; on a
+    // slow runner that changes which read answers (one more Directory
+    // call), never what the map is.
     timer = setTimeout(
       () => runOwn(resolve, reject),
       Math.max(0, waitMs - (now - joined.startedAt)),

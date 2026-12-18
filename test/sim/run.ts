@@ -2850,7 +2850,6 @@ function digestOf(text: string): string {
   return (value >>> 0).toString(16);
 }
 
-/** Runs one seed. */
 /** The runtime's timers, as they were before any world replaced them. */
 const runtimeSetTimeout = globalThis.setTimeout;
 const runtimeClearTimeout = globalThis.clearTimeout;
@@ -2881,8 +2880,41 @@ export async function runSeed(
     return first;
   }
   sim.world.halted = true;
-  await run.catch(() => undefined);
+  const stopped = await awaitHalted(run, sim.world, HALT_GRACE_MS);
   throw new Error(
-    `seed ${seed} did not finish in ${deadlineMs} ms (halted); reproduce: ${reproCommand(seed, options)}`,
+    `seed ${seed} did not finish in ${deadlineMs} ms (halted${stopped ? "" : `; still running ${HALT_GRACE_MS} ms later, its patches undone`}); reproduce: ${reproCommand(seed, options)}`,
   );
+}
+
+/** How long a halted seed may take to wind down. */
+export const HALT_GRACE_MS = 10_000;
+
+/**
+ * Waits for a halted run to settle, at most `graceMs`. A run that does not
+ * (a promise nothing will ever settle) cannot be stopped, but its world's
+ * patches (Date.now, setTimeout, getByName, caches.default, console) are
+ * undone then, so they do not outlive it into the next seed or test.
+ * True when the run settled.
+ */
+export async function awaitHalted(
+  run: Promise<unknown>,
+  world: Pick<World, "uninstall">,
+  graceMs: number,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const late = new Promise<false>((resolve) => {
+    timer = runtimeSetTimeout(() => resolve(false), graceMs);
+  });
+  const settled = await Promise.race([
+    run.then(
+      () => true as const,
+      () => true as const,
+    ),
+    late,
+  ]);
+  runtimeClearTimeout(timer);
+  if (!settled) {
+    world.uninstall();
+  }
+  return settled;
 }

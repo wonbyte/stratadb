@@ -161,6 +161,11 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
         this.writeWaiters.delete(wake);
         resolve();
       };
+      // Note: the cluster simulation (test/sim/world.ts) fires a timer of
+      // two seconds or less on the next turn of the event loop, so there
+      // the deadline can come before a write that would have landed in
+      // time; the waiter then answers with nothing new, as at any
+      // deadline, and is asked again.
       const timer = setTimeout(wake, Math.max(0, deadline - Date.now()));
       this.writeWaiters.add(wake);
     });
