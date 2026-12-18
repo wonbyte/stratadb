@@ -17,7 +17,11 @@
 // discarded or expire while it is open, and a promotion or a restore
 // may drop it at any time but once it is proposed (a slot move carries
 // it). A change set staged after the branch was dropped is still
-// answered to the agent.
+// answered to the agent. The agent may also discard a branch being
+// proposed whose proposal staged nothing (a refusal that would repeat):
+// the discard first reserves the proposal's key at its coordinator,
+// which refuses when anything is staged and otherwise holds the key so
+// that a proposal still in flight can no longer stage.
 //
 // What must hold:
 //  - isolation: a branch's value reaches the base only through an
@@ -28,7 +32,9 @@
 //    acknowledged;
 //  - nothing overwritten unseen: an approval replaces only the base
 //    version the agent wrote over or rebased on;
-//  - nothing orphaned: a staged change set is answered to the agent.
+//  - nothing orphaned: a staged change set is answered to the agent;
+//  - an honest discard: once a discard of a branch being proposed
+//    answered that it went, no change set of it is ever staged.
 //
 // Abstracted away: the keys (one key stands for each: the commit is
 // atomic across them, specs/changeset.spock and specs/transfer.spock);
@@ -38,6 +44,12 @@
 // in one synchronous block and so see one state; expiry, which is a
 // discard; and the worker's retries of each step, which are keyed and
 // repeat their first answer.
+//
+// Not modelled: a coordinator answer lost after it staged (the branch
+// stays proposing and the same request finishes it; reopening the branch
+// then, the bug that rule avoids, is not a model here), and a branch
+// dropped by a promotion between such a lost answer and the request sent
+// again, which then answers 404 while the change set waits for review.
 
 const MAX_VER: Int;
 const MAX_WRITES: Int;
@@ -53,6 +65,9 @@ const RESET_ON_REWRITE: Bool;
 // Whether a change set staged after the branch was dropped is answered
 // (else the proposal answers 404, and the change set is orphaned).
 const ANSWER_ORPHAN: Bool;
+// Whether a discard of a branch being proposed reserves the proposal's
+// key at its coordinator (else it only checks that nothing is staged).
+const RESERVED: Bool;
 
 type Ver = 0..=MAX_VER;
 
@@ -97,6 +112,11 @@ struct State {
     unseen: Bool,
     // The staged change set was answered to the agent.
     answered: Bool,
+    // The coordinator holds the proposal's key against staging.
+    reserved: Bool,
+    // A discard of the branch while it was being proposed answered that
+    // it went.
+    discarded: Bool,
 }
 
 impl State {
@@ -114,6 +134,8 @@ impl State {
             stale_merge: false,
             unseen: false,
             answered: false,
+            reserved: false,
+            discarded: false,
         }
     }
 
@@ -138,6 +160,24 @@ impl State {
             ..self,
             life: Gone,
             branched_over: None,
+        }
+    }
+
+    // The agent discards a branch being proposed whose proposal staged
+    // nothing: the coordinator answers that (and, with RESERVED, holds
+    // the key in the same step), then the shard deletes the branch.
+    action discard_proposing(self) -> State {
+        require self.life == Proposing;
+        // The coordinator's answer: implied here by Proposing, as a
+        // lost answer after staging is not modelled (`spock lint` notes
+        // it as redundant).
+        require self.outcome == NoChangeset;
+        Self {
+            ..self,
+            life: Gone,
+            branched_over: None,
+            reserved: RESERVED,
+            discarded: true,
         }
     }
 
@@ -214,12 +254,25 @@ impl State {
         require self.outcome == NoChangeset;
         require let Some((held, over)) = self.frozen;
         require over == self.base_ver;
+        // The coordinator refuses a key held for a discard.
+        require !self.reserved;
         Self {
             ..self,
             life: if self.life == Proposing { Proposed } else { Gone },
             outcome: Pending,
             staged: Some((over, held)),
             answered: self.life == Proposing || ANSWER_ORPHAN,
+        }
+    }
+
+    // Step 2, refused by the coordinator: the key was held for a
+    // discard. Nothing staged; the branch is gone.
+    action refuse_held(self) -> State {
+        require self.reserved;
+        require self.frozen != None;
+        Self {
+            ..self,
+            frozen: None,
         }
     }
 
@@ -263,11 +316,13 @@ impl State {
         any {
             self.other_write(),
             self.drop(),
+            self.discard_proposing(),
             self.branch_write(),
             self.rebase(),
             self.freeze(),
             self.refuse(),
             self.stage(),
+            self.refuse_held(),
             self.approve(),
             self.reject(),
         }
@@ -291,6 +346,10 @@ impl State {
         self.outcome == NoChangeset || self.answered
     }
 
+    fn honest_discard(self) -> Bool {
+        !self.discarded || self.outcome == NoChangeset
+    }
+
     fn nothing_lost(self) -> Bool {
         match self.staged {
             None => true,
@@ -307,6 +366,7 @@ model fixed {
     const FROZEN = true;
     const RESET_ON_REWRITE = false;
     const ANSWER_ORPHAN = true;
+    const RESERVED = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -315,6 +375,7 @@ model fixed {
         State::nothing_lost,
         State::nothing_unseen,
         State::nothing_orphaned,
+        State::honest_discard,
     ];
     deadlock = false;
 }
@@ -358,4 +419,13 @@ model orphan {
     ..fixed;
     const ANSWER_ORPHAN = false;
     expect = invariant(State::nothing_orphaned);
+}
+
+// A discard of a branch being proposed that only checks that nothing is
+// staged: a proposal frozen and planned before the check stages after
+// the discard answered that the branch went.
+model unreserved {
+    ..fixed;
+    const RESERVED = false;
+    expect = invariant(State::honest_discard);
 }

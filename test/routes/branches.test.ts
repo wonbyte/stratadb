@@ -801,6 +801,33 @@ describe("a branch being proposed", () => {
     expect(await baseValue(key)).toBe(null);
   });
 
+  it("refuses a proposal still in flight once a discard has answered", async () => {
+    const prefix = `{${unique("racing")}}:`;
+    const key = `${prefix}k`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, key, "mine");
+    let discarded: unknown = null;
+    // Frozen and planned, the proposal is about to stage when the agent
+    // discards the branch (nothing is staged yet, so it may go).
+    const racing = workerAround(async (propose) => {
+      const discard = await call(
+        `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
+        { method: "DELETE" },
+      );
+      expect(discard.status, await discard.clone().text()).toBe(200);
+      discarded = await discard.json();
+      return propose();
+    });
+    const response = await proposeThrough(racing, branch, "racing-1");
+    expect(discarded).toEqual({ id: branch.id, discarded: true });
+    // The discard said nothing was staged: the proposal stages nothing.
+    expect((await errorOf(response)).error).toBe("idempotency_conflict");
+    const again = await propose(branch, "racing-1");
+    expect(again.status).toBe(404);
+    await again.body?.cancel();
+    expect(await baseValue(key)).toBe(null);
+  });
+
   it("writes the grace period into its SQL as the constant says", () => {
     expect(EXPIRES_AT_SQL).toContain(`expires_at + ${PROPOSING_GRACE_MS} `);
   });

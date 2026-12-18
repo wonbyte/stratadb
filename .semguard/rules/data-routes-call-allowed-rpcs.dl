@@ -29,9 +29,10 @@
 % `.run(...)` (a transfer), `.propose(...)` (a transfer that waits for an
 % operator's approval: it can only hold the money, never decide it),
 % `.transferStatus(...)` (a read of one), `.runKv(...)` (a multi-slot
-% commit), `.proposeChangeset(...)` (staging a change set, which writes
-% no key) or `.changesetStaged(...)` (whether anything was staged under
-% a key, which a stuck branch proposal's discard asks) call; never `decideApproval`, an operator's (I32); and
+% commit) or `.proposeChangeset(...)` (staging a change set, which writes
+% no key) call, and in src/routes/branches.ts only, of
+% `.reserveBranchDiscard(...)` (holding a stuck branch proposal's own key
+% against staging, for its discard; it writes no key either); never `decideApproval`, an operator's (I32); and
 % `coordinatorOfChangeset(...)` only of a `.changesetStatus(...)` call (a
 % read of the caller's own change set), never `decideChangeset` or
 % `changesetForReview`, an operator's (I50). A
@@ -97,10 +98,15 @@ coordinator_call(C, File, Line) :-
 run_receiver(C) :-
   ts:expr(M, _, member, P, _, _),
   ts:operand(M, 0, C),
-  matchesRegex(P, "^(run|runKv|propose|transferStatus|proposeChangeset|changesetStaged)$"),
+  matchesRegex(P, "^(run|runKv|propose|transferStatus|proposeChangeset)$"),
   ts:expr(Call, _, call, P, _, _),
   ts:operand(Call, 0, M).
-found(File, Line, "coordinatorFor used but to run, runKv, propose, transferStatus, proposeChangeset or changesetStaged") :-
+run_receiver(C) :-
+  ts:expr(M, _, member, "reserveBranchDiscard", "src/routes/branches.ts", _),
+  ts:operand(M, 0, C),
+  ts:expr(Call, _, call, "reserveBranchDiscard", _, _),
+  ts:operand(Call, 0, M).
+found(File, Line, "coordinatorFor used but to run, runKv, propose, transferStatus or proposeChangeset (or, for a branch's discard, reserveBranchDiscard)") :-
   coordinator_call(C, File, Line),
   !run_receiver(C).
 

@@ -465,10 +465,13 @@ request again finishes the proposal, or finds the branch `proposed` and
 answers the change set from its coordinator. A branch dropped meanwhile
 (by a promotion) leaves `markBranchProposed` nothing to mark: the
 change set it staged is answered all the same. A discard of a branch
-being proposed asks the key's coordinator first (`changesetStaged`):
-with nothing staged under the key (a refusal that would only repeat),
-the shard deletes it, provided it is still proposing under that key;
-anything staged, and the discard is refused. From there
+being proposed reserves the key at its coordinator first
+(`reserveBranchDiscard`): with nothing of the client's staged under it
+(a refusal that would only repeat), the coordinator holds the key for
+an hour in the same step (`changeset_discards`, coordinator migration
+11), so a proposal still in flight is refused rather than staging after
+the discard, and the shard deletes the branch, provided it is still
+proposing under that key; anything staged, and the discard is refused. From there
 the change set is reviewed and applied as any other, so the approval
 checks the versions once more.
 

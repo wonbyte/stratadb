@@ -288,11 +288,13 @@ async function deleteBranch(
 
 /**
  * A branch being proposed, which a proposal left stuck (its coordinator
- * refused it, and will again): it may go only if nothing was ever staged
- * under its proposal's key. The coordinator answers that; a proposal
- * still under way that stages after the check finds the branch gone and
- * answers its change set all the same (proposeBranch). Anything staged:
- * refused, `closed`, as before.
+ * refused it, and will again): it may go only if nothing of this
+ * client's was staged under its proposal's key. The key's coordinator
+ * answers that and, in the same step, holds the key against staging
+ * (`reserveBranchDiscard`), so a proposal still in flight is refused
+ * rather than staging a change set after the discard answered. Anything
+ * staged: refused, `closed`, as before. A coordinator from before the
+ * RPC throws, and the discard is refused.
  */
 async function discardUnstaged(
   ctx: RequestContext,
@@ -307,11 +309,13 @@ async function discardUnstaged(
     // Proposed (or no longer proposing): its refusal stands.
     throw closed;
   }
-  const staged = await withRetry(
+  // A reservation, not a check: once it answers, a proposal still in
+  // flight under the key can no longer stage.
+  const reserved = await withRetry(
     async (): Promise<boolean> =>
-      await coordinatorFor(ctx.env, key).changesetStaged(key),
+      await coordinatorFor(ctx.env, key).reserveBranchDiscard(key, ctx.client),
   );
-  if (staged) {
+  if (!reserved) {
     throw new DomainError(
       "branch_closed",
       "the branch's proposal staged a change set: send the proposal again with its Idempotency-Key to follow it",

@@ -35,13 +35,17 @@ changes.
   it (a promotion's answer counts the live ones, `branchesDropped`). A
   branch being proposed takes no writes, and no discard once its
   proposal staged a change set (one the coordinator refused without
-  staging can be discarded); the change set it staged is answered even
+  staging can be discarded: the discard holds the proposal's key at its
+  coordinator, coordinator migration 11, so a proposal still in flight
+  stages nothing); the change set it staged is answered even
   if the branch is dropped meanwhile. Writes on a branch pass the gate
   like any write (suspension, budgets, the kill switch, maintenance,
   read-only clients), are checked against suspensions on the shard
   (`writeAs`), and take no dry run. New error codes `branch_not_found` (404),
   `branch_closed` and `branch_full` (409). Shard migration 35 adds
-  `kv_branches` and `kv_branch_keys`. Free when unused: a request off a
+  `kv_branches` and `kv_branch_keys`. A move to a shard still on an
+  earlier release, or a legacy `copying` move, drops a slot's branches
+  rather than carrying them. Free when unused: a request off a
   branch does nothing more. A rollback past this release fails closed:
   older code answers the branch paths 404 (docs/runbook.md,
   "Deploying"). THREAT-MODEL.md S17 (I65-I69), `specs/branches.spock`,

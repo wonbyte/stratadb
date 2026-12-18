@@ -888,8 +888,8 @@ is ever seen outside it.
   anything under its `Idempotency-Key`: follow it by sending the
   proposal again. One the coordinator refused without staging anything
   (an `idempotency_conflict`, say, which would only repeat) can be
-  discarded; a proposal of it still under way then answers its change
-  set with `branch: null`.
+  discarded; a proposal of it still under way is then refused (409
+  `idempotency_conflict`), and stages nothing.
 - **Who sees a branch.** Only the client that made it, and that client's
   minted tokens ([tokens for sub-agents](#guard-rails-for-agents)), each within its own scope: a token
   whose scope does not cover the prefix, or a key, is refused 403

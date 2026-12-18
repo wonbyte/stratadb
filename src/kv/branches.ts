@@ -988,6 +988,27 @@ export interface BranchRecord {
   }[];
 }
 
+/** Whether `slot` holds a branch in `range`: one index step (kv_branches_by_slot). */
+export function hasBranches(
+  sql: SqlStorage,
+  slot: number,
+  range: { readonly from: string; readonly to: string | null },
+): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM kv_branches
+         WHERE slot = ? AND prefix >= ? AND (? IS NULL OR prefix < ?)
+         LIMIT 1`,
+        slot,
+        range.from,
+        range.to,
+        range.to,
+      )
+      .toArray().length > 0
+  );
+}
+
 /**
  * A page of a slot's branches whose prefix is in `range`, after branch
  * `afterId`, whole branches up to about `maxBytes` (at least one): read

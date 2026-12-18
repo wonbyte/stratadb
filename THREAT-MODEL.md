@@ -1293,15 +1293,19 @@ and the docs site do not ship in the Worker.
     `branch_closed`. A refusal before the coordinator is called opens it again; once the coordinator was
     called, it stays `proposing` whatever the answer and outlives its expiry by an hour, and the same key
     again finishes the proposal or replays the change set. It takes a discard only once the key's
-    coordinator answers (`changesetStaged`) that nothing at all is staged under that key, so a proposal the
-    coordinator refused for good is not stuck; anything staged, or no answer, and the discard is refused
-    (`branch_closed`; an older shard or coordinator refuses too). A branch dropped meanwhile (a discard
-    after that check, a promotion, a restore) does not lose the staged change set: the proposal answers it.
+    coordinator has reserved the key (`reserveBranchDiscard`): in one step, it answers that nothing of the
+    client's is staged under the key and holds the key for an hour, so that a proposal still in flight is
+    refused (`idempotency_conflict`) instead of staging after the discard answered. A proposal the
+    coordinator refused for good is therefore not stuck; anything staged, or no answer, and the discard is
+    refused (`branch_closed`; an older shard or coordinator refuses too). A branch dropped meanwhile (a
+    promotion, a restore) does not lose the staged change set: the proposal answers it.
     Enforced: `src/kv/branches.ts` `freezeBranch`, `discardBranch`, `sweepBranches`,
     `src/routes/branches.ts` `proposeBranch`, `discardUnstaged`, `src/shard/branch-rpcs.ts`,
-    `src/coordinator/changesets.ts` `stagedUnder`; modelled in `specs/branches.spock` (`unfrozen`, `orphan`);
-    tested by test/routes/branches.test.ts ("closes a branch to writes while it is proposed", "a branch
-    being proposed", among them "is discarded when its coordinator refused it and staged nothing").
+    `src/coordinator/changesets.ts` `reserveDiscard`, `propose`; modelled in `specs/branches.spock`
+    (`unfrozen`, `orphan`, `unreserved`); tested by test/routes/branches.test.ts ("closes a branch to
+    writes while it is proposed", "a branch being proposed", among them "is discarded when its coordinator
+    refused it and staged nothing" and "refuses a proposal still in flight once a discard has answered")
+    and test/coordinator/changesets.test.ts ("a branch discard's reservation").
   - I68 Branches stay inside the guard rails and their bounds. Every request on a branch but its reads is a
     write: it passes the client's gate (suspension, the kill switch, budgets), is refused for a read-only
     client and in maintenance, and has no dry run; making, writing and proposing one goes through the
@@ -1312,7 +1316,11 @@ and the docs site do not ship in the Worker.
     (`branch_full`), for 60 seconds to 7 days; there is no shared limit per shard that one client could fill
     for the others: the clients an operator creates bound the total. The shard's alarm deletes expired
     ones. A slot move or a placement's carve carries a slot's branches to the target in its frozen pass
-    (whole, while the freeze refuses requests on them) and the source's purge deletes them; a promotion's
+    (whole, while the freeze refuses requests on them) and the source's purge deletes them. Two moves do
+    not carry them, and the source's purge drops them: one to a target still on a release from before
+    branches (mid-deploy: it ignores the pages' branches), and a move in the legacy `copying` pass of a
+    Directory from before live copies (src/directory/moves.ts `copyPage`), which reads no frozen pass;
+    the agent gets 404 `branch_not_found` and starts again; a promotion's
     purge drops them (counting the live ones in the promotion's answer, `branchesDropped`, and logging them), and a restore starts without any.
     Enforced: `src/kv/branches.ts`, `src/shard/slot-data.ts`, `src/shard/promotion-rpcs.ts`,
     `src/shard/shard.ts`; tested by test/routes/branches.test.ts (caps, expiry, a slot move, a carve, a

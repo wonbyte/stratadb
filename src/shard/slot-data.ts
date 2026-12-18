@@ -26,6 +26,7 @@ import {
   dropBranchesInRange,
   dropBranchesOfSlot,
   exportBranches,
+  hasBranches,
   importBranches,
   type BranchRecord,
 } from "../kv/branches";
@@ -904,7 +905,7 @@ function firstBranchCursor(
   slot: number,
   range: KeyRange,
 ): SlotCursor | null {
-  return exportBranches(sql, slot, range, "", 0).branches.length > 0
+  return hasBranches(sql, slot, range)
     ? { phase: "delta", key: BRANCHES_CURSOR_KEY, version: 0, pk: "" }
     : null;
 }

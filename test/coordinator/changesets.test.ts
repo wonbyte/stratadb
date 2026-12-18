@@ -9,6 +9,7 @@ import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import {
+  coordinatorFor,
   coordinatorOfChangeset,
   type Coordinator,
 } from "../../src/coordinator/coordinator";
@@ -139,5 +140,70 @@ describe("a pool coordinator started without its name", () => {
       },
     );
     expect(index).toBe(7);
+  });
+});
+
+describe("a branch discard's reservation", () => {
+  function proposal(client: string, idempotencyKey: string) {
+    const key = `{${unique("rsv")}}:k`;
+    return {
+      client,
+      idempotencyKey,
+      fingerprint: "f",
+      ttlMs: 60_000,
+      writes: [{ key, value: "v", ttlMs: null, version: null }],
+      diff: [],
+    };
+  }
+
+  it("is refused over the client's own change set, not another client's", async () => {
+    const key = unique("rsv-key");
+    const stub = coordinatorFor(env, key);
+    const staged = await stub.proposeChangeset(proposal("other", key));
+    expect(staged.ok).toBe(true);
+    // Another client's change set under the key: this client's proposal
+    // could never stage or replay it, so its branch may go.
+    expect(await stub.reserveBranchDiscard(key, "mine")).toBe(true);
+    expect(await stub.reserveBranchDiscard(key, "other")).toBe(false);
+  });
+
+  it("holds the key: a proposal under it afterwards stages nothing", async () => {
+    const key = unique("rsv-hold");
+    const stub = coordinatorFor(env, key);
+    expect(await stub.reserveBranchDiscard(key, "mine")).toBe(true);
+    // Repeated, it answers the same.
+    expect(await stub.reserveBranchDiscard(key, "mine")).toBe(true);
+    const refused = await stub.proposeChangeset(proposal("mine", key));
+    expect(refused.ok ? "staged" : refused.error.code).toBe(
+      "idempotency_conflict",
+    );
+    // Another client is not held.
+    const theirs = await stub.proposeChangeset(
+      proposal("theirs", unique("rsv-other")),
+    );
+    expect(theirs.ok).toBe(true);
+    const rows = await runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql
+        .exec(
+          "SELECT COUNT(*) AS n FROM changesets WHERE idempotency_key = ?",
+          key,
+        )
+        .one(),
+    );
+    expect(rows.n).toBe(0);
+  });
+
+  it("lets the key go once its hold is over", async () => {
+    const key = unique("rsv-expiry");
+    const stub = coordinatorFor(env, key);
+    expect(await stub.reserveBranchDiscard(key, "mine")).toBe(true);
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE changeset_discards SET expires_at = 0 WHERE idempotency_key = ?",
+        key,
+      );
+    });
+    const staged = await stub.proposeChangeset(proposal("mine", key));
+    expect(staged.ok).toBe(true);
   });
 });

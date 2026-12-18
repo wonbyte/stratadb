@@ -242,6 +242,29 @@ export function validateChangesetId(id: string): string {
   return id;
 }
 
+/**
+ * How long a discarded branch proposal's key stays refused here
+ * (`reserveDiscard`): long enough for any request of that proposal
+ * still in flight, as the branch's own grace (src/kv/branches.ts
+ * PROPOSING_GRACE_MS, the same hour).
+ */
+export const DISCARD_HOLD_MS = 3_600_000;
+
+/**
+ * The coordinator migration that adds discarded proposals' keys
+ * (version 11): a new table only, which code from before ignores.
+ */
+export const DISCARDS_MIGRATION: Migration["statements"] = [
+  `CREATE TABLE changeset_discards (
+     idempotency_key TEXT NOT NULL,
+     client TEXT NOT NULL,
+     expires_at INTEGER NOT NULL,
+     PRIMARY KEY (idempotency_key, client)
+   ) WITHOUT ROWID`,
+  `CREATE INDEX changeset_discards_by_expiry
+   ON changeset_discards (expires_at)`,
+];
+
 /** The coordinator migration that adds change sets (version 10). */
 export const CHANGESETS_MIGRATION: Migration["statements"] = [
   `CREATE TABLE changesets (
@@ -383,6 +406,22 @@ export class ChangesetEngine {
           }
           return { changeset: viewOf(existing), replayed: true };
         }
+        const discarded =
+          this.sql
+            .exec(
+              `SELECT 1 FROM changeset_discards
+               WHERE idempotency_key = ? AND client = ? AND expires_at > ?`,
+              proposal.idempotencyKey,
+              proposal.client,
+              Date.now(),
+            )
+            .toArray().length > 0;
+        if (discarded) {
+          throw new DomainError(
+            "idempotency_conflict",
+            "the branch this Idempotency-Key proposed was discarded; nothing was staged",
+          );
+        }
         const pending = this.sql
           .exec<{ count: number }>(
             "SELECT COUNT(*) AS count FROM changesets WHERE state = 'pending'",
@@ -429,24 +468,51 @@ export class ChangesetEngine {
   }
 
   /**
+   * Reserves `client`'s `idempotencyKey` for a discard of the branch
+   * being proposed under it (routes/branches.ts): false when a change
+   * set of the client's is staged under the key (the branch must be
+   * followed, not discarded); otherwise, in the same step, the key is
+   * held for DISCARD_HOLD_MS so that `propose` refuses it, and a
+   * proposal still in flight can no longer stage. Repeating it answers
+   * the same. Another client's change set under the key does not count:
+   * this client's proposal could never replay it.
+   */
+  reserveDiscard(idempotencyKey: string, client: string, now: number): boolean {
+    return this.storage.transactionSync(() => {
+      this.sql.exec(
+        `DELETE FROM changeset_discards WHERE (idempotency_key, client) IN
+           (SELECT idempotency_key, client FROM changeset_discards
+            WHERE expires_at <= ? ORDER BY expires_at LIMIT 16)`,
+        now,
+      );
+      const staged =
+        this.sql
+          .exec(
+            "SELECT 1 FROM changesets WHERE idempotency_key = ? AND client = ?",
+            idempotencyKey,
+            client,
+          )
+          .toArray().length > 0;
+      if (staged) {
+        return false;
+      }
+      this.sql.exec(
+        `INSERT INTO changeset_discards (idempotency_key, client, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (idempotency_key, client) DO UPDATE
+         SET expires_at = MAX(expires_at, excluded.expires_at)`,
+        idempotencyKey,
+        client,
+        now + DISCARD_HOLD_MS,
+      );
+      return true;
+    });
+  }
+
+  /**
    * One change set; with `client`, only that client's (null otherwise,
    * so an id of another client's reveals nothing).
    */
-  /**
-   * Whether anything was ever staged under `idempotencyKey` here (and is
-   * still kept), whoever's: a branch being proposed may be discarded only
-   * when nothing was (routes/branches.ts).
-   */
-  stagedUnder(idempotencyKey: string): boolean {
-    return (
-      this.sql
-        .exec(
-          "SELECT 1 FROM changesets WHERE idempotency_key = ?",
-          idempotencyKey,
-        )
-        .toArray().length > 0
-    );
-  }
 
   view(id: string, client: string | null): ChangesetView | null {
     const row = this.row(id);

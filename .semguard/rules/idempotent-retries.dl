@@ -109,7 +109,10 @@ idempotent(settleRestoredKvParts). idempotent(unfenceAfterPromotion).
 idempotent(createBranch). idempotent(branchRead). idempotent(branchScan).
 idempotent(branchWrite). idempotent(branchDiff). idempotent(freezeBranch).
 idempotent(reopenBranch). idempotent(markBranchProposed). idempotent(discardBranch).
-idempotent(branchProposalKey). idempotent(changesetStaged).
+idempotent(branchProposalKey).
+% A discard's reservation answers the same when repeated (changesets.ts
+% reserveDiscard).
+idempotent(reserveBranchDiscard).
 idempotent(searchText). idempotent(searchCheck). idempotent(feedStatus).
 idempotent(applyFeeds). idempotent(getFeeds). idempotent(setFeedPrefix).
 

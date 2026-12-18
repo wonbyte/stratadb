@@ -1044,7 +1044,10 @@ needed:
   statement.
 - **They move with their slot, and are not backed up.** A rebalance or
   a placement's migration carries a slot's branches in its frozen pass
-  (whole, after the slot's rows); a promotion or a restore drops them,
+  (whole, after the slot's rows). Two moves drop them instead: one to a
+  shard still on a release from before branches (during a deploy:
+  deploy before rebalancing), and one a Directory from before live
+  copies left in its `copying` pass. A promotion or a restore drops them,
   and the agent gets 404 `branch_not_found` and starts again. A
   promotion that drops live branches logs `live branches dropped by a
 promotion` (`warn`, with the shard, the slot and `branchesDropped`),
