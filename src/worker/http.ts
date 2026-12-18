@@ -3,8 +3,13 @@
  * single place where errors become HTTP responses, and bounded body readers.
  */
 
-import type { ClientScope, CredentialKind } from "./clients";
-import { DomainError, type ErrorCode } from "../core/errors";
+import type {
+  ClientPolicy,
+  ClientScope,
+  CredentialKind,
+  Delegation,
+} from "./clients";
+import { DomainError, RetryLaterError, type ErrorCode } from "../core/errors";
 import { errorFields, log } from "../core/log";
 import { OverloadedError, RetriesExhaustedError } from "../core/retry";
 
@@ -30,6 +35,14 @@ export interface RequestContext {
   auth: CredentialKind | null;
   /** What the token may touch (clients.ts); nothing before authentication. */
   scope: ClientScope;
+  /**
+   * The operator's guard rails on the client (clients.ts): approvals,
+   * budget, delegation. None before authentication and for the shared
+   * tokens.
+   */
+  policy: ClientPolicy;
+  /** A child token's own facts (delegation.ts); null for any other. */
+  delegation: Delegation | null;
 }
 
 /** A function that answers one route. */
@@ -91,6 +104,12 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   restore_target_not_empty: 409,
   client_exists: 409,
   promotion_refused: 409,
+  // A client's spend or write budget (clients.ts, budget.ts) is used up
+  // until its window resets: Retry-After says when.
+  budget_exceeded: 429,
+  // An operator rejected the transfer's approval, or it expired: nothing
+  // moved, and the transfer id answers so until it is forgotten.
+  approval_refused: 409,
   overloaded: 503,
   unavailable: 503,
   // The deployment's settings are invalid or contradict its data (the
@@ -246,6 +265,14 @@ export const ERROR_GUIDANCE = {
     retryable: false,
     hint: "The copy cannot be put into service as it is; the reason says why.",
   },
+  budget_exceeded: {
+    retryable: true,
+    hint: "Nothing was done: the budget is used up until its window resets; retry after the Retry-After header's seconds.",
+  },
+  approval_refused: {
+    retryable: false,
+    hint: "Nothing moved: an operator rejected this transfer or its approval expired; ask the operator, then send it again under a new transfer id.",
+  },
   overloaded: {
     retryable: true,
     hint: "The service is busy and the outcome is unknown: retry after Retry-After with the same Idempotency-Key.",
@@ -352,6 +379,14 @@ function domainErrorHeaders(
 export function toErrorResponse(error: unknown, requestId: string): Response {
   const retryAfter = { "retry-after": String(RETRY_AFTER_SECONDS) };
   if (error instanceof DomainError) {
+    const own =
+      error instanceof RetryLaterError
+        ? {
+            "retry-after": String(
+              Math.max(1, Math.ceil(error.retryAfterSeconds)),
+            ),
+          }
+        : retryAfter;
     // A client's mistake is its own to see; a 500 is ours, and logged (a
     // 503 is an expected "try again", counted in the metrics instead), by
     // its code: the reason names what the client named (a transfer's
@@ -364,7 +399,7 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
       error.code,
       error.message,
       requestId,
-      domainErrorHeaders(error.code, retryAfter),
+      domainErrorHeaders(error.code, own),
     );
   }
   if (error instanceof OverloadedError) {

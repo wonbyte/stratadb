@@ -25,7 +25,8 @@
 %   this code, identifiers the service makes or counts: the request and
 %   trace ids, shard, copy and client names, the route, method and status,
 %   slots, states and decisions, attempts, versions, fences and move and
-%   promotion ids. A name on the list vouches only for a value that is
+%   promotion ids, and child token ids (`tokenId`: 16 random hex digits
+%   naming a token, never its secret). A name on the list vouches only for a value that is
 %   flat, a member of a name declared one of the service's own record
 %   types (a slot `Move`, a `Promotion`, a transaction record, a request's
 %   context...) that is on that record's list of identifiers (`safe_member`
@@ -134,7 +135,7 @@ found(File, Line, "errorFields of what is not a caught error") :-
 % Names whose values are the service's own identifiers or counts.
 safe_name(F) :-
   ts:property(_, F, _),
-  matchesRegex(F, "^(requestId|clientRequestId|traceId|spanId|shard|sourceShard|fromShard|toShard|copy|client|route|method|status|cache|slot|slots|state|decision|outcome|failure|side|table|attempt|attempts|replayed|existed|consistent|version|mapVersion|commitVersion|fence|moveId|promotionId|suffix|time|ledger)$").
+  matchesRegex(F, "^(requestId|clientRequestId|traceId|spanId|shard|sourceShard|fromShard|toShard|copy|client|route|method|status|cache|slot|slots|state|decision|outcome|failure|side|table|attempt|attempts|replayed|existed|consistent|version|mapVersion|commitVersion|fence|moveId|promotionId|suffix|time|ledger|tokenId)$").
 
 % A flat type: a number, a boolean, a literal, one of the service's state
 % types (unions of string literals: `TxnState`, `ErrorCode`, `Jurisdiction`,

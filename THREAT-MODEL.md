@@ -490,6 +490,62 @@ and the docs site do not ship in the Worker.
     operator action), `authenticated-routes`, and by test/routes/mcp.test.ts.
 - sinks: the data routes (S2, S3, S4), through `handleData`.
 
+### S10 Guard rails for agents: approvals, budgets, minted tokens
+
+- paths: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
+  `decideApproval`, `listApprovals`, `transferStatus`), `src/routes/ledger.ts` (`postTransfer`,
+  `getTransfer`), `src/routes/admin.ts` (`/admin/approvals`), `src/budget/budget.ts` (the Budget object),
+  `src/worker/budget.ts`, `src/routes/data.ts` (`countedWrite`), `src/worker/delegation.ts`,
+  `src/routes/tokens.ts`, `src/worker/auth.ts`
+- reached by: P2, P3 (an AI agent holding their token, or a token minted from it); P5 for the decisions
+- input: a transfer over a client's approval threshold; any write or transfer of a client with a budget;
+  `POST /tokens`, `GET /tokens`, `DELETE /tokens/<id>` and a minted token (`sdbt_...`) on any data route
+- invariants:
+  - I32 A transfer a client's policy holds for approval moves money only when an operator approves it,
+    before it expires, and at most once. It is proposed to its coordinator, which prepares both legs (the
+    money is held, I10) and does not decide while the approval is pending. Approve, reject and expiry are
+    each a compare-and-set on the approval pending and the attempt preparing, in one synchronous storage
+    transaction: exactly one takes effect; an approve at or after the expiry expires it instead; reject
+    and expiry decide the attempt abort in the same step, so its holds are released by the ordinary
+    abort. A rejected or expired record binds its transfer id until it is purged (a retry answers
+    `approval_refused`), so the same id cannot be proposed again to wait for a friendlier decision. Only
+    the admin token decides: `/admin/approvals` is behind the admin token (I2) and no data route, MCP tool
+    or minted token reaches `decideApproval`. The proposing client's own token cannot approve its own
+    transfer. Approval ids name the coordinator object and are otherwise random: they leak no transfer or
+    account id. Enforced: `Coordinator.propose`, `decideApproval`, `refuseApproval`, `recover`; modelled in
+    `specs/approval.spock` (one decision; money moves at most once and only on an approval given in time;
+    a refused transfer moves nothing and holds nothing once settled; the bugs of an approve that ignores
+    the expiry and of decisions without the compare-and-set); checked by semguard
+    `approvals-decided-by-operators` and `admin-token-routes`, and by
+    test/coordinator/approvals.test.ts (races of approve, reject and expiry) and
+    test/routes/guard-rails.test.ts.
+  - I33 A minted token is never more powerful than the token that minted it, and never mints. Its scope is
+    checked to be within its minter's when it is minted (key and account prefixes each under one of the
+    minter's, ledger access no higher, read-only if the minter is) and again on every request; its budget
+    figures are at most the minter's, and it counts against the minter's budget too. It authenticates as
+    its client (its client's rate limit, idempotency keys, approvals), with its client's policy but
+    `delegation` false: it cannot reach `/tokens` (no chains), and it cannot decide approvals (I32). It is
+    stored only as a SHA-256 hash, compared in constant time (I3, I4), in Workers KV under its client's
+    name with the client record's creation time: deleting the client (which also deletes its minted
+    tokens' records), creating it again, revoking the token or its expiry (at most 24 hours) ends it, each
+    within the KV and cache propagation a client token's revocation has. `API_TOKEN` has no policy and
+    cannot mint; an OIDC token can only when the client it is bound to allows delegation. Enforced:
+    `src/worker/delegation.ts` (`narrowScope`, `scopeWithin`, `budgetWithin`, `clientOfChildToken`),
+    `src/worker/auth.ts`; tested by test/worker/delegation.test.ts and test/routes/guard-rails.test.ts.
+  - I34 A client's budget fails closed and is checked before its request is routed. Each write (every
+    request but a read, MCP tool calls included, since they reach `handleData`) and each transfer's amount
+    is reserved in the client's Budget object (and a minted token's own, when it has one) after the
+    request is authenticated and before any shard, coordinator, cache or R2 call; over the limit, the
+    request is refused (429 `budget_exceeded`, nothing done). If the Budget object cannot be reached, a
+    budgeted client's request is refused (503 `unavailable`); a client without a budget never calls it.
+    A reservation is given back only when the request is known to have done nothing (a 4xx, a transfer
+    refused for a definite reason); an unknown outcome stays counted. A transfer is counted once per
+    transfer id and window, so retries are not counted twice. Budget windows are fixed UTC hours and days
+    and the clock only decides which window a reservation falls in. Enforced: `src/worker/budget.ts`,
+    `src/routes/data.ts` (`handleData`, `countedWrite`), `src/routes/ledger.ts` `postTransfer`,
+    `src/budget/budget.ts`; tested by test/budget/budget.test.ts and test/routes/guard-rails.test.ts.
+- sinks: the coordinators (S4), the Budget objects, Workers KV (minted tokens' hashes)
+
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry

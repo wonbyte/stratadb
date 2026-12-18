@@ -12,7 +12,8 @@
 % those rules to know (THREAT-MODEL.md, I5, I7, I21). So the data
 % routes (every src/routes/*.ts but routes/admin.ts and routes/backup.ts,
 % the /admin ones) never name the SHARD, COORDINATOR or DIRECTORY
-% namespace: as a member (`env.SHARD`, `env["SHARD"]`) or a destructured
+% namespace, nor the BUDGET one (a client's budget is reached through
+% src/worker/budget.ts and `budgetFor`, src/budget/budget.ts): as a member (`env.SHARD`, `env["SHARD"]`) or a destructured
 % or local name. Every stub comes from src/cluster/residency.ts (`shardStub`,
 % `directoryStub`, `coordinatorStub`; objects-in-jurisdiction), and those
 % are called only in the modules that own the objects or run operator
@@ -34,19 +35,19 @@ found(File, Line, N) :-
   ts:expr(_, _, Kind, N, File, Line),
   data_route(File),
   matchesRegex(Kind, "^(member|name)$"),
-  matchesRegex(N, "^(SHARD|COORDINATOR|DIRECTORY)$").
+  matchesRegex(N, "^(SHARD|COORDINATOR|DIRECTORY|BUDGET)$").
 found(File, Line, N) :-
   ts:binding(_, _, _, N, File, Line),
   data_route(File),
-  matchesRegex(N, "^(SHARD|COORDINATOR|DIRECTORY)$").
+  matchesRegex(N, "^(SHARD|COORDINATOR|DIRECTORY|BUDGET)$").
 
 stub_maker(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/(cluster/router|coordinator/coordinator|directory/store|shard/(shard|data-rpcs|backup-rpcs|promotion-rpcs)|index|routes/admin|routes/backup|operator/audit|operator/cluster-restore|operator/restore-keys|cluster/residency)\.ts$").
+  matchesRegex(File, "^src/(budget/budget|cluster/router|coordinator/coordinator|directory/store|shard/(shard|data-rpcs|backup-rpcs|promotion-rpcs)|index|routes/admin|routes/backup|operator/audit|operator/cluster-restore|operator/restore-keys|cluster/residency)\.ts$").
 found(File, Line, Helper) :-
   ts:expr(_, _, call, Helper, File, Line),
   startsWith(File, "src/"),
-  matchesRegex(Helper, "^(shardStub|directoryStub|coordinatorStub)$"),
+  matchesRegex(Helper, "^(shardStub|directoryStub|coordinatorStub|budgetStub)$"),
   !stub_maker(File).
 
 % `env`, or a cast of it, read by a computed name.

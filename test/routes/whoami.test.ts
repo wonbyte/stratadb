@@ -80,6 +80,11 @@ describe("GET /whoami", () => {
       client: "default",
       auth: "api-token",
       scope: { keys: null, ledger: "system", accounts: null, readOnly: false },
+      policy: { approval: null, budget: null, delegation: false },
+      budget: { client: null, token: null },
+      delegatedFrom: null,
+      token: null,
+      expiresAt: null,
       limits: LIMITS,
       readOnly: false,
     });
@@ -102,6 +107,11 @@ describe("GET /whoami", () => {
       client: name,
       auth: "client-token",
       scope,
+      policy: { approval: null, budget: null, delegation: false },
+      budget: { client: null, token: null },
+      delegatedFrom: null,
+      token: null,
+      expiresAt: null,
       limits: LIMITS,
       readOnly: false,
     });
@@ -138,7 +148,18 @@ describe("GET /whoami", () => {
     const documented: WhoamiBody = JSON.parse(example ?? "{}");
     expect(documented.limits).toEqual(LIMITS);
     expect(new Set(Object.keys(documented))).toEqual(
-      new Set(["auth", "client", "limits", "readOnly", "scope"]),
+      new Set([
+        "auth",
+        "budget",
+        "client",
+        "delegatedFrom",
+        "expiresAt",
+        "limits",
+        "policy",
+        "readOnly",
+        "scope",
+        "token",
+      ]),
     );
   });
 

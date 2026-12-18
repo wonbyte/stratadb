@@ -6,7 +6,7 @@
  * and all transactional logic live in the Shard Durable Object.
  */
 
-import { NO_SCOPE } from "./worker/clients";
+import { NO_POLICY, NO_SCOPE } from "./worker/clients";
 import { requireBearerToken } from "./worker/auth";
 import { loadConfig } from "./core/config";
 import { DomainError } from "./core/errors";
@@ -52,6 +52,7 @@ import {
 import { handleMcp } from "./routes/mcp";
 
 // Durable Object classes must be exported from the Worker's entry module.
+export { Budget } from "./budget/budget";
 export { Coordinator } from "./coordinator/coordinator";
 export { Directory } from "./directory/directory";
 export { Shard } from "./shard/shard";
@@ -156,6 +157,8 @@ async function route(ctx: RequestContext): Promise<Response> {
   ctx.client = caller.client;
   ctx.auth = caller.auth;
   ctx.scope = caller.scope;
+  ctx.policy = caller.policy;
+  ctx.delegation = caller.delegation;
   if (
     path.startsWith(ADMIN_PREFIX) &&
     ctx.request.method !== "GET" &&
@@ -238,6 +241,8 @@ export default {
       client: "",
       auth: null,
       scope: NO_SCOPE,
+      policy: NO_POLICY,
+      delegation: null,
     };
     const trace: Trace = traceOf(request);
     const response = await respond(ctx);
@@ -264,11 +269,15 @@ export default {
       colo: typeof request.cf?.colo === "string" ? request.cf.colo : "",
     };
     recordRequest(env, metric);
+    const tokenId: string = ctx.delegation?.id ?? "";
     // The path is not logged: it contains keys and account ids, which may
     // be sensitive. The route name and the request id identify the request.
     log("info", "request", {
       requestId: ctx.requestId,
       clientRequestId: clientRequestIdOf(request),
+      // A child token's id (delegation.ts): not a secret, and which
+      // sub-agent of the client made the request.
+      tokenId,
       traceId: trace.traceId,
       spanId: trace.spanId,
       // semguard: -log-fields-flat -- the request's metric: route name, method, status, duration, cache, caller, colo and client name

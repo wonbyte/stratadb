@@ -36,7 +36,12 @@
  * The client's scope is its record's, as for its token.
  */
 
-import { clientByName, validateName, type ClientScope } from "./clients";
+import {
+  clientByName,
+  validateName,
+  type ClientPolicy,
+  type ClientScope,
+} from "./clients";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { isObject } from "../core/validation";
@@ -412,7 +417,11 @@ export async function clientOfOidcToken(
   presented: string,
   requestId: string,
   beforeLookup?: () => Promise<void>,
-): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
+): Promise<{
+  readonly name: string;
+  readonly scope: ClientScope;
+  readonly policy: ClientPolicy;
+} | null> {
   const parts = JWT_PATTERN.exec(presented);
   if (parts === null) {
     return null;
@@ -467,5 +476,5 @@ export async function clientOfOidcToken(
   if (client === null || client.createdAt !== binding.createdAt) {
     return null;
   }
-  return { name: client.name, scope: client.scope };
+  return { name: client.name, scope: client.scope, policy: client.policy };
 }

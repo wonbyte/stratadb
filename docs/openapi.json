@@ -4,7 +4,7 @@
     "title": "stratadb",
     "version": "1",
     "summary": "Key-value storage, ACID transactions and a money-safe double-entry ledger on Cloudflare.",
-    "description": "The data routes of a stratadb deployment: key-value, batch reads, transactions, the ledger, `GET /whoami` and the MCP endpoint. docs/api.md is the reference this document follows, and has every rule in full; a test (test/repo/openapi.test.ts) keeps the two in step.\n\nThe operator routes below `/admin` are deliberately left out: they take only the admin token, which no data token can stand in for, and no application or agent should hold it. docs/api.md, \"Operations\", lists them.\n\nConventions:\n\n- Every route except `GET /health` needs `Authorization: Bearer <token>`: `API_TOKEN`, a per-client token (`sdb_<name>_<secret>`) or a Workers OIDC token. The admin token is refused (401) on every route here.\n- Every `GET` also answers `HEAD`, with the same status and headers and no body.\n- Every response carries `x-request-id` and `traceparent`; an incoming W3C `traceparent` is continued.\n- Every error answers the `Error` schema. Branch on `error`; act on `retryable` and `hint`. A 429 or 503 carries `Retry-After`.\n- A write whose outcome is unknown (any 5xx but `read_only`, `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`) must be retried with the same `Idempotency-Key`, never a new one.\n- Keys are 1 to 512 bytes of UTF-8 and may contain slashes. Put the whole key in the path as one percent-encoded segment (`encodeURIComponent(key)`, so `/` becomes `%2F`), as the TypeScript client does.\n- Calls over a service binding may name themselves in `x-stratadb-caller` (their rate limit budget); stratadb is never to be called from a browser and sends no CORS headers.",
+    "description": "The data routes of a stratadb deployment: key-value, batch reads, transactions, the ledger, `GET /whoami`, minted tokens for sub-agents (`/tokens`) and the MCP endpoint. docs/api.md is the reference this document follows, and has every rule in full; a test (test/repo/openapi.test.ts) keeps the two in step.\n\nThe operator routes below `/admin` are deliberately left out: they take only the admin token, which no data token can stand in for, and no application or agent should hold it. docs/api.md, \"Operations\", lists them.\n\nConventions:\n\n- Every route except `GET /health` needs `Authorization: Bearer <token>`: `API_TOKEN`, a per-client token (`sdb_<name>_<secret>`) or a Workers OIDC token. The admin token is refused (401) on every route here.\n- Every `GET` also answers `HEAD`, with the same status and headers and no body.\n- Every response carries `x-request-id` and `traceparent`; an incoming W3C `traceparent` is continued.\n- Every error answers the `Error` schema. Branch on `error`; act on `retryable` and `hint`. A 429 or 503 carries `Retry-After`.\n- A write whose outcome is unknown (any 5xx but `read_only`, `key_locked`, `stale_map`, `slot_migrating` and `misconfigured`) must be retried with the same `Idempotency-Key`, never a new one.\n- Keys are 1 to 512 bytes of UTF-8 and may contain slashes. Put the whole key in the path as one percent-encoded segment (`encodeURIComponent(key)`, so `/` becomes `%2F`), as the TypeScript client does.\n- Calls over a service binding may name themselves in `x-stratadb-caller` (their rate limit budget); stratadb is never to be called from a browser and sends no CORS headers.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -50,6 +50,10 @@
     {
       "name": "mcp",
       "description": "The Model Context Protocol server"
+    },
+    {
+      "name": "tokens",
+      "description": "Short-lived tokens a client mints for its sub-agents"
     }
   ],
   "paths": {
@@ -131,7 +135,7 @@
         "tags": ["service"],
         "operationId": "whoami",
         "summary": "What the calling token may do: call it first",
-        "description": "Reads nothing stored: the caller's client name, kind of credential, scope, the request limits and whether the deployment is read-only. See docs/api.md, \"Who am I\".",
+        "description": "The caller's client name, kind of credential, scope, policy (approvals, budget, delegation), where its budgets stand, for a minted token its parent and expiry, the request limits and whether the deployment is read-only. Reads nothing stored but a budgeted client's counters. See docs/api.md, \"Who am I\".",
         "responses": {
           "200": {
             "description": "The caller",
@@ -1069,7 +1073,7 @@
         "tags": ["ledger"],
         "operationId": "ledgerTransfer",
         "summary": "Move money between two accounts, exactly once per transfer id",
-        "description": "The `Idempotency-Key` is the transfer id: the same id again returns the stored transfer (200, `Idempotent-Replayed: true`) and moves no money; with different parameters it is a 409. Treat transfer ids as one namespace for the whole deployment and never reuse one. A refused transfer is not remembered. A 503 means the outcome is unknown: retry with the same id.",
+        "description": "The `Idempotency-Key` is the transfer id: the same id again returns the stored transfer (200, `Idempotent-Replayed: true`) and moves no money; with different parameters it is a 409. Treat transfer ids as one namespace for the whole deployment and never reuse one. A refused transfer is not remembered. A 503 means the outcome is unknown: retry with the same id. A client whose policy holds transfers above a threshold for an operator's approval gets 202 instead: the money is held, nothing has moved, and `GET /ledger/transfers/{transferId}` follows it; a retry answers the same approval. Over the client's spend budget: 429 `budget_exceeded`.",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -1129,6 +1133,16 @@
               }
             }
           },
+          "202": {
+            "description": "Waiting for an operator's approval: the money is held, nothing has moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingApproval"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -1149,6 +1163,212 @@
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/ledger/transfers/{transferId}": {
+      "get": {
+        "tags": ["ledger"],
+        "operationId": "ledgerTransferStatus",
+        "summary": "Where a coordinated transfer stands: above all one waiting for approval",
+        "description": "Known while it waits for approval and for a day after it is decided; a transfer run on one shard leaves no record (404): send it again with the same `Idempotency-Key` to learn its outcome. Needs ledger access `read`; a client with account prefixes reads only transfer ids, and debited accounts, under them.",
+        "parameters": [
+          {
+            "name": "transferId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The transfer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/tokens": {
+      "get": {
+        "tags": ["tokens"],
+        "operationId": "listTokens",
+        "summary": "The live tokens this client minted (never the tokens)",
+        "description": "Needs a client whose policy allows delegation; a minted token may not.",
+        "responses": {
+          "200": {
+            "description": "The tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["tokens"],
+                  "properties": {
+                    "tokens": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ChildToken"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "tags": ["tokens"],
+        "operationId": "mintToken",
+        "summary": "Mint a short-lived token for a sub-agent, within this token's scope",
+        "description": "Fields of `scope` left out are the caller's; those given must be within it (key and account prefixes each under one of the caller's, ledger access no higher, read-only if the caller is), else 403. A `budget` is at most the caller's, and the child's writes and transfers count against both. Lives `ttlSeconds` (60 to 86400, default 3600). The token is in this answer only. A minted token cannot mint.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 86400
+                  },
+                  "scope": {
+                    "type": "object"
+                  },
+                  "budget": {
+                    "$ref": "#/components/schemas/Budget"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Minted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChildToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/tokens/{id}": {
+      "delete": {
+        "tags": ["tokens"],
+        "operationId": "revokeToken",
+        "summary": "Revoke a token this client minted",
+        "description": "Idempotent. It stops working within about two minutes everywhere.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{16}$"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
@@ -1435,7 +1655,7 @@
         }
       },
       "RateLimited": {
-        "description": "`rate_limited`: retry after `Retry-After`; nothing was done.",
+        "description": "`rate_limited` or `budget_exceeded` (the client's budget is used up until its window resets): retry after `Retry-After`; nothing was done.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/RetryAfter"
@@ -1515,6 +1735,8 @@
               "restore_target_not_empty",
               "client_exists",
               "promotion_refused",
+              "budget_exceeded",
+              "approval_refused",
               "overloaded",
               "unavailable",
               "misconfigured",
@@ -1572,7 +1794,7 @@
           },
           "auth": {
             "type": "string",
-            "enum": ["api-token", "client-token", "oidc"]
+            "enum": ["api-token", "client-token", "delegated-token", "oidc"]
           },
           "scope": {
             "$ref": "#/components/schemas/Scope"
@@ -1583,6 +1805,33 @@
           "readOnly": {
             "type": "boolean",
             "description": "Whether the deployment is in maintenance mode: every write answers 503 `read_only`."
+          },
+          "policy": {
+            "$ref": "#/components/schemas/Policy"
+          },
+          "budget": {
+            "type": "object",
+            "description": "Where the budgets stand now: `client` (the client's), `token` (a minted token's own); each null for none, else `{ transfer?, write? }` of `{ limit, used, remaining, resetAt }` (used and remaining null when the budget could not be read).",
+            "properties": {
+              "client": {
+                "type": ["object", "null"]
+              },
+              "token": {
+                "type": ["object", "null"]
+              }
+            }
+          },
+          "delegatedFrom": {
+            "type": ["string", "null"],
+            "description": "For a minted token: the client that minted it (the same as `client`)."
+          },
+          "token": {
+            "type": ["object", "null"],
+            "description": "For a minted token: its `id`, `label`, `expiresAt` and own `budget`."
+          },
+          "expiresAt": {
+            "type": ["integer", "null"],
+            "description": "For a minted token: when it stops working, in milliseconds since the epoch."
           }
         }
       },
@@ -2000,6 +2249,179 @@
                 "type": "string"
               }
             }
+          }
+        }
+      },
+      "Policy": {
+        "type": "object",
+        "description": "The operator's guard rails on a client (docs/api.md, \"Guard rails for agents\").",
+        "required": ["approval", "budget", "delegation"],
+        "properties": {
+          "approval": {
+            "type": ["object", "null"],
+            "description": "Transfers of more than `transferOverMinor` out of an account under `accounts` (every account when null) wait for an operator's approval for at most `ttlSeconds`.",
+            "properties": {
+              "transferOverMinor": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "accounts": {
+                "type": ["array", "null"],
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ttlSeconds": {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 604800
+              }
+            }
+          },
+          "budget": {
+            "$ref": "#/components/schemas/Budget"
+          },
+          "delegation": {
+            "type": "boolean",
+            "description": "Whether the client may mint tokens for sub-agents."
+          }
+        }
+      },
+      "Budget": {
+        "type": ["object", "null"],
+        "description": "Per fixed UTC window: minor units transfers may move out per day, write requests per hour; null for no limit.",
+        "properties": {
+          "transferMinorPerDay": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "writesPerHour": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          }
+        }
+      },
+      "PendingApproval": {
+        "type": "object",
+        "required": ["status", "approvalId", "transferId", "expiresAt"],
+        "properties": {
+          "status": {
+            "const": "pending_approval"
+          },
+          "approvalId": {
+            "type": "string"
+          },
+          "transferId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "expiresAt": {
+            "type": "integer",
+            "description": "When the approval expires and the money is released, in milliseconds since the epoch."
+          }
+        }
+      },
+      "TransferStatus": {
+        "type": "object",
+        "required": [
+          "transferId",
+          "fromAccount",
+          "toAccount",
+          "amount",
+          "status",
+          "approvalId",
+          "client",
+          "requestedAt",
+          "expiresAt",
+          "failure"
+        ],
+        "properties": {
+          "transferId": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "fromAccount": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "toAccount": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "amount": {
+            "$ref": "#/components/schemas/Amount"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending_approval",
+              "approved",
+              "preparing",
+              "committing",
+              "committed",
+              "aborting",
+              "aborted",
+              "rejected",
+              "expired"
+            ]
+          },
+          "approvalId": {
+            "type": ["string", "null"]
+          },
+          "client": {
+            "type": ["string", "null"]
+          },
+          "requestedAt": {
+            "type": ["integer", "null"]
+          },
+          "expiresAt": {
+            "type": ["integer", "null"]
+          },
+          "failure": {
+            "type": ["object", "null"],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "ChildToken": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "createdAt",
+          "expiresAt",
+          "scope",
+          "budget"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$"
+          },
+          "label": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope"
+          },
+          "budget": {
+            "$ref": "#/components/schemas/Budget"
+          },
+          "token": {
+            "type": "string",
+            "description": "`sdbt_<client>_<id>_<secret>`: in the answer to a mint only."
+          },
+          "delegatedFrom": {
+            "type": "string"
           }
         }
       }

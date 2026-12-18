@@ -44,6 +44,8 @@ export const ERROR_CODES = [
   "restore_target_not_empty",
   "client_exists",
   "promotion_refused",
+  "budget_exceeded",
+  "approval_refused",
   "overloaded",
   "unavailable",
   "misconfigured",
@@ -82,6 +84,21 @@ export class DomainError extends Error {
     super(reason);
     this.name = "DomainError";
     this.code = code;
+  }
+}
+
+/**
+ * A domain error that knows when sending the request again can succeed
+ * (a budget's window resets then): the response's Retry-After, in
+ * seconds, instead of the default. Stays in this isolate: a Failure that
+ * crosses RPC carries only its code and reason.
+ */
+export class RetryLaterError extends DomainError {
+  readonly retryAfterSeconds: number;
+
+  constructor(code: ErrorCode, reason: string, retryAfterSeconds: number) {
+    super(code, reason);
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 

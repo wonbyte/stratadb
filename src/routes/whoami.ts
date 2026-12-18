@@ -1,11 +1,14 @@
 /**
  * GET /whoami: what the calling credential may do, so that a client (an
  * AI agent above all) can find out before it tries, instead of learning
- * from 403s. It reads nothing but the request's own identity, scope and
- * the runtime configuration: no Durable Object, cache or R2 object.
+ * from 403s. It reads the request's own identity, scope and policy, the
+ * runtime configuration and, for a client with a budget only, its
+ * Budget object's counters (src/budget/budget.ts): no other Durable
+ * Object, no cache or R2 object.
  *
  * Like every data route it is authenticated, by any data credential
- * (`API_TOKEN`, a client token, a Workers OIDC token); the admin token
+ * (`API_TOKEN`, a client token, a token a client minted, a Workers OIDC
+ * token); the admin token
  * opens only /admin and is refused here (THREAT-MODEL.md, I2). It holds
  * no secret: never a token or its hash, only the caller's own name and
  * scope, which its operator gave it.
@@ -30,6 +33,7 @@ import {
 import { MAX_LARGE_VALUE_BYTES } from "../kv/large-values";
 import { MAX_TTL_SECONDS } from "./kv";
 import { dispatch, jsonResponse, type RequestContext } from "../worker/http";
+import { budgetViews } from "../worker/budget";
 
 /**
  * The limits a request is checked against, from where each is defined.
@@ -64,13 +68,33 @@ export const LIMITS = {
 
 /** GET /whoami. */
 async function whoami(ctx: RequestContext): Promise<Response> {
-  const config = await loadConfig(ctx.env);
+  const [config, budget] = await Promise.all([
+    loadConfig(ctx.env),
+    budgetViews(ctx),
+  ]);
   return jsonResponse(200, {
     client: ctx.client,
     auth: ctx.auth,
     // The scope as enforced (ClientScope, clients.ts): keys, ledger,
     // accounts and readOnly, each filled in.
     scope: ctx.scope,
+    // The operator's guard rails (ClientPolicy): approvals, budget and
+    // delegation; for a child token, its parent's, delegating nothing.
+    policy: ctx.policy,
+    // Where each budget stands now: the client's, and a child token's own.
+    budget,
+    // For a child token (delegation.ts): its parent, id, label and expiry.
+    delegatedFrom: ctx.delegation === null ? null : ctx.client,
+    token:
+      ctx.delegation === null
+        ? null
+        : {
+            id: ctx.delegation.id,
+            label: ctx.delegation.label,
+            expiresAt: ctx.delegation.expiresAt,
+            budget: ctx.delegation.budget,
+          },
+    expiresAt: ctx.delegation?.expiresAt ?? null,
     limits: LIMITS,
     readOnly: config.readOnly,
   });

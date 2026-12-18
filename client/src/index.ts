@@ -132,6 +132,8 @@ export type StrataErrorCode =
   | "restore_target_not_empty"
   | "client_exists"
   | "promotion_refused"
+  | "budget_exceeded"
+  | "approval_refused"
   | "overloaded"
   | "unavailable"
   | "misconfigured"
@@ -468,6 +470,38 @@ export interface Transfer {
   readonly toAccount: string;
   readonly amount: number;
   readonly replayed: boolean;
+  /**
+   * "pending_approval" when the token's policy holds it for an operator:
+   * its money is held, nothing moved; follow it with `transferStatus`.
+   */
+  readonly status: "committed" | "pending_approval";
+  readonly approvalId?: string;
+  /** When a pending approval expires, in milliseconds since the epoch. */
+  readonly expiresAt?: number;
+}
+
+/** Where a coordinated transfer stands (`transferStatus`). */
+export interface TransferStatus {
+  readonly transferId: string;
+  readonly fromAccount: string;
+  readonly toAccount: string;
+  readonly amount: number;
+  /** "pending_approval", "approved", "committed", "rejected", "expired"... */
+  readonly status: string;
+  readonly approvalId: string | null;
+  readonly expiresAt: number | null;
+  readonly failure: { readonly code: string; readonly reason: string } | null;
+}
+
+/** A token minted for a sub-agent (`mintToken`); `token` only when minted. */
+export interface ChildToken {
+  readonly id: string;
+  readonly label: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly scope: Whoami["scope"];
+  readonly budget: Readonly<Record<string, number | null>> | null;
+  readonly token?: string;
 }
 
 /** What the calling token may do (`whoami`). */
@@ -475,7 +509,8 @@ export interface Whoami {
   /** "default" for `API_TOKEN`, otherwise the client's name. */
   readonly client: string;
   /** Which kind of credential the request authenticated with. */
-  readonly auth: "api-token" | "client-token" | "oidc" | (string & {});
+  readonly auth:
+    "api-token" | "client-token" | "delegated-token" | "oidc" | (string & {});
   readonly scope: {
     /** Key prefixes it may read and write; null for every key. */
     readonly keys: readonly string[] | null;
@@ -486,6 +521,13 @@ export interface Whoami {
     /** True when it may only read: every write answers 403 `forbidden`. */
     readonly readOnly: boolean;
   };
+  /** The operator's guard rails: approval, budget, delegation. */
+  readonly policy?: Readonly<Record<string, unknown>>;
+  /** Where its budgets stand: the client's, and a minted token's own. */
+  readonly budget?: Readonly<Record<string, unknown>>;
+  /** For a minted token: its parent client, and when it expires. */
+  readonly delegatedFrom?: string | null;
+  readonly expiresAt?: number | null;
   /** The size and count limits requests are checked against. */
   readonly limits: Readonly<Record<string, number>>;
   /** True while the deployment is in maintenance mode: writes answer 503. */
@@ -619,6 +661,48 @@ export class Strata {
       signal: options.signal,
     });
     return json<Whoami>(response);
+  }
+
+  /**
+   * Mints a short-lived token for a sub-agent, within this token's scope
+   * and budget (fields left out are this token's). Needs a client whose
+   * policy allows delegation. The token is in the answer only.
+   */
+  async mintToken(
+    request: {
+      label?: string;
+      ttlSeconds?: number;
+      scope?: Partial<Whoami["scope"]>;
+      budget?: { transferMinorPerDay?: number; writesPerHour?: number };
+    } = {},
+    options: CallOptions = {},
+  ): Promise<ChildToken & { readonly token: string }> {
+    const response = await this.send({
+      method: "POST",
+      path: "/tokens",
+      json: request,
+      signal: options.signal,
+    });
+    return json<ChildToken & { readonly token: string }>(response);
+  }
+
+  /** The live tokens this client minted; never their secrets. */
+  async listTokens(options: CallOptions = {}): Promise<ChildToken[]> {
+    const response = await this.send({
+      method: "GET",
+      path: "/tokens",
+      signal: options.signal,
+    });
+    return json<{ tokens: ChildToken[] }>(response).tokens;
+  }
+
+  /** Revokes a minted token by its id. Idempotent. */
+  async revokeToken(id: string, options: CallOptions = {}): Promise<void> {
+    await this.send({
+      method: "DELETE",
+      path: `/tokens/${segment(id, "id")}`,
+      signal: options.signal,
+    });
   }
 
   /**
@@ -1405,7 +1489,28 @@ export class LedgerApi {
     return json<EntryPage>(response);
   }
 
-  /** Moves money, exactly once per transfer id. */
+  /**
+   * Where a transfer run by a coordinator stands: one waiting for
+   * approval, and for a day after it is decided. Null when none is known
+   * (one run on a single shard: send it again with the same id).
+   */
+  async transferStatus(
+    transferId: string,
+    options: CallOptions = {},
+  ): Promise<TransferStatus | null> {
+    const response = await this.client.send({
+      method: "GET",
+      path: `/ledger/transfers/${segment(transferId, "transferId")}`,
+      accept: [404],
+      signal: options.signal,
+    });
+    return response.status === 404 ? null : json<TransferStatus>(response);
+  }
+
+  /**
+   * Moves money, exactly once per transfer id. A transfer the token's
+   * policy holds for an operator comes back `status: "pending_approval"`.
+   */
   async transfer(
     request: TransferRequest,
     options: CallOptions = {},
@@ -1421,10 +1526,25 @@ export class LedgerApi {
       },
       signal: options.signal,
     });
-    const body = json<Omit<Transfer, "replayed">>(response);
+    if (response.status === 202) {
+      const pending =
+        json<Pick<Transfer, "transferId" | "approvalId" | "expiresAt">>(
+          response,
+        );
+      return {
+        fromAccount: request.from,
+        toAccount: request.to,
+        amount: request.amount,
+        ...pending,
+        replayed: false,
+        status: "pending_approval",
+      };
+    }
+    const body = json<Omit<Transfer, "replayed" | "status">>(response);
     return {
       ...body,
       replayed: response.headers.get("idempotent-replayed") === "true",
+      status: "committed",
     };
   }
 }

@@ -18,6 +18,7 @@ declare namespace Cloudflare {
     readonly COORDINATOR: DurableObjectNamespace<
       import("./coordinator/coordinator").Coordinator
     >;
+    readonly BUDGET: DurableObjectNamespace<import("./budget/budget").Budget>;
     readonly API_TOKEN_NEXT?: string;
     readonly ADMIN_TOKEN_NEXT?: string;
     /**

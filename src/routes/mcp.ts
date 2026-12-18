@@ -104,6 +104,7 @@ const INSTRUCTIONS = [
   "Writes are applied at most once per idempotency key. Each write tool returns the `idempotencyKey` it used (generated when you pass none); if a write fails with an outcome that may be unknown (`unavailable`, `overloaded`, `transfer_in_progress`, `internal`, or no answer at all), retry it with that same `idempotency_key` (for a transfer, the same `transfer_id`), never a new one. `read_only`, `rate_limited`, `key_locked`, `stale_map` and `slot_migrating` changed nothing: wait `retryAfter` seconds and retry.",
   "Avoid lost updates: read with `kv_get`, then write with `if_version`, or commit with `transaction_commit` listing every key you read; `precondition_failed` and `transaction_conflict` mean re-read and try again.",
   "Keys that are listed, followed or read in one transaction share a {hash tag}, such as `{order:42}:lines`. Ledger amounts are integers in minor units.",
+  'Guard rails an operator may set on this token: a large transfer may answer `status: "pending_approval"` (held, nothing moved; follow it with `transfer_status`, an operator decides), and `budget_exceeded` means its spend or write budget is used up until `retryAfter` seconds pass. With delegation allowed, `token_mint` gives a sub-agent a narrower, short-lived token.',
   "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
 ].join(" ");
 
@@ -168,6 +169,10 @@ type McpToolName =
   | "ledger_get_account"
   | "ledger_list_entries"
   | "ledger_transfer"
+  | "transfer_status"
+  | "token_mint"
+  | "token_list"
+  | "token_revoke"
   | "whoami";
 
 interface Tool {
@@ -748,7 +753,7 @@ const TOOLS: readonly Tool[] = [
     name: "ledger_transfer",
     title: "Transfer money",
     description:
-      "Moves `amount` (a positive integer in minor units) from one account to another, at most once per `transfer_id`: choose a new, unique id for each transfer and keep it. Repeating the same call replays the stored transfer (`replayed: true`) and moves no money; the same id with other parameters is `idempotency_conflict`. On an unknown outcome (`unavailable`, `transfer_in_progress`), retry with the same transfer_id. `insufficient_funds` means nothing moved.",
+      "Moves `amount` (a positive integer in minor units) from one account to another, at most once per `transfer_id`: choose a new, unique id for each transfer and keep it. Repeating the same call replays the stored transfer (`replayed: true`) and moves no money; the same id with other parameters is `idempotency_conflict`. On an unknown outcome (`unavailable`, `transfer_in_progress`), retry with the same transfer_id. `insufficient_funds` means nothing moved. A transfer the token's policy holds for an operator answers `status: \"pending_approval\"` with an `approvalId` and `expiresAt`: its money is held and nothing has moved; follow it with transfer_status, never by sending it under a new id. `approval_refused` means an operator rejected it or it expired; `budget_exceeded` means the token's budget is used up until `retryAfter` seconds pass.",
     inputSchema: object(
       {
         transfer_id: {
@@ -776,8 +781,85 @@ const TOOLS: readonly Tool[] = [
     }),
     read: async (response) => ({
       ok: true,
-      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+      value:
+        response.status === 202
+          ? await jsonBody(response)
+          : {
+              ...(await jsonBody(response)),
+              status: "committed",
+              replayed: replayed(response),
+            },
     }),
+  },
+  {
+    name: "transfer_status",
+    title: "Follow a transfer",
+    description:
+      "Where a transfer run by a coordinator stands, above all one waiting for approval: `pending_approval`, `approved`, `committed`, `rejected`, `expired` (nothing moved), or a step of the commit. Known while it waits and for a day after; `not_found` for one run on a single shard: send it again with the same transfer_id to learn its outcome.",
+    inputSchema: object({ transfer_id: ID }, ["transfer_id"]),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: `/ledger/transfers/${encode(str(args, "transfer_id"))}`,
+    }),
+  },
+  {
+    name: "token_mint",
+    title: "Mint a token for a sub-agent",
+    description:
+      "Mints a short-lived token for a sub-agent, at most as powerful as this one: `scope` fields left out are this token's, those given must be within it (key and account prefixes under this token's, ledger access no higher, read-only if this one is); a `budget` at most this token's, counted against both. Lives `ttl_seconds` (default 3600, at most 86400). Answers the token once: hand it to the sub-agent, never log it. Needs a client whose policy allows delegation; a minted token cannot mint.",
+    inputSchema: object({
+      label: { type: "string", minLength: 1, maxLength: 64 },
+      ttl_seconds: { type: "integer", minimum: 60, maximum: 86_400 },
+      scope: {
+        type: "object",
+        description:
+          "Any of keys (key prefixes or null), ledger (none, read, write, system), accounts (account id prefixes or null) and readOnly.",
+      },
+      budget: {
+        type: "object",
+        description: "Any of transferMinorPerDay and writesPerHour.",
+      },
+    }),
+    annotations: write(false, false),
+    build: (args) => ({
+      method: "POST",
+      path: "/tokens",
+      json: {
+        label: args["label"],
+        ttlSeconds: args["ttl_seconds"],
+        scope: args["scope"],
+        budget: args["budget"],
+      },
+    }),
+  },
+  {
+    name: "token_list",
+    title: "List minted tokens",
+    description:
+      "Lists the live tokens this client minted: id, label, scope, budget and expiry, never the tokens themselves.",
+    inputSchema: object({}),
+    annotations: READ,
+    build: () => ({ method: "GET", path: "/tokens" }),
+  },
+  {
+    name: "token_revoke",
+    title: "Revoke a minted token",
+    description:
+      "Revokes a token this client minted, by its id. It stops working within about two minutes everywhere. Revoking one already gone succeeds.",
+    inputSchema: object(
+      { id: { type: "string", minLength: 16, maxLength: 16 } },
+      ["id"],
+    ),
+    annotations: write(true, true),
+    build: (args) => ({
+      method: "DELETE",
+      path: `/tokens/${encode(str(args, "id"))}`,
+    }),
+    read: async (response) => {
+      await response.body?.cancel();
+      return { ok: true, value: { revoked: true } };
+    },
   },
   {
     name: "whoami",
@@ -1045,6 +1127,8 @@ async function callTool(
     client: ctx.client,
     auth: ctx.auth,
     scope: ctx.scope,
+    policy: ctx.policy,
+    delegation: ctx.delegation,
   });
   let outcome: ToolOutcome;
   if (response.status >= 400) {

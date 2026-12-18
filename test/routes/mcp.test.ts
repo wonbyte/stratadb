@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageText from "../../package.json?raw";
 import { DEFAULT_CONFIG, type RuntimeConfig } from "../../src/core/config";
-import { FULL_SCOPE } from "../../src/worker/clients";
+import { FULL_SCOPE, NO_POLICY } from "../../src/worker/clients";
 import type { RequestContext } from "../../src/worker/http";
 import {
   answerMcp,
@@ -185,6 +185,10 @@ describe("MCP protocol", () => {
       "ledger_get_account",
       "ledger_list_entries",
       "ledger_transfer",
+      "transfer_status",
+      "token_mint",
+      "token_list",
+      "token_revoke",
       "whoami",
     ]);
     const reads = new Set([
@@ -195,6 +199,8 @@ describe("MCP protocol", () => {
       "transaction_read",
       "ledger_get_account",
       "ledger_list_entries",
+      "transfer_status",
+      "token_list",
       "whoami",
     ]);
     for (const entry of listed.tools) {
@@ -626,6 +632,8 @@ describe("MCP tool requests (injected route)", () => {
       client: "default",
       auth: "api-token",
       scope: FULL_SCOPE,
+      policy: NO_POLICY,
+      delegation: null,
     };
   }
 

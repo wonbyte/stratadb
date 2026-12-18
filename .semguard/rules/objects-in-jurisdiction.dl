@@ -31,7 +31,7 @@ found(File, Line, Namespace) :-
   ts:expr(Callee, _, member, get, _, _),
   ts:operand(Callee, 0, Target),
   ts:expr(Target, _, member, Namespace, _, _),
-  matchesRegex(Namespace, "^(SHARD|DIRECTORY|COORDINATOR)$"),
+  matchesRegex(Namespace, "^(SHARD|DIRECTORY|COORDINATOR|BUDGET)$"),
   !helper(File).
 
 found(File, Line, What)

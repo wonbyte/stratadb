@@ -40,6 +40,7 @@ src/admin.ts:6 secrets-only-in-secretFor
 src/aliases.ts:10 r2-writers-typed
 src/aliases.ts:13 cache-namespace-typed
 src/aliases.ts:6 kv-writers-typed
+src/approvals.ts:9 approvals-decided-by-operators
 src/backup/backup.ts:18 no-await-in-transactionSync
 src/backup/changelog.ts:17 export-cursor-writers
 src/backup/changelog.ts:18 export-cursor-writers

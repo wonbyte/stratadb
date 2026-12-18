@@ -927,10 +927,24 @@ describe("client scopes", () => {
     const body = JSON.stringify({
       name,
       scope: { keys, ledger: "system", accounts },
+      // The longest policy too: as many approval account prefixes as a
+      // scope has, and the largest figures.
+      policy: {
+        approval: {
+          transferOverMinor: 1_000_000_000_000,
+          accounts,
+          ttlSeconds: 604_800,
+        },
+        budget: {
+          transferMinorPerDay: Number.MAX_SAFE_INTEGER,
+          writesPerHour: Number.MAX_SAFE_INTEGER,
+        },
+        delegation: true,
+      },
     });
     expect(body.length).toBeGreaterThan(60_000);
     expect(body.length).toBeLessThanOrEqual(MAX_CREATE_CLIENT_BODY_BYTES);
-    expect(MAX_CREATE_CLIENT_BODY_BYTES, "as docs/api.md says").toBe(77_410);
+    expect(MAX_CREATE_CLIENT_BODY_BYTES, "as docs/api.md says").toBe(93_087);
     const created = await call("/admin/clients", {
       method: "POST",
       headers: { "content-type": "application/json" },

@@ -137,6 +137,12 @@ export default defineConfig({
         worker: NAME,
         exportName: "Coordinator",
       }),
+      // BUDGET: one object per client with a budget (policy.budget),
+      // counting its spend and writes (src/budget/budget.ts).
+      BUDGET: bindings.durableObject({
+        worker: NAME,
+        exportName: "Budget",
+      }),
       // The running version's id and upload time, reported by /health.
       CF_VERSION_METADATA: bindings.versionMetadata(),
       // RATE_LIMITER: requests from the internet, per client for an
@@ -166,6 +172,7 @@ export default defineConfig({
       Shard: exports.durableObject({ storage: "sqlite" }),
       Directory: exports.durableObject({ storage: "sqlite" }),
       Coordinator: exports.durableObject({ storage: "sqlite" }),
+      Budget: exports.durableObject({ storage: "sqlite" }),
     },
   },
 });

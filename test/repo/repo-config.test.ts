@@ -72,7 +72,7 @@ describe("cloudflare.config.ts", () => {
       objects
         .map(([name]) => name)
         .sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)),
-    ).toEqual(["COORDINATOR", "DIRECTORY", "SHARD"]);
+    ).toEqual(["BUDGET", "COORDINATOR", "DIRECTORY", "SHARD"]);
     for (const [name, binding] of objects) {
       expect(binding.worker, name).toBe(worker.name);
     }

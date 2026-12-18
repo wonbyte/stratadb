@@ -100,6 +100,14 @@ export function routeNameOf(pathname: string): string {
       if (parts.length === 3 && second === "transfers") {
         return "/ledger/transfers";
       }
+      if (
+        parts.length === 4 &&
+        second === "transfers" &&
+        third !== undefined &&
+        third !== ""
+      ) {
+        return "/ledger/transfers/status";
+      }
       if (second === "accounts" && third !== undefined && third !== "") {
         if (parts.length === 4) {
           return "/ledger/accounts";
@@ -109,6 +117,12 @@ export function routeNameOf(pathname: string): string {
         }
       }
       return "other";
+    case "tokens":
+      return parts.length === 2
+        ? "/tokens"
+        : parts.length === 3 && second !== ""
+          ? "/tokens/id"
+          : "other";
     case "admin":
       return "/admin";
     case "mcp":
