@@ -474,6 +474,7 @@ async function handle(db: Strata, key: string): Promise<Response> {
 | `timeoutMs`       | 10000   | how long one attempt may take, body included; 0 for no limit |
 | `maxRetryAfterMs` | 30000   | a longer `Retry-After` is thrown, not waited out             |
 | `fetch`           |         | a `fetch` to use instead of the global one; needs `url`      |
+| `traceContext`    |         | `() => { traceparent?, requestId? }`, read once per call     |
 
 `token`, `caller` and `url` are checked when the client is made, and a
 `TypeError` names the one that is wrong without quoting it: the token
@@ -483,6 +484,29 @@ the network in the clear) except to this machine (`localhost`,
 `127.0.0.1`, `[::1]`, for `npm run dev`) or with a `binding` (and no
 `fetch`, which would send the requests itself), where the URL only names
 the requests.
+
+`traceContext` lets stratadb's logs be matched with your own: a W3C
+`traceparent` it sends is logged by its trace id (`traceId`), and a
+`requestId` as `clientRequestId`, beside stratadb's own request id. Each
+is sent only when well formed (`traceparent` lower-case
+`00-<32 hex>-<16 hex>-<2 hex>`, neither id all zeros; `requestId` 1 to 64
+of `A-Z a-z 0-9 _ -`); anything else, or a hook that throws, is dropped
+without failing the call, and neither is ever put in an error. From a
+Worker whose spans Cloudflare records (an agent with
+[agent tracing](../docs/agents.md#tracing-your-agent)):
+
+```ts
+import { tracing } from "cloudflare:workers";
+
+const db = new Strata({
+  binding: env.STRATADB,
+  token: env.STRATADB_TOKEN,
+  traceContext: () => {
+    const span = tracing.getActiveSpan()?.spanContext();
+    return span && { traceparent: `00-${span.traceId}-${span.spanId}-01` };
+  },
+});
+```
 
 An answer is read up to `MAX_RESPONSE_BYTES` (64 MiB, above the largest
 stratadb sends: a 25 MiB value, or a batch read of 100 inline values

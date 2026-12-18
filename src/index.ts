@@ -299,11 +299,13 @@ export default {
   async fetch(request, env, executionContext): Promise<Response> {
     // Date.now() is used for the duration only, never for ordering.
     const startedAt = Date.now();
+    const trace: Trace = traceOf(request);
     const ctx: RequestContext = {
       request,
       env,
       url: new URL(request.url),
       requestId: requestIdFor(request),
+      traceId: trace.traceId,
       waitUntil: (work) => executionContext.waitUntil(work),
       client: "",
       auth: null,
@@ -312,7 +314,6 @@ export default {
       delegation: null,
       grantId: null,
     };
-    const trace: Trace = traceOf(request);
     const response = await respond(ctx);
 
     response.headers.set(REQUEST_ID_HEADER, ctx.requestId);

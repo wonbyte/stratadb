@@ -756,6 +756,108 @@ tokens it minted, its OAuth connectors, its MCP tool calls.
   `conflicted` with `failure: "client_suspended"`, nothing written:
   propose it again once you are resumed, if it is still wanted.
 
+## Tracing your agent
+
+Cloudflare's agent tracing records what an agent built on the Agents SDK
+does as OpenTelemetry GenAI spans: an `invoke_agent` span, and under it a
+`chat` span per model call and an `execute_tool` span per tool call,
+with `gen_ai.agent.name`, `gen_ai.agent.id` and `gen_ai.conversation.id`.
+The agent sends them through an `otlp` binding (`env.OTLP`) to the
+Agents dashboard, which keeps them 7 days and can export them to other
+OpenTelemetry destinations. stratadb is one of the tools such an agent
+calls; it is not an agent, and records no spans of its own.
+
+**stratadb keeps Workers traces off.** The platform's spans for a Worker
+record each request's URL (`url.full`, `url.path`), and stratadb's paths
+hold keys and account ids, which nothing it records may carry
+([THREAT-MODEL](../THREAT-MODEL.md) G1). So its Worker has
+`observability.traces.enabled` false in `cloudflare.config.ts` (a test
+holds it there), adds no spans, and sends no telemetry anywhere. What it
+gives an agent's trace instead is a correlation id in its logs.
+
+### Find a tool call in stratadb's logs
+
+Send the active span's W3C `traceparent` with each request. stratadb
+logs its trace id as `traceId` (only the trace id: never the header, its
+parent id or `tracestate`), and the operator finds every log line of the
+call by it. A malformed header is ignored and the call goes on.
+Cloudflare does not yet pass trace context on to services outside it by
+itself, so send it yourself:
+
+- **With the [TypeScript client](../client/README.md#options)**, give
+  `traceContext`, which each call reads when it is made, from the Worker's
+  active span:
+
+  ```ts
+  import { tracing } from "cloudflare:workers";
+
+  const db = new Strata({
+    binding: env.STRATADB,
+    token: env.STRATADB_TOKEN,
+    traceContext: () => {
+      const span = tracing.getActiveSpan()?.spanContext();
+      return span && { traceparent: `00-${span.traceId}-${span.spanId}-01` };
+    },
+  });
+  ```
+
+  A value that is not well formed is dropped, not sent, and never fails
+  the call.
+
+- **Over HTTP**, send a `traceparent` header of `00-`, the 32 hex digits
+  of the trace id, `-`, the 16 of the span id and `-01`, in lower case,
+  neither id all zeros.
+- **Over MCP**, if your MCP client can add headers to its requests, add
+  `traceparent` to `POST /mcp`: the request's `request` line and the
+  `mcp tool call` (or `mcp resource read`) line of each tool call in it
+  carry its `traceId`, beside the same `requestId`.
+- **Without tracing**, or as well, send `x-request-id: <your step id>`
+  (1 to 64 of `A-Z a-z 0-9 _ -`): stratadb logs it as `clientRequestId`
+  and keeps it in [your activity](#11-look-back-activity-attribution-and-undo).
+  The client sends it from `traceContext` as `requestId`.
+
+Every answer also carries `x-request-id`, stratadb's own request id: an
+error body has it as `requestId`. Recording it in your span (as an
+attribute your code sets) ties the span to that one request.
+
+### Keep keys and values out of your traces
+
+Agent tracing records content **by default**: the messages, the system
+instructions, the tool definitions, and the arguments and results of
+tool calls. A stratadb tool call's arguments and results are your data:
+keys, values, account ids and amounts. Recorded, they are kept for 7
+days, shown to whoever can see the dashboard, and sent on with every span
+you export. Turn it off for stratadb's tools. The options sit next to
+`exporter`, and each takes a boolean or a function:
+
+- `toolCalls: false` records no tool call's arguments or results; or a
+  function that answers false for stratadb's tools (the MCP tools'
+  names, `kv_get`, `kv_put`, `ledger_transfer` and the rest) keeps
+  recording for your other tools;
+- `content: false` records none of the content categories (`messages`,
+  `systemInstructions`, `tools`, `toolCalls`, `errors`);
+- `messages` too, if the model's messages repeat what it read: a value it
+  quotes is in the message;
+- `errors` too, where it would record a stratadb tool's error: an
+  error's `reason` can name a key or an account.
+
+Tool names, token usage, timings and status are always recorded, which
+says nothing of your data. As an illustration of Cloudflare's documented
+options, not code stratadb ships:
+
+```ts
+// On a Think agent:
+tracing = { exporter: this.env.OTLP, toolCalls: false };
+
+// With the AI SDK, wrapped by wrapAISDK:
+otlpTracing({ exporter: env.OTLP, toolCalls: false });
+```
+
+**Name the agent, not its data.** Make `gen_ai.agent.name` one fixed name
+for the agent's code, never a stratadb client name, a key or anything a
+user typed; nor build `gen_ai.conversation.id` from a key. The agent's
+name and ids are on every span, whatever the content options say.
+
 ## What the operator sees
 
 Everything below takes the admin token, which no agent holds; the

@@ -20,6 +20,13 @@ export interface RequestContext {
   readonly url: URL;
   /** Correlates this request across Worker and shard logs. */
   readonly requestId: string;
+  /**
+   * The request's W3C trace id (`src/core/observability.ts` `traceOf`):
+   * the caller's, from a well-formed `traceparent`, or a new one. Only
+   * ever logged, beside `requestId` [I86]. Absent where a context is
+   * built outside `fetch` (tests).
+   */
+  readonly traceId?: string | undefined;
   /** Keeps work going after the response is sent (`ctx.waitUntil`). */
   readonly waitUntil: (work: Promise<unknown>) => void;
   /**

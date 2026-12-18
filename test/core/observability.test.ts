@@ -1,6 +1,6 @@
 import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   clearConfigCache,
   CONFIG_KV_KEY,
@@ -184,6 +184,115 @@ describe("trace context", () => {
     expect(notFound.headers.get("traceparent")).toMatch(
       /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/,
     );
+  });
+});
+
+describe("trace id in the logs [I86]", () => {
+  const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const PARENT_ID = "00f067aa0ba902b7";
+
+  /** Every line logged while `send` runs, parsed. */
+  async function logged(
+    send: () => Promise<Response>,
+  ): Promise<{ lines: Record<string, unknown>[]; raw: string }> {
+    const spy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const response = await send();
+      await response.body?.cancel();
+      const raw = spy.mock.calls.map((args) => String(args[0])).join("\n");
+      const lines = spy.mock.calls.map(
+        (args) => JSON.parse(String(args[0])) as Record<string, unknown>,
+      );
+      return { lines, raw };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  function requestLine(
+    lines: Record<string, unknown>[],
+  ): Record<string, unknown> {
+    const line = lines.find((entry) => entry["message"] === "request");
+    if (line === undefined) {
+      throw new Error("no request line was logged");
+    }
+    return line;
+  }
+
+  it("logs a well-formed traceparent's trace id, and never the header", async () => {
+    const header = `00-${TRACE_ID}-${PARENT_ID}-01`;
+    const { lines, raw } = await logged(() =>
+      call(`/kv/${unique("trace")}`, {
+        headers: { traceparent: header, tracestate: "vendor=secret-state" },
+      }),
+    );
+    expect(requestLine(lines)["traceId"]).toBe(TRACE_ID);
+    // Only the trace id: never the header whole, its parent id or tracestate.
+    expect(raw).not.toContain(header);
+    expect(raw).not.toContain(PARENT_ID);
+    expect(raw).not.toContain("secret-state");
+    expect(raw).not.toContain("traceparent");
+  });
+
+  it.each([
+    ["a wrong version", `ff-${TRACE_ID}-${PARENT_ID}-01`],
+    ["an all-zero trace id", `00-${"0".repeat(32)}-${PARENT_ID}-01`],
+    ["an all-zero parent id", `00-${TRACE_ID}-${"0".repeat(16)}-01`],
+    ["upper-case hex", `00-${TRACE_ID.toUpperCase()}-${PARENT_ID}-01`],
+    ["a short trace id", `00-${TRACE_ID.slice(1)}-${PARENT_ID}-01`],
+    ["three-digit flags", `00-${TRACE_ID}-${PARENT_ID}-011`],
+    ["a trailing field", `00-${TRACE_ID}-${PARENT_ID}-01-extra`],
+    [
+      "two headers joined",
+      `00-${TRACE_ID}-${PARENT_ID}-01, 00-${TRACE_ID}-${PARENT_ID}-01`,
+    ],
+  ])("ignores %s, and the request proceeds", async (_label, header) => {
+    let status = 0;
+    const { lines, raw } = await logged(async () => {
+      const response = await call(`/kv/${unique("trace")}`, {
+        headers: { traceparent: header },
+      });
+      status = response.status;
+      return response;
+    });
+    // Fails open: answered as without the header (a missing key).
+    expect(status).toBe(404);
+    const traceId = requestLine(lines)["traceId"];
+    // A trace of the request's own, nothing taken from the header.
+    expect(traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(traceId).not.toBe(TRACE_ID);
+    expect(raw).not.toContain(TRACE_ID);
+    expect(raw).not.toContain(TRACE_ID.toUpperCase());
+  });
+
+  it("logs a well-formed x-request-id beside its own request id, and ignores another", async () => {
+    const { lines } = await logged(() =>
+      call(`/kv/${unique("trace")}`, {
+        headers: { "x-request-id": "agent-step-7" },
+      }),
+    );
+    const line = requestLine(lines);
+    expect(line["clientRequestId"]).toBe("agent-step-7");
+    expect(line["requestId"]).not.toBe("agent-step-7");
+    const bad = await logged(() =>
+      call(`/kv/${unique("trace")}`, { headers: { "x-request-id": "a b/c" } }),
+    );
+    expect(requestLine(bad.lines)["clientRequestId"]).toBeUndefined();
+  });
+
+  it("sends no CORS header, and never the caller's parent id back", async () => {
+    const response = await call(`/kv/${unique("trace")}`, {
+      headers: {
+        traceparent: `00-${TRACE_ID}-${PARENT_ID}-01`,
+        origin: "https://agent.example",
+      },
+    });
+    await response.body?.cancel();
+    const returned = response.headers.get("traceparent") ?? "";
+    expect(returned).not.toContain(PARENT_ID);
+    for (const [name] of response.headers) {
+      expect(name.startsWith("access-control-")).toBe(false);
+    }
   });
 });
 

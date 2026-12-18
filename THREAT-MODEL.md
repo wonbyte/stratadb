@@ -303,6 +303,22 @@ and the docs site do not ship in the Worker.
     `validateScope`, `src/routes/whoami.ts`; checked by semguard `authenticated-routes` (the function runs
     before any routing), and by test/worker/auth.test.ts ("read-only clients") and
     test/routes/whoami.test.ts.
+  - I86 A caller's correlation headers reach the logs only in a form that cannot carry its data: a W3C
+    `traceparent` by its trace id alone (`traceId`: the header matched whole as version `00`, 32 and 16
+    lower-case hex, neither all zeros, 2 hex of flags; anything else is ignored and the request goes on
+    under a trace id of its own), never the header, its parent id or `tracestate`; an `x-request-id` only
+    when 1 to 64 of `A-Z a-z 0-9 _ -` (`clientRequestId`). The response's `traceparent` is built from the
+    trace id and a new span id, never from the caller's text, and carries no CORS header (G2). An MCP tool
+    call's request is given the outer request's trace id on its context, not the header (no header of the
+    caller's but its token reaches a tool's route, I26), and its log line carries it. Nothing else is
+    recorded: no span, no telemetry sent (G3), Workers traces off (G1). Accepted: the trace id is the
+    caller's choice, so a caller can make its lines share another's trace id; it orders nothing and
+    opens nothing, and `requestId`, always new, still tells requests apart.
+    Enforced: `src/core/observability.ts` `traceOf`, `traceparentOf`, `src/worker/http.ts`
+    `clientRequestIdOf`, `src/index.ts`, `src/routes/mcp.ts` `callData`; checked by semguard
+    `header-reads-by-constant` and `log-fields-flat` (a flat `traceId` of a `Trace` or `RequestContext`),
+    and by test/core/observability.test.ts ("trace id in the logs") and test/routes/mcp.test.ts ("MCP
+    trace correlation").
 - sinks: every handler.
 
 ### S2 Key-value and batch routes

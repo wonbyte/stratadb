@@ -278,6 +278,7 @@ safe_member("TxnRecord", "attempt").
 safe_member("KvTxnRecord", "requestId"). safe_member("KvTxnRecord", "state").
 safe_member("KvTxnRecord", "attempt").
 safe_member("RequestContext", "requestId"). safe_member("RequestContext", "client").
+safe_member("RequestContext", "traceId").
 safe_member("Trace", "traceId"). safe_member("Trace", "spanId").
 safe_member("TableRow", "table").
 safe_member("ClusterRestoreReport", "suffix"). safe_member("ClusterRestoreReport", "time").

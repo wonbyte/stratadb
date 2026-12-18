@@ -2,7 +2,7 @@
  * The TypeScript client (client/src), against the real Worker.
  */
 import { env, exports } from "cloudflare:workers";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   LIMITS,
   type KvChange,
@@ -1651,6 +1651,168 @@ describe("client: retries", () => {
     await db.kv.get(unique("k"));
     expect(callers).toEqual(["client-test", "client-test"]);
     expect(() => new Strata({ token: "t" })).toThrow(TypeError);
+  });
+});
+
+describe("client: trace context", () => {
+  const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const SPAN_ID = "00f067aa0ba902b7";
+  const TRACEPARENT = `00-${TRACE_ID}-${SPAN_ID}-01`;
+
+  /** A client whose requests' correlation headers are recorded. */
+  function recording(
+    traceContext: () => unknown,
+    send: (request: Request) => Promise<Response> = worker,
+  ): { db: Strata; seen: [string | null, string | null][] } {
+    const seen: [string | null, string | null][] = [];
+    const db = client({
+      traceContext: traceContext as () => undefined,
+      fetch: (request) => {
+        seen.push([
+          request.headers.get("traceparent"),
+          request.headers.get("x-request-id"),
+        ]);
+        return send(request);
+      },
+    });
+    return { db, seen };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("sends the hook's traceparent and request id, read per call, and stratadb logs the trace id", async () => {
+    let step = 0;
+    const { db, seen } = recording(() => {
+      step += 1;
+      return { traceparent: TRACEPARENT, requestId: `agent-step-${step}` };
+    });
+    const logged = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await db.kv.put(unique("traced"), "v");
+    await db.kv.get(unique("traced"));
+    const lines = logged.mock.calls
+      .map((args) => JSON.parse(String(args[0])) as Record<string, unknown>)
+      .filter((line) => line["message"] === "request");
+    logged.mockRestore();
+    expect(seen).toEqual([
+      [TRACEPARENT, "agent-step-1"],
+      [TRACEPARENT, "agent-step-2"],
+    ]);
+    expect(lines.map((line) => line["traceId"])).toEqual([TRACE_ID, TRACE_ID]);
+    expect(lines.map((line) => line["clientRequestId"])).toEqual([
+      "agent-step-1",
+      "agent-step-2",
+    ]);
+  });
+
+  it("sends the same values on every retry of a call", async () => {
+    let calls = 0;
+    let attempts = 0;
+    const { db, seen } = recording(
+      () => {
+        calls += 1;
+        return { traceparent: TRACEPARENT };
+      },
+      (request) => {
+        attempts += 1;
+        return attempts === 1
+          ? Promise.resolve(
+              Response.json(
+                { error: "overloaded", reason: "busy" },
+                { status: 503, headers: { "retry-after": "0" } },
+              ),
+            )
+          : worker(request);
+      },
+    );
+    await db.kv.put(unique("traced"), "v");
+    expect(calls).toBe(1);
+    expect(seen).toEqual([
+      [TRACEPARENT, null],
+      [TRACEPARENT, null],
+    ]);
+  });
+
+  it("drops a malformed value, and a hook that fails, without failing the call", async () => {
+    const malformed: unknown[] = [
+      { traceparent: TRACEPARENT.toUpperCase() },
+      { traceparent: `00-${"0".repeat(32)}-${SPAN_ID}-01` },
+      { traceparent: `00-${TRACE_ID}-${"0".repeat(16)}-01` },
+      { traceparent: `01-${TRACE_ID}-${SPAN_ID}-01` },
+      { traceparent: `${TRACEPARENT}\r\nx-evil: 1` },
+      { traceparent: ` ${TRACEPARENT}` },
+      { traceparent: 42, requestId: 7 },
+      { requestId: "a b" },
+      { requestId: "x".repeat(65) },
+      { requestId: "" },
+      "00-not-an-object",
+      null,
+      undefined,
+    ];
+    for (const value of malformed) {
+      const { db, seen } = recording(() => value);
+      expect(
+        await db.kv.get(unique("traced")),
+        JSON.stringify(value),
+      ).toBeNull();
+      expect(seen, JSON.stringify(value)).toEqual([[null, null]]);
+    }
+    const throwing = recording(() => {
+      throw new Error(TRACEPARENT);
+    });
+    expect(await throwing.db.kv.get(unique("traced"))).toBeNull();
+    expect(throwing.seen).toEqual([[null, null]]);
+    // A valid one beside a malformed one: the valid one is sent.
+    const half = recording(() => ({
+      traceparent: TRACEPARENT,
+      requestId: "a b",
+    }));
+    await half.db.kv.get(unique("traced"));
+    expect(half.seen).toEqual([[TRACEPARENT, null]]);
+  });
+
+  it("refuses a traceContext that is not a function, without quoting it", () => {
+    expect(
+      () =>
+        new Strata({
+          url: "https://stratadb.test",
+          token: "t",
+          traceContext: TRACEPARENT as unknown as () => undefined,
+        }),
+    ).toThrow(/^stratadb: traceContext must be a function$/);
+  });
+
+  it("never puts the trace context in an error", async () => {
+    for (const send of [
+      // No answer: the fetch's own error quotes the header.
+      (request: Request) =>
+        Promise.reject(
+          new TypeError(`failed: ${request.headers.get("traceparent")}`),
+        ),
+      // An answer that is an error.
+      () =>
+        Promise.resolve(
+          Response.json(
+            { error: "forbidden", reason: "no", retryable: false },
+            { status: 403 },
+          ),
+        ),
+    ]) {
+      const { db } = recording(
+        () => ({ traceparent: TRACEPARENT, requestId: "agent-step-9" }),
+        send,
+      );
+      const error = await db.kv.put(unique("traced"), "v").then(
+        () => null,
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(StrataError);
+      const text = `${asError(error).message} ${JSON.stringify(error)} ${String(asError(error).stack)}`;
+      expect(text).not.toContain(TRACE_ID);
+      expect(text).not.toContain(SPAN_ID);
+      expect(text).not.toContain("agent-step-9");
+    }
   });
 });
 
