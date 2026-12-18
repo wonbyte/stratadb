@@ -84,7 +84,9 @@ A request's path:
   `ledger.ts`, `undo.ts` (`POST /kv-undo`), `leases.ts`, `queues.ts`,
   `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `search.ts`
   (`POST /search`; a search no index covers is refused from
-  `src/worker/search-coverage.ts`) (data); `mcp.ts`
+  `src/worker/search-coverage.ts`), `branches.ts` (`/branches`, and
+  key-value requests with the `X-Stratadb-Branch` header, which
+  `routeData` reads first) (data); `mcp.ts`
   (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
   `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,
@@ -115,7 +117,9 @@ Inside the Durable Objects:
   and moves, a tenant placement's carve of a slot): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
   transaction parts), `src/kv/leases.ts` and `src/kv/queues.ts` (leases
   with fencing tokens, work queues; `src/kv/keyed.ts` their shared slot
-  counter and idempotency records), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
+  counter and idempotency records), `src/kv/branches.ts` (an agent's
+  copy-on-write branches of a prefix; their RPCs in
+  `src/shard/branch-rpcs.ts`), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
   (ledger, transfer legs), `src/slots/ownership.ts` (slot ownership) and
   `src/slots/partition.ts` (key to slot), `src/backup/changelog.ts` and
   `src/backup/backup.ts` (change log, R2 backups, restore),

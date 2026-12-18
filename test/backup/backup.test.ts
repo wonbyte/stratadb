@@ -226,6 +226,10 @@ describe("change capture", () => {
           // The operator's feed settings, as the Directory handed them
           // (feeds.ts): the Directory keeps the authoritative copy.
           "feed_config",
+          // Agents' branches (branches.ts): scratch overlays, never
+          // backed up, dropped with their slot (THREAT-MODEL.md, I66).
+          "kv_branches",
+          "kv_branch_keys",
           // The search index and its cursor (search-index.ts): derived
           // from the data, and rebuilt from it after a restore.
           "search_state",

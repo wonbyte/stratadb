@@ -45,6 +45,8 @@ import { handleLeases } from "./leases";
 import { handleQueues } from "./queues";
 import { handleChangesets } from "./changesets";
 import { handleSchemas } from "./schemas";
+import { handleBranchData, handleBranches } from "./branches";
+import { BRANCH_HEADER } from "../kv/branches";
 
 const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
@@ -57,6 +59,7 @@ const WHOAMI_PATH = "/whoami";
 const ACTIVITY_PATH = "/me/activity";
 const CHANGESETS_PATH = "/changesets";
 const SCHEMAS_PATH = "/schemas";
+const BRANCHES_PATH = "/branches";
 
 /** The operator routes' prefix: the admin token's, and only its. */
 export const ADMIN_PREFIX = "/admin/";
@@ -210,7 +213,7 @@ async function gatedWrite(
 /**
  * Routes an authenticated data request: the key-value, batch, ledger,
  * transaction, lease, queue, token, change set, schema and activity
- * routes. Never /admin, never /mcp. Every request of a named client passes
+ * and branch routes. Never /admin, never /mcp. Every request of a named client passes
  * its client's gate first (worker/gate.ts): a write (every request that
  * is not a read: leases, queues, change sets and /kv-undo included) through
  * `gatedWrite`; a read, and a dry run, which writes nothing, is refused
@@ -250,9 +253,26 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
     path.startsWith(BATCH_PREFIX) ||
     path.startsWith(LEASES_PREFIX) ||
     path.startsWith(QUEUES_PREFIX) ||
-    path === CHANGESETS_PATH
+    path === CHANGESETS_PATH ||
+    path.startsWith(BRANCHES_PATH)
   ) {
     warmShardMap(ctx.env, ctx.waitUntil);
+  }
+  // A request on a branch (routes/branches.ts) goes there whatever its
+  // path: only the key-value routes serve one, the rest answer 400. One
+  // header read, nothing else, for a request without it.
+  const branch = ctx.request.headers.get(BRANCH_HEADER);
+  if (branch !== null) {
+    return handleBranchData(ctx, branch, decodePath);
+  }
+  if (path === BRANCHES_PATH || path.startsWith(`${BRANCHES_PATH}/`)) {
+    const rest = path.slice(BRANCHES_PATH.length + 1);
+    return (
+      handleBranches(
+        ctx,
+        path === BRANCHES_PATH ? [] : rest.split("/").map(decodePath),
+      ) ?? notFound()
+    );
   }
   if (path === "/") {
     return dispatch(ctx, {

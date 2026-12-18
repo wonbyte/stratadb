@@ -1,0 +1,50 @@
+% Branch tables are written only by the branch module, which writes nothing else.
+%
+% A branch is an agent's copy-on-write overlay of a key prefix
+% (src/kv/branches.ts): what it writes must reach the base only as a
+% change set an operator approves, applied by the coordinator's commit
+% (THREAT-MODEL.md, I64). Two things keep that syntactic. SQL text that
+% writes a branch table (`kv_branches`, `kv_branch_keys`: an INSERT INTO,
+% UPDATE or DELETE FROM naming one) is written only in src/kv/branches.ts;
+% so no other code (the key-value store, a slot copy, a restore) puts rows
+% into a branch, and other modules that must drop them (a purge of a slot
+% that moved away) call its functions. And no SQL text in
+% src/kv/branches.ts writes any other table (an INSERT INTO, UPDATE,
+% DELETE FROM or REPLACE INTO naming a table whose name does not start
+% with `kv_branch`): the branch module cannot write the base, whatever its
+% callers do. A string or template literal anywhere in src/ is checked,
+% by its text. CONTRIBUTING.md, "Security rules".
+
+branch_module("src/kv/branches.ts").
+
+sql_text(E, Text, File, Line) :-
+  ts:expr(E, _, Kind, Text, File, Line),
+  matchesRegex(Kind, "^(string|template)$"),
+  startsWith(File, "src/").
+
+% A statement that writes the table named after it: INSERT INTO, REPLACE
+% INTO and DELETE FROM anywhere in the text, UPDATE where a statement
+% starts (so an upsert's `DO UPDATE SET` names no table).
+writes_branch(E, File, Line) :-
+  sql_text(E, Text, File, Line),
+  matchesRegex(Text, "(?is)\b(insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+kv_branch").
+writes_branch(E, File, Line) :-
+  sql_text(E, Text, File, Line),
+  matchesRegex(Text, "(?is)(^|;)\s*update\s+kv_branch").
+
+writes_other(E, File, Line) :-
+  sql_text(E, Text, File, Line),
+  matchesRegex(Text, "(?is)\b(insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+(?:[a-jl-z_]|k[^v]|kv[^_]|kv_[^b]|kv_b[^r])").
+writes_other(E, File, Line) :-
+  sql_text(E, Text, File, Line),
+  matchesRegex(Text, "(?is)(^|;)\s*update\s+(?:[a-jl-z_]|k[^v]|kv[^_]|kv_[^b]|kv_b[^r])").
+
+found(File, Line, "branch table written outside src/kv/branches.ts") :-
+  writes_branch(_, File, Line),
+  !branch_module(File).
+
+found(File, Line, "src/kv/branches.ts writes a table that is not a branch's") :-
+  writes_other(_, File, Line),
+  branch_module(File).
+
+found(File, Line, What)

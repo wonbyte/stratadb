@@ -89,7 +89,8 @@ header selects a rehearsal that the shard rolls back). A dry run counts
 against the rate limit like any request, but never against a client's
 [budget](#guard-rails-for-agents). The header on a route without a
 dry run (a read, `POST /batch/get`, a lease or queue route, `/tokens`,
-an operator route), or with a value
+`/branches`, any request on a [branch](#branches), an operator route),
+or with a value
 other than `true` or `false`, answers 400 `invalid_request`, and the
 request is not carried out.
 
@@ -736,6 +737,111 @@ token, minted token or MCP tool reaches them):
   decided, it checks the values again against the schemas as they are
   now: a violation answers 422 `schema_violation` and the change set
   stays pending.
+
+### Branches
+
+A branch is a private, copy-on-write copy of a key prefix that an agent
+tries changes out in. Writes on the branch change only the branch. A read
+on it answers the branch's value for a key the branch wrote, and the
+live value (the **base**) for every other key. When the agent is done,
+it proposes the branch: what it wrote becomes a
+[change set](#change-sets) for an operator to approve, and only that
+approval writes the base. Or it discards the branch, and nothing it wrote
+is ever seen outside it.
+
+| Request                                    | Success | Notes                                                                 |
+| ------------------------------------------ | ------- | --------------------------------------------------------------------- |
+| `POST /branches`                           | 201     | `{ "prefix", "ttlSeconds"? }`: makes a branch, answers it with its id |
+| `GET /branches/<id>?prefix=<p>`            | 200     | the branch and its `diff`                                             |
+| `DELETE /branches/<id>?prefix=<p>`         | 200     | `{ "id", "discarded" }`; `false` when it was already gone             |
+| `POST /branches/<id>/changeset?prefix=<p>` | 201     | `{ "ttlSeconds"? }`, `Idempotency-Key` required: proposes it          |
+
+- **Making one.** `prefix` must be in the token's scope and contain a
+  whole `{hash tag}` (as `GET /kv?prefix=` needs), so a branch lives on
+  one shard. `ttlSeconds` is how long it lives: 60 to 604,800, default
+  86,400. The answer is
+  `{ "id": "br_<24 hex>", "prefix", "status": "open", "createdAt", "expiresAt", "keys": 0, "changeset": null }`.
+  Every request on a branch names its `prefix` again (the query
+  parameter above), so that the Worker checks it against the token's
+  scope and routes it before any shard is called.
+- **Reading and writing it.** Send `X-Stratadb-Branch: <id>` with
+  `GET`, `HEAD`, `PUT` or `DELETE /kv/<key>`, `GET /kv?prefix=` or
+  `POST /batch/get`, for keys under the branch's prefix. They answer as
+  on the base, and add `"branch": "<id>"` to a write's or a listing's
+  answer. A read says whose value it is: the header
+  `X-Stratadb-Branched: true` (or `false` for the base's), and in a
+  listing or a batch read, `"branched": true` on the branch's items. A
+  listing merges the branch's keys into the base's in key order, without
+  the keys the branch deleted; its `next` pages as on the base. A read
+  on a branch is never cached (`X-Stratadb-Cache: bypass`) and takes no
+  `snapshot`: it reads the base as it is now, not as it was when the
+  branch was made.
+- **Versions.** A branch's versions are its own: its first write of a
+  key gets version 1 on the branch, the next 2, and so on. `If-Match`
+  on a branch compares against the branch's version of a key it wrote,
+  and the base's version of one it has not; `If-None-Match: *` against
+  whether the key exists on the branch (as the reads see it). Each
+  write also records the base's version at that moment, which the
+  proposal requires (below). Writes take an `Idempotency-Key` as on the
+  base; sending one again answers the same write
+  (`Idempotent-Replayed: true`) while it is still that key's latest on
+  the branch.
+- **Limits.** A branch holds at most 16 keys (what one change set
+  holds); a client at most 8 branches per shard, proposed or not, until each is discarded or expires; a shard 256.
+  Values are text of up to 64 KiB (a large or binary value cannot be
+  staged); `X-Stratadb-Ttl` is kept, and counted from the approval. Past
+  a limit, a write or a new branch answers 409 `branch_full`.
+- **What a branch does not cover.** The header on any other route (a
+  transaction, an undo, the ledger, leases, queues, search, the change
+  feed, `/changesets`) answers 400 `invalid_request`, as does a
+  [dry run](#dry-runs) (`X-Stratadb-Dry-Run`) or a fence
+  (`X-Stratadb-Fence`) on a branch: nothing a branch does reaches the
+  base. Branch writes record no change-feed entries, and nothing is
+  exported, indexed or pushed.
+- **The diff.** `GET /branches/<id>` answers the branch with `diff`: an
+  entry per key it wrote, as a change set's diff (`key`, `op`, `change`,
+  `version`, `current`, `proposed`, `fields`), against the base now.
+  `version` is the base version the branch's write was made over. Where
+  the base has changed since, the entry adds `"baseChanged": true` and
+  `now`, the base's version now. `status` is `open` (takes writes),
+  `proposing` (a proposal is being made) or `proposed`.
+- **Proposing.** `POST /branches/<id>/changeset` stages what the branch
+  wrote as a change set, with each key required to be still at the base
+  version the branch's write was made over (absent where the branch
+  wrote over nothing). A delete of a key the base does not have is left
+  out. It answers the change set as `POST /changesets` does, plus
+  `branch`. The branch then takes no more writes (409 `branch_closed`)
+  and holds no values, only the change set's id; follow the change set
+  with `GET /changesets/<id>`. The approval writes the base in one
+  commit, as the branch's client, and finds any key written on the base
+  since the proposal: the change set ends `conflicted` and nothing is
+  written.
+- A proposal is refused, and nothing is staged, when a key the branch
+  wrote has changed on the base since: 409 `transaction_conflict` with
+  `changed`, `{ "key", "branched", "now" }` per key. Also when a value
+  breaks its [key schema](#key-schemas) now (422 `schema_violation`),
+  when the branch changes nothing (400), or the pool is full (429). The
+  branch then takes writes again: read the changed keys without the
+  header, write them on the branch again, and propose again. The same
+  request again (its `Idempotency-Key`) answers the same change set
+  (200, `Idempotent-Replayed: true`).
+- **Who sees a branch.** Only the client that made it, and that client's
+  minted tokens ([tokens for sub-agents](#guard-rails-for-agents)), each within its own scope: a token
+  whose scope does not cover the prefix, or a key, is refused 403
+  `forbidden`. Any other client gets 404 `branch_not_found`, as for a
+  branch that was discarded or expired.
+- **Like any write**, making, writing, proposing and discarding a branch
+  is refused for a read-only client, a suspended one and in maintenance,
+  and counts against a `writesPerHour` budget. A client whose policy
+  names `requireChangesets` may write a branch under those prefixes:
+  what it writes reaches the base only through a change set.
+- **Lifetime.** An expired branch is deleted by its shard's alarm, as
+  is everything written on it. A branch lives on the shard that owns its
+  prefix's slot, and is **not backed up**: a slot move, a
+  [placement](#tenant-placement) carve, a promotion or a restore drops
+  it, and a request on it then answers 404 `branch_not_found`. A
+  branch is a scratch space for minutes or hours; make a new one if it
+  is gone.
 
 ### Key schemas
 
@@ -1621,6 +1727,10 @@ rebinding.
 | `my_activity`           | `GET /me/activity`                       | yes       | no          | yes        |
 | `changeset_propose`     | `POST /changesets`                       | no        | no          | yes        |
 | `changeset_status`      | `GET /changesets/<id>`                   | yes       | no          | yes        |
+| `branch_create`         | `POST /branches`                         | no        | no          | no         |
+| `branch_diff`           | `GET /branches/<id>?prefix=`             | yes       | no          | yes        |
+| `branch_propose`        | `POST /branches/<id>/changeset?prefix=`  | no        | no          | yes        |
+| `branch_discard`        | `DELETE /branches/<id>?prefix=`          | no        | yes         | yes        |
 | `schema_get`            | `GET /schemas?prefix=`                   | yes       | no          | yes        |
 | `whoami`                | `GET /whoami`                            | yes       | no          | yes        |
 
@@ -1636,6 +1746,11 @@ rebinding.
   it as `idempotencyKey`: after an unknown outcome, call again with it.
   `ledger_transfer` requires its `transfer_id`, which is the transfer's
   idempotency key, as on the route.
+- **Branches.** `kv_get`, `kv_put`, `kv_delete`, `kv_list` and
+  `kv_batch_get` take `branch`, a [branch](#branches)'s id, sent as
+  `X-Stratadb-Branch`: they then read and write that branch.
+  `branch_propose` takes an optional `idempotency_key`, as the write
+  tools do.
 - **Fences.** `kv_put`, `kv_delete` and `transaction_commit` take an
   optional `fence: { lease, token }`, sent as `X-Stratadb-Fence` (see
   [Leases](#leases)).
@@ -2113,6 +2228,9 @@ one. Reads never change anything, so for a read every error is "known".
 | `changeset_required`       | 403    | no, stage a change set      | the token's policy routes writes under this prefix through review (`requireChangesets`); nothing was written                           | `false`     | Nothing was written: writes under this prefix need review, so stage them as a change set (POST /changesets) and follow it.                  |
 | `not_found`                | 404    | no                          | no such key, route, shard or client                                                                                                    | `false`     | Nothing exists there; check the route, or create the resource first.                                                                        |
 | `account_not_found`        | 404    | no                          | no such ledger account                                                                                                                 | `false`     | Open the account first (PUT on the account), then send this again.                                                                          |
+| `branch_not_found`         | 404    | no, make a new branch       | no such branch of this client: discarded, expired, dropped with its slot, or another client's                                          | `false`     | The branch is gone (discarded, expired, moved with its slot) or not yours: make a new one with POST /branches and write again.              |
+| `branch_closed`            | 409    | no                          | the branch was proposed and takes no writes; nothing was written                                                                       | `false`     | Nothing was written: the branch was proposed and takes no writes. Follow its change set, or make a new branch.                              |
+| `branch_full`              | 409    | no, propose or discard one  | a branch holds 16 keys, a client 8 branches per shard, a shard 256; nothing was done                                                   | `false`     | Nothing was done: a branch holds at most 16 keys, a client 8 branches per shard. Propose or discard one first.                              |
 | `method_not_allowed`       | 405    | no                          | see the `Allow` header                                                                                                                 | `false`     | Use one of the methods the Allow header lists.                                                                                              |
 | `account_conflict`         | 409    | no                          | the account exists with a different kind                                                                                               | `false`     | The account exists with another kind; use it as it is or choose another id.                                                                 |
 | `idempotency_conflict`     | 409    | no, use a new key           | the key was used before for a different request                                                                                        | `false`     | That Idempotency-Key was used for a different request; send this one under a new key.                                                       |

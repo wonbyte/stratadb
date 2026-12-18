@@ -52,6 +52,7 @@ import {
   KV_PART_ADOPTED_MIGRATION_STATEMENTS,
 } from "../kv/txn";
 import type { Migration } from "../core/migrations";
+import { BRANCHES_MIGRATION_STATEMENTS } from "../kv/branches";
 import {
   PROMOTION_MIGRATION_STATEMENTS,
   PROMOTION_END_MIGRATION_STATEMENTS,
@@ -318,5 +319,13 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // reaches this shard; code from before it never reads it. Its guard
     // triggers (placement-carve.ts) are made by the first carve.
     statements: SLOT_PREFIXES_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 34,
+    name: "branches of key prefixes",
+    // Expand only: two new tables, empty until a branch is made; code
+    // from before it never reads them, and a rollback leaves them to the
+    // next release's sweep (kv/branches.ts).
+    statements: BRANCHES_MIGRATION_STATEMENTS,
   },
 ];

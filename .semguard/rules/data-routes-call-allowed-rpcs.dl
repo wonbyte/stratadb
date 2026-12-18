@@ -16,6 +16,10 @@
 % `extendClaim`, `queueStats`, `listDead`, `requeueDead`, `deleteDead`);
 % the search reads (`searchText`, `searchCheck`: they read the index and
 % the data, within the prefixes the route hands them, I55);
+% the branch RPCs (`createBranch`, `branchRead`, `branchScan`,
+% `branchWrite`, `branchDiff`, `freezeBranch`, `reopenBranch`,
+% `markBranchProposed`, `discardBranch`: each acts only on the calling
+% client's branch and writes only the branch tables, I63, I64);
 % dry runs, which write nothing (src/shard/base.ts `rehearse`, semguard
 % dry-runs-write-nothing): `dryRunPut`, `dryRunDelete`, `dryRunCommit`,
 % `dryRunKvPart`, `dryRunCreateAccount`, `dryRunTransfer` and
@@ -51,6 +55,9 @@ allowed("ackItem"). allowed("releaseItem"). allowed("extendClaim").
 allowed("queueStats"). allowed("listDead"). allowed("requeueDead").
 allowed("deleteDead").
 allowed("searchText"). allowed("searchCheck").
+allowed("createBranch"). allowed("branchRead"). allowed("branchScan").
+allowed("branchWrite"). allowed("branchDiff"). allowed("freezeBranch").
+allowed("reopenBranch"). allowed("markBranchProposed"). allowed("discardBranch").
 
 owner_call(C, File, Line) :-
   ts:expr(C, _, call, _, File, Line),

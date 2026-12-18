@@ -350,6 +350,7 @@ export class Sim {
       ["get", 2],
       ["changesetDirect", 1],
       ["propose", 4],
+      ["branch", 3],
       ["agentTransfer", 4],
       ["mint", 1],
       ["revoke", 1],
@@ -806,6 +807,8 @@ export class Sim {
         return this.changesetDirectFlow(actor);
       case "propose":
         return this.proposeFlow(actor);
+      case "branch":
+        return this.branchFlow(actor);
       case "mint":
         return this.mintFlow(actor);
       case "revoke":
@@ -1804,6 +1807,140 @@ export class Sim {
         }
       },
     );
+  }
+
+  /**
+   * A branch (docs/api.md, "Branches"): made, written, read through,
+   * then proposed as a change set or thrown away. Until a proposal stages
+   * them, the values written on it are, to the register model, values no
+   * read of the base may return: a branch write reaches the base only
+   * through an approved change set (a rejected, expired or conflicted
+   * one makes them so again, `changesetSettled`). A branch may vanish
+   * under it (a slot move, a promotion or a restore drops it): the flow
+   * then stops.
+   */
+  private async *branchFlow(actor: Actor): Flow {
+    const group = this.pick(["{g3}", "{g4}", CHANGESET_GROUP]);
+    const prefix = `${group}:`;
+    const made = await this.send(actor, {
+      method: "POST",
+      path: "/branches",
+      body: { prefix, ttlSeconds: 60 },
+      write: true,
+    });
+    const id = str(made.json?.["id"]);
+    if (made.status !== 201 || id === "") {
+      return;
+    }
+    const at = (answer: Answer, what: string): boolean => {
+      const { status } = answer;
+      if (
+        status === 0 ||
+        status === 404 ||
+        status === 409 ||
+        status >= 429 ||
+        GUARD_CODES.has(codeOf(answer))
+      ) {
+        return false; // Lost, dropped with its slot, full, or refused.
+      }
+      if (status >= 400) {
+        this.model.violation(
+          `${actor.name} branch ${what}: answered ${status}`,
+        );
+        return false;
+      }
+      return true;
+    };
+    const branch = { "x-stratadb-branch": id };
+    const keys = groupKeys(group);
+    const written = [...new Set([this.pick(keys), this.pick(keys)])].map(
+      (key) => ({ key, value: this.value(actor) }),
+    );
+    for (const { key, value } of written) {
+      this.model.failedValues.set(value, `${actor.name} branch ${id} write`);
+      yield;
+      const answer = await this.send(actor, {
+        method: "PUT",
+        path: `/kv/${encodeURIComponent(key)}`,
+        headers: { ...branch, "idempotency-key": this.next("br-") },
+        write: true,
+        raw: value,
+      });
+      if (!at(answer, `write of ${key}`)) {
+        return;
+      }
+    }
+    yield;
+    // Read through: the branch's value of a key it wrote.
+    const { key, value } = this.pick(written);
+    const read = await this.send(actor, {
+      method: "GET",
+      path: `/kv/${encodeURIComponent(key)}`,
+      headers: branch,
+      write: false,
+    });
+    if (!at(read, `read of ${key}`)) {
+      return;
+    }
+    const last = written.findLast((write) => write.key === key)?.value;
+    if (
+      read.body !== last ||
+      read.headers.get("x-stratadb-branched") !== "true"
+    ) {
+      this.model.violation(
+        `${actor.name} branch ${id}: read ${key} = ${read.body.slice(0, 40)}, not its own write ${last ?? value}`,
+      );
+    }
+    yield;
+    const query = `?prefix=${encodeURIComponent(prefix)}`;
+    if (this.chance(0.4)) {
+      const discarded = await this.send(actor, {
+        method: "DELETE",
+        path: `/branches/${id}${query}`,
+        write: true,
+      });
+      at(discarded, "discard");
+      return;
+    }
+    const proposed = await this.send(actor, {
+      method: "POST",
+      path: `/branches/${id}/changeset${query}`,
+      headers: { "idempotency-key": this.next("brp-") },
+      body: { ttlSeconds: 600 },
+      write: true,
+    });
+    const changeset = str(proposed.json?.["id"]);
+    if (proposed.status !== 201 || changeset === "") {
+      // Refused (a base write since, say) or lost: a change set staged
+      // by a lost answer is never decided, and expires.
+      return;
+    }
+    // The last value of each key is what was staged.
+    const writes = [
+      ...new Map(written.map((write) => [write.key, write])).values(),
+    ];
+    const staged = new Map<string, number | null>();
+    const diff = proposed.json?.["diff"];
+    for (const entry of Array.isArray(diff)
+      ? (diff as Record<string, unknown>[])
+      : []) {
+      const version = entry["version"];
+      staged.set(
+        str(entry["key"]),
+        typeof version === "number" ? version : null,
+      );
+    }
+    for (const write of writes) {
+      this.model.failedValues.delete(write.value);
+    }
+    this.changesets.set(changeset, {
+      id: changeset,
+      writes,
+      staged,
+      stagedAt: this.model.tick(),
+      decided: false,
+      approving: null,
+    });
   }
 
   private async *mintFlow(actor: Actor): Flow {

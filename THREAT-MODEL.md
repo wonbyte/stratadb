@@ -1165,6 +1165,74 @@ and the docs site do not ship in the Worker.
     ownership check's own statement), checked by test/routes/cost-budgets.test.ts.
 - sinks: the Directory's `shard_map` and `placement_moves`, the shards' `slot_prefixes`, the KV map hint
 
+### S17 Branches
+
+- paths: `src/routes/branches.ts` (`/branches`, and the key-value routes with `X-Stratadb-Branch`),
+  `src/routes/data.ts` (`routeData`: the header is read first), `src/kv/branches.ts` (`kv_branches`,
+  `kv_branch_keys`), `src/shard/branch-rpcs.ts`, `src/shard/slot-data.ts` (`purgeSlot`, `purgeRange`),
+  `src/shard/shard.ts` (the alarm's sweep), `src/worker/dry-run.ts`, `src/routes/mcp.ts` (`branch_*`, the
+  `branch` argument)
+- reached by: P2, P3 (an application or an AI agent trying writes out before proposing them); P5 decides the
+  change set a branch becomes
+- input: a prefix and `ttlSeconds`; a branch id (`br_` and 24 hex digits); every key, value, condition and
+  idempotency key of a key-value request that names a branch
+- threats considered:
+  - A branch write reaching the base without review: through the key-value store, a slot copy, a restore,
+    the change log, the read cache, or a proposal that overwrites a base write made after the branch wrote
+    the key (I64).
+  - Reading or changing another client's branch by guessing or learning its id, or a token reaching a key
+    of a branch outside its own scope (I63).
+  - A proposal staging something other than what the branch held when it was proposed: a write racing the
+    proposal (I65).
+  - Branches as a way around the guard rails: a read-only, suspended or over-budget client writing one, a
+    write in maintenance, a dry run on one (I66).
+  - Storage growth and orphans: branches never proposed or discarded, or left on a shard that gave the slot
+    up (I66).
+  - A rollback to a release from before branches, which does not know the header: a request naming a branch
+    is served as one on the base, so a branch write there is a write of the live key (docs/runbook.md,
+    "Branches": roll back below them only once no client uses them; a client whose policy keeps the prefix
+    to change sets (`requireChangesets`, I52) is still refused).
+  - Keys and values in logs (G1): log lines name a branch by nothing but its count in a sweep.
+- invariants:
+  - I63 A branch is its client's. The prefix of a new branch, and of every request on one (`?prefix=`), is
+    validated and checked against the token's scope, and a key-value request on one checks its keys, before
+    any shard is called (I5, I7); the shard holding it answers only the client that made it (and that
+    client's minted tokens and OAuth grants, which act as the client, each still within its own scope); for
+    any other client, an expired branch or a prefix that is not the branch's, it answers
+    `branch_not_found`, as for a branch that does not exist. A proposal checks the keys it stages against
+    the proposing token's scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
+    `requireBranch`; checked by semguard `scoped-data-routes` and `data-routes-call-allowed-rpcs`; tested by
+    test/routes/branches.test.ts ("stays in the token's scope and with its client").
+  - I64 What a branch writes reaches the base only through a change set an operator approves (I50, I51). A
+    branch write changes only `kv_branches` and `kv_branch_keys` rows, which only `src/kv/branches.ts` writes,
+    and which writes no other table (checked by semguard `branch-tables-confined`); the branch tables have
+    no change-log triggers, so nothing reaches the change feed, an export, the search index or the push, and
+    reads on a branch bypass the read cache. Each branch write records the base version it was made over;
+    a proposal requires every key to be still at that version (refused with `transaction_conflict` and
+    `changed` otherwise), and the change set's approval checks the same versions again, so a base write
+    made after the branch wrote a key is never overwritten. The base is read live, never as a snapshot: no
+    branch outlives the five minutes of version history. Enforced: `src/kv/branches.ts`,
+    `src/routes/branches.ts` `stage`; modelled in `specs/branches.spock` (`leak`, `stale_merge`); tested by
+    test/routes/branches.test.ts (a base write before the proposal and one before the approval, the
+    linearizability checker over base and branch writes racing) and by the simulation (test/sim/run.ts
+    `branchFlow`: no read of the base returns a branch's value before its change set is approved).
+  - I65 A proposal stages exactly what the branch held: it is closed to writes (`proposing`, under the
+    proposal's idempotency key) in the same synchronous step of the shard that reads its keys, before anything is staged; a write
+    meanwhile is refused with `branch_closed`; a refusal opens it again; the same key again replays the
+    change set. Enforced: `src/kv/branches.ts` `freezeBranch`, `src/shard/branch-rpcs.ts`; modelled in
+    `specs/branches.spock` (`unfrozen`); tested by test/routes/branches.test.ts ("closes a branch to writes while it is proposed").
+  - I66 Branches stay inside the guard rails and their bounds. Every request on a branch but its reads is a
+    write: it passes the client's gate (suspension, the kill switch, budgets), is refused for a read-only
+    client and in maintenance, and has no dry run. A branch holds at most 16 keys of text up to 64 KiB, a
+    client 8 branches per shard, a shard 256 (`branch_full`), for 60 seconds to 7 days; the shard's alarm
+    deletes expired ones, and a slot that leaves the shard (a move, a carve, a promotion's purge, a restore)
+    takes its branches with it. Enforced: `src/kv/branches.ts`, `src/shard/slot-data.ts`,
+    `src/shard/shard.ts`; tested by test/routes/branches.test.ts (caps, expiry, a slot move, a carve, a shard rebuilt from R2).
+  - I67 Off by default, and free when off: a request without the header runs as before, with no statement
+    or call more (the shard's alarm is armed for branches only once one exists); checked by
+    test/routes/cost-budgets.test.ts.
+- sinks: the shards' `kv_branches` and `kv_branch_keys`; the coordinators' change sets
+
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry

@@ -57,7 +57,11 @@ import {
   readJsonObject,
   type RequestContext,
 } from "../worker/http";
-import { requireValidValues, withSchemaWarnings } from "../worker/schemas";
+import {
+  requireValidValues,
+  withSchemaWarnings,
+  type KeyViolation,
+} from "../worker/schemas";
 import { jsonFieldDiff } from "../core/json-diff";
 import { requireKeys, storedIdempotencyKey } from "../worker/scope";
 import { dryRunAnswer } from "./kv";
@@ -186,39 +190,9 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
     ttlMs,
     version: items.get(write.key)?.version ?? null,
   }));
-  const diff: DiffEntry[] = proposal.writes.map(({ write, ttlMs }) => {
-    const item = items.get(write.key);
-    const current = item === undefined ? null : currentOf(item);
-    const fields =
-      write.value === null ||
-      item === undefined ||
-      current === null ||
-      current.large === true ||
-      item.value === null
-        ? null
-        : jsonFieldDiff(item.value, write.value);
-    const keyWarnings = warnings
-      .filter((warning) => warning.key === write.key)
-      .map(({ path, keyword, message }) => ({ path, keyword, message }));
-    return {
-      key: write.key,
-      op: write.value === null ? "delete" : "put",
-      change: changeOf(write.value === null, current !== null),
-      version: item?.version ?? null,
-      current,
-      proposed:
-        write.value === null
-          ? null
-          : {
-              ...previewOf(write.value),
-              ...(ttlMs === null
-                ? {}
-                : { ttl: ttlMs / MILLISECONDS_PER_SECOND }),
-            },
-      ...(fields === null ? {} : { fields }),
-      ...(keyWarnings.length === 0 ? {} : { schemaWarnings: keyWarnings }),
-    };
-  });
+  const diff: DiffEntry[] = proposal.writes.map(({ write, ttlMs }) =>
+    diffEntryOf(write, ttlMs, items.get(write.key), warnings),
+  );
   if (dryRun) {
     return withSchemaWarnings(
       dryRunAnswer({ outcome: "would_stage", status: "pending", diff }),
@@ -259,6 +233,47 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
     ),
     warnings,
   );
+}
+
+/**
+ * One key of a change set's diff: what `write` does to the key as `item`
+ * shows it now (undefined: absent), with the value's schema warnings.
+ * Also how a branch's diff is shown (routes/branches.ts).
+ */
+export function diffEntryOf(
+  write: { readonly key: string; readonly value: string | null },
+  ttlMs: number | null,
+  item: KvItem | undefined,
+  warnings: readonly KeyViolation[],
+): DiffEntry {
+  const current = item === undefined ? null : currentOf(item);
+  const fields =
+    write.value === null ||
+    item === undefined ||
+    current === null ||
+    current.large === true ||
+    item.value === null
+      ? null
+      : jsonFieldDiff(item.value, write.value);
+  const keyWarnings = warnings
+    .filter((warning) => warning.key === write.key)
+    .map(({ path, keyword, message }) => ({ path, keyword, message }));
+  return {
+    key: write.key,
+    op: write.value === null ? "delete" : "put",
+    change: changeOf(write.value === null, current !== null),
+    version: item?.version ?? null,
+    current,
+    proposed:
+      write.value === null
+        ? null
+        : {
+            ...previewOf(write.value),
+            ...(ttlMs === null ? {} : { ttl: ttlMs / MILLISECONDS_PER_SECOND }),
+          },
+    ...(fields === null ? {} : { fields }),
+    ...(keyWarnings.length === 0 ? {} : { schemaWarnings: keyWarnings }),
+  };
 }
 
 /** What a write does to a key that is (or is not) there. */

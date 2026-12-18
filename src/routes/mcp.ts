@@ -74,6 +74,7 @@ import {
   MIN_VISIBILITY_MS,
 } from "../kv/queues";
 import { DRY_RUN_HEADER } from "../worker/dry-run";
+import { BRANCH_HEADER } from "../kv/branches";
 
 /** The MCP versions served, newest first: the first is offered by default. */
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
@@ -129,6 +130,7 @@ const INSTRUCTIONS = [
   "Some key prefixes may need an operator's review: a write there answers `changeset_required`. Then stage the same writes with `changeset_propose` (nothing is written yet) and follow it with `changeset_status`: `applied` means written as one commit; `conflicted` means a key changed meanwhile (re-read, then propose again); `rejected` or `expired` means nothing was written.",
   "Values under some key prefixes must match a JSON Schema: `schema_get` (or the resource `stratadb://schema/{prefix}`) shows the schemas that apply to your keys; a value that does not match answers `schema_violation`, whose `violations` give a JSON Pointer and keyword for each problem; `schemaWarnings` in a write's answer are the same for a schema not yet enforced, worth fixing before it is.",
   'To find data by what it says rather than by key, use `search` (words, `mode: "text"`; meaning, `semantic`; or both, `hybrid`) under prefixes an operator indexed: it returns only keys this token may read, checked against the data now, and trails writes by about a second.',
+  "To try changes out first, `branch_create` a branch of a prefix in your scope and pass its id as `branch` to kv_get, kv_put, kv_delete, kv_list and kv_batch_get: they then read and write the branch (your writes; the live data for every key you have not written), and nothing reaches the real keys. `branch_diff` shows what it would change; `branch_propose` turns it into a change set for an operator to approve (followed with `changeset_status`); `branch_discard` throws it away.",
   "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
 ].join(" ");
 
@@ -212,6 +214,10 @@ type McpToolName =
   | "my_activity"
   | "changeset_propose"
   | "changeset_status"
+  | "branch_create"
+  | "branch_diff"
+  | "branch_propose"
+  | "branch_discard"
   | "schema_get"
   | "search"
   | "whoami";
@@ -424,6 +430,28 @@ function keyedCall(
   };
 }
 
+const BRANCH: Schema = {
+  type: "string",
+  minLength: 1,
+  maxLength: 64,
+  description:
+    "A branch id from branch_create: read or write that branch instead of the live keys (keys under its prefix only; no snapshot, dry run or fence).",
+};
+const BRANCH_ID: Schema = {
+  ...BRANCH,
+  description: "The branch's id, from branch_create.",
+};
+const BRANCH_PREFIX: Schema = {
+  ...PREFIX,
+  description: "The branch's prefix, as branch_create was given it.",
+};
+
+/** The branch header, when the call names a branch. */
+function branchHeaders(args: Args): Record<string, string> {
+  const branch = args["branch"];
+  return typeof branch === "string" ? { [BRANCH_HEADER]: branch } : {};
+}
+
 /** The dry-run header, when the call asks for one. */
 function dryRunHeaders(args: Args): Record<string, string> {
   return args["dry_run"] === true ? { [DRY_RUN_HEADER]: "true" } : {};
@@ -524,7 +552,9 @@ const TOOLS: readonly Tool[] = [
     title: "Read a key",
     description:
       "Reads one key's latest value (or its value at `snapshot`). Answers `found: false` when the key does not exist. Returns the `version` to pass as `if_version` to kv_put or kv_delete, and the slot `snapshot` it was read at. Values over 1 MiB are described, not returned; binary values come base64-encoded.",
-    inputSchema: object({ key: KEY, snapshot: SNAPSHOT }, ["key"]),
+    inputSchema: object({ key: KEY, snapshot: SNAPSHOT, branch: BRANCH }, [
+      "key",
+    ]),
     outputSchema: output({
       key: { type: "string" },
       found: { type: "boolean" },
@@ -538,6 +568,7 @@ const TOOLS: readonly Tool[] = [
       method: "GET",
       path: `/kv/${encode(str(args, "key"))}`,
       query: { snapshot: opt(args, "snapshot") },
+      headers: branchHeaders(args),
     }),
     read: readValue,
   },
@@ -567,6 +598,7 @@ const TOOLS: readonly Tool[] = [
         fence: FENCE,
         idempotency_key: IDEMPOTENCY_KEY,
         dry_run: DRY_RUN,
+        branch: BRANCH,
       },
       ["key", "value"],
     ),
@@ -595,6 +627,7 @@ const TOOLS: readonly Tool[] = [
             ? {}
             : { [TTL_HEADER]: String(args["ttl"]) }),
           ...dryRunHeaders(args),
+          ...branchHeaders(args),
           [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
         },
         idempotencyKey,
@@ -617,6 +650,7 @@ const TOOLS: readonly Tool[] = [
         fence: FENCE,
         idempotency_key: IDEMPOTENCY_KEY,
         dry_run: DRY_RUN,
+        branch: BRANCH,
       },
       ["key"],
     ),
@@ -638,13 +672,14 @@ const TOOLS: readonly Tool[] = [
           ...conditionHeaders(args),
           ...fenceHeaders(args),
           ...dryRunHeaders(args),
+          ...branchHeaders(args),
           [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
         },
         idempotencyKey,
       };
     },
     read: async (response, args) => {
-      if (args["dry_run"] === true) {
+      if (args["dry_run"] === true || args["branch"] !== undefined) {
         return { ok: true, value: await jsonBody(response) };
       }
       await response.body?.cancel();
@@ -676,6 +711,7 @@ const TOOLS: readonly Tool[] = [
           type: "boolean",
           description: "false lists keys and versions only.",
         },
+        branch: BRANCH,
       },
       ["prefix"],
     ),
@@ -696,6 +732,7 @@ const TOOLS: readonly Tool[] = [
         snapshot: opt(args, "snapshot"),
         values: opt(args, "values"),
       },
+      headers: branchHeaders(args),
     }),
   },
   {
@@ -710,6 +747,7 @@ const TOOLS: readonly Tool[] = [
           minItems: 1,
           maxItems: MAX_BATCH_KEYS,
         },
+        branch: BRANCH,
       },
       ["keys"],
     ),
@@ -722,6 +760,7 @@ const TOOLS: readonly Tool[] = [
       method: "POST",
       path: "/batch/get",
       json: { keys: args["keys"] },
+      headers: branchHeaders(args),
     }),
   },
   {
@@ -1509,6 +1548,112 @@ const TOOLS: readonly Tool[] = [
     build: (args) => ({
       method: "GET",
       path: `/changesets/${encode(str(args, "id"))}`,
+    }),
+  },
+  {
+    name: "branch_create",
+    title: "Make a branch to try changes in",
+    description:
+      "Makes a private, copy-on-write branch of a key prefix in your scope (with a whole {hash tag}). Pass its `id` as `branch` to kv_get, kv_put, kv_delete, kv_list and kv_batch_get: reads see your branch writes, and the live data for every other key; nothing reaches the live keys until the branch is proposed with branch_propose and an operator approves it. At most 16 keys per branch, text values of up to 64 KiB. `ttl_seconds` (60 to 604800, default a day) is how long it lives.",
+    inputSchema: object(
+      {
+        prefix: PREFIX,
+        ttl_seconds: {
+          type: "integer",
+          minimum: 60,
+          maximum: 604_800,
+          description: "How long the branch lives.",
+        },
+      },
+      ["prefix"],
+    ),
+    outputSchema: output({
+      id: { type: "string" },
+      prefix: { type: "string" },
+      status: { type: "string" },
+      expiresAt: { type: "integer" },
+    }),
+    annotations: write(false, false),
+    build: (args) => ({
+      method: "POST",
+      path: "/branches",
+      json: {
+        prefix: str(args, "prefix"),
+        ...(args["ttl_seconds"] === undefined
+          ? {}
+          : { ttlSeconds: args["ttl_seconds"] }),
+      },
+    }),
+  },
+  {
+    name: "branch_diff",
+    title: "See what a branch changes",
+    description:
+      "The branch's `status` (open, proposing, proposed) and its `diff`: per key it wrote, its `change` (created, updated, deleted or none), the live `version` its write was made over, and previews of the live value and the branch's. `baseChanged: true` means the live key changed since you wrote it on the branch: read it without `branch`, write it on the branch again, then propose.",
+    inputSchema: object({ id: BRANCH_ID, prefix: BRANCH_PREFIX }, [
+      "id",
+      "prefix",
+    ]),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: `/branches/${encode(str(args, "id"))}`,
+      query: { prefix: str(args, "prefix") },
+    }),
+  },
+  {
+    name: "branch_propose",
+    title: "Propose a branch for review",
+    description:
+      'Turns what the branch wrote into a change set for an operator to approve (as changeset_propose would stage it), each key required to be still at the live version the branch\'s write was made over. Returns the change set (`id`, `status: "pending"`, `diff`): follow it with changeset_status. The branch then takes no more writes. `transaction_conflict` (with `changed`) means live keys moved since the branch wrote them; nothing was staged and the branch is open again.',
+    inputSchema: object(
+      {
+        id: BRANCH_ID,
+        prefix: BRANCH_PREFIX,
+        ttl_seconds: {
+          type: "integer",
+          minimum: 60,
+          maximum: 604_800,
+          description: "How long the change set waits for a decision.",
+        },
+        idempotency_key: IDEMPOTENCY_KEY,
+      },
+      ["id", "prefix"],
+    ),
+    annotations: write(false, true),
+    build: (args) => {
+      const idempotencyKey = idempotencyKeyOf(args);
+      return {
+        method: "POST",
+        path: `/branches/${encode(str(args, "id"))}/changeset`,
+        query: { prefix: str(args, "prefix") },
+        json:
+          args["ttl_seconds"] === undefined
+            ? {}
+            : { ttlSeconds: args["ttl_seconds"] },
+        headers: { [IDEMPOTENCY_KEY_HEADER]: idempotencyKey },
+        idempotencyKey,
+      };
+    },
+    read: async (response) => ({
+      ok: true,
+      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "branch_discard",
+    title: "Throw a branch away",
+    description:
+      "Deletes the branch and everything written on it; the live keys are untouched. `discarded: false` when it was already gone.",
+    inputSchema: object({ id: BRANCH_ID, prefix: BRANCH_PREFIX }, [
+      "id",
+      "prefix",
+    ]),
+    annotations: write(true, true),
+    build: (args) => ({
+      method: "DELETE",
+      path: `/branches/${encode(str(args, "id"))}`,
+      query: { prefix: str(args, "prefix") },
     }),
   },
   {

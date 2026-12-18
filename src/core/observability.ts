@@ -152,6 +152,19 @@ export function routeNameOf(pathname: string): string {
           : "other";
     case "schemas":
       return parts.length === 2 ? "/schemas" : "other";
+    case "branches":
+      if (parts.length === 2) {
+        return "/branches";
+      }
+      if (second === undefined || second === "") {
+        return "other";
+      }
+      if (parts.length === 3) {
+        return "/branches/id";
+      }
+      return parts.length === 4 && third === "changeset"
+        ? "/branches/changeset"
+        : "other";
     case "admin":
       return "/admin";
     case "mcp":

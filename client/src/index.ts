@@ -140,6 +140,9 @@ export type StrataErrorCode =
   | "approval_refused"
   | "client_suspended"
   | "changeset_required"
+  | "branch_not_found"
+  | "branch_closed"
+  | "branch_full"
   | "schema_violation"
   | "search_unavailable"
   | "overloaded"
@@ -252,6 +255,11 @@ export interface KvValue {
   readonly expiresAt: number | null;
   /** How the edge cache served it: "miss", "hit", "stale" or "bypass". */
   readonly cache: string | null;
+  /**
+   * Read on a branch (`options.branch`): true when the value is the
+   * branch's, false when it is the base's. Absent off a branch.
+   */
+  readonly branched?: boolean;
 }
 
 /** A key's raw bytes, for values that are not text. */
@@ -268,7 +276,15 @@ export interface CallOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface GetOptions extends CallOptions {
+/**
+ * Names a branch (`branches.create`): the call reads or writes that
+ * branch instead of the live keys, for keys under its prefix.
+ */
+export interface BranchOption {
+  readonly branch?: string;
+}
+
+export interface GetOptions extends CallOptions, BranchOption {
   /** Read as of this slot snapshot (kept for five minutes). */
   readonly snapshot?: number;
   /** Accept an answer from the edge cache up to this many seconds old. */
@@ -277,7 +293,7 @@ export interface GetOptions extends CallOptions {
   readonly minSnapshot?: number;
 }
 
-export interface PutOptions extends CallOptions {
+export interface PutOptions extends CallOptions, BranchOption {
   /** Write only if the key is still at this version (else 412). */
   readonly ifVersion?: number;
   /** Create only: fail with 412 if the key exists. */
@@ -314,7 +330,7 @@ export interface PutResult {
   readonly schemaWarnings: readonly SchemaWarning[];
 }
 
-export interface DeleteOptions extends CallOptions {
+export interface DeleteOptions extends CallOptions, BranchOption {
   readonly ifVersion?: number;
   readonly idempotencyKey?: string;
   /** Delete only while this lease is held with this token (`leases`). */
@@ -341,9 +357,11 @@ export interface KvItem {
   readonly large?: true;
   readonly size?: number;
   readonly expiresAt?: number;
+  /** On a branch: set when the item is the branch's, not the base's. */
+  readonly branched?: true;
 }
 
-export interface ListOptions extends CallOptions {
+export interface ListOptions extends CallOptions, BranchOption {
   /** Start after this key (the previous page's `next`). */
   readonly after?: string;
   /** Items per page, 1 to 1,000. Default 100. */
@@ -791,6 +809,48 @@ export interface ProposeOptions extends CallOptions {
   readonly dryRun?: boolean;
 }
 
+/** Where a branch stands. */
+export type BranchStatusName = "open" | "proposing" | "proposed";
+
+/** A branch of a key prefix (`branches`). */
+export interface Branch {
+  /** `br_` and 24 hex digits: pass it as `branch` to the `kv` calls. */
+  readonly id: string;
+  readonly prefix: string;
+  readonly status: BranchStatusName;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  /** Keys the branch wrote (at most 16). */
+  readonly keys: number;
+  /** The change set it was proposed as; null before. */
+  readonly changeset: string | null;
+}
+
+/** A key a branch wrote, against the live key now. */
+export interface BranchDiffEntry extends ChangesetDiffEntry {
+  /** The live key changed since the branch wrote it: `now` is its version. */
+  readonly baseChanged?: true;
+  readonly now?: number | null;
+}
+
+/** A branch with what it would change. */
+export interface BranchWithDiff extends Branch {
+  readonly diff: readonly BranchDiffEntry[];
+}
+
+/** Options of `branches.create`. */
+export interface BranchCreateOptions extends CallOptions {
+  /** How long the branch lives, in seconds (60 to 604800; a day). */
+  readonly ttlSeconds?: number;
+}
+
+/** Options of `branches.propose`. */
+export interface BranchProposeOptions extends CallOptions {
+  readonly idempotencyKey?: string;
+  /** How long the change set waits for a decision (60 to 604800). */
+  readonly ttlSeconds?: number;
+}
+
 /** How to search (see {@link Strata.search}). */
 export interface SearchOptions extends CallOptions {
   /** Only keys under this prefix (inside the token's key prefixes). */
@@ -1005,6 +1065,7 @@ export class Strata {
   readonly leases: LeasesApi;
   readonly queues: QueuesApi;
   readonly changesets: ChangesetsApi;
+  readonly branches: BranchesApi;
   readonly #options: StrataOptions;
   readonly #origin: string;
 
@@ -1047,6 +1108,7 @@ export class Strata {
     this.leases = new LeasesApi(this);
     this.queues = new QueuesApi(this);
     this.changesets = new ChangesetsApi(this);
+    this.branches = new BranchesApi(this);
   }
 
   /**
@@ -1491,6 +1553,7 @@ export class KvApi {
             : String(options.ttlSeconds),
         "x-stratadb-fence": fenceHeader(options.fence),
         ...dryRunHeader(options.dryRun),
+        ...branchHeader(options.branch),
       },
       // A Uint8Array is a valid body; recent DOM typings narrow it to
       // ArrayBuffer-backed arrays, which this API need not demand.
@@ -1549,6 +1612,7 @@ export class KvApi {
             : `"${options.ifVersion}"`,
         "x-stratadb-fence": fenceHeader(options.fence),
         ...dryRunHeader(options.dryRun),
+        ...branchHeader(options.branch),
       },
       signal: options.signal,
     });
@@ -1633,12 +1697,17 @@ export class KvApi {
         snapshot: options.snapshot,
         values: options.values === false ? "false" : undefined,
       },
+      headers: branchHeader(options.branch),
       signal: options.signal,
     });
     return json<ListPage>(response);
   }
 
-  /** Every key starting with `prefix`, page by page, all at one snapshot. */
+  /**
+   * Every key starting with `prefix`, page by page, all at one snapshot
+   * (on a branch, which reads the live keys as they are now, each page at
+   * its own moment).
+   */
   async *listAll(
     prefix: string,
     options: Omit<ListOptions, "after"> = {},
@@ -1653,7 +1722,7 @@ export class KvApi {
       page = await this.list(prefix, {
         ...options,
         after: page.next,
-        snapshot: page.snapshot,
+        ...(options.branch === undefined ? { snapshot: page.snapshot } : {}),
       });
     }
   }
@@ -1794,8 +1863,9 @@ export class KvApi {
    */
   async getMany(
     keys: readonly string[],
-    options: CallOptions = {},
+    options: CallOptions & BranchOption = {},
   ): Promise<BatchResult> {
+    const branch = branchHeader(options.branch);
     const chunks = batchChunks(keys);
     const stop = new AbortController();
     const caller = options.signal;
@@ -1825,6 +1895,7 @@ export class KvApi {
               method: "POST",
               path: "/batch/get",
               json: { keys: chunks[index] },
+              headers: branch,
               signal,
             }),
           );
@@ -1883,6 +1954,7 @@ export class KvApi {
           options.minSnapshot === undefined
             ? undefined
             : String(options.minSnapshot),
+        ...branchHeader(options.branch),
       },
       accept: [404],
       signal: options.signal,
@@ -1960,6 +2032,105 @@ export class ChangesetsApi {
       signal: options.signal,
     });
     return response.status === 404 ? null : json<Changeset>(response);
+  }
+}
+
+/**
+ * Branches: a private, copy-on-write copy of a key prefix to try writes
+ * in. Pass a branch's id as `branch` to the `kv` reads and writes; what
+ * it wrote reaches the live keys only once `propose` makes it a change
+ * set and an operator approves it.
+ */
+export class BranchesApi {
+  constructor(private readonly client: Strata) {}
+
+  /**
+   * Makes a branch of `prefix` (in the token's scope, with a whole
+   * {hash tag}).
+   * @throws StrataError "branch_full" past 8 branches of this client on
+   *   the prefix's shard.
+   */
+  async create(
+    prefix: string,
+    options: BranchCreateOptions = {},
+  ): Promise<Branch> {
+    wellFormed(prefix, "prefix");
+    const response = await this.client.send({
+      method: "POST",
+      path: "/branches",
+      json:
+        options.ttlSeconds === undefined
+          ? { prefix }
+          : { prefix, ttlSeconds: options.ttlSeconds },
+      signal: options.signal,
+    });
+    return json<Branch>(response);
+  }
+
+  /**
+   * The branch and its diff against the live keys; null when it is gone
+   * (discarded, expired, dropped with its slot).
+   */
+  async get(
+    branch: Pick<Branch, "id" | "prefix">,
+    options: CallOptions = {},
+  ): Promise<BranchWithDiff | null> {
+    wellFormed(branch.prefix, "prefix");
+    const response = await this.client.send({
+      method: "GET",
+      path: `/branches/${segment(branchId(branch.id), "id")}`,
+      query: { prefix: branch.prefix },
+      accept: [404],
+      signal: options.signal,
+    });
+    return response.status === 404 ? null : json<BranchWithDiff>(response);
+  }
+
+  /**
+   * Proposes what the branch wrote as a change set (see `changesets`),
+   * each key required to be still at the live version the branch wrote
+   * over. The branch then takes no writes.
+   * @throws StrataError "transaction_conflict" with `details.changed`
+   *   when live keys changed since the branch wrote them: nothing staged,
+   *   and the branch takes writes again.
+   */
+  async propose(
+    branch: Pick<Branch, "id" | "prefix">,
+    options: BranchProposeOptions = {},
+  ): Promise<Changeset & { readonly branch: Branch }> {
+    wellFormed(branch.prefix, "prefix");
+    const response = await this.client.send({
+      method: "POST",
+      path: `/branches/${segment(branchId(branch.id), "id")}/changeset`,
+      query: { prefix: branch.prefix },
+      headers: {
+        "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
+      },
+      json:
+        options.ttlSeconds === undefined
+          ? {}
+          : { ttlSeconds: options.ttlSeconds },
+      signal: options.signal,
+    });
+    return {
+      ...json<Changeset & { branch: Branch }>(response),
+      replayed: response.headers.get("idempotent-replayed") === "true",
+    };
+  }
+
+  /** Throws the branch away. False when it was already gone. */
+  async discard(
+    branch: Pick<Branch, "id" | "prefix">,
+    options: CallOptions = {},
+  ): Promise<boolean> {
+    wellFormed(branch.prefix, "prefix");
+    const response = await this.client.send({
+      method: "DELETE",
+      path: `/branches/${segment(branchId(branch.id), "id")}`,
+      query: { prefix: branch.prefix },
+      signal: options.signal,
+    });
+    return json<{ discarded: boolean }>(response).discarded;
   }
 }
 
@@ -2494,6 +2665,27 @@ function dryRunHeader(dryRun: boolean | undefined): Record<string, string> {
   return dryRun === true ? { "x-stratadb-dry-run": "true" } : {};
 }
 
+/** A branch id: what `branches.create` answers. */
+const BRANCH_ID = /^br_[0-9a-f]{24}$/;
+
+/**
+ * The branch header of a call on a branch.
+ * @throws TypeError for an id `branches.create` cannot have answered.
+ */
+function branchHeader(branch: string | undefined): Record<string, string> {
+  if (branch === undefined) {
+    return {};
+  }
+  return { "x-stratadb-branch": branchId(branch) };
+}
+
+function branchId(id: string): string {
+  if (typeof id !== "string" || !BRANCH_ID.test(id)) {
+    throw new TypeError("branch must be an id from branches.create");
+  }
+  return id;
+}
+
 /** Longest transfer id the server accepts. */
 const MAX_TRANSFER_ID_LENGTH = 128;
 
@@ -2647,11 +2839,13 @@ function wellFormed(value: string, label: string): void {
 
 function readMeta(response: Answer): Omit<KvValue, "value"> {
   const expiresAt = response.headers.get("x-stratadb-expires-at");
+  const branched = response.headers.get("x-stratadb-branched");
   return {
     version: Number((response.headers.get("etag") ?? "").replaceAll('"', "")),
     snapshot: Number(response.headers.get("x-stratadb-snapshot")),
     expiresAt: expiresAt === null ? null : Number(expiresAt),
     cache: response.headers.get("x-stratadb-cache"),
+    ...(branched === null ? {} : { branched: branched === "true" }),
   };
 }
 

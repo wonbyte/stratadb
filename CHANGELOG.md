@@ -10,6 +10,33 @@ changes.
 
 ### Unreleased
 
+- Branches for agents: `POST /branches` makes a private, copy-on-write
+  branch of a key prefix in the token's scope; with
+  `X-Stratadb-Branch: <id>`, `GET`/`PUT`/`DELETE /kv/<key>`,
+  `GET /kv?prefix=` and `POST /batch/get` read and write the branch
+  (its own writes, the live value of every other key; listings merged in
+  key order) and never the live keys. `GET /branches/<id>?prefix=` shows
+  its diff against the live keys, `POST /branches/<id>/changeset?prefix=`
+  proposes it as a change set (each key conditioned on the live version
+  the branch wrote over, so a live write since is never overwritten:
+  409 `transaction_conflict` with `changed`), and
+  `DELETE /branches/<id>?prefix=` throws it away. MCP tools
+  `branch_create`, `branch_diff`, `branch_propose`, `branch_discard`, and
+  a `branch` argument on `kv_get`, `kv_put`, `kv_delete`, `kv_list` and
+  `kv_batch_get`. A branch is its client's (shared with its minted
+  tokens, each within its own scope), holds at most 16 keys of text up
+  to 64 KiB, lives 60 seconds to 7 days (a day by default; the shard's
+  alarm deletes it), 8 per client per shard; it is not backed up, and a
+  slot move, carve, promotion or restore drops it. Writes on a branch
+  pass the gate like any write (suspension, budgets, the kill switch,
+  maintenance, read-only clients) and take no dry run. New error codes
+  `branch_not_found` (404), `branch_closed` and `branch_full` (409).
+  Shard migration 34 adds `kv_branches` and `kv_branch_keys`. Free when
+  unused: a request without the header does nothing more. Before rolling
+  back past this release, stop branch use: older code ignores the header
+  (docs/runbook.md, "Deploying"). THREAT-MODEL.md S17 (I63-I67),
+  `specs/branches.spock`, semguard `branch-tables-confined`, and branches
+  in the simulation and the rollback check's workload.
 - Fixed: a promotion (`POST /admin/shards/<copy>/promote`, or a cluster
   restore's) whose Directory instance was reset while it ran (a deploy,
   an eviction) was never finished: nothing had set the Directory's alarm,
@@ -1745,6 +1772,17 @@ shard, a few keys or the whole cluster, per-client tokens, rate limits,
 structured logs, tracing and metrics. See the git history for details.
 
 ## Client
+
+### Unreleased
+
+- **Branches.** `branches.create(prefix, { ttlSeconds? })`,
+  `branches.get(branch)` (with its `diff`, or null once it is gone),
+  `branches.propose(branch, { idempotencyKey?, ttlSeconds? })` (a
+  `Changeset` with its `branch`) and `branches.discard(branch)`. The
+  `kv` calls `get`, `getBytes`, `getJson`, `put`, `putJson`, `delete`,
+  `list`, `listAll` and `getMany` take `branch` (a branch's id) to read
+  and write that branch; a read on one says `branched`. New
+  `StrataErrorCode`s `branch_not_found`, `branch_closed`, `branch_full`.
 
 ### 0.5.0
 

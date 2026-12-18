@@ -1,0 +1,285 @@
+// A branch of a key prefix (src/kv/branches.ts, src/routes/branches.ts):
+// an agent's copy-on-write overlay, proposed as a change set
+// (src/coordinator/changesets.ts) that an operator approves.
+//
+// A branch write goes to the branch's own row only, and records the base
+// version it was made over. Proposing closes the branch to writes
+// (`freezeBranch`), checks that no key moved on the base since the
+// branch wrote it (a moved key refuses the proposal and opens the branch
+// again), and stages one change set holding exactly what the branch
+// wrote, each key conditioned on that recorded version. The approval
+// applies it as one commit only if every key is still at that version:
+// otherwise the change set is `conflicted` and nothing is written.
+// Anyone else may write the base at any time; the branch may be
+// discarded, or dropped when its slot moves, at any time but while it is
+// being proposed or once it is.
+//
+// What must hold:
+//  - isolation: a branch's value reaches the base only through an
+//    approved change set's commit;
+//  - no stale merge: an approval never writes over a base write made
+//    after the branch wrote the key;
+//  - nothing lost: the change set holds every write the branch
+//    acknowledged.
+//
+// Abstracted away: the keys (one key stands for each: the commit is
+// atomic across them, specs/changeset.spock and specs/transfer.spock);
+// the change set's own decisions and expiry (specs/changeset.spock,
+// specs/changeset-approval.spock: here it is approved or rejected once);
+// the reads, which merge the branch's row over the base's on one shard
+// in one synchronous block and so see one state; expiry, which is a
+// discard; and the worker's retries of each step, which are keyed and
+// repeat their first answer.
+
+const MAX_VER: Int;
+const MAX_WRITES: Int;
+// Whether a branch write also writes the base (the leak this rules out).
+const WRITE_THROUGH: Bool;
+// Whether the approval's commit is conditioned on the recorded version.
+const CONDITIONED: Bool;
+// Whether proposing closes the branch to writes first.
+const FROZEN: Bool;
+
+type Ver = 0..=MAX_VER;
+
+type Writer =
+    | Initial
+    | Other
+    | Branched
+
+type Life =
+    | Open
+    | Proposing
+    | Proposed
+    | Gone
+
+type Outcome =
+    | NoChangeset
+    | Pending
+    | Applied
+    | Conflicted
+    | Rejected
+
+struct State {
+    base_ver: Ver,
+    // Who wrote the base's current value.
+    base_by: Writer,
+    life: Life,
+    // The base version the branch's write of the key was made over.
+    branched_over: Option<Ver>,
+    // Writes the branch acknowledged.
+    writes: 0..=MAX_WRITES,
+    // What the proposal froze: the writes and the recorded version.
+    frozen: Option<(Int, Ver)>,
+    outcome: Outcome,
+    // The version the change set requires, and the writes it holds.
+    staged: Option<(Ver, Int)>,
+    // An approval wrote over a base write made after the branch's.
+    stale_merge: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            base_ver: 0,
+            base_by: Initial,
+            life: Open,
+            branched_over: None,
+            writes: 0,
+            frozen: None,
+            outcome: NoChangeset,
+            staged: None,
+            stale_merge: false,
+        }
+    }
+
+    // ---- The world ----------------------------------------------------------
+
+    // Anyone else writes the key on the base.
+    action other_write(self) -> State {
+        require self.base_ver < MAX_VER;
+        Self {
+            ..self,
+            base_ver: self.base_ver + 1,
+            base_by: Other,
+        }
+    }
+
+    // A discard, an expiry, or its slot leaving the shard.
+    action drop(self) -> State {
+        require self.life == Open;
+        Self {
+            ..self,
+            life: Gone,
+            branched_over: None,
+        }
+    }
+
+    // ---- The branch ---------------------------------------------------------
+
+    action branch_write(self) -> State {
+        require self.life == Open || (!FROZEN && self.life == Proposing);
+        require self.writes < MAX_WRITES;
+        let written = Self {
+            ..self,
+            branched_over: Some(self.base_ver),
+            writes: self.writes + 1,
+        };
+        if WRITE_THROUGH && self.base_ver < MAX_VER {
+            Self {
+                ..written,
+                base_ver: self.base_ver + 1,
+                base_by: Branched,
+            }
+        } else {
+            written
+        }
+    }
+
+    // Proposing, step 1: close to writes (or not, in the bug) and read
+    // what the branch wrote.
+    action freeze(self) -> State {
+        require self.life == Open;
+        require let Some(over) = self.branched_over;
+        Self {
+            ..self,
+            life: Proposing,
+            frozen: Some((self.writes, over)),
+        }
+    }
+
+    // Step 2, refused: the key moved on the base since the branch wrote
+    // it. Nothing staged; the branch takes writes again.
+    action refuse(self) -> State {
+        require self.life == Proposing;
+        // freeze sets `frozen` whenever it moves to Proposing, so `spock
+        // lint` reports the `None` arm of this `require let` as never taken.
+        require let Some((_, over)) = self.frozen;
+        require over != self.base_ver;
+        Self {
+            ..self,
+            life: Open,
+            frozen: None,
+        }
+    }
+
+    // Step 2: stage the change set from what was frozen.
+    action stage(self) -> State {
+        require self.life == Proposing;
+        // As in refuse: Proposing always holds `frozen` (lint warns of the
+        // `None` arm).
+        require let Some((held, over)) = self.frozen;
+        require over == self.base_ver;
+        Self {
+            ..self,
+            life: Proposed,
+            outcome: Pending,
+            staged: Some((over, held)),
+        }
+    }
+
+    // ---- The operator -------------------------------------------------------
+
+    action approve(self) -> State {
+        require self.outcome == Pending;
+        // Only stage makes the outcome Pending, and it sets `staged` too,
+        // so `spock lint` reports the `None` arm as never taken.
+        require let Some((required, _)) = self.staged;
+        if !CONDITIONED || required == self.base_ver {
+            if self.base_ver < MAX_VER {
+                Self {
+                    ..self,
+                    base_ver: self.base_ver + 1,
+                    base_by: Branched,
+                    outcome: Applied,
+                    stale_merge: self.stale_merge || required != self.base_ver,
+                }
+            } else {
+                self
+            }
+        } else {
+            Self {
+                ..self,
+                outcome: Conflicted,
+            }
+        }
+    }
+
+    action reject(self) -> State {
+        require self.outcome == Pending;
+        Self {
+            ..self,
+            outcome: Rejected,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.other_write(),
+            self.drop(),
+            self.branch_write(),
+            self.freeze(),
+            self.refuse(),
+            self.stage(),
+            self.approve(),
+            self.reject(),
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn isolated(self) -> Bool {
+        self.base_by != Branched || self.outcome == Applied
+    }
+
+    fn no_stale_merge(self) -> Bool {
+        !self.stale_merge
+    }
+
+    fn nothing_lost(self) -> Bool {
+        match self.staged {
+            None => true,
+            Some((_, held)) => held == self.writes,
+        }
+    }
+}
+
+model fixed {
+    const MAX_VER = 3;
+    const MAX_WRITES = 3;
+    const WRITE_THROUGH = false;
+    const CONDITIONED = true;
+    const FROZEN = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::isolated,
+        State::no_stale_merge,
+        State::nothing_lost,
+    ];
+    deadlock = false;
+}
+
+// A branch write that also writes the base: the agent's experiment is
+// live before anyone approved it.
+model leak {
+    ..fixed;
+    const WRITE_THROUGH = true;
+    expect = invariant(State::isolated);
+}
+
+// An approval that does not check the recorded version: a base write
+// made after the proposal is overwritten by the branch's older view.
+model stale_merge {
+    ..fixed;
+    const CONDITIONED = false;
+    expect = invariant(State::no_stale_merge);
+}
+
+// A branch that still takes writes while it is proposed: a write
+// acknowledged after the freeze is in no change set.
+model unfrozen {
+    ..fixed;
+    const FROZEN = false;
+    expect = invariant(State::nothing_lost);
+}

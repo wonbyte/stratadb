@@ -463,6 +463,73 @@ there answers 403 `changeset_required`.
    another route: the commit, the undo and the MCP tools all check the
    same policy.
 
+**Branches: try it first, then propose it.** When an agent needs to
+work through a change (write a few keys, read them back, list the
+prefix as it would be, adjust) before a person sees it, it makes a
+[branch](api.md#branches): a private, copy-on-write copy of a prefix in
+its scope. Writes on the branch change only the branch; reads on it see
+the branch's writes and the live value of every other key. Nothing
+reaches the live keys until the branch is proposed as a change set and
+an operator approves it. The whole flow, over HTTP (MCP:
+`branch_create`, then `kv_put`, `kv_get`, `kv_list` and `kv_batch_get`
+with `branch`, then `branch_diff`, `branch_propose`, `changeset_status`,
+or `branch_discard`):
+
+```sh
+# 1. Make a branch of a prefix in your scope (a whole {hash tag}).
+curl -sX POST "$URL/branches" -H "authorization: Bearer $TOKEN" \
+  -d '{"prefix":"{config}:","ttlSeconds":3600}'
+# {"id":"br_9f1c...","prefix":"{config}:","status":"open","keys":0,...}
+
+# 2. Write and read on it: the same key-value routes, with the header.
+curl -sX PUT "$URL/kv/%7Bconfig%7D%3Abatch-size" -H "authorization: Bearer $TOKEN" \
+  -H "x-stratadb-branch: br_9f1c..." -H "if-match: \"3\"" -d '50'
+# {"key":"{config}:batch-size","outcome":"updated","version":1,"branch":"br_9f1c..."}
+curl -s "$URL/kv?prefix=%7Bconfig%7D%3A" -H "authorization: Bearer $TOKEN" \
+  -H "x-stratadb-branch: br_9f1c..."
+# the prefix as the branch sees it: "branched": true on its own keys
+
+# 3. See what it would change, against the live keys now.
+curl -s "$URL/branches/br_9f1c...?prefix=%7Bconfig%7D%3A" -H "authorization: Bearer $TOKEN"
+# {"status":"open","diff":[{"key":"{config}:batch-size","change":"updated","version":3,...}]}
+
+# 4. Propose it: a change set, for an operator to decide.
+curl -sX POST "$URL/branches/br_9f1c.../changeset?prefix=%7Bconfig%7D%3A" \
+  -H "authorization: Bearer $TOKEN" -H "idempotency-key: tune-batch-1" -d '{}'
+# {"id":"cs_7_...","status":"pending","diff":[...],"branch":{"status":"proposed",...}}
+
+# 5. Follow the change set as any other.
+curl -s "$URL/changesets/cs_7_..." -H "authorization: Bearer $TOKEN"
+```
+
+- `If-Match` on a branch is checked against what the branch reads: its
+  own version of a key it wrote (1, 2, ... on the branch), the live
+  version of one it has not. Each write also remembers the live
+  version it was made over, and the proposal requires every key to be
+  still there.
+- If a live key changed since you wrote it on the branch, the diff marks
+  it `baseChanged: true`, and the proposal answers 409
+  `transaction_conflict` with `changed`, staging nothing: read the key
+  without the header, write it on the branch again, and propose again.
+  The branch takes writes again after any refused proposal.
+- Once proposed, the branch takes no writes (409 `branch_closed`) and
+  holds only the change set's id. `DELETE /branches/<id>?prefix=...`
+  (MCP `branch_discard`) throws a branch away at any point; an
+  unproposed one also expires (a day by default).
+- A branch covers key-value reads and writes only: no transactions,
+  undo, ledger, leases, queues, search, change feed or dry runs (400),
+  values of up to 64 KiB of text, at most 16 keys (409 `branch_full`),
+  and 8 branches of yours per shard. It is yours alone: your minted
+  tokens share it within their own scope; any other client gets 404
+  `branch_not_found`.
+- A branch is scratch space, not storage: it is not backed up, and an
+  operator's slot move, placement, promotion or restore drops it (404
+  `branch_not_found`). Make a new one and write again.
+- A branch under a prefix in your `requireChangesets` is allowed: what
+  it writes reaches the live keys only through review anyway. Every
+  write on a branch counts against your `writesPerHour` budget, and is
+  refused while you are suspended or read-only, as any write.
+
 **Transfer approvals.** A transfer of more than `transferOverMinor`
 answers 202 `status: "pending_approval"`: the money is held, nothing has
 moved. Follow it with `GET /ledger/transfers/<id>` (MCP
@@ -624,7 +691,7 @@ The numbers are in `GET /whoami` `limits`. The ones an agent meets most:
 keys of at most 512 bytes; values of at most 65,536 bytes in a
 transaction, a change set or a queue item, and 25 MiB in a `PUT`; 100
 keys in a batch read, 64 in a transaction read, 16 writes in a commit, a
-change set or an undo; a listing or feed page of at most 1,000; 600
+change set, an undo or a branch; a listing or feed page of at most 1,000; 600
 requests a minute per client (429 `rate_limited` with `Retry-After`
 beyond). A search (not in `limits`) takes a query of 1 to 1,000
 characters and answers at most 50 results.

@@ -27,6 +27,7 @@
  *  - base.ts, ShardBase: storage, the write path, alarm scheduling;
  *  - data-rpcs.ts, ShardData: key-value, ledger, two-phase commit parts,
  *    in-doubt resolution, audits;
+ *  - branch-rpcs.ts, ShardBranches: branches of key prefixes;
  *  - slot-rpcs.ts, ShardSlots: slot ownership and moves;
  *  - placement-rpcs.ts, ShardPlacement: a placement's carves of slots;
  *  - backup-rpcs.ts, ShardBackup: backups, restores, restored copies;
@@ -66,6 +67,7 @@ import {
 import { dueHolds, sweepLostLegs } from "../ledger/holds";
 import { collectGarbage, slotsWithExpiredKeys } from "../kv/kv";
 import { dueParts } from "../kv/txn";
+import { BRANCH_SWEEP_BATCH, sweepBranches } from "../kv/branches";
 import { blobObjectId, blobObjectKey, blobSize } from "../kv/large-values";
 import { errorFields, errorNameFields, log } from "../core/log";
 import { recordExport } from "../core/observability";
@@ -199,6 +201,11 @@ export class Shard extends ShardFeeds {
       log("error", "expired-key sweep failed", errorFields(error));
     }
     try {
+      this.write(() => sweepBranches(this.sql, Date.now(), BRANCH_SWEEP_BATCH));
+    } catch (error) {
+      log("error", "expired-branch sweep failed", errorFields(error));
+    }
+    try {
       await this.withShippingLock(async () =>
         shipLog(
           await this.ownedBucket(),
@@ -252,6 +259,9 @@ export class Shard extends ShardFeeds {
       });
     }
     await this.scheduleAlarm();
+    // After it: scheduleAlarm knows nothing of branches, so that no
+    // other path pays a query for them (branch-rpcs.ts).
+    await this.armBranchExpiry();
   }
 
   /**

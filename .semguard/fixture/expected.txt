@@ -190,6 +190,12 @@ src/index.ts:48 authenticated-routes
 src/index.ts:55 authenticated-routes
 src/index.ts:72 admin-token-routes
 src/index.ts:87 admin-token-routes
+src/kv/branch-writer.ts:12 branch-tables-confined
+src/kv/branch-writer.ts:13 branch-tables-confined
+src/kv/branch-writer.ts:14 branch-tables-confined
+src/kv/branches.ts:22 branch-tables-confined
+src/kv/branches.ts:23 branch-tables-confined
+src/kv/branches.ts:24 branch-tables-confined
 src/kv/large-values.ts:11 r2-writers
 src/kv/large-values.ts:11 r2-writers-typed
 src/kv/read-cache.ts:22 cache-namespace

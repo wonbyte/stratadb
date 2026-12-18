@@ -80,6 +80,23 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Shard.deleteValue": 1,
     "sql Shard": 17,
   },
+  // On a branch (routes/branches.ts): one RPC, the branch's rows and
+  // the base's merged on the shard; never the read cache.
+  "PUT /kv (branch)": {
+    "objects Shard": 1,
+    "rpc Shard.branchWrite": 1,
+    "sql Shard": 11,
+  },
+  "GET /kv (branch)": {
+    "objects Shard": 1,
+    "rpc Shard.branchRead": 1,
+    "sql Shard": 7,
+  },
+  "GET /kv?prefix= (branch)": {
+    "objects Shard": 1,
+    "rpc Shard.branchScan": 1,
+    "sql Shard": 7,
+  },
   "GET /kv?prefix= (default)": {
     "objects Shard": 1,
     "rpc Shard.scanKeys": 1,
@@ -506,6 +523,45 @@ describe("key-value", () => {
         "DELETE",
         `/kv/${encodeURIComponent("{cost}:same")}`,
         env.API_TOKEN,
+      ),
+    );
+  });
+
+  // A branch (routes/branches.ts) costs its own requests one Shard RPC
+  // each, as the base does, and the base's paths nothing (above).
+  it("on a branch: PUT, GET and GET /kv?prefix=", async () => {
+    const made = await callJson("POST", "/branches", { prefix: "{cost}:br-" });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const { id } = await made.json<{ id: string }>();
+    const branch = { "x-stratadb-branch": id };
+    await costOf(
+      "PUT /kv (branch)",
+      () =>
+        request(
+          "PUT",
+          `/kv/${encodeURIComponent("{cost}:br-k")}`,
+          env.API_TOKEN,
+          "v",
+          branch,
+        ),
+      expectStatus(200, 201),
+    );
+    await costOf("GET /kv (branch)", () =>
+      request(
+        "GET",
+        `/kv/${encodeURIComponent("{cost}:br-k")}`,
+        env.API_TOKEN,
+        undefined,
+        branch,
+      ),
+    );
+    await costOf("GET /kv?prefix= (branch)", () =>
+      request(
+        "GET",
+        `/kv?prefix=${encodeURIComponent("{cost}:br-")}`,
+        env.API_TOKEN,
+        undefined,
+        branch,
       ),
     );
   });

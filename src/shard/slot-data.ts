@@ -22,6 +22,7 @@
  * one pass; those pages are a consistent snapshot on their own.
  */
 
+import { dropBranchesInRange, dropBranchesOfSlot } from "../kv/branches";
 import {
   prefixUpperBound,
   readSlotMeta,
@@ -1058,14 +1059,17 @@ export function purgeSlot(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_locks WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_parts WHERE slot = ?", slot);
+  // Branches do not follow their slot (kv/branches.ts): dropped with it.
+  dropBranchesOfSlot(sql, slot);
   clearRestrictions(sql, slot);
 }
 
 /**
  * Deletes the rows of the keys under a carve's range from a slot that
  * gave them up (placement-carve.ts): their versions, leases and queue
- * items. The slot's idempotency records and ledger stay. Must run inside
- * `transactionSync` with the carve's release.
+ * items, and its branches (kv/branches.ts). The slot's idempotency
+ * records and ledger stay. Must run inside `transactionSync` with the
+ * carve's release.
  */
 export function purgeRange(
   sql: SqlStorage,
@@ -1093,6 +1097,7 @@ export function purgeRange(
     range.to,
     range.to,
   );
+  dropBranchesInRange(sql, slot, range);
 }
 
 /**

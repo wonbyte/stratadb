@@ -247,6 +247,14 @@ const staged = await db.changesets.propose([
 ]); // { id, status: "pending", diff, expiresAt, ... }
 const now = await db.changesets.status(staged.id); // applied, conflicted, rejected, expired...
 
+// Or try changes out on a private branch of a prefix first: reads see the
+// branch's writes, and the live keys for everything else.
+const branch = await db.branches.create("{config}:");
+await db.kv.put("{config}:batch-size", "50", { branch: branch.id });
+const { diff } = (await db.branches.get(branch))!; // what it would change
+const proposed = await db.branches.propose(branch); // a change set, as above
+// ... or: await db.branches.discard(branch);
+
 // The JSON Schemas that apply under a prefix, with a plain summary.
 const [schema] = await db.schemas("{config}:");
 
@@ -269,7 +277,7 @@ A transfer over the client's approval threshold answers
 `db.ledger.transferStatus(id)` and never send it again under a new id.
 Errors an agent meets here are `StrataError`s with their own codes
 (`lease_held`, `lease_lost`, `claim_lost`, `changeset_required`,
-`schema_violation` with `details.violations`, `budget_exceeded`,
+`branch_not_found`, `schema_violation` with `details.violations`, `budget_exceeded`,
 `client_suspended`, ...), each with `retryable` and `hint`.
 
 ## Recipes
