@@ -1,6 +1,6 @@
 {
   "name": "stratadb",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "Apache-2.0",
   "description": "A sharded, transactional, distributed key-value and ledger database on Cloudflare",
@@ -29,7 +29,8 @@
     "semguard": "scripts/semguard.sh check",
     "spock": "scripts/spock.sh",
     "sim": "node scripts/sim.mjs",
-    "rollback": "node scripts/rollback-check.mjs"
+    "rollback": "node scripts/rollback-check.mjs",
+    "compat": "node scripts/compat-check.mjs"
   },
   "devDependencies": {
     "@cloudflare/config": "1.2.0",

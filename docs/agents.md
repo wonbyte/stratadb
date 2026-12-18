@@ -228,6 +228,15 @@ deployment is read-only, and whether an operator suspended the client.
 Plan from it instead of learning from 403s. A suspended client may still
 call it.
 
+It also names the server: `serverVersion` (its release, also on
+`GET /health` and in the MCP `serverInfo`) and `features`, what it
+serves (`search`, `changesets`, `leases`, `queues`, `placements`...).
+Check a feature there before you use it: a server without it answers
+its routes with 404 `not_found`, which looks like a missing key. Servers
+before 0.2.0 list neither. The TypeScript client does this for you
+(`server()`, and the error code `unsupported` for a call the server
+cannot serve, sent nowhere).
+
 ## 3. Read consistently
 
 - A single `GET /kv/<key>` is never stale unless you ask for it with
@@ -622,6 +631,32 @@ Everything below takes the admin token, which no agent holds; the
   (`readOnly` in [the runtime configuration](runbook.md#runtime-switches)):
   writes answer 503 `read_only`, reads keep working.
 
+## Every error, and what to do
+
+Each code's `retryable` and `hint` say what to do next; this table is
+the same guidance by kind of recovery. A scripted agent that reads only
+`retryable`, `hint`, `Retry-After` and the routes a hint names recovers
+from every code this way, through MCP, in every check of the repository
+(`test/e2e/agent-eval.test.ts`; `node scripts/agent-eval.mjs` prints its
+scorecard).
+
+| Do this                                                   | After                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Wait `Retry-After`, then send the same request (same key) | `rate_limited`, `budget_exceeded` (its window resets), `read_only`, `key_locked`, `stale_map`, `slot_migrating`, `overloaded`, `unavailable`, `transfer_in_progress`, `transaction_not_prepared`, `transfer_not_prepared`, `internal` (and report the `requestId` if it repeats) |
+| Wait for the other job or holder, then try again          | `lease_held` (`GET /leases/<name>`, MCP `lease_get`, shows its `expiresAt`), `queue_full`, `rebalance_in_progress`, `snapshot_in_progress`                                                                                                                                       |
+| Re-read, then send a new request based on what you read   | `precondition_failed`, `transaction_conflict`, `snapshot_expired`, `cursor_expired`                                                                                                                                                                                              |
+| Fix the request as `reason` (and `violations`) says       | `invalid_request`, `schema_violation`, `keys_not_colocated`, `payload_too_large`, `method_not_allowed`, `account_conflict`, `balance_limit_exceeded`, and the operator's `backup_incomplete`, `restore_target_not_empty`, `promotion_refused`                                    |
+| Create what is missing first                              | `account_not_found`, `insufficient_funds` (credit it, then a new transfer id), `not_found`, `client_exists` (an operator's)                                                                                                                                                      |
+| Send it under a new `Idempotency-Key`                     | `idempotency_conflict`                                                                                                                                                                                                                                                           |
+| Take the lease or the work again                          | `lease_lost`, `claim_lost`                                                                                                                                                                                                                                                       |
+| Stage a change set for a person (`changeset_propose`)     | `changeset_required`                                                                                                                                                                                                                                                             |
+| See what the token may do (`whoami`), then stop or narrow | `forbidden`                                                                                                                                                                                                                                                                      |
+| Stop and ask a person                                     | `client_suspended`, `approval_refused`, `unauthorized` (a new token), `search_unavailable` (index the prefix), `misconfigured`                                                                                                                                                   |
+| Stop and report the `requestId`                           | `slot_state_conflict`                                                                                                                                                                                                                                                            |
+
+`unsupported` is the TypeScript client's own: the server lacks the
+feature (`features` in `whoami`), and nothing was sent.
+
 ## Limits
 
 The numbers are in `GET /whoami` `limits`. The ones an agent meets most:
@@ -674,3 +709,8 @@ they follow the code.
 
 Both take `--url=http://127.0.0.1:8787` (or `STRATADB_URL`) for another
 local port.
+
+- **`node scripts/agent-eval.mjs`** prints the agent evaluation's
+  scorecard: per error code, the recovery the scripted agent chose, the
+  outcome and its tool calls. It needs no running Worker (it runs inside
+  workerd) and calls no model.

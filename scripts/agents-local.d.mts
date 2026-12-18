@@ -33,3 +33,25 @@ export function runPlayground(options: {
   say: (actor: string, text: string) => void;
   keep?: boolean;
 }): Promise<{ run: string; tag: string; planner: string }>;
+
+/** An answer of `caller`: the body parsed as JSON when it is JSON. */
+export interface CallAnswer {
+  readonly status: number;
+  readonly headers: Headers;
+  readonly body: unknown;
+}
+
+/** A caller with one token, for any origin (the caller checks it). */
+export function caller(
+  origin: string,
+  fetch: Fetch,
+  token: string,
+): (
+  method: string,
+  path: string,
+  options?: {
+    json?: unknown;
+    body?: BodyInit | null;
+    headers?: Record<string, string>;
+  },
+) => Promise<CallAnswer>;

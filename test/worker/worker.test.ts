@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_KEY_BYTES, MAX_VALUE_BYTES } from "../../src/core/validation";
 import { MAX_LARGE_VALUE_BYTES } from "../../src/kv/large-values";
+import { SERVER_VERSION } from "../../src/core/version";
 import { call, unique, type ErrorBody } from "../support/helpers";
 
 /** Reads an error response, checking the standard shape on the way. */
@@ -30,10 +31,20 @@ describe("service routes", () => {
     expect(await response.json()).toEqual({ service: "stratadb" });
   });
 
-  it("GET /health reports ok", async () => {
+  it("GET /health reports ok and the server's version, and nothing more", async () => {
     const response = await call("/health");
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ status: "ok" });
+    // Unauthenticated: the release version, never the feature list,
+    // which only an authenticated /whoami answers (THREAT-MODEL.md, I70).
+    const body = await response.json<Record<string, unknown>>();
+    expect(body).toMatchObject({
+      status: "ok",
+      serverVersion: SERVER_VERSION,
+      jurisdiction: null,
+    });
+    expect(new Set(Object.keys(body))).toEqual(
+      new Set(["jurisdiction", "serverVersion", "status", "version"]),
+    );
   });
 
   it("HEAD answers what GET would, without a body", async () => {

@@ -52,6 +52,7 @@ import {
 } from "./routes/data";
 import { handleMcp } from "./routes/mcp";
 import { handleOAuth, isOAuthPath, mcpChallenge } from "./routes/oauth";
+import { SERVER_VERSION } from "./core/version";
 
 // Durable Object classes must be exported from the Worker's entry module.
 export { Budget } from "./budget/budget";
@@ -60,7 +61,10 @@ export { Directory } from "./directory/directory";
 export { Shard } from "./shard/shard";
 
 /**
- * /health: the running version and the jurisdiction. 503 when the
+ * /health: the running version, the server's release version and the
+ * jurisdiction. It takes no credentials, so it says nothing more: the
+ * feature list is for authenticated callers (/whoami; THREAT-MODEL.md,
+ * I70). 503 when the
  * deployment cannot serve: an invalid `JURISDICTION`, or one that this
  * isolate has already found to differ from the recorded one (/health reads
  * no record itself: it takes no credentials).
@@ -68,13 +72,20 @@ export { Shard } from "./shard/shard";
 function health(ctx: RequestContext): Response {
   // The running version, to tell which deploy answered.
   const version = ctx.env.CF_VERSION_METADATA?.id ?? null;
+  // The release, from src/core/version.ts: a constant, no lookup.
+  const serverVersion = SERVER_VERSION;
   let jurisdiction: Jurisdiction | null;
   try {
     jurisdiction = jurisdictionOf(ctx.env);
   } catch (error) {
     const reason =
       error instanceof DomainError ? error.message : "misconfigured";
-    return jsonResponse(503, { status: "misconfigured", reason, version });
+    return jsonResponse(503, {
+      status: "misconfigured",
+      reason,
+      version,
+      serverVersion,
+    });
   }
   const refusal = knownResidencyRefusal(ctx.env);
   if (refusal !== null) {
@@ -82,10 +93,16 @@ function health(ctx: RequestContext): Response {
       status: "misconfigured",
       reason: refusal,
       version,
+      serverVersion,
       jurisdiction,
     });
   }
-  return jsonResponse(200, { status: "ok", version, jurisdiction });
+  return jsonResponse(200, {
+    status: "ok",
+    version,
+    serverVersion,
+    jurisdiction,
+  });
 }
 
 /**

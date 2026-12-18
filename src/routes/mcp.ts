@@ -74,6 +74,7 @@ import {
   MIN_VISIBILITY_MS,
 } from "../kv/queues";
 import { DRY_RUN_HEADER } from "../worker/dry-run";
+import { SERVER_VERSION } from "../core/version";
 
 /** The MCP versions served, newest first: the first is offered by default. */
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
@@ -81,8 +82,11 @@ export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
   "2025-06-18",
 ];
 
-/** The server's version, as package.json says (test/repo checks it). */
-export const MCP_SERVER_VERSION = "0.1.0";
+/**
+ * The server's version (src/core/version.ts), which package.json also
+ * says (test/repo checks it).
+ */
+export const MCP_SERVER_VERSION = SERVER_VERSION;
 
 /** Request header naming the negotiated protocol version. */
 const PROTOCOL_VERSION_HEADER = "mcp-protocol-version";
@@ -118,7 +122,7 @@ const INVALID_PARAMS = -32602;
 
 const INSTRUCTIONS = [
   "stratadb is a transactional key-value store and double-entry ledger.",
-  "Every tool acts with this connection's bearer token and only within its scope: a key, prefix or account outside it answers `forbidden`. Call `whoami` first to see what the token may touch.",
+  "Every tool acts with this connection's bearer token and only within its scope: a key, prefix or account outside it answers `forbidden`. Call `whoami` first to see what the token may touch (and in `features`, what this server serves).",
   "Writes are applied at most once per idempotency key. Each write tool returns the `idempotencyKey` it used (generated when you pass none); if a write fails with an outcome that may be unknown (`unavailable`, `overloaded`, `transfer_in_progress`, `internal`, or no answer at all), retry it with that same `idempotency_key` (for a transfer, the same `transfer_id`), never a new one. `read_only`, `rate_limited`, `key_locked`, `stale_map` and `slot_migrating` changed nothing: wait `retryAfter` seconds and retry.",
   "Avoid lost updates: read with `kv_get`, then write with `if_version`, or commit with `transaction_commit` listing every key you read; `precondition_failed` and `transaction_conflict` mean re-read and try again.",
   "Keys that are listed, followed or read in one transaction share a {hash tag}, such as `{order:42}:lines`. Ledger amounts are integers in minor units.",

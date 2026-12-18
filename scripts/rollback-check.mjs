@@ -42,21 +42,16 @@
 // contract violation instead (a renamed column, test/rollback/fixtures.ts)
 // in this release's tree alone, and passes only if the read phase fails.
 // Nothing is deployed and nothing leaves the machine; the base release's
-// dependencies are this release's when package-lock.json is the same, else
-// installed with `npm ci --ignore-scripts`. CONTRIBUTING.md, "Rollback
+// dependencies are this release's when package-lock.json installs the
+// same (scripts/release-tree.mjs), else installed with
+// `npm ci --ignore-scripts`. CONTRIBUTING.md, "Rollback
 // check".
 
 import { execFileSync, spawnSync } from "node:child_process";
-import {
-  cpSync,
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { unpackRelease } from "./release-tree.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -186,28 +181,7 @@ function baseRevisions() {
 
 /** Unpacks `revision` into `dir`, with dependencies and the harness. */
 function prepare(revision, dir) {
-  execFileSync("sh", ["-c", `git archive "${revision}" | tar -x -C "${dir}"`], {
-    cwd: root,
-    stdio: "inherit",
-  });
-  const sameLock =
-    readFileSync(join(root, "package-lock.json"), "utf8") ===
-    readFileSync(join(dir, "package-lock.json"), "utf8");
-  if (sameLock) {
-    symlinkSync(join(root, "node_modules"), join(dir, "node_modules"), "dir");
-  } else {
-    console.log(
-      "rollback check: the base release's dependencies differ; npm ci",
-    );
-    execFileSync("npm", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"], {
-      cwd: dir,
-      stdio: "inherit",
-    });
-  }
-  for (const path of HARNESS) {
-    rmSync(join(dir, path), { recursive: true, force: true });
-    cpSync(join(root, path), join(dir, path), { recursive: true });
-  }
+  unpackRelease(root, revision, dir, HARNESS);
 }
 
 /**

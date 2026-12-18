@@ -97,8 +97,9 @@ export const LIMITS = {
  * "timeout" for a request that got no answer, "bad_response" for a success
  * whose body is not the JSON expected, "invalid_request" also for a
  * request this client could not build (a header value that is not
- * Latin-1, say), and "http_error" for an error without a code (a proxy's
- * error page).
+ * Latin-1, say), "http_error" for an error without a code (a proxy's
+ * error page), and "unsupported" for a call of a feature the server is
+ * known to lack (`server()`), which was not sent.
  */
 export type StrataErrorCode =
   | "invalid_request"
@@ -150,6 +151,7 @@ export type StrataErrorCode =
   | "timeout"
   | "bad_response"
   | "http_error"
+  | "unsupported"
   // Any other code a newer server may send.
   | (string & {});
 
@@ -897,6 +899,66 @@ export interface Whoami {
     /** "all": every request but whoami is refused; "writes": writes only. */
     readonly scope: "all" | "writes";
   } | null;
+  /**
+   * The server's release (Semantic Versioning). Absent from servers
+   * before 0.2.0.
+   */
+  readonly serverVersion?: string;
+  /** The features the server serves (`ServerFeature`); absent before 0.2.0. */
+  readonly features?: readonly string[];
+}
+
+/**
+ * A feature a server may serve, by the name `whoami` lists it under: a
+ * newer server may list names this client does not know.
+ */
+export type ServerFeature =
+  | "activity"
+  | "approvals"
+  | "changes"
+  | "changesets"
+  | "dry-run"
+  | "leases"
+  | "mcp"
+  | "placements"
+  | "queues"
+  | "schemas"
+  | "search"
+  | "tokens"
+  | "undo"
+  | (string & {});
+
+/**
+ * What a server from before 0.2.0, which lists no features, is taken to
+ * serve: what the oldest server this client supports serves (README,
+ * "Server compatibility"). A feature added later is missing from it.
+ */
+export const BASELINE_FEATURES: readonly ServerFeature[] = [
+  "activity",
+  "approvals",
+  "changes",
+  "changesets",
+  "dry-run",
+  "leases",
+  "mcp",
+  "queues",
+  "schemas",
+  "search",
+  "tokens",
+  "undo",
+];
+
+/** The server this client talks to (`server()`). */
+export interface ServerInfo {
+  /** Its release; null for a server before 0.2.0, which reports none. */
+  readonly version: string | null;
+  /**
+   * What it serves: its own list, or `BASELINE_FEATURES` for a server
+   * before 0.2.0 (then `reported` is false).
+   */
+  readonly features: readonly ServerFeature[];
+  /** Whether the server listed its features itself. */
+  readonly reported: boolean;
 }
 
 /** One write this client made, as its activity log recorded it. */
@@ -966,6 +1028,12 @@ interface Send {
    * that a quiet wait is not taken for a stalled connection.
    */
   readonly holdSeconds?: number | undefined;
+  /**
+   * The feature the route belongs to: refused before it is sent when the
+   * server is known to lack it, and checked after a 404 or 405 (see
+   * `Strata.send`).
+   */
+  readonly feature?: ServerFeature;
 }
 
 /** A request built once, from which each attempt makes its own. */
@@ -1007,6 +1075,14 @@ export class Strata {
   readonly changesets: ChangesetsApi;
   readonly #options: StrataOptions;
   readonly #origin: string;
+  /**
+   * The server, once learned from a `whoami` answer: never asked for on
+   * its own but by `server()`, or after a feature's route answered 404
+   * or 405, so no call pays a round trip for it.
+   */
+  #server: ServerInfo | null = null;
+  /** The `whoami` call `server()` is waiting for, shared by its callers. */
+  #serverCall: Promise<ServerInfo> | null = null;
 
   constructor(options: StrataOptions) {
     if (options.url === undefined && options.binding === undefined) {
@@ -1064,6 +1140,7 @@ export class Strata {
     const response = await this.send({
       method: "GET",
       path: "/schemas",
+      feature: "schemas",
       query: { prefix },
       signal: options.signal,
     });
@@ -1088,6 +1165,7 @@ export class Strata {
     const response = await this.send({
       method: "POST",
       path: "/search",
+      feature: "search",
       json: {
         query,
         prefix: options.prefix,
@@ -1127,7 +1205,61 @@ export class Strata {
       path: "/whoami",
       signal: options.signal,
     });
-    return json<Whoami>(response);
+    const answer = json<Whoami>(response);
+    this.#server = serverInfoOf(answer);
+    return answer;
+  }
+
+  /**
+   * The server's version and features, from one `whoami`, kept for the
+   * client's life (any `whoami()` call refreshes it; `refresh: true` asks
+   * again). A server before 0.2.0 has `version` null and is taken to
+   * serve `BASELINE_FEATURES`. Calls of a feature the server is known to
+   * lack fail with "unsupported" without being sent.
+   */
+  async server(
+    options: CallOptions & { readonly refresh?: boolean } = {},
+  ): Promise<ServerInfo> {
+    if (this.#server !== null && options.refresh !== true) {
+      return this.#server;
+    }
+    if (this.#serverCall === null || options.refresh === true) {
+      // whoami() keeps what it learns: every caller sees that one object.
+      const call = this.whoami(
+        options.signal === undefined ? {} : { signal: options.signal },
+      ).then((answer) => this.#server ?? serverInfoOf(answer));
+      this.#serverCall = call;
+      // A failed call is not kept: the next one asks again.
+      call.catch(() => {
+        if (this.#serverCall === call) {
+          this.#serverCall = null;
+        }
+      });
+    }
+    return this.#serverCall;
+  }
+
+  /**
+   * "unsupported" when the server is known (or, with `askNow`, found with
+   * one `whoami`) to lack `feature`; else null.
+   */
+  async #unsupported(
+    feature: ServerFeature,
+    signal: AbortSignal | undefined,
+    askNow: boolean,
+  ): Promise<StrataError | null> {
+    let known = this.#server;
+    if (known === null && askNow) {
+      try {
+        known = await this.server(signal === undefined ? {} : { signal });
+      } catch {
+        // Cannot tell: the route's own answer stands.
+        return null;
+      }
+    }
+    return known !== null && !known.features.includes(feature)
+      ? unsupportedError(feature, known)
+      : null;
   }
 
   /**
@@ -1143,6 +1275,7 @@ export class Strata {
     const response = await this.send({
       method: "GET",
       path: "/me/activity",
+      feature: "activity",
       query: { cursor: page.cursor, limit: page.limit },
       signal: options.signal,
     });
@@ -1166,6 +1299,7 @@ export class Strata {
     const response = await this.send({
       method: "POST",
       path: "/tokens",
+      feature: "tokens",
       json: request,
       signal: options.signal,
     });
@@ -1177,6 +1311,7 @@ export class Strata {
     const response = await this.send({
       method: "GET",
       path: "/tokens",
+      feature: "tokens",
       signal: options.signal,
     });
     return json<{ tokens: ChildToken[] }>(response).tokens;
@@ -1187,6 +1322,7 @@ export class Strata {
     await this.send({
       method: "DELETE",
       path: `/tokens/${segment(id, "id")}`,
+      feature: "tokens",
       signal: options.signal,
     });
   }
@@ -1201,6 +1337,20 @@ export class Strata {
     // (a header value that is not Latin-1, say) is the caller's mistake,
     // reported as such, and never sent or retried.
     const prepared = this.#prepare(request);
+    // A route of a feature the server is known to lack, or a dry run sent
+    // to a server known to lack them (which would write), is never sent.
+    const feature =
+      request.feature ??
+      (request.headers?.["x-stratadb-dry-run"] === "true"
+        ? "dry-run"
+        : undefined);
+    if (feature !== undefined) {
+      const refused = await this.#unsupported(feature, request.signal, false);
+      if (refused !== null) {
+        // semguard: -client-errors-quote-no-input -- a StrataError this client built from a feature name, a constant
+        throw refused;
+      }
+    }
     // Whether an attempt so far may have been applied: then the error this
     // call ends with says the outcome is unknown, whatever its own status,
     // so the caller sends it again with the same key rather than a new one.
@@ -1234,6 +1384,23 @@ export class Strata {
         // semguard: -typescript/no-await-in-loop -- retries wait between attempts (backoff)
         await sleep(this.#backoff(attempt, null), request.signal);
         continue;
+      }
+      // A route an older server lacks answers 404 (405 under a path it
+      // has): then one whoami tells a missing feature from a missing key.
+      if (
+        request.feature !== undefined &&
+        (response.status === 404 || response.status === 405)
+      ) {
+        // semguard: -typescript/no-await-in-loop -- at most once per client: the answer is kept
+        const refused = await this.#unsupported(
+          request.feature,
+          request.signal,
+          true,
+        );
+        if (refused !== null) {
+          // semguard: -client-errors-quote-no-input -- a StrataError this client built from a feature name, a constant
+          throw fail(refused);
+        }
       }
       if (response.ok || request.accept?.includes(response.status)) {
         return response;
@@ -1588,6 +1755,7 @@ export class KvApi {
     const response = await this.client.send({
       method: "POST",
       path: "/kv-undo",
+      feature: "undo",
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
         ...dryRunHeader(options.dryRun),
@@ -1695,6 +1863,7 @@ export class KvApi {
     const response = await this.client.send({
       method: "GET",
       path: "/kv-changes",
+      feature: "changes",
       query: { prefix, cursor, limit, wait: waitSeconds, by },
       signal,
       holdSeconds: waitSeconds,
@@ -1926,6 +2095,7 @@ export class ChangesetsApi {
     const response = await this.client.send({
       method: "POST",
       path: "/changesets",
+      feature: "changesets",
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
         ...dryRunHeader(options.dryRun),
@@ -1956,6 +2126,7 @@ export class ChangesetsApi {
     const response = await this.client.send({
       method: "GET",
       path: `/changesets/${segment(id, "id")}`,
+      feature: "changesets",
       accept: [404],
       signal: options.signal,
     });
@@ -2163,6 +2334,7 @@ export class LedgerApi {
     const response = await this.client.send({
       method: "GET",
       path: `/ledger/transfers/${segment(transferId, "transferId")}`,
+      feature: "approvals",
       accept: [404],
       signal: options.signal,
     });
@@ -2250,6 +2422,7 @@ export class LeasesApi {
     const response = await this.client.send({
       method: "GET",
       path: `/leases/${segment(name, "lease")}`,
+      feature: "leases",
       signal: options.signal,
     });
     return json<LeaseState>(response);
@@ -2295,6 +2468,7 @@ export class LeasesApi {
     return this.client.send({
       method: "POST",
       path: `/leases/${segment(name, "lease")}/${segment(action, "action")}`,
+      feature: "leases",
       headers: { "idempotency-key": keyOf(options) },
       json: body,
       signal: options.signal,
@@ -2323,6 +2497,7 @@ export class QueuesApi {
     const response = await this.client.send({
       method: "POST",
       path: `/queues/${segment(queue, "queue")}/items`,
+      feature: "queues",
       headers: { "idempotency-key": keyOf(options) },
       json: {
         value,
@@ -2349,6 +2524,7 @@ export class QueuesApi {
     const response = await this.client.send({
       method: "POST",
       path: `/queues/${segment(queue, "queue")}/claim`,
+      feature: "queues",
       headers: { "idempotency-key": keyOf(options) },
       json: {
         max: options.max,
@@ -2402,6 +2578,7 @@ export class QueuesApi {
     const response = await this.client.send({
       method: "GET",
       path: `/queues/${segment(queue, "queue")}`,
+      feature: "queues",
       signal: options.signal,
     });
     return json<QueueStats>(response);
@@ -2421,6 +2598,7 @@ export class QueuesApi {
     const response = await this.client.send({
       method: "GET",
       path: `/queues/${segment(queue, "queue")}/dead`,
+      feature: "queues",
       query: { after: options.after, limit: options.limit },
       signal: options.signal,
     });
@@ -2436,6 +2614,7 @@ export class QueuesApi {
     await this.client.send({
       method: "POST",
       path: `/queues/${segment(queue, "queue")}/dead/${segment(String(id), "id")}/requeue`,
+      feature: "queues",
       signal: options.signal,
     });
   }
@@ -2449,6 +2628,7 @@ export class QueuesApi {
     await this.client.send({
       method: "DELETE",
       path: `/queues/${segment(queue, "queue")}/dead/${segment(String(id), "id")}`,
+      feature: "queues",
       signal: options.signal,
     });
   }
@@ -2463,6 +2643,7 @@ export class QueuesApi {
     return this.client.send({
       method: "POST",
       path: `/queues/${segment(queue, "queue")}/items/${segment(String(item.id), "id")}/${segment(action, "action")}`,
+      feature: "queues",
       headers: { "idempotency-key": keyOf(options) },
       json: { ...body, claimToken: item.claimToken },
       signal: options.signal,
@@ -2701,6 +2882,38 @@ function errorOf(response: Answer): StrataError {
     retryable,
     hint,
     details,
+  );
+}
+
+/** What a `whoami` answer says of the server. */
+function serverInfoOf(answer: Whoami): ServerInfo {
+  const reported = Array.isArray(answer.features);
+  return {
+    version:
+      typeof answer.serverVersion === "string" ? answer.serverVersion : null,
+    features: reported
+      ? (answer.features ?? []).filter(
+          (feature): feature is string => typeof feature === "string",
+        )
+      : BASELINE_FEATURES,
+    reported,
+  };
+}
+
+/** The "unsupported" error of a call of a feature `server` lacks. */
+function unsupportedError(
+  feature: ServerFeature,
+  server: ServerInfo,
+): StrataError {
+  return new StrataError(
+    0,
+    "unsupported",
+    `the server (${server.version ?? "before 0.2.0"}) does not serve the feature "${feature}"`,
+    null,
+    null,
+    false,
+    false,
+    "Nothing was sent: the server lacks this feature; upgrade it, or do without (server() lists what it serves).",
   );
 }
 

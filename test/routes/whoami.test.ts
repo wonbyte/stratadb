@@ -16,6 +16,7 @@ import {
   MAX_VALUE_BYTES,
 } from "../../src/core/validation";
 import { LIMITS } from "../../src/routes/whoami";
+import { SERVER_FEATURES, SERVER_VERSION } from "../../src/core/version";
 import { clearThrottled } from "../../src/worker/rate-limit";
 import {
   call,
@@ -94,6 +95,8 @@ describe("GET /whoami", () => {
       limits: LIMITS,
       readOnly: false,
       suspended: null,
+      serverVersion: SERVER_VERSION,
+      features: [...SERVER_FEATURES],
     });
   });
 
@@ -128,6 +131,8 @@ describe("GET /whoami", () => {
       limits: LIMITS,
       readOnly: false,
       suspended: null,
+      serverVersion: SERVER_VERSION,
+      features: [...SERVER_FEATURES],
     });
   });
 
@@ -168,10 +173,12 @@ describe("GET /whoami", () => {
         "client",
         "delegatedFrom",
         "expiresAt",
+        "features",
         "limits",
         "policy",
         "readOnly",
         "scope",
+        "serverVersion",
         "suspended",
         "token",
       ]),

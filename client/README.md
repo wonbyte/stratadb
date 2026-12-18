@@ -162,6 +162,10 @@ no answer came. The client already retries 429s and 503s itself, and
 stops early on one the server marks `retryable: false`; it never retries
 more because of them.
 
+`unsupported` (status 0, `retryable: false`) is the client's own: the
+call needs a feature the server lacks (see
+[Server compatibility](#server-compatibility)), and nothing was sent.
+
 `await db.whoami()` answers what the token may do: its client name, the
 kind of credential, its scope (`keys`, `ledger`, `accounts`, and
 `readOnly` for a client that may only read), its client's `policy` and
@@ -465,6 +469,51 @@ long when nothing is new. `kv.watchPrefix` waits 20 seconds a request,
 or two seconds under `timeoutMs`; with a wait of 0 it pauses (at least a
 second, then the retry backoff) after each empty page rather than ask
 again at once.
+
+## Server compatibility
+
+`await db.server()` answers which server this is: `{ version, features,
+reported }`, from one `whoami`, kept for the client's life
+(`{ refresh: true }` asks again; any `whoami()` refreshes it too).
+`version` is the server's release, `null` for a server before 0.2.0,
+which reports none and is taken to serve `BASELINE_FEATURES` (then
+`reported` is false). No call waits for it: a call of a feature the
+server is known to lack fails at once with a `StrataError` of code
+`unsupported`, without being sent; and when a feature's route answers
+404 or 405 and the server is not yet known, the client asks `whoami`
+once, and answers `unsupported` instead if the feature is missing (a
+missing key or id stays `not_found`). A dry run is never sent to a
+server known to lack dry runs, which would write.
+
+| Feature (`features`) | Client calls                                                 |
+| -------------------- | ------------------------------------------------------------ |
+| `activity`           | `activity`                                                   |
+| `approvals`          | `ledger.transferStatus`                                      |
+| `changes`            | `kv.changes`, `kv.watchPrefix`                               |
+| `changesets`         | `changesets.propose`, `changesets.status`                    |
+| `dry-run`            | `dryRun: true` on any write                                  |
+| `leases`             | `leases.*`                                                   |
+| `queues`             | `queues.*`                                                   |
+| `schemas`            | `schemas`                                                    |
+| `search`             | `search`                                                     |
+| `tokens`             | `mintToken`, `listTokens`, `revokeToken`                     |
+| `undo`               | `kv.undo`                                                    |
+| `mcp`, `placements`  | none: the MCP endpoint, and tenant placement (an operator's) |
+
+Which server each client release needs. The server's own releases are in
+the [changelog](../CHANGELOG.md) ("Server"); servers before 0.2.0 are
+`main` at a commit, and report their version only as the MCP
+`serverInfo.version` 0.1.0.
+
+| Client     | Needs a server                                   | Uses from a newer server                                          |
+| ---------- | ------------------------------------------------ | ----------------------------------------------------------------- |
+| Unreleased | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | `serverVersion` and `features` (0.2.0): `server()`, `unsupported` |
+| 0.5.0      | `main` from `8e56129` (2026-12-17) on, or 0.2.0+ | nothing more                                                      |
+
+Each pull request runs the client's end-to-end tests against the oldest
+server in the table (`scripts/compat-check.mjs`; CONTRIBUTING.md,
+"Compatibility check"). Before 0.5.0, a client needs a server of its own
+time; their changelog entries say what each added.
 
 ## License
 

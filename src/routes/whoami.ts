@@ -16,6 +16,7 @@
  */
 
 import { loadConfig } from "../core/config";
+import { SERVER_FEATURES, SERVER_VERSION } from "../core/version";
 import {
   MAX_BATCH_KEYS,
   MAX_ID_BYTES,
@@ -104,6 +105,10 @@ async function whoami(ctx: RequestContext): Promise<Response> {
     // of it is refused, 403 `client_suspended`), or null; never the
     // operator's reason.
     suspended,
+    // What this server is and serves (src/core/version.ts), so that a
+    // client can tell before it calls a route an older server lacks.
+    serverVersion: SERVER_VERSION,
+    features: SERVER_FEATURES,
   });
 }
 

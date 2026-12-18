@@ -163,7 +163,7 @@ export const ERROR_GUIDANCE = {
   },
   unauthorized: {
     retryable: false,
-    hint: "Send a valid token as Authorization: Bearer; a revoked client token stays refused.",
+    hint: "Send a valid token as Authorization: Bearer; a revoked or expired one stays refused: ask its operator for a new one.",
   },
   forbidden: {
     retryable: false,
@@ -279,11 +279,11 @@ export const ERROR_GUIDANCE = {
   },
   promotion_refused: {
     retryable: false,
-    hint: "The copy cannot be put into service as it is; the reason says why.",
+    hint: "The copy cannot be put into service as it is: fix what the reason names, or choose another copy.",
   },
   lease_held: {
     retryable: true,
-    hint: "Another holder has the lease: acquire again after its expiresAt, or work on something else meanwhile.",
+    hint: "Another holder has the lease: GET /leases/<name> shows its expiresAt; acquire again after it, or do other work meanwhile.",
   },
   lease_lost: {
     retryable: false,
