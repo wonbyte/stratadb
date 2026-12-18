@@ -10,6 +10,47 @@ changes.
 
 ### Unreleased
 
+- Search for agents, opt-in per prefix: `PUT /admin/search/<prefix>`
+  (`{ "text"?, "embed"? }`: the JSON fields to index, or the whole value)
+  has each shard keep an FTS5 index of the values under it, built from
+  what is there, then kept up from the change log by the shard's alarm
+  (resumable, in bounded batches, with backoff; deletes and expiry remove
+  entries; a promotion, a restore or records missing from the log
+  rebuild it from the data; a slot move's target indexes the slot).
+  `POST /search` `{ query, prefix?, mode?, limit? }` answers `{ key,
+version, score, snippet? }` best first and the index's lag: `text`
+  (bm25), `semantic` (Workers AI embeddings in Vectorize, when the
+  operator binds `AI` and `SEARCH_VECTORS`) or `hybrid` (reciprocal rank
+  fusion). The token's scope is applied before anything is asked, the
+  vector query is filtered to its prefixes, and every hit is checked
+  against the data as it is now. A read: allowed for read-only tokens and
+  in maintenance, refused for a suspended client. New error code
+  `search_unavailable` (409); MCP tool `search`.
+- Change push, opt-in per prefix: with a queue producer bound as
+  `CHANGES_QUEUE` and `PUT /admin/push/<prefix>` (`{ "values"? }`), each
+  shard sends every change committed under the prefix to the queue from
+  its alarm, at least once, in each slot's commit order (`slot`, `seq`),
+  with the writer (`by`); values up to 32 KiB, larger ones as `{ large:
+true, size }`. Never silent: a backlog past 200,000 records or 256 MiB
+  while the queue refuses, or records missing from the log, become a
+  `gap` message; a promotion sends `superseded` (per slot, with the
+  highest discarded `seq`). Messages: `docs/push/message-schema.json`;
+  a consumer that applies them exactly once in effect:
+  `examples/queue-consumer/`. Modelled in `specs/push.spock`.
+- Both are off until an operator sets a prefix: nothing more is done on
+  the write path, no binding is called and nothing is created. Shard
+  migration 32 adds the feed settings, the search index (FTS5) and the
+  push's cursor and markers; Directory migration 11 the feed settings and
+  which shards have them (expand only: the previous release ignores
+  them; the change log keeps what is not yet indexed or pushed only while
+  a feed is on). `GET /admin/search` and `GET /admin/push` show each
+  shard's progress; metrics `search` and `push` (blob2 the outcome). With
+  `JURISDICTION` set, the bindings are not used unless
+  `FEEDS_LEAVE_JURISDICTION` repeats it. THREAT-MODEL.md S15 (I55-I59);
+  semguard `feed-bindings-confined`. The runbook's latency queries and
+  `scripts/latency-check.mjs` leave out the `export`, `search` and `push`
+  data points, which are not requests.
+
 - A kill switch for agents: `POST /admin/clients/<name>/suspend` (with an
   optional `reason`, shown only to operators and never logged) and
   `.../resume`, for an existing client (404 otherwise; deleting the
@@ -1542,6 +1583,10 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `search(query, { prefix?, mode?, limit? })` (`POST /search`):
+  `SearchAnswer` with `results` (`SearchHit`: `key`, `version`, `score`,
+  `snippet?`) and the index's lag. New error code `search_unavailable`.
 
 - `activity({ cursor?, limit? })` reads the caller's own activity log
   (`GET /me/activity`), newest first; `ActivityEntry` has `count` and

@@ -11,7 +11,9 @@ import {
   // semguard: -typescript/no-deep-package-imports -- imported by its package name; vitest.config.ts and test/tsconfig.json map that name to the source on purpose, so the tests run the client as written, not a build (semguard reports the import on its last name)
   StrataError,
 } from "@wonbyte/stratadb-client";
-import { resetCluster } from "../support/cluster";
+import { runInDurableObject } from "cloudflare:test";
+import type { Shard } from "../../src/shard/shard";
+import { allShardNames, resetCluster, shardStub } from "../support/cluster";
 import { callJson, present, unique, uniqueOnShard } from "../support/helpers";
 import { compareKeys } from "../../src/kv/kv";
 import { slotOf } from "../../src/slots/partition";
@@ -1774,5 +1776,35 @@ describe("client: what it refuses", () => {
     expect(error).toMatchObject({ code: "bad_response" });
     expect(asError(error).message).toContain("larger than");
     expect(pulled).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("client: search", () => {
+  it("finds keys by their words, and names an unindexed prefix's error", async () => {
+    const db = client();
+    const prefix = `${unique("clientsearch")}/`;
+    const missing = await db
+      .search("anything", { prefix })
+      .catch((error: unknown) => error);
+    expect(asStrataError(missing)).toMatchObject({
+      status: 409,
+      code: "search_unavailable",
+      retryable: false,
+    });
+    const enabled = await callJson("PUT", `/admin/search/${prefix}`, {});
+    expect(enabled.status).toBe(200);
+    await enabled.body?.cancel();
+    await db.kv.put(`${prefix}a`, "juniper berries");
+    await db.kv.put(`${prefix}b`, "oak leaves");
+    for (const name of allShardNames()) {
+      await runInDurableObject(shardStub(name), (instance: Shard) =>
+        instance["runFeeds"](),
+      );
+    }
+    const answer = await db.search("juniper", { prefix, limit: 5 });
+    expect(answer.mode).toBe("text");
+    expect(answer.results.map((hit) => hit.key)).toEqual([`${prefix}a`]);
+    expect(answer.results[0]?.snippet).toContain("**juniper**");
+    expect(answer.index?.lagRecords).toBe(0);
   });
 });

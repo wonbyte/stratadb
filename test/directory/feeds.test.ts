@@ -1,0 +1,124 @@
+/**
+ * The Directory's feed settings (src/directory/feeds.ts): nothing called
+ * until a feed is set; then handed to every shard, to a move's target
+ * before it imports, and tried again for a shard that did not answer,
+ * without holding up anything else.
+ */
+import { runInDurableObject } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import { unwrap } from "../../src/core/errors";
+import { INITIAL_SHARD_COUNT, shardNames } from "../../src/cluster/shard-map";
+import type { Directory } from "../../src/directory/directory";
+import {
+  directory,
+  finishRebalance,
+  planRebalance,
+  resetCluster,
+  shardStub,
+} from "../support/cluster";
+
+beforeEach(resetCluster);
+
+const SEARCH = {
+  feed: "search",
+  prefix: "notes/",
+  settings: { prefix: "notes/", text: "value", embed: null },
+} as const;
+
+describe("feed settings", () => {
+  it("call no shard until a feed is set", async () => {
+    await directory().getMap();
+    const sync = await runInDurableObject(
+      directory(),
+      async (instance: Directory) => {
+        instance["callShard"] = () => {
+          throw new Error("no shard may be called");
+        };
+        await instance["requireFeedsAt"](["shard-1"]);
+        return instance.syncFeeds();
+      },
+    );
+    expect(sync).toEqual({
+      shards: INITIAL_SHARD_COUNT,
+      synced: 0,
+      pending: 0,
+    });
+    expect((await directory().getFeeds()).version).toBe(0);
+  });
+
+  it("are set before the first data request, and reach the shards the map is then made of", async () => {
+    // No getMap: the cluster has not been bootstrapped yet.
+    const set = await directory().setFeedPrefix(SEARCH);
+    expect(set.sync).toEqual({
+      shards: INITIAL_SHARD_COUNT,
+      synced: INITIAL_SHARD_COUNT,
+      pending: 0,
+    });
+    await directory().getMap();
+    for (const name of shardNames(INITIAL_SHARD_COUNT)) {
+      const status = unwrap(await shardStub(name).feedStatus());
+      expect(status.version, name).toBe(1);
+    }
+  });
+
+  it("reach every shard, and a move's target before it imports", async () => {
+    await directory().getMap();
+    const set = await directory().setFeedPrefix(SEARCH);
+    expect(set.config.version).toBe(1);
+    expect(set.sync).toEqual({
+      shards: INITIAL_SHARD_COUNT,
+      synced: INITIAL_SHARD_COUNT,
+      pending: 0,
+    });
+    for (const name of shardNames(INITIAL_SHARD_COUNT)) {
+      const status = unwrap(await shardStub(name).feedStatus());
+      expect(status.version, name).toBe(1);
+      expect(status.search.active, name).toBe(true);
+    }
+    // A shard added by a rebalance has them before it serves.
+    unwrap(await planRebalance(INITIAL_SHARD_COUNT + 1));
+    await finishRebalance();
+    const added = shardNames(INITIAL_SHARD_COUNT + 1).at(-1) ?? "";
+    const status = unwrap(await shardStub(added).feedStatus());
+    expect(status.version).toBe(1);
+    expect(status.search.active).toBe(true);
+    // Nothing left to hand on.
+    expect((await directory().syncFeeds()).synced).toBe(0);
+  });
+
+  it("try a shard that does not answer again, holding up nothing else", async () => {
+    await directory().getMap();
+    const down = "shard-2";
+    const outcome = await runInDurableObject(
+      directory(),
+      async (instance: Directory, state) => {
+        const real = instance["callShard"].bind(instance);
+        instance["callShard"] = ((name, call) =>
+          name === down
+            ? Promise.reject(new Error("unreachable"))
+            : real(name, call)) as typeof real;
+        await state.storage.deleteAlarm();
+        const set = await instance.setFeedPrefix(SEARCH);
+        const alarm = await state.storage.getAlarm();
+        const required = await instance["requireFeedsAt"]([down]).then(
+          () => "ok",
+          () => "refused",
+        );
+        instance["callShard"] = real;
+        return { sync: set.sync, alarm, required };
+      },
+    );
+    expect(outcome.sync).toEqual({
+      shards: INITIAL_SHARD_COUNT,
+      synced: INITIAL_SHARD_COUNT - 1,
+      pending: 1,
+    });
+    expect(outcome.alarm).not.toBeNull();
+    expect(outcome.required).toBe("refused");
+    expect(unwrap(await shardStub(down).feedStatus()).version).toBe(0);
+    // The retry hands it on.
+    const retried = await directory().syncFeeds();
+    expect(retried).toMatchObject({ synced: 1, pending: 0 });
+    expect(unwrap(await shardStub(down).feedStatus()).version).toBe(1);
+  });
+});

@@ -5,6 +5,7 @@
 import { currentLsn } from "../backup/changelog";
 import { capture, DomainError, type Result } from "../core/errors";
 import { recordImport } from "../backup/export";
+import { recordPushImport } from "../backup/push";
 import { requireNoParts } from "../kv/txn";
 import {
   beginTracking,
@@ -193,6 +194,9 @@ export abstract class ShardSlots extends ShardData {
         // The page's rows were exported by the shard that committed them:
         // the export passes over them here (export.ts).
         recordImport(this.sql, before);
+        // ...and so does the push (push.ts); the search index takes them
+        // as it takes any change (search-index.ts).
+        recordPushImport(this.sql, before);
       }),
     );
   }

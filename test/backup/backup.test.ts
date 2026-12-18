@@ -219,6 +219,25 @@ describe("change capture", () => {
           "export_imports",
           // Promotion markers waiting for the export (export.ts).
           "export_markers",
+          // The operator's feed settings, as the Directory handed them
+          // (feeds.ts): the Directory keeps the authoritative copy.
+          "feed_config",
+          // The search index and its cursor (search-index.ts): derived
+          // from the data, and rebuilt from it after a restore.
+          "search_state",
+          "search_prefixes",
+          "search_docs",
+          "search_fts",
+          "search_fts_config",
+          "search_fts_content",
+          "search_fts_data",
+          "search_fts_docsize",
+          "search_fts_idx",
+          "search_vector_queue",
+          // The cursor, imports and markers of the change push (push.ts).
+          "push_state",
+          "push_imports",
+          "push_markers",
         ]);
         const tables = sql
           .exec<{

@@ -7,13 +7,15 @@
 % called one, even with a scope check before it, would hand a data token an
 % operator's power. So in the data routes (every src/routes/*.ts but
 % routes/admin.ts and routes/backup.ts, as data-routes-reach-objects-via-router),
-% the shard a `callOwner` / `callSharedOwner` callback is handed is used
+% the shard a `callOwner` / `callSharedOwner` / `callEveryShard` callback is handed is used
 % only to call one of the data RPCs: `getValue`, `readLatest`, `putValue`,
 % `deleteValue`, `readKeys`, `readSlots`, `scanKeys`, `kvChanges`, `commitKeys`,
 % `createAccount`, `getAccount`, `listEntries` and `transfer`, and the
 % lease and queue RPCs (`getLease`, `acquireLease`, `renewLease`,
 % `releaseLease`, `enqueueItem`, `claimItems`, `ackItem`, `releaseItem`,
 % `extendClaim`, `queueStats`, `listDead`, `requeueDead`, `deleteDead`);
+% the search reads (`searchText`, `searchCheck`: they read the index and
+% the data, within the prefixes the route hands them, I55);
 % dry runs, which write nothing (src/shard/base.ts `rehearse`, semguard
 % dry-runs-write-nothing): `dryRunPut`, `dryRunDelete`, `dryRunCommit`,
 % `dryRunKvPart`, `dryRunCreateAccount`, `dryRunTransfer` and
@@ -48,13 +50,14 @@ allowed("releaseLease"). allowed("enqueueItem"). allowed("claimItems").
 allowed("ackItem"). allowed("releaseItem"). allowed("extendClaim").
 allowed("queueStats"). allowed("listDead"). allowed("requeueDead").
 allowed("deleteDead").
+allowed("searchText"). allowed("searchCheck").
 
 owner_call(C, File, Line) :-
   ts:expr(C, _, call, _, File, Line),
   data_route(File),
   ts:operand(C, 0, Callee),
   ts:names(Callee, D),
-  matchesRegex(D, "^src/cluster/router\.ts#(callOwner|callSharedOwner)$").
+  matchesRegex(D, "^src/cluster/router\.ts#(callOwner|callSharedOwner|callEveryShard)$").
 
 inline_function(F) :- ts:expr(F, _, function, _, _, _).
 found(File, Line, "shard callback not written in place") :-

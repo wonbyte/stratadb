@@ -40,6 +40,7 @@ import { handleBatch } from "./batch";
 import { handleLedger } from "./ledger";
 import { handleTransactions } from "./transactions";
 import { handleWhoami } from "./whoami";
+import { handleSearch, SEARCH_PATH } from "./search";
 import { handleLeases } from "./leases";
 import { handleQueues } from "./queues";
 import { handleChangesets } from "./changesets";
@@ -89,6 +90,8 @@ const READ_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
 const READ_ONLY_POST_PATHS: ReadonlySet<string> = new Set([
   "/transactions/read",
   "/batch/get",
+  // A search reads only (routes/search.ts).
+  "/search",
 ]);
 
 /**
@@ -242,6 +245,7 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
     path === "/kv" ||
     path === "/kv-changes" ||
     path === "/kv-undo" ||
+    path === SEARCH_PATH ||
     path.startsWith(TRANSACTIONS_PREFIX) ||
     path.startsWith(BATCH_PREFIX) ||
     path.startsWith(LEASES_PREFIX) ||
@@ -257,6 +261,9 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
   }
   if (path === WHOAMI_PATH) {
     return handleWhoami(ctx);
+  }
+  if (path === SEARCH_PATH) {
+    return handleSearch(ctx);
   }
   if (path === ACTIVITY_PATH) {
     return handleActivity(ctx);

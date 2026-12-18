@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wonbyte/stratadb/blob/main/docs/push/message-schema.json",
+  "title": "stratadb change push message, version 1",
+  "description": "One message of the queue a deployment pushes changes to (docs/api.md, Change push). Delivery is at least once and in no particular order: a consumer keeps, per key, the highest seq it applied and skips a message whose seq is not higher. A breaking change raises v.",
+  "oneOf": [
+    { "$ref": "#/$defs/change" },
+    { "$ref": "#/$defs/gap" },
+    { "$ref": "#/$defs/superseded" }
+  ],
+  "$defs": {
+    "base": {
+      "type": "object",
+      "required": ["v", "type", "shard", "lsn", "at"],
+      "properties": {
+        "v": { "const": 1, "description": "The schema version." },
+        "type": { "enum": ["change", "gap", "superseded"] },
+        "shard": {
+          "type": "string",
+          "description": "The shard that sent it."
+        },
+        "lsn": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Its place in that shard's change log; (shard, lsn, type) names a message."
+        },
+        "at": {
+          "type": "integer",
+          "description": "When the shard logged it, in ms since the epoch. It orders nothing."
+        }
+      }
+    },
+    "change": {
+      "description": "A new version of a key.",
+      "allOf": [{ "$ref": "#/$defs/base" }],
+      "type": "object",
+      "required": [
+        "type",
+        "op",
+        "key",
+        "slot",
+        "seq",
+        "expiresAt",
+        "writtenAt",
+        "by"
+      ],
+      "properties": {
+        "type": { "const": "change" },
+        "op": {
+          "enum": ["put", "del"],
+          "description": "del: the key was deleted at this version."
+        },
+        "key": { "type": "string" },
+        "slot": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The key's version: apply the message only if it is higher than the last one applied to the key."
+        },
+        "value": {
+          "type": "string",
+          "description": "The value, when the prefix pushes values and it is at most 32 KiB."
+        },
+        "large": {
+          "const": true,
+          "description": "The value was too large to carry: read it with GET /kv/<key>."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "With large: the value's size in bytes."
+        },
+        "expiresAt": {
+          "type": ["integer", "null"],
+          "description": "When the value expires, in ms since the epoch; expiry itself is not pushed."
+        },
+        "writtenAt": { "type": "integer" },
+        "by": {
+          "type": ["string", "null"],
+          "description": "The client that wrote it, when recorded."
+        }
+      }
+    },
+    "gap": {
+      "description": "Changes the shard committed but did not push (its queue refused them too long, or its log lost them): read the keys of those slots again.",
+      "allOf": [{ "$ref": "#/$defs/base" }],
+      "type": "object",
+      "required": ["type", "fromLsn", "toLsn", "slots"],
+      "properties": {
+        "type": { "const": "gap" },
+        "fromLsn": { "type": "integer" },
+        "toLsn": { "type": "integer" },
+        "slots": {
+          "type": ["array", "null"],
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+          "description": "The slots skipped; null: unknown, any."
+        }
+      }
+    },
+    "superseded": {
+      "description": "A promotion replaced the shard's history of a slot after restoredLsn with that of a restored copy: the versions of the slot pushed after that are undone. They all have a seq of at most maxSeq, and every later version is above it. From then on ignore any change of the slot with seq <= maxSeq, and replace what is held for the slot's keys with what GET /kv/<key> answers now, whatever its seq.",
+      "allOf": [{ "$ref": "#/$defs/base" }],
+      "type": "object",
+      "required": [
+        "type",
+        "promotion",
+        "copy",
+        "restoredLsn",
+        "slot",
+        "maxSeq"
+      ],
+      "properties": {
+        "type": { "const": "superseded" },
+        "promotion": { "type": "string" },
+        "copy": { "type": "string" },
+        "restoredLsn": { "type": "integer" },
+        "slot": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "maxSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The slot's last commit sequence on this shard: an upper bound of the undone versions."
+        }
+      }
+    }
+  }
+}

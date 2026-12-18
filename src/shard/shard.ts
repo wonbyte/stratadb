@@ -32,6 +32,7 @@
  *  - promotion-rpcs.ts, ShardPromotion: promotions, large values' heirs,
  *    the orphan sweep's questions;
  *  - coordination-rpcs.ts, ShardCoordination: leases and work queues;
+ *  - feed-rpcs.ts, ShardFeeds: the search index and the change push;
  *  - here, Shard: the alarm and the background work it runs.
  * Workers RPC serves every public method of the prototype chain, so
  * callers see one class, as before the split. Members a later class
@@ -70,7 +71,7 @@ import { recordExport } from "../core/observability";
 import { withRetry } from "../core/retry";
 import { directoryStub, holdIfStranded, shardStub } from "../cluster/residency";
 import { slotsByShard } from "../cluster/shard-map";
-import { ShardCoordination } from "./coordination-rpcs";
+import { ShardFeeds } from "./feed-rpcs";
 
 /** Log segments one alarm run uploads before yielding to a fresh run. */
 const SHIP_SEGMENTS_PER_ALARM = 8;
@@ -117,7 +118,7 @@ const IN_DOUBT_BATCH_SIZE = 50;
  * A SQLite-backed shard: the class the SHARD binding serves, the last of
  * the chain in the module comment. See there for its concurrency rules.
  */
-export class Shard extends ShardCoordination {
+export class Shard extends ShardFeeds {
   /** The next wait of the trash (blobRetryAt), doubling up to the maximum. */
   private blobRetryDelay = BLOB_RETRY_MIN_MS;
   /** The same for the export stream (see exportRetryAt). */
@@ -146,6 +147,8 @@ export class Shard extends ShardCoordination {
    *  3. A snapshot, when enough has changed since the last one.
    *  4. The export, when a pipeline binding is configured (export.ts):
    *     changes the stream has not taken yet are sent to it.
+   *  5. The feeds, when an operator enabled them (feed-rpcs.ts): the
+   *     search index follows the log, and changes are pushed to a queue.
    *
    * One alarm per object, so the work lives in tables (holds, changelog)
    * and the alarm is pointed at whichever is due first.
@@ -223,6 +226,8 @@ export class Shard extends ShardCoordination {
         ...errorNameFields(error),
       });
     }
+    // The search index and the change push: nothing unless enabled.
+    await this.runFeeds();
     if (readExportState(this.sql).active) {
       const exportBacklogRecords: number = exportBacklog(this.sql);
       if (exportBacklogRecords >= EXPORT_BACKLOG_ALERT_RECORDS) {

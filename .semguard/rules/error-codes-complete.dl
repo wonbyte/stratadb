@@ -55,6 +55,7 @@ code("approval_refused", "\"approval_refused\"").
 code("client_suspended", "\"client_suspended\"").
 code("changeset_required", "\"changeset_required\"").
 code("schema_violation", "\"schema_violation\"").
+code("search_unavailable", "\"search_unavailable\"").
 code("overloaded", "\"overloaded\"").
 code("unavailable", "\"unavailable\"").
 code("misconfigured", "\"misconfigured\"").

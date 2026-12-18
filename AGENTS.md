@@ -44,7 +44,7 @@ npm run setup              # before a first deploy: checks, tokens file, next co
 ```
 
 `npm run check` runs, in order, stopping at the first failure:
-`cf workers types` (regenerates `.cloudflare/types/index.d.ts`) → `tsc` (Worker, `test/`, `client/`) →
+`cf workers types` (regenerates `.cloudflare/types/index.d.ts`) → `tsc` (Worker, `test/`, `client/`, `examples/queue-consumer/`) →
 `prettier --check .` → docs build (`scripts/build-docs.mjs`, every link
 checked) → `npm run semguard` → `npm run spock` → `vitest run` (last,
 and the slowest). semguard and spock are pinned, checksummed release
@@ -76,7 +76,8 @@ A request's path:
 - `src/routes/`: `data.ts` (`handleData`: the data routing, and
   `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
   `ledger.ts`, `undo.ts` (`POST /kv-undo`), `leases.ts`, `queues.ts`,
-  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts` (data); `mcp.ts`
+  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `search.ts`
+  (`POST /search`) (data); `mcp.ts`
   (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
   `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,
@@ -111,7 +112,11 @@ Inside the Durable Objects:
   `src/slots/partition.ts` (key to slot), `src/backup/changelog.ts` and
   `src/backup/backup.ts` (change log, R2 backups, restore),
   `src/backup/export.ts` (the opt-in export to a Basin Pipelines stream),
-  `src/core/migrations.ts`, `src/core/digest.ts`.
+  `src/backup/search-index.ts` and `src/backup/push.ts` (the opt-in
+  search index and change push, run from the alarm by
+  `src/shard/feed-rpcs.ts`; settings in `src/backup/feeds.ts`, kept by the
+  Directory in `src/directory/feeds.ts`; their bindings only in
+  `src/backup/feed-bindings.ts`), `src/core/migrations.ts`, `src/core/digest.ts`.
 - Coordinators: `src/coordinator/coordinator.ts` (transfers' two-phase
   commit, transfers waiting for approval, and the Durable Object class) and
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
@@ -130,6 +135,7 @@ Inside the Durable Objects:
 Around the code:
 
 - `client/`: the TypeScript client (`client/src/index.ts`, one file).
+  `examples/queue-consumer/`: a consumer of the change push.
 - `test/`: vitest inside workerd, one folder per `src/` folder (a
   component's tests in the folder of the same name), plus `test/e2e/`
   (the client and the chaos verification against the whole Worker),

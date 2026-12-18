@@ -78,7 +78,8 @@
  * The code is one class chain, one file per area, so that the object keeps
  * one RPC surface: DirectoryStore (store.ts: tables, the map, KV publish,
  * shard calls) -> DirectoryMoves (moves.ts: rebalancing, the move state
- * machine) -> DirectoryPromotions (promotions.ts) -> Directory (this file:
+ * machine) -> DirectoryPromotions (promotions.ts) -> DirectoryFeeds
+ * (feeds.ts: the feed settings) -> Directory (this file:
  * the alarm and the orphan sweep).
  */
 
@@ -99,7 +100,7 @@ import { holdIfStranded } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import { ownerOfSlot, slotsByShard } from "../cluster/shard-map";
 import { ABORT_TARGET_MAX_FAILURES } from "./moves";
-import { DirectoryPromotions } from "./promotions";
+import { DirectoryFeeds } from "./feeds";
 import { ALARM_RETRY_DELAY_MS } from "./store";
 
 /** What one call to {@link Directory.stepMoves} did. */
@@ -116,7 +117,7 @@ const MAX_ALARM_RETRY_DELAY_MS = 60_000;
  * RPC surface while splitting it by area: this one runs the alarm, which
  * steps moves and promotions, and the orphan sweep.
  */
-export class Directory extends DirectoryPromotions {
+export class Directory extends DirectoryFeeds {
   /**
    * Whether this instance is running the orphan sweep. In memory only:
    * after an eviction no run is under way.
@@ -140,6 +141,11 @@ export class Directory extends DirectoryPromotions {
           // Re-read inside: a run that held the lock may have moved it on.
           const promotion = this.readPromotion();
           if (promotion !== null) {
+            // The copies have the feed settings before they serve
+            // (feeds.ts); no call until a feed is set.
+            await this.requireFeedsAt(
+              promotion.copies.map((part) => part.shard),
+            );
             await this.advancePromotion(promotion);
           }
         });
@@ -149,6 +155,10 @@ export class Directory extends DirectoryPromotions {
       const move = this.selectNextMove(moves, Date.now());
       if (move !== undefined) {
         try {
+          // The target has the feed settings before it imports, so that
+          // it indexes and pushes the slot from its first change there
+          // (feeds.ts); no call until a feed is set.
+          await this.requireFeedsAt([move.to]);
           await this.advance(move);
           this.moveBackoffs.delete(move.slot);
         } catch (error) {
@@ -206,6 +216,9 @@ export class Directory extends DirectoryPromotions {
     // run goes on with the moves that are ready, so one unreachable shard
     // cannot hold up moves that do not touch it. Once only backed-off
     // moves are left, the alarm is set for the first of them.
+    // Shards that missed the feed settings (feeds.ts) are tried again;
+    // never throws, and calls nobody until a feed is set.
+    await this.syncFeeds();
     let alarmAt = Date.now();
     for (let step = 0; step < MAX_STEPS_PER_ALARM; step++) {
       const now = Date.now();

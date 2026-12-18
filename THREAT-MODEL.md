@@ -70,6 +70,15 @@ and the docs site do not ship in the Worker.
   export skip a range, and a range is skipped only while the stream's sends fail; what a cluster
   restore's settling changed on a copy is exported once it is promoted.
 
+- A8 The optional feeds (`src/backup/feeds.ts`), each off until the operator turns it on for a prefix:
+  search keeps, in each shard, a text index of the values under the prefixes indexed (FTS5 tables beside
+  the data, gone with them) and, when the operator adds the `AI` and `SEARCH_VECTORS` bindings, sends those
+  values to Workers AI to be embedded and keeps their vectors and keys in the operator's Vectorize index;
+  the change push sends every committed change under the pushed prefixes (keys, versions and, up to 32 KiB,
+  values) to the operator's queue (`CHANGES_QUEUE`) and whatever consumes it. Whoever can read that index or
+  queue reads those parts of A1. Neither leaves the jurisdiction (`JURISDICTION`) unless the operator says
+  so (`FEEDS_LEAVE_JURISDICTION`, as for A7). S15.
+
 ## Wanted
 
 - W1 P1 reaches any route other than `/health`, or reads data or timing that reveals a token. Where: S1.
@@ -936,6 +945,80 @@ and the docs site do not ship in the Worker.
     test/core/json-schema.test.ts ("match catastrophic patterns in linear time", "is bounded").
 - sinks: the coordinators (S4), the shards through one commit (S3), Workers KV (CONFIG `key-schemas`)
 
+### S15 Search and change push
+
+- paths: `src/routes/search.ts` (`POST /search`), `src/worker/scope.ts` (`requireSearchScope`),
+  `src/routes/mcp.ts` (`search`), `src/routes/backup.ts` (`/admin/search`, `/admin/push`: `handleFeedAdmin`),
+  `src/directory/feeds.ts`, `src/directory/feeds-store.ts`, `src/backup/feeds.ts`, `src/backup/search-index.ts`,
+  `src/backup/push.ts`, `src/backup/feed-bindings.ts`, `src/shard/feed-rpcs.ts` (`applyFeeds`, `searchText`,
+  `searchCheck`, `feedStatus`, the alarm's `runFeeds`), `src/shard/promotion-rpcs.ts` (superseded markers),
+  `src/shard/slot-rpcs.ts` (imports not pushed), `src/backup/changelog.ts` (`truncateLog`)
+- reached by: P2, P3 and the tokens acting for them (a search: a read); P5 (the settings); the shards' alarm
+  (indexing, embedding, sending)
+- input: a search's `query`, `prefix`, `mode` and `limit`; an operator's prefix and `{ text, embed }` or
+  `{ values }`; the change log and the values committed under the prefixes
+- threats considered:
+  - A token reading through the index what it may not read: keys outside its prefixes, deleted or expired
+    values, values it could read once (I55).
+  - Query injection: FTS5 syntax in a query (`NEAR`, column filters, `*` on everything) or a query that
+    makes the index work without bound (I55).
+  - A data token or an MCP tool turning a feed on, choosing what is indexed or pushed, or where (I56).
+  - The push losing or reordering a change silently: a send that fails, a backlog the shard cannot keep, a
+    record trimmed from the log, a promotion that discards history the queue already had, a slot move
+    that pushes a change twice (I57).
+  - Values leaving for a service or a region the operator did not choose; a deployment without the feeds
+    paying for them (I58, I59).
+  - A suspended client: its writes are refused before routing, so never indexed or pushed; its searches
+    are reads, refused while it is suspended from everything (I45).
+- invariants:
+  - I55 A search answers only keys the token may read, as they are now. Before any shard, Workers AI or
+    Vectorize call, `requireSearchScope` reduces the request to prefixes inside the token's key prefixes
+    (`prefix`, when given, must lie inside one: 403 otherwise); the shards are asked only for those ranges,
+    and Vectorize is queried with a key range filter of each. Every hit, text or vector, is then checked
+    against the data by `searchCheck` on the slot's owner: live, unexpired, still under an indexed and
+    asked prefix, with its current version; anything else is dropped. A search is a read: through
+    `handleData`, so the kill switch (I45) applies, and it writes nothing. The query is reduced to at most 16 words, each quoted for FTS5 (no operator gets through),
+    and `limit` to 50. Enforced: `src/worker/scope.ts` `requireSearchScope`, `src/routes/search.ts`,
+    `src/backup/search-index.ts` `ftsQuery`, `src/shard/feed-rpcs.ts` `searchCheck`; checked by semguard
+    `scoped-data-routes`, `data-routes-call-allowed-rpcs`; tested by test/routes/search.test.ts ("never
+    shows a token a key outside its scope", "passes the kill switch") and test/backup/search.test.ts
+    ("escapes the query", "answers the current version, never a deleted or expired key").
+  - I56 Only the admin token sets the feeds: `/admin/search/<prefix>` and `/admin/push/<prefix>` (I2); no
+    data route, MCP tool or minted token reaches `setFeedPrefix`, `getFeeds`, `applyFeeds` or `feedStatus`.
+    The Directory keeps the one copy and hands it to the shards (and to a move's target and a promotion's
+    copies before they serve). Enforced: `src/routes/backup.ts`, `src/directory/feeds.ts`; checked by
+    semguard `admin-token-routes`, `data-routes-call-allowed-rpcs`; tested by test/routes/search.test.ts
+    ("take the admin token only") and test/directory/feeds.test.ts.
+  - I57 The push never loses a change silently. Every change committed under a pushed prefix while the push
+    is on in its shard (a prefix set and a queue bound) is sent at least once, in its slot's commit order (each message
+    carries its slot and sequence), or is inside a `gap` message's range (the backlog passed its bound, or
+    the log lost records): the cursor moves only past what was sent or reported. A change imported by a
+    slot move is not pushed again (its source pushed it); after a promotion, a `superseded` message per
+    slot gives the highest sequence of the discarded history, so a consumer ignores it and rereads the
+    slot. Enforced: `src/backup/push.ts` `pushBatch`, `capPushBacklog`, `src/shard/feed-rpcs.ts`
+    `runPush`, `src/shard/promotion-rpcs.ts`, `src/backup/changelog.ts` `truncateLog` (keeps what is not
+    yet pushed); modelled in `specs/push.spock` (a cursor moved before the send, a silent cap, a consumer
+    without sequences, imports pushed, an unmarked promotion and a superseded marker without a floor as
+    bugs); tested by test/backup/push.test.ts.
+  - I58 The feeds' values go only to the operator's bindings: Workers AI, the Vectorize index and the queue
+    named in `cloudflare.config.ts`, read only in `src/backup/feed-bindings.ts`, never a URL (G3); nothing
+    a request sends names another. With `JURISDICTION` set they are not used unless
+    `FEEDS_LEAVE_JURISDICTION` repeats it (the text index stays in the shard, in the jurisdiction).
+    Pushed values past 32 KiB, and large values, are sent as `{ large: true, size }`, never their
+    contents. Log lines and metrics of the feeds carry counts and shard names only, failures by the error's
+    name (G1). Enforced: `src/backup/feed-bindings.ts`; checked by semguard `feed-bindings-confined`,
+    `no-outbound-requests`, `log-fields-flat`.
+  - I59 Off by default, and free when off: until the operator sets a prefix, the Directory calls no shard
+    for the feeds, a shard's write path does nothing more (no extra statement, no call), its alarm reads
+    two one-row tables, and no binding is called; an absent binding is never an error (a search in mode
+    `semantic` or `hybrid` answers 409 `search_unavailable`; without a queue the push stays off and keeps
+    nothing). Enforced: `src/backup/feeds.ts`, `src/directory/feeds.ts`,
+    `src/shard/feed-rpcs.ts`; tested by test/backup/search.test.ts ("does nothing, and keeps nothing, until
+    a prefix is indexed"), test/backup/push.test.ts ("sends nothing, and keeps nothing, without a queue or
+    a prefix") and test/directory/feeds.test.ts ("call no shard until a feed is set").
+- sinks: the shards' own tables (the index, the push cursor and markers), Workers AI, the Vectorize index,
+  the queue
+
 ## Global invariants
 
 - G1 Request paths of data routes, which contain keys, are never logged or sent to metrics: metrics carry
@@ -991,7 +1074,9 @@ and the docs site do not ship in the Worker.
   to a stream in their own account, its destination is fixed by `cloudflare.config.ts`, and nothing a request
   sends can name another; `send` is the only call made on it (`src/backup/export.ts`), from the shard's alarm
   (checked by semguard `export-sink-confined`; `specs/export-log.spock` models the alarm's order of
-  shipping, sending and trimming the log).
+  shipping, sending and trimming the log). So are the feeds' bindings (A8): Workers AI (`AI`), the Vectorize
+  index (`SEARCH_VECTORS`) and the queue (`CHANGES_QUEUE`), each named in `cloudflare.config.ts` by the
+  operator, read only in `src/backup/feed-bindings.ts` (checked by semguard `feed-bindings-confined`, I58).
 - G4 Domain failures cross Durable Object RPC as a `Result`, never thrown, so the Worker never takes one
   for an infrastructure failure to retry. Enforced: `src/core/errors.ts` (`capture`, `unwrap`), the Shard,
   Coordinator and Directory methods; checked by semguard `domain-errors-not-thrown-over-rpc` (a method

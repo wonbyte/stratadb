@@ -110,7 +110,7 @@ import {
 import type { OrphanSweepStatus } from "../directory/orphan-sweep";
 import { directoryStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
-import { handleShardAdmin } from "./backup";
+import { handleFeedAdmin, handleShardAdmin } from "./backup";
 import { revokeChildren } from "../worker/delegation";
 import {
   COORDINATOR_POOL_SIZE,
@@ -777,6 +777,10 @@ export function handleAdmin(
       });
     }
     return null;
+  }
+  if (first === "search" || first === "push") {
+    // The feeds (search index, change push): routes/backup.ts.
+    return handleFeedAdmin(ctx, first, segments.slice(1));
   }
   if (first === "schemas" && name !== undefined) {
     // A prefix may hold slashes: everything after /admin/schemas/.

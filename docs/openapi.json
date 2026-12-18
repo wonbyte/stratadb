@@ -66,6 +66,10 @@
     {
       "name": "changesets",
       "description": "Key-value writes staged for an operator's review"
+    },
+    {
+      "name": "search",
+      "description": "Finding keys by the text or meaning of their values"
     }
   ],
   "paths": {
@@ -3043,6 +3047,134 @@
           }
         }
       }
+    },
+    "/search": {
+      "post": {
+        "tags": ["search"],
+        "operationId": "search",
+        "summary": "Find keys by text or meaning",
+        "description": "Searches the values of the keys this token may read, under prefixes an operator indexed (`PUT /admin/search/<prefix>`). `text` matches words (any of them, the last also as a prefix, ranked by bm25); `semantic` matches meaning through the deployment's vectors (Workers AI and Vectorize, when configured); `hybrid` fuses both by reciprocal rank. The request's `prefix` must lie inside the token's key prefixes; without one, the token's own prefixes are searched. Every result is checked against the data as it is now: live, in scope, with its current version. The index trails writes by about a second (`index`). A read: allowed for read-only tokens and in maintenance mode. 409 `search_unavailable` when no index covers the prefix, or (semantic, hybrid) when vectors are not set up.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["query"],
+                "additionalProperties": false,
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000,
+                    "description": "What to look for, in words."
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "description": "Only keys under this prefix (inside the token's key prefixes)."
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": ["text", "semantic", "hybrid"],
+                    "default": "text"
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 10
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The results, best first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["mode", "results", "index"],
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "enum": ["text", "semantic", "hybrid"]
+                    },
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["key", "version", "score"],
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "integer"
+                          },
+                          "score": {
+                            "type": "number",
+                            "description": "Higher is better; comparable within one answer only."
+                          },
+                          "snippet": {
+                            "type": "string",
+                            "description": "For a text match: the matching words in context, between `**`."
+                          }
+                        }
+                      }
+                    },
+                    "index": {
+                      "type": ["object", "null"],
+                      "description": "How far the index trails the data; null when the token may read no key.",
+                      "properties": {
+                        "lagRecords": {
+                          "type": "integer",
+                          "description": "Change records the index has not read yet, over the shards asked."
+                        },
+                        "rebuilding": {
+                          "type": "integer",
+                          "description": "Prefixes being derived again from the data."
+                        },
+                        "vectorQueue": {
+                          "type": "integer",
+                          "description": "Keys whose vector is not made yet."
+                        },
+                        "shards": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3387,6 +3519,7 @@
               "client_suspended",
               "changeset_required",
               "schema_violation",
+              "search_unavailable",
               "overloaded",
               "unavailable",
               "misconfigured",

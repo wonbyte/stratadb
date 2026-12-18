@@ -602,6 +602,50 @@ With a data-residency jurisdiction set, the export is refused unless
 `EXPORT_LEAVES_JURISDICTION` repeats it, since Basin Pipelines is not bound
 to a jurisdiction.
 
+### Search and change push (optional)
+
+Two more readers of the change log, each off until an operator sets a
+prefix (`PUT /admin/search/<prefix>`, `PUT /admin/push/<prefix>`). The
+Directory keeps the settings (`src/directory/feeds.ts`, its migration 11)
+and hands them to every shard, and to a move's target or a promotion's
+copies before they serve; a shard keeps its copy (`feed_config`) and does
+the work from its alarm, never on the write path.
+
+- **Search** (`src/backup/search-index.ts`). Each shard keeps an FTS5
+  table of the text of the values under the indexed prefixes, in its own
+  SQLite database beside the data. A new prefix is built from the data a
+  page at a time; then the alarm reads the log above `indexed_lsn` in
+  batches and refreshes each key it names from the data as it is now, so
+  replaying a record twice changes nothing, and a delete or an expiry
+  removes the entry. Records missing from the log (the log was trimmed
+  past the cursor, a promotion, a restore) rebuild the index from the
+  data. With the `AI` and `SEARCH_VECTORS` bindings, keys whose text
+  changed are queued, embedded by Workers AI and upserted into Vectorize
+  with the key as metadata, with backoff when either refuses.
+  `POST /search` (`src/routes/search.ts`) narrows the request to the
+  token's prefixes first, asks every shard (text) or Vectorize with a key
+  range filter per prefix (semantic), checks every hit on the slot's
+  owner (`searchCheck`: live, in scope, its current version), and fuses
+  the two rankings by reciprocal rank for `hybrid`.
+- **Change push** (`src/backup/push.ts`). With a `CHANGES_QUEUE` binding,
+  each shard turns its log records of the pushed prefixes into messages
+  (the export's records, with the key's `slot` and `seq` and the writer)
+  and sends them with `sendBatch` in bounded batches; only then does a
+  step of its own move `pushed_lsn` past them, so delivery is at least
+  once and a consumer applies a change only if its `seq` is newer.
+  Records a slot move imported are skipped (the source pushed them). A
+  queue that refuses is retried with backoff while the log keeps the
+  records, up to a cap; past it, and for records missing from the log, a
+  `gap` marker is sent. A promotion records a `superseded` marker per
+  slot with the slot's last `seq` before the restore point. Markers wait
+  in a table of their own, so a skip never passes over one. Modelled in
+  `specs/push.spock`.
+
+While either is on, the log keeps every record above the lowest of
+`shipped_lsn`, `exported_lsn`, `indexed_lsn` and `pushed_lsn`
+(`truncateLog`). Both are described for users in docs/api.md, "Search"
+and "Change push".
+
 ### Large values and the orphan sweep
 
 A value over 64 KiB, or one that is not text, is uploaded to R2 under
@@ -736,6 +780,7 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/change-feed.spock`      | The change feed of two slots on two shards: single-slot commits, the parts of a two-slot transaction, collection raising the snapshot floor, a slot move with its live and frozen copies, pages of one and two changes: every committed change at or below the cursor delivered, once, or `cursor_expired`; no prepared write delivered                                                                                                                                                                                                                                                                                                                                                                                                         | The cursor moved to the head past a page cut by `limit`; reads served by the move's target before its data landed; collection without raising the floor to the version (the code before the feed, for a key's only version past its time-to-live); a prepared part shown                                                                                                                                                                                                                                           |
 | `specs/read-cache.spock`       | The read cache of one key: value and pointer entries, puts without compare-and-set (a slow put replacing a newer pointer), lost puts and evictions, planted value entries, the digest check, `max-stale` and `minSnapshot`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | No digest check; no `minSnapshot` check; a pointer stamped when its put lands                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `specs/export-log.spock`       | One shard's change log shared by shipping to R2 (the alarm's, flushLog's, a snapshot's), the opt-in export to a pipeline stream and trimming, with writes during every await, failed and cut-short puts and sends, the backlog cap (only while the stream fails), the binding added and removed between alarm runs, slot-move imports, a restored copy settled by a cluster restore and promoted: every record in R2 before it leaves the log; the cursor never moves back nor past a record not sent, logged as skipped or imported; an import is never sent, and never counts towards the cap; the stream misses only skipped ranges, imports and what R2 had before the export was turned on; the alarm ends, and R2 and the stream catch up | The log trimmed to `shipped_lsn` while the export is on; the cursor advanced before the send; the export turned on after shipping; a promotion that leaves the cursor behind (a false "missing from the log" error, no record lost); an import's records sent again; an import counted in the backlog (the cap skips commits); the cap applied to a stream that takes every send; a promotion that drops the settling's records                                                                                    |
+| `specs/push.spock`             | The opt-in change push of one slot: writes, slot-move imports, sends that fail or are cut short, the backlog cap, a promotion back to a restore point, and a queue that delivers each message any number of times in any order, to the consumer docs/api.md describes: once everything is delivered the consumer holds exactly the current versions (nothing lost silently, nothing applied twice in effect, nothing a promotion undid kept); an import is never pushed                                                                                                                                                                                                                                                                         | The cursor moved before the send; a cap that skips without a `gap`; a consumer that ignores `seq`; imports pushed again; a promotion without a `superseded` marker; a marker without the slot's last `seq` (a redelivered undone change applied)                                                                                                                                                                                                                                                                   |
 | `specs/residency-record.spock` | The data residency record in KV across two locations with stale reads, a deploy that changes `JURISDICTION` with both versions live, a deployment from before the record, first writes of the record that fail: data created in one jurisdiction only, when the jurisdiction changes only once the record is everywhere                                                                                                                                                                                                                                                                                                                                                                                                                         | A change within KV's propagation window after the first record, or before any request while the first version serves (both create data in two jurisdictions: the documented assumption is needed); no shard map check for a deployment from before the record; a request served after its first write of the record failed with a jurisdiction configured                                                                                                                                                          |
 | `specs/lease.spock`            | A lease's grants, renewals, releases and fenced writes by two agents, across expiries, the sweep of an expired lease, a backup and the promotion of the restored copy: a fencing token is never issued twice; a fenced write lands only while its token holds the lease, unexpired; no write, renewal or release by a replaced token is accepted                                                                                                                                                                                                                                                                                                                                                                                                | A token counted per lease (reset when its row is released or swept); a fence that does not check the expiry; a promotion without the sequence jump; a promotion that keeps the restored leases                                                                                                                                                                                                                                                                                                                     |
 | `specs/queue.spock`            | One queue item delivered to two workers: claims, lapsed claims, acks and releases with claim tokens, dead-lettering after the last attempt: acked at most once; an ack or a release accepted only from the claim that holds the item now; no item lost (it ends acked or dead)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | An ack that checks only that the item is there; an ack that hands the item back; a claim that skips an item whose claim lapsed                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -815,6 +860,7 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/routes/queues.ts`        | Work queue routes                                                         |
 | `src/routes/undo.ts`          | `POST /kv-undo`: keys back to a feed cursor, as one conditional commit    |
 | `src/routes/activity.ts`      | `GET /me/activity`: the caller's own activity log                         |
+| `src/routes/search.ts`        | `POST /search`: text, semantic and hybrid search, each hit checked        |
 | `src/routes/admin.ts`         | Operator routes                                                           |
 | `src/routes/backup.ts`        | Backup and restore operator routes                                        |
 
@@ -851,6 +897,7 @@ The Durable Objects and what runs inside them:
 | `src/shard/backup-rpcs.ts`        | Shard RPCs: backups, restores, restored copies                 |
 | `src/shard/promotion-rpcs.ts`     | Shard RPCs: promotion of a restored copy, large values' heirs  |
 | `src/shard/coordination-rpcs.ts`  | Shard RPCs: leases and work queues                             |
+| `src/shard/feed-rpcs.ts`          | Shard RPCs and alarm work of the feeds: search and change push |
 | `src/shard/schema.ts`             | The Shard's schema migrations                                  |
 | `src/shard/slot-data.ts`          | Paged export, import and purge of a slot                       |
 | `src/shard/slot-moves.ts`         | Move ids and change tracking for live slot copies              |
@@ -865,12 +912,17 @@ The Durable Objects and what runs inside them:
 | `src/backup/changelog.ts`         | Trigger-based change log, replay, digests                      |
 | `src/backup/backup.ts`            | Log shipping, snapshots and restore with R2                    |
 | `src/backup/export.ts`            | The opt-in export of the change log to a Pipelines stream      |
+| `src/backup/feeds.ts`             | The feed settings: indexed and pushed prefixes                 |
+| `src/backup/search-index.ts`      | The FTS5 search index, its vectors queue, and the hits' check  |
+| `src/backup/push.ts`              | The change push to a queue: messages, cursor, gaps, markers    |
+| `src/backup/feed-bindings.ts`     | The feeds' bindings (Workers AI, Vectorize, the queue)         |
 | `src/coordinator/coordinator.ts`  | Coordinator Durable Object: two-phase commit of transfers      |
 | `src/coordinator/kv-commits.ts`   | Two-phase commit of multi-slot key-value transactions          |
 | `src/directory/directory.ts`      | Directory Durable Object: the alarm, the orphan sweep          |
 | `src/directory/store.ts`          | Directory base class: tables, the map, KV publish, shard calls |
 | `src/directory/moves.ts`          | Directory: rebalancing and the slot-move state machine         |
 | `src/directory/promotions.ts`     | Directory: putting restored copies into service                |
+| `src/directory/feeds.ts`          | Directory: the feed settings, handed to every shard            |
 | `src/directory/orphan-sweep.ts`   | Trashing R2 objects no version references                      |
 | `src/operator/cluster-restore.ts` | Cluster-wide consistent restore and its promotion              |
 | `src/operator/restore-keys.ts`    | Copying single keys back from a restored copy                  |
@@ -881,6 +933,7 @@ Around the code:
 | Path                           | Purpose                                                                          |
 | ------------------------------ | -------------------------------------------------------------------------------- |
 | `client/`                      | The TypeScript client, published to npm by `client.yml`                          |
+| `examples/queue-consumer/`     | A Worker that consumes the change push into D1, exactly once in effect           |
 | `test/`                        | The vitest suite, run inside workerd                                             |
 | `specs/`                       | spock models of the protocols                                                    |
 | `.semguard/rules/`             | semguard rules, one per security invariant; `.semguard/fixture` their tests      |
