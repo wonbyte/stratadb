@@ -209,7 +209,7 @@ export abstract class ShardPromotion extends ShardBackup {
       readonly restoredLsn: number;
       readonly everySlot: boolean;
     },
-  ): Result<void> {
+  ): Result<{ readonly branchesDropped: number }> {
     return capture(() =>
       this.write(() => {
         const first =
@@ -231,7 +231,16 @@ export abstract class ShardPromotion extends ShardBackup {
             Date.now(),
           );
         }
-        purgeFencedSlot(this.sql, slot);
+        const branchesDropped: number = purgeFencedSlot(this.sql, slot);
+        if (branchesDropped > 0) {
+          // Not backed up, so not on the copy (kv/branches.ts): their
+          // clients get branch_not_found and start again.
+          log("warn", "live branches dropped by a promotion", {
+            shard: this.shardName(),
+            slot,
+            branchesDropped,
+          });
+        }
         if (promotionId !== undefined) {
           if (superseded !== undefined && (first || !superseded.everySlot)) {
             recordMarker(
@@ -249,6 +258,7 @@ export abstract class ShardPromotion extends ShardBackup {
           }
           recordEnded(this.sql, promotionId, Date.now());
         }
+        return { branchesDropped };
       }),
     );
   }

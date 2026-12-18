@@ -547,6 +547,68 @@ describe("a placed prefix", () => {
     }
   }, 180_000);
 
+  it("carries branches with their slots through a carve and a rebalance, and they still propose", async () => {
+    // A branch under the placement (carved to its shard) and some
+    // elsewhere (moved, or not, by the rebalance).
+    const prefixes = [
+      `${PREFIX}{br}:`,
+      ...Array.from({ length: 6 }, (_, n) => `{brm${n}}:`),
+    ];
+    const branches: { id: string; prefix: string }[] = [];
+    for (const prefix of prefixes) {
+      await put(`${prefix}k`, "base");
+      const made = await callJson("POST", "/branches", { prefix });
+      expect(made.status, await made.clone().text()).toBe(201);
+      const { id } = await made.json<{ id: string }>();
+      const written = await call(
+        `/branches/${id}/kv/${encodeURIComponent(`${prefix}k`)}`,
+        { method: "PUT", body: `branched ${prefix}` },
+      );
+      expect(written.status, await written.clone().text()).toBe(200);
+      await written.body?.cancel();
+      branches.push({ id, prefix });
+    }
+    const before = await authoritativeMap();
+    await placeAll();
+    expect((await planRebalance(6)).ok).toBe(true);
+    await finishRebalance();
+    const after = await authoritativeMap();
+    // The rebalance moved at least one of them.
+    expect(
+      prefixes.some(
+        (prefix) =>
+          ownerOfSlot(before, slotOf(prefix)) !==
+          ownerOfSlot(after, slotOf(prefix)),
+      ),
+    ).toBe(true);
+    for (const { id, prefix } of branches) {
+      const through = await call(
+        `/branches/${id}/kv/${encodeURIComponent(`${prefix}k`)}`,
+      );
+      expect(through.status, prefix).toBe(200);
+      expect(through.headers.get("x-stratadb-branched"), prefix).toBe("true");
+      expect(await through.text()).toBe(`branched ${prefix}`);
+      const proposal = await callJson(
+        "POST",
+        `/branches/${id}/changeset?prefix=${encodeURIComponent(prefix)}`,
+        {},
+        { "idempotency-key": `carry-${id}` },
+      );
+      expect(proposal.status, await proposal.clone().text()).toBe(201);
+      const { id: changeset } = await proposal.json<{ id: string }>();
+      const approved = await callJson(
+        "POST",
+        `/admin/changesets/${changeset}/approve`,
+        {},
+      );
+      expect(
+        (await approved.json<{ changeset: { status: string } }>()).changeset
+          .status,
+      ).toBe("applied");
+      expect(await read(`${prefix}k`)).toBe(`branched ${prefix}`);
+    }
+  }, 240_000);
+
   it("refuses a cluster restore and a promotion while it holds keys", async () => {
     await placeAll();
     const response = await callJson("POST", "/admin/cluster-restore", {

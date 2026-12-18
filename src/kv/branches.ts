@@ -13,25 +13,33 @@
  *    a counter for the versions of its own writes);
  *  - kv_branch_keys: one row per key the branch wrote: the value (null:
  *    deleted on the branch), its time-to-live, the branch's own version,
- *    and the BASE version the write was made over (null: absent then).
+ *    and the BASE version the branch's first write of it was made over
+ *    (null: absent then).
  *
  * The base is read live: a key the branch has not written reads as the
- * base does now. Each write records the base version it was made over;
- * proposing the branch stages a change set (coordinator/changesets.ts)
- * that requires every key to still be at that version, so a base write
- * made since the branch last wrote a key is never overwritten: it is
- * refused at the proposal (`transaction_conflict`) or, if it lands
- * after, at the approval (`conflicted`). specs/branches.spock models it.
+ * base does now. The first write of a key records the base version it
+ * was made over, and later writes of it keep that version: proposing the
+ * branch stages a change set (coordinator/changesets.ts) that requires
+ * every key to still be at it, so a base write made since the branch
+ * first wrote a key is never overwritten: it is refused at the proposal
+ * (`transaction_conflict`) or, if it lands after, at the approval
+ * (`conflicted`). Only an explicit rebase moves it: a write conditioned
+ * on the base's version (`If-Match: "<n>"`), which says the writer saw
+ * the base as it is now. specs/branches.spock models it.
  *
  * Nothing here writes the base: this module's SQL writes its own two
  * tables and nothing else, and no other module writes them (semguard
  * `branch-tables-confined`). The tables carry no change-log triggers, so
  * a branch write is never in the change feed, a backup, the export, the
- * search index or the push: a branch is scratch space. It does not follow
- * its slot: a move, a carve, a promotion or a restore leaves it behind,
- * and the shard that gave the slot up deletes it (`dropBranchesOfSlot`,
- * `dropBranchesInRange`, run with the purge of the slot's rows); the
- * branch then answers `branch_not_found`.
+ * search index or the push: a branch is scratch space, never backed up.
+ * It follows its slot on a move and a carve: the frozen pass of the move
+ * (slot-data.ts) copies its rows, `exportBranches` and `importBranches`,
+ * while the freeze refuses every request on it (`requireOwned`), and the
+ * base versions it recorded mean the same on the target, which continues
+ * the slot's sequence. A promotion or a restore drops it (the copy is
+ * restored from R2, which never held it): `dropBranchesOfSlot` counts
+ * the live ones it drops, and the branch then answers
+ * `branch_not_found`.
  *
  * Every function is synchronous, for `transactionSync`: no await here.
  * The clock is used only for expiry, never to order anything.
@@ -62,10 +70,25 @@ export const BRANCH_ID_PATTERN = /^br_[0-9a-f]{24}$/;
 
 /** Most keys one branch writes: what one change set can stage. */
 export const MAX_BRANCH_KEYS = MAX_TXN_WRITES;
-/** Most live branches one client keeps on one shard. */
+/**
+ * Most open (or being proposed) branches one client keeps on one shard:
+ * what bounds the values a client keeps there (8 x 16 x 64 KiB). There is
+ * no cap shared by every client, so that one client cannot fill a shard
+ * for the others: the operator, who creates clients, bounds the total.
+ */
 export const MAX_BRANCHES_PER_CLIENT = 8;
-/** Most live branches one shard keeps, every client's. */
-export const MAX_BRANCHES_PER_SHARD = 256;
+/**
+ * Most live branches of one client on one shard, proposed ones included:
+ * a proposed branch keeps no values, only its change set's id, until it
+ * expires.
+ */
+export const MAX_LIVE_BRANCHES_PER_CLIENT = 64;
+/**
+ * How long a branch being proposed outlives its expiry: it is neither
+ * discarded nor swept while its proposal may have staged a change set,
+ * so that the same request again finds it; past this, it is swept.
+ */
+export const PROPOSING_GRACE_MS = 60 * 60 * 1_000;
 /** How long a branch lives when the request names no time, in seconds. */
 export const DEFAULT_BRANCH_TTL_SECONDS = 24 * 60 * 60;
 export const MIN_BRANCH_TTL_SECONDS = 60;
@@ -78,8 +101,8 @@ export type BranchState = "open" | "proposing" | "proposed";
 
 /** Shard migration 34: the branch tables. */
 export const BRANCHES_MIGRATION_STATEMENTS: Migration["statements"] = [
-  // Not shard data: no change-log triggers, never moved with a slot,
-  // never backed up (see the module comment).
+  // Not shard data: no change-log triggers, never backed up; moved with
+  // a slot by its frozen pass (see the module comment).
   `CREATE TABLE kv_branches (
      id TEXT PRIMARY KEY,
      slot INTEGER NOT NULL,
@@ -130,7 +153,10 @@ export interface BranchEntry {
   readonly value: string | null;
   /** Time-to-live from the approval's commit, in ms; null for none. */
   readonly ttlMs: number | null;
-  /** The base version the last write of it was made over; null: absent. */
+  /**
+   * The base version its first write (or last rebase) was made over;
+   * null: absent then. What the proposal requires.
+   */
   readonly baseVersion: number | null;
   /** The branch's own version of it. */
   readonly version: number;
@@ -154,11 +180,17 @@ export interface BranchScanPage {
   readonly next: string | null;
 }
 
-/** A write condition, as the key-value routes take it. */
+/**
+ * A write condition on a branch. `version` names the BASE's version
+ * (`If-Match: "<n>"`), checked against the base now, and rebases the key:
+ * the proposal will require that version. `branchVersion` names the
+ * branch's own version of a key it wrote (`If-Match: "b<n>"`).
+ */
 export type BranchCondition =
   | { readonly kind: "any" }
   | { readonly kind: "absent" }
-  | { readonly kind: "version"; readonly version: number };
+  | { readonly kind: "version"; readonly version: number }
+  | { readonly kind: "branchVersion"; readonly version: number };
 
 /** One write to a branch. */
 export interface BranchWrite {
@@ -216,7 +248,7 @@ export function validateBranchId(id: string): string {
 function notFound(): DomainError {
   return new DomainError(
     "branch_not_found",
-    "no such branch: it never existed, is another client's, was discarded, expired, or was dropped when its slot moved",
+    "no such branch: it never existed, is another client's, was discarded, expired, or was dropped by a promotion or a restore",
   );
 }
 
@@ -280,7 +312,7 @@ function requireBranch(
   }
   if (
     row.client !== client ||
-    row.expires_at <= now ||
+    expiresAt(row) <= now ||
     (prefix !== null && row.prefix !== prefix)
   ) {
     throw notFound();
@@ -288,6 +320,20 @@ function requireBranch(
   requireOwned(sql, row.slot, [row.prefix]);
   return row;
 }
+
+/** When a branch is gone: a proposing one, after a grace period. */
+function expiresAt(row: BranchRow): number {
+  return row.state === "proposing"
+    ? row.expires_at + PROPOSING_GRACE_MS
+    : row.expires_at;
+}
+
+/** The same, in SQL, over kv_branches' columns. */
+// 3600000 is PROPOSING_GRACE_MS, written out: SQL text is made of
+// literals only (semguard sql-text-from-constants); the branches tests
+// check the two agree.
+export const EXPIRES_AT_SQL =
+  "(CASE state WHEN 'proposing' THEN expires_at + 3600000 ELSE expires_at END)";
 
 /** @throws DomainError `branch_closed` unless the branch takes writes. */
 function requireOpen(row: BranchRow): void {
@@ -344,7 +390,7 @@ export function createBranch(
     if (
       existing.client !== branch.client ||
       existing.prefix !== branch.prefix ||
-      existing.expires_at <= now
+      expiresAt(existing) <= now
     ) {
       throw new DomainError(
         "idempotency_conflict",
@@ -354,23 +400,23 @@ export function createBranch(
     return viewOf(sql, existing);
   }
   const counts = sql
-    .exec<{ mine: number; all: number }>(
-      `SELECT COALESCE(SUM(client = ?), 0) AS mine, COUNT(*) AS "all"
-       FROM kv_branches WHERE expires_at > ?`,
+    .exec<{ open: number; live: number }>(
+      `SELECT COALESCE(SUM(state <> 'proposed'), 0) AS open, COUNT(*) AS live
+       FROM kv_branches WHERE client = ? AND ${EXPIRES_AT_SQL} > ?`,
       branch.client,
       now,
     )
-    .toArray()[0] ?? { mine: 0, all: 0 };
-  if (counts.mine >= MAX_BRANCHES_PER_CLIENT) {
+    .toArray()[0] ?? { open: 0, live: 0 };
+  if (counts.open >= MAX_BRANCHES_PER_CLIENT) {
     throw new DomainError(
       "branch_full",
-      `this client has ${MAX_BRANCHES_PER_CLIENT} live branches on this prefix's shard; discard one (DELETE /branches/<id>) first`,
+      `this client has ${MAX_BRANCHES_PER_CLIENT} branches not yet proposed on this prefix's shard; propose or discard one (DELETE /branches/<id>) first`,
     );
   }
-  if (counts.all >= MAX_BRANCHES_PER_SHARD) {
+  if (counts.live >= MAX_LIVE_BRANCHES_PER_CLIENT) {
     throw new DomainError(
       "branch_full",
-      `this prefix's shard holds ${MAX_BRANCHES_PER_SHARD} live branches; try again once some expire`,
+      `this client keeps ${MAX_LIVE_BRANCHES_PER_CLIENT} branches on this prefix's shard, proposed ones included; discard proposed ones it no longer follows`,
     );
   }
   sql.exec(
@@ -561,21 +607,33 @@ export function writeBranch(
   }
   requireOpen(row);
   const [base] = readKeys(sql, [write.key], null, options).items as [KvItem];
-  const seen: number | null =
-    mine === undefined
-      ? base.version
-      : mine.value === null
-        ? null
-        : mine.version;
+  // What the branch reads of the key: its own write, else the base now.
+  const exists =
+    mine === undefined ? base.version !== null : mine.value !== null;
+  const condition = write.condition;
   if (
-    (write.condition.kind === "absent" && seen !== null) ||
-    (write.condition.kind === "version" && seen !== write.condition.version)
+    (condition.kind === "absent" && exists) ||
+    (condition.kind === "version" && base.version !== condition.version) ||
+    (condition.kind === "branchVersion" &&
+      (mine === undefined ||
+        mine.value === null ||
+        mine.version !== condition.version))
   ) {
     throw new DomainError(
       "precondition_failed",
-      "the key is not at the version the condition names, on this branch",
+      condition.kind === "version"
+        ? "the base is not at the version If-Match names: read the key without the branch for its version now"
+        : "the key is not at the version the condition names, on this branch",
     );
   }
+  // The base version the proposal will require: the one the first write
+  // of the key was made over, kept by later writes, so that a base write
+  // in between is never overwritten without being seen; a write
+  // conditioned on the base's version now rebases the key onto it.
+  const baseVersion =
+    mine === undefined || condition.kind === "version"
+      ? base.version
+      : mine.base_version;
   if (mine === undefined && keyCount(sql, id) >= MAX_BRANCH_KEYS) {
     throw new DomainError(
       "branch_full",
@@ -585,12 +643,12 @@ export function writeBranch(
   const version = row.seq + 1;
   const outcome: BranchWriteOutcome["outcome"] =
     write.value === null
-      ? seen === null
-        ? "absent"
-        : "deleted"
-      : seen === null
-        ? "created"
-        : "updated";
+      ? exists
+        ? "deleted"
+        : "absent"
+      : exists
+        ? "updated"
+        : "created";
   sql.exec("UPDATE kv_branches SET seq = ? WHERE id = ?", version, id);
   sql.exec(
     `INSERT INTO kv_branch_keys
@@ -606,7 +664,7 @@ export function writeBranch(
     write.key,
     write.value,
     write.ttlMs,
-    base.version,
+    baseVersion,
     version,
     outcome,
     idempotencyKey,
@@ -769,12 +827,20 @@ export function discardBranch(
     row === null ||
     row.client !== client ||
     row.prefix !== prefix ||
-    row.expires_at <= now
+    expiresAt(row) <= now
   ) {
     requireOwned(sql, prefixSlot(prefix), [prefix]);
     return false;
   }
   requireOwned(sql, row.slot, [row.prefix]);
+  if (row.state === "proposing") {
+    // Its proposal may have staged a change set: the same request again
+    // finishes it (or opens the branch again), and only then can it go.
+    throw new DomainError(
+      "branch_closed",
+      "the branch is being proposed: send the proposal again with its Idempotency-Key to finish it, then discard the branch",
+    );
+  }
   deleteBranch(sql, id);
   return true;
 }
@@ -784,7 +850,10 @@ function deleteBranch(sql: SqlStorage, id: string): void {
   sql.exec("DELETE FROM kv_branches WHERE id = ?", id);
 }
 
-/** Deletes up to `limit` expired branches; answers how many. */
+/**
+ * Deletes up to `limit` expired branches; answers how many. A branch
+ * being proposed is kept for PROPOSING_GRACE_MS past its expiry.
+ */
 export function sweepBranches(
   sql: SqlStorage,
   now: number,
@@ -792,7 +861,8 @@ export function sweepBranches(
 ): number {
   const due = sql
     .exec<{ id: string }>(
-      "SELECT id FROM kv_branches WHERE expires_at <= ? ORDER BY expires_at LIMIT ?",
+      `SELECT id FROM kv_branches WHERE ${EXPIRES_AT_SQL} <= ?
+       ORDER BY expires_at LIMIT ?`,
       now,
       limit,
     )
@@ -803,8 +873,12 @@ export function sweepBranches(
   return due.length;
 }
 
-/** When the next branch expires; null when there is none. */
-export function nextBranchExpiry(sql: SqlStorage): number | null {
+/**
+ * The earliest expiry of any branch, a proposing one's grace left out:
+ * one step of the expiry index, so the alarm's check on a shard without
+ * a branch due costs one statement. Never later than nextBranchExpiry.
+ */
+export function earliestBranchExpiry(sql: SqlStorage): number | null {
   return (
     sql
       .exec<{
@@ -815,21 +889,191 @@ export function nextBranchExpiry(sql: SqlStorage): number | null {
 }
 
 /**
- * Deletes the branches of a slot this shard gives up (slot-data.ts
- * purgeSlot): a branch does not follow its slot.
+ * When the next branch is due to be swept, a proposing one's grace
+ * included; null when there is none. What the alarm is armed for.
  */
-export function dropBranchesOfSlot(sql: SqlStorage, slot: number): void {
+export function nextBranchExpiry(sql: SqlStorage): number | null {
+  return (
+    sql
+      .exec<{
+        at: number | null;
+      }>(`SELECT MIN(${EXPIRES_AT_SQL}) AS at FROM kv_branches`)
+      .toArray()[0]?.at ?? null
+  );
+}
+
+/**
+ * Deletes the branches of a slot this shard no longer serves
+ * (slot-data.ts purgeSlot): the source's, once a move committed (its
+ * frozen pass copied them), a target's leftovers of an import, and a
+ * promotion's, whose copy, restored from R2, never had them. Answers how
+ * many of them were live (not yet expired at `now`).
+ */
+export function dropBranchesOfSlot(
+  sql: SqlStorage,
+  slot: number,
+  now: number,
+): number {
+  const live =
+    sql
+      .exec<{
+        n: number;
+      }>(
+        `SELECT COUNT(*) AS n FROM kv_branches WHERE slot = ? AND ${EXPIRES_AT_SQL} > ?`,
+        slot,
+        now,
+      )
+      .toArray()[0]?.n ?? 0;
   sql.exec(
     "DELETE FROM kv_branch_keys WHERE branch IN (SELECT id FROM kv_branches WHERE slot = ?)",
     slot,
   );
   sql.exec("DELETE FROM kv_branches WHERE slot = ?", slot);
+  return live;
+}
+
+/** A branch in transit with its slot: its row and every key it wrote. */
+export interface BranchRecord {
+  readonly id: string;
+  readonly prefix: string;
+  readonly client: string;
+  readonly state: BranchState;
+  readonly seq: number;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly proposalKey: string | null;
+  readonly changeset: string | null;
+  readonly keys: readonly {
+    readonly key: string;
+    readonly value: string | null;
+    readonly ttlMs: number | null;
+    readonly baseVersion: number | null;
+    readonly version: number;
+    readonly outcome: string;
+    readonly idempotencyKey: string;
+    readonly fingerprint: string;
+  }[];
+}
+
+/**
+ * A page of a slot's branches whose prefix is in `range`, after branch
+ * `afterId`, whole branches up to about `maxBytes` (at least one): read
+ * by the frozen pass of a move or a carve (slot-data.ts), while the
+ * freeze refuses every request on them. `next`: the last id sent, or
+ * null when there are no more.
+ */
+export function exportBranches(
+  sql: SqlStorage,
+  slot: number,
+  range: { readonly from: string; readonly to: string | null },
+  afterId: string,
+  maxBytes: number,
+): {
+  readonly branches: readonly BranchRecord[];
+  readonly next: string | null;
+} {
+  const branches: BranchRecord[] = [];
+  let bytes = 0;
+  for (const row of sql
+    .exec<BranchRow>(
+      `SELECT id, slot, prefix, client, state, seq, created_at, expires_at,
+              proposal_key, changeset
+       FROM kv_branches
+       WHERE slot = ? AND id > ? AND prefix >= ? AND (? IS NULL OR prefix < ?)
+       ORDER BY id`,
+      slot,
+      afterId,
+      range.from,
+      range.to,
+      range.to,
+    )
+    .toArray()) {
+    if (branches.length > 0 && bytes >= maxBytes) {
+      return { branches, next: branches[branches.length - 1]?.id ?? null };
+    }
+    const keys = [...entryRows(sql, row.id, null).values()].map((entry) => ({
+      key: entry.key,
+      value: entry.value,
+      ttlMs: entry.ttl_ms,
+      baseVersion: entry.base_version,
+      version: entry.version,
+      outcome: entry.outcome,
+      idempotencyKey: entry.idempotency_key,
+      fingerprint: entry.fingerprint,
+    }));
+    branches.push({
+      id: row.id,
+      prefix: row.prefix,
+      client: row.client,
+      state: row.state,
+      seq: row.seq,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      proposalKey: row.proposal_key,
+      changeset: row.changeset,
+      keys,
+    });
+    bytes += keys.reduce(
+      (sum, entry) => sum + entry.key.length + (entry.value?.length ?? 0) + 64,
+      256,
+    );
+  }
+  return { branches, next: null };
+}
+
+/**
+ * Stores branches a move or a carve brought (slot-data.ts importSlotPage),
+ * replacing any of the same id: applying a page twice is harmless.
+ */
+export function importBranches(
+  sql: SqlStorage,
+  slot: number,
+  branches: readonly BranchRecord[],
+): void {
+  for (const branch of branches) {
+    sql.exec("DELETE FROM kv_branch_keys WHERE branch = ?", branch.id);
+    sql.exec(
+      `INSERT OR REPLACE INTO kv_branches
+         (id, slot, prefix, client, state, seq, created_at, expires_at,
+          proposal_key, changeset)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      branch.id,
+      slot,
+      branch.prefix,
+      branch.client,
+      branch.state,
+      branch.seq,
+      branch.createdAt,
+      branch.expiresAt,
+      branch.proposalKey,
+      branch.changeset,
+    );
+    for (const entry of branch.keys) {
+      sql.exec(
+        `INSERT INTO kv_branch_keys
+           (branch, key, value, ttl_ms, base_version, version, outcome,
+            idempotency_key, fingerprint)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        branch.id,
+        entry.key,
+        entry.value,
+        entry.ttlMs,
+        entry.baseVersion,
+        entry.version,
+        entry.outcome,
+        entry.idempotencyKey,
+        entry.fingerprint,
+      );
+    }
+  }
 }
 
 /**
  * Deletes the branches of a slot whose prefix lies in a carved range
- * (slot-data.ts purgeRange). A branch's prefix has a whole hash tag and a
- * placement's none, so a carve takes a branch's whole range or none of it.
+ * (slot-data.ts purgeRange), once the carve committed: its frozen pass
+ * copied them to the placement's shard. A branch's prefix has a whole
+ * hash tag and a placement's none, so a carve takes a branch's whole
+ * range or none of it.
  */
 export function dropBranchesInRange(
   sql: SqlStorage,

@@ -1303,13 +1303,28 @@ describe("MCP branches", () => {
     expect(
       await ok("kv_put", { key, value: "mine", branch: id }),
     ).toMatchObject({ outcome: "created" });
-    expect(await ok("kv_get", { key, branch: id })).toMatchObject({
-      found: true,
-      value: "mine",
-    });
+    const read = await ok("kv_get", { key, branch: id });
+    expect(read).toMatchObject({ found: true, value: "mine", branched: true });
+    // if_version on a branch is the branch's own version of the key.
     expect(
-      await ok("kv_get", { key: `${prefix}base`, branch: id }),
-    ).toMatchObject({ value: "base" });
+      await ok("kv_put", {
+        key,
+        value: "mine2",
+        branch: id,
+        if_version: read["version"],
+      }),
+    ).toMatchObject({ outcome: "updated" });
+    const base = await ok("kv_get", { key: `${prefix}base`, branch: id });
+    expect(base).toMatchObject({ value: "base", branched: false });
+    // if_base_version names the live version (a rebase): a wrong one fails.
+    expect(
+      await failed("kv_put", {
+        key: `${prefix}base`,
+        value: "x",
+        branch: id,
+        if_base_version: (base["version"] as number) + 1,
+      }),
+    ).toMatchObject({ error: "precondition_failed" });
     expect(await ok("kv_get", { key })).toMatchObject({ found: false });
     const listed = await ok("kv_list", { prefix, branch: id });
     expect(

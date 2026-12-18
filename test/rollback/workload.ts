@@ -661,9 +661,8 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
       "write on a branch",
       [201],
       () =>
-        send("PUT", `/kv/${encodeURIComponent(key)}`, {
+        send("PUT", `/branches/${id}/kv/${encodeURIComponent(key)}`, {
           body: `branched-${n}`,
-          headers: { "x-stratadb-branch": id },
         }),
       "branches",
     );
@@ -934,10 +933,7 @@ export async function verify(
     const read = await steps.run(
       "read on the branch",
       [200],
-      () =>
-        send("GET", `/kv/${encodeURIComponent(key)}`, {
-          headers: { "x-stratadb-branch": id },
-        }),
+      () => send("GET", `/branches/${id}/kv/${encodeURIComponent(key)}`),
       "branches",
     );
     if (read !== null) {
@@ -1175,9 +1171,9 @@ export async function exercise(
       "write on the branch again",
       [200, 201],
       () =>
-        send("PUT", `/kv/${encodeURIComponent(key)}`, {
+        send("PUT", `/branches/${id}/kv/${encodeURIComponent(key)}`, {
           body: "again",
-          headers: { "x-stratadb-branch": id, "idempotency-key": "rb-again" },
+          headers: { "idempotency-key": "rb-again" },
         }),
       "branches",
     );

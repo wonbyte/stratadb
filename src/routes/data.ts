@@ -45,7 +45,7 @@ import { handleLeases } from "./leases";
 import { handleQueues } from "./queues";
 import { handleChangesets } from "./changesets";
 import { handleSchemas } from "./schemas";
-import { handleBranchData, handleBranches } from "./branches";
+import { handleBranches, isBranchRead } from "./branches";
 import { BRANCH_HEADER } from "../kv/branches";
 
 const KV_PREFIX = "/kv/";
@@ -153,7 +153,9 @@ function writes(ctx: RequestContext): boolean {
   }
   return !(
     ctx.request.method === "POST" &&
-    READ_ONLY_POST_PATHS.has(decodePath(ctx.url.pathname))
+    (READ_ONLY_POST_PATHS.has(decodePath(ctx.url.pathname)) ||
+      // POST /branches/<id>/batch/get: a batch read on a branch.
+      isBranchRead(ctx.url.pathname))
   );
 }
 
@@ -258,21 +260,19 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
   ) {
     warmShardMap(ctx.env, ctx.waitUntil);
   }
-  // A request on a branch (routes/branches.ts) goes there whatever its
-  // path: only the key-value routes serve one, the rest answer 400. One
-  // header read, nothing else, for a request without it.
-  const branch = ctx.request.headers.get(BRANCH_HEADER);
-  if (branch !== null) {
-    return handleBranchData(ctx, branch, decodePath);
+  // Branches are read and written under /branches/<id>/... only, a path
+  // no release before them serves (it answers 404, never a write of the
+  // live keys). The header of the first design names a branch on the
+  // base's own paths: refused on every route, so that a client still
+  // sending it learns so, instead of writing the live keys.
+  if (ctx.request.headers.get(BRANCH_HEADER) !== null) {
+    throw new DomainError(
+      "invalid_request",
+      "X-Stratadb-Branch is not taken: read and write a branch under /branches/<id>/kv/<key>, /branches/<id>/kv?prefix= and /branches/<id>/batch/get",
+    );
   }
   if (path === BRANCHES_PATH || path.startsWith(`${BRANCHES_PATH}/`)) {
-    const rest = path.slice(BRANCHES_PATH.length + 1);
-    return (
-      handleBranches(
-        ctx,
-        path === BRANCHES_PATH ? [] : rest.split("/").map(decodePath),
-      ) ?? notFound()
-    );
+    return handleBranches(ctx, path, decodePath) ?? notFound();
   }
   if (path === "/") {
     return dispatch(ctx, {

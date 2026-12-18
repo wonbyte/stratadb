@@ -11,32 +11,39 @@ changes.
 ### Unreleased
 
 - Branches for agents: `POST /branches` makes a private, copy-on-write
-  branch of a key prefix in the token's scope; with
-  `X-Stratadb-Branch: <id>`, `GET`/`PUT`/`DELETE /kv/<key>`,
-  `GET /kv?prefix=` and `POST /batch/get` read and write the branch
-  (its own writes, the live value of every other key; listings merged in
-  key order) and never the live keys. `GET /branches/<id>?prefix=` shows
-  its diff against the live keys, `POST /branches/<id>/changeset?prefix=`
-  proposes it as a change set (each key conditioned on the live version
-  the branch wrote over, so a live write since is never overwritten:
-  409 `transaction_conflict` with `changed`), and
+  branch of a key prefix in the token's scope;
+  `GET`/`HEAD`/`PUT`/`DELETE /branches/<id>/kv/<key>`,
+  `GET /branches/<id>/kv?prefix=` and `POST /branches/<id>/batch/get`
+  read and write the branch (its own writes, the live value of every
+  other key; listings merged in key order) and never the live keys; a
+  branch's versions have ETags of their own (`"b<n>"`).
+  `GET /branches/<id>?prefix=` shows its diff against the live keys,
+  `POST /branches/<id>/changeset?prefix=` proposes it as a change set
+  (each key conditioned on the live version the branch first wrote it
+  over, kept when the key is written again, so a live write since is
+  never overwritten: 409 `transaction_conflict` with `changed`; a write
+  with `If-Match` naming the live version rebases a key), and
   `DELETE /branches/<id>?prefix=` throws it away. MCP tools
   `branch_create`, `branch_diff`, `branch_propose`, `branch_discard`, and
   a `branch` argument on `kv_get`, `kv_put`, `kv_delete`, `kv_list` and
-  `kv_batch_get`. A branch is its client's (shared with its minted
-  tokens, each within its own scope), holds at most 16 keys of text up
-  to 64 KiB, lives 60 seconds to 7 days (a day by default; the shard's
-  alarm deletes it), 8 per client per shard; it is not backed up, and a
-  slot move, carve, promotion or restore drops it. Writes on a branch
-  pass the gate like any write (suspension, budgets, the kill switch,
-  maintenance, read-only clients) and take no dry run. New error codes
-  `branch_not_found` (404), `branch_closed` and `branch_full` (409).
-  Shard migration 34 adds `kv_branches` and `kv_branch_keys`. Free when
-  unused: a request without the header does nothing more. Before rolling
-  back past this release, stop branch use: older code ignores the header
-  (docs/runbook.md, "Deploying"). THREAT-MODEL.md S17 (I63-I67),
-  `specs/branches.spock`, semguard `branch-tables-confined`, and branches
-  in the simulation and the rollback check's workload.
+  `kv_batch_get` (`if_base_version` to rebase). A branch is its client's
+  (shared with its minted tokens, each within its own scope), holds at
+  most 16 keys of text up to 64 KiB, lives 60 seconds to 7 days (a day by
+  default; the shard's alarm deletes it), 8 open per client per shard
+  and 64 with proposed ones; it moves with its slot (a rebalance or a
+  placement's carve), is not backed up, and a promotion or restore drops
+  it. A branch being proposed takes no writes and no discard, and the
+  change set it staged is answered even if the branch is dropped
+  meanwhile. Writes on a branch pass the gate like any write
+  (suspension, budgets, the kill switch, maintenance, read-only clients)
+  and take no dry run. New error codes `branch_not_found` (404),
+  `branch_closed` and `branch_full` (409). Shard migration 34 adds
+  `kv_branches` and `kv_branch_keys`. Free when unused: a request off a
+  branch does nothing more. A rollback past this release fails closed:
+  older code answers the branch paths 404 (docs/runbook.md,
+  "Deploying"). THREAT-MODEL.md S17 (I63-I67), `specs/branches.spock`,
+  semguard `branch-tables-confined`, and branches in the simulation and
+  the rollback check's workload.
 - Fixed: a promotion (`POST /admin/shards/<copy>/promote`, or a cluster
   restore's) whose Directory instance was reset while it ran (a deploy,
   an eviction) was never finished: nothing had set the Directory's alarm,
@@ -1781,8 +1788,13 @@ structured logs, tracing and metrics. See the git history for details.
   `Changeset` with its `branch`) and `branches.discard(branch)`. The
   `kv` calls `get`, `getBytes`, `getJson`, `put`, `putJson`, `delete`,
   `list`, `listAll` and `getMany` take `branch` (a branch's id) to read
-  and write that branch; a read on one says `branched`. New
-  `StrataErrorCode`s `branch_not_found`, `branch_closed`, `branch_full`.
+  and write that branch, under `/branches/<id>/`; a read on one says
+  `branched`. On a branch, `ifVersion` is the branch's own version of
+  the key, and `ifBaseVersion` the live one, which rebases the key. A
+  read answers null only for the key's own absence: a gone branch
+  (`branch_not_found`) or a server without branches (its 404 for the
+  route) is thrown. New `StrataErrorCode`s `branch_not_found`,
+  `branch_closed`, `branch_full`.
 
 ### 0.5.0
 

@@ -7,15 +7,20 @@
  * its gate, bounded, and dropped when its slot leaves the shard.
  * specs/branches.spock models isolation and the merge.
  */
-import { runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
+import worker from "../../src/index";
+import type { Result } from "../../src/core/errors";
 import {
   MAX_BRANCH_KEYS,
   MAX_BRANCHES_PER_CLIENT,
+  EXPIRES_AT_SQL,
+  PROPOSING_GRACE_MS,
   sweepBranches,
 } from "../../src/kv/branches";
 import { slotOf } from "../../src/slots/partition";
-import { purgeRange, rangeOf } from "../../src/shard/slot-data";
+import { purgeRange, purgeSlot, rangeOf } from "../../src/shard/slot-data";
 import { clearClientCache } from "../../src/worker/clients";
 import { clearSuspensionCache } from "../../src/worker/gate";
 import { clearSchemaCache } from "../../src/worker/schemas";
@@ -44,7 +49,9 @@ afterEach(() => {
   clearSchemaCache();
 });
 
-const BRANCH = "x-stratadb-branch";
+/** A key's path through a branch. */
+const onBranch = (branch: string, path: string): string =>
+  `/branches/${encodeURIComponent(branch)}${path}`;
 
 interface Branch {
   id: string;
@@ -142,7 +149,7 @@ function branchPut(
   token: string | null = null,
   headers: Record<string, string> = {},
 ): Promise<Response> {
-  return as(token, "PUT", kvPath(key), value, { [BRANCH]: branch, ...headers });
+  return as(token, "PUT", onBranch(branch, kvPath(key)), value, headers);
 }
 
 async function branchPutOk(
@@ -160,7 +167,7 @@ function branchGet(
   key: string,
   token: string | null = null,
 ): Promise<Response> {
-  return as(token, "GET", kvPath(key), undefined, { [BRANCH]: branch });
+  return as(token, "GET", onBranch(branch, kvPath(key)));
 }
 
 async function errorOf(response: Response): Promise<ErrorBody> {
@@ -192,6 +199,67 @@ async function approve(id: string): Promise<{ status: string }> {
   return (await response.json<{ changeset: { status: string } }>()).changeset;
 }
 
+/**
+ * A Worker whose coordinators' proposeChangeset runs through `around`:
+ * to fail it, or to act between the staging and the branch's marking.
+ */
+function workerAround(
+  around: (propose: () => Promise<unknown>) => Promise<unknown>,
+): (path: string, init?: RequestInit) => Promise<Response> {
+  const coordinators = new Proxy(env.COORDINATOR, {
+    get(target, property) {
+      if (property !== "getByName") {
+        return Reflect.get(target, property) as unknown;
+      }
+      return (name: string) => {
+        const stub = target.getByName(name);
+        return new Proxy(stub, {
+          get(inner, method) {
+            if (typeof method !== "string") {
+              return Reflect.get(inner, method) as unknown;
+            }
+            const invoke = (...args: unknown[]): Promise<unknown> =>
+              (
+                inner as unknown as Record<
+                  string,
+                  (...rest: unknown[]) => Promise<unknown>
+                >
+              )[method]?.(...args) ?? Promise.reject(new TypeError(method));
+            return method === "proposeChangeset"
+              ? (...args: unknown[]) => around(() => invoke(...args))
+              : invoke;
+          },
+        });
+      };
+    },
+  });
+  const hooked: Cloudflare.Env = { ...env, COORDINATOR: coordinators };
+  return (path, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set("authorization", `Bearer ${env.API_TOKEN}`);
+    const request = new Request(`https://stratadb.test${path}`, {
+      ...init,
+      headers,
+    }) as Parameters<typeof worker.fetch>[0];
+    return worker.fetch(request, hooked, createExecutionContext());
+  };
+}
+
+function proposeThrough(
+  send: (path: string, init?: RequestInit) => Promise<Response>,
+  branch: Branch,
+  key: string,
+): Promise<Response> {
+  return send(
+    `/branches/${branch.id}/changeset?prefix=${encodeURIComponent(branch.prefix)}`,
+    {
+      method: "POST",
+      body: "{}",
+      headers: { "content-type": "application/json", "idempotency-key": key },
+    },
+  );
+}
+
 describe("reading and writing a branch", () => {
   it("reads its own writes, falls through to the base, and writes nothing there", async () => {
     const tag = unique("rw");
@@ -208,9 +276,11 @@ describe("reading and writing a branch", () => {
     expect((await branchPutOk(branch.id, `${prefix}d`, "mine-d")).outcome).toBe(
       "created",
     );
-    const removed = await as(null, "DELETE", kvPath(`${prefix}b`), undefined, {
-      [BRANCH]: branch.id,
-    });
+    const removed = await as(
+      null,
+      "DELETE",
+      onBranch(branch.id, kvPath(`${prefix}b`)),
+    );
     expect(await removed.json()).toMatchObject({ outcome: "deleted" });
 
     // Through the branch: its writes, and the base for the rest.
@@ -238,9 +308,7 @@ describe("reading and writing a branch", () => {
     const listed = await as(
       null,
       "GET",
-      `/kv?prefix=${encodeURIComponent(prefix)}&limit=2`,
-      undefined,
-      { [BRANCH]: branch.id },
+      onBranch(branch.id, `/kv?prefix=${encodeURIComponent(prefix)}&limit=2`),
     );
     const first = await listed.json<{
       items: { key: string; value: string; branched?: boolean }[];
@@ -254,9 +322,10 @@ describe("reading and writing a branch", () => {
     const rest = await as(
       null,
       "GET",
-      `/kv?prefix=${encodeURIComponent(prefix)}&limit=2&after=${encodeURIComponent(first.next ?? "")}`,
-      undefined,
-      { [BRANCH]: branch.id },
+      onBranch(
+        branch.id,
+        `/kv?prefix=${encodeURIComponent(prefix)}&limit=2&after=${encodeURIComponent(first.next ?? "")}`,
+      ),
     );
     const second = await rest.json<{
       items: { key: string; value: string }[];
@@ -266,13 +335,9 @@ describe("reading and writing a branch", () => {
     expect(second.next).toBeNull();
 
     // A batch read through the branch.
-    const batch = await as(
-      null,
-      "POST",
-      "/batch/get",
-      { keys: [`${prefix}a`, `${prefix}b`, `${prefix}c`] },
-      { [BRANCH]: branch.id },
-    );
+    const batch = await as(null, "POST", onBranch(branch.id, "/batch/get"), {
+      keys: [`${prefix}a`, `${prefix}b`, `${prefix}c`],
+    });
     const read = await batch.json<{ items: { value: string | null }[] }>();
     expect(read.items.map((item) => item.value)).toEqual([
       "mine-a",
@@ -300,6 +365,8 @@ describe("reading and writing a branch", () => {
     });
     expect(first.status).toBe(200);
     const { version } = await first.json<{ version: number }>();
+    // A branch's own version has its own ETag form, never the base's.
+    expect(first.headers.get("etag")).toBe(`"b${version}"`);
     const again = await branchPut(branch.id, key, "x", null, {
       "if-match": `"${base}"`,
       "idempotency-key": "same",
@@ -310,39 +377,171 @@ describe("reading and writing a branch", () => {
       "idempotency-key": "same",
     });
     expect((await errorOf(other)).error).toBe("idempotency_conflict");
-    // Written: the condition is the branch's own version.
+    // Written: "b<n>" is the branch's own version.
     expect(
       (
         await branchPut(branch.id, key, "z", null, {
-          "if-match": `"${version}"`,
+          "if-match": `"b${version}"`,
         })
       ).status,
     ).toBe(200);
+    expect(
+      (
+        await branchPut(branch.id, key, "stale", null, {
+          "if-match": `"b${version}"`,
+        })
+      ).status,
+    ).toBe(412);
     expect(
       (await branchPut(branch.id, key, "w", null, { "if-none-match": "*" }))
         .status,
     ).toBe(412);
   });
 
-  it("refuses what a branch does not cover", async () => {
-    const prefix = `{${unique("no")}}:`;
+  it("keeps the base version a key was first branched over until a rebase", async () => {
+    const prefix = `{${unique("keep")}}:`;
+    const key = `${prefix}k`;
+    const first = await basePut(key, "v1");
     const branch = await makeBranch(prefix);
-    const headers = { [BRANCH]: branch.id };
+    await branchPutOk(branch.id, key, "mine");
+    const theirs = await basePut(key, "theirs");
+    // Rewriting the key on the branch does not hide the base write.
+    await branchPutOk(branch.id, key, "mine, rewritten");
+    const diff = await call(
+      `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
+    );
+    expect(
+      (
+        await diff.json<{
+          diff: { version: number; baseChanged?: boolean; now?: number }[];
+        }>()
+      ).diff[0],
+    ).toMatchObject({ version: first, baseChanged: true, now: theirs });
+    const refused = await propose(branch);
+    expect((await errorOf(refused)).error).toBe("transaction_conflict");
+    expect(await baseValue(key)).toBe("theirs");
+    // A rebase names the base version it was made over: a stale one fails.
+    const stale = await branchPut(branch.id, key, "x", null, {
+      "if-match": `"${first}"`,
+    });
+    expect((await errorOf(stale)).error).toBe("precondition_failed");
+    const rebased = await branchPut(branch.id, key, "mine, rebased", null, {
+      "if-match": `"${theirs}"`,
+    });
+    expect(rebased.status, await rebased.clone().text()).toBe(200);
+    const proposal = await propose(branch);
+    expect(proposal.status, await proposal.clone().text()).toBe(201);
+    const { id } = await proposal.json<{ id: string }>();
+    expect((await approve(id)).status).toBe("applied");
+    expect(await baseValue(key)).toBe("mine, rebased");
+  });
+
+  it("tags a branch's versions apart from the base's", async () => {
+    const prefix = `{${unique("tag")}}:`;
+    const key = `${prefix}k`;
+    const base = await basePut(key, "base");
+    const branch = await makeBranch(prefix);
+    // Not yet written: the base's value, with the base's ETag.
+    const through = await branchGet(branch.id, key);
+    expect(through.headers.get("etag")).toBe(`"${base}"`);
+    expect(through.headers.get("cache-control")).toBe("private, no-store");
+    await through.body?.cancel();
+    const { version } = await branchPutOk(branch.id, key, "mine");
+    const read = await branchGet(branch.id, key);
+    expect(read.headers.get("etag")).toBe(`"b${version}"`);
+    expect(read.headers.get("cache-control")).toBe("private, no-store");
+    await read.body?.cancel();
+    // A base ETag of the same number is not the branch's version.
+    const asBase = await as(
+      null,
+      "GET",
+      onBranch(branch.id, kvPath(key)),
+      undefined,
+      {
+        "if-none-match": `"${version}"`,
+      },
+    );
+    expect(asBase.status).toBe(200);
+    expect(await asBase.text()).toBe("mine");
+    const same = await as(
+      null,
+      "GET",
+      onBranch(branch.id, kvPath(key)),
+      undefined,
+      {
+        "if-none-match": `"b${version}"`,
+      },
+    );
+    expect(same.status).toBe(304);
+    // Nor does a branch's ETag pass for a base version on the base.
+    const onBase = await call(kvPath(key), {
+      method: "PUT",
+      body: "x",
+      headers: { "if-match": `"b${version}"` },
+    });
+    expect((await errorOf(onBase)).error).toBe("invalid_request");
+    // The base's own read is unchanged, and its ETag is the base's.
+    const plain = await call(kvPath(key));
+    expect(plain.headers.get("etag")).toBe(`"${base}"`);
+    expect(await plain.text()).toBe("base");
+  });
+
+  it("refuses the branch header on every route, writing nothing", async () => {
+    const prefix = `{${unique("hdr")}}:`;
+    const key = `${prefix}k`;
+    await basePut(key, "base");
+    const branch = await makeBranch(prefix);
+    const headers = { "x-stratadb-branch": branch.id };
     for (const [method, path, body] of [
+      ["PUT", kvPath(key), "through the header"],
+      ["DELETE", kvPath(key), undefined],
+      ["GET", kvPath(key), undefined],
+      ["GET", `/kv?prefix=${encodeURIComponent(prefix)}`, undefined],
+      ["POST", "/batch/get", { keys: [key] }],
       ["POST", "/transactions/commit", { writes: [] }],
       ["POST", "/kv-undo", {}],
       ["GET", `/kv-changes?prefix=${encodeURIComponent(prefix)}`, undefined],
       ["PUT", "/ledger/accounts/x", {}],
       ["POST", "/changesets", { writes: [] }],
       ["POST", "/search", { query: "x" }],
+      ["PUT", onBranch(branch.id, kvPath(key)), "both"],
     ] as const) {
       const response = await as(null, method, path, body, headers);
-      expect(response.status, path).toBe(400);
+      expect(response.status, `${method} ${path}`).toBe(400);
+      expect((await response.json<ErrorBody>()).error).toBe("invalid_request");
+    }
+    // Neither the base nor the branch was written.
+    expect(await baseValue(key)).toBe("base");
+    expect(
+      (await branchGet(branch.id, key)).headers.get("x-stratadb-branched"),
+    ).toBe("false");
+  });
+
+  it("serves only the key-value routes under a branch", async () => {
+    const prefix = `{${unique("no")}}:`;
+    const branch = await makeBranch(prefix);
+    for (const [method, path] of [
+      ["POST", onBranch(branch.id, "/transactions/commit")],
+      ["POST", onBranch(branch.id, "/kv")],
+      ["GET", onBranch(branch.id, "/batch/get")],
+      ["GET", onBranch(branch.id, "/kv-changes")],
+      ["GET", onBranch(branch.id, "/ledger/accounts/x")],
+    ] as const) {
+      const response = await as(
+        null,
+        method,
+        path,
+        method === "POST" ? {} : undefined,
+      );
+      expect([404, 405], `${method} ${path}`).toContain(response.status);
       await response.body?.cancel();
     }
-    // A key outside the branch's prefix.
+    // A key outside the branch's prefix: refused by the branch's shard,
+    // or not found on another, which holds no such branch.
     const outside = await branchPut(branch.id, `{${unique("other")}}:k`, "v");
-    expect((await errorOf(outside)).error).toBe("invalid_request");
+    expect(["invalid_request", "branch_not_found"]).toContain(
+      (await errorOf(outside)).error,
+    );
     // No dry run, no snapshot, no binary or large value.
     const dry = await branchPut(branch.id, `${prefix}k`, "v", null, {
       "x-stratadb-dry-run": "true",
@@ -351,9 +550,7 @@ describe("reading and writing a branch", () => {
     const snap = await as(
       null,
       "GET",
-      `${kvPath(`${prefix}k`)}?snapshot=1`,
-      undefined,
-      headers,
+      onBranch(branch.id, `${kvPath(`${prefix}k`)}?snapshot=1`),
     );
     expect(snap.status).toBe(400);
     await snap.body?.cancel();
@@ -383,13 +580,9 @@ describe("proposing a branch", () => {
     const branch = await makeBranch(prefix);
     await branchPutOk(branch.id, `${prefix}keep`, "new");
     await branchPutOk(branch.id, `${prefix}fresh`, "hello");
-    await as(null, "DELETE", kvPath(`${prefix}gone`), undefined, {
-      [BRANCH]: branch.id,
-    });
+    await as(null, "DELETE", onBranch(branch.id, kvPath(`${prefix}gone`)));
     // A delete of a key the base never had changes nothing: left out.
-    await as(null, "DELETE", kvPath(`${prefix}never`), undefined, {
-      [BRANCH]: branch.id,
-    });
+    await as(null, "DELETE", onBranch(branch.id, kvPath(`${prefix}never`)));
 
     const diff = await call(
       `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
@@ -467,8 +660,16 @@ describe("proposing a branch", () => {
       (await diff.json<{ diff: { baseChanged?: boolean; now?: number }[] }>())
         .diff[0],
     ).toMatchObject({ baseChanged: true, now });
-    // Open again: writing the key once more is made over the base now.
-    await branchPutOk(branch.id, key, "mine, over theirs");
+    // Open again. Writing the key once more keeps the base version the
+    // branch first saw; an If-Match of the base's version now rebases it.
+    await branchPutOk(branch.id, key, "mine, again");
+    expect((await errorOf(await propose(branch))).error).toBe(
+      "transaction_conflict",
+    );
+    const rebased = await branchPut(branch.id, key, "mine, over theirs", null, {
+      "if-match": `"${now}"`,
+    });
+    expect(rebased.status, await rebased.clone().text()).toBe(200);
     const proposal = await propose(branch);
     expect(proposal.status).toBe(201);
     const { id } = await proposal.json<{ id: string }>();
@@ -495,6 +696,128 @@ describe("proposing a branch", () => {
       "invalid_request",
     );
     expect((await branchPut(branch.id, `${prefix}k`, "v")).status).toBe(201);
+  });
+});
+
+describe("a branch being proposed", () => {
+  it("stays closed after a refusal from the coordinator, and the same request finishes it", async () => {
+    const prefix = `{${unique("held")}}:`;
+    const key = `${prefix}k`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, key, "mine");
+    const refusing = workerAround(async (): Promise<Result<never>> => ({
+      ok: false,
+      error: { code: "unavailable", reason: "injected" },
+    }));
+    // The coordinator was asked: whatever it answered, the branch stays
+    // closed (it may have staged), and takes no writes...
+    const refused = await proposeThrough(refusing, branch, "held-1");
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    await refused.body?.cancel();
+    const conflicting = workerAround(async (): Promise<Result<never>> => ({
+      ok: false,
+      error: { code: "idempotency_conflict", reason: "injected" },
+    }));
+    const again = await proposeThrough(conflicting, branch, "held-1");
+    expect((await errorOf(again)).error).toBe("idempotency_conflict");
+    expect(
+      (await errorOf(await branchPut(branch.id, `${prefix}more`, "x"))).error,
+    ).toBe("branch_closed");
+    // ...is not discarded meanwhile...
+    const discard = await call(
+      `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
+      { method: "DELETE" },
+    );
+    expect((await errorOf(discard)).error).toBe("branch_closed");
+    // ...and outlives its expiry by the grace period only.
+    const shard = shardStub(initialOwner(prefix));
+    const kept = await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      const early = sweepBranches(sql, branch.expiresAt + 1, 1_000);
+      const row = sql
+        .exec<{ state: string }>(
+          "SELECT state FROM kv_branches WHERE id = ?",
+          branch.id,
+        )
+        .toArray()[0];
+      return { early, state: row?.state ?? null };
+    });
+    expect(kept.state).toBe("proposing");
+    // The same request again finishes the proposal.
+    const finished = await propose(branch, "held-1");
+    expect(finished.status, await finished.clone().text()).toBe(201);
+    const { id } = await finished.json<{ id: string }>();
+    expect((await approve(id)).status).toBe("applied");
+    expect(await baseValue(key)).toBe("mine");
+    const late = await runInDurableObject(shard, (_instance, state) =>
+      sweepBranches(
+        state.storage.sql,
+        branch.expiresAt + PROPOSING_GRACE_MS + 1,
+        1_000,
+      ),
+    );
+    expect(late).toBeGreaterThanOrEqual(1);
+  });
+
+  it("writes the grace period into its SQL as the constant says", () => {
+    expect(EXPIRES_AT_SQL).toContain(`expires_at + ${PROPOSING_GRACE_MS} `);
+  });
+
+  it("is swept once its grace is over", async () => {
+    const prefix = `{${unique("grace")}}:`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, `${prefix}k`, "mine");
+    const refusing = workerAround(async (): Promise<Result<never>> => ({
+      ok: false,
+      error: { code: "unavailable", reason: "injected" },
+    }));
+    await (await proposeThrough(refusing, branch, "grace-1")).body?.cancel();
+    const left = await runInDurableObject(
+      shardStub(initialOwner(prefix)),
+      (_instance, state) => {
+        const sql = state.storage.sql;
+        sweepBranches(sql, branch.expiresAt + PROPOSING_GRACE_MS + 1, 1_000);
+        return sql
+          .exec("SELECT 1 FROM kv_branches WHERE id = ?", branch.id)
+          .toArray().length;
+      },
+    );
+    expect(left).toBe(0);
+  });
+
+  it("answers the change set it staged when the branch is gone before it is marked", async () => {
+    const prefix = `{${unique("gone")}}:`;
+    const key = `${prefix}k`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, key, "mine");
+    const dropping = workerAround(async (propose) => {
+      const staged = await propose();
+      // As a promotion would: the branch's rows are gone.
+      await runInDurableObject(
+        shardStub(initialOwner(prefix)),
+        (_instance, state) => {
+          state.storage.sql.exec(
+            "DELETE FROM kv_branch_keys WHERE branch = ?",
+            branch.id,
+          );
+          state.storage.sql.exec(
+            "DELETE FROM kv_branches WHERE id = ?",
+            branch.id,
+          );
+        },
+      );
+      return staged;
+    });
+    const response = await proposeThrough(dropping, branch, "gone-1");
+    expect(response.status, await response.clone().text()).toBe(201);
+    const answer = await response.json<{
+      id: string;
+      status: string;
+      branch: Branch | null;
+    }>();
+    expect(answer).toMatchObject({ status: "pending", branch: null });
+    expect((await approve(answer.id)).status).toBe("applied");
+    expect(await baseValue(key)).toBe("mine");
   });
 });
 
@@ -629,6 +952,24 @@ describe("limits and cleanup", () => {
     await makeBranch(prefix, client.token);
   });
 
+  it("counts proposed branches apart from those still open", async () => {
+    const tag = unique("capp");
+    const prefix = `{${tag}}:`;
+    const client = await createClient({ keys: [prefix] });
+    for (let index = 0; index < MAX_BRANCHES_PER_CLIENT; index++) {
+      const branch = await makeBranch(prefix, client.token);
+      expect(
+        (await branchPut(branch.id, `${prefix}${index}`, "v", client.token))
+          .status,
+      ).toBe(201);
+      const proposal = await propose(branch, unique("p"), client.token);
+      expect(proposal.status, await proposal.clone().text()).toBe(201);
+      await proposal.body?.cancel();
+    }
+    // Every one proposed: room for as many open ones again.
+    await makeBranch(prefix, client.token);
+  });
+
   it("expires: unreadable at once, its rows deleted by the alarm's sweep", async () => {
     const prefix = `{${unique("exp")}}:`;
     const key = `${prefix}k`;
@@ -652,6 +993,31 @@ describe("limits and cleanup", () => {
     );
   });
 
+  it("costs a shard without a branch due one statement of its alarm", async () => {
+    const shard = await freshShard();
+    const statements = await runInDurableObject(
+      shard,
+      async (instance, state) => {
+        const sql = state.storage.sql;
+        const exec = sql.exec.bind(sql);
+        const seen: string[] = [];
+        sql.exec = ((query: string, ...bindings: unknown[]) => {
+          if (query.includes("kv_branch")) {
+            seen.push(query);
+          }
+          return exec(query, ...bindings);
+        }) as typeof sql.exec;
+        try {
+          await instance.alarm();
+        } finally {
+          sql.exec = exec;
+        }
+        return seen.length;
+      },
+    );
+    expect(statements).toBe(1);
+  });
+
   it("schedules the alarm for the first expiry", async () => {
     const prefix = `{${unique("alarm")}}:`;
     const branch = await makeBranch(prefix, null, 60);
@@ -665,7 +1031,7 @@ describe("limits and cleanup", () => {
 });
 
 describe("branches and slots", () => {
-  it("does not follow its slot: a move drops it on both sides", async () => {
+  it("follows its slot: a move carries it whole, and it still proposes", async () => {
     const prefix = `{${unique("mv")}}:`;
     const key = `${prefix}k`;
     const source = await freshShard();
@@ -681,6 +1047,8 @@ describe("branches and slots", () => {
         })
       ).ok,
     ).toBe(true);
+    const base = await source.putValue(key, "base", { kind: "any" }, "b-1");
+    expect(base.ok).toBe(true);
     const written = await source.branchWrite(
       id,
       "default",
@@ -688,18 +1056,55 @@ describe("branches and slots", () => {
       "write-1",
     );
     expect(written.ok).toBe(true);
-    await moveSlot(source, target, slotOf(key), 2);
+    const pages = await moveSlot(source, target, slotOf(key), 2);
+    expect(pages.some((page) => (page.branches?.length ?? 0) > 0)).toBe(true);
     const left = await runInDurableObject(source, (_instance, state) =>
       state.storage.sql
         .exec("SELECT 1 FROM kv_branch_keys WHERE branch = ?", id)
         .toArray(),
     );
     expect(left).toEqual([]);
+    // On the target: its write, its idempotency record, its base version.
     const there = await target.branchRead(id, "default", [key]);
-    expect(there.ok ? null : there.error.code).toBe("branch_not_found");
+    expect(there.ok && there.value.items[0]).toMatchObject({
+      value: "v",
+      branched: true,
+    });
+    const replay = await target.branchWrite(
+      id,
+      "default",
+      { key, value: "v", ttlMs: null, condition: { kind: "any" } },
+      "write-1",
+    );
+    expect(replay.ok && replay.value.replayed).toBe(true);
+    const frozen = await target.freezeBranch(id, "default", prefix, "move-p");
+    expect(frozen.ok).toBe(true);
+    const contents = frozen.ok ? frozen.value : null;
+    expect(contents?.entries[0]?.baseVersion).toBe(contents?.base[0]?.version);
     // The source, which no longer owns the slot, sends the caller on.
     const here = await source.branchRead(id, "default", [key]);
     expect(here.ok ? null : here.error.code).toBe("stale_map");
+  });
+
+  it("answers the live branches a purge of its slot dropped", async () => {
+    const prefix = `{${unique("pg")}}:`;
+    const shard = await freshShard();
+    for (const id of [`br_${"c".repeat(24)}`, `br_${"d".repeat(24)}`]) {
+      expect(
+        (
+          await shard.createBranch({
+            id,
+            client: "default",
+            prefix,
+            ttlMs: 60_000,
+          })
+        ).ok,
+      ).toBe(true);
+    }
+    const dropped = await runInDurableObject(shard, (_instance, state) =>
+      purgeSlot(state.storage.sql, slotOf(prefix)),
+    );
+    expect(dropped).toBe(2);
   });
 
   it("is not backed up: a shard rebuilt from R2 has the base, not the branch", async () => {
@@ -742,7 +1147,7 @@ describe("branches and slots", () => {
     expect(read.ok ? null : read.error.code).toBe("branch_not_found");
   });
 
-  it("is dropped with a placement's carve of its range, and only then", async () => {
+  it("leaves the source with a placement's carve of its range, and only then", async () => {
     const tag = unique("carve");
     const placed = `acme/{${tag}}:`;
     const kept = `{${tag}}:`;

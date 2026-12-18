@@ -1896,6 +1896,75 @@ describe("client: branches", () => {
     expect(await db.branches.discard(branch)).toBe(false);
   });
 
+  it("reads a gone branch, or a server without branches, as an error, never as absent", async () => {
+    const db = client();
+    const prefix = `{${unique("cgone")}}:`;
+    await db.kv.put(`${prefix}k`, "base");
+    const branch = await db.branches.create(prefix, { ttlSeconds: 600 });
+    expect(await db.branches.discard(branch)).toBe(true);
+    const gone = asStrataError(
+      await db.kv
+        .get(`${prefix}k`, { branch: branch.id })
+        .catch((error: unknown) => error),
+    );
+    expect(gone.code).toBe("branch_not_found");
+    // A server from before branches: its 404 is for the route.
+    const old = client({
+      fetch: async () =>
+        new Response(
+          JSON.stringify({ error: "not_found", reason: "no such route" }),
+          { status: 404, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const unserved = asStrataError(
+      await old.kv
+        .get(`${prefix}k`, { branch: branch.id })
+        .catch((error: unknown) => error),
+    );
+    expect(unserved.code).toBe("not_found");
+    const noRoute = asStrataError(
+      await old.branches.get(branch).catch((error: unknown) => error),
+    );
+    expect(noRoute.code).toBe("not_found");
+    // The key's own absence is still null, on the base and a branch.
+    const live = await db.branches.create(prefix, { ttlSeconds: 600 });
+    expect(await db.kv.get(`${prefix}none`, { branch: live.id })).toBeNull();
+    expect(await db.kv.get(`${prefix}none`)).toBeNull();
+  });
+
+  it("conditions a branch write on the branch's version, or rebases it on the live one", async () => {
+    const db = client();
+    const prefix = `{${unique("crebase")}}:`;
+    const key = `${prefix}k`;
+    await db.kv.put(key, "v1");
+    const branch = await db.branches.create(prefix, { ttlSeconds: 600 });
+    const mine = await db.kv.put(key, "mine", { branch: branch.id });
+    const read = await db.kv.get(key, { branch: branch.id });
+    expect(read).toMatchObject({ version: mine.version, branched: true });
+    await db.kv.put(key, "mine2", {
+      branch: branch.id,
+      ifVersion: mine.version,
+    });
+    const theirs = await db.kv.put(key, "theirs");
+    const conflict = asStrataError(
+      await db.branches
+        .propose(branch, { idempotencyKey: "rb-1" })
+        .catch((error: unknown) => error),
+    );
+    expect(conflict.code).toBe("transaction_conflict");
+    await db.kv.put(key, "rebased", {
+      branch: branch.id,
+      ifBaseVersion: theirs.version,
+    });
+    const proposed = await db.branches.propose(branch, {
+      idempotencyKey: "rb-2",
+    });
+    expect(proposed.status).toBe("pending");
+    await expect(db.kv.put(key, "x", { ifBaseVersion: 1 })).rejects.toThrow(
+      TypeError,
+    );
+  });
+
   it("refuses an id branches.create cannot have answered, sending nothing", async () => {
     const sent = vi.fn(worker);
     const db = client({ fetch: sent });

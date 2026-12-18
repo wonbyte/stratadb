@@ -85,8 +85,8 @@ A request's path:
   `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `search.ts`
   (`POST /search`; a search no index covers is refused from
   `src/worker/search-coverage.ts`), `branches.ts` (`/branches`, and
-  key-value requests with the `X-Stratadb-Branch` header, which
-  `routeData` reads first) (data); `mcp.ts`
+  key-value requests on a branch under `/branches/<id>/`; `routeData`
+  refuses the `X-Stratadb-Branch` header of an earlier design) (data); `mcp.ts`
   (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
   `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,

@@ -423,18 +423,20 @@ last check.
   to a coordinator still on the old one, which has no `propose`: the
   request fails (503, nothing moved) rather than running unapproved; the
   client retries with the same key.
-- **Stop branch use before rolling back past branches** (the release
-  that added `/branches`). Older code does not know the
-  `X-Stratadb-Branch` header: it serves a request naming a branch as one
-  on the live keys, so an agent's branch write would be a real write.
-  Before rolling back, have the agents that use branches stop (or
-  suspend them, see "An agent misbehaves"), or keep their prefixes in
-  `requireChangesets`, which older releases with change sets still
-  enforce. Their branches' rows stay in the shards, unread, until a
-  newer release's alarm sweeps them once they expire. During the deploy
-  that adds branches, a Worker on the new code may reach a shard still
-  on the old one, which has no branch methods: the request fails (a
-  5xx, nothing written) and the agent retries.
+- **Rolling back past branches** (the release that added `/branches`)
+  fails closed: a branch is read and written only under
+  `/branches/<id>/...`, which older code answers 404 (the client
+  library throws it as an error, never as an absent key), and older
+  code ignores nothing an agent could mean as a branch write. Agents
+  using branches see 404s until the roll forward; nothing they send
+  reaches the live keys. Their branches' rows stay in the shards,
+  unread, until a newer release's alarm sweeps them once they expire. A
+  slot moved while on the older code leaves its branches behind on the
+  source (an older target ignores them), where the newer release's
+  alarm sweeps them. During the deploy that adds branches, a Worker on
+  the new code may reach a shard still on the old one, which has no
+  branch methods: the request fails (a 5xx, nothing written) and the
+  agent retries.
 - **Never rebalance during a deploy or a rollback**, and wait for one in
   progress (`GET /admin/shard-map` shows its moves) to finish first. A
   slot copied from a shard on older code to one on newer code is
@@ -993,7 +995,8 @@ An agent may try changes on a branch first: a private copy-on-write
 copy of a key prefix in its scope (docs/api.md, "Branches"). Branch
 writes never touch the live keys; a branch reaches you only when the
 agent proposes it, as an ordinary change set (above) of at most 16
-keys, each conditioned on the live version the branch wrote over.
+keys, each conditioned on the live version the branch first wrote over
+(or that the agent rebased it on).
 There is no operator route for branches themselves, and none is
 needed:
 
@@ -1001,23 +1004,31 @@ needed:
   client as any other. Approving applies it as one commit, or ends it
   `conflicted` if a key moved, exactly as above.
 - **Bounds.** A branch holds at most 16 keys of text up to 64 KiB; a
-  client at most 8 branches per shard, a shard 256 (agents get 409
-  `branch_full`). A branch lives 60 seconds to 7 days (a day by
-  default); each shard's alarm deletes expired ones, 64 per run, so
-  none are orphaned. At the most, a shard holds 256 × 16 values of
-  64 KiB: about 256 MiB, of the shard's 10 GB.
-- **They are not backed up, and do not move.** A rebalance, a
-  placement's migration, a promotion or a restore drops the branches
-  of the slots involved, and the agent gets 404 `branch_not_found` and
-  starts again. Nothing of a branch is in the change log, R2, the
-  export, the search index or the push.
+  client at most 8 branches open (or being proposed) per shard, and 64
+  with proposed ones, which hold no values (agents get 409
+  `branch_full`). There is no limit per shard beyond its clients': at
+  the most a client holds 8 × 16 values of 64 KiB, 8 MiB, on one shard,
+  so the clients you create bound the total. A branch lives 60 seconds
+  to 7 days (a day by default); one being proposed, an hour longer.
+  Each shard's alarm deletes expired ones, 64 per run, so none are
+  orphaned; on a shard without one due, it costs the alarm one
+  statement.
+- **They move with their slot, and are not backed up.** A rebalance or
+  a placement's migration carries a slot's branches in its frozen pass
+  (whole, after the slot's rows); a promotion or a restore drops them,
+  and the agent gets 404 `branch_not_found` and starts again. A
+  promotion that drops live branches logs `live branches dropped by a
+promotion` (`warn`, with the shard, the slot and `branchesDropped`).
+  A change set a proposal staged stands even if its branch was dropped
+  meanwhile. Nothing of a branch is in the change log, R2, the export,
+  the search index or the push.
 - **Suspension, budgets, maintenance and the kill switch** apply to
   branch writes as to any write; a suspended client's branches just
   wait (or expire).
 - **Logs and metrics.** Requests on a branch carry the route names
-  `/branches`, `/branches/id`, `/branches/changeset` (and `/kv` for
-  reads and writes on one); a failed sweep logs `expired-branch sweep
-failed`. No key, prefix or value is logged.
+  `/branches`, `/branches/id`, `/branches/changeset`, `/branches/kv`,
+  `/branches/kv/list` and `/branches/batch/get`; a failed sweep logs
+  `expired-branch sweep failed`. No key, prefix or value is logged.
 
 ### Key schemas
 

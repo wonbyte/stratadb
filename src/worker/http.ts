@@ -323,15 +323,15 @@ export const ERROR_GUIDANCE = {
   },
   branch_not_found: {
     retryable: false,
-    hint: "The branch is gone (discarded, expired, moved with its slot) or not yours: make a new one with POST /branches and write again.",
+    hint: "The branch is gone (discarded, expired, dropped by a promotion or a restore) or not yours: make a new one with POST /branches.",
   },
   branch_closed: {
     retryable: false,
-    hint: "Nothing was written: the branch was proposed and takes no writes. Follow its change set, or make a new branch.",
+    hint: "Nothing was written: the branch is proposed, or being proposed. Follow its change set, or send the same proposal again.",
   },
   branch_full: {
     retryable: false,
-    hint: "Nothing was done: a branch holds at most 16 keys, a client 8 branches per shard. Propose or discard one first.",
+    hint: "Nothing was done: a branch holds 16 keys; a client 8 open branches per shard, 64 with proposed ones. Propose or discard one.",
   },
   search_unavailable: {
     retryable: false,

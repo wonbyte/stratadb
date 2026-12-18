@@ -1841,7 +1841,7 @@ export class Sim {
         status >= 429 ||
         GUARD_CODES.has(codeOf(answer))
       ) {
-        return false; // Lost, dropped with its slot, full, or refused.
+        return false; // Lost, dropped by a promotion, full, or refused.
       }
       if (status >= 400) {
         this.model.violation(
@@ -1851,7 +1851,9 @@ export class Sim {
       }
       return true;
     };
-    const branch = { "x-stratadb-branch": id };
+    // Under the branch's own paths, which a release without branches
+    // answers 404 to.
+    const on = `/branches/${encodeURIComponent(id)}`;
     const keys = groupKeys(group);
     const written = [...new Set([this.pick(keys), this.pick(keys)])].map(
       (key) => ({ key, value: this.value(actor) }),
@@ -1861,8 +1863,8 @@ export class Sim {
       yield;
       const answer = await this.send(actor, {
         method: "PUT",
-        path: `/kv/${encodeURIComponent(key)}`,
-        headers: { ...branch, "idempotency-key": this.next("br-") },
+        path: `${on}/kv/${encodeURIComponent(key)}`,
+        headers: { "idempotency-key": this.next("br-") },
         write: true,
         raw: value,
       });
@@ -1875,8 +1877,7 @@ export class Sim {
     const { key, value } = this.pick(written);
     const read = await this.send(actor, {
       method: "GET",
-      path: `/kv/${encodeURIComponent(key)}`,
-      headers: branch,
+      path: `${on}/kv/${encodeURIComponent(key)}`,
       write: false,
     });
     if (!at(read, `read of ${key}`)) {

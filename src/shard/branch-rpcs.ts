@@ -38,6 +38,14 @@ const BRANCH_SWEEP_DELAY_MS = 5_000;
  * shard.ts).
  */
 export abstract class ShardBranches extends ShardData {
+  /**
+   * One synchronous transaction of the branch tables. Not `write`: they
+   * have no change log to ship and wake no reader waiting for a commit.
+   */
+  private branchTxn<T>(apply: () => T): T {
+    return this.ctx.storage.transactionSync(apply);
+  }
+
   /** How a branch reads the base: as of now, waiting for commits. */
   private branchReading(): { now: number; waitForCommits: true } {
     return { now: Date.now(), waitForCommits: true };
@@ -51,7 +59,7 @@ export abstract class ShardBranches extends ShardData {
     readonly ttlMs: number;
   }): Promise<Result<BranchView>> {
     const made = capture(() =>
-      this.write(() => createBranch(this.sql, branch, Date.now())),
+      this.branchTxn(() => createBranch(this.sql, branch, Date.now())),
     );
     if (made.ok) {
       await this.armBranchExpiry();
@@ -113,7 +121,7 @@ export abstract class ShardBranches extends ShardData {
       ]),
     );
     return capture(() =>
-      this.write(() =>
+      this.branchTxn(() =>
         writeBranch(
           this.sql,
           id,
@@ -146,7 +154,7 @@ export abstract class ShardBranches extends ShardData {
     proposalKey: string,
   ): Result<BranchContents> {
     return capture(() =>
-      this.write(() =>
+      this.branchTxn(() =>
         freezeBranch(
           this.sql,
           id,
@@ -167,7 +175,9 @@ export abstract class ShardBranches extends ShardData {
     proposalKey: string,
   ): Result<boolean> {
     return capture(() =>
-      this.write(() => reopenBranch(this.sql, id, client, prefix, proposalKey)),
+      this.branchTxn(() =>
+        reopenBranch(this.sql, id, client, prefix, proposalKey),
+      ),
     );
   }
 
@@ -180,7 +190,7 @@ export abstract class ShardBranches extends ShardData {
     changeset: string,
   ): Result<BranchView> {
     return capture(() =>
-      this.write(() =>
+      this.branchTxn(() =>
         markProposed(
           this.sql,
           id,
@@ -197,7 +207,9 @@ export abstract class ShardBranches extends ShardData {
   /** Throws a branch away. */
   discardBranch(id: string, client: string, prefix: string): Result<boolean> {
     return capture(() =>
-      this.write(() => discardBranch(this.sql, id, client, prefix, Date.now())),
+      this.branchTxn(() =>
+        discardBranch(this.sql, id, client, prefix, Date.now()),
+      ),
     );
   }
 

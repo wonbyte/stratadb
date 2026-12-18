@@ -284,6 +284,17 @@ export interface BranchOption {
   readonly branch?: string;
 }
 
+/** The conditions of a write on a branch (`branch`). */
+export interface BranchWriteOptions extends BranchOption {
+  /**
+   * With `branch`: write only if the live key is at this version now (a
+   * `get` without `branch`), and rebase the branch's write on it, so that
+   * `branches.propose` requires this version instead of the one the
+   * branch first saw (else 412).
+   */
+  readonly ifBaseVersion?: number;
+}
+
 export interface GetOptions extends CallOptions, BranchOption {
   /** Read as of this slot snapshot (kept for five minutes). */
   readonly snapshot?: number;
@@ -293,8 +304,12 @@ export interface GetOptions extends CallOptions, BranchOption {
   readonly minSnapshot?: number;
 }
 
-export interface PutOptions extends CallOptions, BranchOption {
-  /** Write only if the key is still at this version (else 412). */
+export interface PutOptions extends CallOptions, BranchWriteOptions {
+  /**
+   * Write only if the key is still at this version (else 412). With
+   * `branch`, the branch's own version of the key (a `get` that answered
+   * `branched: true`).
+   */
   readonly ifVersion?: number;
   /** Create only: fail with 412 if the key exists. */
   readonly ifAbsent?: boolean;
@@ -330,7 +345,7 @@ export interface PutResult {
   readonly schemaWarnings: readonly SchemaWarning[];
 }
 
-export interface DeleteOptions extends CallOptions, BranchOption {
+export interface DeleteOptions extends CallOptions, BranchWriteOptions {
   readonly ifVersion?: number;
   readonly idempotencyKey?: string;
   /** Delete only while this lease is held with this token (`leases`). */
@@ -1539,13 +1554,10 @@ export class KvApi {
     }
     const response = await this.client.send({
       method: "PUT",
-      path: keyPath(key),
+      path: keyPath(key, options.branch),
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
-        "if-match":
-          options.ifVersion === undefined
-            ? undefined
-            : `"${options.ifVersion}"`,
+        "if-match": ifMatchOf(options),
         "if-none-match": options.ifAbsent === true ? "*" : undefined,
         "x-stratadb-ttl":
           options.ttlSeconds === undefined
@@ -1553,7 +1565,6 @@ export class KvApi {
             : String(options.ttlSeconds),
         "x-stratadb-fence": fenceHeader(options.fence),
         ...dryRunHeader(options.dryRun),
-        ...branchHeader(options.branch),
       },
       // A Uint8Array is a valid body; recent DOM typings narrow it to
       // ArrayBuffer-backed arrays, which this API need not demand.
@@ -1603,16 +1614,12 @@ export class KvApi {
   ): Promise<void | DeleteDryRun> {
     const response = await this.client.send({
       method: "DELETE",
-      path: keyPath(key),
+      path: keyPath(key, options.branch),
       headers: {
         "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
-        "if-match":
-          options.ifVersion === undefined
-            ? undefined
-            : `"${options.ifVersion}"`,
+        "if-match": ifMatchOf(options),
         "x-stratadb-fence": fenceHeader(options.fence),
         ...dryRunHeader(options.dryRun),
-        ...branchHeader(options.branch),
       },
       signal: options.signal,
     });
@@ -1689,7 +1696,7 @@ export class KvApi {
     }
     const response = await this.client.send({
       method: "GET",
-      path: "/kv",
+      path: branchPath(options.branch, "/kv"),
       query: {
         prefix,
         after: options.after,
@@ -1697,7 +1704,6 @@ export class KvApi {
         snapshot: options.snapshot,
         values: options.values === false ? "false" : undefined,
       },
-      headers: branchHeader(options.branch),
       signal: options.signal,
     });
     return json<ListPage>(response);
@@ -1865,7 +1871,9 @@ export class KvApi {
     keys: readonly string[],
     options: CallOptions & BranchOption = {},
   ): Promise<BatchResult> {
-    const branch = branchHeader(options.branch);
+    if (options.branch !== undefined) {
+      branchId(options.branch);
+    }
     const chunks = batchChunks(keys);
     const stop = new AbortController();
     const caller = options.signal;
@@ -1893,9 +1901,8 @@ export class KvApi {
             // semguard: -typescript/no-await-in-loop -- a worker sends one chunk at a time; the workers run concurrently, and their count bounds the requests in flight
             await this.client.send({
               method: "POST",
-              path: "/batch/get",
+              path: branchPath(options.branch, "/batch/get"),
               json: { keys: chunks[index] },
-              headers: branch,
               signal,
             }),
           );
@@ -1943,7 +1950,7 @@ export class KvApi {
   async #read(key: string, options: GetOptions): Promise<Answer | null> {
     const response = await this.client.send({
       method: "GET",
-      path: keyPath(key),
+      path: keyPath(key, options.branch),
       query: { snapshot: options.snapshot },
       headers: {
         "cache-control":
@@ -1954,12 +1961,24 @@ export class KvApi {
           options.minSnapshot === undefined
             ? undefined
             : String(options.minSnapshot),
-        ...branchHeader(options.branch),
       },
       accept: [404],
       signal: options.signal,
     });
     if (response.status === 404) {
+      // Null only for the key's own absence, which a key read answers
+      // with its snapshot (and, on a branch, x-stratadb-branched). Any
+      // other 404 (a branch gone, a route a server does not have, as on a
+      // release from before branches) is an error, never an absent key.
+      const error = errorOf(response);
+      if (
+        error.code !== "not_found" ||
+        response.headers.get("x-stratadb-snapshot") === null ||
+        (options.branch !== undefined &&
+          response.headers.get("x-stratadb-branched") === null)
+      ) {
+        throw error;
+      }
       return null;
     }
     return response;
@@ -2069,7 +2088,8 @@ export class BranchesApi {
 
   /**
    * The branch and its diff against the live keys; null when it is gone
-   * (discarded, expired, dropped with its slot).
+   * (discarded, expired, dropped by a promotion or a restore). Any other
+   * 404 (a server without branches) is thrown.
    */
   async get(
     branch: Pick<Branch, "id" | "prefix">,
@@ -2083,7 +2103,16 @@ export class BranchesApi {
       accept: [404],
       signal: options.signal,
     });
-    return response.status === 404 ? null : json<BranchWithDiff>(response);
+    if (response.status === 404) {
+      // Only the branch's own absence is null; a server without branches
+      // answers not_found for the route, which is an error.
+      const error = errorOf(response);
+      if (error.code !== "branch_not_found") {
+        throw error;
+      }
+      return null;
+    }
+    return json<BranchWithDiff>(response);
   }
 
   /**
@@ -2097,7 +2126,7 @@ export class BranchesApi {
   async propose(
     branch: Pick<Branch, "id" | "prefix">,
     options: BranchProposeOptions = {},
-  ): Promise<Changeset & { readonly branch: Branch }> {
+  ): Promise<Changeset & { readonly branch: Branch | null }> {
     wellFormed(branch.prefix, "prefix");
     const response = await this.client.send({
       method: "POST",
@@ -2113,7 +2142,7 @@ export class BranchesApi {
       signal: options.signal,
     });
     return {
-      ...json<Changeset & { branch: Branch }>(response),
+      ...json<Changeset & { branch: Branch | null }>(response),
       replayed: response.headers.get("idempotent-replayed") === "true",
     };
   }
@@ -2669,14 +2698,41 @@ function dryRunHeader(dryRun: boolean | undefined): Record<string, string> {
 const BRANCH_ID = /^br_[0-9a-f]{24}$/;
 
 /**
- * The branch header of a call on a branch.
+ * A key-value path, through a branch when one is named: under
+ * /branches/<id>/, which a server without branches answers 404 to,
+ * never as a write of the live keys.
  * @throws TypeError for an id `branches.create` cannot have answered.
  */
-function branchHeader(branch: string | undefined): Record<string, string> {
-  if (branch === undefined) {
-    return {};
+function branchPath(branch: string | undefined, path: string): string {
+  return branch === undefined
+    ? path
+    : `/branches/${segment(branchId(branch), "id")}${path}`;
+}
+
+/**
+ * The If-Match of a write: a base version `"<n>"`; on a branch, the
+ * branch's own version `"b<n>"`, or with `ifBaseVersion` the live one.
+ */
+function ifMatchOf(options: {
+  readonly ifVersion?: number;
+  readonly ifBaseVersion?: number;
+  readonly branch?: string;
+}): string | undefined {
+  if (options.ifBaseVersion !== undefined) {
+    if (options.branch === undefined) {
+      throw new TypeError("ifBaseVersion is for a write on a branch");
+    }
+    if (options.ifVersion !== undefined) {
+      throw new TypeError("pass ifVersion or ifBaseVersion, not both");
+    }
+    return `"${options.ifBaseVersion}"`;
   }
-  return { "x-stratadb-branch": branchId(branch) };
+  if (options.ifVersion === undefined) {
+    return undefined;
+  }
+  return options.branch === undefined
+    ? `"${options.ifVersion}"`
+    : `"b${options.ifVersion}"`;
 }
 
 function branchId(id: string): string {
@@ -2792,10 +2848,10 @@ function batchChunks(keys: readonly string[]): string[][] {
   return chunks.map((chunk) => chunk.keys);
 }
 
-function keyPath(key: string): string {
+function keyPath(key: string, branch?: string): string {
   // Every character encoded, slashes too: an unencoded "/" would let URL
   // normalization fold "." and ".." segments into another key's path.
-  return `/kv/${segment(key, "key")}`;
+  return branchPath(branch, `/kv/${segment(key, "key")}`);
 }
 
 /**
@@ -2841,7 +2897,12 @@ function readMeta(response: Answer): Omit<KvValue, "value"> {
   const expiresAt = response.headers.get("x-stratadb-expires-at");
   const branched = response.headers.get("x-stratadb-branched");
   return {
-    version: Number((response.headers.get("etag") ?? "").replaceAll('"', "")),
+    // A branch's own version reads "b<n>".
+    version: Number(
+      (response.headers.get("etag") ?? "")
+        .replaceAll('"', "")
+        .replace(/^b/, ""),
+    ),
     snapshot: Number(response.headers.get("x-stratadb-snapshot")),
     expiresAt: expiresAt === null ? null : Number(expiresAt),
     cache: response.headers.get("x-stratadb-cache"),

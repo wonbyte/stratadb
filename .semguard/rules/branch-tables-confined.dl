@@ -13,7 +13,12 @@
 % DELETE FROM or REPLACE INTO naming a table whose name does not start
 % with `kv_branch`): the branch module cannot write the base, whatever its
 % callers do. A string or template literal anywhere in src/ is checked,
-% by its text. CONTRIBUTING.md, "Security rules".
+% by its text. A table name may be quoted ("...", `...`, [...]) or carry
+% the `main.` schema. The rule reads literal text only: a table name put
+% in by a template's substitution, or a statement split by a comment
+% before its table name, is not seen; this module builds no SQL that way,
+% and a reviewer should refuse code that does. CONTRIBUTING.md,
+% "Security rules".
 
 branch_module("src/kv/branches.ts").
 
@@ -27,17 +32,17 @@ sql_text(E, Text, File, Line) :-
 % starts (so an upsert's `DO UPDATE SET` names no table).
 writes_branch(E, File, Line) :-
   sql_text(E, Text, File, Line),
-  matchesRegex(Text, "(?is)\b(insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+kv_branch").
+  matchesRegex(Text, "(?is)\b(insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+(?:main\.)?[\x22\x60\[]?kv_branch").
 writes_branch(E, File, Line) :-
   sql_text(E, Text, File, Line),
-  matchesRegex(Text, "(?is)(^|;)\s*update\s+kv_branch").
+  matchesRegex(Text, "(?is)(^|;)\s*update\s+(or\s+\w+\s+)?(?:main\.)?[\x22\x60\[]?kv_branch").
 
 writes_other(E, File, Line) :-
   sql_text(E, Text, File, Line),
-  matchesRegex(Text, "(?is)\b(insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+(?:[a-jl-z_]|k[^v]|kv[^_]|kv_[^b]|kv_b[^r])").
+  matchesRegex(Text, "(?is)\b(insert\s+(or\s+\w+\s+)?into|replace\s+into|delete\s+from)\s+(?:main\.)?[\x22\x60\[]?(?:[a-jl-z_]|k[^v]|kv[^_]|kv_[^b]|kv_b[^r])").
 writes_other(E, File, Line) :-
   sql_text(E, Text, File, Line),
-  matchesRegex(Text, "(?is)(^|;)\s*update\s+(?:[a-jl-z_]|k[^v]|kv[^_]|kv_[^b]|kv_b[^r])").
+  matchesRegex(Text, "(?is)(^|;)\s*update\s+(or\s+\w+\s+)?(?:main\.)?[\x22\x60\[]?(?:[a-jl-z_]|k[^v]|kv[^_]|kv_[^b]|kv_b[^r])").
 
 found(File, Line, "branch table written outside src/kv/branches.ts") :-
   writes_branch(_, File, Line),

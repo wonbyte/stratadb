@@ -435,8 +435,15 @@ prefix's slot (the prefix has a whole hash tag, so the overlay and every
 key under it live together). `kv_branches` holds the branch (its prefix,
 slot, client, state, expiry, the change set it became) and
 `kv_branch_keys` up to 16 rows: the branch's value of a key (or a
-delete), the key's version on the branch (a counter of the branch's own),
-and the **base version** the write was made over. A read on a branch
+delete), the key's version on the branch (a counter of the branch's own,
+whose ETags read `"b<n>"`), and the **base version** the key was first
+branched over: writing it again keeps that version, and only a write
+with `If-Match` naming the base's version now (a rebase) moves it, so a
+proposal never replaces a base write the agent did not see. A request
+on a branch has paths of its own (`/branches/<id>/kv/<key>`,
+`/branches/<id>/kv`, `/branches/<id>/batch/get`), which a release from
+before branches answers 404, never as a request on the live keys. A
+read on a branch
 reads the base as it is now (the key-value store's latest version) and
 puts the overlay's rows over it; a listing asks the base for a page
 widened by the branch's deletes, merges the overlay's rows of the range
@@ -451,20 +458,32 @@ now; the Worker refuses the proposal if any base version moved since the
 branch wrote over it, then stages the rows as a change set
 (`proposeChangeset`, each write conditioned on its base version), and
 `markBranchProposed` drops the rows and keeps the change set's id. A
-refusal calls `reopenBranch`; the same request again finds the branch
-`proposed` and answers the change set from its coordinator. From there
+refusal made before the coordinator is called calls `reopenBranch`;
+after it, the branch stays `proposing` (it may have staged), refuses
+writes and discards, outlives its expiry by an hour, and the same
+request again finishes the proposal, or finds the branch `proposed` and
+answers the change set from its coordinator. A branch dropped meanwhile
+(by a promotion) leaves `markBranchProposed` nothing to mark: the
+change set it staged is answered all the same. From there
 the change set is reviewed and applied as any other, so the approval
 checks the versions once more.
 
 Branch tables have no change-log triggers: a branch is never in a
-backup, the change feed, the export, the search index or the push, and
-nothing in a slot copy carries it. A slot leaving a shard (a move's
-purge, a carve's `purgeRange`, a promotion) drops its branches with the
-slot's rows, and a restore starts without any. The shard's alarm deletes
-expired branches (`sweepBranches`, 64 a run); the alarm is armed for a
+backup, the change feed, the export, the search index or the push. A
+slot move or a placement's carve carries them: the frozen pass, after
+the slot's changed rows, sends the branches of the slot (or of the
+carved range) whole, a few per page (`exportBranches`, `importBranches`;
+the cursor's `@branches`), while the freeze refuses every request on
+them; the base versions they hold stay valid, as the target has the same
+versions. The source's purge then deletes them. A promotion drops a
+slot's branches with its rows (`purgeAfterPromotion` answers and logs how
+many live ones), and a restore starts without any. The shard's alarm
+deletes expired branches (`sweepBranches`, 64 a run, outside the write
+path's bookkeeping, since the tables have no change log), after one
+index step (`MIN(expires_at)`) finds one due; the alarm is armed for a
 branch's expiry when one is made, and at the end of each alarm while
-branches remain, so a shard with none does no work for them. A request
-without `X-Stratadb-Branch` takes no step more than before
+branches remain, so a shard with none does one statement for them. A
+request off a branch takes no step more than before
 (`test/routes/cost-budgets.test.ts`). THREAT-MODEL.md S17 has the
 invariants.
 
@@ -1026,7 +1045,7 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/queue.spock`              | One queue item delivered to two workers: claims, lapsed claims, acks and releases with claim tokens, dead-lettering after the last attempt: acked at most once; an ack or a release accepted only from the claim that holds the item now; no item lost (it ends acked or dead)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | An ack that checks only that the item is there; an ack that hands the item back; a claim that skips an item whose claim lapsed                                                                                                                                                                                                                                                                                                                                                                                     |
 | `specs/kill-switch.spock`        | A client's writes through its gate on the exact path against a suspension: the check and the ticket in one step, a write landing, its ticket given back after the answer, a Worker dying, a ticket lapsing, the drain answering or running out: no write admitted once suspended; none lands after `drained: true`                                                                                                                                                                                                                                                                                                                                                                                                                              | The check and the ticket in two steps; a client off the exact path (no ticket); the ticket given back before the answer; the drain counting before the flag; a lease shorter than a write                                                                                                                                                                                                                                                                                                                          |
 | `specs/changeset-approval.spock` | An operator's approval of a change set step by step (review, suspension check, decision, commit, a commit left to the alarm) against a rejection, the expiry, a write to a staged key and a suspension of the proposer: never over a later write; refused when the suspension came first; nothing applied on a late approval                                                                                                                                                                                                                                                                                                                                                                                                                    | No suspension check; no version conditions; no expiry check; the code held to the drain's promise (`approval_races_drain`, a known gap), and half of its fix (`ticket_only`); the alarm's commit of an approved change set while its proposer is suspended (`known_gap_recovery`, a known gap)                                                                                                                                                                                                                     |
-| `specs/branches.spock`           | One key on a branch and on the base: branch writes, base writes, a proposal (freeze, check, stage, or refuse and reopen), an approval and a rejection, the base read through the branch: nothing reaches the base but an approved change set; never over a base write the branch did not see; the change set holds what the branch held when proposed                                                                                                                                                                                                                                                                                                                                                                                           | Branch writes reaching the base (`leak`); a proposal without the base-version check (`stale_merge`); a proposal that does not close the branch first (`unfrozen`)                                                                                                                                                                                                                                                                                                                                                  |
+| `specs/branches.spock`           | One key on a branch and on the base: branch writes, base writes, a proposal (freeze, check, stage, or refuse and reopen), an approval and a rejection, the base read through the branch, a rebase, a drop while open or being proposed: nothing reaches the base but an approved change set; never over a base write the branch did not see, nor one the agent did not see; the change set holds what the branch held when proposed; a staged change set is answered                                                                                                                                                                                                                                                                            | Branch writes reaching the base (`leak`); a proposal without the base-version check (`stale_merge`); a proposal that does not close the branch first (`unfrozen`); a rewrite that records the base version again (`reset_on_rewrite`); a change set staged for a dropped branch and not answered (`orphan`)                                                                                                                                                                                                        |
 
 `npm run rollback` (`scripts/rollback-check.mjs`) checks that a
 deploy can be rolled back: it runs the new code's workload, snapshots
@@ -1137,7 +1156,7 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/routes/leases.ts`        | Lease routes, and the fence header of fenced writes                       |
 | `src/routes/queues.ts`        | Work queue routes                                                         |
 | `src/routes/undo.ts`          | `POST /kv-undo`: keys back to a feed cursor, as one conditional commit    |
-| `src/routes/branches.ts`      | `/branches`, and key-value requests on a branch (`X-Stratadb-Branch`)     |
+| `src/routes/branches.ts`      | `/branches`, and key-value requests on a branch (`/branches/<id>/kv`)     |
 | `src/routes/activity.ts`      | `GET /me/activity`: the caller's own activity log                         |
 | `src/routes/search.ts`        | `POST /search`: text, semantic and hybrid search, each hit checked        |
 | `src/routes/admin.ts`         | Operator routes                                                           |

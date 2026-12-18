@@ -23,3 +23,8 @@ export function badBranchLeaks(key: string) {
   sql.exec("UPDATE kv_slots SET seq = seq + 1 WHERE slot = 1");
   sql.exec("DELETE FROM kv_commits WHERE slot = 1");
 }
+
+// The branch module writing the base, by a quoted name.
+export function badQuotedLeak(key: string) {
+  sql.exec('DELETE FROM "kv_versions" WHERE key = ?', key);
+}

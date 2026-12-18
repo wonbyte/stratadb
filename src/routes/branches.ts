@@ -7,19 +7,23 @@
  *   GET    /branches/<id>?prefix=<p>         the branch and its diff
  *   DELETE /branches/<id>?prefix=<p>         throw it away
  *   POST   /branches/<id>/changeset?prefix=<p>  propose it (Idempotency-Key required)
+ *   GET, HEAD, PUT, DELETE /branches/<id>/kv/<key>   a key, through the branch
+ *   GET    /branches/<id>/kv?prefix=<p>      a listing, through the branch
+ *   POST   /branches/<id>/batch/get          { keys }, through the branch
  *
- * and, with `X-Stratadb-Branch: <id>`, the key-value routes read and
- * write the branch instead of the base: GET, HEAD, PUT and DELETE
- * /kv/<key>, GET /kv?prefix= and POST /batch/get. Any other route with
- * the header answers 400: a branch covers keys, not the ledger, leases,
+ * A branch is read and written under its own paths, which no release
+ * from before branches serves: such a release answers 404 there, never a
+ * write of the live keys, so a rollback fails closed. The header of the
+ * first design, X-Stratadb-Branch, is refused on every route
+ * (routes/data.ts). A branch covers keys, not the ledger, leases,
  * queues, transactions, undo, search or the change feed.
  *
- * The branch's prefix is named with each management request so that the
- * Worker can check it against the token's scope, and route it, before
- * any shard is called (THREAT-MODEL.md, I5, I7, I9); a key-value request
- * on a branch is checked and routed by its key, as on the base. The
- * shard holding the branch answers only its own client's (and that
- * client's minted tokens', each within its own scope; I63).
+ * A management request names the branch's prefix so that the Worker can
+ * check it against the token's scope, and route it, before any shard is
+ * called (THREAT-MODEL.md, I5, I7, I9); a key-value request on a branch
+ * is checked and routed by its key, as on the base. The shard holding the
+ * branch answers only its own client's (and that client's minted tokens',
+ * each within its own scope; I63).
  *
  * Every request here but the reads is a write in routes/data.ts's sense:
  * it goes through the client's gate (suspension, the kill switch, write
@@ -28,6 +32,12 @@
  * checked against its key's schema as a PUT is; it is not refused by the
  * policy's `requireChangesets`, since what it writes reaches the base
  * only as a change set (I64).
+ *
+ * Versions: a branch numbers its own writes, so its ETags read `"b<n>"`,
+ * never `"<n>"`, the base's form, and a branch read is never cached.
+ * `If-Match: "b<n>"` on a branch write names the branch's version of the
+ * key; `If-Match: "<n>"` names the base's version now and rebases the key
+ * on it (kv/branches.ts).
  */
 
 import { sha256Hex } from "../core/digest";
@@ -67,6 +77,7 @@ import {
   validateBranchId,
   type BranchContents,
   type BranchItem,
+  type BranchCondition,
   type BranchView,
   type BranchWrite,
 } from "../kv/branches";
@@ -307,35 +318,65 @@ async function proposeBranch(
   if (proposed !== null) {
     return replayProposal(ctx, contents.branch, proposed);
   }
-  let changeset: ChangesetView;
+  let planned: Proposal;
   try {
-    changeset = await stage(ctx, id, contents, proposalKey, ttl);
+    planned = await plan(ctx, id, contents, ttl);
   } catch (error) {
+    // Refused before the coordinator was asked: nothing can have been
+    // staged, so the branch takes writes again. Once it was asked, the
+    // branch stays closed whatever the answer: the same request again
+    // finishes the proposal or answers what the first did.
     if (error instanceof DomainError && error.code !== "unavailable") {
-      // Refused: nothing staged. The branch takes writes again.
       await callOwner(ctx.env, [prefix], (shard) =>
         shard.reopenBranch(id, ctx.client, prefix, proposalKey),
       );
     }
     throw error;
   }
-  const view = await callOwner(ctx.env, [prefix], (shard) =>
-    shard.markBranchProposed(id, ctx.client, prefix, proposalKey, changeset.id),
-  );
+  const changeset = await submit(ctx, proposalKey, planned);
+  let view: BranchView | null;
+  try {
+    view = await callOwner(ctx.env, [prefix], (shard) =>
+      shard.markBranchProposed(
+        id,
+        ctx.client,
+        prefix,
+        proposalKey,
+        changeset.id,
+      ),
+    );
+  } catch (error) {
+    if (!(error instanceof DomainError && error.code === "branch_not_found")) {
+      throw error;
+    }
+    // Gone since it was frozen (a promotion or a restore dropped it): the
+    // change set was staged all the same, and is what to follow.
+    view = null;
+  }
   return jsonResponse(201, {
     ...answerOf(changeset),
-    branch: branchJson(view),
+    branch: view === null ? null : branchJson(view),
   });
 }
 
-/** Stages a frozen branch's writes as a change set. */
-async function stage(
+/** A proposal, checked and ready for the coordinator. */
+interface Proposal {
+  readonly writes: readonly StagedWrite[];
+  readonly diff: readonly DiffEntry[];
+  readonly fingerprint: string;
+  readonly ttlSeconds: number;
+}
+
+/**
+ * Checks a frozen branch's writes as a change set (base versions, scope,
+ * schemas), before the coordinator is asked.
+ */
+async function plan(
   ctx: RequestContext,
   id: string,
   contents: BranchContents,
-  proposalKey: string,
   ttlSeconds: number,
-): Promise<ChangesetView> {
+): Promise<Proposal> {
   const changed = contents.entries.flatMap((entry, index) => {
     const now = (contents.base[index] as KvItem).version;
     return entry.baseVersion === now
@@ -345,7 +386,7 @@ async function stage(
   if (changed.length > 0) {
     throw new DomainError(
       "transaction_conflict",
-      "keys the branch wrote have changed on the base since; read them without the branch header, write them on the branch again, then propose again",
+      "keys the branch wrote have changed on the base since: read each on the base, write it on the branch with If-Match set to that version, then propose again",
       { changed },
     );
   }
@@ -403,6 +444,15 @@ async function stage(
       ]),
     ]),
   );
+  return { writes, diff, fingerprint, ttlSeconds };
+}
+
+/** Stages a planned proposal as a change set. */
+async function submit(
+  ctx: RequestContext,
+  proposalKey: string,
+  proposal: Proposal,
+): Promise<ChangesetView> {
   const outcome = unwrap(
     await withRetry(
       async (): Promise<
@@ -411,10 +461,10 @@ async function stage(
         await coordinatorFor(ctx.env, proposalKey).proposeChangeset({
           client: ctx.client,
           idempotencyKey: proposalKey,
-          fingerprint,
-          ttlMs: ttlSeconds * MILLISECONDS_PER_SECOND,
-          writes,
-          diff,
+          fingerprint: proposal.fingerprint,
+          ttlMs: proposal.ttlSeconds * MILLISECONDS_PER_SECOND,
+          writes: proposal.writes,
+          diff: proposal.diff,
         }),
     ),
   );
@@ -448,40 +498,35 @@ async function replayProposal(
   );
 }
 
-/** Handles /branches and /branches/<id>[/changeset]. */
-export function handleBranches(
-  ctx: RequestContext,
-  segments: readonly string[],
-): Promise<Response> | Response | null {
-  if (segments.length === 0) {
-    return dispatch(ctx, { POST: () => postBranch(ctx) });
-  }
-  const [raw, action] = segments;
-  if (raw === undefined) {
-    return null;
-  }
-  const id = validateBranchId(raw);
-  if (segments.length === 1) {
-    return dispatch(ctx, {
-      GET: () => getBranch(ctx, id),
-      DELETE: () => deleteBranch(ctx, id),
-    });
-  }
-  if (segments.length === 2 && action === "changeset") {
-    return dispatch(ctx, { POST: () => proposeBranch(ctx, id) });
-  }
-  return null;
-}
-
 // Key-value requests on a branch.
 
-/** The paths a branch serves; the rest refuse the header. */
-const KV_KEY_PREFIX = "/kv/";
+/** A branch version's ETag: `"b<n>"`, never a base version's `"<n>"`. */
+function branchTag(version: number): string {
+  return `"b${version}"`;
+}
 
-function unsupported(): never {
-  throw invalid(
-    "X-Stratadb-Branch is for GET, PUT and DELETE /kv/<key>, GET /kv and POST /batch/get: a branch covers keys only, not transactions, undo, the ledger, leases, queues, search or the change feed",
-  );
+/** If-Match `"b<n>"`: a branch version. */
+const BRANCH_ETAG_PATTERN = /^"?b(\d{1,15})"?$/;
+
+/**
+ * The condition of a write on a branch: If-None-Match `*` (absent from
+ * the branch's view), If-Match `"b<n>"` (the branch's version of the
+ * key) or If-Match `"<n>"` (the base's version now: a rebase).
+ * @throws DomainError `invalid_request`.
+ */
+function branchConditionOf(request: Request): BranchCondition {
+  const ifMatch = request.headers.get("if-match");
+  const version =
+    ifMatch === null
+      ? undefined
+      : BRANCH_ETAG_PATTERN.exec(ifMatch.trim())?.[1];
+  if (version !== undefined) {
+    if (request.headers.get("if-none-match") !== null) {
+      throw invalid("send either If-Match or If-None-Match, not both");
+    }
+    return { kind: "branchVersion", version: Number(version) };
+  }
+  return writeConditionOf(request);
 }
 
 /** GET or HEAD /kv/<key> on a branch: never cached. */
@@ -497,10 +542,17 @@ async function readOnBranch(
     shard.branchRead(id, ctx.client, [key]),
   );
   const item = read.items[0] as BranchItem;
+  const branched = item.branched === true;
   return answerRead(
     ctx,
     { item, snapshot: read.snapshot, cache: "bypass" },
-    { [BRANCHED_HEADER]: item.branched === true ? "true" : "false" },
+    {
+      [BRANCHED_HEADER]: branched ? "true" : "false",
+      "cache-control": "private, no-store",
+    },
+    // The base's own value keeps its base ETag: an If-Match with it
+    // rebases the key on a write.
+    branched ? branchTag : (version) => `"${version}"`,
   );
 }
 
@@ -524,7 +576,7 @@ async function writeOnBranch(
   if (ctx.request.headers.get(FENCE_HEADER) !== null) {
     throw invalid("a write on a branch takes no lease fence");
   }
-  const condition = writeConditionOf(ctx.request);
+  const condition = branchConditionOf(ctx.request);
   const idempotencyKey = await branchWriteKey(ctx);
   let write: BranchWrite;
   let warnings: KeyViolation[] = [];
@@ -557,7 +609,7 @@ async function writeOnBranch(
         branch: id,
       },
       {
-        etag: `"${outcome.version}"`,
+        etag: branchTag(outcome.version),
         ...(outcome.replayed ? { [REPLAYED_HEADER]: "true" } : {}),
       },
     ),
@@ -666,20 +718,50 @@ async function batchOnBranch(
   });
 }
 
+/** POST /branches/<id>/batch/get: a read, not a write (routes/data.ts). */
+const BRANCH_READ_PATTERN = /^\/branches\/br_[0-9a-f]{24}\/batch\/get$/;
+
+/** Whether a POST path is a read on a branch (its batch read). */
+export function isBranchRead(path: string): boolean {
+  return BRANCH_READ_PATTERN.test(path);
+}
+
 /**
- * Routes a data request that names a branch (BRANCH_HEADER): only the
- * key-value reads and writes; everything else answers 400 before any
- * shard is called.
+ * Routes /branches and everything under it: the branches themselves, and
+ * the key-value reads and writes through one. Null when no route here
+ * matches.
  */
-export function handleBranchData(
+export function handleBranches(
   ctx: RequestContext,
-  rawId: string,
+  path: string,
   decodedPath: (encoded: string) => string,
-): Promise<Response> | Response {
-  const path = ctx.url.pathname;
-  if (path.startsWith(KV_KEY_PREFIX) && path.length > KV_KEY_PREFIX.length) {
-    const key = decodedPath(path.slice(KV_KEY_PREFIX.length));
-    const id = validateBranchId(rawId.trim());
+): Promise<Response> | Response | null {
+  if (path === "/branches") {
+    return dispatch(ctx, { POST: () => postBranch(ctx) });
+  }
+  const rest = path.slice("/branches/".length);
+  const slash = rest.indexOf("/");
+  const id = validateBranchId(
+    decodedPath(slash === -1 ? rest : rest.slice(0, slash)),
+  );
+  if (slash === -1) {
+    return dispatch(ctx, {
+      GET: () => getBranch(ctx, id),
+      DELETE: () => deleteBranch(ctx, id),
+    });
+  }
+  const sub = rest.slice(slash);
+  if (sub === "/changeset") {
+    return dispatch(ctx, { POST: () => proposeBranch(ctx, id) });
+  }
+  if (sub === "/kv") {
+    return dispatch(ctx, { GET: () => listOnBranch(ctx, id) });
+  }
+  if (sub === "/batch/get") {
+    return dispatch(ctx, { POST: () => batchOnBranch(ctx, id) });
+  }
+  if (sub.startsWith("/kv/") && sub.length > "/kv/".length) {
+    const key = decodedPath(sub.slice("/kv/".length));
     validateKey(key);
     requireKeys(ctx, [key]);
     return dispatch(ctx, {
@@ -688,13 +770,5 @@ export function handleBranchData(
       DELETE: () => writeOnBranch(ctx, id, key, true),
     });
   }
-  if (path === "/kv") {
-    const id = validateBranchId(rawId.trim());
-    return dispatch(ctx, { GET: () => listOnBranch(ctx, id) });
-  }
-  if (path === "/batch/get") {
-    const id = validateBranchId(rawId.trim());
-    return dispatch(ctx, { POST: () => batchOnBranch(ctx, id) });
-  }
-  return unsupported();
+  return null;
 }

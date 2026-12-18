@@ -320,6 +320,7 @@ export async function answerRead(
   ctx: RequestContext,
   read: CachedRead,
   extra: Readonly<Record<string, string>> = {},
+  tagOf: (version: number) => string = etag,
 ): Promise<Response> {
   const cache: CacheStatus = read.cache;
   log("info", "kv read", {
@@ -343,7 +344,7 @@ export async function answerRead(
       headers,
     );
   }
-  headers["etag"] = etag(version);
+  headers["etag"] = tagOf(version);
   const expiresAt = read.item.expiresAt ?? null;
   if (expiresAt !== null) {
     headers[EXPIRES_AT_HEADER] = String(expiresAt);
@@ -351,7 +352,7 @@ export async function answerRead(
   if (
     etagMatchesIfNoneMatch(
       ctx.request.headers.get("if-none-match"),
-      etag(version),
+      tagOf(version),
     )
   ) {
     return new Response(null, { status: 304, headers });

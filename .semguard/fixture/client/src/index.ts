@@ -4,6 +4,7 @@
 declare function send(request: object): Promise<Response>;
 declare function segment(value: string, label: string): string;
 declare function keyPath(key: string): string;
+declare function branchPath(branch: string, path: string): string;
 
 export async function goodRequests(key: string, id: string) {
   await send({ method: "GET", path: "/kv" });
@@ -18,11 +19,13 @@ export async function goodRequests(key: string, id: string) {
     path: "/ledger/transfers",
     headers: { "idempotency-key": id },
   });
+  await send({ method: "GET", path: branchPath(id, "/kv") });
 }
 export async function badRequests(key: string, id: string) {
   await send({ method: "GET", path: `/ledger/accounts/${id}` });
   await send({ method: "DELETE", path: keyPath(key) });
   await send({ method: "POST", path: "/transactions/commit", headers: {} });
+  await send({ method: "GET", path: branchPath(id, `/kv/${key}`) });
 }
 
 // For .semguard/rules/error-codes-complete.dl: a union missing codes of

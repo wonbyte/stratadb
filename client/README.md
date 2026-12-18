@@ -254,6 +254,8 @@ await db.kv.put("{config}:batch-size", "50", { branch: branch.id });
 const { diff } = (await db.branches.get(branch))!; // what it would change
 const proposed = await db.branches.propose(branch); // a change set, as above
 // ... or: await db.branches.discard(branch);
+// A live write since the branch first wrote a key refuses the proposal:
+// rebase the key on it with { branch: branch.id, ifBaseVersion: <live version> }.
 
 // The JSON Schemas that apply under a prefix, with a plain summary.
 const [schema] = await db.schemas("{config}:");

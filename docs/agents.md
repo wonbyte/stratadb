@@ -481,12 +481,12 @@ curl -sX POST "$URL/branches" -H "authorization: Bearer $TOKEN" \
   -d '{"prefix":"{config}:","ttlSeconds":3600}'
 # {"id":"br_9f1c...","prefix":"{config}:","status":"open","keys":0,...}
 
-# 2. Write and read on it: the same key-value routes, with the header.
-curl -sX PUT "$URL/kv/%7Bconfig%7D%3Abatch-size" -H "authorization: Bearer $TOKEN" \
-  -H "x-stratadb-branch: br_9f1c..." -H "if-match: \"3\"" -d '50'
+# 2. Write and read on it: the key-value routes, under /branches/<id>/.
+curl -sX PUT "$URL/branches/br_9f1c.../kv/%7Bconfig%7D%3Abatch-size" \
+  -H "authorization: Bearer $TOKEN" -d '50'
 # {"key":"{config}:batch-size","outcome":"updated","version":1,"branch":"br_9f1c..."}
-curl -s "$URL/kv?prefix=%7Bconfig%7D%3A" -H "authorization: Bearer $TOKEN" \
-  -H "x-stratadb-branch: br_9f1c..."
+curl -s "$URL/branches/br_9f1c.../kv?prefix=%7Bconfig%7D%3A" \
+  -H "authorization: Bearer $TOKEN"
 # the prefix as the branch sees it: "branched": true on its own keys
 
 # 3. See what it would change, against the live keys now.
@@ -502,29 +502,36 @@ curl -sX POST "$URL/branches/br_9f1c.../changeset?prefix=%7Bconfig%7D%3A" \
 curl -s "$URL/changesets/cs_7_..." -H "authorization: Bearer $TOKEN"
 ```
 
-- `If-Match` on a branch is checked against what the branch reads: its
-  own version of a key it wrote (1, 2, ... on the branch), the live
-  version of one it has not. Each write also remembers the live
-  version it was made over, and the proposal requires every key to be
-  still there.
-- If a live key changed since you wrote it on the branch, the diff marks
-  it `baseChanged: true`, and the proposal answers 409
-  `transaction_conflict` with `changed`, staging nothing: read the key
-  without the header, write it on the branch again, and propose again.
-  The branch takes writes again after any refused proposal.
+- A branch's own versions (1, 2, ... on the branch) have ETags of
+  their own, `"b1"`, `"b2"`: `If-Match: "b2"` requires the branch's
+  version of a key it wrote. The first write of a key remembers the
+  live version it was made over, and the proposal requires every key
+  to be still there; writing the key on the branch again keeps that
+  version.
+- If a live key changed since, the diff marks it `baseChanged: true`,
+  and the proposal answers 409 `transaction_conflict` with `changed`,
+  staging nothing. Read the key on the base (`GET /kv/<key>`), write it
+  on the branch with `If-Match` set to that live version (`"7"`, MCP
+  `if_base_version`), which **rebases** it, and propose again. The
+  branch takes writes again after a proposal refused this way.
 - Once proposed, the branch takes no writes (409 `branch_closed`) and
-  holds only the change set's id. `DELETE /branches/<id>?prefix=...`
-  (MCP `branch_discard`) throws a branch away at any point; an
+  holds only the change set's id. While a proposal is being made, and
+  after one the coordinator refused, the branch takes no writes and no
+  discard (409 `branch_closed`): send the same proposal again (its
+  `Idempotency-Key`). `DELETE /branches/<id>?prefix=...` (MCP
+  `branch_discard`) throws an open or proposed branch away; an
   unproposed one also expires (a day by default).
 - A branch covers key-value reads and writes only: no transactions,
   undo, ledger, leases, queues, search, change feed or dry runs (400),
   values of up to 64 KiB of text, at most 16 keys (409 `branch_full`),
-  and 8 branches of yours per shard. It is yours alone: your minted
+  and 8 open branches of yours per shard (64 with proposed ones). The
+  `X-Stratadb-Branch` header of an earlier design answers 400 on every
+  route. It is yours alone: your minted
   tokens share it within their own scope; any other client gets 404
   `branch_not_found`.
-- A branch is scratch space, not storage: it is not backed up, and an
-  operator's slot move, placement, promotion or restore drops it (404
-  `branch_not_found`). Make a new one and write again.
+- A branch is scratch space, not storage: it moves with its slot, but
+  it is not backed up, and an operator's promotion or restore drops it
+  (404 `branch_not_found`). Make a new one and write again.
 - A branch under a prefix in your `requireChangesets` is allowed: what
   it writes reaches the live keys only through review anyway. Every
   write on a branch counts against your `writesPerHour` budget, and is

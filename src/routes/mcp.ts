@@ -64,6 +64,7 @@ import { MAX_COMMIT_BODY_BYTES } from "./transactions";
 import { readResource, resourceList, resourceTemplates } from "./mcp-resources";
 import { getPrompt, promptList } from "./mcp-prompts";
 import { FENCE_HEADER } from "./leases";
+import { BRANCHED_HEADER } from "./branches";
 import { MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS } from "../kv/leases";
 import {
   MAX_ATTEMPTS_LIMIT,
@@ -74,7 +75,6 @@ import {
   MIN_VISIBILITY_MS,
 } from "../kv/queues";
 import { DRY_RUN_HEADER } from "../worker/dry-run";
-import { BRANCH_HEADER } from "../kv/branches";
 
 /** The MCP versions served, newest first: the first is offered by default. */
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = [
@@ -289,7 +289,13 @@ const VERSION: Schema = {
   type: "integer",
   minimum: 0,
   description:
-    "Write only if the key is still at this version (from kv_get); otherwise the answer is precondition_failed and nothing changes.",
+    "Write only if the key is still at this version (from kv_get); otherwise the answer is precondition_failed and nothing changes. On a branch, the branch's own version of the key (kv_get answered `branched: true`).",
+};
+const BASE_VERSION: Schema = {
+  type: "integer",
+  minimum: 0,
+  description:
+    "With `branch` only: write only if the live key is at this version now (from kv_get without `branch`), and rebase the branch's write on it, so that branch_propose requires this version instead of the one the branch first saw.",
 };
 
 function object(
@@ -446,10 +452,22 @@ const BRANCH_PREFIX: Schema = {
   description: "The branch's prefix, as branch_create was given it.",
 };
 
-/** The branch header, when the call names a branch. */
-function branchHeaders(args: Args): Record<string, string> {
+/**
+ * A key-value path, through the call's branch when it names one: under
+ * /branches/<id>/, which a release without branches does not serve.
+ */
+function onBranch(args: Args, path: string): string {
   const branch = args["branch"];
-  return typeof branch === "string" ? { [BRANCH_HEADER]: branch } : {};
+  return typeof branch === "string"
+    ? `/branches/${encode(branch)}${path}`
+    : path;
+}
+
+/** Whether the read's value is the branch's own, on a branch. */
+function branchedOf(response: Response, args: Args): Record<string, boolean> {
+  return args["branch"] === undefined
+    ? {}
+    : { branched: response.headers.get(BRANCHED_HEADER) === "true" };
 }
 
 /** The dry-run header, when the call asks for one. */
@@ -461,7 +479,15 @@ function dryRunHeaders(args: Args): Record<string, string> {
 function conditionHeaders(args: Args): Record<string, string> {
   const headers: Record<string, string> = {};
   if (args["if_version"] !== undefined) {
-    headers["if-match"] = `"${String(args["if_version"])}"`;
+    // On a branch, the branch's own version of the key (kv_get answers it
+    // with `branched: true`); its ETag reads "b<n>".
+    headers["if-match"] =
+      args["branch"] === undefined
+        ? `"${String(args["if_version"])}"`
+        : `"b${String(args["if_version"])}"`;
+  }
+  if (args["if_base_version"] !== undefined) {
+    headers["if-match"] = `"${String(args["if_base_version"])}"`;
   }
   if (args["if_absent"] === true) {
     headers["if-none-match"] = "*";
@@ -476,7 +502,8 @@ function wholeNumber(raw: string | null): number | null {
 
 function etagVersion(response: Response): number | null {
   const raw = response.headers.get(ETAG_HEADER);
-  const match = raw === null ? undefined : /^"(\d{1,15})"$/.exec(raw)?.[1];
+  // A branch's own version reads "b<n>" (routes/branches.ts).
+  const match = raw === null ? undefined : /^"b?(\d{1,15})"$/.exec(raw)?.[1];
   return match === undefined ? null : Number(match);
 }
 
@@ -514,6 +541,7 @@ async function readValue(response: Response, args: Args): Promise<ToolOutcome> {
     snapshot: wholeNumber(response.headers.get(SNAPSHOT_HEADER)),
     expiresAt: wholeNumber(response.headers.get(EXPIRES_AT_HEADER)),
     cache: response.headers.get(CACHE_STATUS_HEADER),
+    ...branchedOf(response, args),
   };
   const size = wholeNumber(response.headers.get(CONTENT_LENGTH_HEADER));
   if (size !== null && size > MAX_TOOL_VALUE_BYTES) {
@@ -562,13 +590,13 @@ const TOOLS: readonly Tool[] = [
       version: { type: ["integer", "null"] },
       snapshot: { type: ["integer", "null"] },
       expiresAt: { type: ["integer", "null"] },
+      branched: { type: "boolean" },
     }),
     annotations: READ,
     build: (args) => ({
       method: "GET",
-      path: `/kv/${encode(str(args, "key"))}`,
+      path: onBranch(args, `/kv/${encode(str(args, "key"))}`),
       query: { snapshot: opt(args, "snapshot") },
-      headers: branchHeaders(args),
     }),
     read: readValue,
   },
@@ -591,6 +619,7 @@ const TOOLS: readonly Tool[] = [
           description: "Seconds until the key expires; leave out to keep it.",
         },
         if_version: VERSION,
+        if_base_version: BASE_VERSION,
         if_absent: {
           type: "boolean",
           description: "Create the key only if it does not exist.",
@@ -618,7 +647,7 @@ const TOOLS: readonly Tool[] = [
       const idempotencyKey = idempotencyKeyOf(args);
       return {
         method: "PUT",
-        path: `/kv/${encode(str(args, "key"))}`,
+        path: onBranch(args, `/kv/${encode(str(args, "key"))}`),
         text: str(args, "value"),
         headers: {
           ...conditionHeaders(args),
@@ -627,7 +656,6 @@ const TOOLS: readonly Tool[] = [
             ? {}
             : { [TTL_HEADER]: String(args["ttl"]) }),
           ...dryRunHeaders(args),
-          ...branchHeaders(args),
           [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
         },
         idempotencyKey,
@@ -647,6 +675,7 @@ const TOOLS: readonly Tool[] = [
       {
         key: KEY,
         if_version: VERSION,
+        if_base_version: BASE_VERSION,
         fence: FENCE,
         idempotency_key: IDEMPOTENCY_KEY,
         dry_run: DRY_RUN,
@@ -667,12 +696,11 @@ const TOOLS: readonly Tool[] = [
       const idempotencyKey = idempotencyKeyOf(args);
       return {
         method: "DELETE",
-        path: `/kv/${encode(str(args, "key"))}`,
+        path: onBranch(args, `/kv/${encode(str(args, "key"))}`),
         headers: {
           ...conditionHeaders(args),
           ...fenceHeaders(args),
           ...dryRunHeaders(args),
-          ...branchHeaders(args),
           [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
         },
         idempotencyKey,
@@ -724,7 +752,7 @@ const TOOLS: readonly Tool[] = [
     annotations: READ,
     build: (args) => ({
       method: "GET",
-      path: "/kv",
+      path: onBranch(args, "/kv"),
       query: {
         prefix: str(args, "prefix"),
         after: opt(args, "after"),
@@ -732,7 +760,6 @@ const TOOLS: readonly Tool[] = [
         snapshot: opt(args, "snapshot"),
         values: opt(args, "values"),
       },
-      headers: branchHeaders(args),
     }),
   },
   {
@@ -758,9 +785,8 @@ const TOOLS: readonly Tool[] = [
     annotations: READ,
     build: (args) => ({
       method: "POST",
-      path: "/batch/get",
+      path: onBranch(args, "/batch/get"),
       json: { keys: args["keys"] },
-      headers: branchHeaders(args),
     }),
   },
   {
@@ -1589,7 +1615,7 @@ const TOOLS: readonly Tool[] = [
     name: "branch_diff",
     title: "See what a branch changes",
     description:
-      "The branch's `status` (open, proposing, proposed) and its `diff`: per key it wrote, its `change` (created, updated, deleted or none), the live `version` its write was made over, and previews of the live value and the branch's. `baseChanged: true` means the live key changed since you wrote it on the branch: read it without `branch`, write it on the branch again, then propose.",
+      "The branch's `status` (open, proposing, proposed) and its `diff`: per key it wrote, its `change` (created, updated, deleted or none), the live `version` its write was made over, and previews of the live value and the branch's. `baseChanged: true` means the live key changed since the branch first wrote it: read it without `branch`, write it on the branch again with `if_base_version` set to its live version, then propose.",
     inputSchema: object({ id: BRANCH_ID, prefix: BRANCH_PREFIX }, [
       "id",
       "prefix",
@@ -1605,7 +1631,7 @@ const TOOLS: readonly Tool[] = [
     name: "branch_propose",
     title: "Propose a branch for review",
     description:
-      'Turns what the branch wrote into a change set for an operator to approve (as changeset_propose would stage it), each key required to be still at the live version the branch\'s write was made over. Returns the change set (`id`, `status: "pending"`, `diff`): follow it with changeset_status. The branch then takes no more writes. `transaction_conflict` (with `changed`) means live keys moved since the branch wrote them; nothing was staged and the branch is open again.',
+      'Turns what the branch wrote into a change set for an operator to approve (as changeset_propose would stage it), each key required to be still at the live version the branch\'s write was made over. Returns the change set (`id`, `status: "pending"`, `diff`): follow it with changeset_status. The branch then takes no more writes. `transaction_conflict` (with `changed`) means live keys moved since the branch first wrote them (rebase each with kv_put `if_base_version`); nothing was staged and the branch is open again.',
     inputSchema: object(
       {
         id: BRANCH_ID,

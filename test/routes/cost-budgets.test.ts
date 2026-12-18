@@ -533,35 +533,30 @@ describe("key-value", () => {
     const made = await callJson("POST", "/branches", { prefix: "{cost}:br-" });
     expect(made.status, await made.clone().text()).toBe(201);
     const { id } = await made.json<{ id: string }>();
-    const branch = { "x-stratadb-branch": id };
+    const on = `/branches/${id}`;
     await costOf(
       "PUT /kv (branch)",
       () =>
         request(
           "PUT",
-          `/kv/${encodeURIComponent("{cost}:br-k")}`,
+          `${on}/kv/${encodeURIComponent("{cost}:br-k")}`,
           env.API_TOKEN,
           "v",
-          branch,
         ),
       expectStatus(200, 201),
     );
     await costOf("GET /kv (branch)", () =>
       request(
         "GET",
-        `/kv/${encodeURIComponent("{cost}:br-k")}`,
+        `${on}/kv/${encodeURIComponent("{cost}:br-k")}`,
         env.API_TOKEN,
-        undefined,
-        branch,
       ),
     );
     await costOf("GET /kv?prefix= (branch)", () =>
       request(
         "GET",
-        `/kv?prefix=${encodeURIComponent("{cost}:br-")}`,
+        `${on}/kv?prefix=${encodeURIComponent("{cost}:br-")}`,
         env.API_TOKEN,
-        undefined,
-        branch,
       ),
     );
   });

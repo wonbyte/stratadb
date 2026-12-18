@@ -5,7 +5,8 @@
 % from an application's end users, so a `path` is a string literal, a
 % `keyPath(key)` call, or a template whose every substitution is a
 % `segment(...)` or `keyPath(...)` call, which percent-encodes all of it,
-% slashes too: a P4 string cannot change the route (THREAT-MODEL.md, I12,
+% slashes too (or `branchPath(branch, <one of those>)`, which puts the
+% checked, encoded branch id before it): a P4 string cannot change the route (THREAT-MODEL.md, I12,
 % W6). And a write the client may retry sends an `idempotency-key` header,
 % made once per call before the retries, so a retried write applies once
 % (I13): a `PUT` or `DELETE` of a `keyPath(...)`, and a request to
@@ -26,6 +27,12 @@ path_value(Obj, V, File, Line) :-
 
 safe_path(V) :- ts:expr(V, _, string, _, _, _).
 safe_path(V) :- encoder(V).
+% `branchPath(branch, path)`: the branch's id, checked and encoded, before
+% a path that is itself safe.
+safe_path(V) :-
+  ts:expr(V, _, call, branchPath, _, _),
+  ts:argument(V, 1, P),
+  safe_path(P).
 safe_path(V) :- ts:expr(V, _, template, _, _, _), !unencoded(V).
 unencoded(V) :-
   ts:expr(V, _, template, _, _, _),

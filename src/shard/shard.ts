@@ -67,7 +67,11 @@ import {
 import { dueHolds, sweepLostLegs } from "../ledger/holds";
 import { collectGarbage, slotsWithExpiredKeys } from "../kv/kv";
 import { dueParts } from "../kv/txn";
-import { BRANCH_SWEEP_BATCH, sweepBranches } from "../kv/branches";
+import {
+  BRANCH_SWEEP_BATCH,
+  earliestBranchExpiry,
+  sweepBranches,
+} from "../kv/branches";
 import { blobObjectId, blobObjectKey, blobSize } from "../kv/large-values";
 import { errorFields, errorNameFields, log } from "../core/log";
 import { recordExport } from "../core/observability";
@@ -200,8 +204,18 @@ export class Shard extends ShardFeeds {
     } catch (error) {
       log("error", "expired-key sweep failed", errorFields(error));
     }
+    // Whether the shard holds branches: one statement (an index step),
+    // and nothing more for branches on a shard without one due.
+    let branches = false;
     try {
-      this.write(() => sweepBranches(this.sql, Date.now(), BRANCH_SWEEP_BATCH));
+      // The branch tables have no change log: no write() bookkeeping.
+      const due = earliestBranchExpiry(this.sql);
+      branches = due !== null;
+      if (due !== null && due <= Date.now()) {
+        this.ctx.storage.transactionSync(() =>
+          sweepBranches(this.sql, Date.now(), BRANCH_SWEEP_BATCH),
+        );
+      }
     } catch (error) {
       log("error", "expired-branch sweep failed", errorFields(error));
     }
@@ -261,7 +275,9 @@ export class Shard extends ShardFeeds {
     await this.scheduleAlarm();
     // After it: scheduleAlarm knows nothing of branches, so that no
     // other path pays a query for them (branch-rpcs.ts).
-    await this.armBranchExpiry();
+    if (branches) {
+      await this.armBranchExpiry();
+    }
   }
 
   /**
