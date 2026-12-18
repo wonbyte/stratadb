@@ -40,11 +40,12 @@ import {
   INITIAL_SHARD_COUNT,
   initialShardMap,
 } from "../cluster/shard-map";
-import { unwrap } from "../core/errors";
+import { unwrap, type Result } from "../core/errors";
 import { errorFields, log } from "../core/log";
 import type {
   AppliedSuspensions,
   ClientSuspensionRow,
+  SuspensionSpan,
 } from "../shard/suspensions";
 import { DirectoryFeeds } from "./feeds";
 
@@ -52,6 +53,12 @@ import { DirectoryFeeds } from "./feeds";
 export const SUSPENSION_SYNC_RETRY_MS = 10_000;
 /** How long the alarm waits for the shards it hands the suspensions to. */
 export const SUSPENSION_SYNC_DEADLINE_MS = 5_000;
+/**
+ * How long an operator's suspend or resume waits for one shard (with its
+ * retries): a shard slower than that counts as pending, and the alarm
+ * reaches it, so one dead shard does not hold up the answer.
+ */
+export const SUSPENSION_HAND_DEADLINE_MS = 5_000;
 
 /** Rows handed to a shard in one call (below MAX_SUSPENSION_ROWS). */
 const SUSPENSION_PAGE = 500;
@@ -139,16 +146,20 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
     );
     const answers = await Promise.all(
       asked.map((shard) =>
-        this.handSuspensions(shard, countFor, fromAlarm).catch(
-          (error: unknown) => {
-            log(
-              "warn",
-              "client suspensions not handed to a shard",
-              errorFields(error),
-            );
-            return null;
-          },
-        ),
+        (fromAlarm
+          ? this.handSuspensions(shard, countFor, true)
+          : this.withinDeadline(
+              this.handSuspensions(shard, countFor, false),
+              this.suspensionHandDeadlineMs(),
+            )
+        ).catch((error: unknown) => {
+          log(
+            "warn",
+            "client suspensions not handed to a shard",
+            errorFields(error),
+          );
+          return null;
+        }),
       ),
     );
     const pending: number = answers.filter((answer) => answer === null).length;
@@ -175,14 +186,18 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
    */
   protected override async requireSuspensionsAt(
     shards: readonly string[],
+    ask = false,
   ): Promise<void> {
     const newest = this.newestGen();
     if (newest === 0) {
       return;
     }
+    // `ask`: a promotion's copies, whose storage may have been wiped
+    // since they were handed the rows (a discarded copy restored again):
+    // each is asked what it holds, and handed what it lacks.
     await Promise.all(
       shards
-        .filter((shard) => this.genAt(shard) < newest)
+        .filter((shard) => ask || this.genAt(shard) < newest)
         .map((shard) => this.handSuspensions(shard, null, false)),
     );
   }
@@ -215,22 +230,41 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
   ): Promise<AppliedSuspensions> {
     for (;;) {
       const newest = this.newestGen();
-      const page = this.rowsAfter(this.genAt(shard), SUSPENSION_PAGE);
+      const from = this.genAt(shard);
+      const page = this.rowsAfter(from, SUSPENSION_PAGE);
       const last = page.length < SUSPENSION_PAGE;
       const rows = page.map(({ gen: _gen, ...row }) => row);
+      const span = {
+        from,
+        to: last ? newest : (page[page.length - 1]?.gen ?? newest),
+      };
       const call = (): Promise<AppliedSuspensions> =>
         once
-          ? this.handOnce(shard, rows, last ? countFor : null)
+          ? this.handOnce(shard, rows, last ? countFor : null, span)
           : this.callShard(shard, (stub) =>
-              stub.applyClientSuspensions(rows, last ? countFor : null),
+              stub.applyClientSuspensions(rows, last ? countFor : null, span),
             );
       // semguard: -typescript/no-await-in-loop -- pages go in order: each one's place is noted before the next
       const answer = await call();
+      // What the shard says it holds (a release before `held` says
+      // nothing: then what it was handed). Below what it was handed, its
+      // storage lost rows (a discarded copy): hand them again from there.
+      const held: number =
+        typeof answer.held === "number" ? answer.held : span.to;
+      if (held < span.to) {
+        this.sql.exec(
+          `INSERT INTO suspension_synced (shard, gen) VALUES (?, ?)
+           ON CONFLICT (shard) DO UPDATE SET gen = excluded.gen`,
+          shard,
+          held,
+        );
+        continue;
+      }
       this.sql.exec(
         `INSERT INTO suspension_synced (shard, gen) VALUES (?, ?)
          ON CONFLICT (shard) DO UPDATE SET gen = MAX(gen, excluded.gen)`,
         shard,
-        last ? newest : (page[page.length - 1]?.gen ?? newest),
+        span.to,
       );
       if (last) {
         return answer;
@@ -243,20 +277,29 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
     shard: string,
     rows: readonly ClientSuspensionRow[],
     countFor: string | null,
+    span: SuspensionSpan,
   ): Promise<AppliedSuspensions> {
+    const answer: Promise<Result<AppliedSuspensions>> = this.shard(
+      shard,
+    ).applyClientSuspensions(rows, countFor, span);
+    return unwrap(
+      await this.withinDeadline(answer, this.suspensionSyncDeadlineMs()),
+    );
+  }
+
+  /** `work`, or a rejection once `ms` passed (`work` goes on, unawaited). */
+  private async withinDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
     let timer: number | null = null;
     try {
-      return unwrap(
-        await Promise.race([
-          this.shard(shard).applyClientSuspensions(rows, countFor),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error("client suspensions: no answer in time")),
-              this.suspensionSyncDeadlineMs(),
-            );
-          }),
-        ]),
-      );
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("client suspensions: no answer in time")),
+            ms,
+          );
+        }),
+      ]);
     } finally {
       clearTimeout(timer);
     }
@@ -265,6 +308,11 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
   /** The alarm's wait for a shard (a method, so that a test can shorten it). */
   protected suspensionSyncDeadlineMs(): number {
     return SUSPENSION_SYNC_DEADLINE_MS;
+  }
+
+  /** The operator's wait for a shard (a method, so that a test can shorten it). */
+  protected suspensionHandDeadlineMs(): number {
+    return SUSPENSION_HAND_DEADLINE_MS;
   }
 
   private newestGen(): number {

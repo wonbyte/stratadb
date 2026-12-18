@@ -85,8 +85,10 @@ import { IN_DOUBT_RETRY_DELAY_MS, ShardBase } from "./base";
 import {
   applyRows,
   inDoubtOf,
+  noteHeld,
   type AppliedSuspensions,
   type ClientSuspensionRow,
+  type SuspensionSpan,
 } from "./suspensions";
 
 /**
@@ -202,15 +204,18 @@ export abstract class ShardData extends ShardBase {
   applyClientSuspensions(
     rows: readonly ClientSuspensionRow[],
     countFor: string | null = null,
+    span: SuspensionSpan | null = null,
   ): Result<AppliedSuspensions> {
     return capture(() => {
-      const applied = this.ctx.storage.transactionSync(() =>
-        applyRows(this.sql, rows),
-      );
+      const { applied, held } = this.ctx.storage.transactionSync(() => ({
+        applied: applyRows(this.sql, rows),
+        held: noteHeld(this.sql, span),
+      }));
       this.forgetWriters();
       return {
         applied,
         inDoubt: countFor === null ? 0 : inDoubtOf(this.sql, countFor),
+        held,
       };
     });
   }

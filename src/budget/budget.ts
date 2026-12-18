@@ -283,7 +283,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
    * had a budget or an OAuth grant, has no storage). Migrates one that
    * does. Reading `sqlite_master` writes nothing.
    */
-  private ready(): boolean {
+  private ready(client: string | null = null): boolean {
     const stored =
       this.sql
         .exec(
@@ -292,23 +292,36 @@ export class Budget extends DurableObject<Cloudflare.Env> {
         .toArray().length > 0;
     if (stored) {
       runMigrations(this.ctx.storage, MIGRATIONS);
-      if (!this.reconciled) {
-        // Once an instance: a change the shards were not handed (code
-        // that hands nothing over ran here) goes to them from the alarm.
-        this.reconciled = true;
-        const behind = this.ctx.storage.transactionSync(() =>
-          reconcileSuspension(this.sql),
-        );
-        if (behind) {
-          void this.ctx.storage.setAlarm(Date.now());
-        }
-      }
+      this.reconcile(client);
     }
     return stored;
   }
 
   /** Whether this instance compared the suspension with the last handed. */
   private reconciled = false;
+  /** Whether it did so knowing the client's name. */
+  private reconciledNamed = false;
+
+  /**
+   * Once an instance (and once more when the client's name is first
+   * given): a change the shards were not handed, made by code that hands
+   * nothing over (a release before the shards' check: a suspend or resume
+   * after a rollback, or a suspension that stood before this release),
+   * goes to them from the alarm (gate.ts `reconcileSuspension`).
+   */
+  private reconcile(client: string | null): void {
+    if (this.reconciledNamed || (client === null && this.reconciled)) {
+      return;
+    }
+    this.reconciled = true;
+    this.reconciledNamed = client !== null;
+    const behind = this.ctx.storage.transactionSync(() =>
+      reconcileSuspension(this.sql, client),
+    );
+    if (behind) {
+      void this.ctx.storage.setAlarm(Date.now());
+    }
+  }
 
   // The gate and the activity log (gate.ts). The methods are named
   // `gate*` so that semguard's lists of RPCs (idempotent-retries,
@@ -329,8 +342,11 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     readonly writeLimit: number | null;
     readonly cleanup?: boolean;
     readonly now?: number;
+    /** The client's name, for `reconcile` (a release before it sends none). */
+    readonly client?: string;
   }): Admission {
     runMigrations(this.ctx.storage, MIGRATIONS);
+    this.reconcile(request.client ?? null);
     const now = request.now ?? Date.now();
     return this.ctx.storage.transactionSync((): Admission => {
       lapseTickets(this.sql, now);
@@ -519,9 +535,16 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     await this.pushSuspension(true);
   }
 
-  /** The client's suspension, if one stands now, or null. Writes nothing. */
-  gateSuspension(now?: number): Suspension | null {
-    if (!this.ready()) {
+  /**
+   * The client's suspension, if one stands now, or null. Writes nothing
+   * but, once an instance, what `reconcile` finds. `client`: its name (a
+   * release before it sends none).
+   */
+  gateSuspension(
+    now?: number,
+    client: string | null = null,
+  ): Suspension | null {
+    if (!this.ready(client)) {
       return null;
     }
     return suspensionOf(this.sql, now ?? Date.now());

@@ -104,7 +104,10 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
    * Hands the feed settings to `shards` that lack them (feeds.ts).
    * @throws when one cannot be reached.
    */
-  protected abstract requireFeedsAt(shards: readonly string[]): Promise<void>;
+  protected abstract requireFeedsAt(
+    shards: readonly string[],
+    ask?: boolean,
+  ): Promise<void>;
 
   /**
    * Hands the clients' suspensions to `shards` that lack them
@@ -112,7 +115,30 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
    */
   protected abstract requireSuspensionsAt(
     shards: readonly string[],
+    ask?: boolean,
   ): Promise<void>;
+
+  /** Promotions whose copies this instance asked what they hold. */
+  private readonly copiesAsked = new Set<string>();
+
+  /**
+   * Hands a promotion's copies the feed settings and the clients'
+   * suspensions before its step. The first time in this instance, each
+   * copy is asked what it holds rather than trusted from what was noted:
+   * a copy discarded and restored again since starts with nothing, and a
+   * copy cannot be discarded while its promotion runs, so once is enough.
+   * @throws when a copy cannot be reached, as the step itself would.
+   */
+  protected async prepareCopies(promotion: {
+    readonly id: string;
+    readonly copies: readonly { readonly shard: string }[];
+  }): Promise<void> {
+    const ask = !this.copiesAsked.has(promotion.id);
+    const copies = promotion.copies.map((part) => part.shard);
+    await this.requireFeedsAt(copies, ask);
+    await this.requireSuspensionsAt(copies, ask);
+    this.copiesAsked.add(promotion.id);
+  }
 
   /**
    * The tail of the promotion steps under way: every step of a promotion
@@ -306,13 +332,9 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
             // the alarm's steps (directory.ts stepMoves, feeds.ts); no
             // call until a feed is set. A copy that cannot be reached
             // fails the step: the alarm carries on.
-            // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
-            await this.requireFeedsAt(step.copies.map((part) => part.shard));
             // And the clients' suspensions (suspensions.ts), as the alarm.
             // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
-            await this.requireSuspensionsAt(
-              step.copies.map((part) => part.shard),
-            );
+            await this.prepareCopies(step);
             // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
             terminal = await this.advancePromotion(step);
           }

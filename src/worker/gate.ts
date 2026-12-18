@@ -288,6 +288,7 @@ export async function admitWrite(ctx: RequestContext): Promise<AdmittedWrite> {
       facts: factsOf(ctx),
       writeLimit,
       cleanup: isCleanup(ctx),
+      client: ctx.client,
     });
   } catch (error) {
     log("warn", "client gate unavailable", {
@@ -432,7 +433,9 @@ async function cachedSuspension(
   }
   try {
     const stub = gateOf(ctx);
-    const suspension = viewOf(await withRetry(() => stub.gateSuspension()));
+    const suspension = viewOf(
+      await withRetry(() => stub.gateSuspension(undefined, ctx.client)),
+    );
     remember(name, suspension);
     return suspension;
   } catch (error) {
@@ -485,7 +488,9 @@ export async function suspensionOfCaller(
   const name = budgetName(ctx.client);
   try {
     const stub = gateOf(ctx);
-    const suspension = viewOf(await withRetry(() => stub.gateSuspension()));
+    const suspension = viewOf(
+      await withRetry(() => stub.gateSuspension(undefined, ctx.client)),
+    );
     remember(name, suspension);
     return suspension;
   } catch (error) {
@@ -774,7 +779,7 @@ export async function suspensionOfProposer(
   }
   try {
     const stub = budgetFor(env, budgetName(client));
-    return await withRetry(() => stub.gateSuspension());
+    return await withRetry(() => stub.gateSuspension(undefined, client));
   } catch (error) {
     log("warn", "client gate unavailable", errorFields(error));
     throw unreachable();
@@ -841,7 +846,7 @@ export async function clientActivity(
   await existing(env, name);
   const stub = budgetFor(env, budgetName(name));
   const [suspension, page] = await Promise.all([
-    withRetry(() => stub.gateSuspension()),
+    withRetry(() => stub.gateSuspension(undefined, name)),
     withRetry(() => stub.gateActivity(query)),
   ]);
   return { ...page, suspension };

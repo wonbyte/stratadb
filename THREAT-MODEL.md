@@ -156,8 +156,10 @@ and the docs site do not ship in the Worker.
   passed). The commit of a two-phase write prepared before the suspension, whose coordinator decided
   it, still lands (`shards.inDoubt`, I63). After a resume, an isolate that kept the suspended answer goes
   on refusing for up to 10 seconds, and a shard the lifting has not reached refuses writes until it
-  does. A suspension set before the shards' check was deployed is not on the shards until the operator
-  suspends the client again. On the cached path,
+  does. A suspension set before the shards' check was deployed reaches the shards only once a request of
+  the client names it to its object (or the operator suspends it again). While that deploy rolls out, a
+  write sent by a Worker of the release before carries no client (`by`), so no shard refuses it: only the
+  gate does, as before, and `drained: true` holds for this release's Workers' writes. On the cached path,
   when the client's object cannot be reached and the isolate holds no answer, the request goes through
   (fail open, logged `client gate unavailable`) and its activity entry is dropped (counted, logged
   `activity entry not recorded`), so the log can miss a write. `API_TOKEN` cannot be suspended (rotate
@@ -945,9 +947,14 @@ and the docs site do not ship in the Worker.
     newest version (each change carries a version per client, and a shard keeps only a newer one, so
     a late or repeated hand-over changes nothing). Resuming is handed over the same way, so a shard
     that missed it refuses the client's writes until the alarm reaches it. A change made by code that
-    hands nothing over (a release before this one, after a rollback) is found by the object's first
-    call after the deploy, which compares the suspension with the one last handed over, and handed
-    over from its alarm. Enforced:
+    hands nothing over (a release before this one, after a rollback, or a suspension that stood before
+    this one) is found by the object's first call after the deploy that names the client (a request of
+    the client's, the operator's look at it), which compares the suspension with the one last handed
+    over, and handed over from its alarm. A shard tells the Directory which of its rows it holds, so a
+    shard whose storage was wiped (a restored copy discarded and restored again) is handed them all
+    again: by the operator's next suspend or resume, which asks every shard, and by a promotion, which
+    asks its copies once before they serve. A write without a client (from a Worker of the release
+    before, during a deploy) is not refused by the shards. Enforced:
     `src/shard/base.ts` `writeAs`, `src/shard/suspensions.ts`, `src/directory/suspensions.ts`,
     `src/budget/budget.ts` `gateSuspend`, `gateLift`, `alarm`; modelled in `specs/kill-switch.spock`
     (`fixed`, `cached`; the check outside the write's transaction, the answer ignoring parts in doubt
@@ -960,7 +967,11 @@ and the docs site do not ship in the Worker.
     because the proposer is suspended aborts and releases the change set (`conflicted`, failure
     `client_suspended`), unless its commit was already decided, which is finished: a decided two-phase
     commit applies all its writes or none (I8), and undoing it would break that. A gate that cannot be
-    reached refuses the apply (it is retried, fail closed). Enforced: `src/coordinator/changesets.ts`
+    reached refuses the apply (it is retried, fail closed). One window remains: whether a one-slot
+    commit is in is told by a dry run of it on its shard (a replay, or not), not by a durable record,
+    so a commit the route sent before its coordinator was reset, still on its way to a shard the
+    suspension has not reached, can land after the alarm released the change set as `conflicted`;
+    once the shard holds the suspension, that commit is refused there too (I63). Enforced: `src/coordinator/changesets.ts`
     (`admit`, `settleSuspended`), `src/coordinator/kv-commits.ts` `settleUndecided`; modelled in
     `specs/changeset-approval.spock` (`fixed`; `approval_races_drain`, `recovery_ignores_suspension`,
     `ticket_only` and `shard_check_only` as bugs); tested by test/routes/changesets.test.ts ("a proposer

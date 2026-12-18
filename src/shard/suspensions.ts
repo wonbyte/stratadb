@@ -55,6 +55,19 @@ export interface AppliedSuspensions {
    * `countFor`.
    */
   readonly inDoubt: number;
+  /**
+   * The Directory's numbering of its rows (its `gen`) this shard holds
+   * every row up to: what the Directory hands it next starts there. A
+   * shard whose storage was wiped (a discarded copy) answers 0, so the
+   * Directory hands it every row again.
+   */
+  readonly held: number;
+}
+
+/** Which of the Directory's rows a hand-over carries: those after `from`, up to `to`. */
+export interface SuspensionSpan {
+  readonly from: number;
+  readonly to: number;
 }
 
 /** The most rows one hand-over carries. */
@@ -69,7 +82,46 @@ export const SHARD_SUSPENSIONS_MIGRATION_STATEMENTS: readonly string[] = [
      until INTEGER,
      scope TEXT CHECK (scope IS NULL OR scope IN ('all', 'writes'))
    ) WITHOUT ROWID`,
+  `CREATE TABLE suspension_held (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     gen INTEGER NOT NULL
+   )`,
 ];
+
+/**
+ * Notes that the shard now holds the Directory's rows up to `span.to`,
+ * if it held every row up to `span.from` (so that nothing between is
+ * missing). @returns what it holds. Run in the hand-over's transaction.
+ */
+export function noteHeld(sql: SqlStorage, span: unknown): number {
+  const held =
+    sql
+      .exec<{ gen: number }>("SELECT gen FROM suspension_held WHERE id = 1")
+      .toArray()[0]?.gen ?? 0;
+  if (span === null || span === undefined) {
+    return held;
+  }
+  const s = span as Partial<SuspensionSpan>;
+  if (
+    typeof s.from !== "number" ||
+    typeof s.to !== "number" ||
+    !Number.isSafeInteger(s.from) ||
+    !Number.isSafeInteger(s.to) ||
+    s.from < 0 ||
+    s.to < s.from
+  ) {
+    throw new DomainError("invalid_request", "malformed suspensions");
+  }
+  if (held < s.from || s.to <= held) {
+    return held;
+  }
+  sql.exec(
+    `INSERT INTO suspension_held (id, gen) VALUES (1, ?)
+     ON CONFLICT (id) DO UPDATE SET gen = excluded.gen`,
+    s.to,
+  );
+  return s.to;
+}
 
 /** The clients whose suspensions a shard holds: client -> until (null: none). */
 export type SuspendedWriters = ReadonlyMap<string, number | null>;

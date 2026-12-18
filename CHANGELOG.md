@@ -23,11 +23,17 @@ changes.
   same way and answers `shards` too. A shard the hand-over missed keeps
   the gate's protection and is reached again from the client object's
   and the Directory's alarms; the record survives slot moves, carves,
-  promotions and restores, and a suspend or resume made by an older
-  release after a rollback reaches the shards once this one is deployed
-  again. Reads still stop within about 10 seconds. A
-  suspension set before this release is not on the shards until the
-  client is suspended again (docs/runbook.md, "An agent misbehaves").
+  promotions and restores (a discarded copy restored again is handed
+  them before it is promoted), and a suspend or resume made by an older
+  release after a rollback, like a suspension that stood before this
+  release, reaches the shards once a request of the client names it to
+  its object. Reads still stop within about 10 seconds. While this
+  release rolls out, writes sent by Workers of the release before are
+  stopped by the gate only (docs/runbook.md, "An agent misbehaves").
+- Fixed: a restored copy discarded and restored again after it had been
+  handed the feed settings was promoted without them, so search and the
+  change push stayed off on it: a promotion now hands its copies the
+  settings whatever was noted before.
   For a client off the exact path, a drained answer's `effectiveBy` is the
   call's time plus 10 seconds: what an isolate may still let through
   until then is reads and requests that write to no shard. THREAT-MODEL.md

@@ -467,7 +467,7 @@ export class Sim {
         this.model.violation(
           `${actor.name} ${request.method} ${request.path}: answered ${answer.status} while ${actor.client} was suspended (${suspension.scope}, sent at tick ${invokedAt}, suspend answered at ${suspension.answeredAt}${suspension.effectiveBy === null ? "" : `, effective by ${suspension.effectiveBy}, sent at ${sentAt}`})`,
         );
-      } else if (!dryRun && checkedByShard(request, answer.status)) {
+      } else if (!dryRun && checkedByShard(request)) {
         // Failing open at the gate lets nothing through the shards once
         // the suspension drained (I63).
         const onShard = this.model.mustRefuseOnShard(
@@ -2853,17 +2853,17 @@ function lettingGo(request: Request): boolean {
 /**
  * Writes the shards refuse themselves once they hold a suspension
  * (src/shard/suspensions.ts): those that land a key, an account, a
- * transfer's legs, a lease or a queue item. Not a change set's staging
- * or a minted token (no shard write), nor a transfer held for approval
- * (202, whose legs a later decision applies).
+ * transfer's legs (a transfer held for approval too: its 202 comes after
+ * its debit leg is held, a prepare the shard refuses), a lease or a queue
+ * item. Not a change set's staging or a minted token (no shard write).
  */
-function checkedByShard(request: Request, status: number): boolean {
+function checkedByShard(request: Request): boolean {
   const { method, path } = request;
   return (
     ((method === "PUT" || method === "DELETE") && path.startsWith("/kv/")) ||
     (method === "POST" && path === "/transactions/commit") ||
     (method === "PUT" && path.startsWith("/ledger/accounts/")) ||
-    (method === "POST" && path === "/ledger/transfers" && status !== 202) ||
+    (method === "POST" && path === "/ledger/transfers") ||
     (method === "POST" &&
       (/^\/leases\/[^/]+\/(acquire|renew)$/.test(path) ||
         /^\/queues\/[^/]+\/(items|claim)$/.test(path) ||

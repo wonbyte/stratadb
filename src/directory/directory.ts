@@ -146,14 +146,9 @@ export class Directory extends DirectorySuspensions {
           if (promotion !== null) {
             // The copies have the feed settings before they serve
             // (feeds.ts); no call until a feed is set.
-            await this.requireFeedsAt(
-              promotion.copies.map((part) => part.shard),
-            );
             // And the clients' suspensions (suspensions.ts): a restored
-            // copy starts with none.
-            await this.requireSuspensionsAt(
-              promotion.copies.map((part) => part.shard),
-            );
+            // copy starts with none (promotions.ts prepareCopies).
+            await this.prepareCopies(promotion);
             await this.advancePromotion(promotion);
           }
         });

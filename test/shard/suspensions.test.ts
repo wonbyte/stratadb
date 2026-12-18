@@ -51,7 +51,7 @@ describe("a shard's suspensions", () => {
     );
     expect(
       valueOf(await shard.applyClientSuspensions([row(client, 1, "writes")])),
-    ).toEqual({ applied: 1, inDoubt: 0 });
+    ).toEqual({ applied: 1, inDoubt: 0, held: 0 });
     expect(
       codeOf(
         await shard.putValue(key, "v2", { kind: "any" }, "idem-2", {
@@ -113,14 +113,14 @@ describe("a shard's suspensions", () => {
     // An older suspension, handed late, does not come back.
     expect(
       valueOf(await shard.applyClientSuspensions([row(client, 1, "all")])),
-    ).toEqual({ applied: 0, inDoubt: 0 });
+    ).toEqual({ applied: 0, inDoubt: 0, held: 0 });
     valueOf(await put(unique("i")));
     valueOf(await shard.applyClientSuspensions([row(client, 3, "all")]));
     expect(codeOf(await put(unique("i")))).toBe("client_suspended");
     // Idempotent.
     expect(
       valueOf(await shard.applyClientSuspensions([row(client, 3, "all")])),
-    ).toEqual({ applied: 0, inDoubt: 0 });
+    ).toEqual({ applied: 0, inDoubt: 0, held: 0 });
     // One whose end has passed stops nothing (the clock decides only
     // whether it stands).
     valueOf(
@@ -159,7 +159,7 @@ describe("a shard's suspensions", () => {
       valueOf(
         await shard.applyClientSuspensions([row(client, 1, "all")], client),
       ),
-    ).toEqual({ applied: 1, inDoubt: 1 });
+    ).toEqual({ applied: 1, inDoubt: 1, held: 0 });
     // Its coordinator decided commit: the decision is applied.
     valueOf(
       await shard.commitKvPart(
@@ -180,6 +180,28 @@ describe("a shard's suspensions", () => {
       valueOf(
         await shard.applyClientSuspensions([row(client, 1, "all")], client),
       ),
-    ).toEqual({ applied: 0, inDoubt: 0 });
+    ).toEqual({ applied: 0, inDoubt: 0, held: 0 });
+  });
+
+  it("says which of the Directory's rows it holds, and never skips a gap", async () => {
+    const shard = await freshShard();
+    const client = unique("sus");
+    const apply = async (from: number, to: number) =>
+      valueOf(
+        await shard.applyClientSuspensions([row(client, to, "all")], null, {
+          from,
+          to,
+        }),
+      ).held;
+    expect(await apply(0, 3)).toBe(3);
+    // Rows after 5 to a shard that holds up to 3: rows 4 and 5 are
+    // missing, so it still says 3, and is handed them again from there.
+    expect(await apply(5, 8)).toBe(3);
+    expect(await apply(3, 8)).toBe(8);
+    // An older span changes nothing.
+    expect(await apply(0, 2)).toBe(8);
+    expect(
+      codeOf(await shard.applyClientSuspensions([], null, { from: 4, to: 2 })),
+    ).toBe("invalid_request");
   });
 });

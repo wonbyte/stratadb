@@ -836,6 +836,33 @@ export async function verify(
         "client_suspended",
       );
     }
+    if (steps.hasFeature("shardSuspensions")) {
+      // Whichever release suspended it (one before the shards' check
+      // hands nothing over), the client's request just now named it to
+      // its object, whose alarm hands the suspension to the shards.
+      await runEveryAlarm();
+      const scopeIn = async (stub: DurableObjectStub): Promise<unknown> =>
+        runInDurableObject(
+          stub,
+          (_instance, state) =>
+            state.storage.sql
+              .exec(
+                "SELECT scope FROM client_suspensions WHERE client = ?",
+                manifest.suspended,
+              )
+              .toArray()[0]?.["scope"] ?? null,
+        );
+      steps.equal(
+        "a suspended client's suspension is on the Directory",
+        await scopeIn(directoryObject()),
+        "all",
+      );
+      steps.equal(
+        "a suspended client's suspension is on the shards",
+        await scopeIn(env.SHARD.get(env.SHARD.idFromName("shard-0"))),
+        "all",
+      );
+    }
   }
   if (manifest.minted !== null) {
     const who = await steps.json(

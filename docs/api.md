@@ -456,7 +456,12 @@ write nothing: the shard keeps the suspensions in memory. The answer's
 is handed it again within about 10 seconds of being reachable; until
 then the gate below still applies there. `inDoubt` counts the client's
 parts of multi-shard writes (transfers, multi-slot commits) prepared
-before the hand-over: their coordinator decided them, and they land.
+before the hand-over and still waiting for their coordinator's decision:
+each lands if its coordinator commits it (a commit is never refused) and
+is released if it aborts. During a deploy, a write sent by a Worker of
+the release before this one carries no client for the shards to check,
+so only the gate below stops it: `drained: true` holds for writes sent
+by this release's Workers.
 Its reads stop within about 10 seconds (the shards check writes only),
 and, on a shard not yet reached, how fast its writes stop depends on the
 client:

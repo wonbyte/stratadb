@@ -278,23 +278,29 @@ export function bumpSuspension(sql: SqlStorage, client: string | null): number {
  * a rollback: its resume would leave the shards refusing, its suspend
  * leave them open), or an end that passed and was cleared. Bumps the
  * version, so that the alarm hands the suspension as it stands to the
- * shards. @returns whether it did. Run in a transaction.
+ * shards. `client`: the name, when the caller knows it (without one, a
+ * change can be handed over only if an earlier version named it).
+ * @returns whether it did. Run in a transaction.
  */
-export function reconcileSuspension(sql: SqlStorage): boolean {
+export function reconcileSuspension(
+  sql: SqlStorage,
+  client: string | null,
+): boolean {
   const push = sql
     .exec<{
       client: string | null;
       state: string;
     }>("SELECT client, state FROM suspension_push WHERE id = 1")
     .toArray()[0];
-  if (
-    push === undefined ||
-    push.client === null ||
-    push.state === suspensionState(sql)
-  ) {
+  const state = suspensionState(sql);
+  // Nothing was ever handed over: only a standing suspension (set by a
+  // release before the shards' check) needs handing, and only once the
+  // client's name is known.
+  const behind = push === undefined ? state !== "" : push.state !== state;
+  if (!behind || (client === null && (push?.client ?? null) === null)) {
     return false;
   }
-  bumpSuspension(sql, null);
+  bumpSuspension(sql, client);
   return true;
 }
 

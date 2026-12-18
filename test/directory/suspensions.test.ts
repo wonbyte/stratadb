@@ -167,4 +167,86 @@ describe("client suspensions in the directory", () => {
     expect(await refuses("shard-1", other)).toBe(true);
     expect(await refuses("shard-1", client)).toBe(false);
   });
+
+  it("hand a shard whose storage was wiped every row again, though it was noted as having them", async () => {
+    await directory().getMap();
+    const client = unique("dsus");
+    await directory().setClientSuspension(suspension(client));
+    expect(await refuses("shard-2", client)).toBe(true);
+    // Its storage lost the rows (as a discarded copy's): the Directory
+    // still notes it as up to date.
+    await runInDurableObject(shardStub("shard-2"), (instance, state) => {
+      state.storage.sql.exec("DELETE FROM client_suspensions");
+      state.storage.sql.exec("DELETE FROM suspension_held");
+      Reflect.get(instance, "forgetWriters").call(instance);
+    });
+    expect(await refuses("shard-2", client)).toBe(false);
+    // The next operator's call asks every shard, which says what it holds.
+    await directory().setClientSuspension(suspension(unique("dsus")));
+    expect(await refuses("shard-2", client)).toBe(true);
+  });
+
+  it("reach a copy discarded and restored again before it is promoted", async () => {
+    await directory().getMap();
+    const client = unique("dsus");
+    await directory().setClientSuspension(suspension(client));
+    const source = "shard-1";
+    const copy = `${source}-promoted-sus`;
+    const restore = async (): Promise<void> => {
+      const { currentLsn } = await shardStub(source).flushLog();
+      unwrap(await shardStub(copy).restoreFrom(source, { lsn: currentLsn }));
+    };
+    const held = (): Promise<number> =>
+      runInDurableObject(
+        shardStub(copy),
+        (_instance, state) =>
+          state.storage.sql
+            .exec(
+              "SELECT COUNT(*) AS n FROM client_suspensions WHERE client = ?",
+              client,
+            )
+            .one()["n"] as number,
+      );
+    await restore();
+    // Handed the rows as a promotion's copy would be, then discarded.
+    await runInDurableObject(directory(), (instance: Directory) =>
+      instance["requireSuspensionsAt"]([copy]),
+    );
+    expect(await held()).toBe(1);
+    unwrap(await shardStub(copy).discardCopy());
+    await restore();
+    expect(await held()).toBe(0);
+    await runInDurableObject(directory(), (_instance, state) =>
+      state.storage.deleteAlarm(),
+    );
+    unwrap(await directory().promote(copy));
+    expect(await held()).toBe(1);
+  });
+
+  it("answer the operator without waiting out a shard that does not answer", async () => {
+    await directory().getMap();
+    const client = unique("dsus");
+    const fanout = await runInDurableObject(
+      directory(),
+      async (instance: Directory) => {
+        instance["suspensionHandDeadlineMs"] = () => 50;
+        const real = instance["callShard"];
+        instance["callShard"] = ((shard: string, ...rest: unknown[]) =>
+          shard === "shard-3"
+            ? new Promise<never>(() => undefined)
+            : Reflect.apply(real, instance, [shard, ...rest])) as typeof real;
+        try {
+          return await instance.setClientSuspension(suspension(client));
+        } finally {
+          instance["callShard"] = real;
+        }
+      },
+    );
+    expect(fanout).toMatchObject({
+      shards: INITIAL_SHARD_COUNT,
+      reached: INITIAL_SHARD_COUNT - 1,
+      pending: 1,
+    });
+    expect(await refuses("shard-0", client)).toBe(true);
+  });
 });

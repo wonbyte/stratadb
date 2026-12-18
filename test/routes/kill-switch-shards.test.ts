@@ -11,7 +11,10 @@ import { env } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { budgetFor, budgetName } from "../../src/budget/budget";
-import { clearSuspensionCache } from "../../src/worker/gate";
+import {
+  clearSuspensionCache,
+  rememberFreeForTests,
+} from "../../src/worker/gate";
 import { clearClientCache } from "../../src/worker/clients";
 import { DRY_RUN_HEADER } from "../../src/worker/dry-run";
 import {
@@ -284,6 +287,7 @@ describe("a suspension on the shards", () => {
       state.storage.sql.exec("DELETE FROM suspension WHERE id = 1");
       // This release starts again on that storage: a new instance.
       Reflect.set(instance, "reconciled", false);
+      Reflect.set(instance, "reconciledNamed", false);
     });
     clearSuspensionCache();
     expect(
@@ -296,5 +300,38 @@ describe("a suspension on the shards", () => {
     expect(
       await status(await as(agent.token, "PUT", `/kv/${key}`, "v")),
     ).toEqual([201, null]);
+  });
+
+  it("hands the shards a suspension that stood before the shards' check, once the client's request names it", async () => {
+    const agent = await createClient();
+    const key = unique("kss/pre");
+    const stub = budgetFor(env, budgetName(agent.name));
+    // The object's schema, as a release before the shards' check made
+    // it: nothing handed over (no name given).
+    await stub.gateSuspend({ reason: null, until: null, scope: "all" }, 0);
+    await stub.gateResume();
+    // A release before the shards' check suspended it: a row in the
+    // object, nothing handed over, no version.
+    await runInDurableObject(stub, (instance, state) => {
+      state.storage.sql.exec("DELETE FROM suspension_push");
+      state.storage.sql.exec(
+        "INSERT INTO suspension (id, since, reason, until, scope) VALUES (1, 1, NULL, NULL, 'all')",
+      );
+      // This release starts on that storage: a new instance.
+      Reflect.set(instance, "reconciled", false);
+      Reflect.set(instance, "reconciledNamed", false);
+    });
+    clearSuspensionCache();
+    // The client's request asks its object, naming it: refused there.
+    expect(
+      await status(await as(agent.token, "PUT", `/kv/${key}`, "v")),
+    ).toEqual([403, "client_suspended"]);
+    // Its alarm hands the suspension over: an isolate that still takes
+    // the client for free is stopped by the shards.
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    rememberFreeForTests(agent.name);
+    expect(
+      await status(await as(agent.token, "PUT", `/kv/${key}`, "v")),
+    ).toEqual([403, "client_suspended"]);
   });
 });

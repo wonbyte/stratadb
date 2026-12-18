@@ -556,9 +556,10 @@ on. Read the answer:
   Send the same call again (it is idempotent) until `pending` is 0.
 - `"drained":false` with `shards.inDoubt` above 0: that many parts of
   the client's multi-shard writes (transfers, multi-slot commits) were
-  prepared before the suspension; their coordinators decided them, and
-  they land (a decided commit is never undone). Send the call again in a
-  few seconds; they are settled within a coordinator's retry.
+  prepared before the suspension and wait for their coordinator: each
+  lands if it commits (a commit is never refused or undone) and is
+  released if it aborts. Send the call again in a few seconds; they are
+  settled within a coordinator's retry.
 - `"exact":true` (a client with `writesPerHour` or `exactSuspension: true`
   in its policy): besides, from the answer on, no write of it is admitted
   at its gate, even on a shard the suspension has not reached;
@@ -571,8 +572,14 @@ on. Read the answer:
   through until the object is back (the logs say `client gate
 unavailable`).
 
-A suspension set before the release with the shards' check is not on the
-shards (its answer had no `shards`): suspend such a client again.
+A suspension set by a release before the shards' check (one whose answer
+had no `shards`) reaches the shards from the client's object once the
+client's next request names it to the object; suspend the client again
+to hand it over at once. While a deploy of the release with the shards'
+check is rolling out, a write sent by a Worker still on the release
+before carries no client for the shards to check: only the gate stops
+it, as before, so suspend again once the deploy is done to be sure of
+`drained: true`.
 
 Its reads (scope `"all"`) stop within 10 seconds either way. A
 suspended client may still release its leases, ack or release queue

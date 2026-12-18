@@ -436,6 +436,10 @@ export abstract class ShardBackup extends ShardPlacement {
     if (name !== null) {
       this.keepName(name);
     }
+    // The clients' suspensions went with the rest: what this instance
+    // kept of them in memory too (the Directory hands them again before
+    // the copy serves, promotions.ts prepareCopies).
+    this.forgetWriters();
     log("info", "restored copy discarded", { shard: this.shardName() });
     return { ok: true, value: undefined };
   }

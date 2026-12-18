@@ -664,6 +664,7 @@ export class ChangesetEngine {
     const admission = await budgetStub(this.env, row.client).gateAdmit({
       facts: facts ?? recoveryFacts(requestId, keys),
       writeLimit: null,
+      client: row.client,
     });
     return admission.admitted ? admission.ticket : "suspended";
   }
@@ -718,6 +719,11 @@ export class ChangesetEngine {
       });
       decided = state === "committed";
     } else {
+      // Whether the one-slot commit is in, by a dry run of it: a replay
+      // or not. Not a durable record: a commit the route sent before this
+      // object was reset, still on its way to a shard the suspension has
+      // not reached, can land after this releases the change set; once
+      // the shard holds the suspension, it refuses it (THREAT-MODEL I64).
       try {
         decided = (
           await callOwner(
