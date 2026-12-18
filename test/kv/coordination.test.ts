@@ -266,9 +266,63 @@ describe("leases, time injected", () => {
       `${tag}:k`,
       { kind: "any" },
       autoKey(),
-      { name, fencingToken: grant.token },
+      { fence: { name, fencingToken: grant.token } },
     );
     expect(codeOf(lateDelete)).toBe("lease_lost");
+  });
+
+  it("checks the fence in a dry run's rehearsal as in the write", async () => {
+    const shard = await freshShard();
+    const tag = unique("{lease-dry}");
+    const name = `${tag}:lock`;
+    const key = `${tag}:k`;
+    const first = unwrap(
+      await shard.acquireLease({ name, holder: "a", ttlMs: 10_000 }, autoKey()),
+    );
+    unwrap(
+      await shard.releaseLease({ name, fencingToken: first.token }, autoKey()),
+    );
+    const held = unwrap(
+      await shard.acquireLease({ name, holder: "b", ttlMs: 10_000 }, autoKey()),
+    );
+    const stale = { name, fencingToken: first.token };
+    const live = { name, fencingToken: held.token };
+    const commit = (fencingToken: number) =>
+      shard.dryRunCommit(
+        {
+          reads: [],
+          writes: [{ key, value: "c" }],
+          idempotencyKey: autoKey(),
+          fingerprint: "dry-fenced",
+        },
+        { name, fencingToken },
+      );
+    // A stale token is refused by every rehearsal, as by the write.
+    expect(
+      codeOf(
+        await shard.dryRunPut(key, "v", { kind: "any" }, autoKey(), {
+          fence: stale,
+        }),
+      ),
+    ).toBe("lease_lost");
+    expect(
+      codeOf(
+        await shard.dryRunDelete(key, { kind: "any" }, autoKey(), {
+          fence: stale,
+        }),
+      ),
+    ).toBe("lease_lost");
+    expect(codeOf(await commit(first.token))).toBe("lease_lost");
+    // The holder's token passes, and the rehearsal writes nothing.
+    expect(
+      unwrap(
+        await shard.dryRunPut(key, "v", { kind: "any" }, autoKey(), {
+          fence: live,
+        }),
+      ).outcome,
+    ).toBe("created");
+    expect(codeOf(await commit(held.token))).toBe("ok");
+    expect(unwrap(await shard.getValue(key, null)).version).toBeNull();
   });
 });
 
@@ -658,6 +712,48 @@ describe("leases and queues through a promotion", () => {
 });
 
 describe("lease and queue routes", () => {
+  it("rehearses a fenced write with the fence checked, and has no dry run of its own", async () => {
+    const tag = unique("{route-dry}");
+    const lease = encodeURIComponent(`${tag}:lock`);
+    const key = encodeURIComponent(`${tag}:data`);
+    const acquire = await callJson("POST", `/leases/${lease}/acquire`, {
+      holder: "a",
+      ttlMs: 10_000,
+    });
+    const { token } = await acquire.json<{ token: number }>();
+    const dryPut = (fencingToken: number) =>
+      call(`/kv/${key}`, {
+        method: "PUT",
+        headers: {
+          "x-stratadb-dry-run": "true",
+          "x-stratadb-fence": `${lease}=${fencingToken}`,
+        },
+        body: "x",
+      });
+    const stale = await dryPut(token + 1);
+    expect(stale.status).toBe(409);
+    expect((await stale.json<ErrorBody>()).error).toBe("lease_lost");
+    const live = await dryPut(token);
+    expect(live.status).toBe(200);
+    expect(await live.json()).toMatchObject({ dryRun: true });
+    const read = await call(`/kv/${key}`);
+    expect(read.status).toBe(404);
+    await read.body?.cancel();
+    for (const path of [
+      `/leases/${lease}/acquire`,
+      `/queues/${encodeURIComponent(`${tag}:jobs`)}/items`,
+    ]) {
+      const refused = await callJson(
+        "POST",
+        path,
+        { holder: "b", ttlMs: 10_000, value: 1 },
+        { "x-stratadb-dry-run": "true" },
+      );
+      expect(refused.status, path).toBe(400);
+      await refused.body?.cancel();
+    }
+  });
+
   it("refuses a malformed fence header before any write", async () => {
     const key = unique("{route-fence}:data");
     const response = await call(`/kv/${encodeURIComponent(key)}`, {

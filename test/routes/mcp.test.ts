@@ -167,7 +167,7 @@ describe("MCP protocol", () => {
       tools: {
         name: string;
         description: string;
-        inputSchema: { type: string };
+        inputSchema: { type: string; properties?: Record<string, unknown> };
         annotations: Record<string, boolean>;
       }[];
     };
@@ -196,6 +196,7 @@ describe("MCP protocol", () => {
       "queue_extend",
       "queue_stats",
       "queue_dead",
+      "kv_undo",
       "whoami",
     ]);
     const reads = new Set([
@@ -227,6 +228,15 @@ describe("MCP protocol", () => {
     expect(
       byName.get("ledger_create_account")?.annotations["destructiveHint"],
     ).toBe(false);
+    expect(byName.get("kv_undo")?.annotations["destructiveHint"]).toBe(true);
+    // Every key-value and ledger write tool takes a dry run; the lease
+    // and queue routes have none.
+    for (const entry of listed.tools) {
+      expect(
+        entry.inputSchema.properties?.["dry_run"] !== undefined,
+        entry.name,
+      ).toBe(!reads.has(entry.name) && !/^(lease|queue)_/.test(entry.name));
+    }
     expect(
       byName.get("transaction_commit")?.annotations["idempotentHint"],
     ).toBe(false);
@@ -873,5 +883,129 @@ describe("MCP tool requests (injected route)", () => {
       retryAfter: 1,
       idempotencyKey: "mine-1",
     });
+  });
+});
+
+describe("MCP dry runs, attribution and undo", () => {
+  it("dry-runs every write tool, writing nothing", async () => {
+    const tag = unique("mdry");
+    const key = `{${tag}}:k`;
+    expect(
+      await ok("kv_put", { key, value: "v", dry_run: true }),
+    ).toMatchObject({ dryRun: true, key, outcome: "created" });
+    expect(await ok("kv_get", { key })).toMatchObject({ found: false });
+    await ok("kv_put", { key, value: "v" });
+    expect(await ok("kv_delete", { key, dry_run: true })).toMatchObject({
+      dryRun: true,
+      outcome: "deleted",
+    });
+    expect(
+      await ok("transaction_commit", {
+        writes: [{ key, value: "2" }],
+        dry_run: true,
+      }),
+    ).toMatchObject({ dryRun: true, outcome: "committed" });
+    expect(await ok("kv_get", { key })).toMatchObject({ value: "v" });
+    // A refusal is the write's own.
+    expect(
+      (
+        await failed("kv_put", {
+          key,
+          value: "3",
+          if_absent: true,
+          dry_run: true,
+        })
+      )["error"],
+    ).toBe("precondition_failed");
+
+    const mint = unique("mdm");
+    const alice = unique("mda");
+    expect(
+      await ok("ledger_create_account", {
+        account_id: alice,
+        dry_run: true,
+      }),
+    ).toMatchObject({ dryRun: true, outcome: "created" });
+    expect(
+      (await failed("ledger_get_account", { account_id: alice }))["error"],
+    ).toBe("account_not_found");
+    await ok("ledger_create_account", { account_id: mint, kind: "system" });
+    await ok("ledger_create_account", { account_id: alice });
+    expect(
+      await ok("ledger_transfer", {
+        transfer_id: unique("mdt"),
+        from_account: mint,
+        to_account: alice,
+        amount: 5,
+        dry_run: true,
+      }),
+    ).toMatchObject({ dryRun: true, outcome: "committed" });
+    expect(await ok("ledger_get_account", { account_id: alice })).toMatchObject(
+      { balance: 0 },
+    );
+  });
+
+  it("lets a read-only client dry-run a write tool", async () => {
+    const token = await scopedToken({ readOnly: true });
+    const key = `{${unique("mro")}}:k`;
+    expect(
+      await ok("kv_put", { key, value: "v", dry_run: true }, token),
+    ).toMatchObject({ dryRun: true, outcome: "created" });
+    expect((await failed("kv_put", { key, value: "v" }, token))["error"]).toBe(
+      "forbidden",
+    );
+  });
+
+  it("filters the feed by client and undoes one client's changes", async () => {
+    const prefix = `{${unique("mun")}}:`;
+    await ok("kv_put", { key: `${prefix}a`, value: "0" });
+    const feed = await ok("kv_changes", { prefix });
+    const point = feed["cursor"];
+    const token = await scopedToken({ keys: [prefix] });
+    await ok("kv_put", { key: `${prefix}a`, value: "1" }, token);
+    await ok("kv_put", { key: `${prefix}b`, value: "1" }, token);
+    const whoami = await ok("whoami", {}, token);
+    const changes = await ok("kv_changes", {
+      prefix,
+      cursor: point,
+      by: whoami["client"],
+    });
+    expect(changes["changes"]).toEqual([
+      expect.objectContaining({ key: `${prefix}a`, by: whoami["client"] }),
+      expect.objectContaining({ key: `${prefix}b`, by: whoami["client"] }),
+    ]);
+
+    const planned = await ok(
+      "kv_undo",
+      { cursors: [point], prefix, by: whoami["client"], dry_run: true },
+      token,
+    );
+    expect(planned).toMatchObject({ dryRun: true, outcome: "undone" });
+    expect(await ok("kv_get", { key: `${prefix}b` })).toMatchObject({
+      found: true,
+    });
+    const undone = await ok(
+      "kv_undo",
+      { cursors: [point], prefix, by: whoami["client"] },
+      token,
+    );
+    expect(undone).toMatchObject({ outcome: "undone", replayed: false });
+    expect(typeof undone["idempotencyKey"]).toBe("string");
+    expect(await ok("kv_get", { key: `${prefix}a` })).toMatchObject({
+      value: "0",
+    });
+    expect(await ok("kv_get", { key: `${prefix}b` })).toMatchObject({
+      found: false,
+    });
+    // Outside the token's prefix: refused, nothing read.
+    expect(
+      (
+        await failed(
+          "kv_undo",
+          { cursors: [point], keys: [`{${unique("x")}}:k`] },
+          token,
+        )
+      )["error"],
+    ).toBe("forbidden");
   });
 });

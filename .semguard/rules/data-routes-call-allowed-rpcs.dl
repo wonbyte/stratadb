@@ -13,7 +13,11 @@
 % `createAccount`, `getAccount`, `listEntries` and `transfer`, and the
 % lease and queue RPCs (`getLease`, `acquireLease`, `renewLease`,
 % `releaseLease`, `enqueueItem`, `claimItems`, `ackItem`, `releaseItem`,
-% `extendClaim`, `queueStats`, `listDead`, `requeueDead`, `deleteDead`); the
+% `extendClaim`, `queueStats`, `listDead`, `requeueDead`, `deleteDead`);
+% dry runs, which write nothing (src/shard/base.ts `rehearse`, semguard
+% dry-runs-write-nothing): `dryRunPut`, `dryRunDelete`, `dryRunCommit`,
+% `dryRunKvPart`, `dryRunCreateAccount`, `dryRunTransfer` and
+% `dryRunPrepareTransfer` (THREAT-MODEL.md, I27); the
 % callback is a function written in place (whose parameter can be
 % followed); and `coordinatorFor(...)` is only ever the receiver of a
 % `.run(...)` (a transfer) or `.runKv(...)` (a multi-slot commit) call. A
@@ -29,6 +33,9 @@ allowed("getValue"). allowed("readLatest"). allowed("putValue").
 allowed("deleteValue"). allowed("readKeys"). allowed("readSlots").
 allowed("scanKeys"). allowed("kvChanges"). allowed("commitKeys"). allowed("createAccount").
 allowed("getAccount"). allowed("listEntries"). allowed("transfer").
+allowed("dryRunPut"). allowed("dryRunDelete"). allowed("dryRunCommit").
+allowed("dryRunKvPart"). allowed("dryRunCreateAccount"). allowed("dryRunTransfer").
+allowed("dryRunPrepareTransfer").
 allowed("getLease"). allowed("acquireLease"). allowed("renewLease").
 allowed("releaseLease"). allowed("enqueueItem"). allowed("claimItems").
 allowed("ackItem"). allowed("releaseItem"). allowed("extendClaim").

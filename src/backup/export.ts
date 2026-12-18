@@ -132,6 +132,12 @@ export type KvExportRecord = ExportRecordBase & {
   readonly written_at: number;
   readonly expires_at: number | null;
   readonly blob: boolean;
+  /**
+   * The client that wrote the version (attribution); null for one written
+   * before it was recorded. Added without a schema version change: a
+   * consumer that does not know it ignores it.
+   */
+  readonly written_by: string | null;
 };
 
 /** One version of an account's balance. Natural key: `(account_id, version)`. */
@@ -143,6 +149,8 @@ export type AccountExportRecord = ExportRecordBase & {
   readonly kind: string;
   readonly balance: number;
   readonly version: number;
+  /** The client that opened the account; null when not recorded. */
+  readonly created_by: string | null;
 };
 
 /** One ledger entry. Natural key: `(account_id, version)`. */
@@ -156,6 +164,8 @@ export type EntryExportRecord = ExportRecordBase & {
   readonly counterparty: string;
   readonly amount: number;
   readonly balance_after: number;
+  /** The client that sent the transfer; null when not recorded. */
+  readonly written_by: string | null;
 };
 
 /**
@@ -703,6 +713,15 @@ function nullableNumberAt(
   return value === null || value === undefined ? null : Number(value);
 }
 
+/** A string column that may be null or missing (an older row image). */
+function nullableStringAt(
+  row: readonly (string | number | null)[],
+  index: number,
+): string | null {
+  const value = row[index];
+  return typeof value === "string" ? value : null;
+}
+
 /**
  * Turns one change record into an export record, or null for one that is
  * not exported (an internal table, or a physical removal). Positions are
@@ -726,7 +745,7 @@ export function toExportRecord(
   switch (record.table) {
     case "kv_versions": {
       // key, seq, slot, value, written_at, superseded_seq, superseded_at,
-      // expires_at, blob. A commit inserts a version with superseded_seq
+      // expires_at, blob, written_by. A commit inserts a version with superseded_seq
       // null (kv.ts), and the only update of a version sets it, when a
       // later version supersedes it: a "put" with it set is that update,
       // the version itself unchanged and exported already. (A slot
@@ -749,10 +768,11 @@ export function toExportRecord(
         written_at: numberAt(row, 4),
         expires_at: nullableNumberAt(row, 7),
         blob,
+        written_by: nullableStringAt(row, 9),
       };
     }
     case "accounts":
-      // account_id, slot, kind, balance, version
+      // account_id, slot, kind, balance, version, created_by
       return {
         ...base,
         tbl: "accounts",
@@ -762,10 +782,11 @@ export function toExportRecord(
         kind: stringAt(row, 2),
         balance: numberAt(row, 3),
         version: numberAt(row, 4),
+        created_by: nullableStringAt(row, 5),
       };
     case "entries":
       // account_id, version, slot, transfer_id, counterparty, amount,
-      // balance_after
+      // balance_after, written_by
       return {
         ...base,
         tbl: "entries",
@@ -777,6 +798,7 @@ export function toExportRecord(
         counterparty: stringAt(row, 4),
         amount: numberAt(row, 5),
         balance_after: numberAt(row, 6),
+        written_by: nullableStringAt(row, 7),
       };
     default:
       return null;

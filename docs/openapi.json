@@ -315,6 +315,9 @@
           },
           {
             "$ref": "#/components/parameters/Fence"
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
           }
         ],
         "requestBody": {
@@ -335,7 +338,7 @@
         },
         "responses": {
           "200": {
-            "description": "Updated, or a replay of an earlier request with the same `Idempotency-Key` (`Idempotent-Replayed: true`)",
+            "description": "Updated, or a replay of an earlier request with the same `Idempotency-Key` (`Idempotent-Replayed: true`) A dry run answers 200 with `dryRun: true`.",
             "headers": {
               "ETag": {
                 "$ref": "#/components/headers/ETag"
@@ -350,7 +353,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PutResult"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/PutResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunResult"
+                    }
+                  ]
                 }
               }
             }
@@ -422,6 +432,9 @@
           },
           {
             "$ref": "#/components/parameters/Fence"
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
           }
         ],
         "responses": {
@@ -459,6 +472,16 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "200": {
+            "description": "A dry run: what the write would do, nothing written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DryRunResult"
+                }
+              }
+            }
           }
         }
       }
@@ -589,6 +612,16 @@
               "maximum": 25,
               "default": 0
             }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "description": "Only the changes this client made (a client name); the cursor still moves past the others.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            }
           }
         ],
         "responses": {
@@ -610,6 +643,153 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/kv-undo": {
+      "post": {
+        "tags": ["kv"],
+        "operationId": "kvUndo",
+        "summary": "Put keys back as they were at a change-feed cursor",
+        "description": "Restores every key the feed of `prefix` shows changed after the cursor (only those `by` changed, when given), or the listed `keys`, to what a read at the cursor saw: keys created since are deleted, deleted ones come back. One commit conditioned on every key still being at the version the undo read: if any changed meanwhile, nothing is undone and 409 `transaction_conflict` lists them in `changed`. At most 16 keys (400 with `changedKeys` beyond); history is kept five minutes (410 `cursor_expired` past that); a large value whose R2 object is gone is refused (400 with `unrestorableKeys`). Ledger entries are never undone.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required: the undo applies at most once per key; a retry replays the first answer. Must not start with `auto:` or `@`.",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["cursors"],
+                "properties": {
+                  "cursors": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "A change-feed cursor for each slot of the keys undone (one for a prefix)."
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "description": "With a whole hash tag; or send `keys`."
+                  },
+                  "by": {
+                    "type": "string",
+                    "description": "With `prefix`: only the keys this client changed."
+                  },
+                  "keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "$ref": "#/components/schemas/KeyString"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Undone (`Idempotent-Replayed: true` on a replay), nothing to undo, or a dry run (`dryRun: true`).",
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["outcome", "keys"],
+                  "properties": {
+                    "dryRun": {
+                      "const": true
+                    },
+                    "outcome": {
+                      "type": "string",
+                      "enum": ["undone", "nothing_to_undo", "would_replay"]
+                    },
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "key",
+                          "action",
+                          "restoredVersion",
+                          "fromVersion"
+                        ],
+                        "properties": {
+                          "key": {
+                            "type": "string"
+                          },
+                          "action": {
+                            "type": "string",
+                            "enum": ["restored", "deleted", "unchanged"]
+                          },
+                          "restoredVersion": {
+                            "type": ["integer", "null"],
+                            "description": "Its version at the point; null: absent then."
+                          },
+                          "fromVersion": {
+                            "type": ["integer", "null"],
+                            "description": "Its version before the undo; null: absent."
+                          },
+                          "version": {
+                            "type": ["integer", "null"],
+                            "description": "Its version after the undo."
+                          }
+                        }
+                      }
+                    },
+                    "snapshots": {
+                      "$ref": "#/components/schemas/Snapshots"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "410": {
             "$ref": "#/components/responses/Gone"
@@ -803,6 +983,9 @@
           },
           {
             "$ref": "#/components/parameters/Fence"
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
           }
         ],
         "requestBody": {
@@ -845,7 +1028,7 @@
         },
         "responses": {
           "200": {
-            "description": "Committed, or a replay (`Idempotent-Replayed: true`). `snapshot` only when the commit touched one slot.",
+            "description": "Committed, or a replay (`Idempotent-Replayed: true`). `snapshot` only when the commit touched one slot. A dry run answers 200 with `dryRun: true`.",
             "headers": {
               "Idempotent-Replayed": {
                 "$ref": "#/components/headers/IdempotentReplayed"
@@ -854,23 +1037,30 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "required": ["snapshots", "versions"],
-                  "properties": {
-                    "snapshot": {
-                      "type": "integer"
-                    },
-                    "snapshots": {
-                      "$ref": "#/components/schemas/Snapshots"
-                    },
-                    "versions": {
+                  "oneOf": [
+                    {
                       "type": "object",
-                      "description": "Each written key's new version; `null` for a slot whose part was applied more than a day before.",
-                      "additionalProperties": {
-                        "type": ["integer", "null"]
+                      "required": ["snapshots", "versions"],
+                      "properties": {
+                        "snapshot": {
+                          "type": "integer"
+                        },
+                        "snapshots": {
+                          "$ref": "#/components/schemas/Snapshots"
+                        },
+                        "versions": {
+                          "type": "object",
+                          "description": "Each written key's new version; `null` for a slot whose part was applied more than a day before.",
+                          "additionalProperties": {
+                            "type": ["integer", "null"]
+                          }
+                        }
                       }
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunResult"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -935,11 +1125,18 @@
         },
         "responses": {
           "200": {
-            "description": "It existed already",
+            "description": "It existed already A dry run answers 200 with `dryRun: true`.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Account"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Account"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunResult"
+                    }
+                  ]
                 }
               }
             }
@@ -978,7 +1175,12 @@
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ]
       },
       "get": {
         "tags": ["ledger"],
@@ -1102,6 +1304,9 @@
             "schema": {
               "$ref": "#/components/schemas/Id"
             }
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
           }
         ],
         "requestBody": {
@@ -1128,7 +1333,7 @@
         },
         "responses": {
           "200": {
-            "description": "A replay: this transfer id was committed before",
+            "description": "A replay: this transfer id was committed before A dry run answers 200 with `dryRun: true`.",
             "headers": {
               "Idempotent-Replayed": {
                 "$ref": "#/components/headers/IdempotentReplayed"
@@ -1137,7 +1342,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Transfer"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Transfer"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunResult"
+                    }
+                  ]
                 }
               }
             }
@@ -2383,6 +2595,15 @@
           "type": "string",
           "pattern": "^[^=\\s]+=[1-9][0-9]{0,15}$"
         }
+      },
+      "DryRun": {
+        "name": "X-Stratadb-Dry-Run",
+        "in": "header",
+        "description": "`true`: check the write exactly as it would run (scope, validation, conditions, balances, the Idempotency-Key's earlier use) and answer 200 with `dryRun: true` and the `outcome` it would have, writing nothing. A check at one moment, not a reservation. Allowed for read-only clients and in read-only mode. Any value but `true` or `false` answers 400.",
+        "schema": {
+          "type": "string",
+          "enum": ["true", "false"]
+        }
       }
     },
     "headers": {
@@ -2896,6 +3117,10 @@
           },
           "expiresAt": {
             "type": "integer"
+          },
+          "by": {
+            "type": ["string", "null"],
+            "description": "The client whose token made it (`default` for API_TOKEN, `admin` for an operator's restore); null when made before this was recorded."
           }
         }
       },
@@ -2982,6 +3207,10 @@
           "version": {
             "type": "integer",
             "description": "Incremented on every balance change; starts at 0."
+          },
+          "createdBy": {
+            "type": ["string", "null"],
+            "description": "The client that opened the account; null when opened before this was recorded."
           }
         }
       },
@@ -3011,6 +3240,10 @@
           },
           "balanceAfter": {
             "type": "integer"
+          },
+          "by": {
+            "type": ["string", "null"],
+            "description": "The client whose token made it (`default` for API_TOKEN, `admin` for an operator's restore); null when made before this was recorded."
           }
         }
       },
@@ -3227,6 +3460,31 @@
             "type": ["integer", "null"]
           }
         }
+      },
+      "DryRunResult": {
+        "type": "object",
+        "description": "A dry run's answer: what the write would do; nothing was written. Its other fields are those of the write's answer (a put's `key` and `version`, a commit's `snapshots`, an account's `account`, a transfer's `transfer`, an undo's `keys`).",
+        "required": ["dryRun", "outcome"],
+        "properties": {
+          "dryRun": {
+            "const": true
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "created",
+              "updated",
+              "deleted",
+              "absent",
+              "committed",
+              "existed",
+              "undone",
+              "nothing_to_undo",
+              "would_replay"
+            ]
+          }
+        },
+        "additionalProperties": true
       }
     }
   }

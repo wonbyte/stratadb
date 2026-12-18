@@ -130,10 +130,30 @@ export interface PutExtras {
   /** A large value already uploaded to R2 (see large-values.ts). */
   readonly blob?: { readonly ref: string; readonly digest: string };
   /**
+   * The client that sent the write (attribution, THREAT-MODEL.md I28),
+   * recorded with the version. Absent from older Workers: null.
+   */
+  readonly by?: string | null;
+  /**
    * A lease that must be held with this token for the write to apply,
-   * checked in its transaction (kv/leases.ts requireFence).
+   * checked in its transaction (kv/leases.ts requireFence), a dry run's
+   * rehearsal included.
    */
   readonly fence?: Fence;
+}
+
+/** Optional parts of a single-key delete. */
+export interface DeleteExtras {
+  /** The client that sent the delete (attribution); absent: null. */
+  readonly by?: string | null;
+  /** A lease the delete needs held (see {@link PutExtras}). */
+  readonly fence?: Fence;
+}
+
+/** The fingerprints a put is checked against (see `putFingerprints`). */
+interface PutFingerprints {
+  readonly fingerprint: string;
+  readonly legacy: string | null;
 }
 
 /** The result of a single-key delete. */
@@ -233,85 +253,112 @@ export abstract class ShardData extends ShardBase {
     idempotencyKey: string,
     extras: PutExtras = {},
   ): Promise<Result<PutResult>> {
-    // Computed before the transaction: hashing is asynchronous, and nothing
-    // has been read yet, so letting other requests in here is harmless.
-    const fingerprint = await writeFingerprint(
-      key,
-      extras.blob === undefined ? value : extras.blob.digest,
-      condition,
-      extras.ttlMs ?? null,
-      extras.blob !== undefined,
-    );
-    // A large-value write recorded by code from before the blob wrapper
-    // (writeFingerprint) still replays under its old fingerprint.
-    const legacyFingerprint =
-      extras.blob === undefined
-        ? null
-        : await writeFingerprint(
-            key,
-            extras.blob.digest,
-            condition,
-            extras.ttlMs ?? null,
-          );
+    const fingerprints = await putFingerprints(key, value, condition, extras);
     return capture(() =>
       // The read of the current version and the write are in one
       // synchronous transaction, so no other request can slip in between.
-      this.write(() => {
-        const now = Date.now();
-        if (extras.fence !== undefined) {
-          requireFence(
-            this.sql,
-            slotOf(key),
-            extras.fence,
-            idempotencyKey,
-            now,
-          );
-        }
-        const stored =
-          legacyFingerprint === null
-            ? undefined
-            : this.sql
-                .exec<{ fingerprint: string }>(
-                  "SELECT fingerprint FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
-                  slotOf(key),
-                  idempotencyKey,
-                )
-                .toArray()[0]?.fingerprint;
-        const expiresAt =
-          extras.ttlMs === undefined || extras.ttlMs === null
-            ? null
-            : now + extras.ttlMs;
-        const { snapshot, replayed, existedBefore } = this.commitOne(
-          { key, value, expiresAt, blob: extras.blob?.ref ?? null },
+      this.write(() =>
+        this.applyPut(
+          key,
+          value,
           condition,
           idempotencyKey,
-          stored === legacyFingerprint && stored !== undefined
-            ? stored
-            : fingerprint,
-          now,
-        );
-        // A replay reports what the ORIGINAL write found, not what is
-        // there now (which is, at the least, the original write itself).
-        const created = !(
-          existedBefore ?? liveBefore(this.sql, key, snapshot, now)
-        );
-        const blob = replayed
-          ? (this.sql
-              .exec<{ blob: string | null }>(
-                "SELECT blob FROM kv_versions WHERE key = ? AND seq = ?",
-                key,
-                snapshot,
-              )
-              .toArray()[0]?.blob ?? null)
-          : (extras.blob?.ref ?? null);
-        return {
-          outcome: created ? "created" : "updated",
-          version: snapshot,
-          replayed,
-          blob,
-        };
-      }),
+          extras,
+          fingerprints,
+        ),
+      ),
     );
+  }
+
+  /**
+   * A dry run of {@link putValue}: the same write, every check included
+   * (the condition, the idempotency record), rolled back (`rehearse`).
+   * Answers what the put would answer; writes nothing. A replay answers
+   * `replayed: true`, as the put would.
+   */
+  async dryRunPut(
+    key: string,
+    value: string,
+    condition: WriteCondition,
+    idempotencyKey: string,
+    extras: PutExtras = {},
+  ): Promise<Result<PutResult>> {
+    const fingerprints = await putFingerprints(key, value, condition, extras);
+    return capture(() =>
+      this.rehearse(() =>
+        this.applyPut(
+          key,
+          value,
+          condition,
+          idempotencyKey,
+          extras,
+          fingerprints,
+        ),
+      ),
+    );
+  }
+
+  /**
+   * The put itself, run by {@link putValue} in a write and by
+   * {@link dryRunPut} in a rehearsal: one body, so the two cannot drift.
+   * Synchronous: it runs inside `transactionSync`.
+   */
+  private applyPut(
+    key: string,
+    value: string,
+    condition: WriteCondition,
+    idempotencyKey: string,
+    extras: PutExtras,
+    fingerprints: PutFingerprints,
+  ): PutResult {
+    const now = Date.now();
+    if (extras.fence !== undefined) {
+      requireFence(this.sql, slotOf(key), extras.fence, idempotencyKey, now);
+    }
+    const stored =
+      fingerprints.legacy === null
+        ? undefined
+        : this.sql
+            .exec<{ fingerprint: string }>(
+              "SELECT fingerprint FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+              slotOf(key),
+              idempotencyKey,
+            )
+            .toArray()[0]?.fingerprint;
+    const expiresAt =
+      extras.ttlMs === undefined || extras.ttlMs === null
+        ? null
+        : now + extras.ttlMs;
+    const { snapshot, replayed, existedBefore } = this.commitOne(
+      { key, value, expiresAt, blob: extras.blob?.ref ?? null },
+      condition,
+      idempotencyKey,
+      stored === fingerprints.legacy && stored !== undefined
+        ? stored
+        : fingerprints.fingerprint,
+      now,
+      extras.by ?? null,
+    );
+    // A replay reports what the ORIGINAL write found, not what is
+    // there now (which is, at the least, the original write itself).
+    const created = !(
+      existedBefore ?? liveBefore(this.sql, key, snapshot, now)
+    );
+    const blob = replayed
+      ? (this.sql
+          .exec<{ blob: string | null }>(
+            "SELECT blob FROM kv_versions WHERE key = ? AND seq = ?",
+            key,
+            snapshot,
+          )
+          .toArray()[0]?.blob ?? null)
+      : (extras.blob?.ref ?? null);
+    return {
+      outcome: created ? "created" : "updated",
+      version: snapshot,
+      replayed,
+      blob,
+    };
   }
 
   /**
@@ -322,27 +369,56 @@ export abstract class ShardData extends ShardBase {
     key: string,
     condition: WriteCondition,
     idempotencyKey: string,
-    fence?: Fence,
+    extras: DeleteExtras = {},
   ): Promise<Result<DeleteResult>> {
     const fingerprint = await writeFingerprint(key, null, condition, null);
     return capture(() =>
-      this.write(() => {
-        const now = Date.now();
-        if (fence !== undefined) {
-          requireFence(this.sql, slotOf(key), fence, idempotencyKey, now);
-        }
-        const { snapshot, replayed, existedBefore } = this.commitOne(
-          { key, value: null },
-          condition,
-          idempotencyKey,
-          fingerprint,
-          now,
-        );
-        const existed =
-          existedBefore ?? liveBefore(this.sql, key, snapshot, now);
-        return { existed, snapshot, replayed };
-      }),
+      this.write(() =>
+        this.applyDelete(key, condition, idempotencyKey, extras, fingerprint),
+      ),
     );
+  }
+
+  /**
+   * A dry run of {@link deleteValue}: the same delete, rolled back
+   * (`rehearse`). Answers what the delete would; writes nothing.
+   */
+  async dryRunDelete(
+    key: string,
+    condition: WriteCondition,
+    idempotencyKey: string,
+    extras: DeleteExtras = {},
+  ): Promise<Result<DeleteResult>> {
+    const fingerprint = await writeFingerprint(key, null, condition, null);
+    return capture(() =>
+      this.rehearse(() =>
+        this.applyDelete(key, condition, idempotencyKey, extras, fingerprint),
+      ),
+    );
+  }
+
+  /** The delete itself, for a write or a rehearsal (see {@link applyPut}). */
+  private applyDelete(
+    key: string,
+    condition: WriteCondition,
+    idempotencyKey: string,
+    extras: DeleteExtras,
+    fingerprint: string,
+  ): DeleteResult {
+    const now = Date.now();
+    if (extras.fence !== undefined) {
+      requireFence(this.sql, slotOf(key), extras.fence, idempotencyKey, now);
+    }
+    const { snapshot, replayed, existedBefore } = this.commitOne(
+      { key, value: null },
+      condition,
+      idempotencyKey,
+      fingerprint,
+      now,
+      extras.by ?? null,
+    );
+    const existed = existedBefore ?? liveBefore(this.sql, key, snapshot, now);
+    return { existed, snapshot, replayed };
   }
 
   /** Reads several keys of one slot at one snapshot. See {@link readKeys}. */
@@ -406,6 +482,8 @@ export abstract class ShardData extends ShardBase {
     readonly from: number | null;
     readonly limit: number;
     readonly waitMs: number;
+    /** Only changes this client wrote (see readChanges); absent: all. */
+    readonly by?: string | null;
   }): Promise<Result<KvChangePage>> {
     if (!Number.isSafeInteger(request.waitMs) || request.waitMs < 0) {
       return {
@@ -425,6 +503,7 @@ export abstract class ShardData extends ShardBase {
           prefix: request.prefix,
           from,
           limit: request.limit,
+          by: request.by ?? null,
         }),
       );
       if (
@@ -452,19 +531,7 @@ export abstract class ShardData extends ShardBase {
     fence?: Fence,
   ): Result<KvCommitOutcome> {
     const result = capture(() =>
-      this.write(() => {
-        const now = Date.now();
-        if (fence !== undefined) {
-          requireFence(
-            this.sql,
-            commonSlot(commitKeysOf(commit)),
-            fence,
-            commit.idempotencyKey,
-            now,
-          );
-        }
-        return commitKeys(this.sql, commit, "transaction_conflict", now);
-      }),
+      this.write(() => this.applyCommit(commit, fence)),
     );
     log("info", "kv commit", {
       requestId,
@@ -479,15 +546,62 @@ export abstract class ShardData extends ShardBase {
     return result;
   }
 
+  /**
+   * A dry run of {@link commitKeys}: the same commit, its fence and reads
+   * checked and its idempotency record looked up, rolled back
+   * (`rehearse`). Answers the sequence it would take (or the replayed
+   * one); writes nothing.
+   */
+  dryRunCommit(commit: KvCommit, fence?: Fence): Result<KvCommitOutcome> {
+    return capture(() => this.rehearse(() => this.applyCommit(commit, fence)));
+  }
+
+  /**
+   * The commit itself, for a write or a rehearsal (see {@link applyPut}):
+   * the fence, when there is one, checked in the same transaction.
+   */
+  private applyCommit(
+    commit: KvCommit,
+    fence: Fence | undefined,
+  ): KvCommitOutcome {
+    const now = Date.now();
+    if (fence !== undefined) {
+      requireFence(
+        this.sql,
+        commonSlot(commitKeysOf(commit)),
+        fence,
+        commit.idempotencyKey,
+        now,
+      );
+    }
+    return commitKeys(this.sql, commit, "transaction_conflict", now);
+  }
+
   // Ledger
 
-  /** Creates a ledger account. Idempotent; see {@link createAccount}. */
+  /**
+   * Creates a ledger account. Idempotent; see {@link createAccount}.
+   * `by` is the client opening it (attribution); absent from older
+   * Workers: null.
+   */
   createAccount(
     accountId: string,
     kind: AccountKind,
+    by: string | null = null,
   ): Result<CreateAccountOutcome> {
     return capture(() =>
-      this.write(() => createAccount(this.sql, accountId, kind)),
+      this.write(() => createAccount(this.sql, accountId, kind, by)),
+    );
+  }
+
+  /** A dry run of {@link createAccount}, rolled back (`rehearse`). */
+  dryRunCreateAccount(
+    accountId: string,
+    kind: AccountKind,
+    by: string | null = null,
+  ): Result<CreateAccountOutcome> {
+    return capture(() =>
+      this.rehearse(() => createAccount(this.sql, accountId, kind, by)),
     );
   }
 
@@ -526,9 +640,10 @@ export abstract class ShardData extends ShardBase {
   transfer(
     request: TransferRequest,
     requestId: string,
+    by: string | null = null,
   ): Result<TransferOutcome> {
     const result = capture(() =>
-      this.write(() => applyTransfer(this.sql, request)),
+      this.write(() => applyTransfer(this.sql, request, by)),
     );
     const outcome: "replayed" | "committed" | ErrorCode =
       describeTransferResult(result);
@@ -539,6 +654,20 @@ export abstract class ShardData extends ShardBase {
       outcome,
     });
     return result;
+  }
+
+  /**
+   * A dry run of {@link transfer}: both legs checked (funds, limits, the
+   * transfer id's earlier use, a transfer of it in flight), rolled back
+   * (`rehearse`). Answers what the transfer would; moves nothing.
+   */
+  dryRunTransfer(
+    request: TransferRequest,
+    by: string | null = null,
+  ): Result<TransferOutcome> {
+    return capture(() =>
+      this.rehearse(() => applyTransfer(this.sql, request, by)),
+    );
   }
 
   /** Lists one page of an account's entries. See {@link listEntries}. */
@@ -573,6 +702,22 @@ export abstract class ShardData extends ShardBase {
     // it commits together with the hold written above.
     await this.scheduleAlarm();
     return result;
+  }
+
+  /**
+   * A dry run of one leg of a transfer across shards: the checks of
+   * {@link prepareTransfer} (the account, funds, limits, the transfer id's
+   * earlier use), its hold rolled back (`rehearse`). Answers "prepared"
+   * (the leg could be reserved now) or "applied" (it is in the ledger
+   * already: a replay). Reserves nothing, arms no alarm: a point-in-time
+   * check, not a reservation.
+   */
+  dryRunPrepareTransfer(leg: TransferLeg): Result<PrepareOutcome> {
+    return capture(() =>
+      this.rehearse(() =>
+        prepareLeg(this.sql, leg, Date.now() + IN_DOUBT_TIMEOUT_MS),
+      ),
+    );
   }
 
   /**
@@ -634,6 +779,26 @@ export abstract class ShardData extends ShardBase {
     this.logPart("prepare", part, requestId, result);
     await this.scheduleAlarm();
     return result;
+  }
+
+  /**
+   * A dry run of one part of a multi-slot commit: the checks of
+   * {@link prepareKvPart} (reads, locks, the transaction id's earlier
+   * use), its locks rolled back (`rehearse`). Answers "prepared" (the part
+   * could be prepared now) or "applied" (it committed already: a replay).
+   * Locks nothing, arms no alarm, reaches no coordinator.
+   */
+  dryRunKvPart(part: KvPart): Result<KvPrepareOutcome> {
+    return capture(() =>
+      this.rehearse(() =>
+        prepareKvPart(
+          this.sql,
+          part,
+          Date.now() + IN_DOUBT_TIMEOUT_MS,
+          Date.now(),
+        ),
+      ),
+    );
   }
 
   /** Phase two: apply the part. Returns its commit sequence. Idempotent. */
@@ -950,6 +1115,7 @@ export abstract class ShardData extends ShardBase {
     idempotencyKey: string,
     fingerprint: string,
     now: number,
+    by: string | null,
   ): KvCommitOutcome {
     const { key } = write;
     const reads: KvRead[] =
@@ -968,6 +1134,7 @@ export abstract class ShardData extends ShardBase {
         writes: [write],
         idempotencyKey,
         fingerprint,
+        by,
       },
       "precondition_failed",
       now,
@@ -981,6 +1148,38 @@ function commitKeysOf(commit: KvCommit): string[] {
     ...commit.writes.map((write) => write.key),
     ...commit.reads.map((read) => read.key),
   ];
+}
+
+/**
+ * The fingerprint a put is recorded under, and, for a large value, the
+ * one code from before the blob wrapper (writeFingerprint) recorded it
+ * under, which still replays. Computed before the transaction: hashing is
+ * asynchronous, and nothing has been read yet, so letting other requests
+ * in here is harmless.
+ */
+async function putFingerprints(
+  key: string,
+  value: string,
+  condition: WriteCondition,
+  extras: PutExtras,
+): Promise<PutFingerprints> {
+  const fingerprint = await writeFingerprint(
+    key,
+    extras.blob === undefined ? value : extras.blob.digest,
+    condition,
+    extras.ttlMs ?? null,
+    extras.blob !== undefined,
+  );
+  const legacy =
+    extras.blob === undefined
+      ? null
+      : await writeFingerprint(
+          key,
+          extras.blob.digest,
+          condition,
+          extras.ttlMs ?? null,
+        );
+  return { fingerprint, legacy };
 }
 
 /** A short label for the transfer log line. */

@@ -5,6 +5,7 @@
 
 import { SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS } from "../backup/backup";
 import {
+  ATTRIBUTED_COLUMNS_AT_MIGRATION_30,
   CHANGELOG_MIGRATION_STATEMENTS,
   CHANGELOG_TXN_MIGRATION_STATEMENTS,
   RESTORE_REPLACED_AT_MIGRATION_STATEMENTS,
@@ -268,6 +269,23 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 30,
+    name: "the client that wrote each version, entry, hold, part and account",
+    // Attribution (THREAT-MODEL.md, I28). Expand only: every column is
+    // nullable, rows from before it read as written by no one known, and
+    // code from before it never names the column, so a rollback runs.
+    statements: [
+      "ALTER TABLE kv_versions ADD COLUMN written_by TEXT",
+      "ALTER TABLE accounts ADD COLUMN created_by TEXT",
+      "ALTER TABLE entries ADD COLUMN written_by TEXT",
+      "ALTER TABLE holds ADD COLUMN written_by TEXT",
+      "ALTER TABLE kv_parts ADD COLUMN written_by TEXT",
+      ...Object.entries(ATTRIBUTED_COLUMNS_AT_MIGRATION_30).flatMap(
+        ([table, columns]) => retriggerStatements(table, columns),
+      ),
+    ],
+  },
+  {
+    version: 31,
     name: "leases and work queues",
     statements: [
       ...LEASES_MIGRATION_STATEMENTS,

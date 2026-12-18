@@ -17,7 +17,8 @@
  */
 
 import { requireKeys, storedIdempotencyKey } from "../worker/scope";
-import { coordinatorFor } from "../coordinator/coordinator";
+import { coordinatorFor, nextAttempt } from "../coordinator/coordinator";
+import { isDryRun } from "../worker/dry-run";
 import { sha256Hex } from "../core/digest";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import {
@@ -48,8 +49,9 @@ import {
   validateValue,
 } from "../core/validation";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
-import { itemJson, ttlMsOf } from "./kv";
+import { dryRunAnswer, itemJson, ttlMsOf } from "./kv";
 import { fenceOf } from "./leases";
+import { notColocated, type Fence } from "../kv/leases";
 
 /**
  * Largest commit body accepted, in bytes: room for the maximum number of
@@ -227,12 +229,79 @@ async function parseCommit(ctx: RequestContext): Promise<KvCommit> {
   };
 }
 
+/** What a commit did, or (a dry run) would do. */
+export interface CommitResult {
+  /** The commit sequence of a commit that touched one slot. */
+  readonly snapshot?: number;
+  /** Per slot, its commit sequence (null where not known). */
+  readonly snapshots: Readonly<Record<string, number | null>>;
+  /** Per written key, its new version (null where not known). */
+  readonly versions: Readonly<Record<string, number | null>>;
+  /** A retry of a commit already applied (or, dry, one that would be). */
+  readonly replayed: boolean;
+}
+
+/**
+ * Runs a validated commit whose keys the caller may write (scope checked
+ * before), stamped with the caller's client (attribution, from
+ * authentication alone): one slot on its shard, several through the
+ * coordinator. A dry run (`dryRun`) rehearses it instead and writes
+ * nothing: one slot by the shard's `dryRunCommit`, several by each
+ * part's `dryRunKvPart` on its own shard, without a coordinator or a
+ * two-phase commit, each a check of that slot as it is (not a
+ * reservation: a later commit may still conflict). The commit of
+ * `POST /transactions/commit` and of `POST /kv-undo` (routes/undo.ts).
+ */
+export async function runCommit(
+  ctx: RequestContext,
+  unstamped: KvCommit,
+  dryRun: boolean,
+  fence?: Fence,
+): Promise<CommitResult> {
+  const commit: KvCommit = { ...unstamped, by: ctx.client };
+  const keys = [
+    ...commit.writes.map((write) => write.key),
+    ...commit.reads.map((read) => read.key),
+  ];
+  if (new Set(keys.map(slotOf)).size > 1) {
+    if (fence !== undefined) {
+      // fenceOf refuses this first; a fence is checked on one shard only.
+      throw notColocated();
+    }
+    return runMultiSlotCommit(ctx, commit, dryRun);
+  }
+  commonSlot(keys);
+  const [routingKey] = keys;
+  if (routingKey === undefined) {
+    throw invalid("at least one key is required");
+  }
+  const outcome = dryRun
+    ? await callOwner(ctx.env, [routingKey], (shard) =>
+        shard.dryRunCommit(commit, fence),
+      )
+    : await callOwner(ctx.env, [routingKey], (shard) =>
+        shard.commitKeys(commit, ctx.requestId, fence),
+      );
+  // Every written key's new version is the slot's commit sequence.
+  return {
+    snapshot: outcome.snapshot,
+    snapshots: { [String(slotOf(routingKey))]: outcome.snapshot },
+    versions: Object.fromEntries(
+      commit.writes.map((write) => [write.key, outcome.snapshot]),
+    ),
+    replayed: outcome.replayed,
+  };
+}
+
 /**
  * Answers 200 with the commit's snapshot number. A retry with the same
  * Idempotency-Key gets the same answer and `Idempotent-Replayed: true`,
- * even though by then the versions it read are no longer current.
+ * even though by then the versions it read are no longer current. A dry
+ * run answers 200 with `dryRun: true` and `outcome` "committed" or
+ * "would_replay".
  */
 async function postCommit(ctx: RequestContext): Promise<Response> {
+  const dryRun = isDryRun(ctx.request);
   const commit = await parseCommit(ctx);
   validateCommit(commit);
   const keys = [
@@ -241,45 +310,42 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
   ];
   keys.forEach(validateKey);
   requireKeys(ctx, keys);
-  const slots = new Set(keys.map(slotOf));
   // A fence is checked in the commit's own transaction, on one shard: a
   // fenced commit's keys share one slot with the lease (kv/leases.ts).
+  const slots = new Set(keys.map(slotOf));
   const fence = fenceOf(ctx, slots.size === 1 ? ([...slots][0] ?? null) : null);
-  if (slots.size > 1) {
-    return postMultiSlotCommit(ctx, commit);
+  const result = await runCommit(ctx, commit, dryRun, fence ?? undefined);
+  const body = {
+    ...(result.snapshot === undefined ? {} : { snapshot: result.snapshot }),
+    snapshots: result.snapshots,
+    versions: result.versions,
+  };
+  if (dryRun) {
+    return dryRunAnswer({
+      outcome: result.replayed ? "would_replay" : "committed",
+      ...body,
+    });
   }
-  commonSlot(keys);
-  const [routingKey] = keys;
-  if (routingKey === undefined) {
-    throw invalid("at least one key is required");
-  }
-  const outcome = await callOwner(ctx.env, [routingKey], (shard) =>
-    shard.commitKeys(commit, ctx.requestId, fence ?? undefined),
-  );
-  // The same shape as a multi-slot commit's, plus `snapshot`: every
-  // written key's new version is the slot's commit sequence.
   return jsonResponse(
     200,
-    {
-      snapshot: outcome.snapshot,
-      snapshots: { [String(slotOf(routingKey))]: outcome.snapshot },
-      versions: Object.fromEntries(
-        commit.writes.map((write) => [write.key, outcome.snapshot]),
-      ),
-    },
-    outcome.replayed ? { [REPLAYED_HEADER]: "true" } : {},
+    body,
+    result.replayed ? { [REPLAYED_HEADER]: "true" } : {},
   );
 }
 
 /**
  * A commit whose keys span slots: split by slot and run by the coordinator
- * the transaction id hashes to. Answers 200 with each slot's commit
- * sequence and each written key's new version.
+ * the transaction id hashes to, each slot's commit sequence and each
+ * written key's new version in its answer. A dry run checks each part on
+ * its slot's shard instead (`dryRunKvPart`): every part prepared means
+ * the commit would go ahead, any part already applied that it would
+ * replay; its sequences are not known before the commit, so null.
  */
-async function postMultiSlotCommit(
+async function runMultiSlotCommit(
   ctx: RequestContext,
   commit: KvCommit,
-): Promise<Response> {
+  dryRun: boolean,
+): Promise<CommitResult> {
   const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
   const partOf = (key: string) => {
     const slot = slotOf(key);
@@ -298,7 +364,41 @@ async function postMultiSlotCommit(
   }
   const split: KvTxnPart[] = [...parts]
     .sort(([a], [b]) => a - b)
-    .map(([slot, part]) => ({ slot, ...part }));
+    .map(([slot, part]) => ({ slot, ...part, by: commit.by ?? null }));
+  if (dryRun) {
+    const attempt = nextAttempt(0);
+    const peers = split.map((part) => part.slot);
+    const votes = await Promise.all(
+      split.map((part) => {
+        const [routingKey] = [
+          ...part.writes.map((write) => write.key),
+          ...part.reads.map((read) => read.key),
+        ];
+        if (routingKey === undefined) {
+          throw invalid("a part has no keys");
+        }
+        return callOwner(ctx.env, [routingKey], (shard) =>
+          shard.dryRunKvPart({
+            txnId: commit.idempotencyKey,
+            attempt,
+            slot: part.slot,
+            reads: part.reads,
+            writes: part.writes,
+            fingerprint: commit.fingerprint,
+            peers,
+            by: commit.by ?? null,
+          }),
+        );
+      }),
+    );
+    return {
+      snapshots: Object.fromEntries(split.map((part) => [part.slot, null])),
+      versions: Object.fromEntries(
+        commit.writes.map((write) => [write.key, null]),
+      ),
+      replayed: votes.some((vote) => vote === "applied"),
+    };
+  }
   const outcome = unwrap(
     await withRetry(
       async (): Promise<Result<KvTxnOutcome>> =>
@@ -312,17 +412,16 @@ async function postMultiSlotCommit(
         ),
     ),
   );
-  const versions = Object.fromEntries(
-    commit.writes.map((write) => [
-      write.key,
-      outcome.sequences[slotOf(write.key)] ?? null,
-    ]),
-  );
-  return jsonResponse(
-    200,
-    { snapshots: outcome.sequences, versions },
-    outcome.replayed ? { [REPLAYED_HEADER]: "true" } : {},
-  );
+  return {
+    snapshots: outcome.sequences,
+    versions: Object.fromEntries(
+      commit.writes.map((write) => [
+        write.key,
+        outcome.sequences[slotOf(write.key)] ?? null,
+      ]),
+    ),
+    replayed: outcome.replayed,
+  };
 }
 
 /**

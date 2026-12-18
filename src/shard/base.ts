@@ -31,6 +31,12 @@ export const LOG_SHIP_DELAY_MS = 1_000;
 export const IN_DOUBT_RETRY_DELAY_MS = 10_000;
 
 /**
+ * What `rehearse` throws to roll its transaction back: one instance per
+ * rehearsal, so that no other error can be taken for it.
+ */
+class Rollback extends Error {}
+
+/**
  * A function that returns synchronously. One that returns a promise is
  * refused at compile time: inside `transactionSync`, the work after its
  * first wait would run after the transaction committed (THREAT-MODEL.md,
@@ -96,6 +102,41 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
     this.armShipping();
     this.wakeWriteWaiters();
     return result;
+  }
+
+  /**
+   * Runs a write exactly as {@link write} would, in one synchronous SQLite
+   * transaction, and then rolls it all back: the answer of a dry run
+   * (THREAT-MODEL.md, I27). `apply` is the real write path, so a dry run
+   * meets every check the write would (conditions, idempotency records,
+   * balances, locks, ownership) and cannot drift from it; nothing it did
+   * survives, since the transaction is undone by the exception that ends
+   * it (`transactionSync` rolls back when its callback throws): no row, no
+   * change-log record (the triggers' rows roll back with it, and the
+   * log's AUTOINCREMENT counter too), no idempotency record. Nothing
+   * outside SQLite is touched: no shipping alarm, no waiter woken, no R2,
+   * no other object. A thrown DomainError (the write's refusal) passes
+   * through as it would from `write`.
+   */
+  protected rehearse<T>(apply: Sync<T>): T {
+    // A box, not a variable: TypeScript does not see the callback assign.
+    const box: { outcome: { readonly value: T } | null } = { outcome: null };
+    const rollback = new Rollback("a rehearsed write is rolled back");
+    try {
+      this.ctx.storage.transactionSync(() => {
+        box.outcome = { value: apply() };
+        throw rollback;
+      });
+    } catch (error) {
+      if (error !== rollback) {
+        throw error;
+      }
+    }
+    const outcome = box.outcome;
+    if (outcome === null) {
+      throw new Error("a rehearsed write ended without an answer");
+    }
+    return outcome.value;
   }
 
   /**

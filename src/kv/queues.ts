@@ -57,7 +57,7 @@ export const DEFAULT_MAX_ATTEMPTS = 5;
 /** Most dead items one page lists. */
 export const MAX_DEAD_PAGE = 100;
 
-/** The columns of `queue_items`, as shard migration 30 created them. */
+/** The columns of `queue_items`, as shard migration 31 created them. */
 export const QUEUE_ITEMS_COLUMNS: readonly string[] = [
   "queue",
   "id",
@@ -71,7 +71,7 @@ export const QUEUE_ITEMS_COLUMNS: readonly string[] = [
   "enqueued_at",
 ];
 
-/** Shard migration 30: the queue items table. */
+/** Shard migration 31: the queue items table. */
 export const QUEUE_ITEMS_MIGRATION_STATEMENTS: Migration["statements"] = [
   // claim_token is null unless the item is claimed (or its claim lapsed);
   // dead is 1 once the item was marked dead.

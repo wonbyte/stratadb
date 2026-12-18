@@ -55,7 +55,7 @@ export const EXPIRED_LEASE_RETENTION_MS = 24 * 60 * 60 * 1_000;
 /** Expired leases one write deletes, at most. */
 const LEASE_GC_ROWS = 16;
 
-/** The columns of `leases`, as shard migration 30 created them. */
+/** The columns of `leases`, as shard migration 31 created them. */
 export const LEASES_COLUMNS: readonly string[] = [
   "name",
   "slot",
@@ -65,7 +65,7 @@ export const LEASES_COLUMNS: readonly string[] = [
   "acquired_at",
 ];
 
-/** Shard migration 30: the leases table. */
+/** Shard migration 31: the leases table. */
 export const LEASES_MIGRATION_STATEMENTS: Migration["statements"] = [
   `CREATE TABLE leases (
      name TEXT PRIMARY KEY,

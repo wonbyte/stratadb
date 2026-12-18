@@ -81,11 +81,22 @@ export type Result<T> =
 export class DomainError extends Error {
   /** The machine-readable code for this failure. */
   readonly code: ErrorCode;
+  /**
+   * Fields the error body carries besides the standard ones (an undo's
+   * keys that changed, say), built by the Worker from what the request
+   * named and the data it may read. Never sent over RPC, never logged.
+   */
+  readonly details: Readonly<Record<string, unknown>> | undefined;
 
-  constructor(code: ErrorCode, reason: string) {
+  constructor(
+    code: ErrorCode,
+    reason: string,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
     super(reason);
     this.name = "DomainError";
     this.code = code;
+    this.details = details;
   }
 }
 
