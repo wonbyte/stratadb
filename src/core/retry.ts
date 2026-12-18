@@ -43,7 +43,9 @@ export const DEFAULT_RETRY_POLICY: RetryPolicy = {
   baseDelayMs: DEFAULT_BASE_DELAY_MS,
   maxDelayMs: DEFAULT_MAX_DELAY_MS,
   sleep: (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)),
-  random: Math.random,
+  // Looked up on each call, not captured: the cluster simulation
+  // (test/sim/world.ts) replaces Math.random with its seed's stream.
+  random: () => Math.random(),
 };
 
 /**

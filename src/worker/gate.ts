@@ -88,7 +88,7 @@ import type { HeldBudget } from "./budget";
 /** How long an isolate trusts its client's last suspension answer. */
 export const SUSPENSION_CACHE_MS = 10_000;
 /** How long an isolate waits to ask again after the object did not answer. */
-const FAILED_LOOKUP_MS = 1_000;
+export const FAILED_LOOKUP_MS = 1_000;
 /**
  * The longest a write is expected to run once let through: the longest
  * long poll (25 s) and the router's retries. Not a hard bound: a write
@@ -142,6 +142,18 @@ function viewOf(suspension: Suspension | null): SuspensionView | null {
 /** For tests: forget the cached answers. */
 export function clearSuspensionCache(): void {
   answers.clear();
+}
+
+/**
+ * For tests: this isolate answers, for `SUSPENSION_CACHE_MS`, that the
+ * client is free, as one that asked just before a suspension another
+ * isolate served.
+ */
+export function rememberFreeForTests(
+  client: string,
+  forMs: number = SUSPENSION_CACHE_MS,
+): void {
+  remember(budgetName(client), null, Math.min(forMs, SUSPENSION_CACHE_MS));
 }
 
 /** Whether this caller passes a client's gate: every client but "default". */
@@ -682,11 +694,14 @@ export async function suspendClient(
     shards,
     exact,
     drained,
-    effectiveBy: drained
-      ? now
-      : exact
-        ? null
-        : now + SUSPENSION_CACHE_MS + LONGEST_WRITE_MS,
+    // Drained, the shards stop every write; what an isolate's cached
+    // answer still lets through for SUSPENSION_CACHE_MS is reads, and
+    // writes that land on no shard (a change set's staging, a mint).
+    effectiveBy: exact
+      ? drained
+        ? now
+        : null
+      : now + SUSPENSION_CACHE_MS + (drained ? 0 : LONGEST_WRITE_MS),
   };
 }
 

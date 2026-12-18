@@ -111,7 +111,11 @@ import {
   type GateFacts,
 } from "./changesets";
 import { recordTransfer } from "../core/observability";
-import { coordinatorStub, holdIfStranded } from "../cluster/residency";
+import {
+  coordinatorStub,
+  holdIfStranded,
+  isCoordinatorNamed,
+} from "../cluster/residency";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "../core/retry";
 import { callOwner } from "../cluster/router";
 import { validateAmount, validateId } from "../core/validation";
@@ -1744,16 +1748,44 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     );
   }
 
-  /** This pool object's index. */
+  /** This pool object's index, once found (undefined: not looked up yet). */
+  private poolIndexFound: number | null | undefined;
+
+  /**
+   * This pool object's index. `ctx.id.name` is missing from an instance
+   * started by an alarm set before the platform kept names with alarms
+   * (2026-03-15), or by a stub made from the id's string, and such an
+   * instance keeps serving calls by name; so the index is found by
+   * comparing the id with each pool name's, in the deployment's
+   * jurisdiction (as residency.ts places an object), once.
+   */
   private poolIndex(): number {
-    const index = /^pool#(\d+)$/.exec(this.ctx.id.name ?? "")?.[1];
-    if (index === undefined) {
+    if (this.poolIndexFound === undefined) {
+      this.poolIndexFound = this.findPoolIndex();
+    }
+    if (this.poolIndexFound === null) {
       throw new DomainError(
         "invalid_request",
         "approvals and change sets are kept by the pooled coordinators only",
       );
     }
-    return Number(index);
+    return this.poolIndexFound;
+  }
+
+  private findPoolIndex(): number | null {
+    const named = /^pool#(\d+)$/.exec(this.ctx.id.name ?? "")?.[1];
+    if (named !== undefined) {
+      return Number(named);
+    }
+    if (this.ctx.id.name !== undefined) {
+      return null;
+    }
+    for (let index = 0; index < COORDINATOR_POOL_SIZE; index++) {
+      if (isCoordinatorNamed(this.env, this.ctx.id, `pool#${index}`)) {
+        return index;
+      }
+    }
+    return null;
   }
 
   /** A new approval id naming this pool object. */

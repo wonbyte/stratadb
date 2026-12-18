@@ -514,9 +514,12 @@ unavailable`), and a shard that holds the suspension still refuses
   if it is still wanted.
 - The answer is `{ "client", "suspended": true, "since", "until",
 "scope", "exact", "effectiveBy", "drained", "inFlight", "shards" }`:
-  `exact` says which kind of client it is; `effectiveBy` is when it
-  drained (the answer's time) once drained, else `null` for an exact
-  client and for another the time described above. `shards` is `null`
+  `exact` says which kind of client it is; `effectiveBy` is, for an
+  exact client, when it drained (`null` while not drained); for another,
+  when every request of the client is surely refused: the time described
+  above, or, once drained, the call's time plus the 10 seconds an
+  isolate keeps its answer (its reads, and the requests that write to no
+  shard, such as staging a change set, until then). `shards` is `null`
   only when the hand-over could not be made at all. A write whose outcome is unknown (a 503
   after it reached a coordinator, say) may still be finished by the
   service, as for any client: it was admitted before the suspension.
@@ -698,9 +701,12 @@ how long the change set waits for a decision: 60 to 604,800, default
   only if every key is still at the version the diff showed, and still
   absent where the diff said absent. If any key changed, the change set
   ends `conflicted`, nothing is written, and `changed` lists
-  `{ "key", "staged", "now" }` for each key that moved. A key written
-  after the change set was staged is therefore never overwritten. Stage
-  the change set again if you still want the writes. The writes are
+  `{ "key", "staged", "now" }` for each key that moved. A value written
+  after the change set was staged is therefore never overwritten. The
+  check compares versions only: a key the diff showed absent that was
+  created and deleted again before the approval is still absent, and the
+  change set applies. Stage the change set again if you still want the
+  writes. The writes are
   recorded as the proposing client's (`by` in the
   [change feed](#key-value)), and each time-to-live is counted from the
   commit.
@@ -750,6 +756,9 @@ token, minted token or MCP tool reaches them):
   optional body `{ "note" }` of up to 1,000 characters. They answer
   `{ "decided", "changeset" }`; `decided` is `false` when the change set
   had already been decided or had expired.
+- A change set on these routes carries `status`, as on the data routes.
+  It also carries `state`, the same value under the field's earlier name:
+  deprecated, and removed in a later release.
 - An approval is refused in maintenance mode. Before anything is
   decided, it checks the values again against the schemas as they are
   now: a violation answers 422 `schema_violation` and the change set

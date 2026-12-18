@@ -904,6 +904,55 @@ flowchart LR
 | Rollback check          | `npm run rollback`                 | the previous release on storage the new code wrote, and back   |
 | Cost budgets            | `test/routes/cost-budgets.test.ts` | per request: object RPCs, SQL statements, KV, R2, Cache calls  |
 | Property tests          | `test/support/fuzz.ts`             | schemas, patterns, validators and key order, on seeded inputs  |
+| Cluster simulation      | `test/sim/`                        | every feature at once, under seeded faults: see below          |
+
+The cluster simulation (`test/sim/`, in the style of FoundationDB's
+simulator) runs the whole Worker, in workerd, against a mixed workload
+driven by one seed: key-value puts, gets and deletes with idempotency keys,
+one-slot and two-slot transactions, large values kept in R2, keys with a
+time-to-live, writes under a key schema, ledger transfers from small
+balances (held for approval over a limit), leases with two contenders and
+fenced writes (some from a holder that lost the lease long ago), queue
+claims, acks and releases (some after the claim lapsed),
+change sets proposed, approved and rejected, undo, minted tokens with
+budgets, a client suspended and resumed on the exact and the cached path,
+search turned on and off for a prefix, a client scoped to one hash tag
+trying keys, accounts, the ledger, search, change sets, leases and queues
+outside it, and the operator's slot moves (started, stepped, aborted),
+maintenance mode, backups, restores of a point, restore-keys and the
+promotion of a restored shard. The seed also decides the faults: a
+Durable Object call, from the Worker or from another object, lost before
+or after its effect, overloaded, or its object evicted mid-call
+(`state.abort`); a request or its answer lost between client and Worker;
+stale Workers KV reads; an isolate's caches lost, as when a new isolate
+starts; dropped Cache API puts; alarms delayed; the clock jumping; and the
+client retrying, then settling what it could not learn. The clock is
+virtual (`Date.now`; a sleep of up to two seconds moves it when it fires,
+and one cancelled first moves nothing), ids and jitter come from the
+seed, and alarms run only when the simulator runs them, so a seed replays
+the same way every time, whatever ran before it: each starts from an
+empty cluster at a clock of its own (a test runs one first and again after
+others, and compares the histories and their digests). The change push
+and the export are not covered: their bindings are off in
+`cloudflare.config.ts`. After the run the faults stop, everything settles, and the
+checkers look at the whole history: key-value linearizability per key
+(with versions that never go back, and no value of a write that failed
+ever read), the deep audit and the ledger (double entry, no user balance
+ever negative after any entry, each transfer applied at most once,
+balances equal to the committed transfers), lease fencing, at most one
+live claim per queue item and no ack after a claim lapsed, change sets all
+or nothing and never over a value written after staging, a value with a
+time-to-live never read after its expiry, a key schema enforced once the
+caches are cold, every request outside a client's scope refused with 403,
+nothing a suspended exact-path client sent after the suspension's answer
+landing,
+search equal to a scan of the data, every shard's backup restoring to the
+same digest, and one owner for every slot. Three seeds run in
+`npm run check`; `npm run sim -- --seeds 200 --from 1000` runs more
+(`--concurrency 3` interleaves the actors' steps, which is not
+reproducible), and `.github/workflows/sim.yml` runs 200 new seeds of each
+mode every night. A failing seed prints the command that replays it
+([CONTRIBUTING](../CONTRIBUTING.md#the-cluster-simulation)).
 
 The rules in `.semguard/rules` are checked by
 [semguard](https://github.com/leostera/semguard): each is a small Datalog

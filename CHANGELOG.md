@@ -28,7 +28,12 @@ changes.
   again. Reads still stop within about 10 seconds. A
   suspension set before this release is not on the shards until the
   client is suspended again (docs/runbook.md, "An agent misbehaves").
-  THREAT-MODEL.md I63; modelled in `specs/kill-switch.spock`.
+  For a client off the exact path, a drained answer's `effectiveBy` is the
+  call's time plus 10 seconds: what an isolate may still let through
+  until then is reads and requests that write to no shard. THREAT-MODEL.md
+  I63; modelled in `specs/kill-switch.spock`, and checked by the
+  simulation, whose suspend is now served by another isolate half the
+  time.
 - Fixed: a change set approved while its proposer's suspension was
   landing could be applied after `suspend` answered `drained: true`, and
   the coordinator's recovery alarm applied an approved change set whose
@@ -40,6 +45,50 @@ changes.
   finished. THREAT-MODEL.md I45, I64; modelled in
   `specs/changeset-approval.spock`.
 
+- Fixed: a promotion (`POST /admin/shards/<copy>/promote`, or a cluster
+  restore's) whose Directory instance was reset while it ran (a deploy,
+  an eviction) was never finished: nothing had set the Directory's alarm,
+  so the source's slots stayed fenced, unavailable, until an operator
+  sent the request again. The alarm is now set before the first step.
+  Found by the simulation.
+- The admin change-set routes (`GET /admin/changesets`,
+  `GET /admin/changesets/<id>`, `POST /admin/changesets/<id>/approve` and
+  `/reject`) answer each change set's `status`, as the data routes and
+  the docs say. `state`, the name they used before, is still sent with
+  the same value for one release: deprecated, read `status`.
+- Fixed: a pooled coordinator started without its name (an alarm set
+  before 2026-03-15, or a stub by id) refused to stage approvals and
+  change sets with `invalid_request`; it now finds its pool index from its
+  id.
+- A deterministic simulation of the whole cluster (`test/sim/`): one seed
+  drives a workload of every feature at once (key-value, transactions,
+  transfers and approvals, leases, queues, change sets, undo, minted
+  tokens and budgets, suspensions, search, slot moves, backups, restores
+  and promotions) under injected faults (lost calls and answers, evictions
+  mid-call, stale KV, delayed alarms, clock jumps, client retries), then
+  checks linearizability, the ledger, fencing, claims, change sets,
+  suspensions, search, backups and slot ownership. Three seeds run in
+  `npm run check`, more with `npm run sim -- --seeds N --from S`, and
+  `.github/workflows/sim.yml` runs 400 every night (read-only token, no
+  secrets, pinned actions), or as many as asked when run by hand, and
+  keeps a failing run's history. Each seed starts from an empty cluster,
+  so it replays the same wherever it runs. The workload also has large
+  values, keys with a time-to-live, a key schema, maintenance mode, a
+  client trying everything outside its scope, a former lease holder
+  writing with its old token, and late acks; the faults reach the calls
+  between Durable Objects and drop an isolate's caches.
+- Fixed: a shard instance started without its name (by an alarm set
+  before 2026-03-15, or a stub got by id) shipped its change log and
+  snapshots to R2 under its hex id, not its name, so a restore of the
+  shard by name missed what that instance shipped. The shard now keeps its
+  name in its synchronous storage and uses it when the runtime gives none.
+  Found by the simulation.
+- Fixed: a promotion run by the operator's request
+  (`POST /admin/shards/<copy>/promote`, and a cluster restore's promote)
+  did not hand the copy the feed settings before it served, as the
+  Directory's alarm does; with search or the change push on, the promoted
+  copy indexed and pushed nothing for the slots it took over until some
+  later alarm, which nothing set. Found by the simulation.
 - Tenant placement (`/admin/placements`, off until an operator makes
   one): a key prefix on shards of its own, `placement-<id>-shard-<n>`,
   which hold no other key's data, so a tenant's load, storage and text

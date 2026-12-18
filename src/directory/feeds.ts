@@ -158,7 +158,9 @@ export abstract class DirectoryFeeds extends DirectoryPlacements {
    * serve: a move's target, a promotion's copies.
    * @throws when one cannot be reached, as the step itself would.
    */
-  protected async requireFeedsAt(shards: readonly string[]): Promise<void> {
+  protected override async requireFeedsAt(
+    shards: readonly string[],
+  ): Promise<void> {
     const config = this.readFeeds();
     if (config.version === 0) {
       return;

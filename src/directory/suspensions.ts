@@ -173,7 +173,7 @@ export abstract class DirectorySuspensions extends DirectoryFeeds {
    * serve: a move's or a carve's target, a promotion's copies.
    * @throws when one cannot be reached, as the step itself would.
    */
-  protected async requireSuspensionsAt(
+  protected override async requireSuspensionsAt(
     shards: readonly string[],
   ): Promise<void> {
     const newest = this.newestGen();

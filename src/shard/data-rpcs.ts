@@ -577,7 +577,7 @@ export abstract class ShardData extends ShardBase {
     log("info", "kv commit", {
       requestId,
       txnRef: logRef(commit.idempotencyKey),
-      shard: this.ctx.id.name,
+      shard: this.shardName(),
       outcome: !result.ok
         ? result.error.code
         : result.value.replayed
@@ -699,7 +699,7 @@ export abstract class ShardData extends ShardBase {
     log("info", "transfer", {
       requestId,
       transferRef: logRef(request.transferId),
-      shard: this.ctx.id.name,
+      shard: this.shardName(),
       outcome,
     });
     return result;
@@ -930,7 +930,7 @@ export abstract class ShardData extends ShardBase {
       log("info", "in-doubt hold resolved", {
         transferRef: logRef(hold.transferId),
         side: hold.amount < 0 ? "debit" : "credit",
-        shard: this.ctx.id.name,
+        shard: this.shardName(),
         decision,
         // A failure here means the slot is frozen or has moved away; the
         // hold travels with it and its new owner will resolve it.
@@ -1008,7 +1008,7 @@ export abstract class ShardData extends ShardBase {
       log("info", "in-doubt transaction part resolved", {
         txnRef: logRef(part.txnId),
         slot: part.slot,
-        shard: this.ctx.id.name,
+        shard: this.shardName(),
         decision,
         outcome: applied.ok ? "ok" : applied.error.code,
       });
@@ -1135,7 +1135,7 @@ export abstract class ShardData extends ShardBase {
       txnRef: logRef(part.txnId),
       slot: part.slot,
       attempt: part.attempt,
-      shard: this.ctx.id.name,
+      shard: this.shardName(),
       outcome: result.ok ? "ok" : result.error.code,
     });
   }
@@ -1158,7 +1158,7 @@ export abstract class ShardData extends ShardBase {
       requestId,
       transferRef: logRef(leg.transferId),
       side: leg.amount < 0 ? "debit" : "credit",
-      shard: this.ctx.id.name,
+      shard: this.shardName(),
       outcome,
     });
   }
