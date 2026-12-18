@@ -82,20 +82,53 @@ in_oauth_branch(W, Line) :-
   ts:expr(_, W, call, enforceRateLimit, _, Limit),
   From <= Limit, Limit < Line.
 
+% The lines of an `if` whose condition calls src/routes/console.ts's
+% `isConsolePath`; a `handleConsole` call in it after an `enforceRateLimit`
+% call in it.
+% The condition is the call itself (its node's parent is the `if`), not
+% a call within a larger condition (`isConsolePath(...) || x`).
+console_branch(W, From, To) :-
+  ts:statement(S, _, "if", _, From),
+  ts:statement_node(S, Id),
+  ts:node(Id, _, From, To, _),
+  ts:expr(C, W, call, isConsolePath, "src/index.ts", From),
+  ts:expr_node(C, NC),
+  ts:parent(NC, Id),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/routes/console.ts#isConsolePath").
+in_console_branch(W, Line) :-
+  routing_call(E, W, _, Line),
+  ts:expr(E, _, call, handleConsole, _, _),
+  console_branch(W, From, To), From <= Line, Line <= To,
+  ts:expr(_, W, call, enforceRateLimit, _, Limit),
+  From <= Limit, Limit < Line.
+
 found(File, Line, Guard) :-
   routing_call(_, W, File, Line),
   router(W),
   guard_at(W, Guard, At),
   Line < At,
   !in_health_branch(W, Line),
-  !in_oauth_branch(W, Line).
+  !in_oauth_branch(W, Line),
+  !in_console_branch(W, Line).
 found(File, Line, Guard) :-
   routing_call(_, W, File, Line),
   router(W),
   guard(Guard),
   !guarded(W, Guard),
   !in_health_branch(W, Line),
-  !in_oauth_branch(W, Line).
+  !in_oauth_branch(W, Line),
+  !in_console_branch(W, Line).
+
+% What the console's module reaches: its page and the http helpers only.
+found(File, Line, Target) :-
+  ref(_, Target, Kind, File, Line),
+  File = "src/routes/console.ts",
+  matchesRegex(Kind, "^(call|value|use)$"),
+  matchesRegex(Target, "^src/((cluster|coordinator|shard|directory|slots|backup|operator|kv|ledger|budget|core|worker)/|routes/[a-z-]+\.ts#)"),
+  !startsWith(Target, "src/worker/http.ts#"),
+  !startsWith(Target, "src/routes/console.ts#"),
+  !startsWith(Target, "src/routes/console-page.ts#").
 
 % A route handler called from outside the routing function and the route
 % modules.

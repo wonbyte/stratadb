@@ -23,7 +23,8 @@
  * (src/worker/oauth.ts), and check a typed data token with the same code
  * as a bearer token (`requireConsentToken`, src/worker/auth.ts).
  *
- * The consent page is the one HTML this Worker serves: hand-written, no
+ * The consent page is one of the two HTML pages this Worker serves (the
+ * other is the operator console's, routes/console.ts): hand-written, no
  * script, no external asset, a strict Content-Security-Policy (styles by
  * nonce only, forms only to this origin and the client's redirect URI,
  * no framing), `X-Frame-Options: DENY`, and every value it shows escaped.

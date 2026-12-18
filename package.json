@@ -25,11 +25,13 @@
     "docs": "node scripts/build-docs.mjs",
     "format": "prettier --write .",
     "test": "vitest run",
-    "check": "cf workers types && tsc && tsc -p test && tsc -p client --noEmit && tsc -p examples/queue-consumer && prettier --check . && node scripts/build-docs.mjs && npm run semguard && npm run spock && vitest run",
+    "check": "cf workers types && tsc && tsc -p test && tsc -p client --noEmit && tsc -p examples/queue-consumer && tsc -p operator-console && node scripts/build-console.mjs --check && prettier --check . && node scripts/build-docs.mjs && npm run semguard && npm run spock && vitest run",
     "semguard": "scripts/semguard.sh check",
     "spock": "scripts/spock.sh",
     "sim": "node scripts/sim.mjs",
     "rollback": "node scripts/rollback-check.mjs",
+    "console": "node scripts/build-console.mjs",
+    "test:console": "node test/browser/console.mjs",
     "compat": "node scripts/compat-check.mjs"
   },
   "devDependencies": {
@@ -38,6 +40,7 @@
     "@sourcegraph/scip-typescript": "0.6.2",
     "cf": "1.1.0",
     "marked": "18.4.1",
+    "playwright-core": "1.63.0",
     "prettier": "3.10.2",
     "typescript": "7.0.2",
     "vitest": "5.1.2",

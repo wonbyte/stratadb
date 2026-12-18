@@ -4,6 +4,7 @@
 import { handleAdmin } from "./routes/admin";
 import { handleKv } from "./routes/kv";
 import { handleOAuth, isOAuthPath } from "./routes/oauth";
+import { handleConsole, isConsolePath } from "./routes/console";
 
 declare function requireBearerToken(
   r: Request,
@@ -121,6 +122,58 @@ export async function badOAuthOther(request: Request, path: string) {
   if (isOAuthPath(path)) {
     await enforceRateLimit(request);
     return handleKv(request, path);
+  }
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  await refuseWritesWhenReadOnly(request);
+  return handleKv(request, path);
+}
+// Examples of the console exception (authenticated-routes.dl).
+export async function goodConsole(request: Request, path: string) {
+  if (isConsolePath(path)) {
+    await enforceRateLimit(request);
+    return handleConsole(request);
+  }
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  await refuseWritesWhenReadOnly(request);
+  return handleKv(request, path);
+}
+export async function badConsoleUnthrottled(request: Request, path: string) {
+  if (isConsolePath(path)) {
+    return handleConsole(request);
+  }
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  await refuseWritesWhenReadOnly(request);
+  return handleKv(request, path);
+}
+export async function badConsoleOther(request: Request, path: string) {
+  if (isConsolePath(path)) {
+    await enforceRateLimit(request);
+    return handleKv(request, path);
+  }
+  await enforceRateLimit(request);
+  await requireBearerToken(
+    request,
+    path.startsWith(ADMIN_PREFIX) ? "admin" : "api",
+  );
+  await refuseWritesWhenReadOnly(request);
+  return handleKv(request, path);
+}
+export async function badConsoleWider(request: Request, path: string) {
+  if (isConsolePath(path) || path.startsWith("/admin/")) {
+    await enforceRateLimit(request);
+    return handleConsole(request);
   }
   await enforceRateLimit(request);
   await requireBearerToken(

@@ -1,0 +1,72 @@
+% The operator console's script keeps the admin token in memory and
+% writes text, never HTML.
+%
+% operator-console/console.js runs in the operator's browser with
+% ADMIN_TOKEN, the deployment's most powerful credential, and shows values
+% an attacker can choose (keys, change-set values, client and token
+% labels, suspension reasons). So it names none of the browser's ways to
+% keep or send the token beyond the page's memory and its own requests
+% (storage, cookies, the Cache API, `location` and `history` (the URL),
+% `navigation`, `window.open`, `window.name`, `document.title`, the
+% clipboard, the Credential Management API (`navigator.credentials`),
+% messages to other windows, beacons, sockets), and none of its HTML sinks or ways to run a
+% string as code (`innerHTML` and its kin, `document.write`, `srcdoc`,
+% `eval`, `Function`, `DOMParser`): values reach the page by
+% `textContent` and Text nodes only. `setAttribute` takes only a literal
+% `type` or `aria-label`, so no attribute (an `on...` handler, a `style`,
+% an `href`) is set from data. The page's CSP (script by hash, Trusted
+% Types required) refuses the rest at run time; this keeps it out of the
+% source (THREAT-MODEL.md, S20, I81). CONTRIBUTING.md, "Security rules".
+
+console_file(File) :- ts:file(File), startsWith(File, "operator-console/").
+
+banned("localStorage"). banned("sessionStorage"). banned("indexedDB").
+banned("cookie"). banned("cookieStore"). banned("caches").
+banned("location"). banned("history"). banned("pushState").
+banned("replaceState"). banned("hash"). banned("clipboard").
+banned("opener"). banned("navigation").
+banned("postMessage"). banned("BroadcastChannel"). banned("sendBeacon").
+banned("WebSocket"). banned("EventSource"). banned("XMLHttpRequest").
+banned("serviceWorker"). banned("SharedWorker"). banned("Worker").
+banned("innerHTML"). banned("outerHTML"). banned("insertAdjacentHTML").
+banned("setHTMLUnsafe"). banned("parseHTMLUnsafe").
+banned("createContextualFragment"). banned("DOMParser").
+banned("write"). banned("writeln"). banned("srcdoc").
+banned("eval"). banned("Function"). banned("setTimeout").
+banned("setInterval"). banned("importScripts").
+
+found(File, Line, Name) :-
+  console_file(File),
+  ts:identifier(Name, _, File, Line),
+  banned(Name).
+
+% `window.open(...)` (a dialog's `.open` property is read, never called),
+% `window.name` and `document.title`, which outlive or show the page,
+% and `navigator.credentials`, which would hand the token to the browser.
+found(File, Line, "open") :-
+  console_file(File),
+  ts:expr(_, _, call, open, File, Line).
+% An assignment's target is no member expression in the facts: a member
+% name and its object's name on one line stand for it.
+found(File, Line, Member) :-
+  console_file(File),
+  ts:identifier(Member, "member", File, Line),
+  ts:identifier(Object, "reference", File, Line),
+  window_member(Object, Member).
+window_member("window", "name"). window_member("globalThis", "name").
+window_member("self", "name"). window_member("document", "title").
+window_member("window", "open"). window_member("globalThis", "open").
+% `navigator.credentials` (a request's `credentials: "omit"` is allowed).
+window_member("navigator", "credentials").
+
+allowed_attribute("type"). allowed_attribute("aria-label").
+literal_attribute(C) :-
+  ts:argument(C, 0, A),
+  ts:expr(A, _, string, Name, _, _),
+  allowed_attribute(Name).
+found(File, Line, "setAttribute") :-
+  console_file(File),
+  ts:expr(C, _, call, setAttribute, File, Line),
+  !literal_attribute(C).
+
+found(File, Line, What)

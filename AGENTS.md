@@ -47,12 +47,15 @@ npm run rollback -- --self-test   # the rollback check failing on a broken migra
 npx vitest run test/routes/cost-budgets.test.ts   # per-request costs; prints the table to copy
 npm run format             # prettier --write .
 npm run docs               # build the docs site into site/
+npm run console            # rebuild src/routes/console-page.ts after editing operator-console/
+npm run test:console       # the operator console in Chromium (not in the check; its own CI job)
 npm run dev                # local Worker on http://localhost:8787 (creates .dev.vars if missing)
 npm run setup              # before a first deploy: checks, tokens file, next commands
 ```
 
 `npm run check` runs, in order, stopping at the first failure:
-`cf workers types` (regenerates `.cloudflare/types/index.d.ts`) → `tsc` (Worker, `test/`, `client/`, `examples/queue-consumer/`) →
+`cf workers types` (regenerates `.cloudflare/types/index.d.ts`) → `tsc` (Worker, `test/`, `client/`, `examples/queue-consumer/`, `operator-console/`) →
+`scripts/build-console.mjs --check` (the console's built page is up to date) →
 `prettier --check .` → docs build (`scripts/build-docs.mjs`, every link
 checked) → `npm run semguard` → `npm run spock` → `vitest run` (last,
 and the slowest). semguard and spock are pinned, checksummed release
@@ -94,7 +97,10 @@ A request's path:
   (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
   `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,
-  prompts in `mcp-prompts.ts`); `oauth.ts` (the OAuth endpoints for MCP
+  prompts in `mcp-prompts.ts`); `console.ts` (`GET /admin/console`, the
+  operator console's static page, opt-in by the `ADMIN_CONSOLE` variable,
+  routed before the token check after the rate limit; its page is
+  `console-page.ts`, generated from `operator-console/`); `oauth.ts` (the OAuth endpoints for MCP
   clients, opt-in by `oauthEnabled`, the one routed before the token
   check besides /health; records in `src/worker/oauth.ts`); `admin.ts`,
   `backup.ts` (`/admin`, admin token only). Helpers:
@@ -155,6 +161,10 @@ Inside the Durable Objects:
 
 Around the code:
 
+- `operator-console/`: the operator console's page, style and browser
+  script (`console.js`, plain JavaScript checked by `tsc -p
+operator-console`), inlined by `scripts/build-console.mjs`;
+  `test/browser/console.mjs` drives it in Chromium against a fake API.
 - `client/`: the TypeScript client (`client/src/index.ts`, one file).
   `examples/queue-consumer/`: a consumer of the change push.
 - `test/`: vitest inside workerd, one folder per `src/` folder (a
@@ -206,7 +216,11 @@ From [THREAT-MODEL.md](THREAT-MODEL.md) (ids in brackets):
 
 - Every route but `/health` is rate limited and authenticated before it
   is routed [I1]; the one exception is the seven OAuth endpoints, rate
-  limited first, served only while `oauthEnabled` is on [I40].
+  limited first, served only while `oauthEnabled` is on [I40]; and the
+  operator console's static page, rate limited first, served only while
+  `ADMIN_CONSOLE` is "on" [I80]. The console keeps the admin token in
+  memory and writes text, never HTML (semguard `console-token-in-memory`)
+  [I81]; it calls only existing `/admin` routes [I83].
 - `/admin` takes only the admin token; data tokens never reach it, and no
   data route reaches an operator action [I2, I11].
 - Tokens are compared in constant time over SHA-256; client tokens are

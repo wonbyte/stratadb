@@ -17,7 +17,8 @@ and the docs site do not ship in the Worker.
 ## Principals
 
 - P1 Anonymous internet caller: anyone who can reach the Worker. Controls: method, path, headers, body of
-  any request. Trusted for: `GET /health` only.
+  any request. Trusted for: `GET /health` only (and the operator console's static page, where a
+  deployment serves it: S20).
 - P2 Scoped client: an application holding a per-client token created with a `scope` (key prefixes, a
   ledger level none/read/write/system and ledger account prefixes). Controls: everything P1 controls, with
   that token. Trusted for: keys under its prefixes, and ledger actions up to its level on accounts under
@@ -257,7 +258,7 @@ and the docs site do not ship in the Worker.
     limit is still let in with a correct token, since refusing it would lock out every client behind a shared
     address while one caller keeps guessing; a 256-bit token is not guessable within any budget.
     The one other exception is the OAuth endpoints of the MCP server, while the operator has turned them
-    on (S12, I40).
+    on (S12, I40); and the operator console's static page, while the deployment serves it (S20, I80).
     Enforced: `src/index.ts` `route`; checked by semguard `authenticated-routes` (which also holds that
     `refuseWritesWhenReadOnly` runs before any routing).
   - I2 `/admin` paths require `ADMIN_TOKEN`(`_NEXT`); other paths require `API_TOKEN`(`_NEXT`) or a client
@@ -1377,6 +1378,84 @@ and the docs site do not ship in the Worker.
 - Free: `/health` and `/whoami` read constants; the client asks nothing before a feature's route answers
   404 or 405, then one `whoami` for its life.
 - sinks: the `/health` and `/whoami` answers; the client's requests to its own origin
+
+### S20 Operator console
+
+- paths: `src/routes/console.ts`, `src/routes/console-page.ts` (generated), `operator-console/` (`page.html`,
+  `console.css`, `console.js`), `scripts/build-console.mjs`, `src/index.ts` `route`, `src/routes/admin.ts`
+  (`GET /admin/clients/<name>`), `src/worker/budget.ts` `budgetView`
+- reached by: P1 (the static page, while `ADMIN_CONSOLE` is "on"); P5 (every request the page makes, with
+  `ADMIN_TOKEN`); P4 indirectly: keys, change-set values, client and token labels, suspension reasons,
+  account ids and prefixes it shows were chosen by clients and their users
+- input: none for the page; for the page's script, every answer of the `/admin` routes it reads
+- threats considered:
+  - Stored XSS: a value an agent or end user chose (a key, a staged value, a token label, a suspension
+    reason relayed from an operator note) runs as script in the operator's browser and uses or exfiltrates
+    the admin token (I81, I82).
+  - The admin token kept beyond the page: in storage, a cookie, the URL, the history or a referrer, where
+    another page, an extension, a shared machine or a log could read it later (I81).
+  - The page framed (clickjacking an approval), loading code or styles from elsewhere, or posting the
+    token to another origin (I82).
+  - An anonymous caller using the page to probe or reach anything: it is served before authentication
+    (I80), and its requests are the API's (I83).
+  - The console widening `/admin`: a convenience route that answers more, or to a data token (I83).
+  - An admin-token holder (or a stolen admin token) turning on an HTML surface the operator did not want
+    (I80: only a deploy can).
+- invariants:
+  - I80 `GET` and `HEAD /admin/console` are answered before authentication only while the deployment's
+    `ADMIN_CONSOLE` variable is exactly "on" (set in `cloudflare.config.ts`, so only a deploy changes it;
+    no request or runtime configuration can), only on that exact path, and only after the per-address rate
+    limit (as a failed authentication counts: I1). The page is a constant: its handler reads no request
+    field, makes no lookup and reaches no Durable Object, KV namespace, bucket or other route module.
+    Off, or for any other method or path, the request is routed as before: 401 without a token, 404 with
+    the admin token, as a release without the console answers. Accepted: while it is on, an anonymous
+    caller learns that it is on, and reads the page's code, which is public in this repository anyway.
+    Enforced: `src/index.ts` `route`, `src/routes/console.ts` `isConsolePath`, `handleConsole`; checked
+    by semguard `authenticated-routes` (the console branch, after `enforceRateLimit`, and the module's
+    reach), and by test/routes/console.test.ts (off and on, every method and near path, the rate limit,
+    no object, KV or R2 call).
+  - I81 The admin token lives only in the console script's memory: the input field (a masked text field in
+    no form, so that no password manager offers to save it) is cleared when it is read; it is never written
+    to local or session storage, IndexedDB, the Cache API, a cookie, the URL or the history, never posted
+    to another window, the location or `navigation`, the window name, the title, the clipboard or
+    `navigator.credentials`; it is sent only in the `Authorization` header of requests to this origin's
+    `/admin/...` paths (never /admin/console, /health or a redirect); a 401, Forget token and a reload drop
+    it. Every API value reaches the DOM as text (`textContent`, Text nodes), never through an HTML sink,
+    and no attribute is set from data. Enforced: `operator-console/console.js`; checked by semguard
+    `console-token-in-memory` and by test/browser/console.mjs (CI job `console`): HTML, script and
+    event-handler payloads in client names, keys, change-set values, token labels, reasons, account ids and
+    prefixes render as inert text, no script runs, no element is made of them, no CSP or Trusted Types
+    violation; storage, cookies, the URL and the DOM hold no token after connecting; a reload forgets it.
+  - I82 The page is served with `Content-Security-Policy: default-src 'none'; script-src '<sha256 of its
+one inline script>'; style-src '<sha256 of its one inline style>'; connect-src 'self';
+frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script';
+trusted-types 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+    `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, `Cross-Origin-Opener-Policy: same-origin`,
+    and no CORS header (G2). It loads nothing from anywhere (no external script, font, image or
+    stylesheet: G3 holds for the Worker, and the page names no URL), has no inline event handler, and is
+    the build of its sources: `npm run check` fails when `src/routes/console-page.ts` is out of date
+    (`scripts/build-console.mjs --check`, which also refuses an inline handler, an external URL or a
+    second script or style). Enforced: `src/routes/console.ts` `CONSOLE_HEADERS`; checked by
+    test/routes/console.test.ts (the exact headers; each hash recomputed from the served page) and by
+    test/browser/console.mjs.
+  - I83 The console widens no surface: every request it makes is to a route of `src/routes/admin.ts` or
+    `backup.ts` (or `/health`, without the token), each authenticated, rate limited and audit-logged as
+    curl's would be; each action that changes something is shown first as its exact method, path and body,
+    and sent only when the operator confirms it. Read-only mode is changed by `PATCH /admin/config`, which
+    reads KV directly, not the isolate's cached copy or the defaults, and fails closed (503 `unavailable`
+    or `misconfigured`, nothing written) when it cannot be read or is invalid; the settings not named are
+    written back as KV shows them at that location, possibly up to about 60 s old, so after a change made
+    elsewhere the operator waits about a minute or re-reads with GET before patching. Rare or destructive
+    operations (creating or revoking clients, which would put a new token on the page; restores,
+    promotions, cluster restores, putting keys back, OIDC, schemas, feeds, snapshots) are left out. The
+    routes added for it, `GET /admin/clients/<name>` (read-only; minted tokens of the client as it is now
+    only) and `PATCH /admin/config`, take the admin token only (I2, I11) and answer no token or hash.
+    Enforced: `operator-console/console.js` (`ACTIONS`, `send`), `src/routes/admin.ts` `getClientRoute`,
+    `patchConfig`, `src/core/config.ts` `storedConfig`; checked by semguard `admin-token-routes` and by
+    test/browser/console.mjs (each action's request against docs/api.md; nothing sent before confirming or
+    on Cancel) and test/routes/console.test.ts (the routes answer the admin token only, and no token; PATCH
+    changes only the fields named and fails closed on an unreadable or invalid stored value).
+- sinks: the operator's browser (the DOM of one page); the `/admin` routes, through the operator's token
 
 ## Global invariants
 

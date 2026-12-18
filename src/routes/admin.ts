@@ -13,6 +13,7 @@
  *   DELETE /admin/cluster-restore?suffix=  delete those copies
  *   GET  /admin/config       the runtime configuration this Worker is using
  *   PUT  /admin/config       replace the runtime configuration
+ *   PATCH /admin/config      change some of its fields, on the stored one
  *   GET  /admin/audit        cluster-wide invariant check (?deep=true)
  *   GET  /admin/orphan-sweep where the sweep of unreferenced large-value
  *                            objects stands (orphan-sweep.ts)
@@ -21,6 +22,9 @@
  *   GET  /admin/clients      named API clients (never their tokens)
  *   POST /admin/clients      create one: { "name", "scope"?, "policy"? }
  *                            -> its token, once
+ *   GET  /admin/clients/<name>    one, with its suspension, where its
+ *                            budgets stand and the tokens it minted (never
+ *                            a token)
  *   DELETE /admin/clients/<name>  revoke one, its child tokens and its
  *                            OAuth grants
  *   POST /admin/clients/<name>/suspend  { "reason"?, "scope"?, "until"? |
@@ -63,6 +67,9 @@
  *   POST /admin/placements/<id>/migrate    move its keys to its shards
  *   DELETE /admin/placements/<id>/migrate  abort the moves not committed
  *   ...  /admin/shards/<name>/...   backups of one shard (routes/backup.ts)
+ *   GET  /admin/console      the operator console's page, served before
+ *                            authentication when ADMIN_CONSOLE is "on"
+ *                            (routes/console.ts, src/index.ts); not here
  */
 
 import { restoreKeys } from "../operator/restore-keys";
@@ -92,6 +99,7 @@ import {
 } from "../worker/http";
 import {
   CLIENT_NAME_PATTERN,
+  clientByName,
   createClient,
   deleteClient,
   listClients,
@@ -99,7 +107,13 @@ import {
   validateName,
   type LedgerAccess,
 } from "../worker/clients";
-import { loadConfig, saveConfig, validateConfig } from "../core/config";
+import {
+  loadConfig,
+  patchedConfig,
+  saveConfig,
+  storedConfig,
+  validateConfig,
+} from "../core/config";
 import { log, logRef } from "../core/log";
 import {
   deleteOidcSettings,
@@ -125,7 +139,9 @@ import { directoryStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import { handleFeedAdmin, handleShardAdmin } from "./backup";
 import { adminAnswerOf } from "./changesets";
-import { revokeChildren } from "../worker/delegation";
+import { childrenOfRecord, revokeChildren } from "../worker/delegation";
+import { budgetView } from "../worker/budget";
+import { budgetName } from "../budget/budget";
 import {
   COORDINATOR_POOL_SIZE,
   coordinatorOfApproval,
@@ -357,6 +373,25 @@ async function putConfig(ctx: RequestContext): Promise<Response> {
   return jsonResponse(200, config);
 }
 
+/**
+ * Changes the fields the body names, on the configuration read from KV
+ * directly (not this isolate's cached copy or the defaults it falls back
+ * on: 503 `unavailable` when it cannot be read, `misconfigured` when it is
+ * invalid). The fields not named are written back as KV shows them at this
+ * location, possibly up to about 60 s old (KV's edge cache), so a change
+ * made elsewhere within that time can be overwritten; KV has no
+ * conditional write. Answers the configuration stored. Other Workers pick
+ * it up as for PUT.
+ */
+async function patchConfig(ctx: RequestContext): Promise<Response> {
+  const patch = await readJsonObject(ctx.request);
+  const config = patchedConfig(await storedConfig(ctx.env), patch);
+  await saveConfig(ctx.env, config);
+  const fields: number = Object.keys(patch).length;
+  log("info", "configuration patched", { requestId: ctx.requestId, fields });
+  return jsonResponse(200, config);
+}
+
 async function getOidc(ctx: RequestContext): Promise<Response> {
   return jsonResponse(200, { oidc: await loadOidcSettings(ctx.env) });
 }
@@ -424,6 +459,52 @@ async function postClient(ctx: RequestContext): Promise<Response> {
     delegation,
   });
   return jsonResponse(201, created);
+}
+
+/**
+ * GET /admin/clients/<name>: the client as GET /admin/clients lists it,
+ * its suspension with the reason (null when free), where its budgets
+ * stand (null for none) and its live minted tokens (minted under this
+ * record, not an earlier client of the name), each with where its own
+ * budget stands: never a token or a hash. Read-only; 404 for a name with
+ * no client. At most 2 + MAX_CHILDREN object calls (the suspension, one
+ * per budget) and 1 + MAX_CHILDREN KV reads past the list.
+ */
+async function getClientRoute(
+  ctx: RequestContext,
+  name: string,
+): Promise<Response> {
+  const client: string = validateName(name);
+  const record = await clientByName(ctx.env, client);
+  if (record === null) {
+    throw new DomainError("not_found", "no such client");
+  }
+  const [suspension, budget, children] = await Promise.all([
+    suspensionOfProposer(ctx.env, client),
+    budgetView(ctx.env, record.policy.budget, budgetName(client)),
+    childrenOfRecord(ctx.env, client, record.createdAt),
+  ]);
+  const tokens = await Promise.all(
+    children.map(async (child) => ({
+      ...child,
+      usage: await budgetView(
+        ctx.env,
+        child.budget,
+        budgetName(client, child.id),
+      ),
+    })),
+  );
+  return jsonResponse(200, {
+    client: {
+      name: record.name,
+      createdAt: record.createdAt,
+      scope: record.scope,
+      policy: record.policy,
+    },
+    suspension,
+    budget,
+    tokens,
+  });
 }
 
 async function deleteClientRoute(
@@ -922,8 +1003,12 @@ export function handleAdmin(
     });
   }
   if (first === "clients" && name !== undefined && action === undefined) {
-    // semguard: -validated-path-params -- deleteClient validates the name (clients.ts, validateName) before it touches KV
-    return dispatch(ctx, { DELETE: () => deleteClientRoute(ctx, name) });
+    // semguard: -validated-path-params -- deleteClient and getClientRoute validate the name (clients.ts, validateName) before they touch KV
+    const client = name;
+    return dispatch(ctx, {
+      GET: () => getClientRoute(ctx, client),
+      DELETE: () => deleteClientRoute(ctx, client),
+    });
   }
   if (
     first === "cluster-restore" &&
@@ -974,7 +1059,11 @@ export function handleAdmin(
     return dispatch(ctx, { GET: getOrphanSweep, POST: postOrphanSweep });
   }
   if (segments[0] === "config") {
-    return dispatch(ctx, { GET: getConfig, PUT: putConfig });
+    return dispatch(ctx, {
+      GET: getConfig,
+      PUT: putConfig,
+      PATCH: patchConfig,
+    });
   }
   if (segments[0] === "oidc") {
     return dispatch(ctx, { GET: getOidc, PUT: putOidc, DELETE: deleteOidc });

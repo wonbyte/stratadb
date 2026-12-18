@@ -2032,54 +2032,133 @@ which is where an MCP client starts.
 
 ### Operations
 
-| Request                                   | Success | Notes                                                                                         |
-| ----------------------------------------- | ------- | --------------------------------------------------------------------------------------------- |
-| `GET /admin/shard-map`                    | 200     | the authoritative map and moves in progress                                                   |
-| `POST /admin/rebalance`                   | 202     | body `{ "shardCount": n }`, 1 to 64                                                           |
-| `DELETE /admin/rebalance`                 | 202     | abort the moves that have not committed                                                       |
-| `POST /admin/restore-keys`                | 200     | `{ "from", "keys" or "prefix" }`: put keys back from a copy                                   |
-| `POST /admin/cluster-restore`             | 200     | `{ "suffix", "time" }`: restore every shard, consistently                                     |
-| `POST /admin/cluster-restore/promote`     | 200     | `{ "suffix" }`: put those copies into service at once                                         |
-| `DELETE /admin/cluster-restore?suffix=`   | 200     | delete those copies                                                                           |
-| `GET /admin/audit`                        | 200     | invariant check; `?deep=true` checks transfers                                                |
-| `GET /admin/config`                       | 200     | the runtime configuration in use                                                              |
-| `PUT /admin/config`                       | 200     | replace the runtime configuration                                                             |
-| `GET /admin/orphan-sweep`                 | 200     | where the sweep of unreferenced large-value objects stands                                    |
-| `POST /admin/orphan-sweep`                | 200     | run that sweep now for a bounded time; answers what it did                                    |
-| `GET /admin/clients`                      | 200     | named API clients (never their tokens)                                                        |
-| `POST /admin/clients`                     | 201     | create a client; answers its token, once                                                      |
-| `DELETE /admin/clients/<name>`            | 204     | revoke a client's token, the tokens it minted, its OAuth grants                               |
-| `POST /admin/clients/<name>/suspend`      | 200     | [stop the client](#suspending-a-client): `{ "reason"?, "scope"?, "until"? \| "forSeconds"? }` |
-| `POST /admin/clients/<name>/resume`       | 200     | lift the suspension                                                                           |
-| `GET /admin/clients/<name>/activity`      | 200     | its [activity log](#activity-log) and suspension                                              |
-| `GET /admin/approvals`                    | 200     | `{ "approvals" }`: transfers waiting for approval                                             |
-| `POST /admin/approvals/<id>/approve`      | 200     | let one commit, exactly once                                                                  |
-| `POST /admin/approvals/<id>/reject`       | 200     | abort it: its money released, nothing moved                                                   |
-| `GET /admin/changesets`                   | 200     | `{ "changesets" }`: [change sets](#change-sets) under review                                  |
-| `GET /admin/changesets/<id>`              | 200     | one, with its staged values                                                                   |
-| `POST /admin/changesets/<id>/approve`     | 200     | `{ "note"? }`: apply its writes as one commit                                                 |
-| `POST /admin/changesets/<id>/reject`      | 200     | `{ "note"? }`: drop it; nothing is written                                                    |
-| `GET /admin/schemas`                      | 200     | `{ "schemas" }`: the [key schemas](#key-schemas)                                              |
-| `PUT /admin/schemas/<prefix>`             | 200     | store a prefix's schema; `?mode=warn` as its candidate                                        |
-| `DELETE /admin/schemas/<prefix>`          | 200     | remove it; `?mode=warn` only the candidate                                                    |
-| `GET /admin/oidc`                         | 200     | `{ "oidc" }`: the Workers OIDC settings, or `null`                                            |
-| `PUT /admin/oidc`                         | 200     | replace them: issuer, audience, keys, subject bindings                                        |
-| `DELETE /admin/oidc`                      | 204     | turn Workers OIDC tokens off                                                                  |
-| `GET /admin/oauth/grants?client=&cursor=` | 200     | `{ "grants", "cursor" }`: [OAuth grants](#oauth-for-mcp), never tokens                        |
-| `GET /admin/search`                       | 200     | the [search](#search) prefixes and each shard's progress                                      |
-| `PUT /admin/search/<prefix>`              | 200     | index a prefix: `{ "text"?, "embed"? }`                                                       |
-| `DELETE /admin/search/<prefix>`           | 200     | stop indexing it                                                                              |
-| `GET /admin/push`                         | 200     | the [pushed](#change-push) prefixes, each shard's backlog                                     |
-| `PUT /admin/push/<prefix>`                | 200     | push a prefix's changes: `{ "values"? }`                                                      |
-| `DELETE /admin/push/<prefix>`             | 200     | stop pushing it                                                                               |
-| `DELETE /admin/oauth/grants/<client>`     | 200     | `{ "revoked" }`: revoke every OAuth grant of a client                                         |
-| `DELETE /admin/oauth/grants/<c>/<id>`     | 200     | revoke one OAuth grant                                                                        |
-| `GET /admin/placements`                   | 200     | `{ "placements" }`: [tenant placements](#tenant-placement) and where each stands              |
-| `POST /admin/placements`                  | 201     | `{ "prefix", "shards"? }`: place a prefix on shards of its own (1 to 16; nothing moves yet)   |
-| `GET /admin/placements/<id>`              | 200     | one placement: its shards, slots placed, moves by state, `state`                              |
-| `DELETE /admin/placements/<id>`           | 200     | forget a placement none of whose keys have moved                                              |
-| `POST /admin/placements/<id>/migrate`     | 202     | move its keys to its shards, slot by slot, online                                             |
-| `DELETE /admin/placements/<id>/migrate`   | 202     | abort that migration: moves that have not committed are undone                                |
+| Request                                   | Success | Notes                                                                                                                                 |
+| ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /admin/shard-map`                    | 200     | the authoritative map and moves in progress                                                                                           |
+| `POST /admin/rebalance`                   | 202     | body `{ "shardCount": n }`, 1 to 64                                                                                                   |
+| `DELETE /admin/rebalance`                 | 202     | abort the moves that have not committed                                                                                               |
+| `POST /admin/restore-keys`                | 200     | `{ "from", "keys" or "prefix" }`: put keys back from a copy                                                                           |
+| `POST /admin/cluster-restore`             | 200     | `{ "suffix", "time" }`: restore every shard, consistently                                                                             |
+| `POST /admin/cluster-restore/promote`     | 200     | `{ "suffix" }`: put those copies into service at once                                                                                 |
+| `DELETE /admin/cluster-restore?suffix=`   | 200     | delete those copies                                                                                                                   |
+| `GET /admin/audit`                        | 200     | invariant check; `?deep=true` checks transfers                                                                                        |
+| `GET /admin/config`                       | 200     | the runtime configuration in use                                                                                                      |
+| `PUT /admin/config`                       | 200     | replace the runtime configuration                                                                                                     |
+| `PATCH /admin/config`                     | 200     | change only the settings named, on the stored configuration; 503 `unavailable` if it cannot be read, `misconfigured` if it is invalid |
+| `GET /admin/orphan-sweep`                 | 200     | where the sweep of unreferenced large-value objects stands                                                                            |
+| `POST /admin/orphan-sweep`                | 200     | run that sweep now for a bounded time; answers what it did                                                                            |
+| `GET /admin/clients`                      | 200     | named API clients (never their tokens)                                                                                                |
+| `POST /admin/clients`                     | 201     | create a client; answers its token, once                                                                                              |
+| `GET /admin/clients/<name>`               | 200     | one client: `{ client, suspension, budget, tokens }` ([below](#operator-console))                                                     |
+| `DELETE /admin/clients/<name>`            | 204     | revoke a client's token, the tokens it minted, its OAuth grants                                                                       |
+| `POST /admin/clients/<name>/suspend`      | 200     | [stop the client](#suspending-a-client): `{ "reason"?, "scope"?, "until"? \| "forSeconds"? }`                                         |
+| `POST /admin/clients/<name>/resume`       | 200     | lift the suspension                                                                                                                   |
+| `GET /admin/clients/<name>/activity`      | 200     | its [activity log](#activity-log) and suspension                                                                                      |
+| `GET /admin/approvals`                    | 200     | `{ "approvals" }`: transfers waiting for approval                                                                                     |
+| `POST /admin/approvals/<id>/approve`      | 200     | let one commit, exactly once                                                                                                          |
+| `POST /admin/approvals/<id>/reject`       | 200     | abort it: its money released, nothing moved                                                                                           |
+| `GET /admin/changesets`                   | 200     | `{ "changesets" }`: [change sets](#change-sets) under review                                                                          |
+| `GET /admin/changesets/<id>`              | 200     | one, with its staged values                                                                                                           |
+| `POST /admin/changesets/<id>/approve`     | 200     | `{ "note"? }`: apply its writes as one commit                                                                                         |
+| `POST /admin/changesets/<id>/reject`      | 200     | `{ "note"? }`: drop it; nothing is written                                                                                            |
+| `GET /admin/schemas`                      | 200     | `{ "schemas" }`: the [key schemas](#key-schemas)                                                                                      |
+| `PUT /admin/schemas/<prefix>`             | 200     | store a prefix's schema; `?mode=warn` as its candidate                                                                                |
+| `DELETE /admin/schemas/<prefix>`          | 200     | remove it; `?mode=warn` only the candidate                                                                                            |
+| `GET /admin/oidc`                         | 200     | `{ "oidc" }`: the Workers OIDC settings, or `null`                                                                                    |
+| `PUT /admin/oidc`                         | 200     | replace them: issuer, audience, keys, subject bindings                                                                                |
+| `DELETE /admin/oidc`                      | 204     | turn Workers OIDC tokens off                                                                                                          |
+| `GET /admin/oauth/grants?client=&cursor=` | 200     | `{ "grants", "cursor" }`: [OAuth grants](#oauth-for-mcp), never tokens                                                                |
+| `GET /admin/search`                       | 200     | the [search](#search) prefixes and each shard's progress                                                                              |
+| `PUT /admin/search/<prefix>`              | 200     | index a prefix: `{ "text"?, "embed"? }`                                                                                               |
+| `DELETE /admin/search/<prefix>`           | 200     | stop indexing it                                                                                                                      |
+| `GET /admin/push`                         | 200     | the [pushed](#change-push) prefixes, each shard's backlog                                                                             |
+| `PUT /admin/push/<prefix>`                | 200     | push a prefix's changes: `{ "values"? }`                                                                                              |
+| `DELETE /admin/push/<prefix>`             | 200     | stop pushing it                                                                                                                       |
+| `DELETE /admin/oauth/grants/<client>`     | 200     | `{ "revoked" }`: revoke every OAuth grant of a client                                                                                 |
+| `DELETE /admin/oauth/grants/<c>/<id>`     | 200     | revoke one OAuth grant                                                                                                                |
+| `GET /admin/placements`                   | 200     | `{ "placements" }`: [tenant placements](#tenant-placement) and where each stands                                                      |
+| `POST /admin/placements`                  | 201     | `{ "prefix", "shards"? }`: place a prefix on shards of its own (1 to 16; nothing moves yet)                                           |
+| `GET /admin/placements/<id>`              | 200     | one placement: its shards, slots placed, moves by state, `state`                                                                      |
+| `DELETE /admin/placements/<id>`           | 200     | forget a placement none of whose keys have moved                                                                                      |
+| `POST /admin/placements/<id>/migrate`     | 202     | move its keys to its shards, slot by slot, online                                                                                     |
+| `DELETE /admin/placements/<id>/migrate`   | 202     | abort that migration: moves that have not committed are undone                                                                        |
+| `GET /admin/console`                      | 200     | the [operator console](#operator-console)'s page, only where it is turned on                                                          |
+
+#### Operator console
+
+`GET /admin/console` serves a web page over these routes, for an
+operator in a browser ([runbook](runbook.md#operator-console)), only when
+the deployment sets `ADMIN_CONSOLE` to `on`; otherwise the path answers
+as any unknown one (401 without a token, 404 with the admin token). The
+page takes no token and is rate limited per address; it is HTML with
+`Content-Security-Policy: default-src 'none'; script-src '<sha256>';
+style-src '<sha256>'; connect-src 'self'; frame-ancestors 'none';
+base-uri 'none'; form-action 'none'; require-trusted-types-for 'script';
+trusted-types 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy:
+no-referrer`, `Cache-Control: no-store`, `Cross-Origin-Opener-Policy:
+same-origin` and `X-Content-Type-Options: nosniff`, and no CORS header.
+Everything it shows and does is a request to the routes above, with the
+admin token the operator pastes in. Read-only mode is set with `PATCH
+/admin/config` `{ "readOnly": … }`.
+
+`PATCH /admin/config` takes an object of some settings of the runtime
+configuration (at least one; any other field is 400 `invalid_request`)
+and stores the configuration as KV holds it now with those changed,
+validated as PUT validates it; it answers the configuration stored. It
+reads KV directly, not the isolate's cached copy or the defaults, so the
+settings not named are written back as KV shows them at that location,
+possibly up to about 60 seconds old (KV's edge cache): after a change
+made elsewhere, wait about a minute or re-read with GET before patching.
+It fails closed: if KV cannot be read it answers 503 `unavailable`
+(retryable), and if the stored value is not JSON or does not validate,
+503 `misconfigured` (not retryable: replace it whole with PUT); either
+way it writes nothing (nothing stored at all counts as the defaults).
+
+`GET /admin/clients/<name>` answers one client, for the console's
+Clients view and for scripts:
+
+```json
+{
+  "client": {
+    "name": "billing-agent",
+    "createdAt": 1767225600000,
+    "scope": {},
+    "policy": {}
+  },
+  "suspension": {
+    "since": 1767225600000,
+    "until": null,
+    "scope": "writes",
+    "reason": "runaway loop"
+  },
+  "budget": {
+    "write": {
+      "limit": 100,
+      "used": 97,
+      "remaining": 3,
+      "resetAt": 1767229200000
+    }
+  },
+  "tokens": [
+    {
+      "id": "0123456789abcdef",
+      "label": "worker 1",
+      "createdAt": 1767225600000,
+      "expiresAt": 1767229200000,
+      "scope": {},
+      "budget": null,
+      "usage": null
+    }
+  ]
+}
+```
+
+`client` is as `GET /admin/clients` lists it; `suspension` is null when
+it is not suspended (with the reason, as `.../activity` shows it);
+`budget` is where its budget stands per kind (null for none, a figure
+null when its object could not be read); `tokens` are its live minted
+tokens with where each one's own budget stands (`usage`), never a token
+or a hash. 404 `not_found` for a name with no client.
 
 #### Tenant placement
 

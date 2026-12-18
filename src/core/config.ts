@@ -211,3 +211,80 @@ export async function saveConfig(
   await env.CONFIG.put(CONFIG_KV_KEY, JSON.stringify(config));
   cached = { config, loadedAt: Date.now() };
 }
+
+/**
+ * The configuration as stored, read from KV (not this isolate's cached
+ * copy), for a change of some of its fields (`PATCH /admin/config`).
+ * KV serves the read from its cache at this location, so it can be up to
+ * about a minute behind a write made elsewhere. Unlike {@link loadConfig}
+ * it never falls back: a read that fails is `unavailable` (retryable), and
+ * a stored value that is not JSON or does not validate is `misconfigured`
+ * (a retry never succeeds; replace it whole with PUT), so that a change of
+ * one field never writes defaults over the rest. No stored value at all is
+ * the defaults, as it is for every reader.
+ * @throws DomainError `unavailable` when it cannot be read, `misconfigured`
+ * when it is invalid.
+ */
+export async function storedConfig(
+  env: Cloudflare.Env,
+): Promise<RuntimeConfig> {
+  let text: string | null;
+  try {
+    text = await env.CONFIG.get(CONFIG_KV_KEY, "text");
+  } catch (error) {
+    log(
+      "warn",
+      "configuration unreadable for a change",
+      errorNameFields(error),
+    );
+    throw new DomainError(
+      "unavailable",
+      "the stored configuration could not be read; nothing was changed",
+    );
+  }
+  if (text === null) {
+    return DEFAULT_CONFIG;
+  }
+  const invalid = new DomainError(
+    "misconfigured",
+    "the stored configuration is invalid; nothing was changed: replace it whole with PUT /admin/config",
+  );
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw invalid;
+  }
+  if (!isObject(value)) {
+    throw invalid;
+  }
+  try {
+    return validateConfig(value);
+  } catch {
+    throw invalid;
+  }
+}
+
+/**
+ * `stored` with the fields of `patch` changed, validated as a whole. A
+ * patch names at least one field, and only fields of the configuration.
+ * @throws DomainError `invalid_request`.
+ */
+export function patchedConfig(
+  stored: RuntimeConfig,
+  patch: Record<string, unknown>,
+): RuntimeConfig {
+  const fields = Object.keys(patch);
+  if (fields.length === 0) {
+    throw new DomainError("invalid_request", "name at least one setting");
+  }
+  for (const field of fields) {
+    if (!Object.hasOwn(DEFAULT_CONFIG, field)) {
+      throw new DomainError(
+        "invalid_request",
+        "a patch names only settings of the configuration",
+      );
+    }
+  }
+  return validateConfig({ ...stored, ...patch });
+}

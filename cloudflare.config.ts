@@ -132,6 +132,12 @@ export default defineConfig({
       // unless FEEDS_LEAVE_JURISDICTION repeats it (neither Vectorize nor
       // Queues is bound to the jurisdiction):
       // FEEDS_LEAVE_JURISDICTION: bindings.text("eu"),
+      // The operator console (optional, off unless added): a web page at
+      // /admin/console over the /admin API, for which the operator pastes
+      // in ADMIN_TOKEN, kept in the page's memory only (src/routes/console.ts;
+      // docs/runbook.md, "Operator console"). Off, nothing but JSON is
+      // served there; to serve it, uncomment:
+      // ADMIN_CONSOLE: bindings.text("on"),
       // SHARD_MAP: the shard map is published here as a routing hint.
       // CONFIG: runtime settings an operator can change without a deploy.
       // No KV `id`: each namespace is created on the first deploy
