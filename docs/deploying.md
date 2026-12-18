@@ -61,7 +61,12 @@ publishing (OIDC), so no npm token is stored anywhere. One-time setup:
 - a repository environment named `npm`, with its deployment branches limited
   to `main`, so no other branch can enter it;
 - on npmjs.com, the package's trusted publisher set to this repository,
-  workflow `client.yml`, environment `npm`.
+  workflow `client.yml`, environment `npm`;
+- on npmjs.com, the package's publishing access set to "Require two-factor
+  authentication and disallow tokens". Trusted publishing still works, and
+  no npm token, including one made to bypass two-factor authentication,
+  can publish the client. The `npm notice` about such tokens that
+  `npm publish` prints then does not concern this package.
 
 No workflow holds a secret, talks to Cloudflare or deploys.
 
