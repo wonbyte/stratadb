@@ -64,7 +64,6 @@ import {
   MAX_CHANGES_LIMIT,
   MAX_TXN_WRITES,
   prefixSlot,
-  validateClientIdempotencyKey,
   type KvItem,
   type KvRead,
   type KvWrite,
@@ -88,13 +87,13 @@ import {
   type RequestContext,
 } from "../worker/http";
 import {
+  requiredIdempotencyKey,
   requireDirectWrites,
   requireKeys,
   requirePrefix,
-  storedIdempotencyKey,
 } from "../worker/scope";
 import { CHANGE_CURSOR_PATTERN, decodeChangeCursor, dryRunAnswer } from "./kv";
-import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { REPLAYED_HEADER } from "./ledger";
 import { runCommit } from "./transactions";
 
 /** Most cursors (slots) one undo names: one per key at most. */
@@ -598,12 +597,7 @@ async function replayAnswer(
 
 async function postUndo(ctx: RequestContext): Promise<Response> {
   const dryRun = isDryRun(ctx.request);
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    throw invalid("the Idempotency-Key header is required");
-  }
-  validateClientIdempotencyKey(supplied);
-  const idempotencyKey = await storedIdempotencyKey(ctx, supplied);
+  const idempotencyKey = await requiredIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request, MAX_UNDO_BODY_BYTES);
   // Scope is checked in here (before a malformed request's other
   // refusals), and again below where the rules see it: before any shard

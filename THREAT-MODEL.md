@@ -1461,15 +1461,21 @@ and the docs site do not ship in the Worker.
     before any coordinator, shard, budget or cache call (I5, I7); a step on a branch is refused. Every
     step and compensation is then written as the client (`by`), through its gate and the shards'
     `writeAs` (I63). `GET /sagas/<id>` and its cancel answer only the calling client's own sagas whose
-    keys and debited accounts the token may reach (404 otherwise), and the list keeps only those; a saga
-    with transfers is shown only to a token with ledger read; a cancel, which writes the compensations,
-    also needs the token's scope over the compensations' keys and debited accounts; the coordinator
-    refuses another client's id itself. Enforced: `src/routes/sagas.ts` `requireSagaScope`,
-    `requireSagaView`, `requireSagaCancel`, `src/coordinator/sagas.ts` `view`, `cancel`; checked by semguard
-    `scoped-data-routes`, `data-routes-call-allowed-rpcs` and `data-routes-reach-objects-via-router`;
-    tested by test/routes/sagas.test.ts ("refuses keys and accounts outside the token's scope", "shows a
-    client only its own sagas", "shows transfers only to a token that may read the ledger, and cancels
-    only within the compensations' scope").
+    keys and debited accounts, its steps' and its compensations' (every one the view names), the token
+    may reach, and with transfers only to a token with ledger read; any other is 404 `not_found`, as
+    across clients, so a narrower minted token learns nothing of it; the list keeps only those. A cancel,
+    which writes the compensations, also needs ledger write when they move money; the coordinator
+    refuses another client's id itself. Enforced: `src/routes/sagas.ts` `postSaga`, `requireSagaView`,
+    `ownSaga`, `requireSagaCancel`, `src/coordinator/sagas.ts` `view`, `cancel`; checked by semguard
+    `scoped-data-routes` (a saga's coordinator, `sagaCoordinatorFor` or `coordinatorOfSaga`, reached
+    only after a scope check; the reads by id and the list, whose scope is the saga's own and known only
+    once read, carry a reviewed exception and are checked before anything is answered),
+    `data-routes-call-allowed-rpcs` (only `startSaga`, `listSagas`, `sagaStatus` and `cancelSaga`, never an
+    operator's), `idempotency-keys-client-scoped` and `data-routes-reach-objects-via-router`; tested by
+    test/routes/sagas.test.ts ("refuses keys and accounts outside the token's scope", "shows a client
+    only its own sagas", "shows a saga only to a token whose scope covers its steps and compensations,
+    and answers 404 otherwise", "does not show a transfer back from an account outside the token's
+    accounts").
   - I73 Each step is applied at most once, and compensated only once its outcome is known. A step's exact
     request is stored, and the step marked `running`, before it is sent, under its own idempotency key
     (`@@saga:<id>:<step>.<attempt>`; a compensation's `@@saga:<id>:<step>:undo.<n>`; no client may send a key
@@ -1630,9 +1636,9 @@ trusted-types 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff
   deployed before that setting keeps writing them until it is deployed again, and lines already written
   stay for Workers Logs' retention period (docs/deploying.md). `cf observability tail` or `wrangler tail`, which an operator runs by
   hand, does print each request's URL to the operator's terminal (docs/runbook.md, "Logs").
-  Enforced: `src/core/observability.ts` `routeNameOf`, `src/index.ts`; checked by semguard
+  Enforced: `src/core/observability.ts` `routeNameOf` and `adminRouteNameOf`, `src/index.ts`; checked by semguard
   `no-logged-secrets` (no path, prefix, `after` or `cursor` (a listing's or the change feed's), nor a slot move's row key `pk`, is logged;
-  the /admin audit line, which logs an operator's path, is its one marked exception) and
+  the /admin audit line, which logs an operator's route with every name, id and key prefix as `*` (`adminRouteNameOf`), is its one marked exception) and
   `console-only-in-log` (every line goes through `src/core/log.ts`). Since a field named otherwise slips past a
   rule of names, every log line is flat: its fields are an object literal with no spread but
   `...errorFields(...)`, each a literal, a constant, a `logRef`, a number or boolean by its shape, or under a

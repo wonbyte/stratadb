@@ -9,6 +9,14 @@ import type { LedgerAccess } from "./clients";
 import { DomainError } from "../core/errors";
 import type { RequestContext } from "./http";
 import { MAX_ID_BYTES } from "../core/validation";
+import { AUTO_KEY_PREFIX, validateClientIdempotencyKey } from "../kv/kv";
+
+/**
+ * The `Idempotency-Key` request header: a transfer's id, or the key a
+ * key-value, transaction, change-set, undo, saga, branch, lease or queue
+ * write is replayed by.
+ */
+export const IDEMPOTENCY_KEY_HEADER = "idempotency-key";
 
 const LEDGER_RANK: Readonly<Record<LedgerAccess, number>> = {
   none: 0,
@@ -154,6 +162,45 @@ export async function storedIdempotencyKey(
     .replaceAll("/", "_")
     .replace(/=+$/, "");
   return `@${ctx.client}.${encoded}`;
+}
+
+/**
+ * The request's `Idempotency-Key`, which the route requires: checked
+ * (`validateClientIdempotencyKey`) and in the form stored for the client
+ * (`storedIdempotencyKey`). The one place the routes that need a key read
+ * the header (semguard `idempotency-keys-client-scoped`).
+ * @throws DomainError `invalid_request` when it is missing or malformed.
+ */
+export async function requiredIdempotencyKey(
+  ctx: RequestContext,
+): Promise<string> {
+  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) {
+    throw new DomainError(
+      "invalid_request",
+      "the Idempotency-Key header is required",
+    );
+  }
+  validateClientIdempotencyKey(supplied);
+  return storedIdempotencyKey(ctx, supplied);
+}
+
+/**
+ * The idempotency key of a write whose `Idempotency-Key` is optional
+ * (a key, lease or queue write; a branch's key write): the client's, in
+ * its stored form, or one made for this request (`auto:<uuid>`), so that
+ * the Worker's own retries of the request replay rather than act twice.
+ * @throws DomainError `invalid_request` when the one sent is malformed.
+ */
+export async function optionalIdempotencyKey(
+  ctx: RequestContext,
+): Promise<string> {
+  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
+  if (supplied === null) {
+    return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
+  }
+  validateClientIdempotencyKey(supplied);
+  return storedIdempotencyKey(ctx, supplied);
 }
 
 /**

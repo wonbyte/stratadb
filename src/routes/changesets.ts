@@ -47,7 +47,7 @@ import {
   type StagedWrite,
   type ValuePreview,
 } from "../coordinator/changesets";
-import { validateClientIdempotencyKey, type KvItem } from "../kv/kv";
+import { type KvItem } from "../kv/kv";
 import { blobSize } from "../kv/large-values";
 import { utf8ByteLength, validateKey, validateValue } from "../core/validation";
 import { isDryRun } from "../worker/dry-run";
@@ -63,9 +63,9 @@ import {
   type KeyViolation,
 } from "../worker/schemas";
 import { jsonFieldDiff } from "../core/json-diff";
-import { requireKeys, storedIdempotencyKey } from "../worker/scope";
+import { requiredIdempotencyKey, requireKeys } from "../worker/scope";
 import { dryRunAnswer } from "./kv";
-import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { REPLAYED_HEADER } from "./ledger";
 import {
   MAX_COMMIT_BODY_BYTES,
   parseWrite,
@@ -167,12 +167,7 @@ async function currentItems(
 
 async function postChangeset(ctx: RequestContext): Promise<Response> {
   const dryRun = isDryRun(ctx.request);
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    throw invalid("the Idempotency-Key header is required");
-  }
-  validateClientIdempotencyKey(supplied);
-  const idempotencyKey = await storedIdempotencyKey(ctx, supplied);
+  const idempotencyKey = await requiredIdempotencyKey(ctx);
   const proposal = parseProposal(
     await readJsonObject(ctx.request, MAX_COMMIT_BODY_BYTES),
   );

@@ -41,6 +41,7 @@
  */
 
 import { sha256Hex } from "../core/digest";
+import { randomHex } from "../core/ids";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import { withRetry } from "../core/retry";
 import {
@@ -85,7 +86,6 @@ import {
   AUTO_KEY_PREFIX,
   MAX_SCAN_LIMIT,
   prefixSlot,
-  validateClientIdempotencyKey,
   type KvItem,
 } from "../kv/kv";
 import {
@@ -102,9 +102,10 @@ import {
   type KeyViolation,
 } from "../worker/schemas";
 import {
+  optionalIdempotencyKey,
+  requiredIdempotencyKey,
   requireKeys,
   requirePrefix,
-  storedIdempotencyKey,
 } from "../worker/scope";
 import { answerOf, diffEntryOf } from "./changesets";
 import {
@@ -114,7 +115,7 @@ import {
   ttlMsOf,
   writeConditionOf,
 } from "./kv";
-import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { REPLAYED_HEADER } from "./ledger";
 import { FENCE_HEADER } from "./leases";
 
 /** Response header of a read on a branch: whether the value is the branch's. */
@@ -134,8 +135,7 @@ function invalid(reason: string): DomainError {
 
 /** A new branch id: "br_" and 24 random hex digits. */
 function newBranchId(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(12));
-  return `br_${[...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  return `br_${randomHex(12)}`;
 }
 
 /**
@@ -210,17 +210,30 @@ async function postBranch(ctx: RequestContext): Promise<Response> {
     MAX_BRANCH_TTL_SECONDS,
     "ttlSeconds",
   );
-  // Drawn once per request: the router's retries make the same branch.
+  // A random id per branch made; the shard answers the branch an earlier
+  // request with the same Idempotency-Key made, if any.
   const id = newBranchId();
+  // A key made for this request (none sent) is never sent again: no record.
+  const stored = await optionalIdempotencyKey(ctx);
+  const idempotencyKey = stored.startsWith(AUTO_KEY_PREFIX) ? null : stored;
   const view = await callOwner(ctx.env, [prefix], (shard) =>
     shard.createBranch({
       id,
       client: ctx.client,
       prefix,
       ttlMs: ttl * MILLISECONDS_PER_SECOND,
+      ...(idempotencyKey === null
+        ? {}
+        : {
+            idempotencyKey,
+            fingerprint: JSON.stringify([prefix, ttl]),
+          }),
     }),
   );
-  return jsonResponse(201, branchJson(view));
+  // A replay answers the branch as it stands (an old shard does not say).
+  return view.replayed === true
+    ? jsonResponse(200, branchJson(view), { [REPLAYED_HEADER]: "true" })
+    : jsonResponse(201, branchJson(view));
 }
 
 /**
@@ -345,12 +358,7 @@ async function proposeBranch(
 ): Promise<Response> {
   const prefix = prefixParam(ctx);
   requirePrefix(ctx, prefix);
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    throw invalid("the Idempotency-Key header is required");
-  }
-  validateClientIdempotencyKey(supplied);
-  const proposalKey = await storedIdempotencyKey(ctx, supplied);
+  const proposalKey = await requiredIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const { ttlSeconds, ...rest } = body;
   if (Object.keys(rest).length > 0) {
@@ -632,16 +640,6 @@ async function readOnBranch(
   );
 }
 
-/** The idempotency key a branch write is stored under. */
-async function branchWriteKey(ctx: RequestContext): Promise<string> {
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
-  }
-  validateClientIdempotencyKey(supplied);
-  return storedIdempotencyKey(ctx, supplied);
-}
-
 /** PUT or DELETE /kv/<key> on a branch. */
 async function writeOnBranch(
   ctx: RequestContext,
@@ -653,7 +651,7 @@ async function writeOnBranch(
     throw invalid("a write on a branch takes no lease fence");
   }
   const condition = branchConditionOf(ctx.request);
-  const idempotencyKey = await branchWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   let write: BranchWrite;
   let warnings: KeyViolation[] = [];
   if (deletes) {

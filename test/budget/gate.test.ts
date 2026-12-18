@@ -128,10 +128,24 @@ describe("the client's gate", () => {
   it("waits for the writes admitted before a suspension, and answers drained once they end", async () => {
     const stub = gate();
     const ticket = await admitted(stub, {}, runtimeNow());
-    const suspending = stub.gateSuspend(terms(null), 5_000);
+    // Asked not to wait, it says the write is still in flight.
+    expect(await stub.gateSuspend(terms(null), 0)).toMatchObject({
+      drained: false,
+      inFlight: 1,
+    });
+    let settled = false;
+    const suspending = stub.gateSuspend(terms(null), 5_000).finally(() => {
+      settled = true;
+    });
+    // Polled, not slept: once the suspension stands again and the object
+    // has answered other calls meanwhile, it is still waiting, for as
+    // long as the ticket is held (only the 5 s limit could end it).
+    for (let round = 0; round < 3; round++) {
+      // semguard: -typescript/no-await-in-loop -- calls one after another, so that the suspension's own call runs between them
+      expect(await stub.gateSuspension()).not.toBeNull();
+    }
+    expect(settled).toBe(false);
     // While it waits, the write it waits for ends.
-    // semguard: -tests-inject-time -- gives the drain loop time to start waiting; no event marks that it has
-    await new Promise((resolve) => setTimeout(resolve, 50));
     expect(await stub.gateFinish(ticket, { status: 201, error: null })).toBe(
       true,
     );

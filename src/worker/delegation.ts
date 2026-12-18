@@ -30,6 +30,7 @@
  *    reach every location (KV, clients.ts).
  */
 
+import { randomHex } from "../core/ids";
 import { CHILD_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
@@ -106,10 +107,6 @@ function base64url(bytes: Uint8Array): string {
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/, "");
-}
-
-function hex(bytes: Uint8Array): string {
-  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function keyOf(parent: string, id: string): string {
@@ -318,7 +315,7 @@ export async function mintChild(
       `this client holds ${MAX_CHILDREN} live minted tokens, the most it may; revoke some first`,
     );
   }
-  const id = hex(crypto.getRandomValues(new Uint8Array(8)));
+  const id = randomHex(8);
   const token = `sdbt_${parent.name}_${id}_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
   const createdAt = Date.now();
   const info: ChildInfo = {

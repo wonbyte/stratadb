@@ -25,6 +25,7 @@ import {
   type BranchItem,
   type BranchScanPage,
   type BranchView,
+  type CreatedBranch,
   type BranchWrite,
   type BranchWriteOutcome,
 } from "../kv/branches";
@@ -62,12 +63,18 @@ export abstract class ShardBranches extends ShardData {
     readonly client: string;
     readonly prefix: string;
     readonly ttlMs: number;
-  }): Promise<Result<BranchView>> {
+    readonly idempotencyKey?: string;
+    readonly fingerprint?: string;
+  }): Promise<Result<CreatedBranch>> {
     const made = capture(() =>
       // As the client's: refused here once its suspension reached the
-      // shard (THREAT-MODEL.md I63), whatever the Worker's gate said.
-      this.writeAs(branch.client, () =>
-        createBranch(this.sql, branch, Date.now()),
+      // shard (THREAT-MODEL.md I63), whatever the Worker's gate said; a
+      // keyed request sent again is answered its branch (it makes
+      // nothing), as the data RPCs answer their replays.
+      this.writeAs(
+        branch.client,
+        () => createBranch(this.sql, branch, Date.now()),
+        (made) => made.replayed === true,
       ),
     );
     if (made.ok) {

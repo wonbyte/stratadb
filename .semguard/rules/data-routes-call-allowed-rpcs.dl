@@ -40,7 +40,12 @@
 % replay); never `decideApproval`, an operator's (I32); and
 % `coordinatorOfChangeset(...)` only of a `.changesetStatus(...)` call (a
 % read of the caller's own change set), never `decideChangeset` or
-% `changesetForReview`, an operator's (I50). A
+% `changesetForReview`, an operator's (I50); and a saga's coordinators,
+% `sagaCoordinatorFor(...)` only of a `.startSaga(...)` or `.listSagas(...)`
+% call (starting the client's own saga, listing its own) and
+% `coordinatorOfSaga(...)` only of a `.sagaStatus(...)` or `.cancelSaga(...)`
+% call (the caller's own saga), never `sagaForReview`, `listAllSagas`,
+% `resolveSaga` or an operator's cancel (I72). A
 % new data RPC is added to the list here, where a reviewer sees it.
 % CONTRIBUTING.md, "Security rules".
 
@@ -134,5 +139,31 @@ status_receiver(X) :-
 found(File, Line, "coordinatorOfChangeset used but to read changesetStatus") :-
   changeset_coordinator(C, File, Line),
   !status_receiver(C).
+
+% A saga's coordinators: started and listed by client, read and
+% cancelled by id, never an operator's review, resolve or cancel.
+saga_coordinator(C, File, Line, "src/coordinator/coordinator.ts#sagaCoordinatorFor") :-
+  ts:expr(C, _, call, _, File, Line),
+  data_route(File),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/coordinator/coordinator.ts#sagaCoordinatorFor").
+saga_coordinator(C, File, Line, "src/coordinator/coordinator.ts#coordinatorOfSaga") :-
+  ts:expr(C, _, call, _, File, Line),
+  data_route(File),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/coordinator/coordinator.ts#coordinatorOfSaga").
+saga_rpc("src/coordinator/coordinator.ts#sagaCoordinatorFor", "startSaga").
+saga_rpc("src/coordinator/coordinator.ts#sagaCoordinatorFor", "listSagas").
+saga_rpc("src/coordinator/coordinator.ts#coordinatorOfSaga", "sagaStatus").
+saga_rpc("src/coordinator/coordinator.ts#coordinatorOfSaga", "cancelSaga").
+saga_receiver(X, Helper) :-
+  ts:expr(M, _, member, P, _, _),
+  ts:operand(M, 0, X),
+  saga_rpc(Helper, P),
+  ts:expr(Call, _, call, P, _, _),
+  ts:operand(Call, 0, M).
+found(File, Line, "a saga's coordinator used but to startSaga or listSagas (sagaCoordinatorFor), or sagaStatus or cancelSaga (coordinatorOfSaga)") :-
+  saga_coordinator(C, File, Line, Helper),
+  !saga_receiver(C, Helper).
 
 found(File, Line, What)

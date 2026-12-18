@@ -96,7 +96,7 @@ idempotent(rebalance). idempotent(abortMoves). idempotent(trashOrphans).
 % repeat finds it gone): it is called once.
 idempotent(beginScopedImport). idempotent(beginCarve). idempotent(freezeCarve).
 idempotent(exportCarvePage). idempotent(exportCarveDelta).
-idempotent(releaseCarve). idempotent(abortCarve). idempotent(listRestrictions).
+idempotent(releaseCarve). idempotent(abortCarve).
 idempotent(listPlacements). idempotent(placementStatus).
 idempotent(createPlacement). idempotent(migratePlacement).
 idempotent(abortPlacementMigration).

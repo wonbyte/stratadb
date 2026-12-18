@@ -463,8 +463,7 @@ describe("a placed prefix", () => {
   }, 120_000);
 
   it("refuses a transaction mixing placed and other keys of one slot", async () => {
-    const placed = await placeAll();
-    void placed;
+    await placeAll();
     // Two keys of one slot, one under the prefix: same hash tag.
     const response = await callJson(
       "POST",

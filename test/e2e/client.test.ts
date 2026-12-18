@@ -2002,6 +2002,57 @@ describe("client: branches", () => {
     );
   });
 
+  it("retries branches.create with one Idempotency-Key, answering the branch the lost attempt made", async () => {
+    const prefix = `{${unique("bc-retry")}}:`;
+    const keys: (string | null)[] = [];
+    let attempts = 0;
+    const db = client({
+      fetch: async (request) => {
+        if (new URL(request.url).pathname !== "/branches") {
+          return worker(request);
+        }
+        attempts += 1;
+        keys.push(request.headers.get("idempotency-key"));
+        const answer = await worker(request);
+        if (attempts === 1) {
+          // The branch was made; its answer is lost.
+          await answer.body?.cancel();
+          throw new TypeError("connection reset");
+        }
+        return answer;
+      },
+    });
+    const branch = await db.branches.create(prefix, { ttlSeconds: 600 });
+    expect(attempts).toBe(2);
+    expect(keys[0]).toEqual(expect.any(String));
+    expect(keys[1]).toBe(keys[0]);
+    // One branch: the first attempt's, answered again.
+    const second = await db.branches.create(prefix, {
+      ttlSeconds: 600,
+      idempotencyKey: keys[0]!,
+    });
+    expect(second.id).toBe(branch.id);
+  });
+
+  it("never retries mintToken, whose answer only the first attempt holds", async () => {
+    let attempts = 0;
+    const db = client({
+      fetch: (request) => {
+        if (new URL(request.url).pathname === "/tokens") {
+          attempts += 1;
+          return Promise.reject(new TypeError("connection reset"));
+        }
+        return worker(request);
+      },
+    });
+    const failure = asStrataError(
+      await db.mintToken({ label: "x" }).catch((thrown: unknown) => thrown),
+    );
+    expect(failure.code).toBe("network");
+    expect(failure.outcomeUnknown).toBe(true);
+    expect(attempts).toBe(1);
+  });
+
   it("refuses an id branches.create cannot have answered, sending nothing", async () => {
     const sent = vi.fn(worker);
     const db = client({ fetch: sent });

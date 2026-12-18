@@ -40,6 +40,8 @@
  * CHANGESET_RETENTION_MS after it.
  */
 
+import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
+import { admitAtGate, finishAtGate, type GateFacts } from "./gate";
 import {
   capture,
   DomainError,
@@ -50,77 +52,17 @@ import {
 } from "../core/errors";
 import { errorFields, log, logRef } from "../core/log";
 import type { Migration } from "../core/migrations";
-import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
+import { recoveryDueAt } from "../core/retry";
 import { callEachSlotPart, callOwner } from "../cluster/router";
-import { budgetStub } from "../cluster/residency";
 import type { FieldDiff } from "../core/json-diff";
 import { MAX_TXN_WRITES, type KvRead, type KvWrite } from "../kv/kv";
 import { slotOf } from "../slots/partition";
-import type {
-  KvTxnOutcome,
-  KvTxnPart,
-  KvTxnRequest,
-  KvTxnState,
+import {
+  commitAs,
+  type KvTxnOutcome,
+  type KvTxnRequest,
+  type KvTxnState,
 } from "./kv-commits";
-
-/**
- * What a proposer's activity entry records of an apply: the fields of
- * src/budget/gate.ts `ActivityFacts` (named here, since this folder comes
- * before the Budget's).
- */
-export interface GateFacts {
-  readonly route: string;
-  readonly method: string;
-  readonly requestId: string;
-  readonly clientRequestId: string | null;
-  readonly idempotencyKeyRef: string | null;
-  readonly auth: string;
-  readonly tokenId: string | null;
-  readonly grantId: string | null;
-  readonly keys: number | null;
-}
-
-/**
- * The clients with no gate: "default" (API_TOKEN) and "admin" (as
- * src/worker/clients.ts names them; this folder comes before it).
- */
-const UNGATED_CLIENTS: ReadonlySet<string> = new Set(["default", "admin"]);
-
-/**
- * Admits a write made on a client's behalf at its gate (src/budget/gate.ts
- * `gateAdmit`, the exact path's admission, counting no write budget): its
- * ticket, or "suspended". Sent once, not retried: an admission takes a
- * ticket. Change sets' applies and sagas' steps (sagas.ts) take one.
- * @throws when the gate cannot be reached (the outcome is unknown).
- */
-export async function admitAtGate(
-  env: Cloudflare.Env,
-  client: string,
-  facts: GateFacts,
-): Promise<number | "suspended"> {
-  const admission = await budgetStub(env, client).gateAdmit({
-    facts,
-    writeLimit: null,
-    client,
-  });
-  return admission.admitted ? admission.ticket : "suspended";
-}
-
-/** Gives a ticket back with the outcome. Never throws. */
-export async function finishAtGate(
-  env: Cloudflare.Env,
-  client: string,
-  ticket: number,
-  outcome: { status: number; error: string | null },
-): Promise<void> {
-  try {
-    const stub = budgetStub(env, client);
-    await withRetry(() => stub.gateFinish(ticket, outcome));
-  } catch (error) {
-    // The ticket lapses into an unknown outcome (src/budget/gate.ts).
-    log("warn", "activity entry not recorded", errorFields(error));
-  }
-}
 
 /** The entry of an apply the recovery alarm runs, an operator's approval's. */
 function recoveryFacts(requestId: string, keys: number): GateFacts {
@@ -140,11 +82,11 @@ function recoveryFacts(requestId: string, keys: number): GateFacts {
 /** Most writes one change set stages: one commit's. */
 export const MAX_CHANGESET_WRITES = MAX_TXN_WRITES;
 
-/** How long a change set waits when the request names no time. */
-export const DEFAULT_CHANGESET_TTL_SECONDS = 24 * 60 * 60;
-/** The shortest and longest a change set may wait, in seconds. */
-export const MIN_CHANGESET_TTL_SECONDS = 60;
-export const MAX_CHANGESET_TTL_SECONDS = 7 * 24 * 60 * 60;
+export {
+  DEFAULT_CHANGESET_TTL_SECONDS,
+  MAX_CHANGESET_TTL_SECONDS,
+  MIN_CHANGESET_TTL_SECONDS,
+} from "../core/limits";
 
 /** Pending change sets one coordinator object keeps, at most. */
 export const MAX_PENDING_PER_OBJECT = 64;
@@ -157,7 +99,7 @@ const APPLY_RECOVERY_DELAY_MS = 5_000;
 const MAX_APPLY_RECOVERY_DELAY_MS = 60_000;
 
 /** A change set id: the pool object's index, then 24 random hex digits. */
-export const CHANGESET_ID_PATTERN = /^cs_(\d{1,3})_[0-9a-f]{24}$/;
+export const CHANGESET_ID_PATTERN = pooledIdPattern("cs");
 
 /** Where a change set stands. */
 export type ChangesetState =
@@ -274,23 +216,11 @@ export interface ChangesetReview extends ChangesetView {
 }
 
 /**
- * The coordinator a change set lives in, from its id; null for an id
- * that names no pool object.
- */
-export function changesetPoolIndex(id: string): number | null {
-  const match = CHANGESET_ID_PATTERN.exec(id);
-  return match?.[1] === undefined ? null : Number(match[1]);
-}
-
-/**
  * A change set id, as a path names it.
  * @throws DomainError `not_found` for one that cannot name a change set.
  */
 export function validateChangesetId(id: string): string {
-  if (!CHANGESET_ID_PATTERN.test(id)) {
-    throw new DomainError("not_found", "no such change set");
-  }
-  return id;
+  return validatePooledId(CHANGESET_ID_PATTERN, id, "change set");
 }
 
 /**
@@ -816,12 +746,12 @@ export class ChangesetEngine {
         `UPDATE changesets SET attempts = ?, due_at = ?
          WHERE id = ? AND state = 'approved'`,
         attempts,
-        Date.now() +
-          backoffDelayMs(attempts, {
-            ...DEFAULT_RETRY_POLICY,
-            baseDelayMs: APPLY_RECOVERY_DELAY_MS,
-            maxDelayMs: MAX_APPLY_RECOVERY_DELAY_MS,
-          }),
+        recoveryDueAt(
+          Date.now(),
+          attempts,
+          APPLY_RECOVERY_DELAY_MS,
+          MAX_APPLY_RECOVERY_DELAY_MS,
+        ),
         id,
       );
       const attemptCount: number = attempts;
@@ -874,9 +804,6 @@ export class ChangesetEngine {
     facts: GateFacts | null,
     keys: number,
   ): Promise<number | "suspended" | null> {
-    if (UNGATED_CLIENTS.has(row.client)) {
-      return null;
-    }
     return admitAtGate(
       this.env,
       row.client,
@@ -1012,7 +939,11 @@ export class ChangesetEngine {
     }
   }
 
-  /** The commit: one slot on its shard, several by this object's engine. */
+  /**
+   * The commit, as the change set's client (commitAs): each written key's
+   * commit sequence, a deleted key's too, as POST /transactions/commit
+   * answers it.
+   */
   private async commit(
     row: ChangesetRow,
     txnId: string,
@@ -1020,69 +951,14 @@ export class ChangesetEngine {
     writes: readonly KvWrite[],
     requestId: string,
   ): Promise<Committed> {
-    const slots = new Set(writes.map((write) => slotOf(write.key)));
-    const [first] = writes;
-    if (first === undefined) {
-      throw new DomainError("invalid_request", "a change set writes nothing");
-    }
-    if (slots.size === 1) {
-      const outcome = await callOwner(
-        this.env,
-        [first.key],
-        (shard) =>
-          shard.commitKeys(
-            {
-              reads,
-              writes,
-              idempotencyKey: txnId,
-              fingerprint: row.fingerprint,
-              by: row.client,
-            },
-            requestId,
-          ),
-        {
-          together: [
-            ...writes.map((write) => write.key),
-            ...reads.map((read) => read.key),
-          ],
-        },
-      );
-      return {
-        versions: Object.fromEntries(
-          writes.map((write) => [write.key, outcome.snapshot]),
-        ),
-      };
-    }
-    const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
-    const partOf = (key: string) => {
-      const slot = slotOf(key);
-      let part = parts.get(slot);
-      if (part === undefined) {
-        part = { reads: [], writes: [] };
-        parts.set(slot, part);
-      }
-      return part;
-    };
-    reads.forEach((read) => partOf(read.key).reads.push(read));
-    writes.forEach((write) => partOf(write.key).writes.push(write));
-    const split: KvTxnPart[] = [...parts]
-      .sort(([a], [b]) => a - b)
-      .map(([slot, part]) => ({ slot, ...part, by: row.client }));
-    const result = await this.runKv(
-      { txnId, fingerprint: row.fingerprint, parts: split },
+    const { versions, incomplete } = await commitAs(
+      this.env,
+      this.runKv,
+      { txnId, fingerprint: row.fingerprint, reads, writes, by: row.client },
       requestId,
     );
-    if (!result.ok) {
-      throw new DomainError(result.error.code, result.error.reason);
-    }
-    const { sequences, incomplete } = result.value;
     return {
-      versions: Object.fromEntries(
-        writes.map((write) => [
-          write.key,
-          sequences[slotOf(write.key)] ?? null,
-        ]),
-      ),
+      versions,
       // Some parts' records were gone (kv-commits.ts finish): their keys'
       // versions are null, and the failure says the commit is decided but
       // not confirmed for them.
@@ -1256,10 +1132,7 @@ export class ChangesetEngine {
 
   /** A new id naming this pool object. */
   private newId(): string {
-    const random = [...crypto.getRandomValues(new Uint8Array(12))]
-      .map((byte) => byte.toString(16).padStart(2, "0"))
-      .join("");
-    return `cs_${this.poolIndex()}_${random}`;
+    return newPooledId("cs", this.poolIndex());
   }
 }
 

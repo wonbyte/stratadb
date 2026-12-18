@@ -103,6 +103,34 @@ export function backoffDelayMs(
 }
 
 /**
+ * When a coordinator's recovery of a record (a transfer, a multi-slot
+ * commit, a change set's apply, a saga's step) runs next, after
+ * `attempts` failed ones: `baseMs` from `now` at least, then full jitter
+ * over the exponential window (`backoffDelayMs`, up to `maxMs`). The
+ * floor keeps a draw of zero from retrying at once, in a loop with the
+ * alarm. A duration, never an order (AGENTS.md: the clock orders
+ * nothing).
+ */
+export function recoveryDueAt(
+  now: number,
+  attempts: number,
+  baseMs: number,
+  maxMs: number,
+  random: () => number = DEFAULT_RETRY_POLICY.random,
+): number {
+  return (
+    now +
+    baseMs +
+    backoffDelayMs(attempts, {
+      ...DEFAULT_RETRY_POLICY,
+      baseDelayMs: baseMs,
+      maxDelayMs: maxMs,
+      random,
+    })
+  );
+}
+
+/**
  * Runs an IDEMPOTENT operation, retrying transient failures.
  *
  * `operation` receives the 1-based attempt number and must build a fresh

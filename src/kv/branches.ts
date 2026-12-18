@@ -52,6 +52,7 @@ import { requireOwned } from "../slots/ownership";
 import { slotOf } from "../slots/partition";
 import {
   compareKeys,
+  CLIENT_KEY_RETENTION_MS,
   MAX_SCAN_LIMIT,
   MAX_TXN_WRITES,
   prefixSlot,
@@ -131,6 +132,55 @@ export const BRANCHES_MIGRATION_STATEMENTS: Migration["statements"] = [
      PRIMARY KEY (branch, key)
    ) WITHOUT ROWID`,
 ];
+
+/**
+ * Shard migration 37: which branch a client's `Idempotency-Key` made, so
+ * that the same request sent again answers that branch, and the same key
+ * on another request (another prefix or time to live) is refused. Expand
+ * only: a new table, which code from before never reads. Not shard data
+ * (no change-log triggers, never backed up) and not moved with a slot: a
+ * request sent again after its branch's slot moved makes a new branch,
+ * as one with no key does. A row is kept CLIENT_KEY_RETENTION_MS past its
+ * branch's latest end, so that a key whose branch is gone is refused, not
+ * taken for a new branch; deleted by the next keyed request's insert or
+ * the branch alarm's sweep, or with its slot (dropBranchesOfSlot, from slot-data.ts purgeSlot).
+ */
+export const BRANCH_REQUESTS_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE TABLE kv_branch_requests (
+     slot INTEGER NOT NULL,
+     client TEXT NOT NULL,
+     idempotency_key TEXT NOT NULL,
+     fingerprint TEXT NOT NULL,
+     branch TEXT NOT NULL,
+     expires_at INTEGER NOT NULL,
+     PRIMARY KEY (slot, client, idempotency_key)
+   ) WITHOUT ROWID`,
+  "CREATE INDEX kv_branch_requests_by_expiry ON kv_branch_requests (expires_at)",
+];
+
+/** Expired request records a keyed branch request deletes, at most. */
+const REQUEST_GC_BATCH = 16;
+
+/**
+ * Deletes up to `limit` idempotency records past their time: by the next
+ * keyed request, and by the alarm's sweep (sweepBranches), which is armed
+ * for them too (nextBranchExpiry), so none is left on a shard no keyed
+ * request reaches again.
+ */
+function dropExpiredRequests(
+  sql: SqlStorage,
+  now: number,
+  limit: number,
+): void {
+  sql.exec(
+    `DELETE FROM kv_branch_requests
+     WHERE (slot, client, idempotency_key) IN (
+       SELECT slot, client, idempotency_key FROM kv_branch_requests
+       WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)`,
+    now,
+    limit,
+  );
+}
 
 /** A branch as the API shows it. */
 export interface BranchView {
@@ -366,8 +416,20 @@ function requireUnder(row: BranchRow, keys: readonly string[]): void {
   }
 }
 
+/** A branch just made, or answered again (`replayed`). */
+export interface CreatedBranch extends BranchView {
+  /** It was made by an earlier request with the same Idempotency-Key. */
+  readonly replayed?: boolean;
+}
+
 /**
- * Makes a branch, or answers the one made under the same id (a retry).
+ * Makes a branch, or answers the one made under the same id (the
+ * router's retry of this request). With an `idempotencyKey` (the
+ * client's, in its stored form), the branch an earlier request with the
+ * same key made is answered instead (`replayed`), as long as its
+ * `fingerprint` (prefix and time to live) is the same and the branch is
+ * still there; `idempotency_conflict` otherwise. Each branch made has
+ * the id it was asked under, random, so a key never names two branches.
  * @throws DomainError `invalid_request` for a prefix without a whole
  *   {hash tag}, `branch_full` past the caps, `stale_map` or
  *   `slot_migrating` when the prefix's slot is not served here.
@@ -379,25 +441,60 @@ export function createBranch(
     readonly client: string;
     readonly prefix: string;
     readonly ttlMs: number;
+    /** The client's Idempotency-Key, stored form; absent: none sent. */
+    readonly idempotencyKey?: string;
+    /** What the request asked for (prefix, time to live). */
+    readonly fingerprint?: string;
   },
   now: number,
-): BranchView {
+): CreatedBranch {
   validateBranchId(branch.id);
   const slot = prefixSlot(branch.prefix);
   requireOwned(sql, slot, [branch.prefix]);
-  const existing = rowOf(sql, branch.id);
-  if (existing !== null) {
-    if (
-      existing.client !== branch.client ||
-      existing.prefix !== branch.prefix ||
-      expiresAt(existing) <= now
-    ) {
-      throw new DomainError(
-        "idempotency_conflict",
-        "that branch id is taken; send the request again for a new one",
-      );
+  const keyed =
+    branch.idempotencyKey === undefined
+      ? null
+      : {
+          key: branch.idempotencyKey,
+          fingerprint: branch.fingerprint ?? branch.prefix,
+        };
+  const asked =
+    keyed === null
+      ? null
+      : (sql
+          .exec<{ fingerprint: string; branch: string }>(
+            `SELECT fingerprint, branch FROM kv_branch_requests
+             WHERE slot = ? AND client = ? AND idempotency_key = ?
+               AND expires_at > ?`,
+            slot,
+            branch.client,
+            keyed.key,
+            now,
+          )
+          .toArray()[0] ?? null);
+  if (asked !== null && asked.fingerprint !== keyed?.fingerprint) {
+    throw new DomainError(
+      "idempotency_conflict",
+      "this Idempotency-Key was used to make another branch (another prefix or ttlSeconds); send this request with a new Idempotency-Key",
+    );
+  }
+  const id = asked?.branch ?? branch.id;
+  const existing = rowOf(sql, id);
+  if (existing !== null && existing.client === branch.client) {
+    if (expiresAt(existing) > now) {
+      // The router's retry of this same request is not a replay.
+      return id === branch.id
+        ? viewOf(sql, existing)
+        : { ...viewOf(sql, existing), replayed: true };
     }
-    return viewOf(sql, existing);
+  }
+  if (asked !== null || existing !== null) {
+    throw new DomainError(
+      "idempotency_conflict",
+      asked !== null
+        ? "the branch this Idempotency-Key made is gone (discarded or expired); send the request with a new Idempotency-Key"
+        : "that branch id is taken; send the request again for a new one",
+    );
   }
   const counts = sql
     .exec<{ open: number; live: number }>(
@@ -430,6 +527,21 @@ export function createBranch(
     now,
     now + branch.ttlMs,
   );
+  if (keyed !== null) {
+    dropExpiredRequests(sql, now, REQUEST_GC_BATCH);
+    // Kept past the branch's latest end (a proposal's grace included).
+    sql.exec(
+      `INSERT OR REPLACE INTO kv_branch_requests
+         (slot, client, idempotency_key, fingerprint, branch, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      slot,
+      branch.client,
+      keyed.key,
+      keyed.fingerprint,
+      branch.id,
+      now + branch.ttlMs + PROPOSING_GRACE_MS + CLIENT_KEY_RETENTION_MS,
+    );
+  }
   return viewOf(sql, rowOf(sql, branch.id) as BranchRow);
 }
 
@@ -903,6 +1015,7 @@ export function sweepBranches(
   for (const { id } of due) {
     deleteBranch(sql, id);
   }
+  dropExpiredRequests(sql, now, limit);
   return due.length;
 }
 
@@ -916,21 +1029,30 @@ export function earliestBranchExpiry(sql: SqlStorage): number | null {
     sql
       .exec<{
         at: number | null;
-      }>("SELECT MIN(expires_at) AS at FROM kv_branches")
+      }>(
+        `SELECT MIN(at) AS at FROM (
+           SELECT MIN(expires_at) AS at FROM kv_branches
+           UNION ALL SELECT MIN(expires_at) FROM kv_branch_requests)`,
+      )
       .toArray()[0]?.at ?? null
   );
 }
 
 /**
  * When the next branch is due to be swept, a proposing one's grace
- * included; null when there is none. What the alarm is armed for.
+ * included, or the next idempotency record (kv_branch_requests) to be
+ * dropped; null when there is none. What the alarm is armed for.
  */
 export function nextBranchExpiry(sql: SqlStorage): number | null {
   return (
     sql
       .exec<{
         at: number | null;
-      }>(`SELECT MIN(${EXPIRES_AT_SQL}) AS at FROM kv_branches`)
+      }>(
+        `SELECT MIN(at) AS at FROM (
+           SELECT MIN(${EXPIRES_AT_SQL}) AS at FROM kv_branches
+           UNION ALL SELECT MIN(expires_at) FROM kv_branch_requests)`,
+      )
       .toArray()[0]?.at ?? null
   );
 }
@@ -962,6 +1084,7 @@ export function dropBranchesOfSlot(
     slot,
   );
   sql.exec("DELETE FROM kv_branches WHERE slot = ?", slot);
+  sql.exec("DELETE FROM kv_branch_requests WHERE slot = ?", slot);
   return live;
 }
 

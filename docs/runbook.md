@@ -509,7 +509,10 @@ where shell history keeps it. Wrangler does not read
 Cloudflare Access application on `<host>/admin*` (service token for
 scripts): a leaked `ADMIN_TOKEN` alone then opens nothing. Every
 non-GET admin request is logged as `admin request` with its method and
-path, as an audit trail.
+route, as an audit trail: the route is the path with each name, id and
+key prefix replaced by `*` (`/admin/clients/*/suspend`,
+`/admin/schemas/*`), so that no key prefix is logged; the `requestId`
+ties it to the request's other lines.
 
 **Per-client tokens.** Each application can instead get a data token of its
 own, created and revoked without a deploy:
@@ -756,8 +759,13 @@ page can read this one.
   action on the open client re-reads only that client, so the tab costs
   1 request to list and 2 per client opened or acted on, whatever the
   number of clients.
-- **Reviews**: change sets waiting, with their diff, and transfers waiting
-  for approval.
+- **Reviews**: change sets waiting, with their diff, transfers waiting
+  for approval, and stuck sagas (`GET /admin/sagas?status=stuck`: each
+  one's id, client, `stuckReason`, the step it stopped at with the cause,
+  and when it last changed), three requests. A saga's Retry and Abandon
+  dialogs say when each is safe, as [Stuck sagas](#stuck-sagas) below
+  does: a saga stuck in doubt is retried only once you checked that its
+  step did not land. Read its keys first; the console does not.
 - **Configuration**: the runtime configuration as it is now.
 
 Every action shows the exact request it will send (method, path, body)
@@ -769,6 +777,7 @@ and is sent only on Send; the answer is shown in full:
 | resume a client                  | `POST /admin/clients/<name>/resume`                                            |
 | approve or reject a change set   | `POST /admin/changesets/<id>/approve` or `/reject`, `{ note }` if one is given |
 | approve or reject a transfer     | `POST /admin/approvals/<id>/approve` or `/reject`                              |
+| retry or abandon a stuck saga    | `POST /admin/sagas/<id>/retry` or `/abandon`, `{ note }` if one is given       |
 | read-only mode on or off         | `PATCH /admin/config` `{ "readOnly": true }` or `false`                        |
 | start slot moves                 | `POST /admin/rebalance` `{ shardCount }`                                       |
 | abort slot moves                 | `DELETE /admin/rebalance`                                                      |
@@ -990,7 +999,7 @@ outcome. Nothing needs doing.
 
 **`pendingHolds` stays above zero.** A cross-shard transfer has prepared
 but not finished. Both recovery paths run by themselves: the coordinator's
-alarm retries (with backoff up to a minute) and each shard asks its
+alarm retries (with backoff: 5 seconds, plus up to a minute) and each shard asks its
 coordinator about holds older than 30 seconds. Find the transfer with
 `transfer recovery attempt failed` in the logs. A transfer that had not
 decided is aborted after 8 failed attempts, releasing its holds. A transfer
@@ -1195,9 +1204,11 @@ curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
   "$URL/admin/sagas/<id>/retry"          # or .../abandon, .../cancel
 ```
 
-- **Find what failed.** The step whose `state` is `compensating`
-  (stuck while undoing) or `running` (stuck going forward) has the cause
-  in `compensationError` or `error`:
+- **Find what failed.** The step at the saga's `position` has the cause
+  in `compensationError` or `error`: its `state` is `compensating` (stuck
+  while undoing), `running` (stuck going forward), or `done` with a
+  `compensationError` (stuck before its compensation was ever sent, as
+  when the client was deleted):
   - `transaction_conflict` or `precondition_failed` on a compensation:
     someone wrote the step's keys after it, and a `restore` would undo
     their write, so it is refused. Decide what the keys should hold, and

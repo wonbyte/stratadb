@@ -53,7 +53,10 @@ import {
   KV_PART_ADOPTED_MIGRATION_STATEMENTS,
 } from "../kv/txn";
 import type { Migration } from "../core/migrations";
-import { BRANCHES_MIGRATION_STATEMENTS } from "../kv/branches";
+import {
+  BRANCH_REQUESTS_MIGRATION_STATEMENTS,
+  BRANCHES_MIGRATION_STATEMENTS,
+} from "../kv/branches";
 import {
   PROMOTION_MIGRATION_STATEMENTS,
   PROMOTION_END_MIGRATION_STATEMENTS,
@@ -346,5 +349,13 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // before never reads; a rollback leaves it, and its notes are dropped
     // when this release's next note is kept (kv/kv.ts keepNote).
     statements: KV_COMMIT_NOTES_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 37,
+    name: "the branches' idempotency records",
+    // Expand only: a new table, not logged and not moved, which code from
+    // before never reads; a rollback leaves it, and its rows are dropped
+    // by this release's next keyed branch request (kv/branches.ts).
+    statements: BRANCH_REQUESTS_MIGRATION_STATEMENTS,
   },
 ];

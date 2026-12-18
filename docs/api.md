@@ -813,7 +813,7 @@ is ever seen outside it.
 
 | Request                                    | Success | Notes                                                                 |
 | ------------------------------------------ | ------- | --------------------------------------------------------------------- |
-| `POST /branches`                           | 201     | `{ "prefix", "ttlSeconds"? }`: makes a branch, answers it with its id |
+| `POST /branches`                           | 201/200 | `{ "prefix", "ttlSeconds"? }`: makes a branch, answers it with its id |
 | `GET /branches/<id>?prefix=<p>`            | 200     | the branch and its `diff`                                             |
 | `DELETE /branches/<id>?prefix=<p>`         | 200     | `{ "id", "discarded" }`; `false` when it was already gone             |
 | `POST /branches/<id>/changeset?prefix=<p>` | 201     | `{ "ttlSeconds"? }`, `Idempotency-Key` required: proposes it          |
@@ -828,6 +828,17 @@ is ever seen outside it.
   one shard. `ttlSeconds` is how long it lives: 60 to 604,800, default
   86,400. The answer is
   `{ "id": "br_<24 hex>", "prefix", "status": "open", "createdAt", "expiresAt", "keys": 0, "changeset": null }`.
+  An `Idempotency-Key` is optional: sent again with the same key,
+  prefix and `ttlSeconds`, the request answers the branch it made, as it
+  stands (200, `Idempotent-Replayed: true`), rather than making another,
+  so a request whose answer was lost can be sent again. The same key on
+  another request (another prefix of the same `{hash tag}`, or another
+  `ttlSeconds`) is 409 `idempotency_conflict`, and so is the key once
+  its branch is discarded or has expired, for a day after its latest
+  end: use a new key. Each branch has an id of its own, never reused.
+  The key is kept on the prefix's shard, so a prefix of another hash tag
+  is not compared with it, and after the slot moved (rare) the same
+  request makes a new branch. Without a key, each request makes a branch.
   Every request on the branch itself (its diff, discard and proposal)
   names its `prefix` again (the query parameter above), so that the
   Worker checks it against the token's scope and routes it before any
@@ -1145,11 +1156,13 @@ could at once (most sagas end within the request):
   stuck ones; a 17th answers 429 `rate_limited`); a body of at most 256
   KiB. An ended saga is kept, and readable, for a day.
 - `GET /sagas/<id>` and cancel answer only the calling client's own
-  sagas, and only those whose keys and debited accounts the token may
-  reach; any other id is 404. A saga with transfers shows their accounts
-  and amounts only to a token with ledger read (403 otherwise). A cancel
-  writes the compensations, so it also needs the token's scope over their
-  keys and debited accounts (403 otherwise), as the token that started
+  sagas, and only those whose keys and debited accounts, its steps' and
+  its compensations', the token may reach; a saga with transfers (or
+  compensating transfers) only to a token with ledger read. Any other id
+  is 404 `not_found`, as one that does not exist, so a narrower minted
+  token learns nothing of a saga it may not see. A cancel writes the
+  compensations, so it also needs ledger write when they move money (403
+  otherwise), as the token that started
   the saga had. `GET /sagas?status=` lists them, newest first, 100 at
   most, leaving out those the token may not see; `status` is one of the
   states above.

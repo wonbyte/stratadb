@@ -291,10 +291,60 @@ function answer(method, path) {
       },
     ];
   }
+  if (get && path === "/admin/sagas?status=stuck") {
+    return [
+      200,
+      {
+        sagas: [
+          stuckSaga("sg_2_failing", "failing"),
+          stuckSaga("sg_5_doubt", "in_doubt"),
+          // Compensating, past its first step: position -1, no step.
+          { ...stuckSaga("sg_6_before", "failing"), position: -1 },
+        ],
+      },
+    ];
+  }
   if (!get && path.startsWith("/admin/")) {
     return [200, { ok: true, echo: evil(2) }];
   }
   return [404, { error: "not_found", reason: "no such route" }];
+}
+
+/** A stuck saga, its every free-text value attacker-shaped. */
+function stuckSaga(id, stuckReason) {
+  return {
+    id,
+    client: evil(3),
+    state: "stuck",
+    position: 0,
+    createdAt: NOW,
+    updatedAt: NOW,
+    expiresAt: NOW + 3_600_000,
+    finishedAt: null,
+    waiting: null,
+    cancel: null,
+    failure: { step: 1, code: "transaction_conflict", reason: evil(4) },
+    attempts: 8,
+    stuckReason,
+    note: null,
+    steps: [
+      {
+        index: 0,
+        kind: "kv",
+        state: stuckReason === "in_doubt" ? "running" : "compensating",
+        keys: [evil(0)],
+        compensation: "restore",
+        ...(stuckReason === "in_doubt"
+          ? { error: { code: "unavailable", reason: evil(1) } }
+          : {
+              compensationError: {
+                code: "precondition_failed",
+                reason: evil(2),
+              },
+            }),
+      },
+    ],
+  };
 }
 
 function changeset() {
@@ -478,6 +528,14 @@ try {
     });
   }
 
+  /** The Reviews panels, by their data-panel name, not their place. */
+  const PANEL = {
+    changesets: "#view-reviews [data-panel=changesets]",
+    changeset: "#view-reviews [data-panel=changeset]",
+    approvals: "#view-reviews [data-panel=approvals]",
+    sagas: "#view-reviews [data-panel=sagas]",
+  };
+
   async function tab(name, selector) {
     await page.click(`#tabs button[data-tab="${name}"]`);
     await page.waitForSelector(selector);
@@ -531,15 +589,38 @@ try {
   }
 
   await check("a change set's diff renders as text", async () => {
-    await tab("reviews", "#view-reviews table");
-    await page.click("#view-reviews tbody tr:first-child button");
-    await page.waitForFunction(() =>
-      document
-        .querySelector("#view-reviews")
-        ?.textContent?.includes("Change set cs_3_abc"),
-    );
-    const text = await page.innerText("#view-reviews");
+    await tab("reviews", `${PANEL.sagas} table`);
+    await page.click(`${PANEL.changesets} tbody tr:first-child button`);
+    await page.waitForSelector(PANEL.changeset);
+    const text = await page.innerText(PANEL.changeset);
     for (const payload of XSS) {
+      assert.ok(text.includes(payload), `not shown as text: ${payload}`);
+    }
+  });
+
+  await check("a saga stuck past its first step shows no step", async () => {
+    const cells = await page.$$eval(`${PANEL.sagas} tbody tr`, (rows) =>
+      rows
+        .filter((row) => row.textContent?.includes("sg_6_before"))
+        .map((row) => row.children[3]?.textContent ?? null),
+    );
+    assert.deepEqual(cells, ["-"]);
+  });
+
+  await check("stuck sagas render as text, read-only", async () => {
+    const text = await page.innerText(PANEL.sagas);
+    for (const wanted of [
+      "sg_2_failing",
+      "sg_5_doubt",
+      "failing",
+      "in_doubt",
+      "#0 kv: compensating",
+      "#0 kv: running",
+      "precondition_failed",
+    ]) {
+      assert.ok(text.includes(wanted), `missing ${wanted}`);
+    }
+    for (const payload of [evil(1), evil(2), evil(3)]) {
       assert.ok(text.includes(payload), `not shown as text: ${payload}`);
     }
   });
@@ -607,7 +688,7 @@ try {
 
   await check("cancel sends nothing", async () => {
     const before = seen.length;
-    await page.click("#view-reviews button:text('Reject…')");
+    await page.click(`${PANEL.changeset} button:text('Reject…')`);
     await page.waitForSelector("#confirm[open]");
     await page.click("#confirm-cancel");
     await page.waitForFunction(() => !document.querySelector("#confirm").open);
@@ -615,11 +696,10 @@ try {
   });
 
   // Reviews: the change set open from above, and the transfer.
-  await page.fill("#view-reviews input", "looks right");
+  await page.fill(`${PANEL.changeset} input`, "looks right");
   await action(
     "approve a change set, with a note",
-    () =>
-      page.click("#view-reviews .panel:nth-of-type(2) button:text('Approve…')"),
+    () => page.click(`${PANEL.changeset} button:text('Approve…')`),
     {
       method: "POST",
       path: "/admin/changesets/cs_3_abc/approve",
@@ -627,31 +707,71 @@ try {
     },
     "console-confirm.png",
   );
-  await tab("reviews", "#view-reviews table");
+  await tab("reviews", `${PANEL.sagas} table`);
   await action(
     "reject a change set, without a note",
     async () => {
-      await page.click("#view-reviews tbody tr:first-child button");
-      await page.waitForFunction(() =>
-        document
-          .querySelector("#view-reviews")
-          ?.textContent?.includes("Change set cs_3_abc"),
-      );
-      await page.click(
-        "#view-reviews .panel:nth-of-type(2) button:text('Reject…')",
-      );
+      await page.click(`${PANEL.changesets} tbody tr:first-child button`);
+      await page.waitForSelector(PANEL.changeset);
+      await page.click(`${PANEL.changeset} button:text('Reject…')`);
     },
     { method: "POST", path: "/admin/changesets/cs_3_abc/reject" },
   );
   await action(
     "approve a transfer",
-    () => page.click("#view-reviews .panel:last-child button:text('Approve…')"),
+    () => page.click(`${PANEL.approvals} button:text('Approve…')`),
     { method: "POST", path: "/admin/approvals/ap_1_xyz/approve" },
   );
   await action(
     "reject a transfer",
-    () => page.click("#view-reviews .panel:last-child button:text('Reject…')"),
+    () => page.click(`${PANEL.approvals} button:text('Reject…')`),
     { method: "POST", path: "/admin/approvals/ap_1_xyz/reject" },
+  );
+
+  // Reviews: stuck sagas. The dialog says when each action is safe.
+  const sagaRow = (id) => `${PANEL.sagas} tbody tr:has-text("${id}")`;
+  await check("retrying a saga says when it is safe", async () => {
+    await page.click(`${sagaRow("sg_2_failing")} button:text('Retry…')`);
+    await page.waitForSelector("#confirm[open]");
+    const failing = await page.innerText("#confirm-what");
+    assert.ok(failing.includes("once the cause shown is fixed"), failing);
+    await page.click("#confirm-cancel");
+    await page.waitForFunction(() => !document.querySelector("#confirm").open);
+    await page.click(`${sagaRow("sg_5_doubt")} button:text('Retry…')`);
+    await page.waitForSelector("#confirm[open]");
+    const doubt = await page.innerText("#confirm-what");
+    assert.ok(
+      doubt.includes("Safe only if you checked that it did not land"),
+      doubt,
+    );
+    assert.ok(doubt.includes("abandon instead"), doubt);
+    await page.click("#confirm-cancel");
+    await page.waitForFunction(() => !document.querySelector("#confirm").open);
+    await page.click(`${sagaRow("sg_5_doubt")} button:text('Abandon…')`);
+    await page.waitForSelector("#confirm[open]");
+    const abandon = await page.innerText("#confirm-what");
+    assert.ok(abandon.includes("nothing is undone or written"), abandon);
+    assert.ok(abandon.includes("settled them by hand"), abandon);
+    await page.click("#confirm-cancel");
+    await page.waitForFunction(() => !document.querySelector("#confirm").open);
+  });
+  await action(
+    "retry a stuck saga, without a note",
+    () => page.click(`${sagaRow("sg_2_failing")} button:text('Retry…')`),
+    { method: "POST", path: "/admin/sagas/sg_2_failing/retry" },
+  );
+  await page.fill(
+    `${PANEL.sagas} input[aria-label='saga note']`,
+    `settled ${evil(0)}`,
+  );
+  await action(
+    "abandon a stuck saga, with a note",
+    () => page.click(`${sagaRow("sg_5_doubt")} button:text('Abandon…')`),
+    {
+      method: "POST",
+      path: "/admin/sagas/sg_5_doubt/abandon",
+      body: { note: `settled ${evil(0)}` },
+    },
   );
 
   // Clients.

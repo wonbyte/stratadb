@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import apiDoc from "../../docs/api.md?raw";
 import openapiText from "../../docs/openapi.json?raw";
 import buildDocs from "../../scripts/build-docs.mjs?raw";
-import { ERROR_CODES } from "../../src/core/errors";
+import { ERROR_CODES, type ErrorCode } from "../../src/core/errors";
+import { STATUS_BY_CODE } from "../../src/worker/http";
 import { routeNameOf } from "../../src/core/observability";
 import { LIMITS } from "../../src/routes/whoami";
 import { call, unique } from "../support/helpers";
@@ -13,6 +14,7 @@ import { call, unique } from "../support/helpers";
 interface Operation {
   parameters?: { name?: string; schema?: Record<string, unknown> }[];
   requestBody?: unknown;
+  responses?: Record<string, unknown>;
 }
 type PathItem = Record<string, Operation | unknown>;
 interface OpenApi {
@@ -54,11 +56,109 @@ function operations(): { route: string; method: string; path: string }[] {
   );
 }
 
+/** A well-formed id of each kind of path that takes one, that no record has. */
+const ABSENT_IDS: readonly [RegExp, string][] = [
+  [/^\/branches\//, `br_${"0".repeat(24)}`],
+  [/^\/changesets\//, `cs_0_${"0".repeat(24)}`],
+  [/^\/sagas\//, `sg_0_${"0".repeat(24)}`],
+];
+
 /** A path of the document with an example in each parameter. */
 function example(path: string): string {
+  const id =
+    ABSENT_IDS.find(([pattern]) => pattern.test(path))?.[1] ??
+    unique("openapi");
   return path
     .replace("{key}", encodeURIComponent(`${unique("openapi")}/a b`))
-    .replace("{accountId}", unique("openapi"));
+    .replace("{accountId}", unique("openapi"))
+    .replace("{id}", id);
+}
+
+/** The statuses an operation lists. */
+function statusesOf(path: string, method: string): string[] {
+  const operation = doc.paths[path]?.[method.toLowerCase()] as
+    Operation | undefined;
+  return Object.keys(operation?.responses ?? {});
+}
+
+/** The operation of the document a `METHOD /path` of docs/api.md names. */
+function operationOf(route: string): { path: string; method: string } {
+  const found = operations().find((op) => op.route === route);
+  expect(found, route).toBeDefined();
+  return found!;
+}
+
+/**
+ * The error codes a route answers beyond those of every data route
+ * (`invalid_request`, `unauthorized`, `forbidden`, `rate_limited`,
+ * `internal`, `unavailable`), from docs/api.md's text and the code, for
+ * the routes whose own refusals the document must list: each one's
+ * status must be among the operation's responses.
+ */
+const ROUTE_ERRORS: Readonly<Record<string, readonly ErrorCode[]>> = {
+  "POST /branches": ["branch_full", "idempotency_conflict"],
+  "GET /branches/{}": ["branch_not_found"],
+  "DELETE /branches/{}": ["branch_closed"],
+  "POST /branches/{}/changeset": [
+    "branch_not_found",
+    "branch_closed",
+    "transaction_conflict",
+    "schema_violation",
+  ],
+  "GET /branches/{}/kv/{}": ["branch_not_found"],
+  "PUT /branches/{}/kv/{}": [
+    "branch_not_found",
+    "branch_closed",
+    "branch_full",
+    "precondition_failed",
+    "schema_violation",
+    "payload_too_large",
+  ],
+  "DELETE /branches/{}/kv/{}": [
+    "branch_not_found",
+    "branch_closed",
+    "branch_full",
+    "precondition_failed",
+  ],
+  "GET /branches/{}/kv": ["branch_not_found", "cursor_expired"],
+  "POST /branches/{}/batch/get": ["branch_not_found", "payload_too_large"],
+  "POST /changesets": [
+    "idempotency_conflict",
+    "schema_violation",
+    "payload_too_large",
+  ],
+  "GET /changesets/{}": ["not_found"],
+  "POST /sagas": [
+    "idempotency_conflict",
+    "schema_violation",
+    "payload_too_large",
+  ],
+  "GET /sagas/{}": ["not_found"],
+  "POST /sagas/{}/cancel": ["not_found"],
+};
+
+/**
+ * Each row of docs/api.md's route tables (`| \`METHOD /path\` | 201/200 |
+ * ... |`), outside /admin, with the statuses its "Success" cell names and
+ * those its notes give (a 4xx or 5xx).
+ */
+function documentedStatuses(): { route: string; statuses: string[] }[] {
+  const rows: { route: string; statuses: string[] }[] = [];
+  for (const [, method, path, success, notes] of apiDoc.matchAll(
+    /^\| `(GET|HEAD|PUT|POST|DELETE|PATCH) (\/[^`\s]*)` *\|([^|\n]*)\|?([^\n]*)$/gm,
+  )) {
+    if (path!.startsWith("/admin")) {
+      continue;
+    }
+    rows.push({
+      route: `${method} ${shape(path!)}`,
+      statuses: [
+        ...(success!.match(/\b[1-5]\d\d\b/g) ?? []),
+        ...(notes!.match(/\b[45]\d\d\b/g) ?? []),
+      ],
+    });
+  }
+  return rows;
 }
 
 /** The value at a JSON pointer (`#/components/schemas/Error`). */
@@ -214,8 +314,61 @@ describe("docs/openapi.json", () => {
     );
   });
 
+  it("lists every status docs/api.md's route tables give", () => {
+    const rows = documentedStatuses();
+    // The parse found the tables, not nothing.
+    expect(rows.map((row) => row.route)).toContain("DELETE /branches/{}/kv/{}");
+    expect(rows.length).toBeGreaterThan(40);
+    for (const { route, statuses } of rows) {
+      const { path, method } = operationOf(route);
+      for (const status of statuses) {
+        expect(statusesOf(path, method), `${route} ${status}`).toContain(
+          status,
+        );
+      }
+    }
+  });
+
+  it("lists the status of each refusal a route answers", () => {
+    for (const [route, codes] of Object.entries(ROUTE_ERRORS)) {
+      const { path, method } = operationOf(route);
+      for (const code of codes) {
+        expect(statusesOf(path, method), `${route} ${code}`).toContain(
+          String(STATUS_BY_CODE[code]),
+        );
+      }
+    }
+  });
+
+  it("documents a write on a branch as it answers", async () => {
+    const prefix = `{${unique("openapi-branch")}}:`;
+    const made = await call("/branches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prefix }),
+    });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const { id } = await made.json<{ id: string }>();
+    const path = `/branches/${id}/kv/${encodeURIComponent(`${prefix}k`)}`;
+    for (const [method, body] of [
+      ["PUT", "v"],
+      ["DELETE", null],
+      ["DELETE", null],
+    ] as const) {
+      const response = await call(path, { method, body });
+      const text = await response.text();
+      expect(
+        statusesOf("/branches/{id}/kv/{key}", method),
+        `${method} ${text}`,
+      ).toContain(String(response.status));
+      expect(response.headers.get("etag"), text).toMatch(/^"b\d+"$/);
+      expect(JSON.parse(text)).toMatchObject({ branch: id });
+    }
+  });
+
   // Each operation's method and path reach a route of the Worker: not a
-  // 405, and not the 404 of a path no route serves.
+  // 405, and not the 404 of a path no route serves; and what it answers
+  // is among the statuses the document lists for it.
   it.each(operations())("$route is served", async ({ method, path }) => {
     const response = await call(example(path), { method });
     const text = await response.text();
@@ -223,6 +376,7 @@ describe("docs/openapi.json", () => {
     if (response.status === 404) {
       expect(JSON.parse(text).reason, text).not.toBe("no such route");
     }
+    expect(statusesOf(path, method), text).toContain(String(response.status));
   });
 });
 

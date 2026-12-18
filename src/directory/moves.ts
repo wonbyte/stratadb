@@ -62,12 +62,20 @@ function movePriority(state: MoveState): number {
 }
 
 /**
+ * The table a move's state machine runs in: `moves` for a whole slot's
+ * moves (this file), `placement_moves` for a placement's carves
+ * (placements.ts). The two run the same steps with the same fences.
+ */
+export type MoveTable = "moves" | "placement_moves";
+
+/**
  * A step's compare-and-set: moves `move` from state `from` to `to` with a
  * new fence (and, for `frozen`, the first cursor of its pass), only if it
  * is still in `from` with the fence the step read.
  */
-function moveOn(
+export function moveOn(
   sql: SqlStorage,
+  table: MoveTable,
   move: Move,
   from: MoveState,
   to: MoveState,
@@ -75,7 +83,9 @@ function moveOn(
 ): void {
   const current = sql
     .exec<{ cursor: string }>(
-      "SELECT cursor FROM moves WHERE slot = ? AND move_id = ? AND state = ? AND fence = ?",
+      table === "moves"
+        ? "SELECT cursor FROM moves WHERE slot = ? AND move_id = ? AND state = ? AND fence = ?"
+        : "SELECT cursor FROM placement_moves WHERE slot = ? AND move_id = ? AND state = ? AND fence = ?",
       move.slot,
       move.id,
       from,
@@ -86,7 +96,9 @@ function moveOn(
     return;
   }
   sql.exec(
-    "UPDATE moves SET state = ?, fence = ?, cursor = ? WHERE slot = ? AND move_id = ? AND fence = ?",
+    table === "moves"
+      ? "UPDATE moves SET state = ?, fence = ?, cursor = ? WHERE slot = ? AND move_id = ? AND fence = ?"
+      : "UPDATE placement_moves SET state = ?, fence = ?, cursor = ? WHERE slot = ? AND move_id = ? AND fence = ?",
     to,
     nextFence(sql),
     cursor === undefined ? current.cursor : JSON.stringify(cursor),
@@ -94,6 +106,33 @@ function moveOn(
     move.id,
     move.fence,
   );
+}
+
+/**
+ * Whether a page copied for `move` in `pass` may advance it: read again
+ * after the awaits (`current`), the move is still in that pass, with the
+ * same id and fence, at the exact cursor the page was read at, so that an
+ * overlapping run can neither skip nor repeat work.
+ */
+export function pageStillCurrent(
+  current: Move | undefined,
+  move: Move,
+  pass: MoveState,
+): boolean {
+  return (
+    current?.state === pass &&
+    current.id === move.id &&
+    current.fence === move.fence &&
+    JSON.stringify(current.cursor) === JSON.stringify(move.cursor)
+  );
+}
+
+/** A committed move's map version. */
+export function requireCommitVersion(move: Move): number {
+  if (move.commitVersion === null) {
+    throw new Error(`move of slot ${move.slot} has no commit version`);
+  }
+  return move.commitVersion;
 }
 
 /**
@@ -360,7 +399,7 @@ export abstract class DirectoryMoves extends DirectoryStore {
     await this.callShard(move.from, (shard) =>
       shard.beginSlotTracking(move.slot, move.id, move.fence),
     );
-    moveOn(this.sql, move, "pending", "live");
+    moveOn(this.sql, "moves", move, "pending", "live");
   }
 
   /** freezing -> frozen: the source stops serving the slot. */
@@ -368,7 +407,7 @@ export abstract class DirectoryMoves extends DirectoryStore {
     await this.callShard(move.from, (shard) =>
       shard.beginSlotExport(move.slot, move.id, move.fence),
     );
-    moveOn(this.sql, move, "freezing", "frozen", FIRST_DELTA_CURSOR);
+    moveOn(this.sql, "moves", move, "freezing", "frozen", FIRST_DELTA_CURSOR);
   }
 
   /**
@@ -394,13 +433,7 @@ export abstract class DirectoryMoves extends DirectoryStore {
     this.ctx.storage.transactionSync(() => {
       // Re-check after the awaits: only advance from the exact cursor this
       // page was read at, so an overlapping run cannot skip or repeat work.
-      const current = this.readMove(move.slot);
-      if (
-        current?.state !== pass ||
-        current.id !== move.id ||
-        current.fence !== move.fence ||
-        JSON.stringify(current.cursor) !== JSON.stringify(move.cursor)
-      ) {
+      if (!pageStillCurrent(this.readMove(move.slot), move, pass)) {
         return;
       }
       if (page.next !== null) {
@@ -413,7 +446,7 @@ export abstract class DirectoryMoves extends DirectoryStore {
         return;
       }
       if (pass === "live") {
-        moveOn(this.sql, move, "live", "freezing");
+        moveOn(this.sql, "moves", move, "live", "freezing");
         return;
       }
       const map = this.readMap();
@@ -449,11 +482,11 @@ export abstract class DirectoryMoves extends DirectoryStore {
 
   /** committed -> activated: the target starts serving the slot. */
   private async activate(move: Move): Promise<void> {
-    const version = this.requireCommitVersion(move);
+    const version = requireCommitVersion(move);
     await this.callShard(move.to, (shard) =>
       shard.activateSlot(move.slot, version, move.id, move.fence),
     );
-    moveOn(this.sql, move, "committed", "activated");
+    moveOn(this.sql, "moves", move, "committed", "activated");
   }
 
   /**
@@ -462,7 +495,7 @@ export abstract class DirectoryMoves extends DirectoryStore {
    * off the old owner.
    */
   private async release(move: Move): Promise<void> {
-    const version = this.requireCommitVersion(move);
+    const version = requireCommitVersion(move);
     await this.publishOpportunistically();
     await this.callShard(move.from, (shard) =>
       shard.releaseSlot(move.slot, version, move.id, move.fence),
@@ -549,12 +582,5 @@ export abstract class DirectoryMoves extends DirectoryStore {
       fence: move.fence,
       commitVersion: move.commitVersion,
     });
-  }
-
-  private requireCommitVersion(move: Move): number {
-    if (move.commitVersion === null) {
-      throw new Error(`move of slot ${move.slot} has no commit version`);
-    }
-    return move.commitVersion;
   }
 }

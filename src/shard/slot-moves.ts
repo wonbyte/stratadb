@@ -424,15 +424,6 @@ export function endTracking(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM slot_dirty WHERE slot = ?", slot);
 }
 
-/** How many rows of the slot changed since tracking began. */
-export function dirtyCount(sql: SqlStorage, slot: number): number {
-  return sql
-    .exec<{
-      n: number;
-    }>("SELECT COUNT(*) AS n FROM slot_dirty WHERE slot = ?", slot)
-    .one().n;
-}
-
 /** The current image of one changed row: its full row, or gone. */
 export interface RowChange {
   readonly table: string;

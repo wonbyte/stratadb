@@ -29,6 +29,7 @@ import {
   TRACEPARENT_HEADER,
   traceparentOf,
   type Trace,
+  adminRouteNameOf,
 } from "./core/observability";
 import {
   enforceRateLimit,
@@ -230,12 +231,14 @@ async function route(ctx: RequestContext): Promise<Response> {
   ) {
     // The audit trail of operator actions: what was asked, and when.
     const method: string = ctx.request.method;
-    // semguard: -no-logged-secrets -- an /admin path names shards, clients and actions, never keys or account ids
+    // The route, never the path: a path may name a key prefix
+    // (`/admin/schemas/<prefix>`), which is never logged (G1).
+    // semguard: -no-logged-secrets -- adminRouteNameOf keeps only the words the admin routes match and stars every other segment: no key prefix, name or id
     log("info", "admin request", {
       requestId: ctx.requestId,
       method,
-      // semguard: -log-fields-flat -- an /admin path, as above
-      path,
+      // semguard: -log-fields-flat -- an /admin route of fixed words and stars, as above
+      route: adminRouteNameOf(path),
     });
   }
   // Before anything reaches a Durable Object: the jurisdiction is valid

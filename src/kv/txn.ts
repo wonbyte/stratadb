@@ -74,6 +74,37 @@ export interface KvPart {
   readonly by?: string | null;
 }
 
+/**
+ * A multi-slot commit's reads and writes, split by the slot of each key:
+ * one part per slot, in slot order (the order the parts are prepared in).
+ * Pure: the Worker (routes/transactions.ts) and the coordinator's engines
+ * (change sets, sagas) split a commit the same way.
+ */
+export function splitBySlot(
+  reads: readonly KvRead[],
+  writes: readonly KvWrite[],
+): { slot: number; reads: KvRead[]; writes: KvWrite[] }[] {
+  const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
+  const partOf = (key: string) => {
+    const slot = slotOf(key);
+    let part = parts.get(slot);
+    if (part === undefined) {
+      part = { reads: [], writes: [] };
+      parts.set(slot, part);
+    }
+    return part;
+  };
+  for (const read of reads) {
+    partOf(read.key).reads.push(read);
+  }
+  for (const write of writes) {
+    partOf(write.key).writes.push(write);
+  }
+  return [...parts]
+    .sort(([a], [b]) => a - b)
+    .map(([slot, part]) => ({ slot, ...part }));
+}
+
 /** Identifies one prepared part. */
 export interface KvPartRef {
   readonly txnId: string;

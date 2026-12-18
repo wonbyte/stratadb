@@ -77,6 +77,12 @@
  *  condition on the same decision, so it cannot race with it.
  */
 
+import {
+  newPooledId,
+  pooledIdPattern,
+  poolIndexOf,
+  validatePooledId,
+} from "../core/ids";
 import { DurableObject } from "cloudflare:workers";
 import {
   capture,
@@ -107,15 +113,15 @@ import {
   CHANGESETS_MIGRATION,
   DISCARDS_MIGRATION,
   PROPOSED_FROM_MIGRATION,
-  changesetPoolIndex,
+  CHANGESET_ID_PATTERN,
   type ChangesetProposal,
   type ChangesetReview,
   type ChangesetView,
-  type GateFacts,
 } from "./changesets";
+import type { GateFacts } from "./gate";
 import {
   SagaEngine,
-  sagaPoolIndex,
+  SAGA_ID_PATTERN,
   sagaPoolKey,
   type SagaState,
   type SagaSubmission,
@@ -128,7 +134,7 @@ import {
   holdIfStranded,
   isCoordinatorNamed,
 } from "../cluster/residency";
-import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
+import { recoveryDueAt, withRetry } from "../core/retry";
 import { callOwner } from "../cluster/router";
 import { validateAmount, validateId } from "../core/validation";
 
@@ -210,11 +216,7 @@ export function coordinatorOfChangeset(
   env: Cloudflare.Env,
   id: string,
 ): DurableObjectStub<Coordinator> {
-  const index = changesetPoolIndex(id);
-  if (index === null || index >= COORDINATOR_POOL_SIZE) {
-    throw new DomainError("not_found", "no such change set");
-  }
-  return coordinatorStub(env, `pool#${index}`);
+  return pooledCoordinator(env, CHANGESET_ID_PATTERN, id, "change set");
 }
 
 /**
@@ -238,39 +240,47 @@ export function coordinatorOfSaga(
   env: Cloudflare.Env,
   id: string,
 ): DurableObjectStub<Coordinator> {
-  const index = sagaPoolIndex(id);
-  if (index === null || index >= COORDINATOR_POOL_SIZE) {
-    throw new DomainError("not_found", "no such saga");
-  }
-  return coordinatorStub(env, `pool#${index}`);
+  return pooledCoordinator(env, SAGA_ID_PATTERN, id, "saga");
 }
 
 /** An approval id: the pool object's index, then 24 random hex digits. */
-export const APPROVAL_ID_PATTERN = /^apr_(\d{1,3})_[0-9a-f]{24}$/;
+export const APPROVAL_ID_PATTERN = pooledIdPattern("apr");
 
 /**
  * An approval id, as a path names it.
  * @throws DomainError `not_found` for one that cannot name an approval.
  */
 export function validateApprovalId(approvalId: string): string {
-  if (!APPROVAL_ID_PATTERN.test(approvalId)) {
-    throw new DomainError("not_found", "no such approval");
-  }
-  return approvalId;
+  return validatePooledId(APPROVAL_ID_PATTERN, approvalId, "approval");
 }
 
 /**
- * The coordinator that keeps the approval `approvalId`, or null for an id
- * that names none.
+ * The coordinator that keeps the approval `approvalId`, as for change
+ * sets and sagas.
+ * @throws DomainError `not_found` for an id that names no pool object.
  */
 export function coordinatorOfApproval(
   env: Cloudflare.Env,
   approvalId: string,
-): DurableObjectStub<Coordinator> | null {
-  const match = APPROVAL_ID_PATTERN.exec(approvalId);
-  const index = Number(match?.[1] ?? NaN);
-  if (!Number.isInteger(index) || index < 0 || index >= COORDINATOR_POOL_SIZE) {
-    return null;
+): DurableObjectStub<Coordinator> {
+  return pooledCoordinator(env, APPROVAL_ID_PATTERN, approvalId, "approval");
+}
+
+/**
+ * The pool object a pooled record's id names (an approval's, a change
+ * set's, a saga's: core/ids.ts).
+ * @throws DomainError `not_found` ("no such <noun>") for an id that names
+ *   none.
+ */
+function pooledCoordinator(
+  env: Cloudflare.Env,
+  pattern: RegExp,
+  id: string,
+  noun: string,
+): DurableObjectStub<Coordinator> {
+  const index = poolIndexOf(pattern, id, COORDINATOR_POOL_SIZE);
+  if (index === null) {
+    throw new DomainError("not_found", `no such ${noun}`);
   }
   return coordinatorStub(env, `pool#${index}`);
 }
@@ -1501,12 +1511,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       this.setDue(
         transferId,
         row.attempt,
-        Date.now() +
-          backoffDelayMs(attempts, {
-            ...DEFAULT_RETRY_POLICY,
-            baseDelayMs: RECOVERY_DELAY_MS,
-            maxDelayMs: MAX_RECOVERY_DELAY_MS,
-          }),
+        recoveryDueAt(
+          Date.now(),
+          attempts,
+          RECOVERY_DELAY_MS,
+          MAX_RECOVERY_DELAY_MS,
+        ),
       );
     }
   }
@@ -2083,11 +2093,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
   /** A new approval id naming this pool object. */
   private newApprovalId(): string {
-    const index = this.poolIndex();
-    const random = [...crypto.getRandomValues(new Uint8Array(12))]
-      .map((byte) => byte.toString(16).padStart(2, "0"))
-      .join("");
-    return `apr_${index}_${random}`;
+    return newPooledId("apr", this.poolIndex());
   }
 
   // Recovery bookkeeping

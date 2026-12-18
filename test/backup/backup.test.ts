@@ -238,6 +238,9 @@ describe("change capture", () => {
           // An undo's summary beside its commit record (kv.ts keepNote):
           // a replay without it plans again, which writes nothing.
           "kv_commit_notes",
+          // Which branch an Idempotency-Key made (branches.ts): a request
+          // sent again after a restore makes a new branch.
+          "kv_branch_requests",
           // The search index and its cursor (search-index.ts): derived
           // from the data, and rebuilt from it after a restore.
           "search_state",

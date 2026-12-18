@@ -13,9 +13,11 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { coordinatorStub } from "../../src/cluster/residency";
 import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
+import { CLIENT_RECORD_PREFIX } from "../../src/core/credentials";
 import {
   MAX_OPEN_SAGAS_PER_CLIENT,
   SAGA_RESEND_LIMIT_MS,
+  SAGA_RETENTION_MS,
   SagaEngine,
   type SagaStepPlan,
   type SagaSubmission,
@@ -119,7 +121,6 @@ function submission(steps: readonly SagaStepPlan[]): SagaSubmission {
     ttlMs: 3_600_000,
     steps,
     credential: {
-      kind: "api-token",
       clientCreatedAt: null,
       tokenId: null,
       grantId: null,
@@ -386,6 +387,48 @@ describe("a step in doubt for too long, or refused on a resend", () => {
     expect((await read(first))?.value).toBe("one");
   });
 
+  it("is stuck in doubt, never applied, when a commit across slots answers some parts unconfirmed", async () => {
+    const tag = unique("inc");
+    const [b, c] = [`{${tag}-b}:b`, `{${tag}-c}:c`];
+    const id = await withEngine(
+      env,
+      async (engine) => {
+        const started = engine.submit(
+          submission([
+            kvStep([
+              { key: b, value: "two" },
+              { key: c, value: "two" },
+            ]),
+          ]),
+          "test",
+        );
+        await engine.drive(started.id, "test");
+        return started.id;
+      },
+      // kv-commits' answer for a commit decided, one part's record gone:
+      // that slot has no sequence, and its writes are not confirmed.
+      () =>
+        Promise.resolve({
+          ok: true,
+          value: {
+            sequences: {},
+            replayed: false,
+            incomplete: {
+              code: "transaction_not_prepared",
+              reason: "committed; the part in slot 1 had no record left",
+            },
+          },
+        }),
+    );
+    const stuck = await view(id);
+    // It was "applied", with null versions and nothing to compensate.
+    expect(stuck).toMatchObject({ state: "stuck", stuckReason: "in_doubt" });
+    expect(stuck.steps[0]).toMatchObject({
+      state: "running",
+      error: { code: "transaction_not_prepared" },
+    });
+  });
+
   it("is stuck in doubt, not failed, when a resend is refused on a version; an operator's retry plans it again", async () => {
     const key = `{${unique("conflict")}}:k`;
     const rates = noFaults();
@@ -529,6 +572,145 @@ describe("limits", () => {
       }
     });
     expect(refused).toMatchObject({ code: "rate_limited" });
+  });
+});
+
+describe("a deadline, a large value, retention and a deleted client", () => {
+  /** Starts a two-step saga whose first step's answer is lost: in doubt. */
+  async function firstStepInDoubt(
+    a: string,
+    b: string,
+    faulty: Cloudflare.Env,
+    rates: Rates,
+    client = "default",
+    clientCreatedAt: number | null = null,
+  ): Promise<string> {
+    return withEngine(faulty, async (engine) => {
+      const base = submission([
+        kvStep([{ key: a, value: "one" }]),
+        kvStep([{ key: b, value: "two" }]),
+      ]);
+      const started = engine.submit(
+        {
+          ...base,
+          client,
+          credential: { ...base.credential, clientCreatedAt },
+        },
+        "test",
+      );
+      rates.dropResponse = 1;
+      await engine.drive(started.id, "test");
+      rates.dropResponse = 0;
+      return started.id;
+    });
+  }
+
+  it("compensates the steps applied once its deadline has passed, and runs no more", async () => {
+    const tag = unique("deadline");
+    const [a, b] = [`{${tag}}:a`, `{${tag}}:b`];
+    const rates = noFaults();
+    const faulty = chaosEnv(rates, () => 0, newChaosStats(), "commitKeys");
+    const id = await firstStepInDoubt(a, b, faulty, rates);
+    expect((await read(a))?.value).toBe("one");
+    await runInDurableObject(poolStub(), (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE sagas SET expires_at = ? WHERE id = ?",
+        runtimeNow() - 1,
+        id,
+      );
+    });
+    await withEngine(faulty, (engine) => engine.drive(id, "recovery"));
+    const ended = await view(id);
+    expect(ended).toMatchObject({ state: "compensated", cancel: "expired" });
+    expect(ended.steps.map((step) => step.state)).toEqual([
+      "compensated",
+      "skipped",
+    ]);
+    // The step in doubt was resolved, then put back; the next never ran.
+    expect(await read(a)).toBeNull();
+    expect(await read(b)).toBeNull();
+  });
+
+  it("refuses a step restored by default over a large value, and writes nothing", async () => {
+    const key = `{${unique("large")}}:k`;
+    const large = "L".repeat(70 * 1024);
+    await put(key, large);
+    const id = await withEngine(env, async (engine) => {
+      const started = engine.submit(
+        submission([kvStep([{ key, value: "small" }])]),
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const ended = await view(id);
+    expect(ended.state).toBe("compensated");
+    expect(ended.failure).toMatchObject({ step: 0, code: "invalid_request" });
+    expect(ended.failure?.reason).toContain("large value");
+    expect((await read(key))?.value).toBe(large);
+  });
+
+  it("keeps an ended saga SAGA_RETENTION_MS, then deletes it", async () => {
+    const key = `{${unique("kept")}}:k`;
+    const id = await withEngine(env, async (engine) => {
+      const started = engine.submit(
+        submission([kvStep([{ key, value: "v" }])]),
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const ended = await view(id);
+    expect(ended.state).toBe("completed");
+    const finishedAt = ended.finishedAt ?? 0;
+    expect(finishedAt).toBeGreaterThan(0);
+    await withEngine(env, async (engine) => {
+      // Its unused budget is given back first; kept until the time is up.
+      await engine.recover(id, finishedAt + SAGA_RETENTION_MS - 1);
+      await engine.recover(id, finishedAt + SAGA_RETENTION_MS - 1);
+    });
+    expect((await view(id)).state).toBe("completed");
+    await withEngine(env, (engine) =>
+      engine.recover(id, finishedAt + SAGA_RETENTION_MS),
+    );
+    expect(await poolStub().sagaForReview(id)).toBeNull();
+    // Its key stays: only the record goes.
+    expect((await read(key))?.value).toBe("v");
+  });
+
+  it("is stuck, never skipped, when its client is deleted before a compensation", async () => {
+    const tag = unique("gone");
+    const [a, b] = [`{${tag}}:a`, `{${tag}}:b`];
+    const client = unique("agent").toLowerCase();
+    const createdAt = 1_000;
+    await env.CONFIG.put(
+      `${CLIENT_RECORD_PREFIX}${client}`,
+      JSON.stringify({ createdAt }),
+    );
+    const rates = noFaults();
+    const faulty = chaosEnv(rates, () => 0, newChaosStats(), "commitKeys");
+    const id = await firstStepInDoubt(a, b, faulty, rates, client, createdAt);
+    expect((await read(a))?.value).toBe("one");
+    // The client is deleted: the next step does not run, and the applied
+    // one cannot be put back as a client that no longer stands.
+    await env.CONFIG.delete(`${CLIENT_RECORD_PREFIX}${client}`);
+    await withEngine(faulty, (engine) => engine.drive(id, "recovery"));
+    const stuck = await view(id);
+    expect(stuck).toMatchObject({
+      state: "stuck",
+      stuckReason: "failing",
+      cancel: "credential",
+    });
+    // Applied, and its compensation never sent.
+    expect(stuck.steps[0]?.state).toBe("done");
+    expect(stuck.steps[0]?.compensationError?.code).toBe("forbidden");
+    expect(stuck.steps[0]?.compensationError?.reason).toContain(
+      "client_deleted",
+    );
+    expect(stuck.steps[1]?.state).toBe("skipped");
+    // Neither put back nor run on: the applied write stands for an operator.
+    expect((await read(a))?.value).toBe("one");
+    expect(await read(b)).toBeNull();
   });
 });
 

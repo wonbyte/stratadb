@@ -67,6 +67,8 @@
  * end. specs/saga.spock models it.
  */
 
+import { MAX_SAGA_STEPS } from "../core/limits";
+import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
 import { loadConfig } from "../core/config";
 import {
   DomainError,
@@ -81,11 +83,10 @@ import {
 } from "../core/credentials";
 import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
-import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
+import { recoveryDueAt, withRetry } from "../core/retry";
 import { isObject } from "../core/validation";
 import {
   callEachSlotPart,
-  callOwner,
   callSharedOwner,
   NOT_COLOCATED,
 } from "../cluster/router";
@@ -97,21 +98,23 @@ import {
   type KvWrite,
 } from "../kv/kv";
 import type { TransferOutcome, TransferRequest } from "../ledger/ledger";
-import { slotOf } from "../slots/partition";
-import { admitAtGate, finishAtGate, type GateFacts } from "./changesets";
-import type { KvTxnOutcome, KvTxnPart, KvTxnRequest } from "./kv-commits";
-
-/** Most steps one saga has. */
-export const MAX_SAGA_STEPS = 16;
+import { admitAtGate, finishAtGate, type GateFacts } from "./gate";
+import {
+  commitAs,
+  type CommittedAs,
+  type KvTxnOutcome,
+  type KvTxnRequest,
+} from "./kv-commits";
 
 /** Sagas of one client not yet ended (running, compensating, stuck). */
 export const MAX_OPEN_SAGAS_PER_CLIENT = 16;
 
-/** How long a saga may run when the request names no time, in seconds. */
-export const DEFAULT_SAGA_TTL_SECONDS = 60 * 60;
-/** The shortest and longest a saga may run before it is compensated. */
-export const MIN_SAGA_TTL_SECONDS = 60;
-export const MAX_SAGA_TTL_SECONDS = 7 * 24 * 60 * 60;
+export {
+  DEFAULT_SAGA_TTL_SECONDS,
+  MAX_SAGA_STEPS,
+  MAX_SAGA_TTL_SECONDS,
+  MIN_SAGA_TTL_SECONDS,
+} from "../core/limits";
 
 /** How long an ended saga's record is kept. */
 export const SAGA_RETENTION_MS = 24 * 60 * 60 * 1_000;
@@ -156,7 +159,7 @@ export const SAGA_RESEND_LIMIT_MS = CLIENT_KEY_RETENTION_MS - 60 * 60 * 1_000;
 const MAX_ROUNDS = 4 * MAX_SAGA_STEPS + 8;
 
 /** A saga id: the pool object's index, then 24 random hex digits. */
-export const SAGA_ID_PATTERN = /^sg_(\d{1,3})_[0-9a-f]{24}$/;
+export const SAGA_ID_PATTERN = pooledIdPattern("sg");
 
 /**
  * A version a condition names: a version number, null for "absent", or
@@ -237,28 +240,21 @@ export interface SagaSubmission {
   readonly reservations: readonly SagaReservation[];
 }
 
-/** Where a saga stands. */
-export type SagaState =
-  | "running"
-  | "compensating"
-  | "completed"
-  | "compensated"
-  | "stuck"
-  | "abandoned";
-
 /** Every saga state, in the order a saga may pass through them. */
-export const SAGA_STATES: readonly SagaState[] = [
+export const SAGA_STATES = [
   "running",
   "compensating",
   "completed",
   "compensated",
   "stuck",
   "abandoned",
-];
+] as const;
 
-/** A `status` query parameter that names a saga state. */
-export const SAGA_STATE_PATTERN =
-  /^(running|compensating|completed|compensated|stuck|abandoned)$/;
+/** Where a saga stands. */
+export type SagaState = (typeof SAGA_STATES)[number];
+
+/** A `status` query parameter that names a saga state (from SAGA_STATES). */
+export const SAGA_STATE_PATTERN = new RegExp(`^(${SAGA_STATES.join("|")})$`);
 
 /** The state a checked `status` parameter names (null for none). */
 export function sagaStateOf(raw: string | null): SagaState | null {
@@ -375,26 +371,17 @@ export function sagaPoolKey(client: string): string {
   return `@saga/${client}`;
 }
 
-/** The pool object a saga id names; null for an id that names none. */
-export function sagaPoolIndex(id: string): number | null {
-  const match = SAGA_ID_PATTERN.exec(id);
-  return match?.[1] === undefined ? null : Number(match[1]);
-}
-
 /**
  * A saga id, as a path names it.
  * @throws DomainError `not_found` for one that cannot name a saga.
  */
 export function validateSagaId(id: string): string {
-  if (!SAGA_ID_PATTERN.test(id)) {
-    throw new DomainError("not_found", "no such saga");
-  }
-  return id;
+  return validatePooledId(SAGA_ID_PATTERN, id, "saga");
 }
 
 /**
  * The sagas' tables, created by the first use of sagas in a pool object
- * (`SagaEngine.ensureSchema`), not by a coordinator migration: a
+ * (`SagaEngine.createTables`), not by a coordinator migration: a
  * coordinator that only runs transfers and commits, as most do, never
  * pays for them. New tables only: code from before ignores them, and a
  * saga recorded by this code waits, untouched, until it runs again
@@ -587,9 +574,6 @@ const TRANSFER_DEFINITE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "approval_refused",
   "transfer_not_prepared",
 ]);
-
-/** The clients with no gate (as changesets.ts). */
-const UNGATED: ReadonlySet<string> = new Set(["default", "admin"]);
 
 function isOpen(state: SagaState): boolean {
   return state === "running" || state === "compensating";
@@ -978,8 +962,10 @@ export class SagaEngine {
   /**
    * Runs a saga as far as it goes now: until it ends, is stuck, or waits
    * (an answer not known yet, an approval, a suspended client), leaving it
-   * due for the alarm. One run at a time per saga in this object. Never
-   * throws.
+   * due for the alarm. One run at a time per saga in this object. A
+   * storage failure while it runs is logged and left to the alarm; one
+   * after the run (reading the ended saga, marking its unused budget
+   * released) is thrown to the caller, and the alarm does that release.
    */
   async drive(id: string, requestId: string): Promise<void> {
     if (this.driving.has(id)) {
@@ -1163,26 +1149,24 @@ export class SagaEngine {
     failure: SagaView["failure"],
     cancel: SagaCancel | null,
   ): void {
-    {
-      this.sql.exec(
-        `UPDATE saga_steps SET state = 'skipped'
-         WHERE saga_id = ? AND state = 'pending'`,
-        row.id,
-      );
-      const now = Date.now();
-      this.sql.exec(
-        `UPDATE sagas SET phase = 'compensating', state = 'compensating',
-           position = ?, failure = COALESCE(?, failure), cancel = ?,
-           attempts = 0, waiting = NULL, due_at = ?, updated_at = ?
-         WHERE id = ? AND phase = 'forward' AND state = 'running'`,
-        row.position - 1,
-        failure === null ? null : JSON.stringify(failure),
-        cancel,
-        now + RETRY_BASE_MS,
-        now,
-        row.id,
-      );
-    }
+    this.sql.exec(
+      `UPDATE saga_steps SET state = 'skipped'
+       WHERE saga_id = ? AND state = 'pending'`,
+      row.id,
+    );
+    const now = Date.now();
+    this.sql.exec(
+      `UPDATE sagas SET phase = 'compensating', state = 'compensating',
+         position = ?, failure = COALESCE(?, failure), cancel = ?,
+         attempts = 0, waiting = NULL, due_at = ?, updated_at = ?
+       WHERE id = ? AND phase = 'forward' AND state = 'running'`,
+      row.position - 1,
+      failure === null ? null : JSON.stringify(failure),
+      cancel,
+      now + RETRY_BASE_MS,
+      now,
+      row.id,
+    );
   }
 
   /**
@@ -1208,12 +1192,11 @@ export class SagaEngine {
         return planned;
       }
       sent = planned;
-      const stored = planned;
       const { rowsWritten } = this.sql.exec(
         `UPDATE saga_steps SET state = 'running', attempt = attempt + 1,
            sent = ?
          WHERE saga_id = ? AND idx = ? AND state = 'pending'`,
-        JSON.stringify(stored),
+        JSON.stringify(planned),
         row.id,
         step.idx,
       );
@@ -1456,19 +1439,22 @@ export class SagaEngine {
       case "in_doubt":
         this.stick(row, step.idx, outcome.failure, "comp_error", "in_doubt");
         return "wait";
-      default:
-        if (outcome.kind === "failed" || outcome.kind === "replan") {
-          // Refused for good: nothing landed, so it is planned again next
-          // time, under a new key, and is not in doubt.
-          this.sql.exec(
-            `UPDATE saga_steps SET comp_sent = NULL
-             WHERE saga_id = ? AND idx = ? AND state = 'compensating'`,
-            row.id,
-            step.idx,
-          );
-        }
-        // Refused or unknown: tried again until MAX_SAGA_ATTEMPTS; then
-        // stuck. Never skipped.
+      case "failed":
+      case "replan":
+        // Refused for good: nothing landed, so it is planned again next
+        // time, under a new key, and is not in doubt.
+        this.sql.exec(
+          `UPDATE saga_steps SET comp_sent = NULL
+           WHERE saga_id = ? AND idx = ? AND state = 'compensating'`,
+          row.id,
+          step.idx,
+        );
+        // Tried again until MAX_SAGA_ATTEMPTS; then stuck. Never skipped.
+        this.retryLater(row, step.idx, outcome.failure, "comp_error");
+        return "wait";
+      case "unknown":
+        // Tried again (resent under the same key) until MAX_SAGA_ATTEMPTS;
+        // then stuck. Never skipped.
         this.retryLater(row, step.idx, outcome.failure, "comp_error");
         return "wait";
     }
@@ -1559,23 +1545,21 @@ export class SagaEngine {
         outcome = { kind: "wait", why: "read_only" };
         return outcome;
       }
-      if (!UNGATED.has(row.client)) {
-        const admitted = await admitAtGate(
-          this.env,
-          row.client,
-          stepFacts(
-            JSON.parse(row.facts) as GateFacts,
-            route,
-            requestId,
-            sent.kind === "kv" ? sent.writes.length : null,
-          ),
-        );
-        if (admitted === "suspended") {
-          outcome = { kind: "wait", why: "client_suspended" };
-          return outcome;
-        }
-        ticket = admitted;
+      const admitted = await admitAtGate(
+        this.env,
+        row.client,
+        stepFacts(
+          JSON.parse(row.facts) as GateFacts,
+          route,
+          requestId,
+          sent.kind === "kv" ? sent.writes.length : null,
+        ),
+      );
+      if (admitted === "suspended") {
+        outcome = { kind: "wait", why: "client_suspended" };
+        return outcome;
       }
+      ticket = admitted;
       if (sent.kind === "kv") {
         // Leaves now: from here an answer lost (or a shard's own
         // `client_suspended`, which may come after a replay) leaves it in
@@ -1627,8 +1611,14 @@ export class SagaEngine {
     requestId: string,
   ): Promise<Outcome> {
     try {
-      const versions = await this.commit(row.client, sent, requestId);
-      return { kind: "applied", result: { versions } };
+      const committed = await this.commit(row.client, sent, requestId);
+      if (committed.incomplete !== undefined) {
+        // Decided committed, but some parts' records were gone: whether
+        // their writes landed is not known, as for transaction_not_prepared
+        // below. In doubt, for an operator; never applied as if confirmed.
+        return { kind: "in_doubt", failure: committed.incomplete };
+      }
+      return { kind: "applied", result: { versions: committed.versions } };
     } catch (error) {
       if (!(error instanceof DomainError)) {
         throw error;
@@ -1659,74 +1649,29 @@ export class SagaEngine {
     }
   }
 
-  /** The commit: one slot on its shard, several by this object's engine. */
+  /**
+   * The commit, as the saga's client (commitAs): each written key's new
+   * version, null for a delete, which a later step's `{ step }` condition
+   * reads as absent; and `incomplete`, as commitAs answers it.
+   */
   private async commit(
     client: string,
     sent: Extract<Sent, { kind: "kv" }>,
     requestId: string,
-  ): Promise<Record<string, number | null>> {
-    const keys = [
-      ...sent.writes.map((write) => write.key),
-      ...sent.reads.map((read) => read.key),
-    ];
-    const [first] = keys;
-    if (first === undefined) {
-      throw new DomainError("invalid_request", "a step writes nothing");
-    }
-    const slots = new Set(keys.map((key) => slotOf(key)));
-    if (slots.size === 1) {
-      const outcome = await callOwner(
-        this.env,
-        [first],
-        (shard) =>
-          shard.commitKeys(
-            {
-              reads: sent.reads,
-              writes: sent.writes,
-              idempotencyKey: sent.txnId,
-              fingerprint: sent.fingerprint,
-              by: client,
-            },
-            requestId,
-          ),
-        { together: keys },
-      );
-      return Object.fromEntries(
-        sent.writes.map((write) => [
-          write.key,
-          write.value === null ? null : outcome.snapshot,
-        ]),
-      );
-    }
-    const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
-    const partOf = (key: string) => {
-      const slot = slotOf(key);
-      let part = parts.get(slot);
-      if (part === undefined) {
-        part = { reads: [], writes: [] };
-        parts.set(slot, part);
-      }
-      return part;
-    };
-    sent.reads.forEach((read) => partOf(read.key).reads.push(read));
-    sent.writes.forEach((write) => partOf(write.key).writes.push(write));
-    const split: KvTxnPart[] = [...parts]
-      .sort(([a], [b]) => a - b)
-      .map(([slot, part]) => ({ slot, ...part, by: client }));
-    const result = await this.runKv(
-      { txnId: sent.txnId, fingerprint: sent.fingerprint, parts: split },
+  ): Promise<CommittedAs> {
+    const { txnId, fingerprint, reads, writes } = sent;
+    const committed = await commitAs(
+      this.env,
+      this.runKv,
+      { txnId, fingerprint, reads, writes, by: client },
       requestId,
     );
-    if (!result.ok) {
-      throw new DomainError(result.error.code, result.error.reason);
+    for (const write of writes) {
+      if (write.value === null) {
+        committed.versions[write.key] = null;
+      }
     }
-    const sequences = result.value.sequences;
-    return Object.fromEntries(
-      sent.writes.map((write) => [
-        write.key,
-        write.value === null ? null : (sequences[slotOf(write.key)] ?? null),
-      ]),
-    );
+    return committed;
   }
 
   private async sendTransfer(
@@ -1889,6 +1834,10 @@ export class SagaEngine {
   ): void {
     const attempts = row.attempts + 1;
     this.storage.transactionSync(() => {
+      if (attempts >= MAX_SAGA_ATTEMPTS) {
+        this.stick(row, index, failure, column);
+        return;
+      }
       this.sql.exec(
         `UPDATE saga_steps SET ${column === "error" ? "error" : "comp_error"} = ?
          WHERE saga_id = ? AND idx = ?`,
@@ -1896,23 +1845,13 @@ export class SagaEngine {
         row.id,
         index,
       );
-      if (attempts >= MAX_SAGA_ATTEMPTS) {
-        this.stick(row, index, failure, column);
-        return;
-      }
       const now = Date.now();
       this.sql.exec(
         `UPDATE sagas SET attempts = ?, waiting = NULL, due_at = ?,
            updated_at = ?
          WHERE id = ? AND state IN ('running', 'compensating')`,
         attempts,
-        now +
-          backoffDelayMs(attempts, {
-            ...DEFAULT_RETRY_POLICY,
-            baseDelayMs: RETRY_BASE_MS,
-            maxDelayMs: RETRY_MAX_MS,
-          }) +
-          RETRY_BASE_MS,
+        recoveryDueAt(now, attempts, RETRY_BASE_MS, RETRY_MAX_MS),
         now,
         row.id,
       );
@@ -2094,10 +2033,7 @@ export class SagaEngine {
 
   /** A new id naming this pool object. */
   private newId(): string {
-    const random = [...crypto.getRandomValues(new Uint8Array(12))]
-      .map((byte) => byte.toString(16).padStart(2, "0"))
-      .join("");
-    return `sg_${this.poolIndex()}_${random}`;
+    return newPooledId("sg", this.poolIndex());
   }
 }
 

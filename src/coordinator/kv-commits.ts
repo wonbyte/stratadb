@@ -41,11 +41,12 @@ import {
   type Result,
 } from "../core/errors";
 import type { KvRead, KvWrite } from "../kv/kv";
-import type { KvPartRef, KvPrepareOutcome } from "../kv/txn";
+import { splitBySlot, type KvPartRef, type KvPrepareOutcome } from "../kv/txn";
 import { errorFields, log, logRef } from "../core/log";
 import type { Migration } from "../core/migrations";
-import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "../core/retry";
+import { recoveryDueAt } from "../core/retry";
 import { callOwner } from "../cluster/router";
+import { slotOf } from "../slots/partition";
 import { validateId } from "../core/validation";
 
 /** The part of a transaction in one slot, as the Worker splits it. */
@@ -89,6 +90,98 @@ export interface KvTxnOutcome {
    * confirmed. Absent from older coordinators: none.
    */
   readonly incomplete?: Failure;
+}
+
+/** A commit one of the coordinator's engines makes as a client. */
+export interface CommitAsRequest {
+  readonly txnId: string;
+  readonly fingerprint: string;
+  readonly reads: readonly KvRead[];
+  readonly writes: readonly KvWrite[];
+  /** The client it is written as (attribution, its gate on the shards). */
+  readonly by: string;
+}
+
+/** What {@link commitAs} made: each written key's new version. */
+export interface CommittedAs {
+  /**
+   * Each written key's new version: its slot's commit sequence, a
+   * delete's too (as POST /transactions/commit answers it); null for a
+   * key whose part's record was gone (`incomplete`): decided, not
+   * confirmed.
+   */
+  readonly versions: Record<string, number | null>;
+  /** As {@link KvTxnOutcome.incomplete}: the commit is decided, not confirmed. */
+  readonly incomplete?: Failure;
+}
+
+/**
+ * A commit written as a client by one of the coordinator's engines (a
+ * change set's apply, a saga's key-value step): one slot's on its shard
+ * (`commitKeys`, the keys kept together across a move), several by this
+ * object's multi-slot engine (`runKv`). A refusal is thrown as a
+ * DomainError of its code.
+ * @throws DomainError the commit's refusal.
+ */
+export async function commitAs(
+  env: Cloudflare.Env,
+  runKv: (
+    request: KvTxnRequest,
+    requestId: string,
+  ) => Promise<Result<KvTxnOutcome>>,
+  commit: CommitAsRequest,
+  requestId: string,
+): Promise<CommittedAs> {
+  const keys = [
+    ...commit.writes.map((write) => write.key),
+    ...commit.reads.map((read) => read.key),
+  ];
+  const [first] = keys;
+  if (first === undefined || commit.writes.length === 0) {
+    throw new DomainError("invalid_request", "a commit writes nothing");
+  }
+  const versionsOf = (sequenceOf: (key: string) => number | null) =>
+    Object.fromEntries(
+      commit.writes.map((write) => [write.key, sequenceOf(write.key)]),
+    );
+  if (new Set(keys.map((key) => slotOf(key))).size === 1) {
+    const outcome = await callOwner(
+      env,
+      [first],
+      (shard) =>
+        shard.commitKeys(
+          {
+            reads: commit.reads,
+            writes: commit.writes,
+            idempotencyKey: commit.txnId,
+            fingerprint: commit.fingerprint,
+            by: commit.by,
+          },
+          requestId,
+        ),
+      { together: keys },
+    );
+    return { versions: versionsOf(() => outcome.snapshot) };
+  }
+  const result = await runKv(
+    {
+      txnId: commit.txnId,
+      fingerprint: commit.fingerprint,
+      parts: splitBySlot(commit.reads, commit.writes).map((part) => ({
+        ...part,
+        by: commit.by,
+      })),
+    },
+    requestId,
+  );
+  if (!result.ok) {
+    throw new DomainError(result.error.code, result.error.reason);
+  }
+  const { sequences, incomplete } = result.value;
+  return {
+    versions: versionsOf((key) => sequences[slotOf(key)] ?? null),
+    ...(incomplete === undefined ? {} : { incomplete }),
+  };
 }
 
 export type KvTxnState =
@@ -630,12 +723,12 @@ export class KvTxnEngine {
       this.setDue(
         txnId,
         row.attempt,
-        Date.now() +
-          backoffDelayMs(attempts, {
-            ...DEFAULT_RETRY_POLICY,
-            baseDelayMs: this.config.recoveryDelayMs,
-            maxDelayMs: this.config.maxRecoveryDelayMs,
-          }),
+        recoveryDueAt(
+          Date.now(),
+          attempts,
+          this.config.recoveryDelayMs,
+          this.config.maxRecoveryDelayMs,
+        ),
       );
     }
   }

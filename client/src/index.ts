@@ -999,6 +999,13 @@ export interface BranchWithDiff extends Branch {
 export interface BranchCreateOptions extends CallOptions {
   /** How long the branch lives, in seconds (60 to 604800; a day). */
   readonly ttlSeconds?: number;
+  /**
+   * Defaults to a fresh UUID per call, reused by this call's retries: the
+   * same key (for the same prefix and ttlSeconds) answers the branch it
+   * made; on another request, or once that branch is gone, it is refused
+   * (409 `idempotency_conflict`).
+   */
+  readonly idempotencyKey?: string;
 }
 
 /** Options of `branches.propose`. */
@@ -1525,7 +1532,12 @@ export class Strata {
   /**
    * Mints a short-lived token for a sub-agent, within this token's scope
    * and budget (fields left out are this token's). Needs a client whose
-   * policy allows delegation. The token is in the answer only.
+   * policy allows delegation. The token is in the answer only, so a mint
+   * is never retried: a retry would mint a second token (its secret is
+   * kept by no one, but it counts until it expires), and one whose answer
+   * was lost cannot be answered again. A failure with an unknown outcome
+   * is a `StrataError` with `outcomeUnknown`; list the tokens
+   * (`listTokens`) and revoke one not wanted.
    */
   async mintToken(
     request: {
@@ -1541,6 +1553,7 @@ export class Strata {
       path: "/tokens",
       feature: "tokens",
       json: request,
+      retries: 0,
       signal: options.signal,
     });
     return json<ChildToken & { readonly token: string }>(response);
@@ -2508,7 +2521,8 @@ export class BranchesApi {
 
   /**
    * Makes a branch of `prefix` (in the token's scope, with a whole
-   * {hash tag}).
+   * {hash tag}). Retried with one `Idempotency-Key`, so a retry answers
+   * the branch the first attempt made rather than making another.
    * @throws StrataError "branch_full" past 8 branches of this client on
    *   the prefix's shard.
    */
@@ -2521,6 +2535,9 @@ export class BranchesApi {
       method: "POST",
       path: "/branches",
       feature: "branches",
+      headers: {
+        "idempotency-key": options.idempotencyKey ?? crypto.randomUUID(),
+      },
       json:
         options.ttlSeconds === undefined
           ? { prefix }

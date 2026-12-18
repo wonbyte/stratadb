@@ -42,6 +42,7 @@ import {
   ERROR_CODES,
   type ErrorCode,
 } from "../../src/core/errors";
+import { slotOf } from "../../src/slots/partition";
 import { ERROR_GUIDANCE, toErrorResponse } from "../../src/worker/http";
 import { caller, type Fetch } from "../../scripts/agents-local.mjs";
 
@@ -1053,7 +1054,12 @@ const LIVE: readonly Scenario[] = [
     async play(c) {
       const agent = c.session();
       const a = c.tag("colo-a");
-      const b = c.tag("colo-b");
+      // Two tags of two slots: random ones share one about 1% of the time,
+      // and then nothing is refused.
+      let b = c.tag("colo-b");
+      while (slotOf(`${b}:y`) === slotOf(`${a}:x`)) {
+        b = c.tag("colo-b");
+      }
       let keys = [`${a}:x`, `${b}:y`];
       return play(
         agent,

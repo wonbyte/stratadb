@@ -63,19 +63,15 @@ import {
   type SagaCompensation,
   type SagaRead,
   type SagaReservation,
-  SAGA_STATES,
   SAGA_STATE_PATTERN,
+  SAGA_STATES,
   sagaStateOf,
   type SagaStepPlan,
   type SagaView,
   type SagaWrite,
   type TransferAction,
 } from "../coordinator/sagas";
-import {
-  MAX_TXN_READS,
-  MAX_TXN_WRITES,
-  validateClientIdempotencyKey,
-} from "../kv/kv";
+import { MAX_TXN_READS, MAX_TXN_WRITES } from "../kv/kv";
 import type { TransferRequest } from "../ledger/ledger";
 import {
   isObject,
@@ -105,18 +101,14 @@ import {
 } from "../worker/schemas";
 import {
   requireAccounts,
+  requiredIdempotencyKey,
   requireDirectWrites,
   requireKeys,
   requireLedger,
   requireTransferId,
-  storedIdempotencyKey,
 } from "../worker/scope";
 import { dryRunAnswer } from "./kv";
-import {
-  IDEMPOTENCY_KEY_HEADER,
-  REPLAYED_HEADER,
-  requireSystemToDebitSystem,
-} from "./ledger";
+import { REPLAYED_HEADER, requireSystemToDebitSystem } from "./ledger";
 import { parseWrite, valuesOf } from "./transactions";
 
 /** The largest saga body read, in bytes (every value of every step). */
@@ -130,8 +122,12 @@ function invalid(reason: string): DomainError {
   return new DomainError("invalid_request", reason);
 }
 
-/** Only these fields, or `invalid_request` naming where. */
-function onlyFields(
+/**
+ * A saga item's fields: only `allowed`, or `invalid_request` naming
+ * where; and never `branch` (a saga writes live keys only), refused with
+ * its own reason.
+ */
+function onlySagaFields(
   item: Record<string, unknown>,
   allowed: readonly string[],
   where: string,
@@ -156,7 +152,7 @@ function parseVersion(raw: unknown, limit: number): SagaRead["version"] {
     return raw;
   }
   if (isObject(raw)) {
-    onlyFields(raw, ["step"], "a version naming a step");
+    onlySagaFields(raw, ["step"], "a version naming a step");
     const step = raw["step"];
     if (
       typeof step === "number" &&
@@ -187,7 +183,7 @@ function parseKv(
   if (!isObject(raw)) {
     throw invalid("kv is an object with writes and reads");
   }
-  onlyFields(raw, ["writes", "reads"], "kv");
+  onlySagaFields(raw, ["writes", "reads"], "kv");
   const writes = raw["writes"];
   const reads = raw["reads"] ?? [];
   if (
@@ -206,7 +202,7 @@ function parseKv(
   }
   const parsed = writes.map((item) => {
     if (isObject(item)) {
-      onlyFields(item, ["key", "value", "ttl", "delete"], "a write");
+      onlySagaFields(item, ["key", "value", "ttl", "delete"], "a write");
     }
     return parseWrite(item, now);
   });
@@ -226,7 +222,7 @@ function parseKv(
     if (!isObject(item)) {
       throw invalid("every read is an object { key, version }");
     }
-    onlyFields(item, ["key", "version"], "a read");
+    onlySagaFields(item, ["key", "version"], "a read");
     const key = item["key"];
     if (typeof key !== "string") {
       throw invalid("every read needs a string key");
@@ -251,7 +247,7 @@ function parseTransfer(
   if (!isObject(raw)) {
     throw invalid("transfer is an object");
   }
-  onlyFields(
+  onlySagaFields(
     raw,
     ["transferId", "fromAccount", "toAccount", "amount"],
     "transfer",
@@ -278,7 +274,7 @@ function parseSaga(
   ctx: RequestContext,
   body: Record<string, unknown>,
 ): ParsedSaga {
-  onlyFields(body, ["steps", "ttlSeconds"], "a saga");
+  onlySagaFields(body, ["steps", "ttlSeconds"], "a saga");
   const { steps, ttlSeconds } = body;
   if (
     !Array.isArray(steps) ||
@@ -304,7 +300,7 @@ function parseSaga(
     if (!isObject(raw)) {
       throw invalid("every step is an object");
     }
-    onlyFields(raw, ["kv", "transfer", "compensation"], "a step");
+    onlySagaFields(raw, ["kv", "transfer", "compensation"], "a step");
     const compensation = raw["compensation"];
     if (compensation === "none" && index !== steps.length - 1) {
       throw invalid(
@@ -391,7 +387,7 @@ function parseCompensation(
       'a compensation is "restore", "none", { "kv": {...} } or { "transfer": {...} }',
     );
   }
-  onlyFields(raw, ["kv", "transfer"], "a compensation");
+  onlySagaFields(raw, ["kv", "transfer"], "a compensation");
   if ((raw["kv"] === undefined) === (raw["transfer"] === undefined)) {
     throw invalid("a compensation is either kv or transfer");
   }
@@ -455,38 +451,6 @@ function kvKeys(action: SagaAction): string[] {
         ...action.reads.map((read) => read.key),
       ]
     : [];
-}
-
-/**
- * The token's scope over everything the saga would do, as each step's
- * own route checks it, and the client's reserved prefixes.
- * @throws DomainError `forbidden`, `changeset_required`.
- */
-function requireSagaScope(
-  ctx: RequestContext,
-  steps: readonly SagaStepPlan[],
-): void {
-  const actions = actionsOf(steps);
-  requireKeys(ctx, actions.flatMap(kvKeys));
-  // A restore writes its step's keys again; an explicit compensation its
-  // own. No key under a prefix reserved for review is written either way.
-  requireDirectWrites(
-    ctx,
-    actions.flatMap((action) =>
-      action.kind === "kv" ? action.writes.map((write) => write.key) : [],
-    ),
-  );
-  const transfers = actions.flatMap((action) =>
-    action.kind === "transfer" ? [action.transfer] : [],
-  );
-  if (transfers.length > 0) {
-    requireLedger(ctx, "write");
-  }
-  for (const transfer of transfers) {
-    // Only the account debited must be the token's (routes/ledger.ts).
-    requireAccounts(ctx, [transfer.fromAccount]);
-    requireTransferId(ctx, transfer.transferId);
-  }
 }
 
 /**
@@ -614,17 +578,35 @@ const NOT_STARTED: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
 ]);
 
 async function postSaga(ctx: RequestContext): Promise<Response> {
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    throw invalid("the Idempotency-Key header is required");
-  }
-  validateClientIdempotencyKey(supplied);
-  const idempotencyKey = await storedIdempotencyKey(ctx, supplied);
+  const idempotencyKey = await requiredIdempotencyKey(ctx);
   const parsed = parseSaga(
     ctx,
     await readJsonObject(ctx.request, MAX_SAGA_BODY_BYTES),
   );
-  requireSagaScope(ctx, parsed.steps);
+  // The token's scope over everything the saga would do, as each step's
+  // own route checks it, and the client's reserved prefixes; here, where
+  // the rules see it before the coordinator is reached (I72).
+  const actions = actionsOf(parsed.steps);
+  requireKeys(ctx, actions.flatMap(kvKeys));
+  // A restore writes its step's keys again; an explicit compensation its
+  // own. No key under a prefix reserved for review is written either way.
+  requireDirectWrites(
+    ctx,
+    actions.flatMap((action) =>
+      action.kind === "kv" ? action.writes.map((write) => write.key) : [],
+    ),
+  );
+  const transfers = actions.flatMap((action) =>
+    action.kind === "transfer" ? [action.transfer] : [],
+  );
+  if (transfers.length > 0) {
+    requireLedger(ctx, "write");
+  }
+  for (const transfer of transfers) {
+    // Only the account debited must be the token's (routes/ledger.ts).
+    requireAccounts(ctx, [transfer.fromAccount]);
+    requireTransferId(ctx, transfer.transferId);
+  }
   requireTokenOutlivesSaga(ctx, parsed.ttlSeconds);
   const warnings = await requireSagaData(ctx, parsed);
   if (isDryRun(ctx.request)) {
@@ -658,7 +640,6 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
               ttlMs: parsed.ttlSeconds * MILLISECONDS_PER_SECOND,
               steps: parsed.steps,
               credential: {
-                kind: ctx.auth ?? "",
                 clientCreatedAt: client?.createdAt ?? null,
                 tokenId: ctx.delegation?.id ?? null,
                 grantId: ctx.grantId ?? null,
@@ -697,19 +678,28 @@ export function answerOf(saga: SagaView): Record<string, unknown> {
 }
 
 /**
- * The keys and debited accounts of a saga's steps must be the token's:
- * a minted token of the same client may have a narrower scope. A saga
- * with transfers shows their accounts and amounts, which takes ledger
- * read scope, as reading the ledger does.
+ * The keys and debited accounts of a saga's steps and of their
+ * compensations must be the token's: a minted token of the same client
+ * may have a narrower scope, and the view names every one of them. A
+ * saga with transfers (its own or compensating ones) shows their
+ * accounts and amounts, which takes ledger read scope, as reading the
+ * ledger does (I72).
+ * @throws DomainError `forbidden`.
  */
 function requireSagaView(ctx: RequestContext, saga: SagaView): void {
   requireKeys(
     ctx,
-    saga.steps.flatMap((step) => step.keys ?? []),
+    saga.steps.flatMap((step) => [
+      ...(step.keys ?? []),
+      ...(step.compensationKeys ?? []),
+    ]),
   );
-  const transfers = saga.steps.flatMap((step) =>
-    step.transfer === undefined ? [] : [step.transfer],
-  );
+  const transfers = saga.steps.flatMap((step) => [
+    ...(step.transfer === undefined ? [] : [step.transfer]),
+    ...(step.compensationTransfer === undefined
+      ? []
+      : [step.compensationTransfer]),
+  ]);
   if (transfers.length > 0) {
     requireLedger(ctx, "read");
   }
@@ -750,17 +740,20 @@ function inScope(ctx: RequestContext, saga: SagaView): boolean {
   }
 }
 
-/** The caller's own saga, or 404 (as one that does not exist). */
+/**
+ * The caller's own saga, within the token's scope; or 404, as one that
+ * does not exist, so that a narrower token learns nothing of a saga it
+ * may not see (not even that it exists), as another client does not.
+ */
 async function ownSaga(ctx: RequestContext, id: string): Promise<SagaView> {
   const saga = await withRetry(
     async (): Promise<SagaView | null> =>
-      // semguard: -scoped-data-routes -- the coordinator answers only the caller's own client's saga; its keys and accounts are checked against the token's scope below, before anything is answered
+      // semguard: -scoped-data-routes -- which keys and accounts to check are the saga's own, known only once it is read; the coordinator answers only the caller's own client's saga, and the token's scope is checked below, before anything is answered
       await coordinatorOfSaga(ctx.env, id).sagaStatus(id, ctx.client),
   );
-  if (saga === null) {
+  if (saga === null || !inScope(ctx, saga)) {
     throw new DomainError("not_found", "no such saga");
   }
-  requireSagaView(ctx, saga);
   return saga;
 }
 
@@ -778,7 +771,7 @@ async function listSagas(ctx: RequestContext): Promise<Response> {
   const state = sagaStateOf(raw);
   const sagas = await withRetry(
     async (): Promise<SagaView[]> =>
-      // semguard: -scoped-data-routes -- the coordinator answers only the caller's own client's sagas; each is kept only if the token's scope covers it
+      // semguard: -scoped-data-routes -- which keys and accounts to check are each saga's own, known only once read; the coordinator answers only the caller's own client's sagas, and each is kept only if the token's scope covers it (inScope)
       await sagaCoordinatorFor(ctx.env, ctx.client).listSagas(
         ctx.client,
         state,
@@ -800,7 +793,7 @@ async function cancelSaga(ctx: RequestContext, id: string): Promise<Response> {
   const outcome = unwrap(
     await withRetry(
       async (): Promise<Result<{ cancelled: boolean; saga: SagaView }>> =>
-        // semguard: -scoped-data-routes -- ownSaga above checked that the saga is the caller's client's and within the token's scope; the coordinator refuses another client's
+        // semguard: -scoped-data-routes -- ownSaga above checked that the saga is the caller's client's and within the token's scope (404 otherwise), and requireSagaCancel the compensations' write scope; the coordinator refuses another client's
         await coordinatorOfSaga(ctx.env, id).cancelSaga(
           id,
           ctx.client,

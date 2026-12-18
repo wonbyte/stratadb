@@ -19,10 +19,10 @@
 
 import { ownedBucket } from "../core/bucket-owner";
 import {
+  optionalIdempotencyKey,
   requireDirectWrites,
   requireKeys,
   requirePrefix,
-  storedIdempotencyKey,
 } from "../worker/scope";
 import {
   jsonMediaType,
@@ -47,11 +47,9 @@ import {
   type RequestContext,
 } from "../worker/http";
 import {
-  AUTO_KEY_PREFIX,
   MAX_CHANGES_LIMIT,
   MAX_SCAN_LIMIT,
   prefixSlot,
-  validateClientIdempotencyKey,
   type KvChange,
   type KvItem,
 } from "../kv/kv";
@@ -76,7 +74,7 @@ import {
 } from "../kv/read-cache";
 import { jurisdictionOf } from "../core/jurisdiction";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
-import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { REPLAYED_HEADER } from "./ledger";
 import { fenceOf } from "./leases";
 import type { Fence } from "../kv/leases";
 import { slotOf } from "../slots/partition";
@@ -378,24 +376,6 @@ export async function answerRead(
 }
 
 /**
- * Returns the idempotency key a single-key write is sent to the shard with.
- *
- * A client may supply one in `Idempotency-Key`; its own retries (after a
- * 503, say) are then safe for a day. Without one, the write gets a key that
- * is unique to this HTTP request. That protects the retries the Worker
- * itself makes after a transient failure, so that one HTTP request is never
- * applied twice.
- */
-async function writeIdempotencyKey(ctx: RequestContext): Promise<string> {
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
-  }
-  validateClientIdempotencyKey(supplied);
-  return storedIdempotencyKey(ctx, supplied);
-}
-
-/**
  * Answers 201 or 200 with the new version. A retried write (same
  * `Idempotency-Key`) answers 200 with `Idempotent-Replayed: true`. A
  * value that fails its prefix's candidate schema is written, and the
@@ -430,7 +410,7 @@ async function writeValue(
   const condition = writeConditionOf(ctx.request);
   const fence = fenceOf(ctx, slotOf(key));
   const routing = fencedRouting(key, fence);
-  const idempotencyKey = await writeIdempotencyKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
   const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
   // A value too large for a shard row goes to R2 first (large-values.ts),
@@ -810,7 +790,7 @@ async function deleteValue(
   const condition = writeConditionOf(ctx.request);
   const fence = fenceOf(ctx, slotOf(key));
   const routing = fencedRouting(key, fence);
-  const idempotencyKey = await writeIdempotencyKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const extras = { by: ctx.client, ...(fence === null ? {} : { fence }) };
   if (isDryRun(ctx.request)) {
     const rehearsed = await callOwner(

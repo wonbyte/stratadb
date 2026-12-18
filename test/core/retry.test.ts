@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  recoveryDueAt,
   backoffDelayMs,
   OverloadedError,
   RetriesExhaustedError,
@@ -128,5 +129,19 @@ describe("backoffDelayMs", () => {
   it("can be zero (full jitter)", () => {
     const { policy } = recordingPolicy(0);
     expect(backoffDelayMs(3, policy)).toBe(0);
+  });
+});
+
+describe("recoveryDueAt", () => {
+  it("waits the base at least, even when the jitter draws zero", () => {
+    expect(recoveryDueAt(1_000, 1, 5_000, 60_000, () => 0)).toBe(6_000);
+    expect(recoveryDueAt(1_000, 9, 5_000, 60_000, () => 0)).toBe(6_000);
+  });
+
+  it("adds full jitter over the exponential window, up to its cap", () => {
+    const top = () => 0.999_999;
+    expect(recoveryDueAt(0, 1, 5_000, 60_000, top)).toBe(5_000 + 4_999);
+    expect(recoveryDueAt(0, 3, 5_000, 60_000, top)).toBe(5_000 + 19_999);
+    expect(recoveryDueAt(0, 20, 5_000, 60_000, top)).toBe(5_000 + 59_999);
   });
 });

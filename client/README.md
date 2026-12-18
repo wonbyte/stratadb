@@ -13,6 +13,8 @@ the ledger, with retries that never apply a write twice.
   answer's body) or an attempt that took too long, the client waits (full-jitter backoff, at least the server's
   `Retry-After`) and sends the same request again with the same key, so
   the write is applied at most once and the retry reports what happened.
+  Making a branch carries one too; minting a token is never retried (a
+  second attempt would mint a second token).
 - **Typed errors.** Anything else throws a `StrataError` carrying the
   status, the machine-readable `code`, the `reason` and the `requestId`,
   including a request that got no answer (status 0, code `network` or
