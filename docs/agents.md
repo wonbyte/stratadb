@@ -63,7 +63,8 @@ whose token you typed, or revoke the grant
 (`DELETE /admin/oauth/grants/<client>`).
 
 Besides tools, the MCP server offers resources (`stratadb://kv/{key}`,
-`stratadb://ledger/accounts/{account_id}`, `stratadb://whoami`, ...) and
+`stratadb://ledger/accounts/{account_id}`, `stratadb://whoami`,
+`stratadb://me/activity`, ...) and
 three prompts (`safe_write`, `reconcile_ledger`, `work_queue`):
 [MCP resources and prompts](api.md#mcp-resources-and-prompts). There are
 no resource subscriptions; follow changes with `kv_changes`.
@@ -145,6 +146,18 @@ agents](api.md#guard-rails-for-agents)):
   (an hour by default, a day at most), and revoke it when the sub-agent
   is done (`DELETE /tokens/<id>`, MCP `token_revoke`). A minted token
   cannot mint.
+- **Suspension.** An operator can stop a client without deleting it
+  (instantly for a client with a write budget or `exactSuspension`,
+  within about 10 seconds otherwise). Its requests then answer 403
+  `client_suspended` (not retryable): this request did nothing (for a
+  write with an `Idempotency-Key`, an earlier attempt with the same key
+  may already have landed). Stop, do not retry, and tell the user. You
+  may still let go of what you hold: release a lease, ack or release a
+  queue item you claimed, revoke a token you minted; `GET /whoami`
+  (which still works) shows `suspended: { since, until, scope }`. With
+  `scope: "writes"` reads still work, so you can report what you did;
+  with an `until`, it lifts by itself then
+  ([Suspending a client](api.md#suspending-a-client)).
 - **Change sets.** Under a prefix in `requireChangesets`, a direct write
   answers 403 `changeset_required`. See below.
 
@@ -203,9 +216,42 @@ must be JSON that matches it, or the write answers 422
 
 `GET /whoami` (MCP tool `whoami`) answers what the token may do: its
 client name, its scope with every field filled in, the request limits
-(key and value sizes, batch and page sizes, the largest transfer) and
-whether the deployment is read-only ([Who am I](api.md#who-am-i)). Plan
-from it instead of learning from 403s.
+(key and value sizes, batch and page sizes, the largest transfer),
+whether the deployment is read-only, and whether an operator suspended
+the client ([Who am I](api.md#who-am-i)). Plan from it instead of
+learning from 403s.
+
+## After a restart: what did I do?
+
+An agent that lost its context (a crash, a new session, a handoff to
+another agent) can ask what it already did instead of guessing:
+`GET /me/activity` (MCP tool `my_activity`, resource
+`stratadb://me/activity`, the client's `activity()`) lists its own
+recent writes, newest first ([Activity log](api.md#activity-log)). Each
+entry has the route's name, the method, the status or error code, the
+time, the `x-request-id` you sent and the first 16 hex digits of the
+SHA-256 of its `Idempotency-Key`, never keys or values; a minted token
+sees only its own entries, an OAuth connection only its own grant's.
+
+- **Match your steps.** Send `x-request-id: <your step id>` with each
+  write, and look for it in `clientRequestId`; or compare the
+  `idempotencyKeyRef` with the SHA-256 of the key you meant to use.
+- **`outcome: "unknown"`** means the write was admitted but its answer
+  was never recorded: it may or may not have been applied. Send it again
+  with the **same** `Idempotency-Key`, as for any unknown outcome.
+- **Not there** usually means it was never let through (no entry is made
+  up): send it, with its key, which is safe either way. An entry can be
+  lost when the client's object was unreachable just then (for a client
+  without a write budget or `exactSuspension`), so the same key is what
+  makes sending it again safe, not the log.
+- **Repeats fold.** Requests without an `Idempotency-Key` that repeat the
+  newest entry (same route, method, outcome and credential) are counted
+  in it (`count`, `lastAt`) instead of each getting an entry; their own
+  `x-request-id` is then not kept. Send an `Idempotency-Key` with each
+  write you need to find again.
+- Entries appear just after the response, so wait a moment before
+  concluding the newest is missing. The log keeps 10,000 entries and 30
+  days.
 
 ## Write safely
 
@@ -351,7 +397,20 @@ and accounts its scope names, and a read-only agent changes nothing.
 
 ## For operators
 
-- **Cut an agent off** by deleting its client
+- **Stop an agent** with `POST /admin/clients/<name>/suspend`
+  (optionally `{ "reason", "scope": "writes", "forSeconds" }`): its
+  requests are refused wherever they come from (its token, tokens it
+  minted, OAuth connectors, MCP). For a client with `writesPerHour` or
+  `exactSuspension: true` in its policy that is instant, and the call
+  waits for its writes in flight (`drained`); for any other it takes
+  hold within about 10 seconds, and `effectiveBy` says when the last
+  write let through has surely ended. Give an agent that must stop at
+  once `exactSuspension: true` when you create it. See what it did with
+  `GET /admin/clients/<name>/activity` (filter with `route`, `outcome`,
+  `since`), undo with `POST /kv-undo`, then
+  `POST /admin/clients/<name>/resume`: the
+  [runbook](runbook.md#an-agent-misbehaves) walks through it.
+- **Cut an agent off** for good by deleting its client
   (`DELETE /admin/clients/<name>`): its token stops working within about
   two minutes. That also revokes every OAuth grant made with its
   token; `GET /admin/oauth/grants` lists them. To rotate, create a second client, move the agent to it,

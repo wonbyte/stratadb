@@ -29,8 +29,10 @@
 % /oauth/authorize, /oauth/token and /oauth/revoke. And
 % src/routes/oauth.ts reaches no other route module and no module that
 % reaches a Durable Object, R2 or the data (cluster, coordinator, shard,
-% directory, slots, backup, operator, kv, ledger), so the exception opens
-% no data. CONTRIBUTING.md, "Security rules".
+% directory, slots, backup, operator, kv, ledger, budget), so the
+% exception opens no data: its one Durable Object, the authorizing
+% client's Budget object for its OAuth records, it reaches only through
+% src/worker/oauth.ts (THREAT-MODEL.md, I40, I47). CONTRIBUTING.md, "Security rules".
 
 routing_call(E, W, File, Line) :-
   ts:expr(E, W, call, Callee, File, Line),
@@ -152,7 +154,7 @@ found(File, Line, Target) :-
   ref(_, Target, Kind, File, Line),
   File = "src/routes/oauth.ts",
   matchesRegex(Kind, "^(call|value|use)$"),
-  matchesRegex(Target, "^src/((cluster|coordinator|shard|directory|slots|backup|operator|kv|ledger)/|routes/[a-z-]+\.ts#)"),
+  matchesRegex(Target, "^src/((cluster|coordinator|shard|directory|slots|backup|operator|kv|ledger|budget)/|routes/[a-z-]+\.ts#)"),
   !startsWith(Target, "src/routes/oauth.ts#").
 
 found(File, Line, Problem)

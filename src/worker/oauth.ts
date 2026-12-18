@@ -11,8 +11,9 @@
  * authorized it, and it never opens a data route or /admin
  * (THREAT-MODEL.md, S12).
  *
- * Everything is kept in the CONFIG namespace under `oauth:`, every secret
- * only as its SHA-256 (I41):
+ * Where it is kept, every secret only as its SHA-256 (I41). In the
+ * CONFIG namespace, under `oauth:`, what is neither single-use nor tied to
+ * a stratadb client yet:
  *
  *   oauth:client:<client_id>             a registered client (RFC 7591):
  *                                        its name and redirect URIs; kept a
@@ -21,36 +22,42 @@
  *   oauth:pending:<sha256 of nonce>      a consent form shown, bound to
  *                                        its authorization request and to
  *                                        the browser's cookie (10 minutes)
- *   oauth:code:<sha256 of code>          an authorization code (60 s), or,
- *                                        once redeemed, a marker that it
- *                                        was, naming the grant it made
- *   oauth:grant:<client>:<grant id>      a grant: the stratadb client, its
- *                                        creation time, the narrowed scope
- *                                        and the resource (30 days from its
- *                                        latest refresh)
- *   oauth:access:<sha256 of token>       an access token (1 hour): its grant
- *   oauth:refresh:<sha256 of token>      a refresh token (30 days): its
- *                                        grant, and whether it was used
  *
- * A token is looked up by its digest, the KV key: timing can at most tell
- * which digests exist, which says nothing about any token (a 256-bit
- * random value), so there is no secret to compare in constant time; PKCE
- * verifiers are compared as digests in constant time.
+ * In the authorizing stratadb client's Budget object
+ * (src/budget/oauth-records.ts), whose name every code and token carries
+ * (`sdbc_<client>_...`, `sdbo_<client>_...`, `sdbr_<client>_...`): its
+ * authorization codes (60 s, then 10 minutes as a marker of their use),
+ * its grants (30 days from their latest refresh) and their access (1
+ * hour) and refresh tokens (30 days). Each step there is one synchronous
+ * transaction: a code is redeemed exactly once, a refresh token rotates
+ * exactly once, a reuse of either revokes the grant and all its tokens in
+ * the same step (I47), and an access token is checked against its grant
+ * on every use, so revoking a grant (or deleting the client, which
+ * revokes its grants) is seen by the next request (I48).
  *
- * Revocation: deleting a grant revokes every token it issued (access
- * tokens check their grant on every use); deleting a client revokes all
- * its grants (each checks that the client still exists with the creation
- * time it was granted under, so a client created again under the name
- * is not covered). Workers KV is eventually consistent and caches reads
- * for up to a minute, so, as for client tokens (N4), a revocation takes
- * up to about two minutes to be seen everywhere; and KV has no conditional
- * write, so a code or a refresh token redeemed twice at once in two
- * locations can be honoured twice (N12): only by someone who holds it and,
- * for a code, the PKCE verifier.
+ * Legacy records: codes, grants and tokens issued before the records
+ * moved (`oauth:code:`, `oauth:grant:`, `oauth:access:`, `oauth:refresh:`
+ * in KV, codes and tokens without a client name) are honoured until they
+ * expire (an hour for access tokens); a legacy refresh token's next use
+ * moves its grant into the object. Until then they keep KV's weaknesses
+ * (N12). The legacy paths go in a later release.
+ *
+ * A token is looked up by its digest: timing can at most tell which
+ * digests exist, which says nothing about any token (a 256-bit random
+ * value), so there is no secret to compare in constant time; PKCE
+ * challenges are compared as digests in constant time. A code or token
+ * naming a client that does not exist reaches no object.
+ *
+ * Revocation also follows the client: each grant checks that the client
+ * still exists with the creation time it was granted under, so a client
+ * created again under the name is not covered.
  */
 
+import { budgetFor, budgetName, type Budget } from "../budget/budget";
+import type { OAuthRefusal, TokensToIssue } from "../budget/oauth-records";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
+import { withRetry } from "../core/retry";
 import { validatePrefix } from "../core/validation";
 import {
   clientByName,
@@ -90,10 +97,6 @@ const PREFIX = "oauth:";
 
 /** 32 random bytes, base64url: 43 characters. */
 const SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
-/** An access token: `sdbo_` and a secret. No client token looks like it. */
-const ACCESS_TOKEN_PATTERN = /^sdbo_[A-Za-z0-9_-]{43}$/;
-/** A refresh token: `sdbr_` and a secret. */
-const REFRESH_TOKEN_PATTERN = /^sdbr_[A-Za-z0-9_-]{43}$/;
 /** A registered client's id: `mcp_` and 16 random bytes. */
 export const CLIENT_ID_PATTERN = /^mcp_[A-Za-z0-9_-]{22}$/;
 /** A grant's id: 16 random bytes. */
@@ -113,11 +116,6 @@ function base64url(bytes: Uint8Array): string {
 /** `bytes` random bytes, base64url. */
 export function randomSecret(bytes = 32): string {
   return base64url(crypto.getRandomValues(new Uint8Array(bytes)));
-}
-
-/** Whether a bearer token has an access token's shape (no lookup). */
-export function looksLikeOAuthToken(presented: string): boolean {
-  return ACCESS_TOKEN_PATTERN.test(presented);
 }
 
 /** The PKCE S256 challenge of a verifier: base64url(SHA-256(verifier)). */
@@ -353,18 +351,58 @@ export interface Grant {
   readonly createdAt: number;
 }
 
-/** The authorization a code stands for, until it is redeemed. */
+/** A grant as a code carries it, before it is redeemed. */
+type GrantDraft = Omit<Grant, "id" | "createdAt">;
+
+/**
+ * A code, an access token and a refresh token name the stratadb client
+ * whose object holds them: `sdbc_` / `sdbo_` / `sdbr_`, the client's
+ * name, `_`, and 32 random bytes. The name is not a secret (it is the
+ * client's, which whoami shows); the random part is. A legacy one (from
+ * before the records moved to the object: a bare secret, `sdbo_` or
+ * `sdbr_` and a secret) is checked against KV until it expires.
+ */
+const CODE_PATTERN = /^sdbc_([a-z0-9][a-z0-9-]{0,31})_[A-Za-z0-9_-]{43}$/;
+const ACCESS_TOKEN_PATTERN =
+  /^sdbo_([a-z0-9][a-z0-9-]{0,31})_[A-Za-z0-9_-]{43}$/;
+const REFRESH_TOKEN_PATTERN =
+  /^sdbr_([a-z0-9][a-z0-9-]{0,31})_[A-Za-z0-9_-]{43}$/;
+const LEGACY_ACCESS_TOKEN_PATTERN = /^sdbo_[A-Za-z0-9_-]{43}$/;
+const LEGACY_REFRESH_TOKEN_PATTERN = /^sdbr_[A-Za-z0-9_-]{43}$/;
+
+/** Whether a bearer token has an access token's shape (no lookup). */
+export function looksLikeOAuthToken(presented: string): boolean {
+  return (
+    ACCESS_TOKEN_PATTERN.test(presented) ||
+    LEGACY_ACCESS_TOKEN_PATTERN.test(presented)
+  );
+}
+
+/** The client a code or token names, or null when it is not one. */
+function clientNamed(pattern: RegExp, presented: string): string | null {
+  return presented.match(pattern)?.[1] ?? null;
+}
+
+/** The object holding a client's OAuth records. */
+function recordsOf(
+  env: Cloudflare.Env,
+  client: string,
+): DurableObjectStub<Budget> {
+  return budgetFor(env, budgetName(client));
+}
+
+/** The authorization a code stands for, until it is redeemed (legacy, KV). */
 interface CodeRecord {
   readonly clientId: string;
   readonly redirectUri: string;
   readonly codeChallenge: string;
-  readonly grant: Omit<Grant, "id" | "createdAt"> | null;
+  readonly grant: GrantDraft | null;
   readonly expiresAt: number;
   /** Once redeemed: the grant it made, revoked if it is presented again. */
   readonly redeemed?: { readonly client: string; readonly grantId: string };
 }
 
-/** An access token's record. */
+/** An access token's record (legacy, KV). */
 interface AccessRecord {
   readonly client: string;
   readonly grantId: string;
@@ -372,7 +410,7 @@ interface AccessRecord {
   readonly expiresAt: number;
 }
 
-/** A refresh token's record. */
+/** A refresh token's record (legacy, KV). */
 interface RefreshRecord {
   readonly client: string;
   readonly grantId: string;
@@ -386,7 +424,7 @@ function grantKey(client: string, grantId: string): string {
   return `${PREFIX}grant:${client}:${grantId}`;
 }
 
-/** What a grant's key carries, so a listing needs no reads. */
+/** What an operator's listing shows of a grant: never a token. */
 export interface GrantSummary {
   readonly client: string;
   readonly grantId: string;
@@ -395,25 +433,51 @@ export interface GrantSummary {
   readonly createdAt: number;
   readonly readOnly: boolean;
   readonly ledger: LedgerAccess;
+  /**
+   * When one of its access tokens was last used, to the minute; null when
+   * none has been, or for a grant from before the records moved.
+   */
+  readonly lastUsedAt: number | null;
 }
 
-/** Stores an authorization code for a grant; returns the code. */
-export async function saveCode(
-  kv: KVNamespace,
-  record: Omit<CodeRecord, "expiresAt" | "redeemed">,
-): Promise<string> {
-  const code = randomSecret();
-  const stored: CodeRecord = {
-    ...record,
-    expiresAt: Date.now() + CODE_TTL_SECONDS * 1_000,
+function summaryOf(grant: Grant, lastUsedAt: number | null): GrantSummary {
+  return {
+    lastUsedAt,
+    client: grant.client,
+    grantId: grant.id,
+    clientId: grant.oauthClientId,
+    clientName: grant.oauthClientName,
+    createdAt: grant.createdAt,
+    readOnly: grant.scope.readOnly,
+    ledger: grant.scope.ledger,
   };
-  await kv.put(
-    `${PREFIX}code:${await sha256Hex(code)}`,
-    JSON.stringify(stored),
-    {
-      expirationTtl: CODE_TTL_SECONDS,
-    },
-  );
+}
+
+/**
+ * Stores an authorization code in the authorizing client's object;
+ * returns the code. Sent once: a code is new each time.
+ */
+export async function saveCode(
+  env: Cloudflare.Env,
+  record: {
+    readonly clientId: string;
+    readonly redirectUri: string;
+    readonly codeChallenge: string;
+    readonly grant: GrantDraft;
+  },
+): Promise<string> {
+  const code = `sdbc_${record.grant.client}_${randomSecret()}`;
+  // The operator's listing of every grant asks only the objects marked
+  // here, so it reaches no client that never had OAuth.
+  await markHolder(env.CONFIG, record.grant.client);
+  await recordsOf(env, record.grant.client).oauthSaveCode({
+    hash: await sha256Hex(code),
+    oauthClientId: record.clientId,
+    redirectUri: record.redirectUri,
+    challenge: record.codeChallenge,
+    grant: JSON.stringify(record.grant),
+    expiresAt: Date.now() + CODE_TTL_SECONDS * 1_000,
+  });
   return code;
 }
 
@@ -467,55 +531,62 @@ async function standingPolicy(
     : null;
 }
 
-async function issueTokens(kv: KVNamespace, grant: Grant): Promise<TokenSet> {
-  const access = `sdbo_${randomSecret()}`;
-  const refresh = `sdbr_${randomSecret()}`;
+/**
+ * Whether a client of that name exists now ("default" always does), so
+ * that a code or token naming a made-up client reaches no object (none is
+ * made for it).
+ */
+async function clientExists(
+  env: Cloudflare.Env,
+  client: string,
+): Promise<boolean> {
+  return (
+    client === DEFAULT_CLIENT || (await clientByName(env, client)) !== null
+  );
+}
+
+/** New tokens for a client, and what its object stores of them. */
+async function newTokens(client: string): Promise<{
+  readonly set: TokenSet;
+  readonly issue: TokensToIssue;
+}> {
+  const access = `sdbo_${client}_${randomSecret()}`;
+  const refresh = `sdbr_${client}_${randomSecret()}`;
   const now = Date.now();
-  const accessRecord: AccessRecord = {
-    client: grant.client,
-    grantId: grant.id,
-    oauthClientId: grant.oauthClientId,
-    expiresAt: now + ACCESS_TOKEN_TTL_SECONDS * 1_000,
-  };
-  const refreshRecord: RefreshRecord = {
-    client: grant.client,
-    grantId: grant.id,
-    oauthClientId: grant.oauthClientId,
-    expiresAt: now + REFRESH_TOKEN_TTL_SECONDS * 1_000,
-    used: false,
-  };
-  const summary: GrantSummary = {
-    client: grant.client,
-    grantId: grant.id,
-    clientId: grant.oauthClientId,
-    clientName: grant.oauthClientName,
-    createdAt: grant.createdAt,
-    readOnly: grant.scope.readOnly,
-    ledger: grant.scope.ledger,
-  };
   const [accessHash, refreshHash] = await Promise.all([
     sha256Hex(access),
     sha256Hex(refresh),
   ]);
-  // The grant first: a token whose grant is missing is refused.
-  await kv.put(grantKey(grant.client, grant.id), JSON.stringify(grant), {
-    expirationTtl: REFRESH_TOKEN_TTL_SECONDS,
-    metadata: summary,
-  });
-  await Promise.all([
-    kv.put(`${PREFIX}access:${accessHash}`, JSON.stringify(accessRecord), {
-      expirationTtl: ACCESS_TOKEN_TTL_SECONDS,
-    }),
-    kv.put(`${PREFIX}refresh:${refreshHash}`, JSON.stringify(refreshRecord), {
-      expirationTtl: REFRESH_TOKEN_TTL_SECONDS,
-    }),
-  ]);
   return {
-    access_token: access,
-    token_type: "Bearer",
-    expires_in: ACCESS_TOKEN_TTL_SECONDS,
-    refresh_token: refresh,
+    set: {
+      access_token: access,
+      token_type: "Bearer",
+      expires_in: ACCESS_TOKEN_TTL_SECONDS,
+      refresh_token: refresh,
+    },
+    issue: {
+      accessHash,
+      refreshHash,
+      accessExpiresAt: now + ACCESS_TOKEN_TTL_SECONDS * 1_000,
+      refreshExpiresAt: now + REFRESH_TOKEN_TTL_SECONDS * 1_000,
+    },
   };
+}
+
+/** Stores a grant made from a legacy record in its client's object. */
+async function issueTokens(
+  env: Cloudflare.Env,
+  grant: Grant,
+): Promise<TokenSet> {
+  const tokens = await newTokens(grant.client);
+  await markHolder(env.CONFIG, grant.client);
+  await recordsOf(env, grant.client).oauthImportGrant({
+    grantId: grant.id,
+    oauthClientId: grant.oauthClientId,
+    record: JSON.stringify(grant),
+    tokens: tokens.issue,
+  });
+  return tokens.set;
 }
 
 /** Keeps a registration a grant uses for 90 days from now. */
@@ -530,12 +601,69 @@ async function keepRegistration(
   );
 }
 
+function refusedGrant(why: string): OAuthError {
+  return new OAuthError("invalid_grant", why);
+}
+
+function wrongResource(): OAuthError {
+  return new OAuthError(
+    "invalid_target",
+    "resource must be this server's /mcp URL",
+  );
+}
+
+const CODE_REFUSALS: Readonly<Record<OAuthRefusal, string>> = {
+  invalid: "the code is not valid, or has expired",
+  expired: "the code has expired",
+  client: "the code was issued to another client",
+  redirect: "redirect_uri must be the one the code was requested with",
+  verifier: "code_verifier does not match the code_challenge",
+  reused: "the code was already used; its tokens are revoked",
+  revoked: "the token that authorized this was revoked",
+};
+
+const REFRESH_REFUSALS: Readonly<Record<OAuthRefusal, string>> = {
+  invalid: "the refresh token is not valid, or has expired",
+  expired: "the refresh token is not valid, or has expired",
+  client: "the refresh token was issued to another client",
+  redirect: "the refresh token is not valid",
+  verifier: "the refresh token is not valid",
+  reused: "the refresh token was already used; its grant is revoked",
+  revoked: "the grant was revoked",
+};
+
 /**
- * The `authorization_code` grant: checks the code (once), the client, the
+ * After a step made or rotated a grant: refuses it, revoking it, unless
+ * the authorizing client still stands as it was and the OAuth client is
+ * still registered; then keeps the registration.
+ */
+async function checkIssued(
+  env: Cloudflare.Env,
+  kv: KVNamespace,
+  grant: Grant,
+  clientId: string,
+): Promise<void> {
+  if (
+    (await standingPolicy(env, grant.client, grant.clientCreatedAt)) === null
+  ) {
+    await revokeGrants(env, grant.client, grant.id);
+    throw refusedGrant("the token that authorized this was revoked");
+  }
+  const registration = await registrationOf(kv, clientId);
+  if (registration === null) {
+    await revokeGrants(env, grant.client, grant.id);
+    throw new OAuthError("invalid_client", "the client is not registered");
+  }
+  await keepRegistration(kv, registration);
+}
+
+/**
+ * The `authorization_code` grant: checks the code, the client, the
  * redirect URI, the resource and the PKCE verifier, and that the
  * authorizing stratadb client still stands; then makes the grant and its
- * first tokens. A code presented again revokes the grant it made (RFC
- * 6749 section 4.1.2, OAuth 2.1 section 4.1.3).
+ * first tokens. In the client's object, in one step: a code is redeemed
+ * exactly once, and one presented again revokes the grant it made (RFC
+ * 6749 section 4.1.2, OAuth 2.1 section 4.1.3; THREAT-MODEL.md, I47).
  * @throws OAuthError
  */
 export async function redeemCode(
@@ -550,48 +678,88 @@ export async function redeemCode(
     readonly expectedResource: string;
   },
 ): Promise<TokenSet> {
-  const refused = (why: string) => new OAuthError("invalid_grant", why);
-  if (!SECRET_PATTERN.test(request.code)) {
-    throw refused("the code is not valid");
+  if (SECRET_PATTERN.test(request.code)) {
+    return legacyRedeemCode(env, kv, request);
   }
-  const key = `${PREFIX}code:${await sha256Hex(request.code)}`;
-  const record = await kv.get<CodeRecord>(key, { type: "json" });
-  if (record === null) {
-    throw refused("the code is not valid, or has expired");
-  }
-  if (record.redeemed !== undefined || record.grant === null) {
-    // A second use: whoever has the code may have tokens too.
-    if (record.redeemed !== undefined) {
-      await kv.delete(
-        grantKey(record.redeemed.client, record.redeemed.grantId),
-      );
-    }
-    throw refused("the code was already used; its tokens are revoked");
-  }
-  if (record.expiresAt <= Date.now()) {
-    throw refused("the code has expired");
-  }
-  if (record.clientId !== request.clientId) {
-    throw refused("the code was issued to another client");
-  }
-  if (request.redirectUri !== record.redirectUri) {
-    throw refused("redirect_uri must be the one the code was requested with");
+  const client = clientNamed(CODE_PATTERN, request.code);
+  if (client === null) {
+    throw refusedGrant("the code is not valid");
   }
   if (
     request.resource !== null &&
     request.resource !== request.expectedResource
   ) {
-    throw new OAuthError(
-      "invalid_target",
-      "resource must be this server's /mcp URL",
+    throw wrongResource();
+  }
+  if (!(await clientExists(env, client))) {
+    throw refusedGrant("the token that authorized this was revoked");
+  }
+  const challenge = VERIFIER_PATTERN.test(request.verifier)
+    ? await pkceChallenge(request.verifier)
+    : null;
+  const tokens = await newTokens(client);
+  const step = await recordsOf(env, client).oauthRedeemCode({
+    hash: await sha256Hex(request.code),
+    oauthClientId: request.clientId,
+    redirectUri: request.redirectUri,
+    challenge,
+    grantId: randomSecret(16),
+    tokens: tokens.issue,
+  });
+  if (!step.ok) {
+    // A reuse revoked the grant: this isolate forgets it at once.
+    clearGrantCache();
+    throw refusedGrant(CODE_REFUSALS[step.refusal]);
+  }
+  await checkIssued(env, kv, JSON.parse(step.grant) as Grant, request.clientId);
+  return tokens.set;
+}
+
+/** `redeemCode` of a code from before the records moved (KV, N12). */
+async function legacyRedeemCode(
+  env: Cloudflare.Env,
+  kv: KVNamespace,
+  request: {
+    readonly code: string;
+    readonly clientId: string;
+    readonly redirectUri: string | null;
+    readonly verifier: string;
+    readonly resource: string | null;
+    readonly expectedResource: string;
+  },
+): Promise<TokenSet> {
+  const key = `${PREFIX}code:${await sha256Hex(request.code)}`;
+  const record = await kv.get<CodeRecord>(key, { type: "json" });
+  if (record === null) {
+    throw refusedGrant("the code is not valid, or has expired");
+  }
+  if (record.redeemed !== undefined || record.grant === null) {
+    if (record.redeemed !== undefined) {
+      await revokeGrants(env, record.redeemed.client, record.redeemed.grantId);
+    }
+    throw refusedGrant("the code was already used; its tokens are revoked");
+  }
+  if (record.expiresAt <= Date.now()) {
+    throw refusedGrant("the code has expired");
+  }
+  if (record.clientId !== request.clientId) {
+    throw refusedGrant("the code was issued to another client");
+  }
+  if (request.redirectUri !== record.redirectUri) {
+    throw refusedGrant(
+      "redirect_uri must be the one the code was requested with",
     );
   }
+  if (
+    request.resource !== null &&
+    request.resource !== request.expectedResource
+  ) {
+    throw wrongResource();
+  }
   if (!(await verifierMatches(request.verifier, record.codeChallenge))) {
-    throw refused("code_verifier does not match the code_challenge");
+    throw refusedGrant("code_verifier does not match the code_challenge");
   }
   const grantId = randomSecret(16);
-  // Used up before anything is issued: kept a minute as a marker, so that
-  // presenting it again revokes the grant.
   const redeemed: CodeRecord = {
     ...record,
     grant: null,
@@ -600,29 +768,20 @@ export async function redeemCode(
   await kv.put(key, JSON.stringify(redeemed), {
     expirationTtl: CODE_TTL_SECONDS,
   });
-  const registration = await registrationOf(kv, request.clientId);
-  if (registration === null) {
-    throw new OAuthError("invalid_client", "the client is not registered");
-  }
-  if (
-    (await standingPolicy(
-      env,
-      record.grant.client,
-      record.grant.clientCreatedAt,
-    )) === null
-  ) {
-    throw refused("the token that authorized this was revoked");
+  if (!(await clientExists(env, record.grant.client))) {
+    throw refusedGrant("the token that authorized this was revoked");
   }
   const grant: Grant = { ...record.grant, id: grantId, createdAt: Date.now() };
-  const tokens = await issueTokens(kv, grant);
-  await keepRegistration(kv, registration);
+  const tokens = await issueTokens(env, grant);
+  await checkIssued(env, kv, grant, request.clientId);
   return tokens;
 }
 
 /**
- * The `refresh_token` grant: rotates the refresh token. One presented
- * again after it was exchanged revokes its whole grant (OAuth 2.1 section
- * 4.3.1): one of its holders is not the client.
+ * The `refresh_token` grant: rotates the refresh token, exactly once, in
+ * the client's object. One presented again after it was exchanged revokes
+ * its whole grant, in the same step (OAuth 2.1 section 4.3.1; I47): one of
+ * its holders is not the client.
  * @throws OAuthError
  */
 export async function refreshTokens(
@@ -635,42 +794,77 @@ export async function refreshTokens(
     readonly expectedResource: string;
   },
 ): Promise<TokenSet> {
-  const refused = (why: string) => new OAuthError("invalid_grant", why);
-  if (!REFRESH_TOKEN_PATTERN.test(request.refreshToken)) {
-    throw refused("the refresh token is not valid");
+  if (LEGACY_REFRESH_TOKEN_PATTERN.test(request.refreshToken)) {
+    return legacyRefreshTokens(env, kv, request);
   }
-  const key = `${PREFIX}refresh:${await sha256Hex(request.refreshToken)}`;
-  const record = await kv.get<RefreshRecord>(key, { type: "json" });
-  if (record === null || record.expiresAt <= Date.now()) {
-    throw refused("the refresh token is not valid, or has expired");
-  }
-  if (record.oauthClientId !== request.clientId) {
-    throw refused("the refresh token was issued to another client");
-  }
-  if (record.used) {
-    await kv.delete(grantKey(record.client, record.grantId));
-    throw refused("the refresh token was already used; its grant is revoked");
+  const client = clientNamed(REFRESH_TOKEN_PATTERN, request.refreshToken);
+  if (client === null) {
+    throw refusedGrant("the refresh token is not valid");
   }
   if (
     request.resource !== null &&
     request.resource !== request.expectedResource
   ) {
-    throw new OAuthError(
-      "invalid_target",
-      "resource must be this server's /mcp URL",
+    throw wrongResource();
+  }
+  if (!(await clientExists(env, client))) {
+    throw refusedGrant("the token that authorized this was revoked");
+  }
+  const tokens = await newTokens(client);
+  const step = await recordsOf(env, client).oauthRefresh({
+    hash: await sha256Hex(request.refreshToken),
+    oauthClientId: request.clientId,
+    tokens: tokens.issue,
+  });
+  if (!step.ok) {
+    clearGrantCache();
+    throw refusedGrant(REFRESH_REFUSALS[step.refusal]);
+  }
+  await checkIssued(env, kv, JSON.parse(step.grant) as Grant, request.clientId);
+  return tokens.set;
+}
+
+/**
+ * `refreshTokens` of a refresh token from before the records moved (KV,
+ * N12): its grant moves into the client's object, under its id, with the
+ * new tokens, and its KV record is deleted (so its older access tokens
+ * stop). A reuse of it revokes the grant wherever it now is.
+ */
+async function legacyRefreshTokens(
+  env: Cloudflare.Env,
+  kv: KVNamespace,
+  request: {
+    readonly refreshToken: string;
+    readonly clientId: string;
+    readonly resource: string | null;
+    readonly expectedResource: string;
+  },
+): Promise<TokenSet> {
+  const key = `${PREFIX}refresh:${await sha256Hex(request.refreshToken)}`;
+  const record = await kv.get<RefreshRecord>(key, { type: "json" });
+  if (record === null || record.expiresAt <= Date.now()) {
+    throw refusedGrant("the refresh token is not valid, or has expired");
+  }
+  if (record.oauthClientId !== request.clientId) {
+    throw refusedGrant("the refresh token was issued to another client");
+  }
+  if (record.used) {
+    await revokeGrants(env, record.client, record.grantId);
+    throw refusedGrant(
+      "the refresh token was already used; its grant is revoked",
     );
+  }
+  if (
+    request.resource !== null &&
+    request.resource !== request.expectedResource
+  ) {
+    throw wrongResource();
   }
   const grant = await kv.get<Grant>(grantKey(record.client, record.grantId), {
     type: "json",
   });
   if (grant === null) {
-    throw refused("the grant was revoked");
-  }
-  if (
-    (await standingPolicy(env, grant.client, grant.clientCreatedAt)) === null
-  ) {
-    await kv.delete(grantKey(record.client, record.grantId));
-    throw refused("the token that authorized this was revoked");
+    throw refusedGrant("the grant was revoked");
   }
   const used: RefreshRecord = { ...record, used: true };
   await kv.put(key, JSON.stringify(used), {
@@ -679,12 +873,13 @@ export async function refreshTokens(
       Math.ceil((record.expiresAt - Date.now()) / 1_000),
     ),
   });
-  const registration = await registrationOf(kv, request.clientId);
-  if (registration === null) {
-    throw new OAuthError("invalid_client", "the client is not registered");
+  if (!(await clientExists(env, grant.client))) {
+    await kv.delete(grantKey(record.client, record.grantId));
+    throw refusedGrant("the token that authorized this was revoked");
   }
-  const tokens = await issueTokens(kv, grant);
-  await keepRegistration(kv, registration);
+  const tokens = await issueTokens(env, grant);
+  await kv.delete(grantKey(record.client, record.grantId));
+  await checkIssued(env, kv, grant, request.clientId);
   return tokens;
 }
 
@@ -693,46 +888,67 @@ export async function refreshTokens(
  * issued to this client. Unknown tokens are not an error.
  */
 export async function revokeToken(
+  env: Cloudflare.Env,
   kv: KVNamespace,
   token: string,
   clientId: string,
 ): Promise<void> {
+  const client =
+    clientNamed(ACCESS_TOKEN_PATTERN, token) ??
+    clientNamed(REFRESH_TOKEN_PATTERN, token);
+  if (client !== null) {
+    if (await clientExists(env, client)) {
+      await recordsOf(env, client).oauthRevokeToken(
+        await sha256Hex(token),
+        clientId,
+      );
+      clearGrantCache();
+    }
+    return;
+  }
   let record: AccessRecord | RefreshRecord | null = null;
-  if (ACCESS_TOKEN_PATTERN.test(token)) {
+  if (LEGACY_ACCESS_TOKEN_PATTERN.test(token)) {
     record = await kv.get<AccessRecord>(
       `${PREFIX}access:${await sha256Hex(token)}`,
       { type: "json" },
     );
-  } else if (REFRESH_TOKEN_PATTERN.test(token)) {
+  } else if (LEGACY_REFRESH_TOKEN_PATTERN.test(token)) {
     record = await kv.get<RefreshRecord>(
       `${PREFIX}refresh:${await sha256Hex(token)}`,
       { type: "json" },
     );
   }
   if (record !== null && record.oauthClientId === clientId) {
-    await kv.delete(grantKey(record.client, record.grantId));
+    await revokeGrants(env, record.client, record.grantId);
   }
+}
+
+/** Who an OAuth access token acts for. */
+export interface OAuthCaller {
+  readonly name: string;
+  readonly scope: ClientScope;
+  readonly policy: ClientPolicy;
+  /** Its grant's id (not a secret), for the activity log. */
+  readonly grantId: string;
 }
 
 /**
  * The client an OAuth access token acts for, and its scope, or null.
  * Only for the request it is meant for: one to `/mcp` of the origin it
  * was issued for (its audience, RFC 8707), so it opens no data route and
- * no other deployment's endpoint. Checks, on every use, that the token
- * has not expired, its grant stands, and the authorizing client too; the
- * client's policy is read then, as it stands (`standingPolicy`).
+ * no other deployment's endpoint. Checks, on every use, in the client's
+ * object, that the token has not expired and its grant stands (so a
+ * revocation is seen by the next request, I48), and that the authorizing
+ * client does too; the client's policy is read then, as it stands
+ * (`standingPolicy`).
  */
 export async function clientOfOAuthToken(
   env: Cloudflare.Env,
   presented: string,
   requestUrl: string,
   beforeLookup?: () => Promise<void>,
-): Promise<{
-  readonly name: string;
-  readonly scope: ClientScope;
-  readonly policy: ClientPolicy;
-} | null> {
-  if (!ACCESS_TOKEN_PATTERN.test(presented)) {
+): Promise<OAuthCaller | null> {
+  if (!looksLikeOAuthToken(presented)) {
     return null;
   }
   const url = new URL(requestUrl);
@@ -740,17 +956,9 @@ export async function clientOfOAuthToken(
     return null;
   }
   await beforeLookup?.();
-  const record = await env.CONFIG.get<AccessRecord>(
-    `${PREFIX}access:${await sha256Hex(presented)}`,
-    { type: "json", cacheTtl: 60 },
-  );
-  if (record === null || record.expiresAt <= Date.now()) {
-    return null;
-  }
-  const grant = await env.CONFIG.get<Grant>(
-    grantKey(record.client, record.grantId),
-    { type: "json", cacheTtl: 60 },
-  );
+  const grant = LEGACY_ACCESS_TOKEN_PATTERN.test(presented)
+    ? await legacyGrantOfAccess(env, presented)
+    : await grantOfAccess(env, presented);
   if (
     grant === null ||
     grant.resource !== `${url.origin}${OAUTH_RESOURCE_PATH}`
@@ -761,8 +969,96 @@ export async function clientOfOAuthToken(
   if (policy === null) {
     return null;
   }
-  // semguard: -scope-prefixes-validated -- a stored grant's, narrowed and checked by narrowScope when it was granted
-  return { name: grant.client, scope: grant.scope, policy };
+  return {
+    name: grant.client,
+    // semguard: -scope-prefixes-validated -- a stored grant's, narrowed and checked by narrowScope when it was granted
+    scope: grant.scope,
+    policy,
+    grantId: grant.id,
+  };
+}
+
+/** How long an isolate trusts a token's grant found standing, in ms. */
+export const GRANT_CACHE_MS = 10_000;
+/** Most access tokens one isolate remembers. */
+const MAX_CACHED_GRANTS = 1_000;
+
+/**
+ * Per isolate: access tokens (by digest) whose grant stood, and till when
+ * that answer is trusted. Only positive answers: an unknown or revoked
+ * token is asked again each time. So a revocation is seen by every
+ * isolate within `GRANT_CACHE_MS` (I48), and an access token's own
+ * expiry within that too.
+ */
+const grantAnswers = new Map<
+  string,
+  { readonly grant: Grant; readonly fresh: number }
+>();
+
+/** For tests, and after a revocation here: forget the remembered grants. */
+export function clearGrantCache(): void {
+  grantAnswers.clear();
+}
+
+async function grantOfAccess(
+  env: Cloudflare.Env,
+  presented: string,
+): Promise<Grant | null> {
+  const client = clientNamed(ACCESS_TOKEN_PATTERN, presented);
+  if (client === null) {
+    return null;
+  }
+  const hash = await sha256Hex(presented);
+  const known = grantAnswers.get(hash);
+  if (known !== undefined && known.fresh > Date.now()) {
+    return known.grant;
+  }
+  if (!(await clientExists(env, client))) {
+    return null;
+  }
+  const stub = recordsOf(env, client);
+  const record = await withRetry(() => stub.oauthAccess(hash));
+  if (record === null) {
+    grantAnswers.delete(hash);
+    return null;
+  }
+  const grant = JSON.parse(record) as Grant;
+  grantAnswers.delete(hash);
+  if (grantAnswers.size >= MAX_CACHED_GRANTS) {
+    const oldest = grantAnswers.keys().next().value;
+    if (oldest !== undefined) {
+      grantAnswers.delete(oldest);
+    }
+  }
+  grantAnswers.set(hash, { grant, fresh: Date.now() + GRANT_CACHE_MS });
+  return grant;
+}
+
+const HOLDER_PREFIX = `${PREFIX}holder:`;
+
+/** Marks a client's object as holding OAuth records (KV, no expiry). */
+async function markHolder(kv: KVNamespace, client: string): Promise<void> {
+  if ((await kv.get(`${HOLDER_PREFIX}${client}`)) === null) {
+    await kv.put(`${HOLDER_PREFIX}${client}`, "1");
+  }
+}
+
+/** An access token from before the records moved (KV, N12). */
+async function legacyGrantOfAccess(
+  env: Cloudflare.Env,
+  presented: string,
+): Promise<Grant | null> {
+  const record = await env.CONFIG.get<AccessRecord>(
+    `${PREFIX}access:${await sha256Hex(presented)}`,
+    { type: "json", cacheTtl: 60 },
+  );
+  if (record === null || record.expiresAt <= Date.now()) {
+    return null;
+  }
+  return env.CONFIG.get<Grant>(grantKey(record.client, record.grantId), {
+    type: "json",
+    cacheTtl: 60,
+  });
 }
 
 // Narrowing a scope on the consent page
@@ -830,14 +1126,73 @@ export function narrowScope(base: ClientScope, asked: Narrowing): ClientScope {
 
 // Operator views
 
-/** Every grant, or one client's, from the keys' metadata (no reads). */
+/** How many clients' objects one page of the listing of every grant asks. */
+export const GRANTS_PAGE_CLIENTS = 50;
+
+/** One page of the operator's listing of grants. */
+export interface GrantsPage {
+  readonly grants: GrantSummary[];
+  /** Pass back as `cursor` for the next clients; null at the end. */
+  readonly cursor: string | null;
+}
+
+/**
+ * One client's grants (`client` named: from its object, which a read
+ * creates nothing in, and the legacy ones still in KV), or a page of
+ * every client's: the objects of at most `GRANTS_PAGE_CLIENTS` clients
+ * marked as holding OAuth records (`markHolder`), so that no client that
+ * never had OAuth is reached; the legacy grants with the first page.
+ */
 export async function listGrants(
+  env: Cloudflare.Env,
+  client: string | null,
+  cursor: string | null = null,
+): Promise<GrantsPage> {
+  if (client !== null) {
+    if (client !== DEFAULT_CLIENT) {
+      validateClientName(client);
+    }
+    const stub = recordsOf(env, client);
+    const stored = await withRetry(() => stub.oauthGrants());
+    return {
+      grants: [
+        ...stored.map((one) =>
+          summaryOf(JSON.parse(one.record) as Grant, one.lastUsedAt),
+        ),
+        ...(await legacyGrants(env.CONFIG, client)),
+      ],
+      cursor: null,
+    };
+  }
+  const page = await env.CONFIG.list({
+    prefix: HOLDER_PREFIX,
+    limit: GRANTS_PAGE_CLIENTS,
+    ...(cursor === null ? {} : { cursor }),
+  });
+  const names = page.keys.map((key) => key.name.slice(HOLDER_PREFIX.length));
+  const records = await Promise.all(
+    names.map((name) => {
+      const stub = recordsOf(env, name);
+      return withRetry(() => stub.oauthGrants());
+    }),
+  );
+  const grants = records
+    .flat()
+    .map((one) => summaryOf(JSON.parse(one.record) as Grant, one.lastUsedAt));
+  return {
+    grants:
+      cursor === null
+        ? [...grants, ...(await legacyGrants(env.CONFIG, null))]
+        : grants,
+    cursor: page.list_complete ? null : page.cursor,
+  };
+}
+
+/** The grants still in KV, from before the records moved. */
+async function legacyGrants(
   kv: KVNamespace,
   client: string | null,
 ): Promise<GrantSummary[]> {
-  if (client !== null && client !== DEFAULT_CLIENT) {
-    validateClientName(client);
-  }
   const grants: GrantSummary[] = [];
   let cursor: string | undefined;
   do {
@@ -848,7 +1203,7 @@ export async function listGrants(
     });
     for (const key of page.keys) {
       if (key.metadata !== undefined && key.metadata !== null) {
-        grants.push(key.metadata);
+        grants.push({ ...key.metadata, lastUsedAt: null });
       }
     }
     cursor = page.list_complete ? undefined : page.cursor;
@@ -863,28 +1218,41 @@ function validateClientName(client: string): void {
 }
 
 /**
- * Revokes one grant of a client, or all of them (`grantId` null). The
- * tokens they issued are refused once KV's caches expire.
+ * Revokes one grant of a client, or all of them (`grantId` null), in the
+ * client's object: the tokens they issued are refused by the next request
+ * (I48). A legacy grant still in KV is deleted too, and refused once KV's
+ * caches expire.
  * @returns how many grants were deleted.
  */
 export async function revokeGrants(
-  kv: KVNamespace,
+  env: Cloudflare.Env,
   client: string,
   grantId: string | null,
 ): Promise<number> {
   if (client !== DEFAULT_CLIENT) {
     validateClientName(client);
   }
-  if (grantId !== null) {
-    if (!GRANT_ID_PATTERN.test(grantId)) {
-      throw new DomainError("invalid_request", "not a grant id");
-    }
-    await kv.delete(grantKey(client, grantId));
-    return 1;
+  if (grantId !== null && !GRANT_ID_PATTERN.test(grantId)) {
+    throw new DomainError("invalid_request", "not a grant id");
   }
-  const grants = await listGrants(kv, client);
+  const stub = recordsOf(env, client);
+  const inObject = await withRetry(() => stub.oauthRevokeGrants(grantId));
+  // This isolate sees it at once; the others within GRANT_CACHE_MS.
+  clearGrantCache();
+  const kv = env.CONFIG;
+  if (grantId === null) {
+    await kv.delete(`${HOLDER_PREFIX}${client}`);
+  }
+  if (grantId !== null) {
+    const legacy = await kv.get(grantKey(client, grantId));
+    if (legacy !== null) {
+      await kv.delete(grantKey(client, grantId));
+    }
+    return Math.max(inObject, legacy === null ? 0 : 1);
+  }
+  const legacy = await legacyGrants(kv, client);
   await Promise.all(
-    grants.map((grant) => kv.delete(grantKey(client, grant.grantId))),
+    legacy.map((grant) => kv.delete(grantKey(client, grant.grantId))),
   );
-  return grants.length;
+  return inObject + legacy.length;
 }

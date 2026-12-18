@@ -85,6 +85,7 @@ describe("GET /whoami", () => {
         budget: null,
         delegation: false,
         requireChangesets: null,
+        exactSuspension: false,
       },
       budget: { client: null, token: null },
       delegatedFrom: null,
@@ -92,6 +93,7 @@ describe("GET /whoami", () => {
       expiresAt: null,
       limits: LIMITS,
       readOnly: false,
+      suspended: null,
     });
   });
 
@@ -117,6 +119,7 @@ describe("GET /whoami", () => {
         budget: null,
         delegation: false,
         requireChangesets: null,
+        exactSuspension: false,
       },
       budget: { client: null, token: null },
       delegatedFrom: null,
@@ -124,6 +127,7 @@ describe("GET /whoami", () => {
       expiresAt: null,
       limits: LIMITS,
       readOnly: false,
+      suspended: null,
     });
   });
 
@@ -168,6 +172,7 @@ describe("GET /whoami", () => {
         "policy",
         "readOnly",
         "scope",
+        "suspended",
         "token",
       ]),
     );

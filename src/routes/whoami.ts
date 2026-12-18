@@ -2,9 +2,10 @@
  * GET /whoami: what the calling credential may do, so that a client (an
  * AI agent above all) can find out before it tries, instead of learning
  * from 403s. It reads the request's own identity, scope and policy, the
- * runtime configuration and, for a client with a budget only, its
- * Budget object's counters (src/budget/budget.ts): no other Durable
- * Object, no cache or R2 object.
+ * runtime configuration and its client's Budget object
+ * (src/budget/budget.ts): its budget's counters, and whether it is
+ * suspended (which a suspended client may still ask here): no other
+ * Durable Object, no cache or R2 object.
  *
  * Like every data route it is authenticated, by any data credential
  * (`API_TOKEN`, a client token, a token a client minted, a Workers OIDC
@@ -34,6 +35,7 @@ import { MAX_LARGE_VALUE_BYTES } from "../kv/large-values";
 import { MAX_TTL_SECONDS } from "./kv";
 import { dispatch, jsonResponse, type RequestContext } from "../worker/http";
 import { budgetViews } from "../worker/budget";
+import { suspensionOfCaller } from "../worker/gate";
 
 /**
  * The limits a request is checked against, from where each is defined.
@@ -68,9 +70,10 @@ export const LIMITS = {
 
 /** GET /whoami. */
 async function whoami(ctx: RequestContext): Promise<Response> {
-  const [config, budget] = await Promise.all([
+  const [config, budget, suspended] = await Promise.all([
     loadConfig(ctx.env),
     budgetViews(ctx),
+    suspensionOfCaller(ctx),
   ]);
   return jsonResponse(200, {
     client: ctx.client,
@@ -97,6 +100,10 @@ async function whoami(ctx: RequestContext): Promise<Response> {
     expiresAt: ctx.delegation?.expiresAt ?? null,
     limits: LIMITS,
     readOnly: config.readOnly,
+    // Since when an operator suspended this client (every other request
+    // of it is refused, 403 `client_suspended`), or null; never the
+    // operator's reason.
+    suspended,
   });
 }
 

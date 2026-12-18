@@ -1,4 +1,10 @@
 /**
+ * Budget: the one object per client that must be strongly consistent.
+ * It counts the client's budget (below), keeps its gate (suspension, the
+ * tickets of its writes in flight) and activity log (gate.ts), and its
+ * OAuth codes, grants and tokens (oauth-records.ts). Named after its first
+ * use: renaming a Durable Object class would take a migration of its own.
+ *
  * Budget: counts one client's spend and writes against the budget its
  * operator gave it (`policy.budget`, src/worker/clients.ts), one object
  * per client (and one per child token with a budget of its own,
@@ -29,6 +35,44 @@
 import { DurableObject } from "cloudflare:workers";
 import { runMigrations, type Migration } from "../core/migrations";
 import { budgetStub } from "../cluster/residency";
+import { digestsEqual } from "../core/digest";
+import {
+  clearSuspended,
+  DRAIN_WAIT_MS,
+  finishTicket,
+  GATE_STATEMENTS,
+  lapseTickets,
+  readActivity,
+  recordEntry,
+  setSuspended,
+  suspensionOf,
+  takeTicket,
+  ticketsHeld,
+  trimActivity,
+  type ActivityFacts,
+  type ActivityPage,
+  type Admission,
+  type ActivityFilter,
+  type Suspension,
+  type SuspensionTerms,
+  type DrainOutcome,
+} from "./gate";
+import {
+  insertGrant,
+  liveGrants,
+  OAUTH_STATEMENTS,
+  pruneOAuth,
+  redeemCode as redeemStoredCode,
+  refresh as refreshStored,
+  grantOfAccess,
+  revokeByToken,
+  revokeGrants as revokeStoredGrants,
+  saveCode as saveStoredCode,
+  type CodeToSave,
+  type OAuthStep,
+  type StoredGrant,
+  type TokensToIssue,
+} from "./oauth-records";
 
 /** What is counted: money moved out, or write requests. */
 export type BudgetKind = "transfer" | "write";
@@ -90,7 +134,17 @@ const MIGRATIONS: readonly Migration[] = [
        ) WITHOUT ROWID`,
     ],
   },
+  {
+    // Expand only: tables the code before them never reads (a rollback
+    // runs it against them unharmed).
+    version: 2,
+    name: "gate, activity log and OAuth records",
+    statements: [...GATE_STATEMENTS, ...OAUTH_STATEMENTS],
+  },
 ];
+
+/** How often `suspend` looks again for writes still running, in ms. */
+const DRAIN_POLL_MS = 20;
 
 /** The object counting `client`'s budget (a child token's: `<client>/<id>`). */
 export function budgetName(client: string, childId?: string): string {
@@ -132,72 +186,369 @@ export class Budget extends DurableObject<Cloudflare.Env> {
    */
   reserve(request: Reserve): Reservation {
     runMigrations(this.ctx.storage, MIGRATIONS);
-    const window = windowOf(request.kind, request.now ?? Date.now());
-    return this.ctx.storage.transactionSync(() => {
-      // Earlier windows are over: nothing reads them again.
-      this.sql.exec(
-        "DELETE FROM windows WHERE kind = ? AND window_start < ?",
-        request.kind,
-        window.start,
-      );
-      this.sql.exec(
-        "DELETE FROM counted WHERE kind = ? AND window_start < ?",
-        request.kind,
-        window.start,
-      );
-      const used = this.used(request.kind, window.start);
-      const seen =
-        request.ref !== undefined &&
-        this.sql
-          .exec(
-            "SELECT 1 FROM counted WHERE kind = ? AND window_start = ? AND ref = ?",
-            request.kind,
-            window.start,
-            request.ref,
-          )
-          .toArray().length > 0;
-      if (seen) {
-        return {
-          granted: true,
-          counted: false,
-          windowStart: window.start,
-          used,
-          resetAt: window.end,
-        };
-      }
-      if (used + request.amount > request.limit) {
-        return {
-          granted: false,
-          counted: false,
-          windowStart: window.start,
-          used,
-          resetAt: window.end,
-        };
-      }
-      this.sql.exec(
-        `INSERT INTO windows (kind, window_start, used) VALUES (?, ?, ?)
-         ON CONFLICT (kind, window_start) DO UPDATE SET used = used + excluded.used`,
-        request.kind,
-        window.start,
-        request.amount,
-      );
-      if (request.ref !== undefined) {
-        this.sql.exec(
-          "INSERT INTO counted (kind, window_start, ref, amount) VALUES (?, ?, ?, ?)",
+    const now = request.now ?? Date.now();
+    return this.ctx.storage.transactionSync(() =>
+      this.reserveNow(request, now),
+    );
+  }
+
+  /** `reserve`'s step, inside the caller's transaction. */
+  private reserveNow(request: Reserve, now: number): Reservation {
+    const window = windowOf(request.kind, now);
+    // Earlier windows are over: nothing reads them again.
+    this.sql.exec(
+      "DELETE FROM windows WHERE kind = ? AND window_start < ?",
+      request.kind,
+      window.start,
+    );
+    this.sql.exec(
+      "DELETE FROM counted WHERE kind = ? AND window_start < ?",
+      request.kind,
+      window.start,
+    );
+    const used = this.used(request.kind, window.start);
+    const seen =
+      request.ref !== undefined &&
+      this.sql
+        .exec(
+          "SELECT 1 FROM counted WHERE kind = ? AND window_start = ? AND ref = ?",
           request.kind,
           window.start,
           request.ref,
-          request.amount,
-        );
-      }
+        )
+        .toArray().length > 0;
+    if (seen) {
       return {
         granted: true,
-        counted: true,
+        counted: false,
         windowStart: window.start,
-        used: used + request.amount,
+        used,
         resetAt: window.end,
       };
+    }
+    if (used + request.amount > request.limit) {
+      return {
+        granted: false,
+        counted: false,
+        windowStart: window.start,
+        used,
+        resetAt: window.end,
+      };
+    }
+    this.sql.exec(
+      `INSERT INTO windows (kind, window_start, used) VALUES (?, ?, ?)
+       ON CONFLICT (kind, window_start) DO UPDATE SET used = used + excluded.used`,
+      request.kind,
+      window.start,
+      request.amount,
+    );
+    if (request.ref !== undefined) {
+      this.sql.exec(
+        "INSERT INTO counted (kind, window_start, ref, amount) VALUES (?, ?, ?, ?)",
+        request.kind,
+        window.start,
+        request.ref,
+        request.amount,
+      );
+    }
+    return {
+      granted: true,
+      counted: true,
+      windowStart: window.start,
+      used: used + request.amount,
+      resetAt: window.end,
+    };
+  }
+
+  /**
+   * Whether this object holds anything: false for one never written to,
+   * which a read of it must not create (a client that never wrote, never
+   * had a budget or an OAuth grant, has no storage). Migrates one that
+   * does. Reading `sqlite_master` writes nothing.
+   */
+  private ready(): boolean {
+    const stored =
+      this.sql
+        .exec(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+        )
+        .toArray().length > 0;
+    if (stored) {
+      runMigrations(this.ctx.storage, MIGRATIONS);
+    }
+    return stored;
+  }
+
+  // The gate and the activity log (gate.ts). The methods are named
+  // `gate*` so that semguard's lists of RPCs (idempotent-retries,
+  // admin-token-routes) name these and nothing else.
+
+  /**
+   * Admits one write of the client, or refuses it: in one synchronous
+   * step, so a suspension is seen by every write admitted after it. A
+   * suspended client's write is refused, unless it only lets go of what
+   * the client holds (`cleanup`: a lease release, a queue ack or release,
+   * a minted token's revocation); one over its write budget (`writeLimit`,
+   * the client's `writesPerHour`) too; otherwise one write is counted
+   * against the budget, if any, and a ticket taken, which the Worker gives
+   * back with `gateFinish`. Not idempotent: sent once.
+   */
+  gateAdmit(request: {
+    readonly facts: ActivityFacts;
+    readonly writeLimit: number | null;
+    readonly cleanup?: boolean;
+    readonly now?: number;
+  }): Admission {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    const now = request.now ?? Date.now();
+    return this.ctx.storage.transactionSync((): Admission => {
+      lapseTickets(this.sql, now);
+      const suspended =
+        request.cleanup === true ? null : suspensionOf(this.sql, now);
+      if (suspended !== null) {
+        return {
+          admitted: false,
+          suspendedSince: suspended.since,
+          suspendedUntil: suspended.until,
+          suspendedScope: suspended.scope,
+          resetAt: null,
+        };
+      }
+      let windowStart: number | null = null;
+      if (request.writeLimit !== null) {
+        const reservation = this.reserveNow(
+          { kind: "write", limit: request.writeLimit, amount: 1 },
+          now,
+        );
+        if (!reservation.granted) {
+          return {
+            admitted: false,
+            suspendedSince: null,
+            resetAt: reservation.resetAt,
+          };
+        }
+        windowStart = reservation.windowStart;
+      }
+      const ticket = takeTicket(this.sql, request.facts, now);
+      return { admitted: true, ticket, windowStart };
     });
+  }
+
+  /**
+   * Ends a ticket with how its write ended: one entry of the activity
+   * log. Idempotent: a ticket ended before (or lapsed) is left as it is.
+   */
+  gateFinish(
+    ticket: number,
+    outcome: { readonly status: number; readonly error: string | null },
+    now?: number,
+  ): boolean {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    const at = now ?? Date.now();
+    return this.ctx.storage.transactionSync(() =>
+      finishTicket(this.sql, ticket, outcome, at),
+    );
+  }
+
+  /**
+   * Records a write that took no ticket (a client off the exact path),
+   * after its answer. Not idempotent: sent once; lost if it fails.
+   */
+  gateRecord(entry: {
+    readonly facts: ActivityFacts;
+    readonly at: number;
+    readonly outcome: {
+      readonly status: number;
+      readonly error: string | null;
+    };
+    readonly now?: number;
+  }): void {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    const now = entry.now ?? Date.now();
+    this.ctx.storage.transactionSync(() =>
+      recordEntry(this.sql, entry.facts, entry.at, entry.outcome, now),
+    );
+  }
+
+  /**
+   * Suspends the client: no write of it is admitted from now on (and,
+   * with `scope: "all"`, the Worker answers none of its reads), until an
+   * operator resumes it or `until` passes. Then waits, up to `drainMs`,
+   * for the writes admitted before to end, and says whether they all
+   * have. Idempotent: suspending again keeps the first time, takes the
+   * new end and scope (and reason, when one is given), and waits again.
+   */
+  async gateSuspend(
+    terms: SuspensionTerms,
+    drainMs: number = DRAIN_WAIT_MS,
+  ): Promise<DrainOutcome> {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    const { since, until, scope } = this.ctx.storage.transactionSync(() =>
+      setSuspended(this.sql, terms, Date.now()),
+    );
+    // The clock bounds the wait only.
+    const deadline = Date.now() + drainMs;
+    for (;;) {
+      const held = this.ctx.storage.transactionSync(() => {
+        lapseTickets(this.sql, Date.now());
+        return ticketsHeld(this.sql);
+      });
+      if (held === 0 || Date.now() >= deadline) {
+        return { since, until, scope, drained: held === 0, inFlight: held };
+      }
+      // semguard: -typescript/no-await-in-loop -- waits for the writes in flight to end, a few milliseconds at a time
+      await new Promise((resolve) => setTimeout(resolve, DRAIN_POLL_MS));
+    }
+  }
+
+  /**
+   * Lifts the suspension. Idempotent. Creates nothing in an object that
+   * holds nothing. @returns whether one stood.
+   */
+  gateResume(): boolean {
+    if (!this.ready()) {
+      return false;
+    }
+    return this.ctx.storage.transactionSync(() =>
+      clearSuspended(this.sql, Date.now()),
+    );
+  }
+
+  /** The client's suspension, if one stands now, or null. Writes nothing. */
+  gateSuspension(now?: number): Suspension | null {
+    if (!this.ready()) {
+      return null;
+    }
+    return suspensionOf(this.sql, now ?? Date.now());
+  }
+
+  /**
+   * A page of the activity log, newest first, as `readActivity` filters
+   * it. Ends lapsed tickets first (as unknown outcomes), which a repeat
+   * finds done: idempotent. Creates nothing in an object that holds
+   * nothing.
+   */
+  gateActivity(query: {
+    readonly cursor: number | null;
+    readonly limit: number;
+    readonly tokenId: string | null;
+    readonly grantId: string | null;
+    readonly route?: string | null;
+    readonly outcome?: ActivityFilter["outcome"];
+    readonly since?: number | null;
+    readonly now?: number;
+  }): ActivityPage {
+    if (!this.ready()) {
+      return { entries: [], cursor: null };
+    }
+    const now = query.now ?? Date.now();
+    this.ctx.storage.transactionSync(() => {
+      lapseTickets(this.sql, now);
+      trimActivity(this.sql, now);
+    });
+    return readActivity(this.sql, query);
+  }
+
+  // OAuth records (oauth-records.ts).
+
+  /** Stores an authorization code the client's token approved. */
+  oauthSaveCode(code: CodeToSave): void {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.ctx.storage.transactionSync(() => {
+      pruneOAuth(this.sql, Date.now());
+      saveStoredCode(this.sql, code);
+    });
+  }
+
+  /** Redeems a code exactly once (oauth-records.ts `redeemCode`). */
+  oauthRedeemCode(asked: {
+    readonly hash: string;
+    readonly oauthClientId: string;
+    readonly redirectUri: string | null;
+    readonly challenge: string | null;
+    readonly grantId: string;
+    readonly tokens: TokensToIssue;
+  }): OAuthStep {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      pruneOAuth(this.sql, now);
+      return redeemStoredCode(this.sql, asked, now, digestsEqual);
+    });
+  }
+
+  /** Rotates a refresh token exactly once (oauth-records.ts `refresh`). */
+  oauthRefresh(asked: {
+    readonly hash: string;
+    readonly oauthClientId: string;
+    readonly tokens: TokensToIssue;
+  }): OAuthStep {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      pruneOAuth(this.sql, now);
+      return refreshStored(this.sql, asked, now);
+    });
+  }
+
+  /** Stores a grant made elsewhere (a legacy KV grant moved here). */
+  oauthImportGrant(grant: {
+    readonly grantId: string;
+    readonly oauthClientId: string;
+    readonly record: string;
+    readonly tokens: TokensToIssue;
+  }): void {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.ctx.storage.transactionSync(() => {
+      pruneOAuth(this.sql, Date.now());
+      insertGrant(
+        this.sql,
+        grant.grantId,
+        grant.oauthClientId,
+        grant.record,
+        grant.tokens,
+      );
+    });
+  }
+
+  /**
+   * The grant of a live access token, or null. Writes only the grant's
+   * last use, at most once a minute (`lastUsedAt`); nothing in an object
+   * that holds nothing.
+   */
+  oauthAccess(hash: string): string | null {
+    if (!this.ready()) {
+      return null;
+    }
+    return this.ctx.storage.transactionSync(() =>
+      grantOfAccess(this.sql, hash, Date.now()),
+    );
+  }
+
+  /** RFC 7009: revokes the grant of a token issued to that client. */
+  oauthRevokeToken(hash: string, oauthClientId: string): boolean {
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    return this.ctx.storage.transactionSync(() =>
+      revokeByToken(this.sql, hash, oauthClientId),
+    );
+  }
+
+  /** The client's live grants, as stored. Writes nothing. */
+  oauthGrants(): StoredGrant[] {
+    if (!this.ready()) {
+      return [];
+    }
+    return liveGrants(this.sql, Date.now());
+  }
+
+  /** Revokes one grant, or every grant (`grantId` null). @returns how many. */
+  oauthRevokeGrants(grantId: string | null): number {
+    if (!this.ready()) {
+      return 0;
+    }
+    return this.ctx.storage.transactionSync(() =>
+      revokeStoredGrants(this.sql, grantId),
+    );
   }
 
   /**

@@ -195,6 +195,14 @@ export interface ClientPolicy {
    * from records from before change sets: none.
    */
   readonly requireChangesets: ChangesetPolicy | null;
+  /**
+   * Whether every write of the client is admitted by its Budget object
+   * (src/worker/gate.ts), so that a suspension stops its next write at
+   * once and `suspend` waits for its writes in flight. A client with a
+   * write budget always is; one without pays a Durable Object round trip
+   * per write for it. Absent from older records: false.
+   */
+  readonly exactSuspension: boolean;
 }
 
 /**
@@ -217,6 +225,7 @@ export const NO_POLICY: ClientPolicy = {
   budget: null,
   delegation: false,
   requireChangesets: null,
+  exactSuspension: false,
 };
 
 /** How long an approval waits when the policy names no time, in seconds. */
@@ -397,11 +406,18 @@ export function validatePolicy(raw: unknown): ClientPolicy {
   if (!isObject(raw)) {
     throw new DomainError("invalid_request", "policy must be an object");
   }
-  const { approval, budget, delegation, requireChangesets, ...rest } = raw;
+  const {
+    approval,
+    budget,
+    delegation,
+    requireChangesets,
+    exactSuspension,
+    ...rest
+  } = raw;
   if (Object.keys(rest).length > 0) {
     throw new DomainError(
       "invalid_request",
-      `policy takes only approval, budget, delegation and requireChangesets, not ${Object.keys(rest).join(", ")}`,
+      `policy takes only approval, budget, delegation, requireChangesets and exactSuspension, not ${Object.keys(rest).join(", ")}`,
     );
   }
   if (delegation !== undefined && typeof delegation !== "boolean") {
@@ -410,11 +426,18 @@ export function validatePolicy(raw: unknown): ClientPolicy {
       "policy.delegation must be true or false",
     );
   }
+  if (exactSuspension !== undefined && typeof exactSuspension !== "boolean") {
+    throw new DomainError(
+      "invalid_request",
+      "policy.exactSuspension must be true or false",
+    );
+  }
   return {
     approval: validateApproval(approval),
     budget: validateBudget(budget, "policy.budget"),
     delegation: delegation === true,
     requireChangesets: validateChangesetPolicy(requireChangesets),
+    exactSuspension: exactSuspension === true,
   };
 }
 
@@ -426,6 +449,7 @@ function storedPolicy(policy: Partial<ClientPolicy> | undefined): ClientPolicy {
     // Only `true` lets a client delegate.
     delegation: policy?.delegation === true,
     requireChangesets: policy?.requireChangesets ?? null,
+    exactSuspension: policy?.exactSuspension === true,
   };
 }
 

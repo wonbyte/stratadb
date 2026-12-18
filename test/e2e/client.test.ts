@@ -817,6 +817,42 @@ describe("client: more", () => {
     expect(await agent.kv.get(`agent/${unique("absent")}`)).toBeNull();
   });
 
+  it("reads its own activity, and is told when it is suspended", async () => {
+    const name = unique("client-act").toLowerCase().slice(0, 32);
+    const created = await callJson("POST", "/admin/clients", { name });
+    expect(created.status).toBe(201);
+    const { token } = await created.json<{ token: string }>();
+    const agent = client({ token });
+    expect((await agent.whoami()).suspended).toBeNull();
+    const key = `{${unique("act")}}:k`;
+    await agent.kv.put(key, "v");
+    await vi.waitFor(async () => {
+      const page = await agent.activity({ limit: 10 });
+      expect(page.recorded).toBe(true);
+      expect(page.entries).toHaveLength(1);
+      expect(page.entries[0]).toMatchObject({
+        route: "/kv",
+        method: "PUT",
+        status: 201,
+        outcome: "done",
+      });
+    });
+    const suspended = await callJson(
+      "POST",
+      `/admin/clients/${name}/suspend`,
+      {},
+    );
+    expect(suspended.status).toBe(200);
+    await suspended.body?.cancel();
+    const write = await agent.kv.put(key, "w").catch((e: unknown) => e);
+    expect(write).toMatchObject({
+      status: 403,
+      code: "client_suspended",
+      retryable: false,
+    });
+    expect((await agent.whoami()).suspended).not.toBeNull();
+  });
+
   it("names a default transfer id under the debited account", async () => {
     const created = await callJson("POST", "/admin/clients", {
       name: unique("client-tenant").toLowerCase().slice(0, 32),

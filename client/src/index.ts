@@ -138,6 +138,7 @@ export type StrataErrorCode =
   | "queue_full"
   | "budget_exceeded"
   | "approval_refused"
+  | "client_suspended"
   | "changeset_required"
   | "schema_violation"
   | "overloaded"
@@ -834,6 +835,63 @@ export interface Whoami {
   readonly limits: Readonly<Record<string, number>>;
   /** True while the deployment is in maintenance mode: writes answer 503. */
   readonly readOnly: boolean;
+  /**
+   * Since when an operator suspended this client (its other requests
+   * answer 403 `client_suspended`), or null. Absent from servers before it.
+   */
+  readonly suspended?: {
+    readonly since: number;
+    /** When it ends by itself; null: when an operator resumes it. */
+    readonly until: number | null;
+    /** "all": every request but whoami is refused; "writes": writes only. */
+    readonly scope: "all" | "writes";
+  } | null;
+}
+
+/** One write this client made, as its activity log recorded it. */
+export interface ActivityEntry {
+  /** Its place in the log: pass the last one seen as `cursor`. */
+  readonly seq: number;
+  /** When it was admitted, epoch milliseconds. */
+  readonly at: number;
+  /** When its outcome was recorded; null when the outcome is unknown. */
+  readonly finishedAt: number | null;
+  /** The route's fixed name (never the path, a key or a value). */
+  readonly route: string;
+  readonly method: string;
+  /** The HTTP status answered; null when the outcome is unknown. */
+  readonly status: number | null;
+  /** The error code answered, if any. */
+  readonly error: string | null;
+  /** "unknown": admitted, but its answer was never recorded. */
+  readonly outcome: "done" | "unknown";
+  /** The server's request id, and the caller's own `x-request-id`. */
+  readonly requestId: string;
+  readonly clientRequestId: string | null;
+  /** The first 16 hex digits of the SHA-256 of its Idempotency-Key. */
+  readonly idempotencyKeyRef: string | null;
+  readonly auth: string;
+  /** A minted token's id, or an OAuth grant's, that made it. */
+  readonly tokenId: string | null;
+  readonly grantId: string | null;
+  /** How many keys it named, where its route says; null otherwise. */
+  readonly keys: number | null;
+  /**
+   * How many requests this entry stands for: repeats of the newest entry
+   * (same route, method, outcome, credential, and no Idempotency-Key)
+   * fold into it. `at` is the first one's admission, `lastAt` the last's.
+   */
+  readonly count: number;
+  readonly lastAt: number;
+}
+
+/** A page of the activity log, newest first. */
+export interface ActivityPage {
+  readonly entries: readonly ActivityEntry[];
+  /** Pass back for older entries; null at the end. */
+  readonly cursor: string | null;
+  /** False for `API_TOKEN`, whose requests are not recorded. */
+  readonly recorded: boolean;
 }
 
 const DEFAULT_ORIGIN = "https://stratadb.internal";
@@ -990,6 +1048,25 @@ export class Strata {
       signal: options.signal,
     });
     return json<Whoami>(response);
+  }
+
+  /**
+   * This client's own recent writes, newest first, from its activity log:
+   * what an agent did last, to pick up after a restart. A minted token
+   * sees its own entries only. `cursor` from the previous page reads
+   * older ones.
+   */
+  async activity(
+    page: { cursor?: string; limit?: number } = {},
+    options: CallOptions = {},
+  ): Promise<ActivityPage> {
+    const response = await this.send({
+      method: "GET",
+      path: "/me/activity",
+      query: { cursor: page.cursor, limit: page.limit },
+      signal: options.signal,
+    });
+    return json<ActivityPage>(response);
   }
 
   /**

@@ -10,6 +10,72 @@ changes.
 
 ### Unreleased
 
+- A kill switch for agents: `POST /admin/clients/<name>/suspend` (with an
+  optional `reason`, shown only to operators and never logged) and
+  `.../resume`, for an existing client (404 otherwise; deleting the
+  client ends its suspension). It refuses the client's requests wherever
+  they come from: the client token, an OIDC token, a minted token, an
+  OAuth access token, an MCP tool call; 403 `client_suspended` (new error
+  code, not retryable; for a write with an `Idempotency-Key` the message
+  says an earlier attempt with the key may have landed). **Instant for a
+  client with a write budget or the new policy option `exactSuspension:
+true`, within about 10 s for any other**: an exact client's writes are
+  admitted by its Budget object before they are routed (the call that
+  already counts a write budget), `suspend` waits up to 10 s for writes
+  admitted before and answers `drained`, and its writes fail closed (503
+  `unavailable`) when the object is unreachable. Any other named client
+  pays no call before its writes: each isolate keeps its suspension
+  answer for 10 s (one lookup per client and isolate every 10 s), it
+  fails open when the object is unreachable (logged `client gate
+unavailable`), and `suspend` answers `effectiveBy` (when the last write
+  let through has surely ended) with `drained: false`. Every answer adds
+  `exact` and `effectiveBy`. Reads stop within 10 s on both paths. A
+  suspended client may still release a lease, ack or release a claimed
+  queue item and revoke a minted token; a change set it proposed cannot
+  be approved until it is resumed (`client_suspended`). A suspension may
+  stop writes only (`scope: "writes"`) and may end by itself (`until` or
+  `forSeconds`, at most a year); `GET /whoami` stays open and shows
+  `{ since, until, scope }` and the policy's `exactSuspension`.
+  `API_TOKEN` has no gate and is not recorded. THREAT-MODEL.md S13 (I45,
+  I46, I49, N13); semguard `gated-data-routes`.
+- An activity log per client, in the same object: an entry per write let
+  through (route name, method, status or error code, request id, the
+  caller's `x-request-id`, a `logRef` of its `Idempotency-Key`, the
+  minted token's or OAuth grant's id, a key count where the route says),
+  never a key, path, value or account id; written after the response
+  (`waitUntil`). Repeats of the newest entry without an
+  `Idempotency-Key` fold into it (`count`, `lastAt`). For an exact
+  client a write whose answer never arrived becomes an `unknown` entry
+  after 60 s, never a made-up one; for any other the entry is sent once
+  and dropped (and logged) if the object is unreachable. An approved
+  change set is recorded in its proposer's log. The newest 10,000
+  entries, 30 days at most. `GET /me/activity` (MCP tool `my_activity`;
+  a minted token sees its own entries, an OAuth caller its grant's; MCP
+  resource `stratadb://me/activity`) and
+  `GET /admin/clients/<name>/activity`, which filters by `token`,
+  `grant`, `route`, `outcome` (`ok`, `failed`, `unknown`) and `since`.
+  Cost per write of a named client: one Durable Object call after the
+  response (in `waitUntil`), plus one before it for an exact client
+  (which a budgeted client already paid).
+- OAuth codes, grants, access and refresh tokens move from Workers KV
+  into the authorizing client's Budget object: a code is redeemed
+  exactly once and a refresh token rotates exactly once even under races,
+  a reuse revokes the grant and its tokens in the same step, and a
+  revocation (or deleting the client, which now revokes its grants in
+  the object) is seen at once by the isolate that made it and within
+  10 s by every other (each keeps a token's positive answer that long).
+  Codes and tokens carry the client's name
+  (`sdbc_`/`sdbo_`/`sdbr_<client>_...`). `GET /admin/oauth/grants` adds
+  `lastUsedAt` (to the minute), so an operator can see which connectors
+  are live; without `?client=` it pages, 50 clients holding a grant per
+  page (`cursor`), reading no client that holds none. THREAT-MODEL.md N12
+  narrowed to the legacy records and the consent form; I47, I48. Codes
+  and tokens issued before stay valid until they expire (checked in KV as
+  before); a legacy refresh token's next use moves its grant. Budget
+  migration 2 adds the tables (expand only). Rolling back past this
+  release leaves the grants made since in the objects, where the earlier
+  code does not look: their applications must connect again; suspensions
+  are not enforced by the earlier code.
 - Change sets: an agent stages key-value writes for a person's review
   (`POST /changesets`, Idempotency-Key required; MCP `changeset_propose`)
   and nothing is written or locked. The answer's `diff` shows per key its
@@ -1477,6 +1543,10 @@ structured logs, tracing and metrics. See the git history for details.
 
 ### Unreleased
 
+- `activity({ cursor?, limit? })` reads the caller's own activity log
+  (`GET /me/activity`), newest first; `ActivityEntry` has `count` and
+  `lastAt` for folded repeats. New error code `client_suspended`;
+  `whoami` adds `suspended` (`{ since, until, scope }`).
 - `changesets.propose(writes, { ttlSeconds?, idempotencyKey?, dryRun? })`
   and `changesets.status(id)`: stage writes for an operator's review and
   follow them (`Changeset`, `ChangesetDiffEntry`); `schemas(prefix?)`

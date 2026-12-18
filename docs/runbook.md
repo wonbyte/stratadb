@@ -415,6 +415,109 @@ one token and one `409 client_exists`, but can both answer 201, leaving
 only the later token working: list the clients after creating one and
 check its `createdAt`.
 
+### An agent misbehaves
+
+An agent (or a leaked token) is writing what it should not: a loop of
+refunds, a script deleting keys. Stop it first, look second, put things
+back third, and let it go again last.
+
+**1. Suspend it.** One call, admin token only; no deploy, no token
+rotation:
+
+```sh
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  "$URL/admin/clients/<name>/suspend" \
+  -d '{"reason":"refund loop, ticket 123"}'
+# {"client":"<name>","suspended":true,"since":...,"until":null,
+#  "scope":"all","exact":false,"effectiveBy":...,"drained":false,"inFlight":0}
+```
+
+It stops the client whichever credential it uses: its own token, tokens
+it minted for sub-agents, OAuth connectors (claude.ai, other MCP
+clients), a Worker's OIDC token, MCP tool calls. How fast depends on the
+client (`exact` in the answer):
+
+- `"exact":true` (a client with `writesPerHour` or `exactSuspension: true`
+  in its policy): from the answer on, no write of it is admitted.
+  `drained: true` means no write admitted before is still running; on
+  `drained: false`, send the same call again until it is true.
+- `"exact":false` (any other client): each Worker isolate learns of it
+  within 10 seconds, and a write let through just before may still run
+  for its time limit; `effectiveBy` (epoch ms, about 40 seconds on) is
+  when the last of them has surely ended. Wait until then before step 3.
+  If its object is unreachable, it is not stopped at all until the
+  object is back (the logs say `client gate unavailable`): for an agent
+  that must stop the instant you say so, create it with
+  `"policy":{"exactSuspension":true}`.
+
+Its reads (scope `"all"`) stop within 10 seconds either way. A
+suspended client may still release its leases, ack or release queue
+items it claimed and revoke tokens it minted, and a change set it
+proposed cannot be approved until it is resumed. The reason is kept for
+operators and never shown to the agent or logged. Variants:
+
+- `"scope":"writes"` stops its writes only, so the agent (or a person
+  driving it) can still read what it did.
+- `"forSeconds":600` (or `"until":<epoch ms>`) lifts it by itself after
+  ten minutes: a cool-off for an agent that is only too eager.
+
+The agent sees 403 `client_suspended` (not retryable) and, on
+`GET /whoami`, `suspended: { since, until, scope }`. Only an existing
+client can be suspended (404 otherwise); deleting the client ends its
+suspension.
+
+**2. See what it did.** Its activity log lists every write it was
+let through, newest first (repeats of the same request without an
+`Idempotency-Key` folded into one entry with a `count`): route name, method, status or error code,
+time, request id, the agent's own `x-request-id`, and a reference to its
+`Idempotency-Key`; never keys or values:
+
+```sh
+curl -s -H "$AUTH" "$URL/admin/clients/<name>/activity?limit=100"
+curl -s -H "$AUTH" "$URL/admin/clients/<name>/activity?outcome=ok&since=1767225600000"
+curl -s -H "$AUTH" "$URL/admin/clients/<name>/activity?route=%2Fledger%2Ftransfers"
+curl -s -H "$AUTH" "$URL/admin/oauth/grants?client=<name>"   # its connectors, last used
+```
+
+Filter by `route`, `outcome` (`ok`, `failed`, `unknown`), `since`, a
+minted token (`token=<id>`, an entry's `tokenId`) or an OAuth grant
+(`grant=<id>`, an entry's `grantId`); page with `cursor`. An `unknown` outcome was
+admitted but its answer never recorded: it may or may not have been
+applied. To see which keys it changed, follow the feed of each prefix
+it may write with `by=<name>`
+([Who wrote what](api.md#who-wrote-what)); request ids match the
+`request` lines of the logs.
+
+**3. Put things back.**
+
+- Key-value writes of the last five minutes: if you have a feed cursor
+  from before them (one your application keeps, or the agent took),
+  `POST /kv-undo` with that cursor, the prefix and `"by":"<name>"`, with
+  a data token that may write there: every key the agent changed goes
+  back, in one commit, and none that someone else wrote since
+  ([Undo](api.md#key-value)). Dry-run it first
+  (`X-Stratadb-Dry-Run: true`).
+- Older ones, or without a cursor: restore the keys from a backup
+  ([Putting back a few keys](#putting-back-a-few-keys)).
+- Ledger transfers are never undone: send each one back as a new
+  transfer; its entries name the client. A transfer held for approval
+  moved nothing: reject it ([Transfer approvals](#transfer-approvals)).
+
+**4. Decide.** Fix the cause (its prompt, its scope, its budget: give it
+the narrowest that works), then let it go:
+
+```sh
+curl -s -X POST -H "$AUTH" "$URL/admin/clients/<name>/resume"
+```
+
+An exact client's writes are admitted again at once; everything else
+within 10 seconds (an isolate that kept the suspended answer goes on
+refusing until then). If its token
+may have leaked, do not resume it: delete the client instead
+(`DELETE /admin/clients/<name>`, which also revokes its OAuth grants and
+the tokens it minted) and create a new one. Revoke a single connector
+with `DELETE /admin/oauth/grants/<name>/<grant id>`.
+
 ## Workers OIDC tokens
 
 A Worker with an [`oidc_tokens`
@@ -623,8 +726,13 @@ curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
 
 **A budgeted client gets 503 `unavailable` on every write.** Its Budget
 object could not be reached, and budgets fail closed. Look for
-`budget unavailable` in the logs; it passes when the object is back. A
-client without a budget is not affected.
+`client gate unavailable` (and, for a transfer budget, `budget
+unavailable`) in the logs; it passes when the object is back. A client
+with `exactSuspension: true` fails closed the same way. Any other client
+is not refused: its requests go through (its suspension, if any, is not
+checked while the object is unreachable and the isolate holds no
+answer), and the activity entries of its writes are dropped (`activity
+entry not recorded`).
 
 **Cut off a sub-agent** by revoking its token (the client that minted it:
 `DELETE /tokens/<id>`) or, for every token a client minted, by deleting

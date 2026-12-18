@@ -5,7 +5,16 @@ import worker from "../../src/index";
 import { DEFAULT_CONFIG, type RuntimeConfig } from "../../src/core/config";
 import { routeNameOf } from "../../src/core/observability";
 import { isOAuthPath } from "../../src/routes/oauth";
-import { pkceChallenge } from "../../src/worker/oauth";
+import { sha256Hex } from "../../src/core/digest";
+import { FULL_SCOPE } from "../../src/worker/clients";
+import { budgetFor, budgetName } from "../../src/budget/budget";
+import {
+  GRANT_CACHE_MS,
+  type Grant,
+  clearGrantCache,
+  pkceChallenge,
+  randomSecret,
+} from "../../src/worker/oauth";
 import { call, callAnonymous, callJson, unique } from "../support/helpers";
 
 /**
@@ -34,6 +43,7 @@ beforeAll(async () => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  clearGrantCache();
 });
 
 function form(fields: Record<string, string>): string {
@@ -853,8 +863,17 @@ describe("OAuth revocation", () => {
     expect(grants[0]).toMatchObject({
       client: client.name,
       clientName: "Test agent",
+      lastUsedAt: null,
     });
     expect(JSON.stringify(grants)).not.toContain(tokens.access_token);
+    // Its last use shows, to the minute, once a token of it is used.
+    const before = Date.now();
+    expect((await whoamiOver(tokens.access_token)).status).toBe(200);
+    const used = await call(`/admin/oauth/grants?client=${client.name}`);
+    const [usedGrant] = (
+      await used.json<{ grants: { lastUsedAt: number | null }[] }>()
+    ).grants;
+    expect(usedGrant?.lastUsedAt).toBeGreaterThanOrEqual(before);
 
     const asData = await callAnonymous("/admin/oauth/grants", {
       headers: { authorization: `Bearer ${env.API_TOKEN}` },
@@ -872,6 +891,42 @@ describe("OAuth revocation", () => {
     expect((await whoamiOver(tokens.access_token)).status).toBe(401);
     const empty = await call(`/admin/oauth/grants?client=${client.name}`);
     expect((await empty.json<{ grants: unknown[] }>()).grants).toEqual([]);
+  });
+
+  it("lists every client's grants page by page, reading only clients that hold one", async () => {
+    const holders = [
+      await scopedClient({ keys: [`{${unique("p1")}}:`] }),
+      await scopedClient({ keys: [`{${unique("p2")}}:`] }),
+    ];
+    for (const holder of holders) {
+      // semguard: -typescript/no-await-in-loop -- one grant each, in order
+      await exchange(await authorized(holder.token));
+    }
+    const without = await scopedClient({ keys: [`{${unique("p3")}}:`] });
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous one
+      const response: Response = await call(
+        `/admin/oauth/grants${cursor === null ? "" : `?cursor=${encodeURIComponent(cursor)}`}`,
+      );
+      expect(response.status).toBe(200);
+      // semguard: -typescript/no-await-in-loop -- as above
+      const page: { grants: { client: string }[]; cursor: string | null } =
+        await response.json();
+      seen.push(...page.grants.map((grant) => grant.client));
+      cursor = page.cursor;
+      pages += 1;
+    } while (cursor !== null && pages < 100);
+    expect(cursor).toBeNull();
+    for (const holder of holders) {
+      expect(seen).toContain(holder.name);
+    }
+    expect(seen).not.toContain(without.name);
+    const bad = await call("/admin/oauth/grants?cursor=not%20a%20cursor");
+    expect(bad.status).toBe(400);
+    await bad.body?.cancel();
   });
 
   it("revokes one grant by its id", async () => {
@@ -1108,5 +1163,220 @@ describe("OAuth callers keep their client's guard rails", () => {
     const response = await submit(page, { token: child });
     expect(response.status).toBe(400);
     expect(await response.text()).toContain("was not accepted");
+  });
+});
+
+describe("OAuth records in the authorizing client's object", () => {
+  const SECRET = /[A-Za-z0-9_-]{43}$/;
+
+  it("issues codes and tokens that name the authorizing client", async () => {
+    const client = await scopedClient({ keys: null });
+    const grant = await authorized(client.token);
+    expect(grant.code.startsWith(`sdbc_${client.name}_`)).toBe(true);
+    expect(SECRET.test(grant.code)).toBe(true);
+    const tokens = await exchange(grant);
+    expect(tokens.access_token.startsWith(`sdbo_${client.name}_`)).toBe(true);
+    expect(tokens.refresh_token.startsWith(`sdbr_${client.name}_`)).toBe(true);
+    expect((await whoamiOver(tokens.access_token)).result?.["client"]).toBe(
+      client.name,
+    );
+  });
+
+  it("redeems a code exactly once when two requests race", async () => {
+    const grant = await authorized();
+    const fields = {
+      grant_type: "authorization_code",
+      code: grant.code,
+      client_id: grant.clientId,
+      redirect_uri: REDIRECT,
+      code_verifier: grant.pkce.verifier,
+    };
+    const answers = await Promise.all([token(fields), token(fields)]);
+    const statuses = answers.map((a) => a.status).sort((x, y) => x - y);
+    expect(statuses).toEqual([200, 400]);
+    for (const answer of answers) {
+      await answer.body?.cancel();
+    }
+  });
+
+  it("rotates a refresh token exactly once when two requests race", async () => {
+    const grant = await authorized();
+    const tokens = await exchange(grant);
+    const fields = {
+      grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token,
+      client_id: grant.clientId,
+    };
+    const answers = await Promise.all([
+      token(fields),
+      token(fields),
+      token(fields),
+    ]);
+    const statuses = answers.map((a) => a.status).sort((x, y) => x - y);
+    expect(statuses).toEqual([200, 400, 400]);
+    for (const answer of answers) {
+      await answer.body?.cancel();
+    }
+  });
+
+  it("refuses a revoked grant's token at once in the isolate that revoked it", async () => {
+    const grant = await authorized();
+    const tokens = await exchange(grant);
+    expect((await whoamiOver(tokens.access_token)).status).toBe(200);
+    const revoked = await callAnonymous("/oauth/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form({ token: tokens.access_token, client_id: grant.clientId }),
+    });
+    expect(revoked.status).toBe(200);
+    await revoked.body?.cancel();
+    expect((await whoamiOver(tokens.access_token)).status).toBe(401);
+  });
+
+  it("refuses a grant revoked elsewhere once this isolate's answer is older than GRANT_CACHE_MS", async () => {
+    const client = await scopedClient({ keys: null });
+    const tokens = await exchange(await authorized(client.token));
+    expect((await whoamiOver(tokens.access_token)).status).toBe(200);
+    // As from another isolate: this one's cached answer is not cleared.
+    await budgetFor(env, budgetName(client.name)).oauthRevokeGrants(null);
+    expect((await whoamiOver(tokens.access_token)).status).toBe(200);
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + GRANT_CACHE_MS + 1);
+    expect((await whoamiOver(tokens.access_token)).status).toBe(401);
+  });
+
+  it("refuses a token naming a client that does not exist, creating nothing", async () => {
+    const madeUp = `sdbo_${unique("nobody").toLowerCase().slice(0, 30)}_${"A".repeat(43)}`;
+    expect((await whoamiOver(madeUp)).status).toBe(401);
+    const refresh = await token({
+      grant_type: "refresh_token",
+      refresh_token: madeUp.replace("sdbo_", "sdbr_"),
+      client_id: await register(),
+    });
+    expect(await oauthError(refresh)).toBe("invalid_grant");
+  });
+
+  it("honours a legacy KV access token, and moves its grant on refresh", async () => {
+    const clientId = await register();
+    const grantId = unique("g")
+      .replace(/[^A-Za-z0-9]/g, "")
+      .padEnd(22, "x")
+      .slice(0, 22);
+    const grant: Grant = {
+      id: grantId,
+      client: "default",
+      clientCreatedAt: null,
+      oauthClientId: clientId,
+      oauthClientName: "Test agent",
+      scope: FULL_SCOPE,
+      resource: RESOURCE,
+      createdAt: Date.now(),
+    };
+    const access = `sdbo_${randomSecret()}`;
+    const refresh = `sdbr_${randomSecret()}`;
+    const expiresAt = Date.now() + 3_600_000;
+    await env.CONFIG.put(
+      `oauth:grant:default:${grantId}`,
+      JSON.stringify(grant),
+    );
+    await env.CONFIG.put(
+      `oauth:access:${await sha256Hex(access)}`,
+      JSON.stringify({
+        client: "default",
+        grantId,
+        oauthClientId: clientId,
+        expiresAt,
+      }),
+    );
+    await env.CONFIG.put(
+      `oauth:refresh:${await sha256Hex(refresh)}`,
+      JSON.stringify({
+        client: "default",
+        grantId,
+        oauthClientId: clientId,
+        expiresAt,
+        used: false,
+      }),
+    );
+    expect((await whoamiOver(access)).status).toBe(200);
+
+    const refreshed = await token({
+      grant_type: "refresh_token",
+      refresh_token: refresh,
+      client_id: clientId,
+    });
+    expect(refreshed.status, await refreshed.clone().text()).toBe(200);
+    const moved = await refreshed.json<Tokens>();
+    expect(moved.access_token.startsWith("sdbo_default_")).toBe(true);
+    expect((await whoamiOver(moved.access_token)).status).toBe(200);
+    // The grant left KV for the object, and the legacy refresh token,
+    // presented again, revokes the grant where it now lives.
+    expect(await env.CONFIG.get(`oauth:grant:default:${grantId}`)).toBeNull();
+    const again = await token({
+      grant_type: "refresh_token",
+      refresh_token: refresh,
+      client_id: clientId,
+    });
+    expect(await oauthError(again)).toBe("invalid_grant");
+    expect((await whoamiOver(moved.access_token)).status).toBe(401);
+  });
+  it("stops an OAuth caller when its client is suspended, and shows it only its grant's activity", async () => {
+    const client = await scopedClient({ keys: null });
+    const first = await exchange(await authorized(client.token));
+    const second = await exchange(await authorized(client.token));
+    const key = `{${unique("oas")}}:k`;
+    async function call(accessToken: string, name: string, args: object) {
+      const response = await mcp(accessToken, "tools/call", {
+        name,
+        arguments: args,
+      });
+      expect(response.status).toBe(200);
+      return (
+        await response.json<{
+          result: {
+            isError?: boolean;
+            structuredContent: Record<string, unknown>;
+          };
+        }>()
+      ).result;
+    }
+    expect(
+      (await call(first.access_token, "kv_put", { key, value: "1" })).isError,
+    ).toBeUndefined();
+    expect(
+      (await call(second.access_token, "kv_put", { key, value: "2" })).isError,
+    ).toBeUndefined();
+    // Each connector sees its own writes only (its grant's), never keys.
+    const mine = await vi.waitFor(async () => {
+      const page = await call(first.access_token, "my_activity", {});
+      const entries = page.structuredContent["entries"] as unknown[];
+      expect(entries).toHaveLength(1);
+      return entries;
+    });
+    expect(JSON.stringify(mine)).not.toContain(key);
+
+    const suspended = await callJson(
+      "POST",
+      `/admin/clients/${client.name}/suspend`,
+      {},
+    );
+    expect(suspended.status).toBe(200);
+    await suspended.body?.cancel();
+    const refused = await call(first.access_token, "kv_put", {
+      key,
+      value: "3",
+    });
+    expect(refused.isError).toBe(true);
+    expect(refused.structuredContent["error"]).toBe("client_suspended");
+    const resumed = await callJson(
+      "POST",
+      `/admin/clients/${client.name}/resume`,
+      {},
+    );
+    expect(resumed.status).toBe(200);
+    await resumed.body?.cancel();
+    expect(
+      (await call(first.access_token, "kv_put", { key, value: "4" })).isError,
+    ).toBeUndefined();
   });
 });

@@ -207,6 +207,7 @@ type McpToolName =
   | "queue_stats"
   | "queue_dead"
   | "kv_undo"
+  | "my_activity"
   | "changeset_propose"
   | "changeset_status"
   | "schema_get"
@@ -1526,6 +1527,25 @@ const TOOLS: readonly Tool[] = [
     }),
   },
   {
+    name: "my_activity",
+    title: "What did I do last?",
+    description:
+      "Lists this client's own recent writes, newest first, from its activity log: each one's route name, method, status or error code, time, request id and Idempotency-Key reference, never keys or values. Use it after a restart to recover what was already done before redoing anything. An entry whose outcome is `unknown` may or may not have been applied: retry it with the same idempotency key. Pass the answer's `cursor` back for older entries.",
+    inputSchema: object({
+      cursor: {
+        type: "string",
+        description: "The `cursor` of the previous page, for older entries.",
+      },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: "/me/activity",
+      query: { cursor: opt(args, "cursor"), limit: opt(args, "limit") },
+    }),
+  },
+  {
     name: "whoami",
     title: "Describe this token",
     description:
@@ -1779,6 +1799,7 @@ async function callData(
     scope: ctx.scope,
     policy: ctx.policy,
     delegation: ctx.delegation,
+    grantId: ctx.grantId ?? null,
   });
 }
 

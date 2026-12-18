@@ -235,6 +235,8 @@ export interface Caller {
   readonly auth: CredentialKind;
   readonly policy: ClientPolicy;
   readonly delegation: Delegation | null;
+  /** An OAuth access token's grant id; null for any other credential. */
+  readonly grantId: string | null;
 }
 
 async function authenticate(
@@ -325,6 +327,7 @@ async function authenticate(
       auth: scope === "admin" ? "admin-token" : "api-token",
       policy: NO_POLICY,
       delegation: null,
+      grantId: null,
     };
   }
   if (client !== null) {
@@ -334,6 +337,7 @@ async function authenticate(
       auth: oidc ? "oidc" : delegated ? "oauth" : "client-token",
       policy: client.policy,
       delegation: null,
+      grantId: "grantId" in client ? (client.grantId as string) : null,
     };
   }
   if (child !== null) {
@@ -343,6 +347,7 @@ async function authenticate(
       auth: "delegated-token",
       policy: child.policy,
       delegation: child.delegation,
+      grantId: null,
     };
   }
   throw new DomainError(
