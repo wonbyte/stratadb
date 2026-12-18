@@ -41,6 +41,11 @@ idempotent(dryRunPrepareTransfer).
 % Writes keyed by an idempotency key or a transfer or transaction id.
 idempotent(commitKeys). idempotent(createAccount). idempotent(deleteValue).
 idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).
+% A proposal is keyed by its transfer id (coordinator.ts propose); a
+% budget reservation is retried only with a transfer id as its `ref`,
+% which counts it once (src/worker/budget.ts); their reads too.
+idempotent(propose). idempotent(transferStatus). idempotent(listApprovals).
+idempotent(reserve). idempotent(usage).
 idempotent(prepareTransfer). idempotent(commitTransfer). idempotent(abortTransfer).
 idempotent(prepareKvPart). idempotent(commitKvPart). idempotent(abortKvPart).
 % Leases and queues: reads, writes keyed by an idempotency key (a claim

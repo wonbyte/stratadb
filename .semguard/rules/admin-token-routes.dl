@@ -12,11 +12,14 @@
 % other module reads a token secret. The data
 % route modules (src/routes/kv.ts, routes/batch.ts,
 % routes/transactions.ts, routes/ledger.ts, routes/leases.ts,
-% routes/queues.ts, and routes/data.ts and
+% routes/queues.ts, routes/tokens.ts, and routes/data.ts and
 % routes/mcp.ts, which route to them) reach no operator action: not
 % the admin route modules, not the restore, audit, client, configuration
-% and OIDC settings functions, and not the Directory's or a shard's operator
-% methods. CONTRIBUTING.md, "Security rules".
+% and OIDC settings functions, not a coordinator's approval decisions and
+% listing (`decideApproval`, `listApprovals`: I32), and not the
+% Directory's or a shard's operator methods. A child token
+% (`clientOfChildToken`) is looked up only for `scope === "api"` too.
+% CONTRIBUTING.md, "Security rules".
 
 % `<x>.startsWith(ADMIN_PREFIX)`.
 admin_test(E) :-
@@ -102,14 +105,14 @@ found(File, Line, Name) :-
   !under(E, "api").
 found(File, Line, Name) :-
   ts:expr(E, _, call, Name, File, Line),
-  matchesRegex(Name, "^(clientOfToken|clientOfOidcToken)$"),
+  matchesRegex(Name, "^(clientOfToken|clientOfOidcToken|clientOfChildToken)$"),
   File = "src/worker/auth.ts",
   !under(E, "api").
 
 % What a data route module must not reach.
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|leases|queues|data|mcp)\.ts$").
+  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|leases|queues|data|mcp|tokens)\.ts$").
 operator_function(T) :-
   ref(_, T, _, _, _),
   matchesRegex(T, "^src/(routes/admin|routes/backup|operator/cluster-restore|operator/restore-keys|operator/audit|shard/promotion)\.ts#").
@@ -118,7 +121,7 @@ operator_function(T) :-
   matchesRegex(T, "^src/(worker/clients\.ts#(createClient|deleteClient|listClients)|core/config\.ts#(saveConfig|validateConfig)|worker/oidc\.ts#(saveOidcSettings|deleteOidcSettings|validateOidcSettings))$").
 operator_method(M) :-
   ts:expr(_, _, call, M, _, _),
-  matchesRegex(M, "^(rebalance|abortMoves|assignSlots|stepMoves|promote|promoteCluster|promoteCopy|fenceForPromotion|purgeAfterPromotion|sweepOrphans|trashOrphans|restoreFrom|advanceRestore|discardCopy|takeSnapshot|flushLog|trimRestoredCopy|settleRestoredHolds|settleRestoredKvParts|beginSlotExport|beginSlotImport|beginSlotTracking|importSlotPage|activateSlot|releaseSlot|abortSlotExport|abortSlotImport)$").
+  matchesRegex(M, "^(decideApproval|listApprovals|rebalance|abortMoves|assignSlots|stepMoves|promote|promoteCluster|promoteCopy|fenceForPromotion|purgeAfterPromotion|sweepOrphans|trashOrphans|restoreFrom|advanceRestore|discardCopy|takeSnapshot|flushLog|trimRestoredCopy|settleRestoredHolds|settleRestoredKvParts|beginSlotExport|beginSlotImport|beginSlotTracking|importSlotPage|activateSlot|releaseSlot|abortSlotExport|abortSlotImport)$").
 
 found(File, Line, Target) :-
   ref(_, Target, Kind, File, Line),

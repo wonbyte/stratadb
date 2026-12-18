@@ -20,7 +20,10 @@
 % `dryRunPrepareTransfer` (THREAT-MODEL.md, I27); the
 % callback is a function written in place (whose parameter can be
 % followed); and `coordinatorFor(...)` is only ever the receiver of a
-% `.run(...)` (a transfer) or `.runKv(...)` (a multi-slot commit) call. A
+% `.run(...)` (a transfer), `.propose(...)` (a transfer that waits for an
+% operator's approval: it can only hold the money, never decide it),
+% `.transferStatus(...)` (a read of one) or `.runKv(...)` (a multi-slot
+% commit) call; never `decideApproval`, an operator's (I32). A
 % new data RPC is added to the list here, where a reviewer sees it.
 % CONTRIBUTING.md, "Security rules".
 
@@ -78,10 +81,10 @@ coordinator_call(C, File, Line) :-
 run_receiver(C) :-
   ts:expr(M, _, member, P, _, _),
   ts:operand(M, 0, C),
-  matchesRegex(P, "^(run|runKv)$"),
+  matchesRegex(P, "^(run|runKv|propose|transferStatus)$"),
   ts:expr(Call, _, call, P, _, _),
   ts:operand(Call, 0, M).
-found(File, Line, "coordinatorFor used but to run or runKv") :-
+found(File, Line, "coordinatorFor used but to run, runKv, propose or transferStatus") :-
   coordinator_call(C, File, Line),
   !run_receiver(C).
 

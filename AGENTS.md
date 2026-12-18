@@ -61,21 +61,23 @@ or token. Run `cf` and Wrangler with `CF_SEND_TELEMETRY=false` and
 
 `src/` is grouped by component, and each folder imports only the folders
 before it in this order: `core/`, `slots/`, `cluster/`, `ledger/`, `kv/`,
-`backup/`, `coordinator/`, `shard/`, `directory/`, `worker/`, `operator/`,
-`routes/`; `src/index.ts` imports them all. A cycle between folders is
+`backup/`, `coordinator/`, `shard/`, `directory/`, `budget/`, `worker/`,
+`operator/`, `routes/`; `src/index.ts` imports them all. A cycle between folders is
 reported by semguard (`structure/no-module-cycles`).
 
 A request's path:
 
 - `src/index.ts` `route`: `/health` without credentials; otherwise
   `enforceRateLimit` (`src/worker/rate-limit.ts`), `requireBearerToken`
-  (`src/worker/auth.ts`, client tokens in `src/worker/clients.ts`, OIDC
-  tokens in `src/worker/oidc.ts`) and `refuseWritesWhenReadOnly` (runtime
+  (`src/worker/auth.ts`, client tokens and their `policy` in
+  `src/worker/clients.ts`, tokens a client minted in
+  `src/worker/delegation.ts`, OIDC tokens in `src/worker/oidc.ts`) and `refuseWritesWhenReadOnly` (runtime
   config, `src/core/config.ts`), then the route modules.
 - `src/routes/`: `data.ts` (`handleData`: the data routing, and
   `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
   `ledger.ts`, `undo.ts` (`POST /kv-undo`), `leases.ts`, `queues.ts`,
-  `whoami.ts` (data); `mcp.ts` (`POST /mcp`, an MCP server whose tools are
+  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts` (data); `mcp.ts`
+  (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
   `mcp-reaches-data-routes-only`); `admin.ts`, `backup.ts` (`/admin`,
   admin token only). Helpers:
@@ -108,7 +110,7 @@ Inside the Durable Objects:
   `src/backup/export.ts` (the opt-in export to a Basin Pipelines stream),
   `src/core/migrations.ts`, `src/core/digest.ts`.
 - Coordinators: `src/coordinator/coordinator.ts` (transfers' two-phase
-  commit, and the Durable Object class) and
+  commit, transfers waiting for approval, and the Durable Object class) and
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
   inside it).
 - Directory (`src/directory/directory.ts`, the class bound; it extends,
@@ -116,6 +118,9 @@ Inside the Durable Objects:
   (rebalancing, slot moves) and `store.ts` (tables, the map, KV publish,
   shard calls), so the RPC surface stays one): the orphan sweep
   (`src/directory/orphan-sweep.ts`) and the alarm.
+- Budget (`src/budget/budget.ts`): a client's write and spend counters,
+  one object per client (and per minted token with a budget), reserved
+  from `src/worker/budget.ts` before a request is routed.
 - Operator flows (`src/operator/`): `cluster-restore.ts`,
   `restore-keys.ts`, `audit.ts`.
 

@@ -78,6 +78,41 @@ client for it with `POST /admin/clients`
 A scope cannot be changed in place: delete the client and create it again,
 which issues a new token.
 
+## Guard rails beyond the scope
+
+A scope says what an agent may touch; a client's `policy` says how much
+and with whose say-so ([Guard rails for
+agents](api.md#guard-rails-for-agents)):
+
+```json
+{
+  "name": "treasury-agent",
+  "scope": { "ledger": "write", "accounts": ["treasury:"] },
+  "policy": {
+    "approval": { "transferOverMinor": 100000 },
+    "budget": { "transferMinorPerDay": 5000000, "writesPerHour": 2000 },
+    "delegation": true
+  }
+}
+```
+
+- **Approvals.** A transfer of more than `transferOverMinor` answers 202
+  `status: "pending_approval"`: the money is held, nothing has moved. The
+  agent follows it with `GET /ledger/transfers/<id>` (MCP
+  `transfer_status`) and never resends it under a new id; an operator
+  approves or rejects it (`/admin/approvals`), or it expires (a day by
+  default). An agent cannot approve its own transfer: no data token can.
+- **Budgets.** Past `transferMinorPerDay` minor units moved out in a UTC
+  day, or `writesPerHour` writes in a UTC hour, requests answer 429
+  `budget_exceeded` with `Retry-After` until the window resets: wait or
+  stop, and tell the user. `GET /whoami` shows what is left.
+- **Tokens for sub-agents.** With `delegation`, an agent can mint a
+  sub-agent a token of its own (`POST /tokens`, MCP `token_mint`) that is
+  narrower (a subset of its scope, its own smaller budget) and short-lived
+  (an hour by default, a day at most), and revoke it when the sub-agent
+  is done (`DELETE /tokens/<id>`, MCP `token_revoke`). A minted token
+  cannot mint.
+
 ## First call: whoami
 
 `GET /whoami` (MCP tool `whoami`) answers what the token may do: its
@@ -223,8 +258,8 @@ transaction read, 16 writes in a commit; a listing or feed page of at most
 ## What an agent cannot do
 
 No data token, and so no agent, reaches `/admin`: it cannot create or
-delete clients, change the configuration, rebalance, back up, restore or
-audit. No MCP tool calls an operator route. An agent sees only the keys
+delete clients, change the configuration, rebalance, back up, restore,
+audit or approve a transfer held for approval. No MCP tool calls an operator route. An agent sees only the keys
 and accounts its scope names, and a read-only agent changes nothing.
 
 ## For operators
@@ -233,6 +268,9 @@ and accounts its scope names, and a read-only agent changes nothing.
   (`DELETE /admin/clients/<name>`): its token stops working within about
   two minutes. To rotate, create a second client, move the agent to it,
   then delete the first ([runbook](runbook.md#tokens)).
+- **Hold large transfers for a person** with an approval policy, and cap
+  what an agent can spend or write with a budget; decide pending
+  approvals as in the [runbook](runbook.md#transfer-approvals).
 - **Keep tokens out of prompts and logs.** Put the token in the MCP
   client's configuration or an environment variable, never in a prompt,
   a chat or a file the agent can read back and repeat. stratadb itself

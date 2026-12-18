@@ -14,9 +14,16 @@
 
 import type { RuntimeConfig } from "../core/config";
 import { DomainError } from "../core/errors";
-import { dispatch, jsonResponse, type RequestContext } from "../worker/http";
+import {
+  dispatch,
+  jsonResponse,
+  STATUS_BY_CODE,
+  type RequestContext,
+} from "../worker/http";
+import { hasBudget, releaseBudget, reserveBudget } from "../worker/budget";
+import { handleTokens } from "./tokens";
 import { warmShardMap } from "../cluster/router";
-import { dryRunOf } from "../worker/dry-run";
+import { dryRunOf, isDryRun } from "../worker/dry-run";
 import { handleKv, handleKvChanges, handleKvCollection } from "./kv";
 import { handleKvUndo } from "./undo";
 import { handleBatch } from "./batch";
@@ -30,6 +37,7 @@ const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
 const TRANSACTIONS_PREFIX = "/transactions/";
 const BATCH_PREFIX = "/batch/";
+const TOKENS_PATH = "/tokens";
 const LEASES_PREFIX = "/leases/";
 const QUEUES_PREFIX = "/queues/";
 
@@ -99,17 +107,7 @@ export function refuseWritesWhenReadOnly(
   if (dryRunOf(ctx.request.method, path, ctx.request)) {
     return;
   }
-  if (
-    READ_METHODS.has(ctx.request.method) ||
-    path.startsWith(ADMIN_PREFIX) ||
-    path === MCP_PATH
-  ) {
-    return;
-  }
-  if (
-    ctx.request.method === "POST" &&
-    READ_ONLY_POST_PATHS.has(decodePath(path))
-  ) {
+  if (path.startsWith(ADMIN_PREFIX) || path === MCP_PATH || !writes(ctx)) {
     return;
   }
   if (ctx.scope.readOnly) {
@@ -126,11 +124,63 @@ export function refuseWritesWhenReadOnly(
   }
 }
 
+/** Whether a data request could change data: not a read. */
+function writes(ctx: RequestContext): boolean {
+  if (READ_METHODS.has(ctx.request.method)) {
+    return false;
+  }
+  return !(
+    ctx.request.method === "POST" &&
+    READ_ONLY_POST_PATHS.has(decodePath(ctx.url.pathname))
+  );
+}
+
+/**
+ * Counts a write against the client's write budget (`writesPerHour`,
+ * worker/budget.ts), before it is routed: over budget, 429
+ * `budget_exceeded` and nothing done. A write refused (any 4xx) did
+ * nothing and is given back; one that succeeded, or whose outcome is
+ * unknown (5xx), stays counted. A client without a write budget does not
+ * come here. Through `handleData`, so an MCP tool call is counted too.
+ */
+async function countedWrite(
+  ctx: RequestContext,
+  route: () => Promise<Response> | Response,
+): Promise<Response> {
+  const held = await reserveBudget(ctx, "write", 1);
+  let response: Response;
+  try {
+    response = await route();
+  } catch (error) {
+    if (error instanceof DomainError) {
+      const status = STATUS_BY_CODE[error.code];
+      if (status >= 400 && status < 500) {
+        await releaseBudget(ctx, held);
+      }
+    }
+    throw error;
+  }
+  if (response.status >= 400 && response.status < 500) {
+    await releaseBudget(ctx, held);
+  }
+  return response;
+}
+
 /**
  * Routes an authenticated data request: the key-value, batch, ledger,
- * transaction, lease and queue routes. Never /admin, never /mcp.
+ * transaction, lease, queue and token routes. Never /admin, never /mcp.
+ * A write of a client with a write budget (every request that is not a
+ * read: leases, queues and /kv-undo included) is counted first
+ * (`countedWrite`); a dry run writes nothing and is not counted.
  */
 export function handleData(ctx: RequestContext): Promise<Response> | Response {
+  if (writes(ctx) && !isDryRun(ctx.request) && hasBudget(ctx, "write")) {
+    return countedWrite(ctx, () => routeData(ctx));
+  }
+  return routeData(ctx);
+}
+
+function routeData(ctx: RequestContext): Promise<Response> | Response {
   const path = ctx.url.pathname;
   // Fetches the shard map hint (if this isolate's copy has expired) while
   // the rest of the request is prepared, instead of after it.
@@ -153,6 +203,13 @@ export function handleData(ctx: RequestContext): Promise<Response> | Response {
   }
   if (path === "/whoami") {
     return handleWhoami(ctx);
+  }
+  if (path === TOKENS_PATH || path.startsWith(`${TOKENS_PATH}/`)) {
+    const segments = path.slice(TOKENS_PATH.length + 1).split("/");
+    return (
+      handleTokens(ctx, path === TOKENS_PATH ? [] : segments.map(decodePath)) ??
+      notFound()
+    );
   }
   if (path === "/kv") {
     return handleKvCollection(ctx);

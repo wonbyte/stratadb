@@ -48,6 +48,8 @@ export const ERROR_CODES = [
   "lease_lost",
   "claim_lost",
   "queue_full",
+  "budget_exceeded",
+  "approval_refused",
   "overloaded",
   "unavailable",
   "misconfigured",
@@ -97,6 +99,21 @@ export class DomainError extends Error {
     this.name = "DomainError";
     this.code = code;
     this.details = details;
+  }
+}
+
+/**
+ * A domain error that knows when sending the request again can succeed
+ * (a budget's window resets then): the response's Retry-After, in
+ * seconds, instead of the default. Stays in this isolate: a Failure that
+ * crosses RPC carries only its code and reason.
+ */
+export class RetryLaterError extends DomainError {
+  readonly retryAfterSeconds: number;
+
+  constructor(code: ErrorCode, reason: string, retryAfterSeconds: number) {
+    super(code, reason);
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 

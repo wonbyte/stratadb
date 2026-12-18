@@ -42,7 +42,7 @@ import { DIRECTORY_NAME, SHARD_MAP_KV_KEY } from "./shard-map";
  * are named through the env's types (env.d.ts), not imported, so that
  * this module imports none of the objects' modules, which all import it.
  */
-type StubOf<K extends "SHARD" | "DIRECTORY" | "COORDINATOR"> =
+type StubOf<K extends "SHARD" | "DIRECTORY" | "COORDINATOR" | "BUDGET"> =
   Cloudflare.Env[K] extends DurableObjectNamespace<infer T>
     ? DurableObjectStub<T>
     : never;
@@ -84,6 +84,17 @@ export function coordinatorStub(
   name: string,
 ): StubOf<"COORDINATOR"> {
   return scoped(env, env.COORDINATOR).getByName(name);
+}
+
+/**
+ * A stub for the Budget object named `name`, in the deployment's
+ * jurisdiction. Clients name theirs with `budgetFor` (budget.ts).
+ */
+export function budgetStub(
+  env: Cloudflare.Env,
+  name: string,
+): StubOf<"BUDGET"> {
+  return scoped(env, env.BUDGET).getByName(name);
 }
 
 // The recorded jurisdiction

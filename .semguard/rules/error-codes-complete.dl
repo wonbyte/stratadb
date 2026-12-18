@@ -50,6 +50,8 @@ code("lease_held", "\"lease_held\"").
 code("lease_lost", "\"lease_lost\"").
 code("claim_lost", "\"claim_lost\"").
 code("queue_full", "\"queue_full\"").
+code("budget_exceeded", "\"budget_exceeded\"").
+code("approval_refused", "\"approval_refused\"").
 code("overloaded", "\"overloaded\"").
 code("unavailable", "\"unavailable\"").
 code("misconfigured", "\"misconfigured\"").

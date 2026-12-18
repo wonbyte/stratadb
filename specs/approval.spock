@@ -1,0 +1,256 @@
+// A transfer that waits for an operator's approval
+// (src/coordinator/coordinator.ts: propose, holdForApproval,
+// decideApproval, refuseApproval and the recovery alarm's expiry).
+//
+// A client's policy can say that a large transfer needs an operator. Its
+// coordinator records it with its approval pending, prepares both legs
+// (the money is held), and then does not decide: the attempt stays in
+// `preparing` while the approval is pending. Three things can end the
+// wait, each a compare-and-set on the approval still pending and the
+// attempt still preparing: the operator approves (only before the
+// approval expires: one that comes later expires it instead), the
+// operator rejects, or the alarm finds it expired. Approved, the next
+// prepare round decides commit and the legs are applied; rejected or
+// expired, the attempt is decided abort in the same step and the holds
+// are released.
+//
+// What must hold: of approve, reject and expiry exactly one takes
+// effect; the money moves at most once, and only for an approval given
+// before its expiry; a rejected or expired transfer moves nothing and,
+// once settled, holds nothing.
+//
+// Abstracted away: the two legs (one hold stands for both, as one
+// shard's prepare stands for each in specs/transfer.spock, which has the
+// two-phase commit itself); the shards' in-doubt polls (they answer
+// "pending" while the attempt prepares, and change nothing); retries of
+// the proposal (the record binds the transfer id: a retry joins it); and
+// the clock but for one step, the expiry passing.
+
+// Whether approve checks the expiry in the same step as the state.
+const EXPIRY_CHECKED: Bool;
+// Whether each decision is a compare-and-set on the approval pending.
+const DECISIONS_CAS: Bool;
+
+type Approval =
+    | Pending
+    | Approved
+    | Rejected
+    | Expired
+
+type Txn =
+    | Preparing
+    | Committing
+    | Committed
+    | Aborting
+    | Aborted
+
+struct State {
+    approval: Approval,
+    txn: Txn,
+    // Whether the legs are held (prepared, not yet applied or released).
+    held: Bool,
+    // Whether the legs were ever prepared: a released hold is not prepared
+    // again in this attempt.
+    prepared: Bool,
+    past_expiry: Bool,
+    // How many decisions took effect, and how many times money moved.
+    decisions: 0..=3,
+    moves: 0..=2,
+    // Whether an approve took effect after the expiry.
+    approved_late: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            approval: Pending,
+            txn: Preparing,
+            held: false,
+            prepared: false,
+            past_expiry: false,
+            decisions: 0,
+            moves: 0,
+            approved_late: false,
+        }
+    }
+
+    // A decision may take effect: with the compare-and-set, only on an
+    // approval still pending and an attempt still preparing.
+    fn open(self) -> Bool {
+        !DECISIONS_CAS || (self.approval == Pending && self.txn == Preparing)
+    }
+
+    // ---- The coordinator's prepare round ------------------------------------
+
+    // Both legs said "prepared". Pending: hold and wait. Approved: decide
+    // commit. Refused: the attempt is already aborting; nothing to decide.
+    action prepare(self) -> State {
+        require self.txn == Preparing && !self.prepared;
+        if self.approval == Approved {
+            Self {
+                ..self,
+                held: true,
+                prepared: true,
+                txn: Committing,
+            }
+        } else {
+            Self {
+                ..self,
+                held: true,
+                prepared: true,
+            }
+        }
+    }
+
+    // After an approve: the operator's call (or the alarm) runs another
+    // prepare round, which finds the legs held and decides commit.
+    action redrive(self) -> State {
+        require self.txn == Preparing && self.approval == Approved;
+        require self.prepared;
+        Self {
+            ..self,
+            txn: Committing,
+        }
+    }
+
+    // ---- The decisions ------------------------------------------------------
+
+    // Every decision requires `decisions < 3` only to bound the counter:
+    // the models that check it stop at the second.
+    action approve(self) -> State {
+        require self.open() && self.decisions < 3;
+        if EXPIRY_CHECKED && self.past_expiry {
+            // Too late: expires it instead.
+            self.refuse(Expired)
+        } else {
+            Self {
+                ..self,
+                approval: Approved,
+                decisions: self.decisions + 1,
+                approved_late: self.approved_late || self.past_expiry,
+            }
+        }
+    }
+
+    action reject(self) -> State {
+        require self.open() && self.decisions < 3;
+        self.refuse(Rejected)
+    }
+
+    action expire(self) -> State {
+        require self.past_expiry && self.open() && self.decisions < 3;
+        self.refuse(Expired)
+    }
+
+    // The approval out of pending and the attempt decided abort, in one
+    // step.
+    fn refuse(self, outcome: Approval) -> State {
+        Self {
+            ..self,
+            approval: outcome,
+            txn: Aborting,
+            decisions: self.decisions + 1,
+        }
+    }
+
+    action tick(self) -> State {
+        require !self.past_expiry;
+        Self {
+            ..self,
+            past_expiry: true,
+        }
+    }
+
+    // ---- Finishing the decided attempt --------------------------------------
+
+    // The legs applied: the hold becomes the transfer. Commit is decided
+    // only after the legs are prepared (committing_holds), so the legs are
+    // held here; applying one twice is a no-op (specs/transfer.spock).
+    action apply(self) -> State {
+        require self.txn == Committing;
+        Self {
+            ..self,
+            held: false,
+            moves: self.moves + 1,
+            txn: Committed,
+        }
+    }
+
+    action release(self) -> State {
+        require self.txn == Aborting;
+        Self {
+            ..self,
+            held: false,
+            txn: Aborted,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.prepare(),
+            self.redrive(),
+            self.approve(),
+            self.reject(),
+            self.expire(),
+            self.tick(),
+            self.apply(),
+            self.release(),
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn committing_holds(self) -> Bool {
+        self.txn != Committing || self.held
+    }
+
+    fn one_decision(self) -> Bool {
+        self.decisions <= 1
+    }
+
+    fn moves_at_most_once(self) -> Bool {
+        self.moves <= 1
+    }
+
+    fn moves_only_when_approved_in_time(self) -> Bool {
+        self.moves == 0 || (self.approval == Approved && !self.approved_late)
+    }
+
+    fn refused_moves_nothing_and_releases(self) -> Bool {
+        (self.approval != Rejected && self.approval != Expired)
+        || (self.moves == 0 && (self.txn != Aborted || !self.held))
+    }
+}
+
+model fixed {
+    const EXPIRY_CHECKED = true;
+    const DECISIONS_CAS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::committing_holds,
+        State::one_decision,
+        State::moves_at_most_once,
+        State::moves_only_when_approved_in_time,
+        State::refused_moves_nothing_and_releases,
+    ];
+    deadlock = false;
+}
+
+// An approve that does not look at the clock in its own step: the
+// operator approves an approval that has expired but that the alarm has
+// not refused yet, and money moves on an approval no longer valid.
+model approve_after_expiry {
+    ..fixed;
+    const EXPIRY_CHECKED = false;
+    expect = invariant(State::moves_only_when_approved_in_time);
+}
+
+// Decisions without the compare-and-set: two operators approve the same
+// transfer (or one approves after another rejected), and two decisions
+// take effect.
+model no_compare_and_set {
+    ..fixed;
+    const DECISIONS_CAS = false;
+    expect = invariant(State::one_decision);
+}

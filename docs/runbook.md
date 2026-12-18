@@ -309,6 +309,14 @@ last check.
   on the other version can find the method it needs missing: the
   Directory logs `promotion waits for shards not yet upgraded` and retries
   until every shard runs the new code, while the source's slots answer 503. Let the promotion finish (or be abandoned) first.
+- **Decide pending transfer approvals before rolling back** past the
+  release that added them (`GET /admin/approvals` empty). Older
+  coordinator code does not know the approval columns: it would treat a
+  transfer waiting for approval as an ordinary prepared one and commit
+  it. During the deploy that adds them, a Worker on the new code proposes
+  to a coordinator still on the old one, which has no `propose`: the
+  request fails (503, nothing moved) rather than running unapproved; the
+  client retries with the same key.
 - **Never rebalance during a deploy or a rollback**, and wait for one in
   progress (`GET /admin/shard-map` shows its moves) to finish first. A
   slot copied from a shard on older code to one on newer code is
@@ -578,6 +586,51 @@ minute. If `pendingHolds` is zero and transfers remain unpaired, treat it
 as data corruption: set `readOnly` (and stop the callers if writes must not
 get through at all, as above), keep the audit output, and restore the
 affected shards from backup into new shards to compare.
+
+### Transfer approvals
+
+A client whose policy has an `approval` gets 202 `pending_approval` for a
+transfer over its threshold: its money is held on both shards, nothing
+has moved, and it waits for you (docs/api.md, "Guard rails for agents").
+
+```sh
+curl -s -H "authorization: Bearer $ADMIN_TOKEN" "$URL/admin/approvals"
+curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
+  "$URL/admin/approvals/<approvalId>/approve"     # or .../reject
+```
+
+- Each entry names the transfer, its accounts and amount, the `client`
+  that proposed it and its `expiresAt`. Check it with whoever owns the
+  agent before approving: the agent cannot approve its own transfer, so
+  you are the guard rail.
+- `decided: true` means your call took effect; `false` that the approval
+  was already decided, or had expired (an approve after the expiry
+  expires it). Sending a decision twice is harmless.
+- Approved, the transfer commits under its transfer id, once, and the
+  agent's retry or `GET /ledger/transfers/<id>` shows `committed`. If a
+  shard was unreachable, it shows `approved` or `committing` and the
+  coordinator's alarm finishes it.
+- Rejected or expired, the holds are released and nothing moves; the
+  agent's retries answer 409 `approval_refused` for the next day. A
+  rejected transfer is not given back to the client's budget.
+- A pending approval keeps its holds, and its shards ask its coordinator
+  about them every few seconds, until it is decided: do not leave many
+  waiting for their whole `ttlSeconds`. Holds count in the audit's
+  `pendingHolds` while they wait.
+- The log has `transfer approval decided` (with the decision) and the
+  /admin audit line `approval decided`, never the transfer's or the
+  account's id, only `transferRef`.
+
+**A budgeted client gets 503 `unavailable` on every write.** Its Budget
+object could not be reached, and budgets fail closed. Look for
+`budget unavailable` in the logs; it passes when the object is back. A
+client without a budget is not affected.
+
+**Cut off a sub-agent** by revoking its token (the client that minted it:
+`DELETE /tokens/<id>`) or, for every token a client minted, by deleting
+the client (`DELETE /admin/clients/<name>`), which revokes them with it.
+A minted token appears in the request log as `tokenId`, beside its
+client's name.
 
 ## Backup and restore
 

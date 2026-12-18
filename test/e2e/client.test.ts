@@ -1087,6 +1087,111 @@ describe("client: ledger", () => {
   });
 });
 
+describe("client: guard rails", () => {
+  async function policyClient(
+    policy: unknown,
+    scope?: unknown,
+  ): Promise<Strata> {
+    const name = unique("client-guard").toLowerCase().slice(0, 32);
+    const response = await callJson("POST", "/admin/clients", {
+      name,
+      scope,
+      policy,
+    });
+    expect(response.status).toBe(201);
+    const { token } = await response.json<{ token: string }>();
+    return client({ token });
+  }
+
+  it("follows a transfer held for approval", async () => {
+    const db = await policyClient(
+      { approval: { transferOverMinor: 10 } },
+      { ledger: "system" },
+    );
+    const bank = uniqueOnShard("client-bank", "shard-0");
+    const alice = uniqueOnShard("client-alice", "shard-1");
+    await client().ledger.openAccount(bank, "system");
+    await client().ledger.openAccount(alice);
+    const id = unique("client-held");
+    expect(
+      await db.ledger.transfer(
+        { from: bank, to: alice, amount: 50, id },
+        { dryRun: true },
+      ),
+    ).toMatchObject({ dryRun: true, status: "pending_approval" });
+    expect(await db.ledger.transferStatus(id)).toBeNull();
+    const held = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 50,
+      id,
+    });
+    expect(held).toMatchObject({
+      transferId: id,
+      status: "pending_approval",
+      replayed: false,
+    });
+    expect(held.approvalId).toMatch(/^apr_/);
+    expect(await db.ledger.transferStatus(id)).toMatchObject({
+      status: "pending_approval",
+      approvalId: held.approvalId,
+    });
+    expect(await db.ledger.transferStatus(unique("client-none"))).toBeNull();
+
+    const decided = await exports.default.fetch(
+      new Request(
+        `https://stratadb.test/admin/approvals/${held.approvalId ?? ""}/reject`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+        },
+      ),
+    );
+    expect(decided.status).toBe(200);
+    await decided.body?.cancel();
+    const refused = await db.ledger
+      .transfer({ from: bank, to: alice, amount: 50, id })
+      .catch((error: unknown) => error);
+    expect(refused).toMatchObject({ status: 409, code: "approval_refused" });
+
+    const small = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 5,
+    });
+    expect(small.status).toBe("committed");
+  });
+
+  it("mints, lists and revokes a token for a sub-agent, and stops at its budget", async () => {
+    const db = await policyClient({
+      delegation: true,
+      budget: { writesPerHour: 3 },
+    });
+    const minted = await db.mintToken({
+      label: "helper",
+      ttlSeconds: 300,
+      scope: { ledger: "read" },
+    });
+    expect(minted.token).toMatch(/^sdbt_/);
+    const sub = client({ token: minted.token });
+    expect(await sub.whoami()).toMatchObject({
+      auth: "delegated-token",
+      expiresAt: minted.expiresAt,
+    });
+    expect((await db.listTokens()).map((one) => one.id)).toEqual([minted.id]);
+    await db.revokeToken(minted.id);
+    expect(await db.listTokens()).toEqual([]);
+
+    // The mint was one write, the revoke another: one left.
+    await db.kv.put(unique("client-budget"), "v");
+    const over = await db.kv
+      .put(unique("client-budget"), "v")
+      .catch((error: unknown) => error);
+    expect(over).toMatchObject({ status: 429, code: "budget_exceeded" });
+    expect(asStrataError(over).retryAfter).toBeGreaterThan(0);
+  });
+});
+
 describe("client: dry runs, attribution and undo", () => {
   it("dry-runs writes, writing nothing", async () => {
     const db = client();

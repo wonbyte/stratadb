@@ -90,7 +90,10 @@ describe("routeNameOf", () => {
     // A path that only starts like a route is no route of its own.
     ["/batch/get/extra", "other"],
     ["/transactions/read/extra", "other"],
-    ["/ledger/transfers/extra", "other"],
+    ["/ledger/transfers/a/b", "other"],
+    ["/ledger/transfers/t-1", "/ledger/transfers/status"],
+    ["/tokens", "/tokens"],
+    ["/tokens/0123456789abcdef", "/tokens/id"],
     ["/ledger/accounts", "other"],
     ["/ledger/accounts/", "other"],
     ["/ledger/accounts/alice/entries/extra", "other"],

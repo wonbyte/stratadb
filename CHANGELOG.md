@@ -10,6 +10,34 @@ changes.
 
 ### Unreleased
 
+- Guard rails for AI agents, set by the operator on a client as its
+  `policy` (`POST /admin/clients`; a client without one is unchanged).
+  **Approvals**: a transfer over `approval.transferOverMinor` (out of the
+  accounts under `approval.accounts`) is proposed to its coordinator,
+  which holds both legs and waits: it answers 202 `pending_approval` with
+  an `approvalId`. `GET /admin/approvals` lists them;
+  `POST /admin/approvals/<id>/approve` commits one exactly once,
+  `.../reject` releases its holds; one undecided for `ttlSeconds` (a day
+  by default) expires. A rejected or expired transfer's retries answer
+  409 `approval_refused`. `GET /ledger/transfers/<id>` (MCP
+  `transfer_status`) says where a coordinated transfer stands.
+  **Budgets**: `budget.transferMinorPerDay` and `budget.writesPerHour`,
+  counted per UTC day and hour in a new Durable Object class, `Budget`
+  (binding `BUDGET`, a new `exports` entry: this deploy cannot be rolled
+  back across), refused with 429 `budget_exceeded` and `Retry-After`
+  until the window resets, failing closed (503) when the counter cannot
+  be reached. **Minted tokens**: with `delegation: true`, a client mints
+  short-lived (at most a day), narrower tokens for sub-agents
+  (`POST /tokens`, `GET /tokens`, `DELETE /tokens/<id>`; MCP `token_mint`,
+  `token_list`, `token_revoke`), which cannot mint in turn and end with
+  their client. `GET /whoami` shows the policy, what is left of each
+  budget, and a minted token's parent and expiry. Coordinator migration
+  9 adds the approval columns (expand only). THREAT-MODEL.md S11
+  (I32 to I34), `specs/approval.spock`, semguard
+  `approvals-decided-by-operators`. Decide pending approvals before
+  rolling back past this release (docs/runbook.md). A dry run of a transfer the policy would hold answers
+  `outcome: "would_pend_approval"`, proposing nothing; dry runs spend no
+  budget; lease, queue and undo writes count as writes.
 - Dry runs: every write (`PUT` and `DELETE /kv/<key>`, `POST
 /transactions/commit`, `PUT /ledger/accounts/<id>`, `POST
 /ledger/transfers`, `POST /kv-undo`) takes `X-Stratadb-Dry-Run: true`,
@@ -1383,6 +1411,14 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `ledger.transfer` answers a transfer held for approval with
+  `status: "pending_approval"`, its `approvalId` and `expiresAt` (a
+  committed one has `status: "committed"`); `ledger.transferStatus(id)`
+  follows it. `mintToken`, `listTokens` and `revokeToken` manage tokens
+  for sub-agents. New error codes `budget_exceeded` and
+  `approval_refused`; `whoami` adds `policy`, `budget`, `delegatedFrom`
+  and `expiresAt`, and `auth` may be `"delegated-token"`.
 
 - `dryRun: true` on `kv.put`, `kv.delete`, `transactions.commit`,
   `ledger.openAccount`, `ledger.transfer` and `kv.undo` checks the write

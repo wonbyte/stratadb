@@ -11,8 +11,9 @@
  * make it `API_TOKEN` and delete the `_NEXT` secret.
  *
  * Data routes also accept per-client tokens that an operator creates and
- * revokes at run time (see clients.ts), and Workers OIDC tokens from a
- * Worker bound to a client (see oidc.ts). The shared `API_TOKEN` counts as
+ * revokes at run time (see clients.ts), short-lived child tokens a client
+ * mints for a sub-agent (see delegation.ts), and Workers OIDC tokens from
+ * a Worker bound to a client (see oidc.ts). The shared `API_TOKEN` counts as
  * the client "default".
  */
 
@@ -20,9 +21,13 @@ import {
   clientOfToken,
   DEFAULT_CLIENT,
   FULL_SCOPE,
+  NO_POLICY,
+  type ClientPolicy,
   type ClientScope,
   type CredentialKind,
+  type Delegation,
 } from "./clients";
+import { clientOfChildToken } from "./delegation";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { clientOfOidcToken, looksLikeJwt } from "./oidc";
@@ -176,6 +181,8 @@ export async function requireBearerToken(
   readonly client: string;
   readonly scope: ClientScope;
   readonly auth: CredentialKind;
+  readonly policy: ClientPolicy;
+  readonly delegation: Delegation | null;
 }> {
   const secret = secretFor(env, scope);
   const name: "ADMIN_TOKEN" | "API_TOKEN" = secret.name;
@@ -223,9 +230,11 @@ export async function requireBearerToken(
   // token shaped like a JWT is checked as a Workers OIDC token too (data
   // routes only): no client token has that shape (`sdb_...`, no dots).
   const oidc = presented !== undefined && looksLikeJwt(presented);
-  const [current, upcoming, client] =
+  // A child token (`sdbt_...`) matches neither a client token's pattern
+  // nor a JWT's, so at most one of the lookups below finds anything.
+  const [current, upcoming, client, child] =
     presented === undefined
-      ? [false, false, null]
+      ? [false, false, null, null]
       : await Promise.all([
           secretsMatch(presented, expected),
           next ? secretsMatch(presented, next) : Promise.resolve(false),
@@ -234,12 +243,17 @@ export async function requireBearerToken(
               ? clientOfOidcToken(env, presented, requestId, beforeLookup)
               : clientOfToken(env, presented, beforeLookup)
             : Promise.resolve(null),
+          scope === "api"
+            ? clientOfChildToken(env, presented, beforeLookup)
+            : Promise.resolve(null),
         ]);
   if (current || upcoming) {
     return {
       client: scope === "admin" ? "admin" : DEFAULT_CLIENT,
       scope: FULL_SCOPE,
       auth: scope === "admin" ? "admin-token" : "api-token",
+      policy: NO_POLICY,
+      delegation: null,
     };
   }
   if (client !== null) {
@@ -247,6 +261,17 @@ export async function requireBearerToken(
       client: client.name,
       scope: client.scope,
       auth: oidc ? "oidc" : "client-token",
+      policy: client.policy,
+      delegation: null,
+    };
+  }
+  if (child !== null) {
+    return {
+      client: child.name,
+      scope: child.scope,
+      auth: "delegated-token",
+      policy: child.policy,
+      delegation: child.delegation,
     };
   }
   throw new DomainError(

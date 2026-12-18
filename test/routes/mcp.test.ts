@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import packageText from "../../package.json?raw";
 import { DEFAULT_CONFIG, type RuntimeConfig } from "../../src/core/config";
-import { FULL_SCOPE } from "../../src/worker/clients";
+import { FULL_SCOPE, NO_POLICY } from "../../src/worker/clients";
 import type { RequestContext } from "../../src/worker/http";
 import {
   answerMcp,
@@ -185,6 +185,10 @@ describe("MCP protocol", () => {
       "ledger_get_account",
       "ledger_list_entries",
       "ledger_transfer",
+      "transfer_status",
+      "token_mint",
+      "token_list",
+      "token_revoke",
       "lease_acquire",
       "lease_renew",
       "lease_release",
@@ -210,6 +214,8 @@ describe("MCP protocol", () => {
       "lease_get",
       "queue_stats",
       "queue_dead",
+      "transfer_status",
+      "token_list",
       "whoami",
     ]);
     for (const entry of listed.tools) {
@@ -229,13 +235,15 @@ describe("MCP protocol", () => {
       byName.get("ledger_create_account")?.annotations["destructiveHint"],
     ).toBe(false);
     expect(byName.get("kv_undo")?.annotations["destructiveHint"]).toBe(true);
-    // Every key-value and ledger write tool takes a dry run; the lease
-    // and queue routes have none.
+    // Every key-value and ledger write tool takes a dry run; the lease,
+    // queue and token routes have none.
     for (const entry of listed.tools) {
       expect(
         entry.inputSchema.properties?.["dry_run"] !== undefined,
         entry.name,
-      ).toBe(!reads.has(entry.name) && !/^(lease|queue)_/.test(entry.name));
+      ).toBe(
+        !reads.has(entry.name) && !/^(lease|queue|token)_/.test(entry.name),
+      );
     }
     expect(
       byName.get("transaction_commit")?.annotations["idempotentHint"],
@@ -786,6 +794,8 @@ describe("MCP tool requests (injected route)", () => {
       client: "default",
       auth: "api-token",
       scope: FULL_SCOPE,
+      policy: NO_POLICY,
+      delegation: null,
     };
   }
 
