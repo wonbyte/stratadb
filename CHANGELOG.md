@@ -10,6 +10,55 @@ changes.
 
 ### Unreleased
 
+- Search for agents, opt-in per prefix: `PUT /admin/search/<prefix>`
+  (`{ "text"?, "embed"? }`: the JSON fields to index, or the whole value)
+  has each shard keep an FTS5 index (contentless: the text is not stored
+  twice) of the values under it, built from
+  what is there, then kept up from the change log by the shard's alarm
+  (resumable, in bounded batches, with backoff; deletes and expiry remove
+  entries; a promotion, a restore or records missing from the log
+  rebuild it from the data, as does an index more than 200,000 records
+  behind, so that it never holds the log back for good; a slot move's
+  target indexes the slot).
+  `POST /search` `{ query, prefix?, mode?, limit? }` answers `{ key,
+version, score, snippet? }` best first and the index's lag for the
+  keys searched: `text` (each hit scored from its own text, never from
+  keys outside the token's scope), `semantic` (Workers AI embeddings in
+  Vectorize, when the operator binds `AI` and `SEARCH_VECTORS`; each
+  shard keeps and deletes its own vectors, removed prefixes and moved
+  slots included) or `hybrid` (reciprocal rank fusion). The token's scope
+  is applied before anything is asked, the vector query is filtered to
+  its prefixes, and every hit is checked against the data as it is now;
+  a snippet comes only from the version the index read. A read: allowed for read-only tokens and
+  in maintenance, refused for a suspended client. New error code
+  `search_unavailable` (409); MCP tool `search`.
+- Change push, opt-in per prefix: with a queue producer bound as
+  `CHANGES_QUEUE` and `PUT /admin/push/<prefix>` (`{ "values"? }`), each
+  shard sends every change committed under the prefix to the queue from
+  its alarm, at least once, in each slot's commit order (`slot`, `seq`),
+  with the writer (`by`); values up to 32 KiB, larger ones as `{ large:
+true, size }`. Never silent: a backlog past 200,000 records or 256 MiB
+  while the queue refuses, or records missing from the log, become a
+  `gap` message; a promotion sends `superseded` (per slot, with the
+  highest discarded `seq`). Messages: `docs/push/message-schema.json`;
+  a consumer that applies them exactly once in effect:
+  `examples/queue-consumer/`. Modelled in `specs/push.spock`.
+- Both are off until an operator sets a prefix: nothing more is done on
+  the write path, no binding is called and nothing is created. Shard
+  migration 32 adds the feed settings, the search index (FTS5) and the
+  push's cursor and markers; Directory migration 11 the feed settings and
+  which shards have them (expand only: the previous release ignores
+  them; the change log keeps what is not yet indexed or pushed only while
+  a feed is on). `GET /admin/search` and `GET /admin/push` show each
+  shard's progress; metrics `search` and `push` (blob2 the outcome); log
+  lines `search backlog` and `push backlog` when either trails the log by
+  10,000 records. The Directory hands settings to shards that missed them
+  after its move and promotion steps, one try of at most 5 s each. With
+  `JURISDICTION` set, the bindings are not used unless
+  `FEEDS_LEAVE_JURISDICTION` repeats it. THREAT-MODEL.md S15 (I55-I59);
+  semguard `feed-bindings-confined`. The runbook's latency queries and
+  `scripts/latency-check.mjs` leave out the `export`, `search` and `push`
+  data points, which are not requests.
 - Per-agent metrics: each request's Analytics Engine data point adds
   `blob9`, the kind of credential (`api-token`, `client-token`,
   `delegated-token`, `oidc`, `oauth`, `admin-token`), and `blob10`, the
@@ -26,7 +75,8 @@ changes.
   local Worker (`npm run dev`; it refuses any other host) and prints PASS
   or FAIL per step: whoami, a dry run, an idempotent retry, a schema
   violation's shape, `retryable` and `hint`, MCP `tools/list`, a change
-  set, a lease and its fence, the activity log. Its steps
+  set, a lease and its fence, a text search (on a prefix it indexes and
+  removes again; text search needs no binding), the activity log. Its steps
   (`scripts/agents-local.mjs`) run in the test suite too.
 - `scripts/playground.mjs`: a narrated multi-agent demo against a local
   Worker: a planner mints tokens for two workers, which claim from a
@@ -37,13 +87,15 @@ changes.
 - Docs for agents: a "Built for AI agents" section near the top of the
   README (and so of the docs site's home page), with a diagram and a
   linked list of the features; docs/agents.md reorganised as one
-  walkthrough that opens with a five-minute local quickstart; llms.txt
-  names the agent features.
-- Docs fixes: `GET /whoami`'s `auth` can be `"oauth"` (through MCP); the
+  walkthrough that opens with a five-minute local quickstart, with one
+  search step and the change push for consumers; llms.txt names the
+  agent features, search and the change push; client/README.md has
+  agent examples, search among them.
+- Docs fixes: the README no longer lists full-text search as "not a
+  fit"; `GET /whoami`'s `auth` can be `"oauth"` (through MCP); the
   runbook's request metrics queries and `scripts/latency-check.mjs` no
-  longer count the export's data points as requests (they exclude every
-  `index1` that is not a request: `transfer`, `export`, and the `search`
-  and `push` of the coming feeds).
+  longer count the export's data points as requests (with the feeds
+  below: they leave out `transfer`, `export`, `search` and `push`).
 
 - A kill switch for agents: `POST /admin/clients/<name>/suspend` (with an
   optional `reason`, shown only to operators and never logged) and
@@ -1599,7 +1651,7 @@ features. Nothing is removed; one change of behaviour, marked.
   `cursor_expired`, `misconfigured` (after which `outcomeUnknown` is
   false), `lease_held`, `lease_lost`, `claim_lost`, `queue_full`,
   `budget_exceeded`, `approval_refused`, `client_suspended`,
-  `changeset_required` and `schema_violation`.
+  `changeset_required`, `schema_violation` and `search_unavailable`.
 - **Dry runs.** `dryRun: true` on `kv.put`, `kv.delete`,
   `transactions.commit`, `ledger.openAccount`, `ledger.transfer`,
   `kv.undo` and `changesets.propose` checks the write and writes nothing;
@@ -1632,6 +1684,13 @@ features. Nothing is removed; one change of behaviour, marked.
   `ledger.transferStatus(id)` follows it (`TransferStatus`). `mintToken`,
   `listTokens` and `revokeToken` manage tokens for sub-agents
   (`ChildToken`).
+- **Search.** `search(query, { prefix?, mode?, limit? })`
+  (`POST /search`, opt-in per prefix on the server) answers a
+  `SearchAnswer`: `mode`, `results` (`SearchHit`: `key`, `version`,
+  `score`, and `snippet` for a text match, optional: absent while the
+  index has not read that version yet) and `index`, how far the index
+  trails the data (`null` when the token may read no key)
+  (`SearchOptions`). New error code `search_unavailable`.
 - **Fixes.** `kv.watchPrefix` with a wait of 0 (`waitSeconds: 0`, or a
   `timeoutMs` under 3,000) asked a quiet prefix again at once, without
   end, until it was rate limited; an empty page that did not wait is now

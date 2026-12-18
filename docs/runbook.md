@@ -943,6 +943,79 @@ curl -s -X DELETE -H "authorization: Bearer $ADMIN_TOKEN" \
   data restored from before a schema existed comes back as it was.
 - **Logs.** A refused write never logs its key or value.
 
+### Search and change push
+
+Both are off until you set a prefix, and cost nothing until then
+(docs/deploying.md, "Enable search" and "Enable change push", says what
+to create first; docs/api.md, "Search" and "Change push", what they do).
+
+```sh
+# Index a prefix for text search (the whole value), or only some fields.
+curl -s -X PUT -H "$AUTH" -H "content-type: application/json" \
+  -d '{"text":true}' "$URL/admin/search/notes/"
+# Push its changes to the CHANGES_QUEUE binding, values included.
+curl -s -X PUT -H "$AUTH" -H "content-type: application/json" \
+  -d '{"values":true}' "$URL/admin/push/orders/"
+# Where each shard stands.
+curl -s -H "$AUTH" "$URL/admin/search"
+curl -s -H "$AUTH" "$URL/admin/push"
+# Stop: the index's entries are removed; the push stops sending.
+curl -s -X DELETE -H "$AUTH" "$URL/admin/search/notes/"
+curl -s -X DELETE -H "$AUTH" "$URL/admin/push/orders/"
+```
+
+- **Settings reach every shard.** Each answer has `shards`, `synced`
+  and `pending`. A shard that did not answer is tried again from the
+  Directory's alarm about a minute later, after the alarm's move and
+  promotion steps, once and for at most 5 seconds (log `feed settings not
+handed to every shard; retrying`); a slot move to it, or a promotion of
+  it, waits until it has them. `GET` shows each shard's `version`: all
+  should match the answer's.
+- **Search progress.** Per shard: `indexedLsn` against `currentLsn` (the
+  log records still to index), `rebuilding` (prefixes being built from
+  the data), `vectorQueue` (keys waiting to be embedded) and `documents`.
+  Agents see the lag of the keys they search in each answer's `index`. A new prefix is
+  built from what is there, a few hundred keys per alarm run, so a large
+  one takes a while. `search indexing failed` (by the error's name) means
+  a run failed and is tried again with backoff, from 15 seconds up to 10
+  minutes; with vectors, the usual cause is Workers AI or Vectorize
+  refusing (check their limits in the dashboard). `search found change
+records missing from the log; rebuilding` is not an error to act on:
+  the shard rebuilds its index from the data. `search backlog: the index
+trails the change log` (each alarm run, from 10,000 records behind)
+  means indexing does not keep up with writes, and holds the log back;
+  past 200,000 records the shard stops following the log and rebuilds
+  from the data instead (`search index too far behind the log; rebuilding
+from the data`), so the log can be trimmed again. Removing a prefix
+  deletes its vectors first: the index stays `active` in a shard until
+  they are gone.
+- **Push progress.** Per shard: `active` (a prefix and the binding are
+  both there), `pushedLsn`, `backlogRecords` and `retrying`. `push to the
+changes queue failed` means the queue refused a send: the changes are
+  kept and sent again with backoff, up to 200,000 records or 256 MiB per
+  shard. Past that, `push backlog too large: changes skipped, gap sent`:
+  consumers get a `gap` message and read those slots again. Fix the queue
+  (its limits, its consumer's backlog) before that point. `push backlog:
+changes are not reaching the queue` (each alarm run, from 10,000 records
+  behind) means the push trails the log even though its sends succeed.
+- **Metrics.** `index1 = 'search'` and `index1 = 'push'` data points,
+  `blob2` the outcome (`sent`, `failed`, `skipped`) and `double1` how
+  many keys, messages or records:
+
+```sql
+SELECT index1 AS feed, blob2 AS outcome, SUM(_sample_interval * double1) AS n
+FROM stratadb_requests
+WHERE index1 IN ('search', 'push') AND timestamp > NOW() - INTERVAL '1' HOUR
+GROUP BY feed, outcome
+```
+
+- **Rolling back.** The previous release ignores the feed tables, sends
+  nothing and trims the change log without waiting for them; after
+  rolling forward again each shard goes on from its cursor, and what was
+  trimmed meanwhile shows as a `gap` message (push) or a rebuild from the
+  data (search), never as silence. To stop paying for vectors or the queue, delete the prefixes
+  first, then the bindings.
+
 ## Backup and restore
 
 Each shard ships its change log to R2 about a second after a write. It

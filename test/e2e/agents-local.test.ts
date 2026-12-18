@@ -56,6 +56,16 @@ describe("the local agent scripts", () => {
     );
     const listed = await clients.json<{ clients: { name: string }[] }>();
     expect(listed.clients.some((c) => c.name.startsWith("conf-"))).toBe(false);
+    // And its search prefix is no longer indexed.
+    const indexed = await worker(
+      new Request(`${URL_OF_DEV}/admin/search`, {
+        headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+    );
+    const search = await indexed.json<{ prefixes: { prefix: string }[] }>();
+    expect(search.prefixes.some((p) => p.prefix.startsWith("{conf-"))).toBe(
+      false,
+    );
   });
 
   it("refuse to start against a deployment", async () => {

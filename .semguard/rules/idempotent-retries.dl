@@ -2,7 +2,7 @@
 %
 % `withRetry` (src/core/retry.ts) calls its operation again after a transient
 % failure, and so do the helpers built on it: `callOwner` and
-% `callSharedOwner` (src/cluster/router.ts) and the Directory's `callShard`
+% `callSharedOwner`, `callEveryShard` (src/cluster/router.ts) and the Directory's `callShard`
 % (src/directory/store.ts). An attempt whose outcome is unknown may have been
 % applied, so a method called through them must be safe to run twice: a
 % read, or a write keyed by an idempotency key, a transfer or move id, or
@@ -19,6 +19,7 @@
 % CONTRIBUTING.md, "Security rules".
 
 retrier(withRetry). retrier(callOwner). retrier(callSharedOwner). retrier(callShard).
+retrier(callEveryShard).
 
 % Reads.
 idempotent(auditKv). idempotent(auditLedger). idempotent(backupStatus). idempotent(blobsInUse).
@@ -82,6 +83,8 @@ idempotent(promote). idempotent(promoteCluster). idempotent(promoteCopy).
 idempotent(fenceForPromotion). idempotent(purgeAfterPromotion).
 idempotent(trimRestoredCopy). idempotent(settleRestoredHolds).
 idempotent(settleRestoredKvParts). idempotent(unfenceAfterPromotion).
+idempotent(searchText). idempotent(searchCheck). idempotent(feedStatus).
+idempotent(applyFeeds). idempotent(getFeeds). idempotent(setFeedPrefix).
 
 % A function handed to a retrying helper, and the closures written in it.
 retried(F) :-

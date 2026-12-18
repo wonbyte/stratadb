@@ -27,6 +27,7 @@
  * Tool arguments (keys, values, ids) are never logged (G1).
  */
 
+import { MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, SEARCH_PATH } from "./search";
 import { loadConfig, type RuntimeConfig } from "../core/config";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
@@ -127,6 +128,7 @@ const INSTRUCTIONS = [
   "Every change is recorded with the client that made it (`by` in kv_changes and ledger entries). `kv_undo` puts keys back as they were at a kv_changes cursor, as one conditional commit that never overwrites a later write; it reaches back five minutes at most and never undoes ledger entries.",
   "Some key prefixes may need an operator's review: a write there answers `changeset_required`. Then stage the same writes with `changeset_propose` (nothing is written yet) and follow it with `changeset_status`: `applied` means written as one commit; `conflicted` means a key changed meanwhile (re-read, then propose again); `rejected` or `expired` means nothing was written.",
   "Values under some key prefixes must match a JSON Schema: `schema_get` (or the resource `stratadb://schema/{prefix}`) shows the schemas that apply to your keys; a value that does not match answers `schema_violation`, whose `violations` give a JSON Pointer and keyword for each problem; `schemaWarnings` in a write's answer are the same for a schema not yet enforced, worth fixing before it is.",
+  'To find data by what it says rather than by key, use `search` (words, `mode: "text"`; meaning, `semantic`; or both, `hybrid`) under prefixes an operator indexed: it returns only keys this token may read, checked against the data now, and trails writes by about a second.',
   "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
 ].join(" ");
 
@@ -211,6 +213,7 @@ type McpToolName =
   | "changeset_propose"
   | "changeset_status"
   | "schema_get"
+  | "search"
   | "whoami";
 
 interface Tool {
@@ -1524,6 +1527,45 @@ const TOOLS: readonly Tool[] = [
       method: "GET",
       path: "/schemas",
       query: { prefix: opt(args, "prefix") },
+    }),
+  },
+  {
+    name: "search",
+    title: "Search keys by text or meaning",
+    description: `Finds keys by what their values say, among the keys this token may read, under prefixes an operator indexed for search. \`mode\`: \`text\` (the default) matches words (any of them, the last also as a prefix, ranked by relevance); \`semantic\` matches meaning (needs vectors set up, else \`search_unavailable\`); \`hybrid\` fuses both. \`prefix\` narrows it (without one, all your keys). Returns up to \`limit\` (at most ${MAX_SEARCH_LIMIT}) results \`{key, version, score, snippet?}\`, best first, each checked against the data as it is now; then read a key with kv_get. The index trails writes by about a second: \`index.lagRecords\` says how far, and a key written just now may not be found yet. \`search_unavailable\` means no index covers that prefix.`,
+    inputSchema: object(
+      {
+        query: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_QUERY_CHARS,
+          description: "What to look for, in words.",
+        },
+        prefix: {
+          ...PREFIX,
+          description:
+            "Only keys under this prefix (inside this token's prefixes).",
+        },
+        mode: { type: "string", enum: ["text", "semantic", "hybrid"] },
+        limit: { type: "integer", minimum: 1, maximum: MAX_SEARCH_LIMIT },
+      },
+      ["query"],
+    ),
+    outputSchema: output({
+      mode: { type: "string" },
+      results: { type: "array" },
+      index: { type: ["object", "null"] },
+    }),
+    annotations: READ,
+    build: (args) => ({
+      method: "POST",
+      path: SEARCH_PATH,
+      json: {
+        query: str(args, "query"),
+        prefix: opt(args, "prefix"),
+        mode: opt(args, "mode"),
+        limit: opt(args, "limit"),
+      },
     }),
   },
   {

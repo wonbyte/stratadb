@@ -10,6 +10,9 @@ import {
   MCP_SERVER_VERSION,
   type InnerRoute,
 } from "../../src/routes/mcp";
+import { runInDurableObject } from "cloudflare:test";
+import type { Shard } from "../../src/shard/shard";
+import { allShardNames, shardStub } from "../support/cluster";
 import { call, callAnonymous, callJson, unique } from "../support/helpers";
 
 /**
@@ -204,6 +207,7 @@ describe("MCP protocol", () => {
       "changeset_propose",
       "changeset_status",
       "schema_get",
+      "search",
       "my_activity",
       "whoami",
     ]);
@@ -223,6 +227,7 @@ describe("MCP protocol", () => {
       "my_activity",
       "changeset_status",
       "schema_get",
+      "search",
       "whoami",
     ]);
     for (const entry of listed.tools) {
@@ -1277,5 +1282,40 @@ describe("MCP dry runs, attribution and undo", () => {
         )
       )["error"],
     ).toBe("forbidden");
+  });
+});
+
+describe("the search tool", () => {
+  it("searches through POST /search, within the token's scope", async () => {
+    const base = unique("mcpsearch");
+    const enabled = await callJson("PUT", `/admin/search/${base}/`, {});
+    expect(enabled.status).toBe(200);
+    await enabled.body?.cancel();
+    await ok("kv_put", { key: `${base}/a/1`, value: "marigold notes" });
+    await ok("kv_put", { key: `${base}/b/1`, value: "marigold notes" });
+    for (const name of allShardNames()) {
+      await runInDurableObject(shardStub(name), (instance: Shard) =>
+        instance["runFeeds"](),
+      );
+    }
+    const all = await ok("search", { query: "marigold", prefix: `${base}/` });
+    expect(all["results"]).toHaveLength(2);
+    const token = await scopedToken({ keys: [`${base}/a/`] });
+    const scoped = await ok("search", { query: "marigold" }, token);
+    expect(
+      (scoped["results"] as { key: string }[]).map((hit) => hit.key),
+    ).toEqual([`${base}/a/1`]);
+    const refused = await failed(
+      "search",
+      { query: "marigold", prefix: `${base}/b/` },
+      token,
+    );
+    expect(refused["error"]).toBe("forbidden");
+    const unavailable = await failed("search", {
+      query: "marigold",
+      prefix: `${base}/`,
+      mode: "semantic",
+    });
+    expect(unavailable["error"]).toBe("search_unavailable");
   });
 });

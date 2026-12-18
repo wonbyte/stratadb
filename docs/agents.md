@@ -17,7 +17,10 @@ in full; programs and tools can read the
            token      HTTP       (nothing    approval          (Idempotency-Key,
            (whoami)              written)    (a person)         lease fence)
                                                                   │
-           undo (5 min) ◄──── activity log · change feed, by client ◄┘
+           undo (5 min) ◄─ activity log · change feed, by client ◄┤
+                                                                  │
+           search (find keys by words) ◄── index ◄────────────────┤
+           a consumer of your Queue    ◄── change push ◄──────────┘
 ```
 
 ## Quickstart: five minutes on your machine
@@ -168,7 +171,7 @@ creates a client for it with `POST /admin/clients`
 - `readOnly: true` for an agent that only looks: every request that could
   write is refused 403 `forbidden` before it is routed, whatever it
   names, and an MCP write tool answers the same. It may still
-  [dry-run](#3-check-a-write-before-making-it) a write.
+  [dry-run](#5-check-a-write-before-making-it) a write.
 - Each client has its own [rate limit](api.md#observability-and-limits)
   (600 requests a minute), so a looping agent exhausts its own, not your
   application's. One MCP request counts once.
@@ -225,7 +228,7 @@ deployment is read-only, and whether an operator suspended the client.
 Plan from it instead of learning from 403s. A suspended client may still
 call it.
 
-## Read consistently
+## 3. Read consistently
 
 - A single `GET /kv/<key>` is never stale unless you ask for it with
   `Cache-Control: max-stale` ([Key-value](api.md#key-value)).
@@ -239,8 +242,52 @@ call it.
   `GET /kv-changes?prefix=` (MCP `kv_changes`): take a cursor, read the
   data, then ask with the cursor, with `wait` to long-poll. On 410
   `cursor_expired`, read the data again and start from a new cursor.
+- **Or have changes pushed.** If an operator pushes a prefix to a
+  Cloudflare Queue ([Change push](api.md#change-push)), a consumer of
+  that queue gets each committed change under it without asking: the
+  key, its `slot` and `seq` (its version), the value (or `large` and
+  `size` above 32 KiB) and who wrote it (`by`). Delivery is at least
+  once and unordered, so keep the highest `seq` applied per key and skip
+  anything not higher; a `gap` message means some changes were not sent
+  (read those slots' keys again), a `superseded` one that a promotion put
+  back an earlier state of a slot. The message schema is
+  [`push/message-schema.json`](push/message-schema.json), and
+  [`examples/queue-consumer`](../examples/queue-consumer/README.md) is a
+  consumer that applies them exactly once in effect.
 
-## 3. Check a write before making it
+## 4. Find keys by what they say
+
+When you know what you are looking for but not its key, search
+(`POST /search`, MCP `search`, the client's `search()`;
+[Search](api.md#search)): `{ "query": "late delivery refund", "prefix":
+"tickets/", "mode": "text", "limit": 10 }` answers keys, their current
+`version`, a `score` (higher is better, within one answer) and, for a
+text match, a `snippet` with the matched words between `**`.
+
+- It works only under prefixes an operator indexed
+  (`PUT /admin/search/<prefix>`); elsewhere it answers 409
+  `search_unavailable`: list or read keys instead, or ask the operator.
+  A `prefix` must lie inside your token's key prefixes (403 otherwise);
+  without one, every prefix of your token is searched.
+- `mode`: `text` (the default) matches words, the last one also as the
+  start of a word, with English stemming, from an index each shard
+  keeps in its own SQLite (no other service needed); `semantic` matches
+  meaning and `hybrid` combines both, when the deployment has semantic
+  search set up (otherwise `search_unavailable`: use `text`). `query` is
+  1 to 1,000 characters, `limit` 1 to 50 (default 10).
+- Results are only keys your token may read, each checked against the
+  data as it is now, so a hit is never a deleted or expired key nor an
+  old version. Read the value with `GET /kv/<key>` (or `kv_get`) before
+  acting on it, with `If-Match` on the version found to be sure it is
+  the same.
+- The index trails writes by about a second: `index.lagRecords` says how
+  far, and `snippet` is left out while the index has not read the
+  version yet. A key written just now may not be found; to find your own
+  writes at once, read them by key.
+- A search is a read: read-only tokens may search, in maintenance mode
+  too, and it counts toward your rate limit like any request.
+
+## 5. Check a write before making it
 
 **Dry runs.** Send `X-Stratadb-Dry-Run: true` (MCP `dry_run: true`, the
 client's `dryRun: true`) with any key-value or ledger write: `PUT` and
@@ -278,7 +325,7 @@ value. Fix the value and send it again.
 - Deletes are not checked, and an undo puts back what was there before
   even if it no longer matches.
 
-## 4. Write safely
+## 6. Write safely
 
 - **Always send an `Idempotency-Key`** with `PUT` and `DELETE` on
   `/kv/<key>` and with `POST /transactions/commit`, `/kv-undo` and
@@ -319,7 +366,7 @@ value. Fix the value and send it again.
   (`insufficient_funds`, say) moved nothing and is not remembered
   ([Ledger](api.md#ledger)).
 
-## 5. Coordinate with other agents: leases and queues
+## 7. Coordinate with other agents: leases and queues
 
 Agents that share work need to agree on who does what. Two primitives
 do that, inside the same scope and limits as keys
@@ -361,7 +408,7 @@ do that, inside the same scope and limits as keys
   most once. Keep the visibility timeout above the work's time, and
   extend it for long work.
 
-## 6. Changes a person decides: change sets and approvals
+## 8. Changes a person decides: change sets and approvals
 
 A client's `policy` ([Guard rails for agents](api.md#guard-rails-for-agents))
 says how much an agent may do, and with whose say-so:
@@ -417,7 +464,7 @@ expired one answers 409 `approval_refused` when sent again.
 An agent cannot approve its own transfer or change set: no data token
 can.
 
-## 7. Budgets and tokens for sub-agents
+## 9. Budgets and tokens for sub-agents
 
 - **Budgets.** Past `transferMinorPerDay` minor units moved out in a UTC
   day, or `writesPerHour` writes in a UTC hour, requests answer 429
@@ -434,7 +481,7 @@ can.
   metrics, the client's policy, approvals and suspension; its own id in
   the activity log (`tokenId`).
 
-## 8. Look back: activity, attribution and undo
+## 10. Look back: activity, attribution and undo
 
 **What did I do?** An agent that lost its context (a crash, a new
 session, a handoff to another agent) can ask instead of guessing:
@@ -485,7 +532,7 @@ plan first. Past five minutes (410 `cursor_expired`), ask an operator
 to restore from a backup. Ledger transfers are never undone: send a
 transfer back ([Undo](api.md#key-value)).
 
-## 9. When an operator steps in
+## 11. When an operator steps in
 
 An operator can stop a client without deleting it (the kill switch;
 [Suspending a client](api.md#suspending-a-client)): instantly for a
@@ -536,6 +583,16 @@ Everything below takes the admin token, which no agent holds; the
   agent will read; [runbook](runbook.md#reviewing-change-sets)).
 - **Keep values in shape** with [key schemas](runbook.md#key-schemas).
   Try a new schema in warn mode first, then enforce it.
+- **Let agents search** a prefix with `PUT /admin/search/<prefix>` (text
+  search needs nothing more; semantic search needs Workers AI and
+  Vectorize bindings), and **push its changes** to a Cloudflare Queue
+  for agents and services that react to them with
+  `PUT /admin/push/<prefix>` and a `CHANGES_QUEUE` binding. Both are
+  off, and cost nothing, until you set a prefix; `GET /admin/search` and
+  `GET /admin/push` show each shard's progress
+  ([deploying](deploying.md#enable-search),
+  [deploying](deploying.md#enable-change-push),
+  [runbook](runbook.md#search-and-change-push)).
 - **Chart each agent.** Each request's metric names its client, its kind
   of credential and its error code: requests, error rates, budget
   refusals and suspended refusals per agent are queries in the
@@ -552,8 +609,6 @@ Everything below takes the admin token, which no agent holds; the
   (`readOnly` in [the runtime configuration](runbook.md#runtime-switches)):
   writes answer 503 `read_only`, reads keep working.
 
-<!-- Batch H (opt-in search, and changes pushed to a Cloudflare Queue): its agent walkthrough goes here, after "8. Look back" and before "9. When an operator steps in", once it is on main. -->
-
 ## Limits
 
 The numbers are in `GET /whoami` `limits`. The ones an agent meets most:
@@ -562,14 +617,16 @@ transaction, a change set or a queue item, and 25 MiB in a `PUT`; 100
 keys in a batch read, 64 in a transaction read, 16 writes in a commit, a
 change set or an undo; a listing or feed page of at most 1,000; 600
 requests a minute per client (429 `rate_limited` with `Retry-After`
-beyond).
+beyond). A search (not in `limits`) takes a query of 1 to 1,000
+characters and answers at most 50 results.
 
 ## What an agent cannot do
 
 No data token, and so no agent, reaches `/admin`: it cannot create or
 delete clients, change the configuration, rebalance, back up, restore,
 audit, approve a transfer held for approval, decide a change set, set a
-key schema or suspend or resume a client. No MCP tool calls an operator
+key schema, index a prefix for search or push its changes, or suspend
+or resume a client. No MCP tool calls an operator
 route. An agent sees only the keys and accounts its scope names, and a
 read-only agent changes nothing.
 
@@ -579,7 +636,7 @@ Two scripts drive a local Worker (`npm run dev`) through the agent
 features. Each refuses any host but `localhost` and `127.0.0.1`, reads
 the admin token from `STRATADB_ADMIN_TOKEN` only (never from a file),
 and prints no token. Each creates the clients it needs and deletes them
-when done. Their steps are in `scripts/agents-local.mjs`, which the test
+when done (the conformance check also the search prefix it indexes). Their steps are in `scripts/agents-local.mjs`, which the test
 suite also runs against the Worker (`test/e2e/agents-local.test.ts`), so
 they follow the code.
 
@@ -588,8 +645,10 @@ they follow the code.
   an idempotent retry (and `idempotency_conflict` for another body); a
   schema violation's shape; `retryable` and `hint` on errors; MCP
   `tools/list` and a tool call; a change set staged; a lease and its
-  fence; and the activity log recording the writes. It exits 1 when a
-  step fails.
+  fence; a text search (`search_unavailable` before a prefix is indexed,
+  then a key found by a word of its value: text search needs no binding,
+  so a local Worker always has it); and the activity log recording the
+  writes. It exits 1 when a step fails.
 - **`node scripts/playground.mjs`** plays a narrated multi-agent demo: a
   planner agent mints narrow tokens for two workers; the workers claim
   jobs from a queue, take leases and write with fences, and one that

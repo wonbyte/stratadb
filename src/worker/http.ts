@@ -125,6 +125,7 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   client_suspended: 403,
   changeset_required: 403,
   schema_violation: 422,
+  search_unavailable: 409,
   overloaded: 503,
   unavailable: 503,
   // The deployment's settings are invalid or contradict its data (the
@@ -315,6 +316,10 @@ export const ERROR_GUIDANCE = {
   schema_violation: {
     retryable: false,
     hint: "Nothing was written: fix the value at the paths in violations to match its JSON Schema (GET /schemas), then send it again.",
+  },
+  search_unavailable: {
+    retryable: false,
+    hint: "Search a prefix an operator indexed, in mode text unless semantic search is set up; or ask the operator to index this one.",
   },
   overloaded: {
     retryable: true,

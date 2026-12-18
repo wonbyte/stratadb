@@ -1,0 +1,10 @@
+{
+  // Type-checks the example against the same runtime types as the Worker
+  // (`npm run check` runs `tsc -p examples/queue-consumer`). Not deployed.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "types": ["../../.cloudflare/types/index.d.ts"]
+  },
+  // The generated types name the Worker's classes, which need its env.d.ts.
+  "include": ["src", "../../src/env.d.ts"]
+}

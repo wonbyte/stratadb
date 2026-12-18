@@ -54,6 +54,10 @@ src/backup/export.ts:23 no-await-in-transactionSync
 src/backup/export.ts:27 export-sink-confined
 src/backup/export.ts:30 export-sink-confined
 src/backup/export.ts:33 export-sink-confined
+src/backup/feeds.ts:11 feed-bindings-confined
+src/backup/feeds.ts:14 feed-bindings-confined
+src/backup/feeds.ts:17 feed-bindings-confined
+src/backup/feeds.ts:22 feed-bindings-confined
 src/body-reads.ts:13 bounded-body-reads
 src/body-reads.ts:14 bounded-body-reads
 src/body-reads.ts:15 bounded-body-reads

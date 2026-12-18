@@ -58,14 +58,17 @@ no runtime dependencies.
 | 📈 **Grows with you**     | Add shards with one call. Data moves in the background while reads and writes continue.                                                                                               |
 | 🛟 **Backups built in**   | Every change reaches R2 within about a second. Restore one shard, or the whole cluster, to any point in time.                                                                         |
 | 🔭 **Observable**         | Structured logs, W3C tracing, per-route metrics, an invariant audit and a latency check for your alerts.                                                                              |
-| 🤖 **Built for agents**   | An MCP server, scoped and minted tokens, dry runs, change sets, approvals, budgets, an activity log, undo and a kill switch: [see below](#built-for-ai-agents).                       |
+| 🤖 **Built for agents**   | An MCP server, scoped and minted tokens, dry runs, change sets, approvals, budgets, search, an activity log, undo and a kill switch: [see below](#built-for-ai-agents).               |
 
 **Good fit:** application state, user settings, carts and orders, feature
 data, balances and credits: anything that needs correctness more than
 complex queries, from code already running on Cloudflare.
 
-**Not a fit:** SQL queries, secondary indexes or full-text search.
-stratadb finds data by key, or by key prefix within a hash tag. It is
+**Not a fit:** SQL queries or secondary indexes. stratadb finds data by
+key, or by key prefix within a hash tag; an opt-in
+[search](docs/api.md#search) finds keys under the prefixes an operator
+indexes, by their words or their meaning, but it is not a query
+language. It is
 called from servers and Workers, not from browsers: tokens must stay
 secret.
 
@@ -82,7 +85,10 @@ cap, stop and undo what it does:
            token      HTTP       (nothing    approval          (Idempotency-Key,
            (whoami)              written)    (a person)         lease fence)
                                                                   │
-           undo (5 min) ◄──── activity log · change feed, by client ◄┘
+           undo (5 min) ◄─ activity log · change feed, by client ◄┤
+                                                                  │
+           search (find keys by words) ◄── index ◄────────────────┤
+           a consumer of your Queue    ◄── change push ◄──────────┘
 ```
 
 - **[MCP server](docs/api.md#mcp)** at `POST /mcp`: tools, resources and
@@ -110,7 +116,12 @@ cap, stop and undo what it does:
   instantly if you ask for it, and resume it; and
   **[metrics per agent](docs/runbook.md#per-agent)**.
 
-<!-- Batch H (opt-in search, and changes pushed to a Cloudflare Queue): its feature line goes here once it is on main. -->
+- **[Search](docs/api.md#search)** (`POST /search`, MCP `search`): find
+  keys by the words they hold, or by meaning with Workers AI, under the
+  prefixes an operator indexes; and
+  **[change push](docs/api.md#change-push)**: every change under a
+  prefix sent to a Cloudflare Queue, for agents that react instead of
+  polling ([a consumer](examples/queue-consumer/README.md)).
 
 Start with the [agent guide](docs/agents.md): a five-minute quickstart on
 your machine, then the whole walkthrough. `node scripts/playground.mjs`

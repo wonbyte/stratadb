@@ -1,0 +1,50 @@
+% The feeds' bindings are reached through one module.
+%
+% Search can embed values with Workers AI (`AI`) and keep vectors in
+% Vectorize (`SEARCH_VECTORS`); the change push sends committed changes,
+% values included, to the operator's queue (`CHANGES_QUEUE`). None is an
+% outbound request (G3) only because each is a binding the operator
+% configures in their own account, fixed by the configuration, and
+% nothing a request sends can name another; and each is opt-in: absent,
+% nothing is called and nothing is billed (THREAT-MODEL.md, I58, I59).
+% So the three bindings are read only in src/backup/feed-bindings.ts,
+% which also applies the residency check: a member `env.AI`,
+% `env.SEARCH_VECTORS` or `env.CHANGES_QUEUE`, a string naming one
+% (`env["AI"]`), or a declared or destructured name of one, anywhere else
+% in src/ is found (src/env.d.ts, which declares them, aside); and a
+% queue's `sendBatch` is called only there and in `pushBatch`
+% (src/backup/push.ts), which sends change-log records of the pushed
+% prefixes after the commit and moves the cursor only past what was sent.
+% CONTRIBUTING.md, "Security rules".
+
+feed_binding("AI").
+feed_binding("SEARCH_VECTORS").
+feed_binding("CHANGES_QUEUE").
+
+reader_file("src/backup/feed-bindings.ts").
+reader_file("src/env.d.ts").
+sender("src/backup/push.ts#pushBatch").
+
+found(File, Line, Name) :-
+  ts:expr(_, _, member, Name, File, Line),
+  feed_binding(Name),
+  startsWith(File, "src/"),
+  !reader_file(File).
+found(File, Line, Name) :-
+  ts:expr(_, _, string, Name, File, Line),
+  feed_binding(Name),
+  startsWith(File, "src/"),
+  !reader_file(File).
+found(File, Line, Name) :-
+  ts:binding(_, _, _, Name, File, Line),
+  feed_binding(Name),
+  startsWith(File, "src/"),
+  !reader_file(File).
+
+found(File, Line, "sendBatch") :-
+  ts:expr(_, W, member, "sendBatch", File, Line),
+  startsWith(File, "src/"),
+  !reader_file(File),
+  !sender(W).
+
+found(File, Line, What)

@@ -791,7 +791,7 @@ const llms = [
   "",
   "> Key-value storage, ACID transactions and a money-safe double-entry ledger on Cloudflare: one Worker in front of SQLite Durable Objects, used over HTTP, with a TypeScript client, or by an AI agent over MCP.",
   "",
-  "An agent connects to a deployment's `POST /mcp` (Model Context Protocol, Streamable HTTP; OAuth for a hosted agent) or calls the HTTP API, with a bearer token the operator gives it; its first call should be `GET /whoami` (the MCP tool `whoami`), which says what the token may do, its budgets and the request limits. Every error body has `error`, `retryable` and `hint`; a write is retried only with the same `Idempotency-Key`. Before writing, an agent can dry-run (`X-Stratadb-Dry-Run: true`) and read the key's JSON Schema; agents that share work use leases with fencing tokens and work queues; writes a person must see first go through change sets, large transfers wait for approval; its writes are in its activity log (`GET /me/activity`) and can be undone within five minutes (`POST /kv-undo`); an operator can suspend it. Start with the agent guide. Each page is linked as its Markdown source and as HTML; [llms-full.txt](llms-full.txt) holds the agent guide and the API reference in one file.",
+  "An agent connects to a deployment's `POST /mcp` (Model Context Protocol, Streamable HTTP; OAuth for a hosted agent) or calls the HTTP API, with a bearer token the operator gives it; its first call should be `GET /whoami` (the MCP tool `whoami`), which says what the token may do, its budgets and the request limits. Every error body has `error`, `retryable` and `hint`; a write is retried only with the same `Idempotency-Key`. Before writing, an agent can dry-run (`X-Stratadb-Dry-Run: true`) and read the key's JSON Schema; agents that share work use leases with fencing tokens and work queues; `POST /search` finds keys under the prefixes an operator indexed; writes a person must see first go through change sets, large transfers wait for approval; its writes are in its activity log (`GET /me/activity`) and can be undone within five minutes (`POST /kv-undo`); an operator can suspend it. Start with the agent guide. Each page is linked as its Markdown source and as HTML; [llms-full.txt](llms-full.txt) holds the agent guide and the API reference in one file.",
   "",
   "## Agents",
   "",
@@ -804,7 +804,8 @@ const llms = [
   "- [Change sets](api.html#change-sets) and [key schemas](api.html#key-schemas): writes a person reviews first, and the shape values must have",
   "- [Leases](api.html#leases) and [work queues](api.html#work-queues): coordinating several agents, with fencing tokens",
   "- [Activity log](api.html#activity-log) and [suspending a client](api.html#suspending-a-client): what an agent did, and the operator's kill switch",
-  // Batch H (opt-in search, and changes pushed to a Cloudflare Queue): its entry goes here once it is on main.
+  "- [Search](api.html#search): `POST /search` (MCP `search`), finding keys by their words or meaning under the prefixes an operator indexed; 409 `search_unavailable` elsewhere",
+  "- [Change push](api.html#change-push): changes under a prefix sent to a Cloudflare Queue, and how a consumer applies them exactly once in effect",
 ];
 for (const group of new Set(PAGES.map((page) => page.group))) {
   const pages = PAGES.filter(

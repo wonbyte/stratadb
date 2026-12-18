@@ -184,6 +184,7 @@ export const CONFORMANCE_STEPS = [
   "mcp tools/list",
   "change set staged",
   "lease and fence",
+  "text search",
   "activity recorded",
 ];
 
@@ -202,6 +203,7 @@ export async function runConformance({ url, fetch, adminToken, onResult }) {
   const tag = `{conf-${run}}`;
   const reviewed = `${tag}:review:`;
   const typed = `${tag}:typed:`;
+  const notes = `${tag}:notes:`;
   const results = [];
   const record = (step, ok, detail) => {
     const result = { step, ok, detail };
@@ -222,6 +224,7 @@ export async function runConformance({ url, fetch, adminToken, onResult }) {
   };
   let changeset = null;
   let lease = null;
+  let indexed = false;
   try {
     const schema = await admin("PUT", `/admin/schemas/${prefixPath(typed)}`, {
       json: {
@@ -487,6 +490,70 @@ export async function runConformance({ url, fetch, adminToken, onResult }) {
         return `token ${first.token} then ${second.token}; 409 lease_held, then 409 lease_lost for the old token`;
       },
 
+      // Text search needs no binding (each shard's own SQLite), so a
+      // local Worker can always do it: the step indexes a prefix of its
+      // own and removes it again. Semantic search, which needs Workers AI
+      // and Vectorize, is not tried.
+      async "text search"() {
+        const search = () =>
+          agent("POST", "/search", {
+            json: { query: `zq${run}`, prefix: notes, mode: "text" },
+          });
+        const before = await search();
+        if (before.status === 404) {
+          return "skipped: this Worker has no search route";
+        }
+        // 409 unless an operator already indexed a prefix above this one.
+        const covered = before.status === 200;
+        if (!covered) {
+          expectError(
+            before,
+            409,
+            "search_unavailable",
+            "searching a prefix nobody indexed",
+          );
+          expectStatus(
+            await admin("PUT", `/admin/search/${prefixPath(notes)}`, {
+              json: { text: true },
+            }),
+            200,
+            "indexing a prefix for search",
+          );
+          indexed = true;
+        }
+        const key = `${notes}1`;
+        expectStatus(
+          await agent("PUT", kv(key), {
+            json: { note: `the zq${run} report is late` },
+          }),
+          201,
+          "writing a value to find",
+        );
+        // The index follows the data from each shard's alarm, about a
+        // second behind.
+        const found = await poll(
+          search,
+          (a) =>
+            a.status === 200 && a.body.results.some((hit) => hit.key === key),
+        );
+        const body = expectStatus(found, 200, "POST /search");
+        const hit = body.results.find((item) => item.key === key);
+        must(hit !== undefined, "search: the key written was not found");
+        must(
+          typeof hit.version === "number" && typeof hit.score === "number",
+          "search: a result without its version and score",
+        );
+        must(
+          hit.snippet === undefined || hit.snippet.includes("**"),
+          "search: a snippet without the matched words marked",
+        );
+        must(
+          body.index !== null && typeof body.index.lagRecords === "number",
+          "search: no index progress",
+        );
+        return `${covered ? "already indexed" : "409 search_unavailable before the prefix was indexed"}; then found by a word of its value (version ${hit.version}${hit.snippet === undefined ? "" : ", with a snippet"})`;
+      },
+
       async "activity recorded"() {
         const ref = await refOf(sent.idempotencyKey);
         const answer = await poll(
@@ -548,6 +615,9 @@ export async function runConformance({ url, fetch, adminToken, onResult }) {
       await agent("POST", `/leases/${enc(lease.name)}/release`, {
         json: { token: lease.token },
       });
+    }
+    if (indexed) {
+      await admin("DELETE", `/admin/search/${prefixPath(notes)}`);
     }
     await admin("DELETE", `/admin/schemas/${prefixPath(typed)}`);
     await admin("DELETE", `/admin/clients/${name}`);

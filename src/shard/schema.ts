@@ -4,6 +4,9 @@
  */
 
 import { SNAPSHOT_PROGRESS_MIGRATION_STATEMENTS } from "../backup/backup";
+import { FEED_CONFIG_MIGRATION_STATEMENTS } from "../backup/feeds";
+import { PUSH_MIGRATION_STATEMENTS } from "../backup/push";
+import { SEARCH_MIGRATION_STATEMENTS } from "../backup/search-index";
 import {
   ATTRIBUTED_COLUMNS_AT_MIGRATION_30,
   CHANGELOG_MIGRATION_STATEMENTS,
@@ -294,6 +297,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
       ...QUEUE_ITEMS_MIGRATION_STATEMENTS,
       ...triggerStatements("queue_items", QUEUE_ITEMS_COLUMNS),
       ...trackingStatements("queue_items"),
+    ],
+  },
+  {
+    version: 32,
+    name: "search index and change push",
+    statements: [
+      ...FEED_CONFIG_MIGRATION_STATEMENTS,
+      ...SEARCH_MIGRATION_STATEMENTS,
+      ...PUSH_MIGRATION_STATEMENTS,
     ],
   },
 ];

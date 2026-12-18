@@ -232,6 +232,8 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
       ]
         .filter((at): at is number => at !== null)
         .map((at) => Math.max(at, now + LOG_SHIP_DELAY_MS)),
+      // The search index and the change push (feed-rpcs.ts), when on.
+      ...[this.feedWakeAt(now)].filter((at): at is number => at !== null),
       // An unfinished snapshot carries on in the next run.
       ...(snapshotInProgress(this.sql) &&
       readBackupState(this.sql).restoredFrom === null
@@ -243,6 +245,14 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
     }
     this.alarmAt = Math.min(...candidates);
     await this.ctx.storage.setAlarm(this.alarmAt);
+  }
+
+  /**
+   * When the feeds (search index, change push) next need the alarm, or
+   * null: none, as long as no operator enabled one (feed-rpcs.ts).
+   */
+  protected feedWakeAt(_now: number): number | null {
+    return null;
   }
 
   /**

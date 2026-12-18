@@ -35,5 +35,26 @@ declare namespace Cloudflare {
      * the exported data may leave it (src/backup/export.ts, `exportRefusal`).
      */
     readonly EXPORT_LEAVES_JURISDICTION?: string;
+    /**
+     * Workers AI, for the search index's embeddings (src/backup/feed-bindings.ts),
+     * present only when an operator adds it (cloudflare.config.ts has a
+     * commented example). Absent, semantic search is unavailable.
+     */
+    readonly AI?: Ai;
+    /**
+     * The Vectorize index of the search's vectors; with `AI`, semantic and
+     * hybrid search. Absent unless an operator adds it.
+     */
+    readonly SEARCH_VECTORS?: Vectorize;
+    /**
+     * The queue changes are pushed to (src/backup/push.ts). Absent unless an
+     * operator adds it; then nothing is pushed.
+     */
+    readonly CHANGES_QUEUE?: Queue<import("./backup/push").PushMessage>;
+    /**
+     * Allows the search's vectors and the push while a jurisdiction is set,
+     * when it repeats the `JURISDICTION` value (feed-bindings.ts).
+     */
+    readonly FEEDS_LEAVE_JURISDICTION?: string;
   }
 }

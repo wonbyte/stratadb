@@ -196,6 +196,23 @@ await db.kv.undo({ cursors: [cursor], prefix: "{notes}:", by: me.client });
 const { entries } = await db.activity({ limit: 20 });
 ```
 
+Find keys by what their values say, under prefixes an operator indexed
+for search (elsewhere a `StrataError` with code `search_unavailable`):
+
+```ts
+const { results, index } = await db.search("late delivery refund", {
+  prefix: "{tickets}:",
+  limit: 5,
+}); // mode "text" by default; "semantic" or "hybrid" if the deployment has vectors
+for (const hit of results) {
+  // `snippet` (the words in `**`) is absent while the index has not read
+  // this version yet; the index trails writes by about a second
+  // (`index?.lagRecords`). Read the value itself before acting on it.
+  console.log(hit.key, hit.score, hit.snippet ?? "");
+  const ticket = await db.kv.get(hit.key);
+}
+```
+
 Leases with fencing tokens, and work queues, for agents that share work:
 
 ```ts

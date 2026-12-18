@@ -141,6 +141,7 @@ export type StrataErrorCode =
   | "client_suspended"
   | "changeset_required"
   | "schema_violation"
+  | "search_unavailable"
   | "overloaded"
   | "unavailable"
   | "misconfigured"
@@ -790,6 +791,51 @@ export interface ProposeOptions extends CallOptions {
   readonly dryRun?: boolean;
 }
 
+/** How to search (see {@link Strata.search}). */
+export interface SearchOptions extends CallOptions {
+  /** Only keys under this prefix (inside the token's key prefixes). */
+  readonly prefix?: string;
+  /**
+   * "text" (the default): by words; "semantic": by meaning (needs the
+   * deployment's vectors); "hybrid": both, fused by rank.
+   */
+  readonly mode?: "text" | "semantic" | "hybrid";
+  /** At most this many results (1 to 50, default 10). */
+  readonly limit?: number;
+}
+
+/** One search result: a key, checked against the data as it is now. */
+export interface SearchHit {
+  readonly key: string;
+  /** The key's current version. */
+  readonly version: number;
+  /** Higher is better; comparable within one answer only. */
+  readonly score: number;
+  /**
+   * For a text match, the matching words in context (`**` around them),
+   * from this version; absent while the index has not read it yet.
+   */
+  readonly snippet?: string;
+}
+
+/** A search's answer. */
+export interface SearchAnswer {
+  readonly mode: "text" | "semantic" | "hybrid";
+  /** Best first. */
+  readonly results: SearchHit[];
+  /**
+   * How far the index trails the data for the keys searched: their change
+   * records not read yet, indexed prefixes over them being rebuilt, their
+   * keys whose vector is not made yet. Null when the token may read no key.
+   */
+  readonly index: {
+    readonly lagRecords: number;
+    readonly rebuilding: number;
+    readonly vectorQueue: number;
+    readonly shards: number;
+  } | null;
+}
+
 /** The JSON Schemas an operator set for a key prefix. */
 export interface KeySchema {
   readonly prefix: string;
@@ -1022,6 +1068,35 @@ export class Strata {
       signal: options.signal,
     });
     return json<{ schemas: KeySchema[] }>(response).schemas;
+  }
+
+  /**
+   * Finds keys by what their values say, among the keys this token may
+   * read, under prefixes an operator indexed for search. Fails with
+   * "search_unavailable" when no index covers them (or, for "semantic"
+   * and "hybrid", when the deployment has no vectors). The index trails
+   * writes by about a second (`index.lagRecords`).
+   */
+  async search(
+    query: string,
+    options: SearchOptions = {},
+  ): Promise<SearchAnswer> {
+    wellFormed(query, "query");
+    if (options.prefix !== undefined) {
+      wellFormed(options.prefix, "prefix");
+    }
+    const response = await this.send({
+      method: "POST",
+      path: "/search",
+      json: {
+        query,
+        prefix: options.prefix,
+        mode: options.mode,
+        limit: options.limit,
+      },
+      signal: options.signal,
+    });
+    return json<SearchAnswer>(response);
   }
 
   /** Whether stratadb answers its health check. Never throws. */

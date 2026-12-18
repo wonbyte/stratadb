@@ -92,6 +92,8 @@ export function routeNameOf(pathname: string): string {
       return parts.length === 2 ? "/kv-undo" : "other";
     case "whoami":
       return parts.length === 2 ? "/whoami" : "other";
+    case "search":
+      return parts.length === 2 ? "/search" : "other";
     case "me":
       return parts.length === 3 && second === "activity"
         ? "/me/activity"
@@ -330,6 +332,36 @@ export function recordExport(
       indexes: ["export"],
       blobs: ["export", outcome],
       doubles: [records],
+    });
+  } catch (error) {
+    log("warn", "metric not recorded", errorFields(error));
+  }
+}
+
+/**
+ * Writes one data point for a feed (src/shard/feed-rpcs.ts): the search
+ * index's vectors or the change push.
+ *
+ *   index1   "search" or "push"
+ *   blob1    the same       blob2  outcome: "sent" (vectors made or
+ *            messages sent), "failed" (a round that failed; retried
+ *            later) or "skipped" (push records given up past the backlog
+ *            limit, sent as a gap)
+ *   double1  how many keys, messages or records
+ *
+ * Never throws: losing a metric must not stop a feed.
+ */
+export function recordFeed(
+  metrics: AnalyticsEngineDataset,
+  feed: "search" | "push",
+  outcome: "sent" | "failed" | "skipped",
+  count: number,
+): void {
+  try {
+    metrics.writeDataPoint({
+      indexes: [feed],
+      blobs: [feed, outcome],
+      doubles: [count],
     });
   } catch (error) {
     log("warn", "metric not recorded", errorFields(error));
