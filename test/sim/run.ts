@@ -1922,6 +1922,15 @@ export class Sim {
           pending.filter((write) => set.has(write.key)),
           "applied",
         );
+        if (retried && answer.headers.get("idempotent-replayed") === "true") {
+          // A replay of an earlier attempt's commit, but under a plan made
+          // again: a key that attempt undid shows as "unchanged" (it
+          // does not replay the first answer, as docs/api.md says).
+          this.model.endWrites(
+            pending.filter((write) => !set.has(write.key)),
+            "open",
+          );
+        }
       },
     );
     if (undone === null) {
