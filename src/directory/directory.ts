@@ -80,7 +80,8 @@
  * shard calls) -> DirectoryMoves (moves.ts: rebalancing, the move state
  * machine) -> DirectoryPromotions (promotions.ts) -> DirectoryPlacements
  * (placements.ts: tenant placements, their carves) -> DirectoryFeeds
- * (feeds.ts: the feed settings) -> Directory (this file:
+ * (feeds.ts: the feed settings) -> DirectorySuspensions (suspensions.ts:
+ * the clients' suspensions on the shards) -> Directory (this file:
  * the alarm and the orphan sweep).
  */
 
@@ -101,7 +102,8 @@ import { holdIfStranded } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import { allShards, ownerOfSlot } from "../cluster/shard-map";
 import { ABORT_TARGET_MAX_FAILURES } from "./moves";
-import { DirectoryFeeds, FEED_SYNC_RETRY_MS } from "./feeds";
+import { FEED_SYNC_RETRY_MS } from "./feeds";
+import { DirectorySuspensions, SUSPENSION_SYNC_RETRY_MS } from "./suspensions";
 import { ALARM_RETRY_DELAY_MS } from "./store";
 
 /** What one call to {@link Directory.stepMoves} did. */
@@ -118,7 +120,7 @@ const MAX_ALARM_RETRY_DELAY_MS = 60_000;
  * RPC surface while splitting it by area: this one runs the alarm, which
  * steps moves and promotions, and the orphan sweep.
  */
-export class Directory extends DirectoryFeeds {
+export class Directory extends DirectorySuspensions {
   /**
    * Whether this instance is running the orphan sweep. In memory only:
    * after an eviction no run is under way.
@@ -147,6 +149,11 @@ export class Directory extends DirectoryFeeds {
             await this.requireFeedsAt(
               promotion.copies.map((part) => part.shard),
             );
+            // And the clients' suspensions (suspensions.ts): a restored
+            // copy starts with none.
+            await this.requireSuspensionsAt(
+              promotion.copies.map((part) => part.shard),
+            );
             await this.advancePromotion(promotion);
           }
         });
@@ -160,6 +167,10 @@ export class Directory extends DirectoryFeeds {
           // it indexes and pushes the slot from its first change there
           // (feeds.ts); no call until a feed is set.
           await this.requireFeedsAt([move.to]);
+          // And the clients' suspensions (suspensions.ts): the target, a
+          // carve's placement shard included, refuses a suspended
+          // client's writes from its first. No call until one is set.
+          await this.requireSuspensionsAt([move.to]);
           await this.advance(move);
           this.moveBackoffs.delete(move.slot);
         } catch (error) {
@@ -220,9 +231,13 @@ export class Directory extends DirectoryFeeds {
     // steps, one bounded try each, so that one unreachable shard holds up
     // no move or promotion. Never throws; calls nobody until a feed is set.
     const sync = await this.syncFeeds(true);
+    // And shards that missed a client's suspension (suspensions.ts), the
+    // same way; calls nobody until a client is suspended.
+    const suspensions = await this.syncSuspensions(true);
     const at = [
       stepsAt,
       sync.pending > 0 ? Date.now() + FEED_SYNC_RETRY_MS : null,
+      suspensions.pending > 0 ? Date.now() + SUSPENSION_SYNC_RETRY_MS : null,
     ].filter((time): time is number => time !== null);
     if (at.length > 0) {
       await this.ctx.storage.setAlarm(Math.min(...at));

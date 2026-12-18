@@ -537,31 +537,50 @@ curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
   "$URL/admin/clients/<name>/suspend" \
   -d '{"reason":"refund loop, ticket 123"}'
 # {"client":"<name>","suspended":true,"since":...,"until":null,
-#  "scope":"all","exact":false,"effectiveBy":...,"drained":false,"inFlight":0}
+#  "scope":"all","exact":false,"effectiveBy":...,"drained":true,"inFlight":0,
+#  "shards":{"shards":4,"reached":4,"pending":0,"inDoubt":0}}
 ```
 
 It stops the client whichever credential it uses: its own token, tokens
 it minted for sub-agents, OAuth connectors (claude.ai, other MCP
-clients), a Worker's OIDC token, MCP tool calls. How fast depends on the
-client (`exact` in the answer):
+clients), a Worker's OIDC token, MCP tool calls. Before it answers, the
+suspension is handed to every shard (`shards`), and each shard refuses
+the client's writes itself from then on, whatever path the client is
+on. Read the answer:
 
+- `"drained":true`: no write of the client is still running and none
+  will land after the answer. Go on to step 2.
+- `"drained":false` with `shards.pending` above 0: some shards could not
+  be reached; they still have the 10-second check of each Worker isolate,
+  and the Directory hands them the suspension again every 10 seconds.
+  Send the same call again (it is idempotent) until `pending` is 0.
+- `"drained":false` with `shards.inDoubt` above 0: that many parts of
+  the client's multi-shard writes (transfers, multi-slot commits) were
+  prepared before the suspension; their coordinators decided them, and
+  they land (a decided commit is never undone). Send the call again in a
+  few seconds; they are settled within a coordinator's retry.
 - `"exact":true` (a client with `writesPerHour` or `exactSuspension: true`
-  in its policy): from the answer on, no write of it is admitted.
-  `drained: true` means no write admitted before is still running; on
-  `drained: false`, send the same call again until it is true.
-- `"exact":false` (any other client): each Worker isolate learns of it
-  within 10 seconds, and a write let through just before may still run
-  for its time limit; `effectiveBy` (epoch ms, about 40 seconds on) is
-  when the last of them has surely ended. Wait until then before step 3.
-  If its object is unreachable, it is not stopped at all until the
-  object is back (the logs say `client gate unavailable`): for an agent
-  that must stop the instant you say so, create it with
-  `"policy":{"exactSuspension":true}`.
+  in its policy): besides, from the answer on, no write of it is admitted
+  at its gate, even on a shard the suspension has not reached;
+  `drained: false` there may also mean a write admitted before is still
+  running (`inFlight`).
+- `"exact":false`, `"drained":false`: `effectiveBy` (epoch ms, about 40
+  seconds on) is when a write let through on a shard not yet reached has
+  surely ended. Should its object become unreachable later, the shards
+  that hold the suspension keep refusing its writes, but its reads go
+  through until the object is back (the logs say `client gate
+unavailable`).
+
+A suspension set before the release with the shards' check is not on the
+shards (its answer had no `shards`): suspend such a client again.
 
 Its reads (scope `"all"`) stop within 10 seconds either way. A
 suspended client may still release its leases, ack or release queue
 items it claimed and revoke tokens it minted, and a change set it
-proposed cannot be approved until it is resumed. The reason is kept for
+proposed cannot be approved until it is resumed. A change set approved
+just before the suspension, whose commit had not been decided, is
+released instead of applied (`conflicted`, failure `client_suspended`):
+propose and approve it again after resuming if it is wanted. The reason is kept for
 operators and never shown to the agent or logged. Variants:
 
 - `"scope":"writes"` stops its writes only, so the agent (or a person
@@ -620,7 +639,10 @@ curl -s -X POST -H "$AUTH" "$URL/admin/clients/<name>/resume"
 
 An exact client's writes are admitted again at once; everything else
 within 10 seconds (an isolate that kept the suspended answer goes on
-refusing until then). If its token
+refusing until then). The lifting is handed to the shards too (`shards`
+in the answer): a shard it missed (`pending` above 0) refuses the
+client's writes until the Directory's alarm reaches it, within about 10
+seconds of it being reachable again; send the call again to hurry it. If its token
 may have leaked, do not resume it: delete the client instead
 (`DELETE /admin/clients/<name>`, which also revokes its OAuth grants and
 the tokens it minted) and create a new one. Revoke a single connector

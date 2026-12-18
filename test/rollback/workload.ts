@@ -145,6 +145,7 @@ export const FEATURES = [
   "search",
   "whoami",
   "placements",
+  "shardSuspensions",
 ] as const;
 export type Feature = (typeof FEATURES)[number];
 
@@ -471,6 +472,35 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     if (answer !== null) {
       steps.equal("suspend answers suspended", answer["suspended"], true);
       suspended = "rb-paused";
+    }
+    if (answer !== null && steps.hasFeature("shardSuspensions")) {
+      // Handed to every shard: each refuses the client's writes itself,
+      // and a release without the hand-over still refuses at the gate.
+      const shards = answer["shards"] as { pending?: unknown } | null;
+      steps.equal("suspend reaches every shard", shards?.pending, 0);
+    }
+  }
+  // Suspended and resumed: the shards hold a lifted record, which must
+  // let its writes through in either release (exercise writes by it).
+  const resumed = steps.hasFeature("killSwitch")
+    ? await client("rb-resumed", null, "clients")
+    : null;
+  if (resumed !== null) {
+    for (const action of ["suspend", "resume"]) {
+      const answer = await steps.json(
+        action,
+        [200],
+        () =>
+          send("POST", `/admin/clients/rb-resumed/${action}`, {
+            body: { reason: "rollback check" },
+          }),
+        "killSwitch",
+      );
+      steps.equal(
+        `${action} answers`,
+        answer?.["suspended"],
+        action === "suspend",
+      );
     }
   }
   let minted: string | null = null;

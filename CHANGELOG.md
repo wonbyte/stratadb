@@ -10,6 +10,36 @@ changes.
 
 ### Unreleased
 
+- The kill switch stops a client's writes at once, on every path:
+  `POST /admin/clients/<name>/suspend` hands the suspension to every
+  shard (placement shards included) before it answers, and each shard
+  refuses the client's writes inside the write's own transaction, from
+  memory, so a write pays no extra call or statement. The answer's new
+  `shards` (`shards`, `reached`, `pending`, `inDoubt`) says how far it
+  got; `drained: true` now means no write of the client lands after the
+  answer for any client once every shard was reached and none held a
+  part of the client's two-phase writes in doubt (before, only exact
+  clients answered `drained: true`). `resume` hands the lifting over the
+  same way and answers `shards` too. A shard the hand-over missed keeps
+  the gate's protection and is reached again from the client object's
+  and the Directory's alarms; the record survives slot moves, carves,
+  promotions and restores, and a suspend or resume made by an older
+  release after a rollback reaches the shards once this one is deployed
+  again. Reads still stop within about 10 seconds. A
+  suspension set before this release is not on the shards until the
+  client is suspended again (docs/runbook.md, "An agent misbehaves").
+  THREAT-MODEL.md I63; modelled in `specs/kill-switch.spock`.
+- Fixed: a change set approved while its proposer's suspension was
+  landing could be applied after `suspend` answered `drained: true`, and
+  the coordinator's recovery alarm applied an approved change set whose
+  route's commit had failed even while its proposer was suspended. An
+  apply now holds a ticket of the proposer's gate from its check to its
+  commit, by the route and by the alarm, and one refused because the
+  proposer is suspended releases the change set (`conflicted`, failure
+  `client_suspended`), unless its commit was already decided, which is
+  finished. THREAT-MODEL.md I45, I64; modelled in
+  `specs/changeset-approval.spock`.
+
 - Tenant placement (`/admin/placements`, off until an operator makes
   one): a key prefix on shards of its own, `placement-<id>-shard-<n>`,
   which hold no other key's data, so a tenant's load, storage and text

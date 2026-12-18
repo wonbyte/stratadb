@@ -620,6 +620,21 @@ state it needs already lives:
   the cached answer on both paths. Repeats of the newest entry (no
   `Idempotency-Key`) fold into it with a count. `API_TOKEN` passes no
   gate.
+- **Every shard checks writes against the suspensions too**
+  (`src/shard/suspensions.ts`, `src/directory/suspensions.ts`): a
+  suspension or a resume bumps the client's version in its object, which
+  hands it to the Directory, which hands every suspension a shard lacks
+  to every shard (the map's, placement shards included, and the targets
+  of moves, carves and promotions under way, which wait until they hold
+  them), before `suspend` answers. Each shard keeps them in a table and
+  in memory, and refuses a suspended client's write inside the write's
+  own transaction (`writeAs`, by the client the Worker attributed), at
+  no cost per write, so on either path no write of the client is
+  applied once its shard holds the suspension. A hand-over that fails
+  is retried from the object's and the Directory's alarms, and a
+  shard keeps only a newer version, so a late one changes nothing.
+  Change sets are applied under a ticket of the proposer's gate, by the
+  route and by the coordinator's recovery alarm alike.
 - **OAuth codes, grants and token digests live in the authorizing
   client's object too** (`src/budget/oauth-records.ts`), so a code is
   redeemed and a refresh token rotated exactly once, and a revocation is
@@ -931,8 +946,8 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/residency-record.spock`   | The data residency record in KV across two locations with stale reads, a deploy that changes `JURISDICTION` with both versions live, a deployment from before the record, first writes of the record that fail: data created in one jurisdiction only, when the jurisdiction changes only once the record is everywhere                                                                                                                                                                                                                                                                                                                                                                                                                         | A change within KV's propagation window after the first record, or before any request while the first version serves (both create data in two jurisdictions: the documented assumption is needed); no shard map check for a deployment from before the record; a request served after its first write of the record failed with a jurisdiction configured                                                                                                                                                          |
 | `specs/lease.spock`              | A lease's grants, renewals, releases and fenced writes by two agents, across expiries, the sweep of an expired lease, a backup and the promotion of the restored copy: a fencing token is never issued twice; a fenced write lands only while its token holds the lease, unexpired; no write, renewal or release by a replaced token is accepted                                                                                                                                                                                                                                                                                                                                                                                                | A token counted per lease (reset when its row is released or swept); a fence that does not check the expiry; a promotion without the sequence jump; a promotion that keeps the restored leases                                                                                                                                                                                                                                                                                                                     |
 | `specs/queue.spock`              | One queue item delivered to two workers: claims, lapsed claims, acks and releases with claim tokens, dead-lettering after the last attempt: acked at most once; an ack or a release accepted only from the claim that holds the item now; no item lost (it ends acked or dead)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | An ack that checks only that the item is there; an ack that hands the item back; a claim that skips an item whose claim lapsed                                                                                                                                                                                                                                                                                                                                                                                     |
-| `specs/kill-switch.spock`        | A client's writes through its gate on the exact path against a suspension: the check and the ticket in one step, a write landing, its ticket given back after the answer, a Worker dying, a ticket lapsing, the drain answering or running out: no write admitted once suspended; none lands after `drained: true`                                                                                                                                                                                                                                                                                                                                                                                                                              | The check and the ticket in two steps; a client off the exact path (no ticket); the ticket given back before the answer; the drain counting before the flag; a lease shorter than a write                                                                                                                                                                                                                                                                                                                          |
-| `specs/changeset-approval.spock` | An operator's approval of a change set step by step (review, suspension check, decision, commit, a commit left to the alarm) against a rejection, the expiry, a write to a staged key and a suspension of the proposer: never over a later write; refused when the suspension came first; nothing applied on a late approval                                                                                                                                                                                                                                                                                                                                                                                                                    | No suspension check; no version conditions; no expiry check; the code held to the drain's promise (`approval_races_drain`, a known gap), and half of its fix (`ticket_only`); the alarm's commit of an approved change set while its proposer is suspended (`known_gap_recovery`, a known gap)                                                                                                                                                                                                                     |
+| `specs/kill-switch.spock`        | A client's writes against a suspension, on the exact path (its gate) and the cached path (the isolate's answer), each checked again by the shard it lands on: the check and the ticket in one step, the hand-over to the shard, the shard's check in the write's transaction, a two-phase part prepared and committed, a ticket given back after the answer, a Worker dying, a ticket lapsing, the drain answering or running out: no write admitted on the exact path once suspended; none passes a shard that holds the suspension; none lands after `drained: true`                                                                                                                                                                          | The check and the ticket in two steps; a client off the exact path with no shard check; the answer ignoring parts in doubt; the shard's check outside the write's transaction; the ticket given back before the answer; the drain counting before the flag; a lease shorter than a write                                                                                                                                                                                                                           |
+| `specs/changeset-approval.spock` | An operator's approval of a change set step by step (review, suspension check, decision, the apply's ticket at the proposer's gate, commit, a commit left to the alarm, which takes a ticket too) against a rejection, the expiry, a write to a staged key, a suspension of the proposer and its hand-over to the shards: never over a later write; refused when the suspension came first; nothing applied on a late approval; nothing lands after `drained: true`; the alarm applies nothing while the proposer is suspended                                                                                                                                                                                                                  | No suspension check; no version conditions; no expiry check; the apply with no ticket (`approval_races_drain`); the alarm ignoring the suspension (`recovery_ignores_suspension`); a ticket without the shards' check (`ticket_only`) and the shards' check without a ticket (`shard_check_only`)                                                                                                                                                                                                                  |
 
 `npm run rollback` (`scripts/rollback-check.mjs`) checks that a
 deploy can be rolled back: it runs the new code's workload, snapshots
@@ -1072,48 +1087,51 @@ What the Worker and the Durable Objects share:
 
 The Durable Objects and what runs inside them:
 
-| File                              | Purpose                                                             |
-| --------------------------------- | ------------------------------------------------------------------- |
-| `src/shard/shard.ts`              | Shard Durable Object: the class bound; alarm, sweeps, export        |
-| `src/shard/base.ts`               | Shard storage, write path and alarm scheduling                      |
-| `src/shard/data-rpcs.ts`          | Shard RPCs: key-value, ledger, two-phase commit parts, audits       |
-| `src/shard/slot-rpcs.ts`          | Shard RPCs: slot ownership and moves                                |
-| `src/shard/placement-rpcs.ts`     | Shard RPCs: a placement's carve of a slot, its scoped import        |
-| `src/shard/placement-carve.ts`    | The source side of a carve: tracking, freeze, pages, release, abort |
-| `src/shard/backup-rpcs.ts`        | Shard RPCs: backups, restores, restored copies                      |
-| `src/shard/promotion-rpcs.ts`     | Shard RPCs: promotion of a restored copy, large values' heirs       |
-| `src/shard/coordination-rpcs.ts`  | Shard RPCs: leases and work queues                                  |
-| `src/shard/feed-rpcs.ts`          | Shard RPCs and alarm work of the feeds: search and change push      |
-| `src/shard/schema.ts`             | The Shard's schema migrations                                       |
-| `src/shard/slot-data.ts`          | Paged export, import and purge of a slot                            |
-| `src/shard/slot-moves.ts`         | Move ids and change tracking for live slot copies                   |
-| `src/shard/promotion.ts`          | Putting a restored copy into service: shard side                    |
-| `src/kv/kv.ts`                    | Versioned key-value store: commits, snapshots, GC                   |
-| `src/kv/txn.ts`                   | Participant side of multi-slot key-value transactions               |
-| `src/kv/keyed.ts`                 | The slot's sequence and idempotency records for keyed writes        |
-| `src/kv/leases.ts`                | Leases with fencing tokens, and the fence check                     |
-| `src/kv/queues.ts`                | Work queues: enqueue, claim, ack, release, dead items               |
-| `src/ledger/ledger.ts`            | Double-entry ledger logic and audit                                 |
-| `src/ledger/holds.ts`             | Participant side of transfers: prepare, commit, abort               |
-| `src/backup/changelog.ts`         | Trigger-based change log, replay, digests                           |
-| `src/backup/backup.ts`            | Log shipping, snapshots and restore with R2                         |
-| `src/backup/export.ts`            | The opt-in export of the change log to a Pipelines stream           |
-| `src/backup/feeds.ts`             | The feed settings: indexed and pushed prefixes                      |
-| `src/backup/search-index.ts`      | The FTS5 search index, its vectors queue, and the hits' check       |
-| `src/backup/push.ts`              | The change push to a queue: messages, cursor, gaps, markers         |
-| `src/backup/feed-bindings.ts`     | The feeds' bindings (Workers AI, Vectorize, the queue)              |
-| `src/coordinator/coordinator.ts`  | Coordinator Durable Object: two-phase commit of transfers           |
-| `src/coordinator/kv-commits.ts`   | Two-phase commit of multi-slot key-value transactions               |
-| `src/directory/directory.ts`      | Directory Durable Object: the alarm, the orphan sweep               |
-| `src/directory/store.ts`          | Directory base class: tables, the map, KV publish, shard calls      |
-| `src/directory/moves.ts`          | Directory: rebalancing and the slot-move state machine              |
-| `src/directory/promotions.ts`     | Directory: putting restored copies into service                     |
-| `src/directory/placements.ts`     | Directory: tenant placements and their migrations                   |
-| `src/directory/feeds.ts`          | Directory: the feed settings, handed to every shard                 |
-| `src/directory/orphan-sweep.ts`   | Trashing R2 objects no version references                           |
-| `src/operator/cluster-restore.ts` | Cluster-wide consistent restore and its promotion                   |
-| `src/operator/restore-keys.ts`    | Copying single keys back from a restored copy                       |
-| `src/operator/audit.ts`           | Cluster-wide invariant checker                                      |
+| File                                 | Purpose                                                             |
+| ------------------------------------ | ------------------------------------------------------------------- |
+| `src/shard/shard.ts`                 | Shard Durable Object: the class bound; alarm, sweeps, export        |
+| `src/shard/base.ts`                  | Shard storage, write path and alarm scheduling                      |
+| `src/shard/data-rpcs.ts`             | Shard RPCs: key-value, ledger, two-phase commit parts, audits       |
+| `src/shard/slot-rpcs.ts`             | Shard RPCs: slot ownership and moves                                |
+| `src/shard/placement-rpcs.ts`        | Shard RPCs: a placement's carve of a slot, its scoped import        |
+| `src/shard/placement-carve.ts`       | The source side of a carve: tracking, freeze, pages, release, abort |
+| `src/shard/backup-rpcs.ts`           | Shard RPCs: backups, restores, restored copies                      |
+| `src/shard/promotion-rpcs.ts`        | Shard RPCs: promotion of a restored copy, large values' heirs       |
+| `src/shard/coordination-rpcs.ts`     | Shard RPCs: leases and work queues                                  |
+| `src/shard/feed-rpcs.ts`             | Shard RPCs and alarm work of the feeds: search and change push      |
+| `src/shard/schema.ts`                | The Shard's schema migrations                                       |
+| `src/shard/slot-data.ts`             | Paged export, import and purge of a slot                            |
+| `src/shard/slot-moves.ts`            | Move ids and change tracking for live slot copies                   |
+| `src/shard/promotion.ts`             | Putting a restored copy into service: shard side                    |
+| `src/shard/suspensions.ts`           | The kill switch's suspensions on a shard, checked by every write    |
+| `src/kv/kv.ts`                       | Versioned key-value store: commits, snapshots, GC                   |
+| `src/kv/txn.ts`                      | Participant side of multi-slot key-value transactions               |
+| `src/kv/keyed.ts`                    | The slot's sequence and idempotency records for keyed writes        |
+| `src/kv/leases.ts`                   | Leases with fencing tokens, and the fence check                     |
+| `src/kv/queues.ts`                   | Work queues: enqueue, claim, ack, release, dead items               |
+| `src/ledger/ledger.ts`               | Double-entry ledger logic and audit                                 |
+| `src/ledger/holds.ts`                | Participant side of transfers: prepare, commit, abort               |
+| `src/backup/changelog.ts`            | Trigger-based change log, replay, digests                           |
+| `src/backup/backup.ts`               | Log shipping, snapshots and restore with R2                         |
+| `src/backup/export.ts`               | The opt-in export of the change log to a Pipelines stream           |
+| `src/backup/feeds.ts`                | The feed settings: indexed and pushed prefixes                      |
+| `src/backup/search-index.ts`         | The FTS5 search index, its vectors queue, and the hits' check       |
+| `src/backup/push.ts`                 | The change push to a queue: messages, cursor, gaps, markers         |
+| `src/backup/feed-bindings.ts`        | The feeds' bindings (Workers AI, Vectorize, the queue)              |
+| `src/coordinator/coordinator.ts`     | Coordinator Durable Object: two-phase commit of transfers           |
+| `src/coordinator/kv-commits.ts`      | Two-phase commit of multi-slot key-value transactions               |
+| `src/directory/directory.ts`         | Directory Durable Object: the alarm, the orphan sweep               |
+| `src/directory/store.ts`             | Directory base class: tables, the map, KV publish, shard calls      |
+| `src/directory/moves.ts`             | Directory: rebalancing and the slot-move state machine              |
+| `src/directory/promotions.ts`        | Directory: putting restored copies into service                     |
+| `src/directory/placements.ts`        | Directory: tenant placements and their migrations                   |
+| `src/directory/feeds.ts`             | Directory: the feed settings, handed to every shard                 |
+| `src/directory/suspensions.ts`       | Directory: client suspensions, handed to every shard                |
+| `src/directory/suspensions-store.ts` | The Directory's tables of client suspensions                        |
+| `src/directory/orphan-sweep.ts`      | Trashing R2 objects no version references                           |
+| `src/operator/cluster-restore.ts`    | Cluster-wide consistent restore and its promotion                   |
+| `src/operator/restore-keys.ts`       | Copying single keys back from a restored copy                       |
+| `src/operator/audit.ts`              | Cluster-wide invariant checker                                      |
 
 Around the code:
 

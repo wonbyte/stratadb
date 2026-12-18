@@ -15,7 +15,12 @@
  * stops everything the client does (`scope: "all"`) or only its writes
  * (`"writes"`), and lasts until an operator resumes the client, or until
  * the time it was given (`until`), when it ends by itself: the clock
- * decides only whether it still stands, never an order.
+ * decides only whether it still stands, never an order. Each change of
+ * it bumps a version per client (`suspension_push`), and the object hands
+ * the newest one to the Directory, which hands it to every shard, before
+ * `suspend` or `resume` answers; the shards refuse the client's writes
+ * themselves (src/shard/suspensions.ts, I63). A hand-over that fails is
+ * retried from the object's alarm.
  *
  * Tickets. An admitted write holds a ticket until the Worker reports how it
  * ended (`finishTicket`). `suspend` sets the flag, then waits (up to
@@ -42,6 +47,9 @@
  * `ACTIVITY_MAX_AGE_MS`; it is ordered by its own sequence, never by the
  * clock.
  */
+
+import type { SuspensionFanout } from "../directory/suspensions";
+import type { ClientSuspensionRow } from "../shard/suspensions";
 
 /** What the Worker knows of a write when it is admitted (no key, no path). */
 export interface ActivityFacts {
@@ -136,17 +144,30 @@ export interface DrainOutcome {
   readonly drained: boolean;
   /** Writes admitted before the suspension and still running. */
   readonly inFlight: number;
+  /**
+   * The suspension's version (`suspension_push`): every change of it takes
+   * a new one. Absent from an older object.
+   */
+  readonly version?: number;
+  /**
+   * How far its hand-over to the shards got (src/directory/suspensions.ts):
+   * null when the Directory could not be reached (the object's alarm tries
+   * again), or no client name was given (an older Worker). Absent from an
+   * older object.
+   */
+  readonly shards?: SuspensionFanout | null;
 }
 
 /** What `POST /admin/clients/<name>/suspend` answers (src/worker/gate.ts). */
 export interface SuspendOutcome extends DrainOutcome {
+  /** How far the hand-over to the shards got (see DrainOutcome). */
+  readonly shards: SuspensionFanout | null;
   /** Whether the client's writes are admitted here (the exact path). */
   readonly exact: boolean;
   /**
    * When no write of the client is running any more, as far as the
-   * service can tell: on the exact path, when the drain ended (null when
-   * it did not); else now plus the isolates' cache time and the longest
-   * write. `drained` is true only on the exact path.
+   * service can tell: now when `drained`; else, on the exact path, null;
+   * else now plus the isolates' cache time and the longest write.
    */
   readonly effectiveBy: number | null;
 }
@@ -203,6 +224,136 @@ export const GATE_STATEMENTS: readonly string[] = [
   "CREATE INDEX activity_at ON activity (at)",
   "CREATE INDEX tickets_lease ON tickets (lease_until)",
 ];
+
+/**
+ * The suspension's hand-over to the shards (src/shard/suspensions.ts): the
+ * client's name (the object does not know it otherwise), the version of
+ * the suspension as it stands (each change takes the next), and the
+ * newest version the Directory took.
+ */
+export const SUSPENSION_PUSH_STATEMENTS: readonly string[] = [
+  `CREATE TABLE suspension_push (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     client TEXT,
+     version INTEGER NOT NULL,
+     pushed INTEGER NOT NULL DEFAULT 0,
+     state TEXT NOT NULL DEFAULT ''
+   )`,
+];
+
+/** The suspension as stored, as one string: '' when none stands. */
+function suspensionState(sql: SqlStorage): string {
+  const row = sql
+    .exec<{
+      since: number;
+      until: number | null;
+      scope: string;
+    }>("SELECT since, until, scope FROM suspension WHERE id = 1")
+    .toArray()[0];
+  return row === undefined ? "" : `${row.since}|${row.until}|${row.scope}`;
+}
+
+/**
+ * A change of the suspension (set or lifted): the next version, and the
+ * client's name when given. Run in the change's own transaction.
+ */
+export function bumpSuspension(sql: SqlStorage, client: string | null): number {
+  return sql
+    .exec<{ version: number }>(
+      `INSERT INTO suspension_push (id, client, version, state)
+       VALUES (1, ?, 1, ?)
+       ON CONFLICT (id) DO UPDATE SET
+         version = version + 1, client = COALESCE(excluded.client, client),
+         state = excluded.state
+       RETURNING version`,
+      client,
+      suspensionState(sql),
+    )
+    .one().version;
+}
+
+/**
+ * A change the last version handed over does not stand for: one made by
+ * code that hands nothing over (a release before the shards' check, after
+ * a rollback: its resume would leave the shards refusing, its suspend
+ * leave them open), or an end that passed and was cleared. Bumps the
+ * version, so that the alarm hands the suspension as it stands to the
+ * shards. @returns whether it did. Run in a transaction.
+ */
+export function reconcileSuspension(sql: SqlStorage): boolean {
+  const push = sql
+    .exec<{
+      client: string | null;
+      state: string;
+    }>("SELECT client, state FROM suspension_push WHERE id = 1")
+    .toArray()[0];
+  if (
+    push === undefined ||
+    push.client === null ||
+    push.state === suspensionState(sql)
+  ) {
+    return false;
+  }
+  bumpSuspension(sql, null);
+  return true;
+}
+
+/**
+ * The suspension as it stands, with its version, to hand to the shards;
+ * null when no client name is known yet, or (`onlyIfBehind`) when the
+ * Directory took this version already.
+ */
+export function suspensionToPush(
+  sql: SqlStorage,
+  onlyIfBehind: boolean,
+): ClientSuspensionRow | null {
+  const push = sql
+    .exec<{
+      client: string | null;
+      version: number;
+      pushed: number;
+    }>("SELECT client, version, pushed FROM suspension_push WHERE id = 1")
+    .toArray()[0];
+  if (
+    push === undefined ||
+    push.client === null ||
+    (onlyIfBehind && push.pushed >= push.version)
+  ) {
+    return null;
+  }
+  // The row as stored, even one whose end has passed: a shard decides by
+  // the same clock whether it still stands (`stands`).
+  const row = sql
+    .exec<{
+      since: number;
+      until: number | null;
+      scope: string;
+    }>("SELECT since, until, scope FROM suspension WHERE id = 1")
+    .toArray()[0];
+  return row === undefined
+    ? {
+        client: push.client,
+        version: push.version,
+        since: null,
+        until: null,
+        scope: null,
+      }
+    : {
+        client: push.client,
+        version: push.version,
+        since: row.since,
+        until: row.until,
+        scope: row.scope === "writes" ? "writes" : "all",
+      };
+}
+
+/** Notes that the Directory took `version`. */
+export function notePushed(sql: SqlStorage, version: number): void {
+  sql.exec(
+    "UPDATE suspension_push SET pushed = MAX(pushed, ?) WHERE id = 1",
+    version,
+  );
+}
 
 /** The next value of a counter: 1, 2, 3... never reused. */
 function next(sql: SqlStorage, name: "ticket" | "seq"): number {

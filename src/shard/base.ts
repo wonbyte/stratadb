@@ -20,6 +20,12 @@ import { errorFields, log } from "../core/log";
 import { runMigrations } from "../core/migrations";
 import { findSlot, type SlotRecord } from "../slots/ownership";
 import { SHARD_MIGRATIONS } from "./schema";
+import {
+  loadSuspendedWriters,
+  suspendedWrite,
+  writerSuspended,
+  type SuspendedWriters,
+} from "./suspensions";
 
 /**
  * How long change records wait to be shipped to R2, in milliseconds. A
@@ -73,6 +79,13 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
   protected exportBehind = false;
 
   /**
+   * The clients whose writes this shard refuses (suspensions.ts): read
+   * from `client_suspensions` on first use and after each change, so a
+   * write's check costs no statement. Null until read.
+   */
+  private suspendedWriters: SuspendedWriters | null = null;
+
+  /**
    * Change-feed reads waiting for a write (`kvChanges`). In memory only:
    * see there why losing them is harmless.
    */
@@ -102,6 +115,60 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
     this.armShipping();
     this.wakeWriteWaiters();
     return result;
+  }
+
+  /**
+   * A write of a client's ({@link write}), refused with `client_suspended`
+   * when this shard holds a standing suspension of `by` (suspensions.ts,
+   * THREAT-MODEL.md I63), inside the same transaction: no change of the
+   * suspension can come between the check and the write. `replay` says
+   * whether an answer only repeats a write applied before (an idempotent
+   * replay, a part already committed): that one is answered even while
+   * suspended, since it changes nothing, and a coordinator must learn
+   * that a part it asks again was applied. Without `replay` the check
+   * comes first. Never for a dry run: `rehearse` takes no check, and a
+   * suspended client's dry run answers as before (I27).
+   */
+  protected writeAs<T>(
+    by: string | null | undefined,
+    apply: Sync<T>,
+    replay?: (value: T) => boolean,
+  ): T {
+    const checked = (): T => {
+      if (!writerSuspended(this.writers(), by, Date.now())) {
+        return apply();
+      }
+      if (replay === undefined) {
+        throw suspendedWrite();
+      }
+      let value: T;
+      try {
+        value = apply();
+      } catch {
+        // Refused for its own reason: it did nothing, and the client is
+        // told it is suspended (the transaction rolls back either way).
+        throw suspendedWrite();
+      }
+      if (!replay(value)) {
+        // Thrown inside the transaction: whatever apply wrote rolls back.
+        throw suspendedWrite();
+      }
+      return value;
+    };
+    return this.write(checked as Sync<T>);
+  }
+
+  /** The suspended writers, read once (see `suspendedWriters`). */
+  protected writers(): SuspendedWriters {
+    if (this.suspendedWriters === null) {
+      this.suspendedWriters = loadSuspendedWriters(this.sql);
+    }
+    return this.suspendedWriters;
+  }
+
+  /** After a change of `client_suspensions`: read it again on next use. */
+  protected forgetWriters(): void {
+    this.suspendedWriters = null;
   }
 
   /**

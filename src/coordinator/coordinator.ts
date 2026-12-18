@@ -108,6 +108,7 @@ import {
   type ChangesetProposal,
   type ChangesetReview,
   type ChangesetView,
+  type GateFacts,
 } from "./changesets";
 import { recordTransfer } from "../core/observability";
 import { coordinatorStub, holdIfStranded } from "../cluster/residency";
@@ -343,6 +344,9 @@ const NO_VOTE_CODES: ReadonlySet<string> = new Set([
   "insufficient_funds",
   "balance_limit_exceeded",
   "idempotency_conflict",
+  // The client the leg is attributed to is suspended (src/shard/
+  // suspensions.ts): a definite no, so the transfer aborts (I63).
+  "client_suspended",
 ]);
 
 /**
@@ -701,6 +705,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       env,
       () => this.poolIndex(),
       (request, requestId) => this.kv.run(request, requestId),
+      (txnId, failure) => this.kv.settleUndecided(txnId, failure),
     );
   }
 
@@ -749,6 +754,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     decision: "approve" | "reject",
     requestId: string,
     note: string | null = null,
+    facts: GateFacts | null = null,
   ): Promise<Result<{ decided: boolean; changeset: ChangesetView }>> {
     this.ensureSchema();
     const decided = capture(() => this.changesets.decide(id, decision, note));
@@ -757,7 +763,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
     await this.armAlarm();
     if (decided.value && decision === "approve") {
-      await this.changesets.apply(id, requestId);
+      await this.changesets.apply(id, requestId, facts);
       await this.armAlarm();
     }
     const changeset = this.changesets.view(id, null);

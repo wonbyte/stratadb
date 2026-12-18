@@ -15,6 +15,13 @@ import {
   coordinatorOfChangeset,
   type Coordinator,
 } from "../../src/coordinator/coordinator";
+import {
+  changesetCommitKey,
+  type ChangesetReview,
+} from "../../src/coordinator/changesets";
+import { budgetFor, budgetName } from "../../src/budget/budget";
+import { unwrap } from "../../src/core/errors";
+import { slotOf } from "../../src/slots/partition";
 import { clearClientCache } from "../../src/worker/clients";
 import { clearSuspensionCache } from "../../src/worker/gate";
 import { clearSchemaCache } from "../../src/worker/schemas";
@@ -22,9 +29,12 @@ import {
   call,
   callAnonymous,
   callJson,
+  initialOwner,
   unique,
+  uniqueOnShard,
   type ErrorBody,
 } from "../support/helpers";
+import { shardStub } from "../support/cluster";
 import { runtimeNow, startEarlyInBudgetWindow } from "../support/clock";
 
 afterEach(() => {
@@ -643,6 +653,225 @@ describe("a suspended proposer", () => {
     await suspended.body?.cancel();
     const decision = await decided(changeset.id, "reject");
     expect(decision.changeset.state).toBe("rejected");
+  });
+});
+
+describe("a proposer suspended after the operator's check", () => {
+  /**
+   * Suspends as an operator's call served elsewhere would, before the
+   * shards hear of it (no client name: nothing handed over), so only the
+   * coordinator's own gate can catch it.
+   */
+  async function suspendAtGateOnly(name: string): Promise<void> {
+    await budgetFor(env, budgetName(name)).gateSuspend(
+      { reason: null, until: null, scope: "all" },
+      0,
+    );
+  }
+
+  /** Runs a coordinator's alarm until the change set has an outcome. */
+  async function recover(id: string): Promise<ChangesetReview> {
+    const stub = coordinatorOfChangeset(env, id);
+    await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE changesets SET due_at = 0 WHERE id = ?",
+        id,
+      );
+    });
+    await runDurableObjectAlarm(stub);
+    const view = await stub.changesetForReview(id);
+    if (view === null) {
+      throw new Error("no change set");
+    }
+    return view;
+  }
+
+  /**
+   * Marks a staged change set approved and runs its commit (the same one
+   * `apply` runs: its key, fingerprint and writer) behind its back: a
+   * commit decided and applied whose change set's record was left
+   * approved, as when the operator's request went away after the commit.
+   */
+  async function commitLeftApproved(
+    id: string,
+    writes: readonly { key: string; value: string }[],
+    client: string,
+  ): Promise<void> {
+    const stub = coordinatorOfChangeset(env, id);
+    const fingerprint = await runInDurableObject(stub, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE changesets SET state = 'approved' WHERE id = ?",
+        id,
+      );
+      return state.storage.sql
+        .exec<{
+          fingerprint: string;
+        }>("SELECT fingerprint FROM changesets WHERE id = ?", id)
+        .one().fingerprint;
+    });
+    const txnId = changesetCommitKey(id);
+    const reads = writes.map((write) => ({ key: write.key, version: null }));
+    const kvWrites = writes.map((write) => ({
+      key: write.key,
+      value: write.value,
+      expiresAt: null,
+    }));
+    if (new Set(writes.map((write) => slotOf(write.key))).size === 1) {
+      unwrap(
+        await shardStub(initialOwner(writes[0]?.key ?? "")).commitKeys(
+          {
+            reads,
+            writes: kvWrites,
+            idempotencyKey: txnId,
+            fingerprint,
+            by: client,
+          },
+          "test",
+        ),
+      );
+      return;
+    }
+    unwrap(
+      await stub.runKv(
+        {
+          txnId,
+          fingerprint,
+          parts: writes.map((write, index) => ({
+            slot: slotOf(write.key),
+            reads: [reads[index] ?? { key: write.key, version: null }],
+            writes: [kvWrites[index] ?? { key: write.key, value: null }],
+            by: client,
+          })),
+        },
+        "test",
+      ),
+    );
+  }
+
+  it("is not missed by the approval: the apply is admitted at the proposer's gate", async () => {
+    for (const slots of ["one slot", "two slots"] as const) {
+      // semguard: -typescript/no-await-in-loop -- one shape at a time
+      const agent = await createClient();
+      const tag = unique("race");
+      const keys =
+        slots === "one slot"
+          ? [`{${tag}}:a`]
+          : [
+              uniqueOnShard("race-a", "shard-0"),
+              uniqueOnShard("race-b", "shard-1"),
+            ];
+      // semguard: -typescript/no-await-in-loop -- as above
+      const changeset = await staged(
+        { writes: keys.map((key) => ({ key, value: "v" })) },
+        { token: agent.token },
+      );
+      // The route's check passed; the suspension comes before the commit.
+      // semguard: -typescript/no-await-in-loop -- as above
+      await suspendAtGateOnly(agent.name);
+      // semguard: -typescript/no-await-in-loop -- as above
+      const decision = unwrap(
+        await coordinatorOfChangeset(env, changeset.id).decideChangeset(
+          changeset.id,
+          "approve",
+          "race",
+        ),
+      );
+      expect(decision.changeset.state, slots).toBe("conflicted");
+      expect(decision.changeset.failure?.code, slots).toBe("client_suspended");
+      for (const key of keys) {
+        // semguard: -typescript/no-await-in-loop -- as above
+        expect(await valueOf(key), slots).toBeNull();
+      }
+    }
+  });
+
+  it("is not applied by the recovery alarm, but a commit decided before is finished", async () => {
+    const agent = await createClient();
+    // Approved, its commit left for the alarm; then suspended.
+    const key = `{${unique("rec")}}:a`;
+    const pending = await staged(
+      { writes: [{ key, value: "v" }] },
+      { token: agent.token },
+    );
+    await runInDurableObject(
+      coordinatorOfChangeset(env, pending.id),
+      (_instance, state) => {
+        state.storage.sql.exec(
+          `UPDATE changesets SET state = 'approved' WHERE id = ?`,
+          pending.id,
+        );
+      },
+    );
+    // A multi-slot one whose commit was decided and applied before the
+    // suspension, its change set's record left approved.
+    const pair = [
+      uniqueOnShard("rec-a", "shard-0"),
+      uniqueOnShard("rec-b", "shard-1"),
+    ];
+    const pairWrites = pair.map((k) => ({ key: k, value: "w" }));
+    const done = await staged({ writes: pairWrites }, { token: agent.token });
+    await commitLeftApproved(done.id, pairWrites, agent.name);
+    // A single-slot one, the same way.
+    const one = `{${unique("rec1")}}:a`;
+    const oneWrites = [{ key: one, value: "u" }];
+    const doneOne = await staged({ writes: oneWrites }, { token: agent.token });
+    await commitLeftApproved(doneOne.id, oneWrites, agent.name);
+    // A multi-slot one whose commit was begun and not decided.
+    const half = [
+      uniqueOnShard("rec-c", "shard-0"),
+      uniqueOnShard("rec-d", "shard-1"),
+    ];
+    const undecided = await staged(
+      { writes: half.map((k) => ({ key: k, value: "x" })) },
+      { token: agent.token },
+    );
+    await runInDurableObject(
+      coordinatorOfChangeset(env, undecided.id),
+      (_instance, state) => {
+        state.storage.sql.exec(
+          `UPDATE changesets SET state = 'approved' WHERE id = ?`,
+          undecided.id,
+        );
+      },
+    );
+    const txnId = changesetCommitKey(undecided.id);
+    await coordinatorOfChangeset(env, undecided.id).beginKv(
+      {
+        txnId,
+        fingerprint: "f",
+        parts: half.map((k) => ({
+          slot: slotOf(k),
+          reads: [],
+          writes: [{ key: k, value: "x" }],
+          by: agent.name,
+        })),
+      },
+      "test",
+    );
+
+    await suspendAtGateOnly(agent.name);
+
+    const recovered = await recover(pending.id);
+    expect(recovered.state).toBe("conflicted");
+    expect(recovered.failure?.code).toBe("client_suspended");
+    expect(await valueOf(key)).toBeNull();
+
+    // Decided before: finished, and the record says so.
+    expect((await recover(done.id)).state).toBe("applied");
+    expect((await recover(doneOne.id)).state).toBe("applied");
+    expect(await valueOf(pair[0] ?? "")).toBe("w");
+    expect(await valueOf(one)).toBe("u");
+
+    // Not decided: decided abort now, nothing applied, locks let go.
+    const aborted = await recover(undecided.id);
+    expect(aborted.state).toBe("conflicted");
+    expect(aborted.failure?.code).toBe("client_suspended");
+    expect(
+      (await coordinatorOfChangeset(env, undecided.id).kvStatus(txnId))?.state,
+    ).toBe("aborted");
+    for (const k of half) {
+      expect(await valueOf(k)).toBeNull();
+    }
   });
 });
 

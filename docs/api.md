@@ -446,9 +446,20 @@ optional:
   the suspension ends by itself, at most a year away. Without either it
   lasts until the client is resumed.
 
-How fast it takes hold depends on the client. **It is instant for a
-client with a write budget, or with `exactSuspension: true` in its
-policy, and takes effect within about 10 seconds for any other.**
+**Its writes stop at once, for every client**: before the call
+answers, the suspension is handed to every shard, and each shard refuses
+the client's writes itself, in the same transaction as the write, so no
+write of the client is applied there after the hand-over. This costs a
+write nothing: the shard keeps the suspensions in memory. The answer's
+`shards` says how far the hand-over got: `{ "shards", "reached",
+"pending", "inDoubt" }`. A shard that could not be reached (`pending`)
+is handed it again within about 10 seconds of being reachable; until
+then the gate below still applies there. `inDoubt` counts the client's
+parts of multi-shard writes (transfers, multi-slot commits) prepared
+before the hand-over: their coordinator decided them, and they land.
+Its reads stop within about 10 seconds (the shards check writes only),
+and, on a shard not yet reached, how fast its writes stop depends on the
+client:
 
 - **Exact clients** (a write budget in their policy, or
   `exactSuspension: true`): every write is admitted by the client's own
@@ -456,7 +467,7 @@ policy, and takes effect within about 10 seconds for any other.**
   budget, so there is no cache to wait out. The suspend call waits (up to
   10 seconds) for the writes admitted before it to end, and answers
   `drained: true` once none is still running: no write of the client
-  lands after the answer. With `drained: false`, `inFlight` writes were
+  lands after the answer, on any shard. With `drained: false`, `inFlight` writes were
   still running; send the call again (it is idempotent, keeps the first
   `since` and reason, takes the `scope` and end it is given, and waits
   again). If the object cannot be reached, the write is refused (503
@@ -467,12 +478,17 @@ policy, and takes effect within about 10 seconds for any other.**
   way. So for up to 10 seconds after the call answers, an isolate that
   had just asked may still let the client's requests through, and a
   write let through just before may run for its own time limit (up to
-  about 30 seconds) after that. The answer's `effectiveBy` (epoch
-  milliseconds) is when the last of them has surely ended: the call's
-  time plus both. `drained` is always `false` for them. If the object
+  about 30 seconds) after that; but their shards refuse those writes
+  once handed the suspension. The answer is `drained: true` when every
+  shard was reached (`pending` 0) and none held a part in doubt
+  (`inDoubt` 0): no write of the client lands after the answer.
+  Otherwise `drained` is `false`, and `effectiveBy` (epoch milliseconds)
+  is when the last write let through on a shard not reached has surely
+  ended: the call's time plus both; send the call again. If the object
   cannot be reached and the isolate holds no answer, the request goes
-  through (fail open; the Worker logs `client gate unavailable`): a
-  client that must stop even then needs `exactSuspension: true`.
+  through the gate (fail open; the Worker logs `client gate
+unavailable`), and a shard that holds the suspension still refuses
+  its writes.
 - What is stopped: every write (every request but a read, as
   [budgets](#guard-rails-for-agents) count them) of the client, by its
   client token, a Workers OIDC token bound to it, a token it minted, an
@@ -489,15 +505,19 @@ policy, and takes effect within about 10 seconds for any other.**
   claim, extend, enqueue or mint.
 - A change set it proposed cannot be approved while it is suspended
   (403 `client_suspended`; rejecting it still works): resume it first.
-  One approved before the suspension whose commit had not finished is
-  still applied when the coordinator repeats the commit; reject pending
-  change sets you do not want applied, and check `GET /admin/changesets`
-  for approved ones.
+  An approval races no suspension: its apply holds a ticket of the
+  client's object, which the suspend call waits for. One approved before
+  the suspension whose commit was not decided yet is not applied: the
+  coordinator releases it (`status: "conflicted"`, `failure:
+"client_suspended"`); one whose commit was decided is finished, as a
+  decided commit always is. Propose and approve it again after resuming
+  if it is still wanted.
 - The answer is `{ "client", "suspended": true, "since", "until",
-"scope", "exact", "effectiveBy", "drained", "inFlight" }`: `exact`
-  says which kind of client it is; `effectiveBy` is, for an exact
-  client, when it drained (`null` while not drained), and for another
-  the time described above. A write whose outcome is unknown (a 503
+"scope", "exact", "effectiveBy", "drained", "inFlight", "shards" }`:
+  `exact` says which kind of client it is; `effectiveBy` is when it
+  drained (the answer's time) once drained, else `null` for an exact
+  client and for another the time described above. `shards` is `null`
+  only when the hand-over could not be made at all. A write whose outcome is unknown (a 503
   after it reached a coordinator, say) may still be finished by the
   service, as for any client: it was admitted before the suspension.
 - `GET /whoami` keeps working and shows `suspended: { "since", "until",
@@ -508,9 +528,12 @@ policy, and takes effect within about 10 seconds for any other.**
   is replaced whole by the next one.
 
 `POST /admin/clients/<name>/resume` lifts it (`{ "client",
-"suspended": false, "wasSuspended" }`): an exact client's writes are
-admitted again at once; elsewhere an isolate that had kept the
-suspended answer goes on refusing for up to 10 seconds. Both take the
+"suspended": false, "wasSuspended", "shards" }`): an exact client's
+writes are admitted again at once; elsewhere an isolate that had kept the
+suspended answer goes on refusing for up to 10 seconds, and a shard the
+lifting did not reach (`shards.pending`) refuses the client's writes
+until it is handed over again, within about 10 seconds of being
+reachable. Both take the
 name of a client that exists (404 `not_found` otherwise, and nothing is
 stored for the name; not `default` or `admin`). Deleting the client ends
 its suspension: a client created again under the name starts free.
@@ -521,7 +544,8 @@ without a write budget, no call on the write's way while its isolate
 holds an answer (one lookup per client and isolate every 10 seconds),
 and one call after the response to record the [activity
 log](#activity-log) entry; for an exact client, one call before the
-write (which also counts its budget) and one after it.
+write (which also counts its budget) and one after it. The shards' check
+costs no call and no statement.
 
 ### Activity log
 

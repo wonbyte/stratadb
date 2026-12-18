@@ -34,7 +34,10 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { runMigrations, type Migration } from "../core/migrations";
-import { budgetStub } from "../cluster/residency";
+import { budgetStub, directoryStub } from "../cluster/residency";
+import { errorFields, log } from "../core/log";
+import { withRetry } from "../core/retry";
+import type { SuspensionFanout } from "../directory/suspensions";
 import { digestsEqual } from "../core/digest";
 import {
   clearSuspended,
@@ -56,6 +59,11 @@ import {
   type Suspension,
   type SuspensionTerms,
   type DrainOutcome,
+  SUSPENSION_PUSH_STATEMENTS,
+  bumpSuspension,
+  reconcileSuspension,
+  suspensionToPush,
+  notePushed,
 } from "./gate";
 import {
   insertGrant,
@@ -141,7 +149,16 @@ const MIGRATIONS: readonly Migration[] = [
     name: "gate, activity log and OAuth records",
     statements: [...GATE_STATEMENTS, ...OAUTH_STATEMENTS],
   },
+  {
+    // Expand only: a table the code before it never reads.
+    version: 3,
+    name: "suspension hand-over to the shards",
+    statements: SUSPENSION_PUSH_STATEMENTS,
+  },
 ];
+
+/** How long before a hand-over the Directory did not take is tried again. */
+export const SUSPENSION_PUSH_RETRY_MS = 10_000;
 
 /** How often `suspend` looks again for writes still running, in ms. */
 const DRAIN_POLL_MS = 20;
@@ -275,9 +292,23 @@ export class Budget extends DurableObject<Cloudflare.Env> {
         .toArray().length > 0;
     if (stored) {
       runMigrations(this.ctx.storage, MIGRATIONS);
+      if (!this.reconciled) {
+        // Once an instance: a change the shards were not handed (code
+        // that hands nothing over ran here) goes to them from the alarm.
+        this.reconciled = true;
+        const behind = this.ctx.storage.transactionSync(() =>
+          reconcileSuspension(this.sql),
+        );
+        if (behind) {
+          void this.ctx.storage.setAlarm(Date.now());
+        }
+      }
     }
     return stored;
   }
+
+  /** Whether this instance compared the suspension with the last handed. */
+  private reconciled = false;
 
   // The gate and the activity log (gate.ts). The methods are named
   // `gate*` so that semguard's lists of RPCs (idempotent-retries,
@@ -381,11 +412,18 @@ export class Budget extends DurableObject<Cloudflare.Env> {
   async gateSuspend(
     terms: SuspensionTerms,
     drainMs: number = DRAIN_WAIT_MS,
+    client: string | null = null,
   ): Promise<DrainOutcome> {
     runMigrations(this.ctx.storage, MIGRATIONS);
-    const { since, until, scope } = this.ctx.storage.transactionSync(() =>
-      setSuspended(this.sql, terms, Date.now()),
+    const { since, until, scope, version } = this.ctx.storage.transactionSync(
+      () => {
+        const set = setSuspended(this.sql, terms, Date.now());
+        return { ...set, version: bumpSuspension(this.sql, client) };
+      },
     );
+    // Handed to every shard before the drain, so that the writes not yet
+    // applied are refused where they land (src/shard/suspensions.ts).
+    const shards = await this.pushSuspension();
     // The clock bounds the wait only.
     const deadline = Date.now() + drainMs;
     for (;;) {
@@ -394,7 +432,15 @@ export class Budget extends DurableObject<Cloudflare.Env> {
         return ticketsHeld(this.sql);
       });
       if (held === 0 || Date.now() >= deadline) {
-        return { since, until, scope, drained: held === 0, inFlight: held };
+        return {
+          since,
+          until,
+          scope,
+          drained: held === 0,
+          inFlight: held,
+          version,
+          shards,
+        };
       }
       // semguard: -typescript/no-await-in-loop -- waits for the writes in flight to end, a few milliseconds at a time
       await new Promise((resolve) => setTimeout(resolve, DRAIN_POLL_MS));
@@ -405,13 +451,72 @@ export class Budget extends DurableObject<Cloudflare.Env> {
    * Lifts the suspension. Idempotent. Creates nothing in an object that
    * holds nothing. @returns whether one stood.
    */
-  gateResume(): boolean {
+  async gateResume(): Promise<boolean> {
+    return (await this.gateLift(null)).was;
+  }
+
+  /**
+   * Lifts the suspension, as `gateResume`, and hands the lifting to every
+   * shard (src/shard/suspensions.ts) before it answers, as far as the
+   * Directory got (null: it could not be reached; the alarm tries again).
+   * Idempotent. Creates nothing in an object that holds nothing.
+   */
+  async gateLift(client: string | null): Promise<{
+    readonly was: boolean;
+    readonly shards: SuspensionFanout | null;
+  }> {
     if (!this.ready()) {
-      return false;
+      return { was: false, shards: null };
     }
-    return this.ctx.storage.transactionSync(() =>
-      clearSuspended(this.sql, Date.now()),
-    );
+    const was = this.ctx.storage.transactionSync(() => {
+      const lifted = clearSuspended(this.sql, Date.now());
+      bumpSuspension(this.sql, client);
+      return lifted;
+    });
+    return { was, shards: await this.pushSuspension() };
+  }
+
+  /**
+   * Hands the suspension as it stands now (or its lifting), with its
+   * version, to the Directory, which hands it to every shard. Null when
+   * there is nothing to hand (no client name known yet: an older Worker's
+   * call) or the Directory could not be reached: then the alarm tries
+   * again, until it takes it.
+   */
+  private async pushSuspension(
+    onlyIfBehind = false,
+  ): Promise<SuspensionFanout | null> {
+    const row = suspensionToPush(this.sql, onlyIfBehind);
+    if (row === null) {
+      return null;
+    }
+    try {
+      const directory = directoryStub(this.env);
+      const fanout = await withRetry(() => directory.setClientSuspension(row));
+      this.ctx.storage.transactionSync(() => notePushed(this.sql, row.version));
+      const pending: number = fanout.pending;
+      if (pending > 0) {
+        // The Directory's alarm tries those shards again; nothing here.
+        log("warn", "client suspension not yet on every shard", { pending });
+      }
+      return fanout;
+    } catch (error) {
+      log(
+        "warn",
+        "client suspension not handed to the directory; retrying",
+        errorFields(error),
+      );
+      await this.ctx.storage.setAlarm(Date.now() + SUSPENSION_PUSH_RETRY_MS);
+      return null;
+    }
+  }
+
+  /** Tries again a hand-over the Directory did not take. Never throws. */
+  override async alarm(): Promise<void> {
+    if (!this.ready()) {
+      return;
+    }
+    await this.pushSuspension(true);
   }
 
   /** The client's suspension, if one stands now, or null. Writes nothing. */

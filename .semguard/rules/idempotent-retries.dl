@@ -62,6 +62,12 @@ idempotent(reserve). idempotent(usage).
 % store (each makes a record once).
 idempotent(gateFinish). idempotent(gateSuspension). idempotent(gateResume).
 idempotent(gateActivity).
+% A suspension's hand-over to the shards (src/directory/suspensions.ts,
+% src/shard/suspensions.ts): every row carries the Budget's version, and
+% each side keeps it only if newer, so a repeat changes nothing.
+% `gateLift` clears and hands over again (as `gateResume`).
+idempotent(gateLift). idempotent(setClientSuspension).
+idempotent(applyClientSuspensions).
 idempotent(oauthAccess). idempotent(oauthGrants). idempotent(oauthRevokeGrants).
 idempotent(prepareTransfer). idempotent(commitTransfer). idempotent(abortTransfer).
 idempotent(prepareKvPart). idempotent(commitKvPart). idempotent(abortKvPart).

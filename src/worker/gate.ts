@@ -29,6 +29,14 @@
  * the gate adds no availability dependency to a client that did not ask
  * for one. An operator's way to stop a client regardless is to delete it.
  *
+ * Behind both, the shards: `suspend` hands the suspension to every shard
+ * before it answers (src/directory/suspensions.ts), and each refuses the
+ * client's writes inside the write's own transaction, from memory, at no
+ * cost per write (src/shard/suspensions.ts, I63). So on either path no
+ * write of a suspended client is applied on a shard that holds it; the
+ * gate's cache bounds only the writes on a shard not reached yet, and the
+ * reads, which the shards do not check.
+ *
  * Reads (and dry runs) of every client take the cached path, and fail
  * open; a suspension of writes only (`scope: "writes"`) lets them through.
  * One with an end (`until`) stops nothing once it has passed. A request
@@ -57,6 +65,8 @@ import {
   type SuspensionTerms,
   type SuspendOutcome,
 } from "../budget/gate";
+import { isMissingMethod } from "../directory/promotions";
+import type { SuspensionFanout } from "../directory/suspensions";
 import { DomainError, RetryLaterError, type ErrorCode } from "../core/errors";
 import { errorFields, log, logRef } from "../core/log";
 import { routeNameOf } from "../core/observability";
@@ -628,12 +638,22 @@ export function validateReason(raw: unknown): string | null {
 }
 
 /**
- * Suspends a client. On the exact path, none of its writes is admitted
- * once this returns, whichever isolate serves it, and it waits for those
- * admitted before (`drained`); otherwise its writes and reads stop within
- * `SUSPENSION_CACHE_MS` in every isolate, and `effectiveBy` says by when
- * those already running will have ended. Not retried here: the operator
- * sends it again (it is idempotent) when `drained` is false.
+ * Suspends a client. Its object hands the suspension to every shard
+ * before it answers (`shards`, src/directory/suspensions.ts), and each
+ * shard then refuses the client's writes inside the write's own
+ * transaction: from the moment it answers, no write of the client is
+ * applied on a shard it reached but the commit of a two-phase write
+ * prepared there before (`shards.inDoubt`), whose coordinator decided it
+ * (I45, I63). On the exact path, none of its writes is admitted at all
+ * once this returns, whichever isolate serves it. It waits for the writes
+ * admitted with a ticket before it (the exact path's, an operator's
+ * apply of a change set) to end (`inFlight`). `drained`: on the exact
+ * path, none of those is left; otherwise, every shard was reached, none
+ * holds a part of the client in doubt, and none of those is left. Short
+ * of that, its reads and the writes on a shard not yet reached stop
+ * within `SUSPENSION_CACHE_MS` in every isolate, and `effectiveBy` says
+ * by when those already running will have ended. Not retried here: the
+ * operator sends it again (it is idempotent) when `drained` is false.
  * @throws DomainError `not_found` for a name with no client.
  */
 export async function suspendClient(
@@ -644,7 +664,8 @@ export async function suspendClient(
   const exact = exactPolicy((await existing(env, name)).policy);
   const outcome = await budgetFor(env, budgetName(name)).gateSuspend(
     terms,
-    exact ? DRAIN_WAIT_MS : 0,
+    DRAIN_WAIT_MS,
+    name,
   );
   remember(budgetName(name), {
     since: outcome.since,
@@ -652,28 +673,39 @@ export async function suspendClient(
     scope: outcome.scope,
   });
   const now = Date.now();
+  const shards = outcome.shards ?? null;
+  const everyShard =
+    shards !== null && shards.pending === 0 && shards.inDoubt === 0;
+  const drained = outcome.drained && (exact || everyShard);
   return {
     ...outcome,
+    shards,
     exact,
-    drained: exact && outcome.drained,
-    effectiveBy: exact
-      ? outcome.drained
-        ? now
-        : null
-      : now + SUSPENSION_CACHE_MS + LONGEST_WRITE_MS,
+    drained,
+    effectiveBy: drained
+      ? now
+      : exact
+        ? null
+        : now + SUSPENSION_CACHE_MS + LONGEST_WRITE_MS,
   };
 }
 
 /**
- * Lifts a client's suspension. Idempotent. Other isolates go on refusing
- * for up to `SUSPENSION_CACHE_MS` on the cached path (N13).
- * @returns whether it had one.
+ * Lifts a client's suspension, and hands the lifting to every shard
+ * (`shards`; one that missed it goes on refusing the client's writes
+ * until the Directory's alarm reaches it, I63). Idempotent. Other
+ * isolates go on refusing for up to `SUSPENSION_CACHE_MS` on the cached
+ * path (N13).
+ * @returns whether it had one, and how far the hand-over got.
  * @throws DomainError `not_found` for a name with no client.
  */
 export async function resumeClient(
   env: Cloudflare.Env,
   name: string,
-): Promise<boolean> {
+): Promise<{
+  readonly was: boolean;
+  readonly shards: SuspensionFanout | null;
+}> {
   await existing(env, name);
   return clearSuspension(env, name);
 }
@@ -681,16 +713,34 @@ export async function resumeClient(
 /**
  * Clears a client's suspension, whether or not a client of that name
  * exists (deleting a client clears it, so one created again under the
- * name starts free). Creates nothing in an object that holds nothing.
+ * name starts free, on the shards too). Creates nothing in an object that
+ * holds nothing.
  */
 export async function clearSuspension(
   env: Cloudflare.Env,
   name: string,
-): Promise<boolean> {
+): Promise<{
+  readonly was: boolean;
+  readonly shards: SuspensionFanout | null;
+}> {
   const stub = budgetFor(env, budgetName(name));
-  const was = await withRetry(() => stub.gateResume());
+  let lifted: {
+    readonly was: boolean;
+    readonly shards: SuspensionFanout | null;
+  };
+  try {
+    lifted = await withRetry(() => stub.gateLift(name));
+  } catch (error) {
+    if (!isMissingMethod(error)) {
+      throw error;
+    }
+    // An object of the release before the shards' check, during a deploy:
+    // it hands nothing to the shards, and none of them holds its
+    // suspension, so lifting it in the object is enough.
+    lifted = { was: await withRetry(() => stub.gateResume()), shards: null };
+  }
   remember(budgetName(name), null);
-  return was;
+  return lifted;
 }
 
 /**
@@ -713,31 +763,6 @@ export async function suspensionOfProposer(
   } catch (error) {
     log("warn", "client gate unavailable", errorFields(error));
     throw unreachable();
-  }
-}
-
-/**
- * Records, in the proposing client's log, a change set an operator
- * applied for it: once, after the answer, lost if it does not arrive.
- */
-export async function recordApplied(
-  env: Cloudflare.Env,
-  client: string,
-  facts: ActivityFacts,
-  outcome: WriteOutcome,
-): Promise<void> {
-  if (client === DEFAULT_CLIENT || client === ADMIN_CLIENT) {
-    return;
-  }
-  try {
-    await budgetFor(env, budgetName(client)).gateRecord({
-      facts,
-      at: Date.now(),
-      outcome,
-    });
-  } catch (error) {
-    droppedEntries += 1;
-    log("warn", "activity entry not recorded", errorFields(error));
   }
 }
 
