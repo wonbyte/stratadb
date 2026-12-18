@@ -367,6 +367,29 @@ export async function listChildren(
   return children.sort((a, b) => a.createdAt - b.createdAt);
 }
 
+/**
+ * The live child tokens minted under the client record created at
+ * `parentCreatedAt`: a token an earlier client of the same name minted
+ * (left behind if its revocation did not finish) is not this one's, and
+ * does not work for it either (`clientOfChildToken`). Reads each record:
+ * at most MAX_CHILDREN KV reads. For the operator's view of a client.
+ */
+export async function childrenOfRecord(
+  env: Cloudflare.Env,
+  parent: string,
+  parentCreatedAt: number,
+): Promise<ChildInfo[]> {
+  const children = await listChildren(env, parent);
+  const records = await Promise.all(
+    children.map((child) =>
+      env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), { type: "json" }),
+    ),
+  );
+  return children.filter(
+    (_, index) => records[index]?.parentCreatedAt === parentCreatedAt,
+  );
+}
+
 /** Revokes one child token. Idempotent. */
 export async function revokeChild(
   env: Cloudflare.Env,

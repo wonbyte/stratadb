@@ -56,5 +56,11 @@ declare namespace Cloudflare {
      * when it repeats the `JURISDICTION` value (feed-bindings.ts).
      */
     readonly FEEDS_LEAVE_JURISDICTION?: string;
+    /**
+     * "on" serves the operator console's page at GET /admin/console
+     * (src/routes/console.ts). Absent or anything else, it is not served:
+     * the path answers as on a release without it.
+     */
+    readonly ADMIN_CONSOLE?: string;
   }
 }

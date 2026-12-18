@@ -10,6 +10,35 @@ changes.
 
 ### Unreleased
 
+- **Operator console.** `GET /admin/console` serves a web page over the
+  `/admin` API, off unless the deployment sets `ADMIN_CONSOLE` to `on`
+  (`cloudflare.config.ts`; a deploy, not a request, turns it on). It shows
+  the shards, slots, map version, moves, a promotion, placements, feeds,
+  each shard's backup and its age, the server's version, clients with
+  their suspensions, budgets and minted tokens, change sets with their
+  diff, transfers waiting for approval and the runtime configuration; and
+  it suspends and resumes clients, approves and rejects change sets and
+  transfers, turns read-only mode on and off (`PATCH /admin/config`) and
+  starts and aborts slot
+  moves and placement migrations, each after showing the exact request.
+  The operator pastes the admin token, which stays in the page's memory
+  only; the page is static, rate limited per address, with a strict
+  Content-Security-Policy (script and style by hash, Trusted Types, no
+  framing) and renders every value as text. Built from
+  `operator-console/` by `scripts/build-console.mjs`; the check fails when
+  the build is stale. New semguard rule `console-token-in-memory`; a
+  browser test (`npm run test:console`, CI job `console`) with
+  `playwright-core` as a devDependency. Docs: runbook "Operator console",
+  THREAT-MODEL.md S20 (I80 to I83).
+- **`GET /admin/clients/<name>`**: one client, with its suspension, where
+  its budgets stand and its live minted tokens (never a token; only those
+  minted under the client as it is now).
+- **`PATCH /admin/config`**: changes only the settings named, on the
+  configuration read from KV directly (not a Worker's cached copy or the
+  defaults); the settings not named are written back as KV shows them at
+  that location, possibly up to about 60 seconds old. Writes nothing and
+  answers 503 `unavailable` when KV cannot be read, 503 `misconfigured`
+  when the stored value is invalid (replace it with PUT).
 - **Server versions.** The server has a release version, `0.2.0`, kept in
   `src/core/version.ts` (`SERVER_VERSION`) and held to this changelog's
   headings by a test: while this section starts with "Unreleased" it is

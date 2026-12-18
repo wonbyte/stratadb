@@ -1,0 +1,18 @@
+{
+  // The operator console's script runs in a browser, not in the Worker:
+  // checked here with the DOM's types, as plain JavaScript (it is inlined
+  // as written, so what is reviewed is what runs). `npm run check` runs it.
+  "compilerOptions": {
+    "target": "es2022",
+    "lib": ["es2022", "dom", "dom.iterable"],
+    "allowJs": true,
+    "checkJs": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": []
+  },
+  "include": ["console.js"]
+}

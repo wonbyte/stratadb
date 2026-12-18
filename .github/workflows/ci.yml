@@ -74,6 +74,27 @@ jobs:
       - run: npm ci
       - run: node --version && npm run check
 
+  # The operator console in a real browser (test/browser/console.mjs):
+  # attacker-shaped values render as text, the token stays in memory, each
+  # action sends exactly its documented request. Its own job: it needs
+  # Chromium, which `npm run check` does not. playwright-core is pinned in
+  # package-lock.json and has no install scripts; this downloads its
+  # browser, and the job talks to nothing but 127.0.0.1.
+  console:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run test:console
+
   # The rollback check: the release before this change (the pull
   # request's base; on main, the commit before the push) and this one run
   # on each other's storage, in both directions, inside workerd: every

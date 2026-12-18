@@ -208,6 +208,42 @@ export interface BudgetView {
 }
 
 /**
+ * Where one Budget object's budget stands, per kind its policy limits;
+ * null for no budget. A kind whose object could not be read shows null
+ * figures. Read-only (`usage`).
+ */
+export async function budgetView(
+  env: Cloudflare.Env,
+  budget: BudgetPolicy | null,
+  name: string,
+): Promise<Partial<Record<BudgetKind, BudgetView>> | null> {
+  if (budget === null) {
+    return null;
+  }
+  const kinds = (["transfer", "write"] as const).filter(
+    (kind) => limitOf(budget, kind) !== null,
+  );
+  let usage: Usage[] | null = null;
+  try {
+    usage = await withRetry(() => budgetFor(env, name).usage(kinds));
+  } catch {
+    usage = null;
+  }
+  const views: Partial<Record<BudgetKind, BudgetView>> = {};
+  for (const kind of kinds) {
+    const limit = limitOf(budget, kind) ?? 0;
+    const now = usage?.find((one) => one.kind === kind);
+    views[kind] = {
+      limit,
+      used: now?.used ?? null,
+      remaining: now === undefined ? null : Math.max(0, limit - now.used),
+      resetAt: now?.resetAt ?? null,
+    };
+  }
+  return views;
+}
+
+/**
  * Where the caller's budgets stand: its client's and, for a child token
  * with a budget of its own, the token's. Null for no budget.
  */
@@ -215,40 +251,15 @@ export async function budgetViews(ctx: RequestContext): Promise<{
   readonly client: Partial<Record<BudgetKind, BudgetView>> | null;
   readonly token: Partial<Record<BudgetKind, BudgetView>> | null;
 }> {
-  const view = async (
-    budget: BudgetPolicy | null,
-    name: string,
-  ): Promise<Partial<Record<BudgetKind, BudgetView>> | null> => {
-    if (budget === null) {
-      return null;
-    }
-    const kinds = (["transfer", "write"] as const).filter(
-      (kind) => limitOf(budget, kind) !== null,
-    );
-    let usage: Usage[] | null = null;
-    try {
-      usage = await withRetry(() => budgetFor(ctx.env, name).usage(kinds));
-    } catch {
-      usage = null;
-    }
-    const views: Partial<Record<BudgetKind, BudgetView>> = {};
-    for (const kind of kinds) {
-      const limit = limitOf(budget, kind) ?? 0;
-      const now = usage?.find((one) => one.kind === kind);
-      views[kind] = {
-        limit,
-        used: now?.used ?? null,
-        remaining: now === undefined ? null : Math.max(0, limit - now.used),
-        resetAt: now?.resetAt ?? null,
-      };
-    }
-    return views;
-  };
   const [client, token] = await Promise.all([
-    view(ctx.policy.budget, budgetName(ctx.client)),
+    budgetView(ctx.env, ctx.policy.budget, budgetName(ctx.client)),
     ctx.delegation === null
       ? Promise.resolve(null)
-      : view(ctx.delegation.budget, budgetName(ctx.client, ctx.delegation.id)),
+      : budgetView(
+          ctx.env,
+          ctx.delegation.budget,
+          budgetName(ctx.client, ctx.delegation.id),
+        ),
   ]);
   return { client, token };
 }

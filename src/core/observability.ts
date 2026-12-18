@@ -173,7 +173,10 @@ export function routeNameOf(pathname: string): string {
         ? "/branches/batch/get"
         : "other";
     case "admin":
-      return "/admin";
+      // The console's page is anonymous: counted apart from the API.
+      return parts.length === 3 && second === "console"
+        ? "/admin/console"
+        : "/admin";
     case "mcp":
       return parts.length === 2 ? "/mcp" : "other";
     case "oauth":

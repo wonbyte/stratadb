@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>stratadb operator console</title>
+    <!-- console.css -->
+  </head>
+  <body>
+    <header class="bar">
+      <h1>stratadb operator console</h1>
+      <div class="token" id="token-box">
+        <label for="token-input">Admin token</label>
+        <!-- Not type="password", and in no form: a browser offers to save
+             a password field in its password manager. Masked by CSS. -->
+        <input
+          id="token-input"
+          class="secret"
+          type="text"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          placeholder="paste ADMIN_TOKEN"
+        />
+        <button type="button" id="connect">Connect</button>
+      </div>
+      <div class="token hidden" id="session-box">
+        <span class="note">Token in this page's memory only</span>
+        <button type="button" id="refresh">Refresh</button>
+        <button type="button" id="forget">Forget token</button>
+      </div>
+    </header>
+    <p class="banner hidden" id="read-only-banner">
+      Read-only mode is on: writes are refused with 503.
+    </p>
+    <nav class="tabs hidden" id="tabs">
+      <button type="button" data-tab="overview" class="active">Overview</button>
+      <button type="button" data-tab="clients">Clients</button>
+      <button type="button" data-tab="reviews">Reviews</button>
+      <button type="button" data-tab="config">Configuration</button>
+    </nav>
+    <main>
+      <p class="status" id="status" role="status">
+        Paste the admin token to start. It is kept in this page's memory only:
+        never stored, never in the address. Reloading the page forgets it.
+      </p>
+      <section id="view-overview" class="view hidden"></section>
+      <section id="view-clients" class="view hidden"></section>
+      <section id="view-reviews" class="view hidden"></section>
+      <section id="view-config" class="view hidden"></section>
+    </main>
+    <dialog id="confirm" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">Confirm</h2>
+      <p id="confirm-what"></p>
+      <p class="note">This exact request is sent, with the admin token:</p>
+      <pre id="confirm-request" class="request"></pre>
+      <pre id="confirm-answer" class="answer hidden"></pre>
+      <div class="buttons">
+        <button type="button" id="confirm-cancel">Cancel</button>
+        <button type="button" id="confirm-send" class="danger">Send</button>
+      </div>
+    </dialog>
+    <!-- console.js -->
+  </body>
+</html>

@@ -907,6 +907,24 @@ saving its place after each page:
   32 days as any other: nothing references it now, so by then no
   restorable point can either.
 
+### The operator console (optional)
+
+`GET /admin/console` (`src/routes/console.ts`) serves one static page,
+built at build time by `scripts/build-console.mjs` from
+`operator-console/` (`page.html`, `console.css`, `console.js`) into
+`src/routes/console-page.ts`, with the SHA-256 of its one script and one
+style, which its Content-Security-Policy allows and nothing else. It is
+served only when the deployment sets `ADMIN_CONSOLE` to `on`, before
+authentication (it holds no data) but after the per-address rate limit,
+and reaches no object, KV namespace or bucket. The page is a client of
+the `/admin` API like curl: the operator pastes the admin token, which
+the script keeps in a variable (never storage, cookies or the URL), and
+every view and action is a request to an existing `/admin` route with
+it. It added one read route, `GET /admin/clients/<name>` (a client, its
+suspension, budgets and minted tokens). Values from the API reach the
+DOM as text only; the CSP also requires Trusted Types, so an HTML sink
+throws in Chromium. THREAT-MODEL.md, S20.
+
 ## Guarantees
 
 | Property             | Guarantee                                                                                                                                                    |
@@ -959,22 +977,23 @@ flowchart LR
     gate --> spock["spock: every behavior of<br/>small models of the protocols"]
 ```
 
-| What                    | Where                              | Checks                                                         |
-| ----------------------- | ---------------------------------- | -------------------------------------------------------------- |
-| Invariant checker       | `GET /admin/audit?deep=true`       | money conserved, every transfer whole, each slot has one owner |
-| Fault injection         | `test/support/chaos.ts`            | dropped requests and replies, duplicates, overload, evictions  |
-| Linearizability checker | `test/support/linearizability.ts`  | concurrent histories of one key against a register model       |
-| Crash matrices          | coordinator and directory tests    | every durable step of 2PC and of a slot move                   |
-| Eviction tests          | `test/shard/eviction.test.ts`      | objects dropped from memory mid-work finish from storage alone |
-| Load test               | `scripts/load.mjs`                 | throughput and latency, then balances, counters and the audit  |
-| Models                  | `specs/*.spock`                    | every interleaving of the riskiest protocols, at a small size  |
-| Security rules          | `.semguard/rules/*.dl`             | the security invariants, over the code's syntax                |
-| Rollback check          | `npm run rollback`                 | the previous release on storage the new code wrote, and back   |
-| Compatibility check     | `npm run compat`                   | this client against the oldest supported server's Worker       |
-| Agent evaluation        | `test/e2e/agent-eval.test.ts`      | a scripted agent recovers from every error code through MCP    |
-| Cost budgets            | `test/routes/cost-budgets.test.ts` | per request: object RPCs, SQL statements, KV, R2, Cache calls  |
-| Property tests          | `test/support/fuzz.ts`             | schemas, patterns, validators and key order, on seeded inputs  |
-| Cluster simulation      | `test/sim/`                        | every feature at once, under seeded faults: see below          |
+| What                          | Where                                         | Checks                                                                                                   |
+| ----------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Invariant checker             | `GET /admin/audit?deep=true`                  | money conserved, every transfer whole, each slot has one owner                                           |
+| Fault injection               | `test/support/chaos.ts`                       | dropped requests and replies, duplicates, overload, evictions                                            |
+| Linearizability checker       | `test/support/linearizability.ts`             | concurrent histories of one key against a register model                                                 |
+| Crash matrices                | coordinator and directory tests               | every durable step of 2PC and of a slot move                                                             |
+| Eviction tests                | `test/shard/eviction.test.ts`                 | objects dropped from memory mid-work finish from storage alone                                           |
+| Load test                     | `scripts/load.mjs`                            | throughput and latency, then balances, counters and the audit                                            |
+| Models                        | `specs/*.spock`                               | every interleaving of the riskiest protocols, at a small size                                            |
+| Security rules                | `.semguard/rules/*.dl`                        | the security invariants, over the code's syntax                                                          |
+| Rollback check                | `npm run rollback`                            | the previous release on storage the new code wrote, and back                                             |
+| Compatibility check           | `npm run compat`                              | this client against the oldest supported server's Worker                                                 |
+| Agent evaluation              | `test/e2e/agent-eval.test.ts`                 | a scripted agent recovers from every error code through MCP                                              |
+| Cost budgets                  | `test/routes/cost-budgets.test.ts`            | per request: object RPCs, SQL statements, KV, R2, Cache calls                                            |
+| Property tests                | `test/support/fuzz.ts`                        | schemas, patterns, validators and key order, on seeded inputs                                            |
+| Cluster simulation            | `test/sim/`                                   | every feature at once, under seeded faults: see below                                                    |
+| Operator console in a browser | `test/browser/console.mjs` (CI job `console`) | attacker-shaped values render inert, the token stays in memory, each action sends its documented request |
 
 The cluster simulation (`test/sim/`, in the style of FoundationDB's
 simulator) runs the whole Worker, in workerd, against a mixed workload

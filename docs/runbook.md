@@ -710,6 +710,85 @@ name is created later, the old binding does not apply to it: saving the
 settings back refuses that binding until you remove it, or remove its
 `createdAt` to bind the Worker to the new client.
 
+## Operator console
+
+A web page over the `/admin` API, for seeing the cluster and acting in
+an incident without writing curl: `GET /admin/console`. It is off unless
+the deployment serves it.
+
+**Turning it on.** Uncomment `ADMIN_CONSOLE: bindings.text("on")` in
+`cloudflare.config.ts` and deploy. It is a deploy-time choice on purpose:
+no request, not even one with the admin token, can turn it on, and a
+deployment that should serve no HTML at all simply leaves it out. Off,
+`/admin/console` is routed like any unknown path (401 without a token,
+404 with the admin token), as on a release without the console; so a
+rollback to such a release just stops serving the page.
+
+**Using it.** Open `https://<host>/admin/console`, paste `ADMIN_TOKEN` and
+press Connect. The page itself needs no token and holds no data; every
+request it then makes carries the token and goes through the same checks
+as curl (rate limit, admin token, read-only mode, the audit log line of
+each change). The token is kept in the page's memory only: never in
+local or session storage, a cookie, the address or the history; the
+input field is cleared at once; Forget token, any 401 and reloading the
+page drop it. The token field is a masked text field outside any form,
+not a password field, so the browser does not offer to save it in its
+password manager; do not save it there yourself. The masking relies on
+the CSS property `-webkit-text-security`: a browser without it shows the
+pasted token in clear until Connect clears the field. Close the tab when
+done. Use it from a browser profile
+without extensions you do not trust: an extension that can read every
+page can read this one.
+
+- **Overview**: the server's release (`serverVersion`) and deploy id, the
+  map version and whether KV has it, each shard's slots and backup (LSN,
+  records not yet in R2, age of the last snapshot), slot moves, a
+  promotion in progress, tenant placements and the search and push feeds.
+  It reads one backup status per shard (8 at a time), so a refresh costs
+  the admin client about ten requests plus one per shard against its 600 a
+  minute.
+- **Clients**: each client's scope and policy, from one request
+  (`GET /admin/clients`). Open loads one client: its suspension and
+  reason, where its budgets stand, its minted tokens and its last 20
+  activity entries (two requests: `GET /admin/clients/<name>` and its
+  `activity`). Nothing is read per client until it is opened, and an
+  action on the open client re-reads only that client, so the tab costs
+  1 request to list and 2 per client opened or acted on, whatever the
+  number of clients.
+- **Reviews**: change sets waiting, with their diff, and transfers waiting
+  for approval.
+- **Configuration**: the runtime configuration as it is now.
+
+Every action shows the exact request it will send (method, path, body)
+and is sent only on Send; the answer is shown in full:
+
+| Action                           | Request                                                                        |
+| -------------------------------- | ------------------------------------------------------------------------------ |
+| suspend a client                 | `POST /admin/clients/<name>/suspend` `{ scope, reason?, forSeconds? }`         |
+| resume a client                  | `POST /admin/clients/<name>/resume`                                            |
+| approve or reject a change set   | `POST /admin/changesets/<id>/approve` or `/reject`, `{ note }` if one is given |
+| approve or reject a transfer     | `POST /admin/approvals/<id>/approve` or `/reject`                              |
+| read-only mode on or off         | `PATCH /admin/config` `{ "readOnly": true }` or `false`                        |
+| start slot moves                 | `POST /admin/rebalance` `{ shardCount }`                                       |
+| abort slot moves                 | `DELETE /admin/rebalance`                                                      |
+| migrate a placement, or abort it | `POST` or `DELETE /admin/placements/<id>/migrate`                              |
+
+Not in the console, on purpose: creating or revoking clients (creating
+one answers a token, which would then be on the page), OIDC settings,
+schemas, feed prefixes, snapshots, restores, promotions, cluster restores
+and putting keys back. They are rare, some cannot be undone, and each has
+a procedure in this runbook to follow step by step with curl. The console
+shows a promotion in progress, read-only.
+
+**In an incident**: Overview first (is the map published, is a shard's
+backlog growing, is a move or promotion stuck); then, for a misbehaving
+agent, Clients, Open, Suspend with a reason (see "An agent misbehaves"
+above for what `drained` and `effectiveBy` in the answer mean); for
+maintenance, Configuration, read-only mode on. It changes `readOnly`
+alone, on the configuration as stored (below), so it cannot put back an
+older copy of the other settings. Against a release without `PATCH
+/admin/config` it answers 405 and changes nothing: use curl.
+
 ## Runtime switches
 
 ```sh
@@ -718,7 +797,25 @@ curl -s -X PUT -H "$AUTH" -H 'content-type: application/json' "$URL/admin/config
   -d '{"cacheEnabled":true,"maxStaleSeconds":30,"readOnly":false,"rateLimitEnabled":true,"orphanSweepEnabled":true}'
 ```
 
-The body replaces the whole configuration. Changes take up to about 90
+The body replaces the whole configuration. To change some settings
+only, `PATCH` them:
+
+```sh
+curl -s -X PATCH -H "$AUTH" -H 'content-type: application/json' "$URL/admin/config" \
+  -d '{"readOnly":true}'
+```
+
+A PATCH reads the configuration from KV directly (not the Worker
+isolate's cached copy, nor the defaults a Worker falls back on) and
+changes only the settings named. The settings it does not name are
+written back as KV shows them at that location, which can be up to
+about 60 seconds old (KV's edge cache): after a change made elsewhere,
+wait about a minute, or re-read with GET, before patching. KV has no
+conditional write, so two changes within that minute can race, the
+later one winning. If KV cannot be read, a PATCH changes nothing and
+answers 503 `unavailable` (retry); if what is stored is not valid JSON
+or not a valid configuration, it changes nothing and answers 503
+`misconfigured` (a retry will not help: replace it whole with PUT). Changes take up to about 90
 seconds to reach every location (KV's edge cache of 60 seconds plus each
 isolate's copy of 30). They are operator conveniences, never a
 guarantee: do not rely on `readOnly` to mean "no write is in flight". An

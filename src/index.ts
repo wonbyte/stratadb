@@ -51,6 +51,7 @@ import {
   refuseWritesWhenReadOnly,
 } from "./routes/data";
 import { handleMcp } from "./routes/mcp";
+import { handleConsole, isConsolePath } from "./routes/console";
 import { handleOAuth, isOAuthPath, mcpChallenge } from "./routes/oauth";
 import { SERVER_VERSION } from "./core/version";
 
@@ -118,6 +119,12 @@ function health(ctx: RequestContext): Response {
  * registers and gets a token, so it has none yet. They are rate limited
  * per address first, and reach no data route, Durable Object or /admin
  * (THREAT-MODEL.md, S12, I40). With it off they are routed like any path.
+ *
+ * And while the deployment's `ADMIN_CONSOLE` variable is "on": GET
+ * /admin/console, the operator console's static page (routes/console.ts),
+ * which holds no data and reaches nothing; also rate limited per address
+ * first (THREAT-MODEL.md, S20, I80). Every request the page then makes
+ * carries the admin token and is routed below like curl's.
  */
 async function route(ctx: RequestContext): Promise<Response> {
   const path = ctx.url.pathname;
@@ -129,6 +136,13 @@ async function route(ctx: RequestContext): Promise<Response> {
   if (!edge) {
     // A service binding: limited per caller name, before authentication.
     await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
+  }
+  if (isConsolePath(path, ctx.request.method, ctx.env)) {
+    if (edge) {
+      // Anonymous, like /health, but limited per address first.
+      await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
+    }
+    return handleConsole(ctx);
   }
   if (config.oauthEnabled && isOAuthPath(path)) {
     if (edge) {
