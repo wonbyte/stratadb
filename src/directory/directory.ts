@@ -169,7 +169,9 @@ export class Directory extends DirectoryFeeds {
           const updated =
             move.state === "aborting" &&
             move.abortFailures < ABORT_TARGET_MAX_FAILURES
-              ? this.readMove(move.slot)
+              ? move.placement === undefined
+                ? this.readMove(move.slot)
+                : this.readPlacementMove(move.slot)
               : undefined;
           if (
             updated !== undefined &&

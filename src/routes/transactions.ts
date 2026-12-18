@@ -46,7 +46,8 @@ import {
 } from "../kv/kv";
 import type { KvTxnOutcome, KvTxnPart } from "../coordinator/kv-commits";
 import { slotOf } from "../slots/partition";
-import { callOwner } from "../cluster/router";
+import { callOwner, routingMap } from "../cluster/router";
+import { requireWholeSlotParts, slotPartOf } from "../cluster/shard-map";
 import { withRetry } from "../core/retry";
 import {
   MAX_KEY_BYTES,
@@ -186,8 +187,13 @@ async function postRead(ctx: RequestContext): Promise<Response> {
   if (routingKey === undefined) {
     throw invalid("at least one key is required");
   }
-  const view = await callOwner(ctx.env, [routingKey], (shard) =>
-    shard.readKeys(keys, snapshot),
+  // Keys of one slot on both sides of a tenant placement's prefix have
+  // no snapshot in common: refused by the map that knows the placement.
+  const view = await callOwner(
+    ctx.env,
+    [routingKey],
+    (shard) => shard.readKeys(keys, snapshot),
+    { together: keys },
   );
   return jsonResponse(200, {
     snapshot: view.snapshot,
@@ -286,6 +292,10 @@ export async function runCommit(
     ...commit.writes.map((write) => write.key),
     ...commit.reads.map((read) => read.key),
   ];
+  // One commit sequence per part of a slot: keys a tenant placement's
+  // prefix splits within one slot cannot commit together (checked again
+  // by each map a call routes with, and by the coordinator's).
+  requireWholeSlotParts(await routingMap(ctx.env), keys);
   if (new Set(keys.map(slotOf)).size > 1) {
     if (fence !== undefined) {
       // fenceOf refuses this first; a fence is checked on one shard only.
@@ -298,17 +308,28 @@ export async function runCommit(
   if (routingKey === undefined) {
     throw invalid("at least one key is required");
   }
+  const together = {
+    together: fence === undefined ? keys : [...keys, fence.name],
+  };
   const outcome = dryRun
-    ? await callOwner(ctx.env, [routingKey], (shard) =>
-        shard.dryRunCommit(commit, fence),
+    ? await callOwner(
+        ctx.env,
+        [routingKey],
+        (shard) => shard.dryRunCommit(commit, fence),
+        together,
       )
-    : await callOwner(ctx.env, [routingKey], (shard) =>
-        shard.commitKeys(commit, ctx.requestId, fence),
+    : await callOwner(
+        ctx.env,
+        [routingKey],
+        (shard) => shard.commitKeys(commit, ctx.requestId, fence),
+        together,
       );
   // Every written key's new version is the slot's commit sequence.
   return {
     snapshot: outcome.snapshot,
-    snapshots: { [String(slotOf(routingKey))]: outcome.snapshot },
+    snapshots: {
+      [slotPartOf(await routingMap(ctx.env), routingKey)]: outcome.snapshot,
+    },
     versions: Object.fromEntries(
       commit.writes.map((write) => [write.key, outcome.snapshot]),
     ),
@@ -427,8 +448,11 @@ async function runMultiSlotCommit(
         );
       }),
     );
+    const labels = await partLabels(ctx.env, split);
     return {
-      snapshots: Object.fromEntries(split.map((part) => [part.slot, null])),
+      snapshots: Object.fromEntries(
+        split.map((part) => [labels.get(part.slot) ?? part.slot, null]),
+      ),
       versions: Object.fromEntries(
         commit.writes.map((write) => [write.key, null]),
       ),
@@ -448,8 +472,14 @@ async function runMultiSlotCommit(
         ),
     ),
   );
+  const labels = await partLabels(ctx.env, split);
   return {
-    snapshots: outcome.sequences,
+    snapshots: Object.fromEntries(
+      Object.entries(outcome.sequences).map(([slot, sequence]) => [
+        labels.get(Number(slot)) ?? slot,
+        sequence,
+      ]),
+    ),
     versions: Object.fromEntries(
       commit.writes.map((write) => [
         write.key,
@@ -458,6 +488,29 @@ async function runMultiSlotCommit(
     ),
     replayed: outcome.replayed,
   };
+}
+
+/**
+ * Each part's label in an answer's `snapshots`: its slot, or its slot and
+ * placement (shard-map.ts slotPartOf), so that a slot's two sequences are
+ * never taken for one. With no placement, the slot's number as before.
+ */
+async function partLabels(
+  env: Cloudflare.Env,
+  parts: readonly KvTxnPart[],
+): Promise<Map<number, string>> {
+  const map = await routingMap(env);
+  const labels = new Map<number, string>();
+  for (const part of parts) {
+    const [key] = [
+      ...part.writes.map((write) => write.key),
+      ...part.reads.map((read) => read.key),
+    ];
+    if (key !== undefined) {
+      labels.set(part.slot, slotPartOf(map, key));
+    }
+  }
+  return labels;
 }
 
 /**

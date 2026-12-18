@@ -259,10 +259,14 @@ function keyVerdict(
 
 /**
  * The key check of {@link requireOwned}, for a slot this shard serves:
- * every key must be one the slot's restrictions leave here. Keys some of
- * which are here and some not (a placed and an unplaced key of one slot)
- * are refused as not colocated: no one shard can serve them together.
- * @throws DomainError `stale_map`, `slot_migrating`, `keys_not_colocated`.
+ * every key must be one the slot's restrictions leave here. A key it
+ * gave up (or does not hold) is `stale_map` before a key being frozen is
+ * `slot_migrating`, whatever the other keys: a caller with an old map
+ * learns of the placement and splits its keys (a batch read reads each
+ * part apart), and a commit's keys are refused as not colocated by the
+ * map that knows it (shard-map.ts requireWholeSlotParts), never by the
+ * shard, whose answer then depends on how far a migration has gone.
+ * @throws DomainError `stale_map`, `slot_migrating`.
  */
 export function requireServes(
   record: SlotRecord,
@@ -275,13 +279,10 @@ export function requireServes(
   const verdicts = new Set(
     (keys === null ? [null] : keys).map((key) => keyVerdict(restrictions, key)),
   );
-  if (verdicts.size === 1 && verdicts.has("ok")) {
-    return;
-  }
-  if (verdicts.has("ok")) {
+  if (verdicts.has("stale_map")) {
     throw new DomainError(
-      "keys_not_colocated",
-      "these keys are held by different shards: keys under a placed prefix cannot be read or written together with keys outside it",
+      "stale_map",
+      `slot ${record.slot} is not owned by this shard for these keys`,
     );
   }
   if (verdicts.has("slot_migrating")) {
@@ -290,10 +291,6 @@ export function requireServes(
       `slot ${record.slot} is being moved between shards`,
     );
   }
-  throw new DomainError(
-    "stale_map",
-    `slot ${record.slot} is not owned by this shard for these keys`,
-  );
 }
 
 /** Lists the restrictions of `slot`. */

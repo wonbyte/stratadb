@@ -78,6 +78,7 @@ import { jurisdictionOf } from "../core/jurisdiction";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
 import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
 import { fenceOf } from "./leases";
+import type { Fence } from "../kv/leases";
 import { slotOf } from "../slots/partition";
 import {
   MAX_CHANGES_WAIT_MS,
@@ -392,6 +393,18 @@ async function putValue(ctx: RequestContext, key: string): Promise<Response> {
   );
 }
 
+/**
+ * A fenced write is checked with its lease on one shard: the key and the
+ * lease must be in one part of their slot (shard-map.ts
+ * requireWholeSlotParts), checked by each map the write routes with.
+ */
+function fencedRouting(
+  key: string,
+  fence: Fence | null,
+): { together?: readonly string[] } {
+  return fence === null ? {} : { together: [key, fence.name] };
+}
+
 async function writeValue(
   ctx: RequestContext,
   key: string,
@@ -400,6 +413,7 @@ async function writeValue(
   requireDirectWrites(ctx, [key]);
   const condition = writeConditionOf(ctx.request);
   const fence = fenceOf(ctx, slotOf(key));
+  const routing = fencedRouting(key, fence);
   const idempotencyKey = await writeIdempotencyKey(ctx);
   const ttlMs = ttlMsOf(ctx.request.headers.get(TTL_HEADER));
   const bytes = await readBodyBytes(ctx.request, MAX_LARGE_VALUE_BYTES);
@@ -415,15 +429,19 @@ async function writeValue(
     // Nothing is uploaded: the shard is sent the digest the request is
     // fingerprinted by, and a reference that names no object.
     const described = large || binary ? await describeBlob(bytes) : null;
-    const result = await callOwner(ctx.env, [key], (shard) =>
-      shard.dryRunPut(key, text ?? "", condition, idempotencyKey, {
-        ttlMs,
-        by: ctx.client,
-        ...(fence === null ? {} : { fence }),
-        ...(described === null
-          ? {}
-          : { blob: { ref: described.blob, digest: described.digest } }),
-      }),
+    const result = await callOwner(
+      ctx.env,
+      [key],
+      (shard) =>
+        shard.dryRunPut(key, text ?? "", condition, idempotencyKey, {
+          ttlMs,
+          by: ctx.client,
+          ...(fence === null ? {} : { fence }),
+          ...(described === null
+            ? {}
+            : { blob: { ref: described.blob, digest: described.digest } }),
+        }),
+      routing,
     );
     return dryRunAnswer({
       key,
@@ -446,27 +464,32 @@ async function writeValue(
   // slot_migrating, key_locked) never apply the write.
   let anyUnknownAttempt = false;
   try {
-    result = await callOwner(ctx.env, [key], async (shard) => {
-      try {
-        return await shard.putValue(
-          key,
-          uploaded === null ? (text as string) : "",
-          condition,
-          idempotencyKey,
-          {
-            ttlMs,
-            by: ctx.client,
-            ...(fence === null ? {} : { fence }),
-            ...(uploaded === null
-              ? {}
-              : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
-          },
-        );
-      } catch (err) {
-        anyUnknownAttempt = true;
-        throw err;
-      }
-    });
+    result = await callOwner(
+      ctx.env,
+      [key],
+      async (shard) => {
+        try {
+          return await shard.putValue(
+            key,
+            uploaded === null ? (text as string) : "",
+            condition,
+            idempotencyKey,
+            {
+              ttlMs,
+              by: ctx.client,
+              ...(fence === null ? {} : { fence }),
+              ...(uploaded === null
+                ? {}
+                : { blob: { ref: uploaded.blob, digest: uploaded.digest } }),
+            },
+          );
+        } catch (err) {
+          anyUnknownAttempt = true;
+          throw err;
+        }
+      },
+      routing,
+    );
   } catch (error) {
     // Only when no earlier attempt had an unknown outcome and the final error
     // is a definitive refusal: otherwise an earlier attempt may have applied
@@ -770,11 +793,15 @@ async function deleteValue(
   requireDirectWrites(ctx, [key]);
   const condition = writeConditionOf(ctx.request);
   const fence = fenceOf(ctx, slotOf(key));
+  const routing = fencedRouting(key, fence);
   const idempotencyKey = await writeIdempotencyKey(ctx);
   const extras = { by: ctx.client, ...(fence === null ? {} : { fence }) };
   if (isDryRun(ctx.request)) {
-    const rehearsed = await callOwner(ctx.env, [key], (shard) =>
-      shard.dryRunDelete(key, condition, idempotencyKey, extras),
+    const rehearsed = await callOwner(
+      ctx.env,
+      [key],
+      (shard) => shard.dryRunDelete(key, condition, idempotencyKey, extras),
+      routing,
     );
     return dryRunAnswer({
       key,
@@ -785,8 +812,11 @@ async function deleteValue(
           : "absent",
     });
   }
-  const result = await callOwner(ctx.env, [key], (shard) =>
-    shard.deleteValue(key, condition, idempotencyKey, extras),
+  const result = await callOwner(
+    ctx.env,
+    [key],
+    (shard) => shard.deleteValue(key, condition, idempotencyKey, extras),
+    routing,
   );
   const existed: boolean = result.existed;
   const replayed: boolean = result.replayed;

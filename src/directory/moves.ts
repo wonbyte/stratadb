@@ -240,7 +240,12 @@ export abstract class DirectoryMoves extends DirectoryStore {
   protected clearTargetBackoffs(toShard: string): void {
     for (const { slot } of this.sql
       .exec<{ slot: number }>(
-        "SELECT slot FROM moves WHERE state = 'aborting' AND to_shard = ?",
+        // A placement's moves (placement_moves, placements.ts) too.
+        `SELECT slot FROM moves WHERE state = 'aborting' AND to_shard = ?
+         UNION ALL
+         SELECT slot FROM placement_moves
+         WHERE state = 'aborting' AND to_shard = ?`,
+        toShard,
         toShard,
       )
       .toArray()) {

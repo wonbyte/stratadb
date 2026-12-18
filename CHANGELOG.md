@@ -12,18 +12,27 @@ changes.
 
 - Tenant placement (`/admin/placements`, off until an operator makes
   one): a key prefix on shards of its own, `placement-<id>-shard-<n>`,
-  which hold no other key, so a tenant shares no Durable Object, load,
-  backup or search index with another. Its keys move online, one slot at
-  a time, with the fenced steps of a slot move narrowed to the prefix
-  (`POST /admin/placements/<id>/migrate`, abortable). A search whose
-  prefix is under a placement asks only its shards (THREAT-MODEL.md N14,
-  I61). With no placement, routing and every request's statements are
-  as before. Clients see one change, only with a placement: a
-  transaction whose keys of one hash tag are on both sides of the
-  placement's prefix answers 422 `keys_not_colocated`. Promotions and
-  cluster restores are refused while a placement holds keys, and once
-  one does, roll back only to a release that has placements
-  (docs/runbook.md, "Tenant placement"). Modelled in
+  which hold no other key's data, so a tenant's load, storage and text
+  searches share no Durable Object with another's (the shards do hold
+  copies of their slots' unexpired idempotency records, which name no
+  key, and semantic search still uses the deployment's one Vectorize
+  index). Its keys move online, one slot at a time, with the fenced steps
+  of a slot move narrowed to the prefix
+  (`POST /admin/placements/<id>/migrate`, abortable). A text search
+  whose prefix is under a placement asks only its shards
+  (THREAT-MODEL.md N14, I61). With no placement, routing, every
+  request's statements and every answer are as before; the map grows by
+  about a hundred bytes a placement, and making or removing one
+  publishes the map at once. What clients see once a placement exists:
+  keys of one slot on both sides of its prefix (one hash tag, or
+  two untagged keys of one slot) cannot be used together in a
+  transaction, a read at one snapshot, a fenced write and its lease, a
+  change set or an undo (422 `keys_not_colocated`, whose hint now says
+  so); and `snapshots` names such a part of a slot `"<slot>@<id>"`.
+  Promotions and cluster restores are refused while a placement holds
+  keys. From the first migration on, roll back only to a release that
+  has placements, unless every migration was aborted and no placement
+  move remains (docs/runbook.md, "Tenant placement"). Modelled in
   `specs/placement.spock`.
 - Verification of the whole project, not only of a change: a rollback
   check (`npm run rollback`, a CI job on pull requests and on `main`)

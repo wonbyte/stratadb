@@ -964,7 +964,7 @@
         "tags": ["transactions"],
         "operationId": "transactionRead",
         "summary": "Read keys of one slot at one snapshot",
-        "description": "Every key must share a slot: give them the same `{hash tag}` (422 `keys_not_colocated` otherwise). Body up to 197,057 bytes.",
+        "description": "Every key must share a slot: give them the same `{hash tag}`, all on one side of a tenant placement's prefix (422 `keys_not_colocated` otherwise). Body up to 197,057 bytes.",
         "requestBody": {
           "required": true,
           "content": {

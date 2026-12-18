@@ -193,9 +193,13 @@ the last durable step.
 A placement (`/admin/placements`, off until an operator makes one) keeps
 the keys under one prefix on shards of their own,
 `placement-<id>-shard-<n>`, which hold no other key: a tenant's reads,
-writes, storage, backups and searches share no Durable Object with
-another tenant's, so its load is not a neighbour's latency, and its
+writes, keys, values and text searches share no Durable Object with
+another tenant's, so its load is not a neighbour's latency, and its text
 search timings say nothing of anyone else's data (THREAT-MODEL.md N14).
+Two things are still shared: each carve copies its slot's unexpired
+idempotency records to the placement's shard, and so to its backups
+(below), and semantic and hybrid search use the deployment's one
+Vectorize index, as before.
 
 Keys still hash to the same 256 slots (`slotOf` is unchanged). A
 placement **carves** its prefix out of each slot: the slot's owner keeps
@@ -214,11 +218,29 @@ check every data operation runs reads them **in the same SQL statement**
 as the slot's state, so a shard with no placement runs exactly the
 statements it ran before (the cost budgets check that), and refuses a
 key of a prefix it gave up (`stale_map`), one being frozen
-(`slot_migrating`), one outside its `only` prefix (`stale_map`), and a
-transaction whose keys of one slot are on both sides of a prefix
-(`keys_not_colocated`). A Worker with an old map is therefore refused,
-reloads the map from the Directory and retries: a stale map costs a
-retry, never a write on the wrong shard.
+(`slot_migrating`), and one outside its `only` prefix (`stale_map`); of
+several keys, any it does not hold makes it `stale_map`, before any
+frozen one makes it `slot_migrating`. A Worker with an old map is
+therefore refused, reloads the map from the Directory and retries: a
+stale map costs a retry, never a write on the wrong shard.
+
+Once a placement exists, a slot is in two **parts**, its keys under the
+prefix and the rest, each with its own holder and commit sequence. The
+Worker, not the shard, refuses keys of both parts used together (a
+transaction, a read at one snapshot, a fenced write and its lease, a
+change set, an undo: 422 `keys_not_colocated`), by the placement's
+prefix, from the moment the placement is made, so the answer does not
+depend on how far its migration has gone; it checks again with every
+map it routes with, so a map that learns of the placement mid-request
+refuses rather than retrying for ever. Batch reads read each part on
+its own, and answers name a part's snapshot `"<slot>@<placement>"`, so
+that two sequences are never merged into one number
+(`src/cluster/shard-map.ts` `slotPartOf`, `requireWholeSlotParts`).
+Splitting a multi-slot transaction by part instead (two parts of one
+slot in one two-phase commit) would change what identifies a part
+everywhere the protocol names it by its slot: the coordinator's records
+and sequences, the shards' prepared parts and their peers, in-doubt
+resolution and the audit's pairing; it is not done.
 
 A migration moves a placement's keys **one slot at a time with the
 slot-move machinery** narrowed to a key range: the same move ids,
@@ -226,8 +248,12 @@ fences from the Directory's counter, change tracking, live pass, freeze
 (of the prefix only: the slot's other keys go on being served), frozen
 pass, commit of the map before the placement's shard serves, release
 (the source deletes the keys and keeps the restriction), and abort with
-the target dropping its copy first. Unexpired idempotency records go
-with each carve, since they do not name keys. The moves live in their
+the target dropping its copy first. Every unexpired idempotency record
+of the slot goes with each carve, other tenants' too: a record names no
+key (only the client's idempotency key, a digest of its request and the
+commit's sequence), so which belong to the placement is not known, and
+leaving one behind would let a retry of a write it recorded apply
+twice (THREAT-MODEL.md I13). They stay on the source as well. The moves live in their
 own Directory table (`placement_moves`), which a Directory from before
 placements never reads.
 
@@ -261,8 +287,12 @@ What a placement means elsewhere:
   `placements`, the new table and column. Its writes of a placed key on
   the shard that gave it up are refused by storage (guard triggers made
   by the first carve: THREAT-MODEL.md I62), but it would read those keys
-  as missing: once a placement holds keys, roll back only to a release
-  that has placements (docs/runbook.md, "Tenant placement").
+  as missing, and it knows nothing of a carve under way (a frozen one
+  keeps refusing its writes, a tracking one keeps recording changes it
+  never sends). So from the first migration on, roll back only to a
+  release that has placements, unless every migration was aborted and
+  no placement move remains, with no slot placed (the rollback check
+  plays that case: docs/runbook.md, "Tenant placement").
 
 Not done yet: removing a placement whose keys have moved (moving them
 back), spreading a placement's slots over its shards other than by

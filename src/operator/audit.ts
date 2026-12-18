@@ -27,7 +27,7 @@ import {
 import { SLOT_COUNT } from "../slots/partition";
 import { directoryStub, shardStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
-import { allShards } from "../cluster/shard-map";
+import { allShards, placedOwner } from "../cluster/shard-map";
 import type { SlotRecord } from "../slots/ownership";
 
 /** The audit of one shard. */
@@ -245,7 +245,8 @@ async function auditOnce(
     }
   });
   for (const placement of map.placements ?? []) {
-    placement.slots.forEach((mapOwner, slot) => {
+    map.slots.forEach((_owner, slot) => {
+      const mapOwner = placedOwner(placement, slot);
       const claimed =
         placedOwners.get(`${slot}\u0000${placement.prefix}`) ?? [];
       if (claimed.length > 1) {

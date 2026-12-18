@@ -30,6 +30,7 @@
 
 import { prefixesOverlap, type SearchPrefix } from "../backup/feeds";
 import { vectorBindings } from "../backup/feed-bindings";
+import type { CheckedHit } from "../backup/search-index";
 import { DomainError } from "../core/errors";
 import { validatePrefix } from "../core/validation";
 import {
@@ -292,19 +293,32 @@ async function search(ctx: RequestContext): Promise<Response> {
       }
     }
     const checked = new Map<string, number>();
+    const check = async (
+      group: readonly string[],
+      regroup: boolean,
+    ): Promise<CheckedHit[]> => {
+      const hits = await callSharedOwner(ctx.env, group, (shard) =>
+        shard.searchCheck({ keys: group, prefixes: [...prefixes] }),
+      );
+      if (hits !== NOT_COLOCATED) {
+        return hits;
+      }
+      if (!regroup) {
+        // The map changed again meanwhile: these keys go unchecked.
+        return [];
+      }
+      // The map changed meanwhile (a shard answered stale_map): the keys
+      // are spread over more shards now, each asked for its own.
+      const regrouped = await groupByOwner(ctx.env, group);
+      return (
+        await Promise.all(regrouped.map((part) => check(part, false)))
+      ).flat();
+    };
     const groups = await groupByOwner(ctx.env, [...nearest.keys()]);
     const answers = await Promise.all(
-      groups.map((group) =>
-        callSharedOwner(ctx.env, group, (shard) =>
-          shard.searchCheck({ keys: group, prefixes: [...prefixes] }),
-        ),
-      ),
+      groups.map((group) => check(group, true)),
     );
     for (const hits of answers) {
-      if (hits === NOT_COLOCATED) {
-        // The map changed meanwhile: these keys go unchecked, and unsaid.
-        continue;
-      }
       for (const hit of hits) {
         if (inScope(hit.key, prefixes)) {
           checked.set(hit.key, hit.version);

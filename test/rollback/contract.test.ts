@@ -110,7 +110,7 @@ const BREAKERS: Record<string, () => Promise<Manifest>> = {
     copy.search = { prefix: "rb-doc/", keys: ["rb-doc/a"] };
   }),
   placements: changed((copy) => {
-    copy.placement = { id: 1, prefix: "rb-other/" };
+    copy.placement = { id: 1, prefix: "rb-other/", keys: [] };
   }),
   "change set": changed((copy) => {
     const [id] = Object.keys(copy.changesets);

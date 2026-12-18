@@ -44,7 +44,7 @@ import { capture, DomainError, type Result } from "../core/errors";
 import { errorFields, log, logRef } from "../core/log";
 import type { Migration } from "../core/migrations";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "../core/retry";
-import { callOwner } from "../cluster/router";
+import { callEachSlotPart, callOwner } from "../cluster/router";
 import type { FieldDiff } from "../core/json-diff";
 import { MAX_TXN_WRITES, type KvRead, type KvWrite } from "../kv/kv";
 import { slotOf } from "../slots/partition";
@@ -540,17 +540,26 @@ export class ChangesetEngine {
       throw new DomainError("invalid_request", "a change set writes nothing");
     }
     if (slots.size === 1) {
-      const outcome = await callOwner(this.env, [first.key], (shard) =>
-        shard.commitKeys(
-          {
-            reads,
-            writes,
-            idempotencyKey: txnId,
-            fingerprint: row.fingerprint,
-            by: row.client,
-          },
-          requestId,
-        ),
+      const outcome = await callOwner(
+        this.env,
+        [first.key],
+        (shard) =>
+          shard.commitKeys(
+            {
+              reads,
+              writes,
+              idempotencyKey: txnId,
+              fingerprint: row.fingerprint,
+              by: row.client,
+            },
+            requestId,
+          ),
+        {
+          together: [
+            ...writes.map((write) => write.key),
+            ...reads.map((read) => read.key),
+          ],
+        },
       );
       return Object.fromEntries(
         writes.map((write) => [write.key, outcome.snapshot]),
@@ -588,27 +597,22 @@ export class ChangesetEngine {
   private async changedSince(
     writes: readonly StagedWrite[],
   ): Promise<NonNullable<ChangesetView["changed"]>> {
-    const bySlot = new Map<number, StagedWrite[]>();
-    for (const write of writes) {
-      const slot = slotOf(write.key);
-      bySlot.set(slot, [...(bySlot.get(slot) ?? []), write]);
-    }
+    const staged = new Map(writes.map((write) => [write.key, write.version]));
     try {
-      const views = await Promise.all(
-        [...bySlot.values()].map(async (group) => {
-          const keys = group.map((write) => write.key);
-          const [first = ""] = keys;
-          const view = await callOwner(this.env, [first], (shard) =>
-            shard.readKeys(keys, null),
-          );
-          return group.map((write, index) => ({
-            key: write.key,
-            staged: write.version,
-            now: view.items[index]?.version ?? null,
-          }));
-        }),
+      const views = await callEachSlotPart(
+        this.env,
+        writes.map((write) => write.key),
+        (shard, keys) => shard.readKeys(keys, null),
       );
-      return views.flat().filter((entry) => entry.staged !== entry.now);
+      return views
+        .flatMap(({ keys, value }) =>
+          keys.map((key, index) => ({
+            key,
+            staged: staged.get(key) ?? null,
+            now: value.items[index]?.version ?? null,
+          })),
+        )
+        .filter((entry) => entry.staged !== entry.now);
     } catch {
       // Which keys is a courtesy; the outcome is the conflict either way.
       return [];

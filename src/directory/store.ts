@@ -17,6 +17,7 @@ import {
   INITIAL_SHARD_COUNT,
   initialShardMap,
   SHARD_MAP_KV_KEY,
+  encodePlaced,
   slotsByShard,
   type ShardMap,
 } from "../cluster/shard-map";
@@ -629,11 +630,14 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
       : {
           version: row.version,
           slots,
-          placements: placements.map(({ id, prefix, slots: placed }) => ({
-            id,
-            prefix,
-            slots: placed,
-          })),
+          placements: placements.map(
+            ({ id, prefix, shardCount, slots: placed }) => ({
+              id,
+              prefix,
+              shards: shardCount,
+              placed: encodePlaced((slot) => (placed[slot] ?? null) !== null),
+            }),
+          ),
         };
   }
 

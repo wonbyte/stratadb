@@ -59,7 +59,7 @@ import {
   type LogMark,
   type RestoreReport,
 } from "../backup/backup";
-import { slotsByShard } from "../cluster/shard-map";
+import { NONE_PLACED, slotsByShard } from "../cluster/shard-map";
 import type { SlotRecord } from "../slots/ownership";
 
 /** A suffix names one cluster restore: its copies are `<shard>-<suffix>`. */
@@ -171,8 +171,8 @@ async function plan(
     );
   }
   if (
-    (status.map.placements ?? []).some((placement) =>
-      placement.slots.some((owner) => owner !== null),
+    (status.map.placements ?? []).some(
+      (placement) => placement.placed !== NONE_PLACED,
     )
   ) {
     // Its copies could not be promoted (promotions.ts): say so first.

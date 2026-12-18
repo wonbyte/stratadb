@@ -31,7 +31,8 @@
 import { sha256Hex } from "../core/digest";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import { withRetry } from "../core/retry";
-import { callOwner } from "../cluster/router";
+import { callEachSlotPart, routingMap } from "../cluster/router";
+import { requireWholeSlotParts } from "../cluster/shard-map";
 import {
   coordinatorFor,
   coordinatorOfChangeset,
@@ -49,7 +50,6 @@ import {
 } from "../coordinator/changesets";
 import { validateClientIdempotencyKey, type KvItem } from "../kv/kv";
 import { blobSize } from "../kv/large-values";
-import { slotOf } from "../slots/partition";
 import { utf8ByteLength, validateKey, validateValue } from "../core/validation";
 import { isDryRun } from "../worker/dry-run";
 import {
@@ -149,26 +149,16 @@ function parseProposal(body: Record<string, unknown>): Proposal {
   return { writes: parsed, ttlSeconds: ttl };
 }
 
-/** Reads every key's item now, one call per slot. */
+/** Reads every key's item now, one call per slot (per part of one). */
 async function currentItems(
   ctx: RequestContext,
   keys: readonly string[],
 ): Promise<Map<string, KvItem>> {
-  const bySlot = new Map<number, string[]>();
-  for (const key of keys) {
-    const slot = slotOf(key);
-    bySlot.set(slot, [...(bySlot.get(slot) ?? []), key]);
-  }
-  const views = await Promise.all(
-    [...bySlot.values()].map((group) => {
-      const [first = ""] = group;
-      return callOwner(ctx.env, [first], (shard) =>
-        shard.readKeys(group, null),
-      );
-    }),
+  const views = await callEachSlotPart(ctx.env, keys, (shard, group) =>
+    shard.readKeys(group, null),
   );
   return new Map(
-    views.flatMap((view) => view.items.map((item) => [item.key, item])),
+    views.flatMap(({ value }) => value.items.map((item) => [item.key, item])),
   );
 }
 
@@ -186,6 +176,9 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
   const writes = proposal.writes.map(({ write }) => write);
   const keys = writes.map((write) => write.key);
   requireKeys(ctx, keys);
+  // Applied as one commit: keys a tenant placement's prefix splits within
+  // one slot cannot be (refused now, not at the approval).
+  requireWholeSlotParts(await routingMap(ctx.env), keys);
   const warnings = await requireValidValues(ctx, valuesOf(writes));
   const items = await currentItems(ctx, keys);
   const staged: StagedWrite[] = proposal.writes.map(({ write, ttlMs }) => ({

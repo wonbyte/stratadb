@@ -32,7 +32,7 @@
  */
 
 import { capture, DomainError, type Result } from "../core/errors";
-import { log } from "../core/log";
+import { errorFields, log } from "../core/log";
 import {
   MAX_PLACEMENT_SHARDS,
   MAX_PLACEMENTS,
@@ -48,7 +48,12 @@ import {
 } from "../shard/slot-data";
 import { ABORT_TARGET_MAX_FAILURES, nextFence } from "./moves";
 import { DirectoryPromotions } from "./promotions";
-import type { Move, MoveState, StoredPlacement } from "./store";
+import {
+  ALARM_RETRY_DELAY_MS,
+  type Move,
+  type MoveState,
+  type StoredPlacement,
+} from "./store";
 
 /** Where a placement stands, for operators. */
 export interface PlacementStatus {
@@ -146,7 +151,7 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
     shardCount: number,
   ): Promise<Result<PlacementStatus>> {
     await this.getMap();
-    return capture(() =>
+    const result = capture(() =>
       this.ctx.storage.transactionSync(() => {
         const placed = validatePlacementPrefix(prefix);
         if (
@@ -194,6 +199,25 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
         return this.statusOf(placement);
       }),
     );
+    if (result.ok) {
+      await this.publishPlacements();
+    }
+    return result;
+  }
+
+  /**
+   * Publishes the map at once after a placement is made or removed, so
+   * that Workers split one slot's keys into its parts from then on (and
+   * refuse a request across them) rather than from the next move's
+   * publish. KV is a hint: on a failure the alarm's idle step publishes.
+   */
+  private async publishPlacements(): Promise<void> {
+    try {
+      await this.publishIfBehind();
+    } catch (error) {
+      log("warn", "shard map publish failed; will retry", errorFields(error));
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_RETRY_DELAY_MS);
+    }
   }
 
   /** Every placement and where it stands. */
@@ -219,7 +243,7 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
    */
   async removePlacement(id: number): Promise<Result<{ version: number }>> {
     await this.getMap();
-    return capture(() =>
+    const result = capture(() =>
       this.ctx.storage.transactionSync(() => {
         const placement = this.requirePlacement(id);
         if (this.readMoves().some((move) => move.placement?.id === id)) {
@@ -243,6 +267,10 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
         return { version };
       }),
     );
+    if (result.ok) {
+      await this.publishPlacements();
+    }
+    return result;
   }
 
   /**

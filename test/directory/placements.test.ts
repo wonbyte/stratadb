@@ -19,6 +19,7 @@ import {
   ownerOfKey,
   ownerOfSlot,
   parseShardMap,
+  NONE_PLACED,
   placementShardName,
   SHARD_MAP_KV_KEY,
   type ShardMap,
@@ -185,12 +186,10 @@ describe("the operator routes", () => {
       (await list.json<{ placements: PlacementStatus[] }>()).placements,
     ).toHaveLength(1);
     const map = await authoritativeMap();
+    // Compact: the prefix, the id and the shard count, and a bit per
+    // slot placed (the shards' names follow from them).
     expect(map.placements).toEqual([
-      {
-        id: made.id,
-        prefix: PREFIX,
-        slots: new Array(SLOT_COUNT).fill(null),
-      },
+      { id: made.id, prefix: PREFIX, shards: 3, placed: NONE_PLACED },
     ]);
     // Routing is unchanged until keys move.
     expect(ownerOfKey(map, `${PREFIX}x`)).toBe(
@@ -315,16 +314,27 @@ describe("migrating a placement", () => {
           const value = `v${counter}`;
           const response = await call(path, { method: "PUT", body: value });
           await response.body?.cancel();
-          recorder.record({
-            kind: "write",
-            value,
-            invokedAt,
-            returnedAt: response.status < 500 ? recorder.tick() : null,
-          });
+          if (response.status < 300) {
+            recorder.record({
+              kind: "write",
+              value,
+              invokedAt,
+              returnedAt: recorder.tick(),
+            });
+          } else if (response.status >= 500) {
+            // Its outcome is unknown: it may or may not have applied.
+            recorder.record({
+              kind: "write",
+              value,
+              invokedAt,
+              returnedAt: null,
+            });
+          }
+          // A 4xx is a refusal: nothing was written.
         } else {
           const response = await call(path);
           const body = await response.text();
-          if (response.status < 500) {
+          if (response.status === 200 || response.status === 404) {
             recorder.record({
               kind: "read",
               value: response.status === 404 ? null : body,
@@ -347,19 +357,24 @@ describe("migrating a placement", () => {
       moving = false;
     }
     await Promise.all([client(), client(), client(), stepThroughTheKeysSlot()]);
-    const history: Operation[] = recorder.operations;
-    expect(history.filter((op) => op.kind === "write").length).toBeGreaterThan(
-      3,
-    );
-    expect(isLinearizable(history)).toBe(true);
-    // The last acknowledged state reads back from the placement's shard.
+    // A read once everything settled, from the placement's shard, is part
+    // of the history the checker judges.
     const map = await authoritativeMap();
     expect(ownerOfKey(map, key)).toBe(placementShardName(made.id, 1, 0));
+    const invokedAt = recorder.tick();
     const final = await read(key);
-    const lastWrite = history
-      .filter((op) => op.kind === "write")
-      .at(-1) as Operation;
-    expect(final).toBe(lastWrite.value);
+    recorder.record({
+      kind: "read",
+      value: final,
+      invokedAt,
+      returnedAt: recorder.tick(),
+    });
+    const history: Operation[] = recorder.operations;
+    expect(
+      history.filter((op) => op.kind === "write" && op.returnedAt !== null)
+        .length,
+    ).toBeGreaterThan(3);
+    expect(isLinearizable(history)).toBe(true);
   }, 120_000);
 
   it("aborts: the keys are served where they were, and the placement can go", async () => {

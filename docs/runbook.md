@@ -788,13 +788,19 @@ watch -n 5 "curl -s -H '$AUTH' $URL/admin/placements/1 | jq '{state, slotsPlaced
 curl -s -H "$AUTH" "$URL/admin/audit" | jq .consistent
 ```
 
-**Before the first migration**, know the release floor: once a
-placement holds keys, rolling back to a release from before placements
-is not safe for reads. That release routes the placed keys to the slots'
-old owners, which no longer hold them, and reads them as missing (its
-writes of them fail: storage refuses them, THREAT-MODEL.md I62). Roll
-back only to a release that has placements. Making a placement without
-migrating it changes nothing for an older release.
+**Before the first migration**, know the release floor: from the first
+`migrate` on, roll back only to a release that has placements. A release
+from before placements routes placed keys to the slots' old owners,
+which no longer hold them, and reads them as missing (its writes of them
+fail: storage refuses them, THREAT-MODEL.md I62); and it knows nothing of
+a carve under way: a frozen one keeps refusing its writes of the
+placement's keys (500s), a tracking one keeps recording changes that
+nothing sends, and its rebalances would trip over both. To roll back
+past placements after a migration started, abort every migration first
+and wait until no placement move remains and `slotsPlaced` is 0 for
+every placement (`GET /admin/placements`); a placement that holds keys
+cannot be undone yet. Making a placement without migrating it changes
+nothing for an older release.
 
 A migration moves one slot at a time, each in the steps of a slot move
 (the same log lines, the same `slot_migrating` answers with

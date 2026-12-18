@@ -26,8 +26,11 @@ import {
   ownerOfKey,
   ownerOfSlot,
   parseShardMap,
+  placedOwner,
   prefixesNest,
+  requireWholeSlotParts,
   SHARD_MAP_KV_KEY,
+  slotPartOf,
   type ShardMap,
 } from "./shard-map";
 
@@ -275,6 +278,16 @@ function sharedOwner(map: ShardMap, keys: readonly string[]): string | null {
 /** Options for {@link callOwner}; the defaults are right outside tests. */
 export interface RoutingOptions {
   readonly source?: MapSource;
+  /**
+   * The keys the call reads or writes together, when more than those it
+   * routes by (a commit routed by one of its keys): checked against each
+   * map it routes with, so a placement's prefix splitting one slot's keys
+   * is refused (`keys_not_colocated`) by the map that knows it, never
+   * sent round again after the shard's `stale_map` (shard-map.ts
+   * requireWholeSlotParts). A batch's keys are not: it reads each part
+   * of a slot on its own.
+   */
+  readonly together?: readonly string[];
   /** Waits between attempts while a slot is mid-move. */
   readonly sleep?: (delayMs: number) => Promise<void>;
 }
@@ -319,6 +332,9 @@ export async function callSharedOwner<T>(
   // Pauses for a key a transaction holds, during THIS call.
   let lockWaits = 0;
   for (let attempt = 1; attempt <= MAX_ROUTING_ATTEMPTS; attempt++) {
+    if (options.together !== undefined) {
+      requireWholeSlotParts(map, options.together);
+    }
     const shardName = sharedOwner(map, keys);
     if (shardName === null) {
       return NOT_COLOCATED;
@@ -366,6 +382,79 @@ export async function callSharedOwner<T>(
     "unavailable",
     "the data is being moved between shards; retry shortly",
   );
+}
+
+/**
+ * The best map at hand: the isolate's, the KV hint, or the Directory's,
+ * as routing reads it (no read more when the isolate's is fresh). Only
+ * for planning: a call routed with it checks ownership again.
+ */
+export async function routingMap(env: Cloudflare.Env): Promise<ShardMap> {
+  const source = mapSourceFor(env);
+  return hintedMap(source, () => sharedAuthoritativeRead(source));
+}
+
+/**
+ * Splits keys by the part of a slot they are in (shard-map.ts
+ * slotPartOf), by `map`, in the order each part is first seen. With no
+ * placement, by slot.
+ */
+export function bySlotPart(map: ShardMap, keys: readonly string[]): string[][] {
+  const groups = new Map<string, string[]>();
+  for (const key of keys) {
+    const part = slotPartOf(map, key);
+    const group = groups.get(part);
+    if (group === undefined) {
+      groups.set(part, [key]);
+    } else {
+      group.push(key);
+    }
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Calls an IDEMPOTENT read once per part of a slot that `keys` are in
+ * (one call per slot with no placement), each routed by its keys: what a
+ * read of keys of one slot at one snapshot needs, as each part has its
+ * own holder and sequence. A part found split by a fresher map (a
+ * placement the first did not know) is split again.
+ * @returns each part's keys and what its call answered.
+ */
+export async function callEachSlotPart<T>(
+  env: Cloudflare.Env,
+  keys: readonly string[],
+  call: (shard: ShardStub, keys: readonly string[]) => Promise<Result<T>>,
+  again = true,
+): Promise<{ keys: readonly string[]; value: T }[]> {
+  const groups = bySlotPart(await routingMap(env), keys);
+  const answers = await Promise.all(
+    groups.map(async (group) => {
+      const [first] = group;
+      if (first === undefined) {
+        return [];
+      }
+      try {
+        const value = await callOwner(
+          env,
+          [first],
+          (shard) => call(shard, group),
+          { together: group },
+        );
+        return [{ keys: group, value }];
+      } catch (error) {
+        if (
+          again &&
+          error instanceof DomainError &&
+          error.code === "keys_not_colocated"
+        ) {
+          return callEachSlotPart(env, group, call, false);
+        }
+        throw error;
+      }
+    }),
+  );
+  return answers.flat();
 }
 
 /**
@@ -483,10 +572,10 @@ function readUnits(
 function ownerOfUnit(map: ShardMap, unit: ReadUnit): string {
   if (unit.placement !== null) {
     const id = unit.placement.id;
-    const placed = map.placements?.find((entry) => entry.id === id)?.slots[
-      unit.slot
-    ];
-    if (placed !== undefined && placed !== null) {
+    const placement = map.placements?.find((entry) => entry.id === id);
+    const placed =
+      placement === undefined ? null : placedOwner(placement, unit.slot);
+    if (placed !== null) {
       return placed;
     }
   }

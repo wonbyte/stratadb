@@ -172,10 +172,12 @@ and the docs site do not ship in the Worker.
   rows `MATCH` visits would make which in-scope keys are found depend on keys outside the scope, which
   I55 rules out. The index of a shard holds every indexed prefix, so an operator for whom this matters
   places each such client's prefix on shards of its own ([tenant placement](docs/api.md#tenant-placement)):
-  a search whose prefix is under a placement asks only that placement's shards, and their index holds no
-  key outside it, so its time depends on that placement's keys alone (I61). Without placements, or for a
-  search whose prefix is not under one, the risk stands: an operator indexes only one client's data per
-  deployment, or does not give search to clients that must not learn about each other.
+  a text search whose prefix is under a placement asks only that placement's shards, and their index
+  holds no key outside it, so its time depends on that placement's keys alone (I61). Without placements,
+  for a search whose prefix is not under one, and for semantic and hybrid search (one Vectorize index
+  per deployment, whose query time placements do not change), the risk stands: an operator indexes only
+  one client's data per deployment, or does not give search to clients that must not learn about each
+  other.
 
 ## Validation
 
@@ -1122,16 +1124,20 @@ and the docs site do not ship in the Worker.
     it. A carve takes the slot move's move id and fences (I17), its change tracking and freeze, narrowed to
     the prefix; every data operation's ownership check reads the slot's restrictions in the same statement
     as its state and refuses a key the shard gave up (`stale_map`), one frozen (`slot_migrating`), one
-    outside the prefix a placement's shard holds (`stale_map`), and a transaction whose keys of one slot are
-    on both sides of a prefix (`keys_not_colocated`). Placements may not nest and hold no `{` or `}`, so a
+    outside the prefix a placement's shard holds (`stale_map`); the Worker refuses keys of one slot on both
+    sides of a placement's prefix used together (a commit, a read at one snapshot, a fenced write and its
+    lease: `keys_not_colocated`), checked against every map it routes with, so the two parts' sequences are
+    never merged. Placements may not nest and hold no `{` or `}`, so a
     scan or a change feed (one hash tag) is wholly in or out of a placement. A rebalance carries a slot's
     restrictions to its new owner, and is refused while a migration runs; promotions and cluster restores
     are refused while a placement holds keys. Enforced: `src/slots/ownership.ts` `requireOwned`,
     `src/shard/placement-carve.ts`, `src/shard/placement-rpcs.ts`, `src/directory/placements.ts`;
     modelled in `specs/placement.spock`; tested by test/directory/placements.test.ts (a migration under
     concurrent writes checked by the linearizability checker, abort, stale maps, a rebalance after).
-  - I61 A search whose prefix lies under a placement asks only that placement's shards, so other tenants'
-    shards neither run its query nor time it; a shard answers which slots and restrictions it served, and
+  - I61 A text search whose prefix lies under a placement asks only that placement's shards, so other
+    tenants' shards neither run its query nor time it (semantic and hybrid search query the deployment's
+    one Vectorize index, then ask the holders of the hits, placed or not, to check them; a hit a stale map
+    sent to a shard that gave its key up is refused there with `stale_map` and checked by its holder); a shard answers which slots and restrictions it served, and
     a read whose map is older than a carve (a shard answering that it released keys the map does not
     place) reloads the map and asks again. A shard asked only for prefixes it released runs no `MATCH`.
     Enforced: `src/cluster/router.ts` `callEveryShard`, `src/shard/feed-rpcs.ts` `searchText`; tested by
@@ -1140,8 +1146,11 @@ and the docs site do not ship in the Worker.
   - I62 Storage refuses what code from before placements would write wrongly: once a shard's carve is
     frozen, guard triggers refuse a new or changed version, lease or queue item under the carved prefix,
     and on a placement's shard any outside its prefix, whatever code runs. A release from before
-    placements would still read a placed key as missing on the shard that gave it up, so once a placement
-    holds keys, rollbacks go only to releases with placements (docs/runbook.md, "Tenant placement").
+    placements would still read a placed key as missing on the shard that gave it up, and knows nothing
+    of a carve under way (a frozen one refuses its writes, a tracking one records changes it never sends),
+    so from the first migration on, rollbacks go only to releases with placements, unless every migration
+    was aborted and no placement move remains, with no slot placed (docs/runbook.md, "Tenant placement";
+    the rollback check's workload plays that case).
     Enforced: `src/shard/slot-data.ts` `ensureCarveGuards`; modelled in `specs/placement.spock`
     (`no_guards`); tested by test/directory/placements.test.ts.
   - Off by default, and free when off: with no placement the map has no `placements`, routing is as

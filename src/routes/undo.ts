@@ -42,7 +42,13 @@ import { sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
 import { maxJsonArray, maxJsonString, MAX_KEY_BYTES } from "../core/validation";
 import { validateKey, validatePrefix } from "../core/validation";
-import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
+import {
+  callEachSlotPart,
+  callOwner,
+  callSharedOwner,
+  NOT_COLOCATED,
+  routingMap,
+} from "../cluster/router";
 import {
   compareKeys,
   MAX_CHANGES_LIMIT,
@@ -60,6 +66,7 @@ import {
   uploadBlob,
 } from "../kv/large-values";
 import { slotOf } from "../slots/partition";
+import { requireWholeSlotParts } from "../cluster/shard-map";
 import { validateClientName } from "../worker/clients";
 import { isDryRun } from "../worker/dry-run";
 import {
@@ -284,8 +291,11 @@ async function planSlot(
   }
   let then;
   try {
-    then = await callOwner(ctx.env, [first], (shard) =>
-      shard.readKeys(keys, point),
+    then = await callOwner(
+      ctx.env,
+      [first],
+      (shard) => shard.readKeys(keys, point),
+      { together: keys },
     );
   } catch (error) {
     if (error instanceof DomainError && error.code === "snapshot_expired") {
@@ -296,8 +306,11 @@ async function planSlot(
     }
     throw error;
   }
-  const now = await callOwner(ctx.env, [first], (shard) =>
-    shard.readKeys(keys, null),
+  const now = await callOwner(
+    ctx.env,
+    [first],
+    (shard) => shard.readKeys(keys, null),
+    { together: keys },
   );
   return keys.map((key, index) => {
     const before = then.items[index];
@@ -430,29 +443,21 @@ async function changedSince(
   ctx: RequestContext,
   plan: readonly PlannedKey[],
 ): Promise<{ key: string; planned: number | null; now: number | null }[]> {
-  const bySlot = new Map<number, PlannedKey[]>();
-  for (const item of plan) {
-    const slot = slotOf(item.key);
-    bySlot.set(slot, [...(bySlot.get(slot) ?? []), item]);
-  }
-  const reads = await Promise.all(
-    [...bySlot.values()].map(async (items) => {
-      const first = items[0];
-      if (first === undefined) {
-        return [];
-      }
-      const keys = items.map((item) => item.key);
-      const view = await callOwner(ctx.env, [first.key], (shard) =>
-        shard.readKeys(keys, null),
-      );
-      return items.map((item, index) => ({
-        key: item.key,
-        planned: item.now,
-        now: view.items[index]?.version ?? null,
-      }));
-    }),
+  const planned = new Map(plan.map((item) => [item.key, item.now]));
+  const reads = await callEachSlotPart(
+    ctx.env,
+    plan.map((item) => item.key),
+    (shard, keys) => shard.readKeys(keys, null),
   );
-  return reads.flat().filter((item) => item.planned !== item.now);
+  return reads
+    .flatMap(({ keys, value }) =>
+      keys.map((key, index) => ({
+        key,
+        planned: planned.get(key) ?? null,
+        now: value.items[index]?.version ?? null,
+      })),
+    )
+    .filter((item) => item.planned !== item.now);
 }
 
 async function postUndo(ctx: RequestContext): Promise<Response> {
@@ -488,6 +493,10 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
   } else {
     keys = undo.keys ?? [];
   }
+  // One cursor per slot is one point of one history: keys of a slot on
+  // both sides of a tenant placement's prefix have two (and one commit
+  // could not undo them together).
+  requireWholeSlotParts(await routingMap(ctx.env), keys);
   const bySlot = new Map<number, string[]>();
   for (const key of keys) {
     const slot = slotOf(key);
