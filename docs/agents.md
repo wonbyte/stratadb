@@ -158,6 +158,36 @@ from it instead of learning from 403s.
   client's `accounts` prefix. A refused transfer (`insufficient_funds`,
   say) moved nothing and is not remembered ([Ledger](api.md#ledger)).
 
+## Check before you write, undo after
+
+- **Dry-run a write first** when a mistake would be costly: send
+  `X-Stratadb-Dry-Run: true` (MCP `dry_run: true`, the client's
+  `dryRun: true`). The answer is what the write would do
+  (`dryRun: true`, `outcome`: `created`, `updated`, `deleted`, `absent`,
+  `committed`, `existed`, `undone` or `would_replay`) or the error it
+  would get, and nothing is written. It is a check at that moment, not a
+  reservation: send the real write, with the same `Idempotency-Key`, and
+  handle its answer as usual. A read-only token may dry-run, so an agent
+  that only proposes changes can check them ([Dry runs](api.md#dry-runs)).
+- **Every change names who made it.** The change feed's `by`, a ledger
+  entry's `by` and an account's `createdBy` are the client of the token
+  that wrote it. Follow your own changes with
+  `GET /kv-changes?prefix=&cursor=&by=<your client>` (MCP `kv_changes`
+  with `by`; `whoami` says your client name)
+  ([Who wrote what](api.md#who-wrote-what)).
+- **Undo a mistake within five minutes.** Before a batch of writes, take
+  the prefix's feed cursor (`kv_changes` without a cursor). To take them
+  back, `POST /kv-undo` (MCP `kv_undo`) with that cursor and the prefix,
+  and `by` your client name: every key you changed goes back to what it
+  was, in one commit, and keys you created are deleted. If someone wrote
+  one of those keys since, nothing is undone and the 409
+  `transaction_conflict` lists them in `changed`: decide again, never
+  overwrite. More than 16 changed keys answer 400 with `changedKeys`:
+  undo them with `keys`, a page at a time. Dry-run the undo to see the
+  plan first. Past five minutes (410 `cursor_expired`), ask an operator
+  to restore from a backup. Ledger transfers are never undone: send a
+  transfer back ([Undo](api.md#key-value)).
+
 ## Read consistently
 
 - A single `GET /kv/<key>` is never stale unless you ask for it with
@@ -172,6 +202,50 @@ from it instead of learning from 403s.
   `GET /kv-changes?prefix=` (MCP `kv_changes`): take a cursor, read the
   data, then ask with the cursor, with `wait` to long-poll. On 410
   `cursor_expired`, read the data again and start from a new cursor.
+
+## Coordinating several agents
+
+Agents that share work need to agree on who does what. Two primitives
+do that, inside the same scope and limits as keys
+([Leases](api.md#leases), [Work queues](api.md#work-queues)).
+
+- **A lease is a lock that expires.** `POST /leases/<name>/acquire`
+  (MCP `lease_acquire`) with a `holder` and `ttlMs` either takes it, with
+  a new **fencing token**, or answers `409 lease_held` (retryable: try
+  again after its `expiresAt`). Renew before it expires
+  (`lease_renew`), release when done (`lease_release`). The name is a
+  key: put it under your scope, and under the `{hash tag}` of the keys
+  it guards.
+- **Fence the writes a lease guards.** A holder can pause (a long tool
+  call, a lost renewal) and wake up after its lease passed to another
+  agent. Send the token with each such write: the header
+  `X-Stratadb-Fence: <name>=<token>` on `PUT`/`DELETE /kv/<key>` and
+  `POST /transactions/commit` (MCP `fence: { lease, token }` on
+  `kv_put`, `kv_delete`, `transaction_commit`). The shard applies the
+  write only if that token still holds the lease, in the write's own
+  transaction; otherwise `409 lease_lost`, and nothing was written. Tokens
+  only grow, so a token from before never passes again. Stop working on
+  `lease_lost`: someone else has the work now. A dry run of a fenced
+  write checks the fence too; the lease and queue calls themselves have
+  no dry run.
+- **A work queue hands each item to one claimer at a time.**
+  `queue_enqueue` adds an item (any JSON value; with an
+  `idempotency_key`, at most once). `queue_claim` takes the oldest ready
+  items, hidden from other claimers for `visibility_timeout_ms`, each
+  with a `claimToken`. Then `queue_ack` (done: deleted), `queue_release`
+  (give it back, optionally after `delay_ms`), or `queue_extend` (more
+  time). If you stall past the timeout, the item goes to the next
+  claimer, and your ack answers `409 claim_lost`: do not ack or redo
+  side effects you cannot undo; make the work itself idempotent, or
+  fence it with a lease.
+- **Failing items end as dead.** An item claimed `max_attempts` times
+  without an ack is dead: `queue_dead` lists them, `queue_stats` counts
+  them; requeue or delete one with `POST .../dead/<id>/requeue` or
+  `DELETE .../dead/<id>`.
+- **Delivery is at least once.** A claim that lapses is handed out
+  again, so the same item can be worked on twice; only the ack is at most
+  once. Keep `visibility_timeout_ms` above the work's time, and extend
+  it for long work.
 
 ## Limits
 
@@ -204,7 +278,11 @@ and accounts its scope names, and a read-only agent changes nothing.
 - **Give each agent its own client**, so its scope, rate limit, logs and
   metrics (`client` in the request log) are its own, and one can be cut
   off without touching the others.
-- **Writes an agent made are ordinary writes**: a mistaken one is undone
-  by writing again, or for whole ranges from a backup
+- **Writes an agent made are ordinary writes**, each recorded with its
+  client: `GET /kv-changes?prefix=&by=<client>` shows what one agent
+  changed under a prefix (there is no listing across the whole
+  deployment; follow each prefix it may write). Within five minutes
+  `POST /kv-undo` with `by` puts those keys back, never over a later
+  write; after that, restore them from a backup
   ([runbook](runbook.md#putting-back-a-few-keys)). A ledger transfer is
-  undone only by a transfer back.
+  undone only by a transfer back; its entries name the client.

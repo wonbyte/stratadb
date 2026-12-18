@@ -881,3 +881,131 @@ describe("tokens for sub-agents", () => {
     expect(empty.structuredContent).toEqual({ tokens: [] });
   });
 });
+
+describe("guard rails and dry runs, leases and queues", () => {
+  const DRY = { "x-stratadb-dry-run": "true" };
+
+  it("reports a transfer that would wait for approval, proposing nothing and spending no budget", async () => {
+    const agent = await createClient({
+      approval: { transferOverMinor: 100 },
+      budget: { transferMinorPerDay: 1_000 },
+    });
+    const { from, to } = await accounts();
+    const transferId = unique("dry-held");
+    const response = await as(
+      agent.token,
+      "POST",
+      "/ledger/transfers",
+      { fromAccount: from, toAccount: to, amount: 900 },
+      { "idempotency-key": transferId, ...DRY },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      dryRun: true,
+      outcome: "would_pend_approval",
+      transfer: { transferId, amount: 900 },
+    });
+    // Nothing proposed: no coordinator record, no hold.
+    const status = await call(`/ledger/transfers/${transferId}`);
+    expect(status.status).toBe(404);
+    await status.body?.cancel();
+    expect(await pendingHolds()).toBe(0);
+
+    // A small one would commit; a poor one is refused as the write would be.
+    const small = await as(
+      agent.token,
+      "POST",
+      "/ledger/transfers",
+      { fromAccount: from, toAccount: to, amount: 50 },
+      { "idempotency-key": unique("dry-small"), ...DRY },
+    );
+    expect(await small.json()).toMatchObject({ outcome: "committed" });
+    const poor = await as(
+      agent.token,
+      "POST",
+      "/ledger/transfers",
+      { fromAccount: from, toAccount: to, amount: 5_000 },
+      { "idempotency-key": unique("dry-poor"), ...DRY },
+    );
+    expect(poor.status).toBe(422);
+    await poor.body?.cancel();
+
+    const who = await (
+      await as(agent.token, "GET", "/whoami")
+    ).json<{
+      budget: { client: { transfer: { used: number } } };
+    }>();
+    expect(who.budget.client.transfer.used).toBe(0);
+  });
+
+  it("counts no dry-run write against the write budget", async () => {
+    const agent = await createClient({ budget: { writesPerHour: 1 } });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const dry = await callAnonymous(`/kv/${unique("dry-write")}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${agent.token}`, ...DRY },
+        body: "v",
+      });
+      expect(dry.status).toBe(200);
+      await dry.body?.cancel();
+    }
+    const real = await callAnonymous(`/kv/${unique("real-write")}`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${agent.token}` },
+      body: "v",
+    });
+    expect(real.status).toBe(201);
+    await real.body?.cancel();
+  });
+
+  it("refuses a dry run of minting or revoking a token", async () => {
+    const parent = await createClient({ delegation: true });
+    const mint = await as(parent.token, "POST", "/tokens", {}, DRY);
+    expect(mint.status).toBe(400);
+    await mint.body?.cancel();
+    const revoke = await as(
+      parent.token,
+      "DELETE",
+      "/tokens/0123456789abcdef",
+      undefined,
+      DRY,
+    );
+    expect(revoke.status).toBe(400);
+    await revoke.body?.cancel();
+    const listed = await (
+      await as(parent.token, "GET", "/tokens")
+    ).json<{
+      tokens: unknown[];
+    }>();
+    expect(listed.tokens).toEqual([]);
+  });
+
+  it("counts lease and queue writes against the write budget, and not their reads", async () => {
+    const agent = await createClient({ budget: { writesPerHour: 2 } });
+    const lease = `{${unique("lease")}}`;
+    const acquired = await as(
+      agent.token,
+      "POST",
+      `/leases/${encodeURIComponent(lease)}/acquire`,
+      { holder: "worker-1", ttlMs: 60_000 },
+    );
+    expect(acquired.status).toBe(200);
+    await acquired.body?.cancel();
+    const read = await as(
+      agent.token,
+      "GET",
+      `/leases/${encodeURIComponent(lease)}`,
+    );
+    expect(read.status).toBe(200);
+    await read.body?.cancel();
+    const queue = unique("queue");
+    const enqueued = await as(agent.token, "POST", `/queues/${queue}/items`, {
+      value: { job: 1 },
+    });
+    expect(enqueued.ok).toBe(true);
+    await enqueued.body?.cancel();
+    const over = await as(agent.token, "POST", `/queues/${queue}/claim`, {});
+    expect(over.status).toBe(429);
+    expect((await over.json<ErrorBody>()).error).toBe("budget_exceeded");
+  });
+});

@@ -247,6 +247,11 @@ export interface TxnRecord {
   readonly lostAccounts: readonly string[];
   /** Its approval, when it waits, or waited, for one; null otherwise. */
   readonly approval: ApprovalRecord | null;
+  /**
+   * The client that sent the attempt (attribution), handed on with its
+   * legs; null for a record from before it was kept.
+   */
+  readonly by: string | null;
 }
 
 /**
@@ -423,6 +428,14 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 8,
+    name: "the client that sent each transfer",
+    // Attribution (THREAT-MODEL.md, I28): handed to both legs' prepares,
+    // and so to the entries their commits make. NULL for a record from
+    // before: its legs record no client.
+    statements: ["ALTER TABLE txns ADD COLUMN written_by TEXT"],
+  },
+  {
+    version: 9,
     name: "transfers waiting for an operator's approval",
     statements: [
       // All NULL for a transfer that needs no approval, and for every
@@ -460,6 +473,7 @@ type TxnRow = {
   approval_requested_at: number | null;
   approval_expires_at: number | null;
   approval_held: number;
+  written_by: string | null;
 };
 
 function toRecord(row: TxnRow): TxnRecord {
@@ -481,6 +495,7 @@ function toRecord(row: TxnRow): TxnRecord {
     attempt: row.attempt,
     knownSince: row.known_since ?? 0,
     lostAccounts: row.lost_accounts === null ? [] : parseIds(row.lost_accounts),
+    by: row.written_by,
     approval:
       row.approval_id === null || row.approval_state === null
         ? null
@@ -581,7 +596,7 @@ function sameTransfer(a: TransferRequest, b: TransferRequest): boolean {
 /** The two legs of an attempt: the debit first, then the credit. */
 function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
   const { transferId, fromAccount, toAccount, amount } = record.transfer;
-  const { attempt } = record;
+  const { attempt, by } = record;
   return [
     {
       transferId,
@@ -589,6 +604,7 @@ function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
       counterparty: toAccount,
       amount: -amount,
       attempt,
+      by,
     },
     {
       transferId,
@@ -596,6 +612,7 @@ function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
       counterparty: fromAccount,
       amount,
       attempt,
+      by,
     },
   ];
 }
@@ -693,12 +710,15 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   async run(
     request: TransferRequest,
     requestId: string,
+    by: string | null = null,
   ): Promise<Result<TransferOutcome>> {
     // Date.now() inside a Durable Object only moves on across I/O, which is
     // exactly the granularity wanted here: each phase is I/O.
     const startedAt = Date.now();
     const begun = capture(() =>
-      this.ctx.storage.transactionSync(() => this.begin(request, requestId)),
+      this.ctx.storage.transactionSync(() =>
+        this.begin(request, requestId, by),
+      ),
     );
     if (!begun.ok) {
       return begun;
@@ -882,6 +902,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   begin(
     request: TransferRequest,
     requestId: string,
+    by: string | null = null,
     approval?: ApprovalRequest,
   ): TxnRecord {
     this.ensureSchema();
@@ -918,10 +939,10 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     this.sql.exec(
       `INSERT OR REPLACE INTO txns
          (transfer_id, from_account, to_account, amount, state, request_id,
-          attempt, due_at, known_since, approval_id, approval_state,
-          approval_client, approval_requested_at, approval_expires_at,
-          approval_held)
-       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+          attempt, due_at, known_since, written_by, approval_id,
+          approval_state, approval_client, approval_requested_at,
+          approval_expires_at, approval_held)
+       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       request.transferId,
       request.fromAccount,
       request.toAccount,
@@ -930,6 +951,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       attempt,
       now + RECOVERY_DELAY_MS,
       existing === null ? attempt : existing.knownSince,
+      by,
       approval === undefined ? null : this.newApprovalId(),
       approval === undefined ? null : "pending",
       approval?.client ?? null,
@@ -1356,7 +1378,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   ): Promise<Result<ProposeOutcome>> {
     const begun = capture(() =>
       this.ctx.storage.transactionSync(() =>
-        this.begin(request, requestId, approval),
+        this.begin(request, requestId, approval.client, approval),
       ),
     );
     if (!begun.ok) {
@@ -1718,8 +1740,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
           `SELECT transfer_id, from_account, to_account, amount, state,
                   failure_code, failure_reason, replayed, request_id,
                   recovery_attempts, purge_at, attempt, known_since,
-                  lost_accounts, approval_id, approval_state, approval_client,
-                  approval_requested_at, approval_expires_at, approval_held
+                  lost_accounts, written_by, approval_id, approval_state,
+                  approval_client, approval_requested_at,
+                  approval_expires_at, approval_held
            FROM txns WHERE transfer_id = ?`,
           transferId,
         )

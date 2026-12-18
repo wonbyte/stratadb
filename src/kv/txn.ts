@@ -66,6 +66,12 @@ export interface KvPart {
    * a copy (see cluster-restore.ts). Absent from older coordinators.
    */
   readonly peers?: readonly number[];
+  /**
+   * The client that sent the transaction (attribution, THREAT-MODEL.md
+   * I28), recorded with the part and then with every version it writes.
+   * Absent from older coordinators: null.
+   */
+  readonly by?: string | null;
 }
 
 /** Identifies one prepared part. */
@@ -156,6 +162,7 @@ function findPart(
       fingerprint: string;
       peers: string | null;
       adoptedFrom: number | null;
+      writtenBy: string | null;
     })
   | null {
   const row = sql
@@ -164,9 +171,11 @@ function findPart(
         fingerprint: string;
         peers: string | null;
         adopted_from: number | null;
+        written_by: string | null;
       }
     >(
-      `SELECT txn_id, slot, attempt, check_at, fingerprint, peers, adopted_from
+      `SELECT txn_id, slot, attempt, check_at, fingerprint, peers, adopted_from,
+              written_by
        FROM kv_parts WHERE txn_id = ? AND slot = ?`,
       txnId,
       slot,
@@ -179,6 +188,7 @@ function findPart(
         fingerprint: row.fingerprint,
         peers: row.peers,
         adoptedFrom: row.adopted_from,
+        writtenBy: row.written_by,
       };
 }
 
@@ -367,14 +377,16 @@ export function prepareKvPart(
     now,
   );
   sql.exec(
-    `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at, peers)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO kv_parts
+       (txn_id, slot, attempt, fingerprint, check_at, peers, written_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     part.txnId,
     part.slot,
     part.attempt,
     part.fingerprint,
     checkAt,
     part.peers === undefined ? null : JSON.stringify(part.peers),
+    part.by ?? null,
   );
   const written = new Set(part.writes.map((write) => write.key));
   for (const write of part.writes) {
@@ -481,7 +493,7 @@ export function commitKvPart(
     writeSlotMeta(sql, ref.slot, { ...meta, seq });
   }
   for (const write of writes) {
-    writeVersion(sql, ref.slot, write, seq, now);
+    writeVersion(sql, ref.slot, write, seq, now, part.writtenBy);
   }
   sql.exec(
     `INSERT INTO kv_commits

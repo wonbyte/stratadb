@@ -70,6 +70,12 @@ export interface TransferLeg {
    * different accounts.
    */
   readonly attempt: number;
+  /**
+   * The client that sent the transfer (attribution, THREAT-MODEL.md I28):
+   * kept on the hold and recorded with the entry its commit makes. Absent
+   * from older coordinators, and on legs built from a hold: null.
+   */
+  readonly by?: string | null;
 }
 
 /**
@@ -91,6 +97,8 @@ export interface Hold extends TransferLeg {
    * leaves such a hold to the in-doubt check (see abortLeg).
    */
   readonly adoptedFrom: number | null;
+  /** The client that sent the transfer; null when not known. */
+  readonly writtenBy: string | null;
 }
 
 /** Schema of the holds table. */
@@ -176,6 +184,7 @@ type HoldRow = {
   check_at: number;
   attempt: number;
   adopted_from: number | null;
+  written_by: string | null;
 };
 
 function toHold(row: HoldRow): Hold {
@@ -187,11 +196,12 @@ function toHold(row: HoldRow): Hold {
     checkAt: row.check_at,
     attempt: row.attempt,
     adoptedFrom: row.adopted_from,
+    writtenBy: row.written_by,
   };
 }
 
 const HOLD_COLUMNS =
-  "account_id, transfer_id, counterparty, amount, check_at, attempt, adopted_from";
+  "account_id, transfer_id, counterparty, amount, check_at, attempt, adopted_from, written_by";
 
 function findHold(
   sql: SqlStorage,
@@ -345,8 +355,9 @@ export function prepareLeg(
   }
   sql.exec(
     `INSERT INTO holds
-       (account_id, transfer_id, slot, counterparty, amount, check_at, attempt)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       (account_id, transfer_id, slot, counterparty, amount, check_at, attempt,
+        written_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     leg.accountId,
     leg.transferId,
     slot,
@@ -354,6 +365,7 @@ export function prepareLeg(
     leg.amount,
     checkAt,
     leg.attempt,
+    leg.by ?? null,
   );
   return "prepared";
 }
@@ -443,6 +455,7 @@ function settleCommit(
       leg.transferId,
       hold.counterparty,
       hold.amount,
+      hold.writtenBy,
     );
     deleteHold(sql, leg.accountId, leg.transferId);
     return "done";

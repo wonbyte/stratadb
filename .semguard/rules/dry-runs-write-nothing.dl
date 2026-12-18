@@ -1,0 +1,44 @@
+% A dry run writes nothing.
+%
+% A dry run (`X-Stratadb-Dry-Run: true`, src/worker/dry-run.ts) is let
+% through for read-only clients and in maintenance mode, and promises
+% the caller that nothing changed (THREAT-MODEL.md, I27). The routes send
+% it only to the Shard's `dryRun*` RPCs (data-routes-call-allowed-rpcs
+% lists them), and those keep the promise by running the write's own
+% code in `rehearse` (src/shard/base.ts), a transaction that always rolls
+% back. So in src/shard/, a method whose name starts with `dryRun`, and
+% the closures written in it, calls `rehearse`, and calls none of what
+% would make something outlast it: `write` (the Shard's committing write
+% path), `transactionSync`, an alarm (`armShipping`, `scheduleAlarm`,
+% `setAlarm`), the waiters of the change feed (`wakeWriteWaiters`), or
+% another object or R2 (`callOwner`, `callSharedOwner`, `withRetry`,
+% `coordinatorFor`, `put`, `delete`). CONTRIBUTING.md, "Security rules".
+
+dry_run(M) :-
+  symbol(M, "method", N),
+  startsWith(N, "dryRun"),
+  defined_at(M, File, _),
+  startsWith(File, "src/shard/").
+
+in_dry_run(M, M) :- dry_run(M).
+in_dry_run(G, M) :- in_dry_run(P, M), ts:function(G, P, _, _, _).
+
+lasting("write"). lasting("transactionSync"). lasting("armShipping").
+lasting("scheduleAlarm"). lasting("setAlarm"). lasting("wakeWriteWaiters").
+lasting("callOwner"). lasting("callSharedOwner"). lasting("withRetry").
+lasting("coordinatorFor"). lasting("put"). lasting("delete").
+
+found(File, Line, Name) :-
+  in_dry_run(W, _),
+  ts:expr(_, W, call, Name, File, Line),
+  lasting(Name).
+
+rehearsed(M) :-
+  in_dry_run(W, M),
+  ts:expr(_, W, call, "rehearse", _, _).
+found(File, Line, "a dry run that does not rehearse") :-
+  dry_run(M),
+  !rehearsed(M),
+  defined_at(M, File, Line).
+
+found(File, Line, What)

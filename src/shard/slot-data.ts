@@ -37,6 +37,8 @@ export interface KvRecord {
   /** Absent from older senders: no expiry, no large value. */
   readonly expiresAt?: number | null;
   readonly blob?: string | null;
+  /** The client that wrote it (attribution). Absent from older senders. */
+  readonly writtenBy?: string | null;
 }
 
 /** The idempotency record of a key-value commit in transit. */
@@ -57,6 +59,8 @@ export interface AccountRecord {
   readonly kind: AccountKind;
   readonly balance: number;
   readonly version: number;
+  /** The client that opened it (attribution). Absent from older senders. */
+  readonly createdBy?: string | null;
 }
 
 /** A ledger entry row in transit. */
@@ -67,6 +71,8 @@ export interface EntryRecord {
   readonly counterparty: string;
   readonly amount: number;
   readonly balanceAfter: number;
+  /** The client that sent the transfer. Absent from older senders. */
+  readonly writtenBy?: string | null;
 }
 
 /** A prepared, undecided transfer leg in transit (see holds.ts). */
@@ -79,6 +85,8 @@ export interface HoldRecord {
   readonly attempt: number;
   /** See holds.ts Hold. Absent from a source that predates it: null. */
   readonly adoptedFrom?: number | null;
+  /** The client that sent the transfer. Absent from older senders. */
+  readonly writtenBy?: string | null;
 }
 
 /** A tombstone of a lost transfer leg in transit (see holds.ts). */
@@ -87,6 +95,28 @@ export interface LostLegRecord {
   readonly transferId: string;
   readonly attempt: number;
   readonly expiresAt: number;
+}
+
+/** A lease in transit (see kv/leases.ts). */
+export interface LeaseRecord {
+  readonly name: string;
+  readonly holder: string;
+  readonly token: number;
+  readonly expiresAt: number;
+  readonly acquiredAt: number;
+}
+
+/** A queue item in transit (see kv/queues.ts). */
+export interface QueueItemRecord {
+  readonly queue: string;
+  readonly id: number;
+  readonly value: string;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly visibleAt: number;
+  readonly claimToken: number | null;
+  readonly dead: number;
+  readonly enqueuedAt: number;
 }
 
 /**
@@ -102,6 +132,8 @@ export interface SlotCursor {
     | "holds"
     | "commits"
     | "lost_legs"
+    | "leases"
+    | "queue_items"
     | "delta";
   /** For `delta`: the table of the last changed row sent. */
   readonly key: string;
@@ -122,6 +154,9 @@ export interface SlotPage {
   readonly commits: readonly KvCommitRecord[];
   /** Absent from a source that predates tombstones of lost legs. */
   readonly lostLegs?: readonly LostLegRecord[];
+  /** Absent from a source that predates leases and queues. */
+  readonly leases?: readonly LeaseRecord[];
+  readonly queueItems?: readonly QueueItemRecord[];
   /** Changed-row images, on pages of the frozen pass only. */
   readonly changes?: readonly RowChange[];
   /**
@@ -196,9 +231,10 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
     superseded_at: number | null;
     expires_at: number | null;
     blob: string | null;
+    written_by: string | null;
   }>(
     `SELECT key, seq, value, written_at, superseded_seq, superseded_at,
-            expires_at, blob
+            expires_at, blob, written_by
      FROM kv_versions
      WHERE slot = ? AND (key, seq) > (?, ?)
      ORDER BY key, seq LIMIT ?`,
@@ -220,6 +256,7 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
       supersededAt: row.superseded_at,
       expiresAt: row.expires_at,
       blob: row.blob,
+      writtenBy: row.written_by,
     });
     // String length undercounts multi-byte text, which is fine for a budget.
     bytes += row.key.length + (row.value?.length ?? 0);
@@ -243,8 +280,9 @@ function exportAccounts(
       kind: string;
       balance: number;
       version: number;
+      created_by: string | null;
     }>(
-      `SELECT account_id, kind, balance, version FROM accounts
+      `SELECT account_id, kind, balance, version, created_by FROM accounts
        WHERE slot = ? AND account_id > ? ORDER BY account_id LIMIT ?`,
       slot,
       cursor.key,
@@ -256,6 +294,7 @@ function exportAccounts(
     kind: row.kind === "system" ? "system" : "user",
     balance: row.balance,
     version: row.version,
+    createdBy: row.created_by,
   }));
   const last = accounts.at(-1);
   const next: SlotCursor =
@@ -279,8 +318,10 @@ function exportEntries(
       counterparty: string;
       amount: number;
       balance_after: number;
+      written_by: string | null;
     }>(
-      `SELECT account_id, version, transfer_id, counterparty, amount, balance_after
+      `SELECT account_id, version, transfer_id, counterparty, amount, balance_after,
+              written_by
        FROM entries
        WHERE slot = ? AND (account_id, version) > (?, ?)
        ORDER BY account_id, version LIMIT ?`,
@@ -297,6 +338,7 @@ function exportEntries(
     counterparty: row.counterparty,
     amount: row.amount,
     balanceAfter: row.balance_after,
+    writtenBy: row.written_by,
   }));
   const last = entries.at(-1);
   const next: SlotCursor =
@@ -331,9 +373,10 @@ function exportHolds(
     check_at: number;
     attempt: number;
     adopted_from: number | null;
+    written_by: string | null;
   }>(
     `SELECT account_id, transfer_id, counterparty, amount, check_at, attempt,
-            adopted_from
+            adopted_from, written_by
      FROM holds
      WHERE slot = ? AND (account_id > ? OR
                          (account_id = ? AND ? IS NOT NULL AND transfer_id > ?))
@@ -357,6 +400,7 @@ function exportHolds(
       checkAt: row.check_at,
       attempt: row.attempt,
       adoptedFrom: row.adopted_from,
+      writtenBy: row.written_by,
     });
     bytes +=
       row.account_id.length +
@@ -442,12 +486,11 @@ function exportCommits(
       peers: row.peers,
     }));
   const last = commits.at(-1);
-  // Most slots have no lost legs: they then end here, without a page more.
+  // Most slots have no lost legs, leases or queues: they then end here,
+  // without a page more.
   const next: SlotCursor | null =
     commits.length < EXPORT_PAGE_ROWS || last === undefined
-      ? hasLostLegs(sql, slot)
-        ? { phase: "lost_legs", key: "", version: 0 }
-        : null
+      ? afterCommits(sql, slot)
       : { phase: "commits", key: last.idempotencyKey, version: 0 };
   return { ...EMPTY_PAGE, commits, next };
 }
@@ -457,6 +500,43 @@ function hasLostLegs(sql: SqlStorage, slot: number): boolean {
     sql.exec("SELECT 1 FROM lost_legs WHERE slot = ? LIMIT 1", slot).toArray()
       .length > 0
   );
+}
+
+function hasLeases(sql: SqlStorage, slot: number): boolean {
+  return (
+    sql.exec("SELECT 1 FROM leases WHERE slot = ? LIMIT 1", slot).toArray()
+      .length > 0
+  );
+}
+
+function hasQueueItems(sql: SqlStorage, slot: number): boolean {
+  return (
+    sql.exec("SELECT 1 FROM queue_items WHERE slot = ? LIMIT 1", slot).toArray()
+      .length > 0
+  );
+}
+
+/** The first phase after the commit records with rows, or null. */
+function afterCommits(sql: SqlStorage, slot: number): SlotCursor | null {
+  if (hasLostLegs(sql, slot)) {
+    return { phase: "lost_legs", key: "", version: 0 };
+  }
+  return afterLostLegs(sql, slot);
+}
+
+/** The first phase after the lost legs with rows, or null. */
+function afterLostLegs(sql: SqlStorage, slot: number): SlotCursor | null {
+  if (hasLeases(sql, slot)) {
+    return { phase: "leases", key: "", version: 0 };
+  }
+  return afterLeases(sql, slot);
+}
+
+/** The queue items' phase when the slot has any, or null. */
+function afterLeases(sql: SqlStorage, slot: number): SlotCursor | null {
+  return hasQueueItems(sql, slot)
+    ? { phase: "queue_items", key: "", version: 0 }
+    : null;
 }
 
 /**
@@ -494,7 +574,7 @@ function exportLostLegs(
   const last = lostLegs.at(-1);
   const next: SlotCursor | null =
     lostLegs.length < EXPORT_PAGE_ROWS || last === undefined
-      ? null
+      ? afterLostLegs(sql, slot)
       : {
           phase: "lost_legs",
           key: last.accountId,
@@ -502,6 +582,105 @@ function exportLostLegs(
           pk: last.transferId,
         };
   return { ...EMPTY_PAGE, lostLegs, next };
+}
+
+/**
+ * Leases travel with their slot, token and all: the slot's sequence (on
+ * the first page) keeps the next token above every one issued. Paged by
+ * name (the cursor's `key`). Expired ones go too: GET reads them as free.
+ */
+function exportLeases(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const leases = sql
+    .exec<{
+      name: string;
+      holder: string;
+      token: number;
+      expires_at: number;
+      acquired_at: number;
+    }>(
+      `SELECT name, holder, token, expires_at, acquired_at FROM leases
+       WHERE slot = ? AND name > ? ORDER BY name LIMIT ?`,
+      slot,
+      cursor.key,
+      EXPORT_PAGE_ROWS,
+    )
+    .toArray()
+    .map((row): LeaseRecord => ({
+      name: row.name,
+      holder: row.holder,
+      token: row.token,
+      expiresAt: row.expires_at,
+      acquiredAt: row.acquired_at,
+    }));
+  const last = leases.at(-1);
+  const next: SlotCursor | null =
+    leases.length < EXPORT_PAGE_ROWS || last === undefined
+      ? afterLeases(sql, slot)
+      : { phase: "leases", key: last.name, version: 0 };
+  return { ...EMPTY_PAGE, leases, next };
+}
+
+/**
+ * Queue items travel with their slot, claims and all: a claim's token
+ * still acks the item on the new owner. Paged by (queue, id): the
+ * cursor's `key` and `version`, under the row and byte budgets.
+ */
+function exportQueueItems(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+): SlotPage {
+  const queueItems: QueueItemRecord[] = [];
+  let bytes = 0;
+  let exhausted = true;
+  for (const row of sql.exec<{
+    queue: string;
+    id: number;
+    value: string;
+    attempts: number;
+    max_attempts: number;
+    visible_at: number;
+    claim_token: number | null;
+    dead: number;
+    enqueued_at: number;
+  }>(
+    `SELECT queue, id, value, attempts, max_attempts, visible_at,
+            claim_token, dead, enqueued_at
+     FROM queue_items
+     WHERE slot = ? AND (queue, id) > (?, ?)
+     ORDER BY queue, id LIMIT ?`,
+    slot,
+    cursor.key,
+    cursor.version,
+    EXPORT_PAGE_ROWS + 1,
+  )) {
+    if (queueItems.length === EXPORT_PAGE_ROWS || bytes >= EXPORT_PAGE_BYTES) {
+      exhausted = false;
+      break;
+    }
+    queueItems.push({
+      queue: row.queue,
+      id: row.id,
+      value: row.value,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      visibleAt: row.visible_at,
+      claimToken: row.claim_token,
+      dead: row.dead,
+      enqueuedAt: row.enqueued_at,
+    });
+    bytes += row.queue.length + row.value.length + 64;
+  }
+  const last = queueItems.at(-1);
+  const next: SlotCursor | null =
+    exhausted || last === undefined
+      ? null
+      : { phase: "queue_items", key: last.queue, version: last.id };
+  return { ...EMPTY_PAGE, queueItems, next };
 }
 
 /** Reads one page of one table. */
@@ -525,6 +704,10 @@ function exportPhase(
       return exportCommits(sql, slot, cursor);
     case "lost_legs":
       return exportLostLegs(sql, slot, cursor);
+    case "leases":
+      return exportLeases(sql, slot, cursor);
+    case "queue_items":
+      return exportQueueItems(sql, slot, cursor);
     case "delta":
       // Reached only through exportDeltaPage, which checks the slot state.
       throw new Error("the frozen pass is read with exportDeltaPage");
@@ -538,7 +721,9 @@ function hasRows(page: SlotPage): boolean {
     page.entries.length > 0 ||
     page.holds.length > 0 ||
     page.commits.length > 0 ||
-    (page.lostLegs?.length ?? 0) > 0
+    (page.lostLegs?.length ?? 0) > 0 ||
+    (page.leases?.length ?? 0) > 0 ||
+    (page.queueItems?.length ?? 0) > 0
   );
 }
 
@@ -620,8 +805,8 @@ export function importSlotPage(
     sql.exec(
       `INSERT OR REPLACE INTO kv_versions
          (key, seq, slot, value, written_at, superseded_seq, superseded_at,
-          expires_at, blob)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          expires_at, blob, written_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.key,
       row.seq,
       slot,
@@ -631,6 +816,7 @@ export function importSlotPage(
       row.supersededAt,
       row.expiresAt ?? null,
       row.blob ?? null,
+      row.writtenBy ?? null,
     );
   }
   for (const row of page.commits) {
@@ -649,19 +835,23 @@ export function importSlotPage(
   }
   for (const row of page.accounts) {
     sql.exec(
-      "INSERT OR REPLACE INTO accounts (account_id, slot, kind, balance, version) VALUES (?, ?, ?, ?, ?)",
+      `INSERT OR REPLACE INTO accounts
+         (account_id, slot, kind, balance, version, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       row.accountId,
       slot,
       row.kind,
       row.balance,
       row.version,
+      row.createdBy ?? null,
     );
   }
   for (const row of page.entries) {
     sql.exec(
       `INSERT OR REPLACE INTO entries
-         (account_id, version, slot, transfer_id, counterparty, amount, balance_after)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (account_id, version, slot, transfer_id, counterparty, amount,
+          balance_after, written_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       row.accountId,
       row.version,
       slot,
@@ -669,14 +859,15 @@ export function importSlotPage(
       row.counterparty,
       row.amount,
       row.balanceAfter,
+      row.writtenBy ?? null,
     );
   }
   for (const row of page.holds) {
     sql.exec(
       `INSERT OR REPLACE INTO holds
          (account_id, transfer_id, slot, counterparty, amount, check_at, attempt,
-          adopted_from)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          adopted_from, written_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.accountId,
       row.transferId,
       slot,
@@ -685,6 +876,38 @@ export function importSlotPage(
       row.checkAt,
       row.attempt,
       row.adoptedFrom ?? null,
+      row.writtenBy ?? null,
+    );
+  }
+  for (const row of page.leases ?? []) {
+    sql.exec(
+      `INSERT OR REPLACE INTO leases
+         (name, slot, holder, token, expires_at, acquired_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      row.name,
+      slot,
+      row.holder,
+      row.token,
+      row.expiresAt,
+      row.acquiredAt,
+    );
+  }
+  for (const row of page.queueItems ?? []) {
+    sql.exec(
+      `INSERT OR REPLACE INTO queue_items
+         (queue, id, slot, value, attempts, max_attempts, visible_at,
+          claim_token, dead, enqueued_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      row.queue,
+      row.id,
+      slot,
+      row.value,
+      row.attempts,
+      row.maxAttempts,
+      row.visibleAt,
+      row.claimToken,
+      row.dead,
+      row.enqueuedAt,
     );
   }
   for (const row of page.lostLegs ?? []) {
@@ -713,6 +936,8 @@ export function purgeSlot(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM entries WHERE slot = ?", slot);
   sql.exec("DELETE FROM holds WHERE slot = ?", slot);
   sql.exec("DELETE FROM lost_legs WHERE slot = ?", slot);
+  sql.exec("DELETE FROM leases WHERE slot = ?", slot);
+  sql.exec("DELETE FROM queue_items WHERE slot = ?", slot);
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_locks WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_parts WHERE slot = ?", slot);

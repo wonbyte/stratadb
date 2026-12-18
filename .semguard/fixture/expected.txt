@@ -393,6 +393,10 @@ src/shard/data-rpcs.ts:21 no-await-in-transactionSync
 src/shard/data-rpcs.ts:24 no-await-in-transactionSync
 src/shard/data-rpcs.ts:25 no-await-in-transactionSync
 src/shard/data-rpcs.ts:30 inherited-async-listed-typed
+src/shard/dry-runs.ts:13 dry-runs-write-nothing
+src/shard/dry-runs.ts:14 dry-runs-write-nothing
+src/shard/dry-runs.ts:17 dry-runs-write-nothing
+src/shard/dry-runs.ts:22 dry-runs-write-nothing
 src/shard/shard.ts:100 clock-orders-nothing
 src/shard/shard.ts:110 export-sink-confined
 src/shard/shard.ts:123 export-sink-confined

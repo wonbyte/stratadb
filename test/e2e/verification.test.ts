@@ -149,12 +149,15 @@ describe("invariant checker", () => {
           state,
         );
         for (const row of rows.accounts) {
-          sql.exec("INSERT INTO accounts VALUES (?, ?, ?, ?, ?)", ...row);
+          sql.exec(
+            `INSERT INTO accounts VALUES (${row.map(() => "?").join(", ")})`,
+            ...row,
+          );
         }
         if (withEntries) {
           for (const row of rows.entries) {
             sql.exec(
-              "INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)",
+              `INSERT INTO entries VALUES (${row.map(() => "?").join(", ")})`,
               ...row,
             );
           }

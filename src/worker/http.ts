@@ -104,6 +104,11 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   restore_target_not_empty: 409,
   client_exists: 409,
   promotion_refused: 409,
+  // Leases and queues (kv/leases.ts, kv/queues.ts).
+  lease_held: 409,
+  lease_lost: 409,
+  claim_lost: 409,
+  queue_full: 409,
   // A client's spend or write budget (clients.ts, budget.ts) is used up
   // until its window resets: Retry-After says when.
   budget_exceeded: 429,
@@ -203,7 +208,7 @@ export const ERROR_GUIDANCE = {
   },
   keys_not_colocated: {
     retryable: false,
-    hint: "Read only keys of one slot together: give them the same {hash tag}.",
+    hint: "Use only keys of one slot together (a fenced write's keys with its lease): give them the same {hash tag}.",
   },
   snapshot_expired: {
     retryable: false,
@@ -264,6 +269,22 @@ export const ERROR_GUIDANCE = {
   promotion_refused: {
     retryable: false,
     hint: "The copy cannot be put into service as it is; the reason says why.",
+  },
+  lease_held: {
+    retryable: true,
+    hint: "Another holder has the lease: acquire again after its expiresAt, or work on something else meanwhile.",
+  },
+  lease_lost: {
+    retryable: false,
+    hint: "This token no longer holds the lease and nothing was done: stop the work it guarded, then acquire the lease again for a new token.",
+  },
+  claim_lost: {
+    retryable: false,
+    hint: "This claim no longer holds the item and nothing was done: the item may be with another worker; claim again for new work.",
+  },
+  queue_full: {
+    retryable: true,
+    hint: "The queue is at its size limit and nothing was added: retry once workers have acked items, or delete dead items.",
   },
   budget_exceeded: {
     retryable: true,
@@ -338,11 +359,14 @@ export function errorResponse(
   reason: string,
   requestId: string,
   headers: Record<string, string> = {},
+  details: Readonly<Record<string, unknown>> = {},
 ): Response {
   const guidance: ErrorGuidance = ERROR_GUIDANCE[code];
   return jsonResponse(
     STATUS_BY_CODE[code],
     {
+      // Before the standard fields, which always win.
+      ...details,
       error: code,
       reason,
       requestId,
@@ -400,6 +424,7 @@ export function toErrorResponse(error: unknown, requestId: string): Response {
       error.message,
       requestId,
       domainErrorHeaders(error.code, own),
+      error.details,
     );
   }
   if (error instanceof OverloadedError) {

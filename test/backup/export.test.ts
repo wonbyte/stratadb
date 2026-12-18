@@ -763,8 +763,32 @@ describe("export records", () => {
       written_at: 1,
       expires_at: null,
       blob: true,
+      written_by: null,
     });
     expect(JSON.stringify(record)).not.toContain("object-id");
+  });
+
+  it("carry the client that wrote a version, an entry or an account", () => {
+    const version = toExportRecord("s", {
+      lsn: 8,
+      at: 1,
+      table: "kv_versions",
+      op: "put",
+      row: ["k", 4, 9, "v", 1, null, null, null, null, "agent"],
+    });
+    expect(version).toMatchObject({
+      key: "k",
+      value: "v",
+      written_by: "agent",
+    });
+    const account = toExportRecord("s", {
+      lsn: 9,
+      at: 1,
+      table: "accounts",
+      op: "put",
+      row: ["a", 9, "user", 0, 0, "agent"],
+    });
+    expect(account).toMatchObject({ created_by: "agent" });
   });
 
   it("leave out internal tables and physical removals", () => {

@@ -18,6 +18,11 @@ export abstract class ShardBase {
     return this.ctx.storage.transactionSync(() => apply());
   }
 
+  /** Runs `apply` and rolls it back, as the Shard's `rehearse` does. */
+  protected rehearse<T>(apply: Sync<T>): T {
+    return apply();
+  }
+
   /** On the rules' `inherited_async` list. */
   protected async scheduleAlarm(): Promise<void> {}
 

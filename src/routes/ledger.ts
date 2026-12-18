@@ -17,9 +17,11 @@ import {
 import { DEFAULT_CLIENT, needsApproval } from "../worker/clients";
 import {
   coordinatorFor,
+  nextAttempt,
   type ProposeOutcome,
 } from "../coordinator/coordinator";
 import { releaseBudget, reserveBudget } from "../worker/budget";
+import { isDryRun } from "../worker/dry-run";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import {
   dispatch,
@@ -69,8 +71,18 @@ async function putAccount(
   // A system account may go negative: opening one mints money.
   requireLedger(ctx, kind === "system" ? "system" : "write");
   requireAccounts(ctx, [accountId]);
+  if (isDryRun(ctx.request)) {
+    const rehearsed = await callOwner(ctx.env, [accountId], (shard) =>
+      shard.dryRunCreateAccount(accountId, kind, ctx.client),
+    );
+    return jsonResponse(200, {
+      dryRun: true,
+      outcome: rehearsed.created ? "created" : "existed",
+      account: rehearsed.account,
+    });
+  }
   const outcome = await callOwner(ctx.env, [accountId], (shard) =>
-    shard.createAccount(accountId, kind),
+    shard.createAccount(accountId, kind, ctx.client),
   );
   return jsonResponse(outcome.created ? 201 : 200, outcome.account);
 }
@@ -159,7 +171,7 @@ async function transferOnOneShard(
     const outcome = await callSharedOwner(
       ctx.env,
       [transfer.fromAccount, transfer.toAccount],
-      (shard) => shard.transfer(transfer, ctx.requestId),
+      (shard) => shard.transfer(transfer, ctx.requestId, ctx.client),
     );
     return outcome === NOT_COLOCATED ? null : outcome;
   } catch (error) {
@@ -187,6 +199,7 @@ async function transferAcrossShards(
         await coordinatorFor(ctx.env, transfer.transferId).run(
           transfer,
           ctx.requestId,
+          ctx.client,
         ),
     ),
   );
@@ -253,6 +266,10 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
   requireAccounts(ctx, [transfer.fromAccount]);
   requireTransferId(ctx, transfer.transferId);
   await requireSystemToDebitSystem(ctx, transfer.fromAccount);
+  if (isDryRun(ctx.request)) {
+    // Nothing is reserved, proposed or moved: a dry run spends no budget.
+    return dryRunResponse(ctx, transfer);
+  }
   const held = await reserveBudget(
     ctx,
     "transfer",
@@ -325,6 +342,90 @@ async function executeTransfer(
         [REPLAYED_HEADER]: "true",
       })
     : jsonResponse(201, outcome.transfer, headers);
+}
+
+/**
+ * Answers a dry run of a transfer. A transfer the client's policy would
+ * hold for approval is checked as any other (its accounts, balances and
+ * limits) and reported `would_pend_approval`: nothing is proposed to a
+ * coordinator, nothing is held, and no budget is reserved.
+ */
+async function dryRunResponse(
+  ctx: RequestContext,
+  transfer: TransferRequest,
+): Promise<Response> {
+  const rehearsed = await dryRunTransfer(ctx, transfer);
+  const outcome =
+    rehearsed === "committed" &&
+    needsApproval(ctx.policy, transfer.fromAccount, transfer.amount) !== null
+      ? "would_pend_approval"
+      : rehearsed;
+  return jsonResponse(200, { dryRun: true, outcome, transfer });
+}
+
+/**
+ * A dry run of a transfer: what `postTransfer` would answer, moving
+ * nothing. Two accounts of one shard are rehearsed there whole
+ * (`dryRunTransfer`, the single-shard path's own code, rolled back);
+ * accounts of two shards each have their leg's prepare rehearsed on its
+ * own shard (`dryRunPrepareTransfer`), with no coordinator, no hold and
+ * no two-phase commit: a check of each account as it is, not a
+ * reservation, so a transfer sent next may still be refused (the money
+ * spent meanwhile). A transfer id in flight through a coordinator is
+ * checked the same way, leg by leg.
+ * @returns "committed" when the transfer would move the money now,
+ *   "would_replay" when it was already applied (a retry).
+ * @throws DomainError what the transfer would be refused with.
+ */
+async function dryRunTransfer(
+  ctx: RequestContext,
+  transfer: TransferRequest,
+): Promise<"committed" | "would_replay"> {
+  try {
+    const local = await callSharedOwner(
+      ctx.env,
+      [transfer.fromAccount, transfer.toAccount],
+      (shard) => shard.dryRunTransfer(transfer, ctx.client),
+    );
+    if (local !== NOT_COLOCATED) {
+      return local.replayed ? "would_replay" : "committed";
+    }
+  } catch (error) {
+    if (!(
+      error instanceof DomainError && error.code === "transfer_in_progress"
+    )) {
+      throw error;
+    }
+  }
+  const attempt = nextAttempt(0);
+  const legs = [
+    {
+      transferId: transfer.transferId,
+      accountId: transfer.fromAccount,
+      counterparty: transfer.toAccount,
+      amount: -transfer.amount,
+      attempt,
+      by: ctx.client,
+    },
+    {
+      transferId: transfer.transferId,
+      accountId: transfer.toAccount,
+      counterparty: transfer.fromAccount,
+      amount: transfer.amount,
+      attempt,
+      by: ctx.client,
+    },
+  ];
+  const outcomes = await Promise.all(
+    legs.map((leg) =>
+      callOwner(ctx.env, [leg.accountId], (shard) =>
+        shard.dryRunPrepareTransfer(leg),
+      ),
+    ),
+  );
+  return outcomes.every((outcome) => outcome === "applied")
+    ? "would_replay"
+    : "committed";
 }
 
 /** Response header: where a transfer spent its time (API_TOKEN only). */

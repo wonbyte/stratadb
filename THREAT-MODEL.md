@@ -476,7 +476,7 @@ and the docs site do not ship in the Worker.
     401, I2), and one MCP request is one tool call, counted once by the rate limit. A tool call becomes a
     request for an existing data route (method, path with each key or id percent-encoded, query, body,
     and only the headers that route reads: the caller's `Authorization`, the content type and the tool's
-    own `Idempotency-Key`, conditions and TTL; none of the caller's other headers), answered in-process by
+    own `Idempotency-Key`, conditions, TTL and dry-run header; none of the caller's other headers), answered in-process by
     `handleData` with the caller's client and scope, after `refuseWritesWhenReadOnly` checked that request
     (so read-only mode refuses a write tool and answers a read tool). So every validation and scope check
     (I5, I7, I9, I21, I23) is the data route's own, there is no `fetch` (G3), no path to `/admin` (I11)
@@ -490,7 +490,102 @@ and the docs site do not ship in the Worker.
     operator action), `authenticated-routes`, and by test/routes/mcp.test.ts.
 - sinks: the data routes (S2, S3, S4), through `handleData`.
 
-### S10 Guard rails for agents: approvals, budgets, minted tokens
+### S9 Dry runs, attribution and undo
+
+- paths: `src/worker/dry-run.ts`, `src/shard/base.ts` (`rehearse`), `src/shard/data-rpcs.ts` (`dryRun*`),
+  `src/routes/data.ts` (`refuseWritesWhenReadOnly`), `src/routes/undo.ts`, `src/routes/kv.ts`
+  (`listChanges`), `src/worker/clients.ts` (`validateClientName`), the write paths of S2 to S4
+- reached by: P2, P3
+- input: the `X-Stratadb-Dry-Run` header; `GET /kv-changes?by=`; `POST /kv-undo` (cursors, a prefix
+  and a client name, or keys)
+- invariants:
+  - I27 A dry run writes nothing and checks everything the write checks. A data route with a dry run
+    (`hasDryRun`: `PUT`/`DELETE /kv/<key>`, `POST /transactions/commit`, `PUT /ledger/accounts/<id>`,
+    `POST /ledger/transfers`, `POST /kv-undo`) calls, on a dry run, only the Shard's `dryRun*` RPCs, which
+    run the write's own code in a transaction they roll back (`rehearse`: no row, no change-log record,
+    no idempotency record, no hold or prepared part, no alarm armed, no waiter woken); it uploads no R2
+    object, calls no coordinator and invalidates no cache entry. The header picks the RPC; the RPC, not
+    the header, is what writes nothing, so a read-only client or read-only mode may dry-run (I25): those
+    are let through `refuseWritesWhenReadOnly` only for a route with a dry run. A dry-run header on any
+    other route, or a value other than `true`/`false`, is refused 400 for every token before routing, so
+    no route that does not know the header ever runs a rehearsal for real; an old shard without the RPCs
+    answers an infrastructure error, never a write (expand-then-contract). Auth, rate limit, scope and
+    validation run as for the write. A dry run is a check at one moment, not a reservation; one across
+    shards or slots checks each side without the two-phase commit, so it misses only a refusal the
+    coordinator alone would give (a transfer id reused for other accounts while its record lives).
+    Enforced: `src/worker/dry-run.ts` `dryRunOf`, `src/routes/data.ts` `refuseWritesWhenReadOnly`,
+    `src/shard/base.ts` `rehearse`; checked by semguard `dry-runs-write-nothing` (every `dryRun*` method of
+    the Shard rehearses, and neither it nor its closures call `write`, `transactionSync`, the alarm, the
+    waiters, the router, a coordinator or storage `put`/`delete`), `data-routes-call-allowed-rpcs` and
+    `idempotent-retries` (the `dryRun*` RPCs are listed), and by test/shard/dry-run.test.ts (every table and
+    the alarm unchanged) and test/routes/dry-run.test.ts (a dry run answers what the write then does, for a
+    table of writes).
+  - I28 Every change names the client that made it, from authentication alone: the client name
+    (`ctx.client`; `default` for `API_TOKEN`, `admin` for an operator's restore) is passed by the Worker
+    as an RPC argument, never read from a request's body or headers, and recorded in the same transaction
+    as the change: `written_by` on key-value versions, prepared parts, holds and ledger entries,
+    `created_by` on accounts (migration 30, nullable: rows from before it, and from old code during a
+    rollout, have none), carried by slot moves, the change log, backups, restores and the export stream.
+    It is shown in the change feed (`by`), ledger entries (`by`) and accounts (`createdBy`). The feed's
+    `?by=` filter is validated as a client name and only narrows a prefix the token may already read
+    (I5): a scoped client sees other clients' names only on changes under its own prefixes. Enforced:
+    `src/routes/kv.ts`, `src/routes/transactions.ts`, `src/routes/ledger.ts`, `src/coordinator/coordinator.ts`,
+    `src/shard/data-rpcs.ts`; checked by semguard `validated-query-params` (`by`) and by
+    test/routes/attribution.test.ts and test/slots/attribution.test.ts.
+  - I29 An undo never overwrites a later write and reaches only what the token may write. `POST /kv-undo`
+    checks the token's scope over its prefix or every key before any shard call (I5, I7), needs an
+    `Idempotency-Key` (stored per client, I6) and is refused for a read-only client or in read-only mode
+    unless it is a dry run (I25, I27). It plans each key's value at the feed cursor (the point) and its
+    version now, then applies the plan as ONE commit of the existing kind (single slot, or the
+    coordinator's two-phase commit, I8) whose reads are every planned key at the version planned: if any
+    changed meanwhile nothing is undone and the answer lists those keys. It is not a new protocol, so no
+    spock model of its own; `specs/` model the commit it reuses. It reaches back only as far as versions
+    are kept (five minutes; `cursor_expired` past that), at most 16 keys a request, never a ledger entry;
+    a large value comes back as a fresh copy of its R2 object (a reference belongs to one version), or the
+    key is refused when the object is gone. Enforced: `src/routes/undo.ts`; checked by semguard
+    `scoped-data-routes`, `data-routes-call-allowed-rpcs`, `idempotency-keys-client-scoped`, and by
+    test/routes/undo.test.ts.
+- sinks: shard SQL through the existing write paths; R2 (an undo's copies of large values).
+
+### S10 Leases and work queues
+
+- paths: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`,
+  `src/shard/coordination-rpcs.ts`, the fence check in `src/shard/data-rpcs.ts`
+- reached by: P2, P3 (agents coordinating through one deployment, possibly through `/mcp`)
+- input: a lease or queue name (a key), holder, time to live, fencing token, the fence header
+  (`X-Stratadb-Fence`) of a key-value write or commit; a queue item's value, delay, attempts, item id,
+  claim token, visibility timeout; idempotency key
+- invariants:
+  - I30 A fencing token is never issued twice for a slot, and a fenced write is applied only while its
+    token holds the lease, unexpired. A token is the slot's next commit sequence (the counter key versions
+    come from), which moves with the slot in a slot move, is restored exactly, and jumps past the source's
+    in a promotion (I20); a promotion also ends every lease of the slots it takes over, since the restored
+    rows name grants the source may have replaced. The fence is checked in the write's own synchronous
+    transaction (a dry run's rehearsal checks it the same way; a commit of one slot only; the lease must share the keys' slot, else
+    `keys_not_colocated`), so no write lands between the check and the commit; a stale token's renewal,
+    release or fenced write is refused with `lease_lost`; a write that replays an earlier, fenced one
+    answers as before. A lease name, including the one a fence names, is checked against the token's key
+    prefixes like a key (I5) before any shard call. Enforced: `src/kv/leases.ts` (`acquireLease`,
+    `requireFence`, `endLeases`), `src/kv/keyed.ts` `nextSeq`, `src/shard/data-rpcs.ts`,
+    `src/shard/promotion.ts` `adoptSlots`, `src/routes/leases.ts` `fenceOf`; modelled in
+    `specs/lease.spock` (a token per lease reset after a sweep, `token_reset_after_expiry`; a fence blind to
+    expiry, `unfenced_write_after_expiry`; a promotion without the jump or keeping the leases); checked by
+    semguard `scoped-data-routes` (the lease and queue routes check the scope first),
+    `data-routes-call-allowed-rpcs` and `idempotent-retries` (every lease and queue write is keyed, so the
+    router's retries replay), and `no-await-in-transactionSync`.
+  - I31 A queue item is acked at most once, and only by the claim that holds it now: each claim gets a new
+    claim token (the slot's sequence again), and an ack, release or extension with a claim that lapsed is
+    refused with `claim_lost`, even after the item was handed out again; an item is never lost: a lapsed
+    claim makes it visible again, and one claimed `maxAttempts` times without an ack is kept as dead until
+    an operator of the queue requeues or deletes it. Items are handed out in the order of their ids (the
+    sequence), never of a clock. A queue lives in one slot, so it moves, is backed up and restored with
+    it; a queue holds at most 10,000 items (`queue_full`). An enqueue under the client's idempotency key
+    happens at most once while its record lasts (24 hours). Enforced: `src/kv/queues.ts`
+    (`claimItems`, `ackItem`, `releaseItem`, `claimedWith`); modelled in `specs/queue.spock` (a late ack
+    accepted, `late_ack_accepted`; an ack that keeps the item; a lapsed item never claimed again).
+- sinks: shard SQL (`leases`, `queue_items`, `kv_commits`).
+
+### S11 Guard rails for agents: approvals, budgets, minted tokens
 
 - paths: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
   `decideApproval`, `listApprovals`, `transferStatus`), `src/routes/ledger.ts` (`postTransfer`,
@@ -533,7 +628,8 @@ and the docs site do not ship in the Worker.
     `src/worker/delegation.ts` (`narrowScope`, `scopeWithin`, `budgetWithin`, `clientOfChildToken`),
     `src/worker/auth.ts`; tested by test/worker/delegation.test.ts and test/routes/guard-rails.test.ts.
   - I34 A client's budget fails closed and is checked before its request is routed. Each write (every
-    request but a read, MCP tool calls included, since they reach `handleData`) and each transfer's amount
+    request but a read: leases, queues and `/kv-undo` included, and MCP tool calls, since they reach
+    `handleData`; a dry run writes nothing and is not counted) and each transfer's amount
     is reserved in the client's Budget object (and a minted token's own, when it has one) after the
     request is authenticated and before any shard, coordinator, cache or R2 call; over the limit, the
     request is refused (429 `budget_exceeded`, nothing done). If the Budget object cannot be reached, a

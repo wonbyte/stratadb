@@ -100,6 +100,13 @@ export interface KvCommit {
    * different commit is detected. Computed by the Worker.
    */
   readonly fingerprint: string;
+  /**
+   * The client that sent the commit, as it authenticated (attribution,
+   * THREAT-MODEL.md I28): recorded with every version it writes. Set by
+   * the Worker from authentication alone, never from the request body.
+   * Absent from older Workers, and for writes no client made: null.
+   */
+  readonly by?: string | null;
 }
 
 /** The result of a commit. */
@@ -929,13 +936,17 @@ export function validateReads(
   }
 }
 
-/** Replaces the current version of one key with a new one at `seq`. */
+/**
+ * Replaces the current version of one key with a new one at `seq`,
+ * recording `by`, the client that wrote it (null for none known).
+ */
 export function writeVersion(
   sql: SqlStorage,
   slot: number,
   write: KvWrite,
   seq: number,
   now: number,
+  by: string | null,
 ): void {
   const current = versionAt(sql, write.key, seq);
   if (write.value === null && !isLive(current, now)) {
@@ -952,8 +963,8 @@ export function writeVersion(
   );
   sql.exec(
     `INSERT INTO kv_versions
-       (key, seq, slot, value, written_at, expires_at, blob)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       (key, seq, slot, value, written_at, expires_at, blob, written_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     write.key,
     seq,
     slot,
@@ -967,6 +978,7 @@ export function writeVersion(
       ? null
       : Math.max(write.expiresAt, now),
     write.value === null ? null : (write.blob ?? null),
+    by,
   );
 }
 
@@ -1287,7 +1299,7 @@ export function commitKeys(
   const seq = meta.seq + 1;
   writeSlotMeta(sql, slot, { ...meta, seq });
   for (const write of commit.writes) {
-    writeVersion(sql, slot, write, seq, now);
+    writeVersion(sql, slot, write, seq, now, commit.by ?? null);
   }
   const retention = commit.idempotencyKey.startsWith(AUTO_KEY_PREFIX)
     ? AUTO_KEY_RETENTION_MS
@@ -1321,6 +1333,11 @@ export interface KvChange {
   readonly expiresAt?: number;
   /** A large value's reference in R2 (see large-values.ts). */
   readonly blob?: string;
+  /**
+   * The client that wrote it (attribution); null for a version written
+   * before it was recorded, or by no client.
+   */
+  readonly by: string | null;
 }
 
 /** One page of the change feed of a prefix. */
@@ -1383,6 +1400,12 @@ export function readChanges(
     readonly prefix: string;
     readonly from: number | null;
     readonly limit: number;
+    /**
+     * Only the changes this client wrote (attribution); absent or null
+     * for every change. Pages and cursors move as without it: past every
+     * commit looked at, whoever wrote it.
+     */
+    readonly by?: string | null;
   },
   maxRows: number = CHANGES_MAX_ROWS,
 ): KvChangePage {
@@ -1449,18 +1472,23 @@ export function readChanges(
       continue;
     }
     const version = sql
-      .exec<VersionRow>(
-        "SELECT seq, value, expires_at, blob FROM kv_versions WHERE key = ? AND seq = ?",
+      .exec<VersionRow & { written_by: string | null }>(
+        "SELECT seq, value, expires_at, blob, written_by FROM kv_versions WHERE key = ? AND seq = ?",
         row.key,
         row.seq,
       )
       .one();
+    const by = request.by ?? null;
+    if (by !== null && version.written_by !== by) {
+      continue;
+    }
     changes.push({
       key: row.key,
       version: row.seq,
       value: version.value,
       ...(version.expires_at === null ? {} : { expiresAt: version.expires_at }),
       ...(version.blob === null ? {} : { blob: version.blob }),
+      by: version.written_by,
     });
     bytes += row.key.length + (version.value?.length ?? 0);
   }

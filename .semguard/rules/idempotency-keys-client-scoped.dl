@@ -6,8 +6,8 @@
 % so that no other client can take a key it will use, answer it
 % `idempotency_conflict`, or learn that it used one (THREAT-MODEL.md, I6).
 % A route that handed the header's value to a shard as sent would undo
-% that for every key-scoped client. So in src/routes/kv.ts and
-% src/routes/transactions.ts a name bound to the `Idempotency-Key` header
+% that for every key-scoped client. So in src/routes/kv.ts,
+% src/routes/transactions.ts and src/routes/undo.ts a name bound to the `Idempotency-Key` header
 % (`IDEMPOTENCY_KEY_HEADER`, or "idempotency-key") goes to
 % `storedIdempotencyKey`, and otherwise only to a validator
 % (`validateClientIdempotencyKey`, `validateId`) or a comparison
@@ -23,6 +23,7 @@
 
 scoped_file("src/routes/kv.ts").
 scoped_file("src/routes/transactions.ts").
+scoped_file("src/routes/undo.ts").
 
 header_name(H) :- ts:expr(H, _, name, "IDEMPOTENCY_KEY_HEADER", _, _).
 header_name(H) :- ts:expr(H, _, string, N, _, _), matchesRegex(N, "(?i)^idempotency-key$").

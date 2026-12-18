@@ -71,6 +71,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "superseded_at",
       "expires_at",
       "blob",
+      "written_by",
     ],
     primaryKey: ["key", "seq"],
   },
@@ -94,7 +95,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
   },
   {
     name: "accounts",
-    columns: ["account_id", "slot", "kind", "balance", "version"],
+    columns: ["account_id", "slot", "kind", "balance", "version", "created_by"],
     primaryKey: ["account_id"],
   },
   {
@@ -107,6 +108,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "counterparty",
       "amount",
       "balance_after",
+      "written_by",
     ],
     primaryKey: ["account_id", "version"],
   },
@@ -121,6 +123,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "check_at",
       "attempt",
       "adopted_from",
+      "written_by",
     ],
     primaryKey: ["account_id", "transfer_id"],
   },
@@ -134,6 +137,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "check_at",
       "peers",
       "adopted_from",
+      "written_by",
     ],
     primaryKey: ["txn_id", "slot"],
   },
@@ -147,6 +151,27 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
     columns: ["account_id", "transfer_id", "slot", "attempt", "expires_at"],
     primaryKey: ["account_id", "transfer_id"],
   },
+  {
+    name: "leases",
+    columns: ["name", "slot", "holder", "token", "expires_at", "acquired_at"],
+    primaryKey: ["name"],
+  },
+  {
+    name: "queue_items",
+    columns: [
+      "queue",
+      "id",
+      "slot",
+      "value",
+      "attempts",
+      "max_attempts",
+      "visible_at",
+      "claim_token",
+      "dead",
+      "enqueued_at",
+    ],
+    primaryKey: ["queue", "id"],
+  },
 ];
 
 /** Logged tables created after shard migration 5, by later migrations. */
@@ -154,6 +179,8 @@ const TABLES_AFTER_MIGRATION_5: ReadonlySet<string> = new Set([
   "kv_parts",
   "kv_locks",
   "lost_legs",
+  "leases",
+  "queue_items",
 ]);
 
 /**
@@ -220,6 +247,60 @@ export const HOLDS_COLUMNS_AT_MIGRATION_6: readonly string[] = [
   ...HOLDS_COLUMNS_AT_MIGRATION_5,
   "attempt",
 ];
+
+/**
+ * The columns of the tables shard migration 30 gave the client that wrote
+ * a row (attribution, THREAT-MODEL.md I28), as that migration's triggers
+ * list them. Frozen, as every shipped migration's.
+ */
+export const ATTRIBUTED_COLUMNS_AT_MIGRATION_30: Readonly<
+  Record<string, readonly string[]>
+> = {
+  kv_versions: [
+    "key",
+    "seq",
+    "slot",
+    "value",
+    "written_at",
+    "superseded_seq",
+    "superseded_at",
+    "expires_at",
+    "blob",
+    "written_by",
+  ],
+  accounts: ["account_id", "slot", "kind", "balance", "version", "created_by"],
+  entries: [
+    "account_id",
+    "version",
+    "slot",
+    "transfer_id",
+    "counterparty",
+    "amount",
+    "balance_after",
+    "written_by",
+  ],
+  holds: [
+    "account_id",
+    "transfer_id",
+    "slot",
+    "counterparty",
+    "amount",
+    "check_at",
+    "attempt",
+    "adopted_from",
+    "written_by",
+  ],
+  kv_parts: [
+    "txn_id",
+    "slot",
+    "attempt",
+    "fingerprint",
+    "check_at",
+    "peers",
+    "adopted_from",
+    "written_by",
+  ],
+};
 
 /** LOGGED_TABLES exactly as shard migration 5 saw it. */
 const LOGGED_TABLES_AT_MIGRATION_5: readonly TableSpec[] = LOGGED_TABLES.filter(
