@@ -22,7 +22,10 @@ import {
 import { slotOf } from "../../src/slots/partition";
 import { purgeRange, purgeSlot, rangeOf } from "../../src/shard/slot-data";
 import { clearClientCache } from "../../src/worker/clients";
-import { clearSuspensionCache } from "../../src/worker/gate";
+import {
+  clearSuspensionCache,
+  rememberFreeForTests,
+} from "../../src/worker/gate";
 import { clearSchemaCache } from "../../src/worker/schemas";
 import { shardStub } from "../support/cluster";
 import {
@@ -705,10 +708,11 @@ describe("a branch being proposed", () => {
     const key = `${prefix}k`;
     const branch = await makeBranch(prefix);
     await branchPutOk(branch.id, key, "mine");
-    const refusing = workerAround(async (): Promise<Result<never>> => ({
-      ok: false,
-      error: { code: "unavailable", reason: "injected" },
-    }));
+    // The coordinator staged the change set, and its answer was lost.
+    const refusing = workerAround(async (propose): Promise<Result<never>> => {
+      await propose();
+      return { ok: false, error: { code: "unavailable", reason: "injected" } };
+    });
     // The coordinator was asked: whatever it answered, the branch stays
     // closed (it may have staged), and takes no writes...
     const refused = await proposeThrough(refusing, branch, "held-1");
@@ -723,12 +727,14 @@ describe("a branch being proposed", () => {
     expect(
       (await errorOf(await branchPut(branch.id, `${prefix}more`, "x"))).error,
     ).toBe("branch_closed");
-    // ...is not discarded meanwhile...
+    // ...is not discarded meanwhile, since a change set was staged...
     const discard = await call(
       `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
       { method: "DELETE" },
     );
-    expect((await errorOf(discard)).error).toBe("branch_closed");
+    const closed = await errorOf(discard);
+    expect(closed.error).toBe("branch_closed");
+    expect(closed.reason).toContain("staged a change set");
     // ...and outlives its expiry by the grace period only.
     const shard = shardStub(initialOwner(prefix));
     const kept = await runInDurableObject(shard, (_instance, state) => {
@@ -757,6 +763,42 @@ describe("a branch being proposed", () => {
       ),
     );
     expect(late).toBeGreaterThanOrEqual(1);
+  });
+
+  it("is discarded when its coordinator refused it and staged nothing", async () => {
+    const prefix = `{${unique("stuck")}}:`;
+    const key = `${prefix}k`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, key, "mine");
+    // A refusal that would repeat for as long as the key is sent again.
+    const conflicting = workerAround(async (): Promise<Result<never>> => ({
+      ok: false,
+      error: { code: "idempotency_conflict", reason: "injected" },
+    }));
+    const refused = await proposeThrough(conflicting, branch, "stuck-1");
+    expect((await errorOf(refused)).error).toBe("idempotency_conflict");
+    expect(
+      (await errorOf(await branchPut(branch.id, `${prefix}more`, "x"))).error,
+    ).toBe("branch_closed");
+    const discard = await call(
+      `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
+      { method: "DELETE" },
+    );
+    expect(discard.status, await discard.clone().text()).toBe(200);
+    expect(await discard.json()).toEqual({ id: branch.id, discarded: true });
+    const rows = await runInDurableObject(
+      shardStub(initialOwner(prefix)),
+      (_instance, state) =>
+        state.storage.sql
+          .exec("SELECT 1 FROM kv_branches WHERE id = ?", branch.id)
+          .toArray().length,
+    );
+    expect(rows).toBe(0);
+    // The proposal sent again finds no branch, and stages nothing.
+    const again = await propose(branch, "stuck-1");
+    expect(again.status).toBe(404);
+    await again.body?.cancel();
+    expect(await baseValue(key)).toBe(null);
   });
 
   it("writes the grace period into its SQL as the constant says", () => {
@@ -891,6 +933,58 @@ describe("who may use a branch", () => {
         )
       ).error,
     ).toBe("client_suspended");
+  });
+
+  it("is refused on the shard to a suspended client the gate still takes for free", async () => {
+    const tag = unique("susp");
+    const prefix = `{${tag}}:`;
+    const agent = await createClient({ keys: [prefix] });
+    const branch = await makeBranch(prefix, agent.token);
+    const first = await branchPut(branch.id, `${prefix}k`, "v", agent.token, {
+      "idempotency-key": "susp-1",
+    });
+    expect(first.status).toBe(201);
+    await first.body?.cancel();
+    const suspended = await callJson(
+      "POST",
+      `/admin/clients/${agent.name}/suspend`,
+      {},
+    );
+    expect(suspended.status, await suspended.clone().text()).toBe(200);
+    // An isolate that asked just before the suspension: free, it thinks.
+    clearSuspensionCache();
+    rememberFreeForTests(agent.name);
+    const write = await branchPut(branch.id, `${prefix}j`, "v", agent.token);
+    expect([write.status, (await errorOf(write)).error]).toEqual([
+      403,
+      "client_suspended",
+    ]);
+    rememberFreeForTests(agent.name);
+    const made = await as(agent.token, "POST", "/branches", { prefix });
+    expect((await errorOf(made)).error).toBe("client_suspended");
+    rememberFreeForTests(agent.name);
+    const proposal = await propose(branch, unique("p"), agent.token);
+    expect((await errorOf(proposal)).error).toBe("client_suspended");
+    // An earlier write sent again answers what it did.
+    rememberFreeForTests(agent.name);
+    const again = await branchPut(branch.id, `${prefix}k`, "v", agent.token, {
+      "idempotency-key": "susp-1",
+    });
+    expect(again.status, await again.clone().text()).toBe(200);
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    // Nothing of it: the branch still holds its one key, open.
+    const held = await runInDurableObject(
+      shardStub(initialOwner(prefix)),
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{ state: string; n: number }>(
+            "SELECT state, (SELECT COUNT(*) FROM kv_branch_keys WHERE branch = ?) AS n FROM kv_branches WHERE id = ?",
+            branch.id,
+            branch.id,
+          )
+          .one(),
+    );
+    expect(held).toEqual({ state: "open", n: 1 });
   });
 
   it("lets a client that must stage change sets write a branch and propose it", async () => {

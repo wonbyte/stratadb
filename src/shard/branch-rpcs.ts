@@ -13,6 +13,7 @@ import {
   branchContents,
   createBranch,
   discardBranch,
+  proposingKey,
   freezeBranch,
   markProposed,
   nextBranchExpiry,
@@ -39,8 +40,12 @@ const BRANCH_SWEEP_DELAY_MS = 5_000;
  */
 export abstract class ShardBranches extends ShardData {
   /**
-   * One synchronous transaction of the branch tables. Not `write`: they
-   * have no change log to ship and wake no reader waiting for a commit.
+   * One synchronous transaction of the branch tables, for the steps that
+   * are the proposal's bookkeeping or a discard. Not `write`: they have
+   * no change log to ship and wake no reader waiting for a commit. A
+   * client's own writes (making a branch, writing it, freezing it for a
+   * proposal) go through `writeAs` instead, which refuses a suspended
+   * client's (THREAT-MODEL.md I63).
    */
   private branchTxn<T>(apply: () => T): T {
     return this.ctx.storage.transactionSync(apply);
@@ -59,7 +64,11 @@ export abstract class ShardBranches extends ShardData {
     readonly ttlMs: number;
   }): Promise<Result<BranchView>> {
     const made = capture(() =>
-      this.branchTxn(() => createBranch(this.sql, branch, Date.now())),
+      // As the client's: refused here once its suspension reached the
+      // shard (THREAT-MODEL.md I63), whatever the Worker's gate said.
+      this.writeAs(branch.client, () =>
+        createBranch(this.sql, branch, Date.now()),
+      ),
     );
     if (made.ok) {
       await this.armBranchExpiry();
@@ -121,16 +130,20 @@ export abstract class ShardBranches extends ShardData {
       ]),
     );
     return capture(() =>
-      this.branchTxn(() =>
-        writeBranch(
-          this.sql,
-          id,
-          client,
-          write,
-          idempotencyKey,
-          fingerprint,
-          this.branchReading(),
-        ),
+      this.writeAs(
+        client,
+        () =>
+          writeBranch(
+            this.sql,
+            id,
+            client,
+            write,
+            idempotencyKey,
+            fingerprint,
+            this.branchReading(),
+          ),
+        // A suspended client may still learn what an earlier write did.
+        (outcome) => outcome.replayed,
       ),
     );
   }
@@ -154,7 +167,7 @@ export abstract class ShardBranches extends ShardData {
     proposalKey: string,
   ): Result<BranchContents> {
     return capture(() =>
-      this.branchTxn(() =>
+      this.writeAs(client, () =>
         freezeBranch(
           this.sql,
           id,
@@ -204,12 +217,32 @@ export abstract class ShardBranches extends ShardData {
     );
   }
 
-  /** Throws a branch away. */
-  discardBranch(id: string, client: string, prefix: string): Result<boolean> {
+  /**
+   * Throws a branch away. One being proposed goes only with `unstaged`,
+   * its proposal's key, which the Worker found nothing staged under (a
+   * shard from before it ignores the argument and refuses).
+   */
+  discardBranch(
+    id: string,
+    client: string,
+    prefix: string,
+    unstaged?: string,
+  ): Result<boolean> {
     return capture(() =>
       this.branchTxn(() =>
-        discardBranch(this.sql, id, client, prefix, Date.now()),
+        discardBranch(this.sql, id, client, prefix, Date.now(), unstaged),
       ),
+    );
+  }
+
+  /** The key a branch is being proposed under; null when it is not. */
+  branchProposalKey(
+    id: string,
+    client: string,
+    prefix: string,
+  ): Result<string | null> {
+    return capture(() =>
+      proposingKey(this.sql, id, client, prefix, Date.now()),
     );
   }
 

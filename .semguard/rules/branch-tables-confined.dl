@@ -3,7 +3,7 @@
 % A branch is an agent's copy-on-write overlay of a key prefix
 % (src/kv/branches.ts): what it writes must reach the base only as a
 % change set an operator approves, applied by the coordinator's commit
-% (THREAT-MODEL.md, I64). Two things keep that syntactic. SQL text that
+% (THREAT-MODEL.md, I66). Two things keep that syntactic. SQL text that
 % writes a branch table (`kv_branches`, `kv_branch_keys`: an INSERT INTO,
 % UPDATE or DELETE FROM naming one) is written only in src/kv/branches.ts;
 % so no other code (the key-value store, a slot copy, a restore) puts rows

@@ -23,7 +23,7 @@
  * called (THREAT-MODEL.md, I5, I7, I9); a key-value request on a branch
  * is checked and routed by its key, as on the base. The shard holding the
  * branch answers only its own client's (and that client's minted tokens',
- * each within its own scope; I63).
+ * each within its own scope; I65).
  *
  * Every request here but the reads is a write in routes/data.ts's sense:
  * it goes through the client's gate (suspension, the kill switch, write
@@ -31,7 +31,7 @@
  * has no dry run (a branch is a rehearsal already). A branch write is
  * checked against its key's schema as a PUT is; it is not refused by the
  * policy's `requireChangesets`, since what it writes reaches the base
- * only as a change set (I64).
+ * only as a change set (I66).
  *
  * Versions: a branch numbers its own writes, so its ETags read `"b<n>"`,
  * never `"<n>"`, the base's form, and a branch read is never cached.
@@ -272,10 +272,54 @@ async function deleteBranch(
 ): Promise<Response> {
   const prefix = prefixParam(ctx);
   requirePrefix(ctx, prefix);
-  const discarded = await callOwner(ctx.env, [prefix], (shard) =>
-    shard.discardBranch(id, ctx.client, prefix),
-  );
+  let discarded: boolean;
+  try {
+    discarded = await callOwner(ctx.env, [prefix], (shard) =>
+      shard.discardBranch(id, ctx.client, prefix),
+    );
+  } catch (error) {
+    if (!(error instanceof DomainError && error.code === "branch_closed")) {
+      throw error;
+    }
+    discarded = await discardUnstaged(ctx, id, prefix, error);
+  }
   return jsonResponse(200, { id, discarded });
+}
+
+/**
+ * A branch being proposed, which a proposal left stuck (its coordinator
+ * refused it, and will again): it may go only if nothing was ever staged
+ * under its proposal's key. The coordinator answers that; a proposal
+ * still under way that stages after the check finds the branch gone and
+ * answers its change set all the same (proposeBranch). Anything staged:
+ * refused, `closed`, as before.
+ */
+async function discardUnstaged(
+  ctx: RequestContext,
+  id: string,
+  prefix: string,
+  closed: DomainError,
+): Promise<boolean> {
+  const key = await callOwner(ctx.env, [prefix], (shard) =>
+    shard.branchProposalKey(id, ctx.client, prefix),
+  );
+  if (key === null) {
+    // Proposed (or no longer proposing): its refusal stands.
+    throw closed;
+  }
+  const staged = await withRetry(
+    async (): Promise<boolean> =>
+      await coordinatorFor(ctx.env, key).changesetStaged(key),
+  );
+  if (staged) {
+    throw new DomainError(
+      "branch_closed",
+      "the branch's proposal staged a change set: send the proposal again with its Idempotency-Key to follow it",
+    );
+  }
+  return callOwner(ctx.env, [prefix], (shard) =>
+    shard.discardBranch(id, ctx.client, prefix, key),
+  );
 }
 
 /**

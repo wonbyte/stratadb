@@ -150,7 +150,11 @@ async function postEnqueue(
     DEFAULT_MAX_ATTEMPTS,
   );
   const outcome = await callOwner(ctx.env, [queue], (shard) =>
-    shard.enqueueItem({ queue, value, delayMs, maxAttempts }, idempotencyKey),
+    shard.enqueueItem(
+      { queue, value, delayMs, maxAttempts },
+      idempotencyKey,
+      ctx.client,
+    ),
   );
   return jsonResponse(
     outcome.replayed ? 200 : 201,
@@ -172,7 +176,7 @@ async function postClaim(
     DEFAULT_VISIBILITY_MS,
   );
   const items = await callOwner(ctx.env, [queue], (shard) =>
-    shard.claimItems({ queue, visibilityMs, max }, idempotencyKey),
+    shard.claimItems({ queue, visibilityMs, max }, idempotencyKey, ctx.client),
   );
   return jsonResponse(200, { queue, items: items.map(claimedJson) });
 }
@@ -224,7 +228,11 @@ async function postExtend(
   const claimToken = requiredInteger(body, "claimToken");
   const visibilityMs = requiredInteger(body, "visibilityTimeoutMs");
   const outcome = await callOwner(ctx.env, [queue], (shard) =>
-    shard.extendClaim({ queue, id, claimToken, visibilityMs }, idempotencyKey),
+    shard.extendClaim(
+      { queue, id, claimToken, visibilityMs },
+      idempotencyKey,
+      ctx.client,
+    ),
   );
   return jsonResponse(
     200,
@@ -266,7 +274,7 @@ async function postRequeue(
   id: number,
 ): Promise<Response> {
   const outcome = await callOwner(ctx.env, [queue], (shard) =>
-    shard.requeueDead({ queue, id }),
+    shard.requeueDead({ queue, id }, ctx.client),
   );
   return jsonResponse(200, { queue, id, requeued: outcome.requeued });
 }
@@ -277,7 +285,7 @@ async function deleteDeadItem(
   id: number,
 ): Promise<Response> {
   const outcome = await callOwner(ctx.env, [queue], (shard) =>
-    shard.deleteDead({ queue, id }),
+    shard.deleteDead({ queue, id }, ctx.client),
   );
   return jsonResponse(200, { queue, id, deleted: outcome.deleted });
 }

@@ -1670,7 +1670,7 @@ const TOOLS: readonly Tool[] = [
     name: "branch_discard",
     title: "Throw a branch away",
     description:
-      "Deletes the branch and everything written on it; the live keys are untouched. `discarded: false` when it was already gone.",
+      "Deletes the branch and everything written on it; the live keys are untouched. `discarded: false` when it was already gone. A branch being proposed is refused (branch_closed) once its proposal staged a change set: send the proposal again instead.",
     inputSchema: object({ id: BRANCH_ID, prefix: BRANCH_PREFIX }, [
       "id",
       "prefix",

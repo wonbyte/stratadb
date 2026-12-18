@@ -67,6 +67,7 @@ import {
   SLOT_PREFIXES_MIGRATION_STATEMENTS,
   SLOTS_MIGRATION_STATEMENTS,
 } from "../slots/ownership";
+import { SHARD_SUSPENSIONS_MIGRATION_STATEMENTS } from "./suspensions";
 
 /**
  * The shard's schema history. Append only; never edit a shipped entry.
@@ -322,6 +323,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 34,
+    name: "client suspensions",
+    // Expand only: two new tables (suspensions.ts), the clients'
+    // suspensions and which of the Directory's rows this shard holds,
+    // empty until the Directory hands it a suspension; code from before
+    // them never reads them.
+    statements: SHARD_SUSPENSIONS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 35,
     name: "branches of key prefixes",
     // Expand only: two new tables, empty until a branch is made; code
     // from before it never reads them, and a rollback leaves them to the

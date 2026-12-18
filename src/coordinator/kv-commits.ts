@@ -73,7 +73,7 @@ export interface KvTxnOutcome {
   readonly replayed: boolean;
 }
 
-type KvTxnState =
+export type KvTxnState =
   "preparing" | "committing" | "committed" | "aborting" | "aborted";
 
 interface KvTxnRecord {
@@ -190,6 +190,9 @@ const NO_VOTE_CODES: ReadonlySet<string> = new Set([
   "payload_too_large",
   "idempotency_conflict",
   "transaction_conflict",
+  // The client the part is attributed to is suspended (src/shard/
+  // suspensions.ts): a definite no, so the transaction aborts (I63).
+  "client_suspended",
 ]);
 
 type Vote =
@@ -400,6 +403,33 @@ export class KvTxnEngine {
       return "commit";
     }
     return record === null ? "unknown" : "abort";
+  }
+
+  /**
+   * Ends a transaction without committing anything not decided already:
+   * one still preparing (no decision taken) is decided abort, by the same
+   * compare-and-set as a refusal, and its parts are told; one decided
+   * commit is driven to its end as decided, since a part may have
+   * committed and the others must follow (atomicity, I8). For a change set
+   * whose proposer was suspended (changesets.ts). Returns the final state,
+   * or null when there is no record.
+   * @throws when a shard cannot be reached: the outcome is then unknown,
+   *   and the call can be repeated.
+   */
+  async settleUndecided(
+    txnId: string,
+    failure: Failure,
+  ): Promise<KvTxnState | null> {
+    const record = this.read(txnId);
+    if (record === null) {
+      return null;
+    }
+    if (record.state === "preparing") {
+      this.storage.transactionSync(() =>
+        this.decide("aborting", failure, false, record),
+      );
+    }
+    return (await this.drive(txnId)).state;
   }
 
   /** The stored state of a transaction, or null. For operators and tests. */

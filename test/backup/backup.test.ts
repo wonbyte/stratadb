@@ -226,8 +226,13 @@ describe("change capture", () => {
           // The operator's feed settings, as the Directory handed them
           // (feeds.ts): the Directory keeps the authoritative copy.
           "feed_config",
+          // The kill switch's suspensions, as the Directory handed them
+          // (shard/suspensions.ts): the Budget objects keep the
+          // authoritative copy, and a restore leaves them in place.
+          "client_suspensions",
+          "suspension_held",
           // Agents' branches (branches.ts): scratch overlays, never
-          // backed up, dropped with their slot (THREAT-MODEL.md, I66).
+          // backed up, dropped with their slot (THREAT-MODEL.md, I68).
           "kv_branches",
           "kv_branch_keys",
           // The search index and its cursor (search-index.ts): derived

@@ -1,6 +1,6 @@
 /**
  * Branches: copy-on-write overlays of a key prefix, where an agent tries
- * changes out before a person decides on them (THREAT-MODEL.md, I63-I67).
+ * changes out before a person decides on them (THREAT-MODEL.md, I65-I69).
  *
  * A branch belongs to one client and covers one prefix with a whole
  * {hash tag}, so every key under it lives in one slot, and one part of
@@ -99,7 +99,7 @@ export const BRANCH_SWEEP_BATCH = 64;
 /** Where a branch stands. */
 export type BranchState = "open" | "proposing" | "proposed";
 
-/** Shard migration 34: the branch tables. */
+/** Shard migration 35: the branch tables. */
 export const BRANCHES_MIGRATION_STATEMENTS: Migration["statements"] = [
   // Not shard data: no change-log triggers, never backed up; moved with
   // a slot by its frozen pass (see the module comment).
@@ -821,6 +821,7 @@ export function discardBranch(
   client: string,
   prefix: string,
   now: number,
+  unstaged?: string,
 ): boolean {
   const row = rowOf(sql, id);
   if (
@@ -833,9 +834,14 @@ export function discardBranch(
     return false;
   }
   requireOwned(sql, row.slot, [row.prefix]);
-  if (row.state === "proposing") {
+  if (
+    row.state === "proposing" &&
+    (unstaged === undefined || unstaged !== row.proposal_key)
+  ) {
     // Its proposal may have staged a change set: the same request again
-    // finishes it (or opens the branch again), and only then can it go.
+    // finishes it (or opens the branch again), and only then can it go,
+    // unless the Worker found nothing staged under its proposal's key
+    // (`unstaged`, routes/branches.ts deleteBranch).
     throw new DomainError(
       "branch_closed",
       "the branch is being proposed: send the proposal again with its Idempotency-Key to finish it, then discard the branch",
@@ -848,6 +854,33 @@ export function discardBranch(
 function deleteBranch(sql: SqlStorage, id: string): void {
   sql.exec("DELETE FROM kv_branch_keys WHERE branch = ?", id);
   sql.exec("DELETE FROM kv_branches WHERE id = ?", id);
+}
+
+/**
+ * The stored idempotency key of a branch's proposal while it is being
+ * proposed; null otherwise (or for no such branch of `client`'s). For the
+ * Worker's check that nothing was staged under it; never answered to a
+ * client.
+ */
+export function proposingKey(
+  sql: SqlStorage,
+  id: string,
+  client: string,
+  prefix: string,
+  now: number,
+): string | null {
+  const row = rowOf(sql, id);
+  if (
+    row === null ||
+    row.client !== client ||
+    row.prefix !== prefix ||
+    row.state !== "proposing" ||
+    expiresAt(row) <= now
+  ) {
+    return null;
+  }
+  requireOwned(sql, row.slot, [row.prefix]);
+  return row.proposal_key;
 }
 
 /**

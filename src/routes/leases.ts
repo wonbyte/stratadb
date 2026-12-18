@@ -122,7 +122,7 @@ async function postAcquire(
   validateId(holder, "holder");
   const ttlMs = integerField(body, "ttlMs");
   const grant = await callOwner(ctx.env, [name], (shard) =>
-    shard.acquireLease({ name, holder, ttlMs }, idempotencyKey),
+    shard.acquireLease({ name, holder, ttlMs }, idempotencyKey, ctx.client),
   );
   return jsonResponse(
     200,
@@ -137,7 +137,11 @@ async function postRenew(ctx: RequestContext, name: string): Promise<Response> {
   const token = integerField(body, "token");
   const ttlMs = integerField(body, "ttlMs");
   const grant = await callOwner(ctx.env, [name], (shard) =>
-    shard.renewLease({ name, fencingToken: token, ttlMs }, idempotencyKey),
+    shard.renewLease(
+      { name, fencingToken: token, ttlMs },
+      idempotencyKey,
+      ctx.client,
+    ),
   );
   return jsonResponse(
     200,

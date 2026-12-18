@@ -65,7 +65,10 @@ export interface SuspensionModel {
   readonly answeredAt: number;
   /** For a cached client: the time by which it surely holds. */
   readonly effectiveBy: number | null;
-  /** True for an exact client that answered `drained: true`. */
+  /**
+   * The answer's `drained: true`: no write of the client lands after it,
+   * on either path, for the shards refuse them (THREAT-MODEL.md I63).
+   */
   readonly drained: boolean;
   readonly scope: "all" | "writes";
   /** Tick at which a resume was sent, or null. */
@@ -562,6 +565,32 @@ export class Model {
       } else if (
         suspension.effectiveBy !== null &&
         sentAt > suspension.effectiveBy
+      ) {
+        return suspension;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The drained suspension a write that lands on a shard, of `client`,
+   * whose first attempt was sent at `firstAt` (tick) and answered at
+   * `returnedAt` (tick), must have been refused by, or null. Whatever the
+   * Worker's gate did (failing open included): the shards hold every
+   * suspension that answered `drained: true` (I63). From the first
+   * attempt: a retry of a write that landed before is answered as a
+   * replay.
+   */
+  mustRefuseOnShard(
+    client: string,
+    firstAt: number,
+    returnedAt: number,
+  ): SuspensionModel | null {
+    for (const suspension of this.suspensions.get(client) ?? []) {
+      if (
+        suspension.drained &&
+        suspension.answeredAt < firstAt &&
+        (suspension.resumedAt === null || suspension.resumedAt > returnedAt)
       ) {
         return suspension;
       }

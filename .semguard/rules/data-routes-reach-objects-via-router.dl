@@ -17,7 +17,8 @@
 % or local name. Every stub comes from src/cluster/residency.ts (`shardStub`,
 % `directoryStub`, `coordinatorStub`; objects-in-jurisdiction), and those
 % are called only in the modules that own the objects or run operator
-% flows: router, coordinator, directory, shard, the scheduled sweep in
+% flows: router, coordinator (and the change sets, which take the
+% proposer's gate ticket), directory, shard, the scheduled sweep in
 % index, and the /admin modules (routes/admin, routes/backup, audit,
 % cluster-restore, restore-keys); a new one is added here, where a
 % reviewer sees it. A data route destructures nothing out
@@ -43,7 +44,7 @@ found(File, Line, N) :-
 
 stub_maker(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/(budget/budget|cluster/router|coordinator/coordinator|directory/store|shard/(shard|data-rpcs|backup-rpcs|promotion-rpcs)|index|routes/admin|routes/backup|operator/audit|operator/cluster-restore|operator/restore-keys|cluster/residency)\.ts$").
+  matchesRegex(File, "^src/(budget/budget|cluster/router|coordinator/coordinator|coordinator/changesets|directory/store|shard/(shard|data-rpcs|backup-rpcs|promotion-rpcs)|index|routes/admin|routes/backup|operator/audit|operator/cluster-restore|operator/restore-keys|cluster/residency)\.ts$").
 found(File, Line, Helper) :-
   ts:expr(_, _, call, Helper, File, Line),
   startsWith(File, "src/"),

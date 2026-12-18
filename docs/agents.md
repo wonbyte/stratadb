@@ -516,9 +516,11 @@ curl -s "$URL/changesets/cs_7_..." -H "authorization: Bearer $TOKEN"
   branch takes writes again after a proposal refused this way.
 - Once proposed, the branch takes no writes (409 `branch_closed`) and
   holds only the change set's id. While a proposal is being made, and
-  after one the coordinator refused, the branch takes no writes and no
-  discard (409 `branch_closed`): send the same proposal again (its
-  `Idempotency-Key`). `DELETE /branches/<id>?prefix=...` (MCP
+  after one the coordinator refused, the branch takes no writes: send
+  the same proposal again (its `Idempotency-Key`). A discard of it is
+  refused (409 `branch_closed`) only if the proposal staged a change
+  set; one the coordinator refused for good, staging nothing, can be
+  discarded. `DELETE /branches/<id>?prefix=...` (MCP
   `branch_discard`) throws an open or proposed branch away; an
   unproposed one also expires (a day by default).
 - A branch covers key-value reads and writes only: no transactions,
@@ -618,9 +620,9 @@ transfer back ([Undo](api.md#key-value)).
 ## 11. When an operator steps in
 
 An operator can stop a client without deleting it (the kill switch;
-[Suspending a client](api.md#suspending-a-client)): instantly for a
-client with a write budget or `exactSuspension`, within about 10
-seconds otherwise. Its requests then answer 403 `client_suspended`
+[Suspending a client](api.md#suspending-a-client)): its writes stop at
+once (each shard refuses them itself), its reads within about 10
+seconds. Its requests then answer 403 `client_suspended`
 (not retryable), from every credential of the client: its token, the
 tokens it minted, its OAuth connectors, its MCP tool calls.
 
@@ -634,6 +636,9 @@ tokens it minted, its OAuth connectors, its MCP tool calls.
   still work, so you can report what you did; with an `until`, it lifts
   by itself then.
 - A change set you proposed cannot be approved while you are suspended.
+  One approved just before, whose commit was not decided yet, ends
+  `conflicted` with `failure: "client_suspended"`, nothing written:
+  propose it again once you are resumed, if it is still wanted.
 
 ## What the operator sees
 
@@ -641,12 +646,13 @@ Everything below takes the admin token, which no agent holds; the
 [runbook](runbook.md#an-agent-misbehaves) walks through an incident.
 
 - **Stop an agent** with `POST /admin/clients/<name>/suspend`
-  (optionally `{ "reason", "scope": "writes", "forSeconds" }`). For a
-  client with `writesPerHour` or `exactSuspension: true` in its policy it
-  is instant, and the call waits for its writes in flight (`drained`);
-  for any other it takes hold within about 10 seconds, and `effectiveBy`
-  says when the last write let through has surely ended. Give an agent
-  that must stop at once `exactSuspension: true` when you create it. A
+  (optionally `{ "reason", "scope": "writes", "forSeconds" }`). It is
+  handed to every shard before it answers, and its writes stop there at
+  once; `drained: true` says none lands after the answer. Short of that
+  (a shard not reached, `shards.pending`), a client with `writesPerHour`
+  or `exactSuspension: true` in its policy is still stopped at its gate
+  at once, any other within about 10 seconds (`effectiveBy`); send the
+  call again. A
   suspension is per client: it pauses every sub-agent of the client too
   (revoke one minted token to cut off just that sub-agent). Lift it with
   `POST /admin/clients/<name>/resume`.

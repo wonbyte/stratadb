@@ -94,6 +94,26 @@ beforeEach(async () => {
 });
 
 describe("promoting a restored copy", () => {
+  it("answers how many live branches the source's purge dropped", async () => {
+    const prefixes = Array.from({ length: 200 }, (_, n) => `{promo-br${n}}:`)
+      .filter((prefix) => initialOwner(prefix) === SOURCE)
+      .slice(0, 2);
+    await restoreBeforeSecondRound();
+    // Made after the restore point: the copy never had them.
+    for (const prefix of prefixes) {
+      const made = await call("/branches", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prefix }),
+      });
+      expect(made.status, await made.clone().text()).toBe(201);
+      await made.body?.cancel();
+    }
+    const response = await promote(COPY);
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toMatchObject({ branchesDropped: 2 });
+  });
+
   it("serves the restored data in place of the source", async () => {
     const before = await status();
     const sourceSlots = before.map.slots.filter((s) => s === SOURCE).length;
@@ -106,6 +126,7 @@ describe("promoting a restored copy", () => {
       source: SOURCE,
       slots: sourceSlots,
       mapVersion: before.map.version + 1,
+      branchesDropped: 0,
     });
 
     const after = await status();

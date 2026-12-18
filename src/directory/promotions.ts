@@ -48,6 +48,13 @@ export interface PromotionReport {
   readonly slots: number;
   /** The map version that handed them over. */
   readonly mapVersion: number;
+  /**
+   * Live branches (kv/branches.ts) the sources' purges dropped: a copy
+   * restored from R2 has none. Counted by this Directory instance; one
+   * reset during the purge counts only the slots it purged after (each
+   * purge also logs its count, "live branches dropped by a promotion").
+   */
+  readonly branchesDropped: number;
 }
 
 /** Maximum concurrent purgeAfterPromotion calls during a promotion's purging stage. */
@@ -104,7 +111,41 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
    * Hands the feed settings to `shards` that lack them (feeds.ts).
    * @throws when one cannot be reached.
    */
-  protected abstract requireFeedsAt(shards: readonly string[]): Promise<void>;
+  protected abstract requireFeedsAt(
+    shards: readonly string[],
+    ask?: boolean,
+  ): Promise<void>;
+
+  /**
+   * Hands the clients' suspensions to `shards` that lack them
+   * (suspensions.ts). @throws when one cannot be reached.
+   */
+  protected abstract requireSuspensionsAt(
+    shards: readonly string[],
+    ask?: boolean,
+  ): Promise<void>;
+
+  /** Promotions whose copies this instance asked what they hold. */
+  private readonly copiesAsked = new Set<string>();
+
+  /**
+   * Hands a promotion's copies the feed settings and the clients'
+   * suspensions before its step. The first time in this instance, each
+   * copy is asked what it holds rather than trusted from what was noted:
+   * a copy discarded and restored again since starts with nothing, and a
+   * copy cannot be discarded while its promotion runs, so once is enough.
+   * @throws when a copy cannot be reached, as the step itself would.
+   */
+  protected async prepareCopies(promotion: {
+    readonly id: string;
+    readonly copies: readonly { readonly shard: string }[];
+  }): Promise<void> {
+    const ask = !this.copiesAsked.has(promotion.id);
+    const copies = promotion.copies.map((part) => part.shard);
+    await this.requireFeedsAt(copies, ask);
+    await this.requireSuspensionsAt(copies, ask);
+    this.copiesAsked.add(promotion.id);
+  }
 
   /**
    * The tail of the promotion steps under way: every step of a promotion
@@ -128,6 +169,12 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
    * promotion id, so a mid-way failure does not re-purge them from scratch.
    */
   private readonly purgedPromotionSlots = new Map<string, Set<string>>();
+
+  /**
+   * Live branches the purges of a promotion dropped, keyed by promotion
+   * id: counted while it purges, answered with its report.
+   */
+  private readonly promotionBranchesDropped = new Map<string, number>();
 
   /**
    * The id of the promotion in progress if it names `shard` as a copy, or
@@ -298,8 +345,9 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
             // the alarm's steps (directory.ts stepMoves, feeds.ts); no
             // call until a feed is set. A copy that cannot be reached
             // fails the step: the alarm carries on.
+            // And the clients' suspensions (suspensions.ts), as the alarm.
             // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
-            await this.requireFeedsAt(step.copies.map((part) => part.shard));
+            await this.prepareCopies(step);
             // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
             terminal = await this.advancePromotion(step);
           }
@@ -363,6 +411,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
         source: promotion.source,
         slots: promotion.slots.length,
         mapVersion: promotion.version,
+        branchesDropped: this.promotionBranchesDropped.get(promotion.id) ?? 0,
       },
     };
   }
@@ -602,6 +651,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       const oldest = this.promotionOutcomes.keys().next().value;
       if (oldest !== undefined) {
         this.promotionOutcomes.delete(oldest);
+        this.promotionBranchesDropped.delete(oldest);
       }
     }
   }
@@ -667,6 +717,13 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
           return await this.abandonPromotion(promotion);
         }
         for (const copy of promotion.copies) {
+          // Asked again what it holds, just before it serves: a copy
+          // discarded and restored as planned while the promotion ran
+          // starts with no feed settings and no suspensions.
+          // semguard: -typescript/no-await-in-loop -- promotion activation: copies take over one at a time, checking the row is still current after each
+          await this.requireFeedsAt([copy.shard], true);
+          // semguard: -typescript/no-await-in-loop -- promotion activation: copies take over one at a time, checking the row is still current after each
+          await this.requireSuspensionsAt([copy.shard], true);
           // semguard: -typescript/no-await-in-loop -- promotion activation: copies take over one at a time, checking the row is still current after each
           const promoted = await withRetry(
             async (): Promise<Result<void>> =>
@@ -780,6 +837,18 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
             const item = batch[index];
             if (result?.status === "fulfilled" && item !== undefined) {
               completed.add(item.key);
+              // A shard from before branches answers nothing.
+              const dropped = (
+                result.value as
+                  { readonly branchesDropped?: number } | undefined
+              )?.branchesDropped;
+              if (typeof dropped === "number" && dropped > 0) {
+                this.promotionBranchesDropped.set(
+                  promotion.id,
+                  (this.promotionBranchesDropped.get(promotion.id) ?? 0) +
+                    dropped,
+                );
+              }
             } else if (result?.status === "rejected" && !failed) {
               firstError = result.reason;
               failed = true;

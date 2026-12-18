@@ -38,6 +38,7 @@ import {
   callAnonymous,
   callJson,
   seededRandom,
+  unique,
   type ErrorBody,
 } from "../support/helpers";
 import {
@@ -46,6 +47,11 @@ import {
   type Operation,
 } from "../support/linearizability";
 import { runtimeNow } from "../support/clock";
+import {
+  clearSuspensionCache,
+  rememberFreeForTests,
+} from "../../src/worker/gate";
+import { clearClientCache } from "../../src/worker/clients";
 
 beforeEach(resetCluster);
 
@@ -607,6 +613,70 @@ describe("a placed prefix", () => {
       ).toBe("applied");
       expect(await read(`${prefix}k`)).toBe(`branched ${prefix}`);
     }
+  }, 240_000);
+
+  it("keeps a suspended client's carried branches closed on the shards they move to", async () => {
+    const name = unique("brs").toLowerCase();
+    const made = await callJson("POST", "/admin/clients", { name });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const { token } = await made.json<{ token: string }>();
+    const asAgent = (path: string, init: RequestInit = {}) =>
+      callAnonymous(path, {
+        ...init,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...(init.headers as Record<string, string> | undefined),
+        },
+      });
+    const branches: { id: string; prefix: string }[] = [];
+    for (let n = 0; n < 6; n++) {
+      const prefix = `{brs${n}}:`;
+      const branch = await asAgent("/branches", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ prefix }),
+      });
+      expect(branch.status, await branch.clone().text()).toBe(201);
+      branches.push({ id: (await branch.json<{ id: string }>()).id, prefix });
+    }
+    const suspended = await callJson(
+      "POST",
+      `/admin/clients/${name}/suspend`,
+      {},
+    );
+    expect(suspended.status, await suspended.clone().text()).toBe(200);
+    const before = await authoritativeMap();
+    expect((await planRebalance(6)).ok).toBe(true);
+    await finishRebalance();
+    const after = await authoritativeMap();
+    let moved = 0;
+    for (const { id, prefix } of branches) {
+      const owner = ownerOfSlot(after, slotOf(prefix));
+      if (owner !== ownerOfSlot(before, slotOf(prefix))) {
+        moved += 1;
+      }
+      // Carried to its new owner...
+      const rows = await runInDurableObject(
+        shardStub(owner),
+        (_instance: Shard, state) =>
+          state.storage.sql
+            .exec("SELECT 1 FROM kv_branches WHERE id = ?", id)
+            .toArray().length,
+      );
+      expect(rows, prefix).toBe(1);
+      // ...which refuses the suspended client's write on it, though the
+      // isolate's gate takes the client for free.
+      clearSuspensionCache();
+      clearClientCache();
+      rememberFreeForTests(name);
+      const write = await asAgent(
+        `/branches/${id}/kv/${encodeURIComponent(`${prefix}k`)}`,
+        { method: "PUT", body: "v" },
+      );
+      expect(write.status, prefix).toBe(403);
+      expect((await write.json<ErrorBody>()).error).toBe("client_suspended");
+    }
+    expect(moved).toBeGreaterThan(0);
   }, 240_000);
 
   it("refuses a cluster restore and a promotion while it holds keys", async () => {

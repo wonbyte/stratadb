@@ -146,12 +146,20 @@ and the docs site do not ship in the Worker.
   Reason: the form is not tied to a client until the token is typed, and the legacy records expire or
   move by themselves; exact single use, and revocation within 10 seconds, hold for everything issued
   since (I47, I48). Source: `src/worker/oauth.ts` header, docs/api.md "OAuth for MCP".
-- N13 What a suspension does not stop at once. A suspended client's reads, and every request of a client
-  on the cached path (no write budget and no `exactSuspension`), are answered for up to 10 seconds after
-  the suspension in an isolate that checked the client shortly before (each isolate keeps a client's
-  answer that long), and a write let through just before may run for its own time limit (about 30
-  seconds; `suspend` answers `effectiveBy`, the time by which both have passed). After a resume, an
-  isolate that kept the suspended answer goes on refusing for up to 10 seconds. On the cached path,
+- N13 What a suspension does not stop at once. A suspended client's reads are answered for up to 10
+  seconds after the suspension in an isolate that checked the client shortly before (each isolate keeps
+  a client's answer that long; the shards check writes only, I63). A write of a client on the cached
+  path (no write budget and no `exactSuspension`) is stopped by its shard once the suspension reached
+  it; on a shard it has not reached yet (unreachable, until the alarm's next hand-over), such a write is
+  let through for up to those 10 seconds, and one let through just before may run for its own time limit
+  (about 30 seconds; `suspend` answers `drained: false` and `effectiveBy`, the time by which both have
+  passed). The commit of a two-phase write prepared before the suspension, whose coordinator decided
+  it, still lands (`shards.inDoubt`, I63). After a resume, an isolate that kept the suspended answer goes
+  on refusing for up to 10 seconds, and a shard the lifting has not reached refuses writes until it
+  does. A suspension set before the shards' check was deployed reaches the shards only once a request of
+  the client names it to its object (or the operator suspends it again). While that deploy rolls out, a
+  write sent by a Worker of the release before carries no client (`by`), so no shard refuses it: only the
+  gate does, as before, and `drained: true` holds for this release's Workers' writes. On the cached path,
   when the client's object cannot be reached and the isolate holds no answer, the request goes through
   (fail open, logged `client gate unavailable`) and its activity entry is dropped (counted, logged
   `activity entry not recorded`), so the log can miss a write. `API_TOKEN` cannot be suspended (rotate
@@ -159,7 +167,8 @@ and the docs site do not ship in the Worker.
   client created again under the name reads the earlier one's entries (route names, statuses and ids
   only, I46), though not its suspension, which deleting the client ends. Repeated requests without an
   `Idempotency-Key` fold into one entry with a count, keeping the first one's request ids. Reason: an
-  exact check on every request would put a Durable Object call before every write of every client, and
+  exact check on every request would put a Durable Object call before every write of every client (the
+  shards' check costs none, but sees only writes, and only once handed the suspension), and
   make that object a single point that refuses the client's writes when it is unreachable; a client
   that needs an instant, fail-closed stop opts in with `exactSuspension` (or has it with a write
   budget, which pays that call already). The shared token is the operator's own, and its writes are
@@ -856,8 +865,11 @@ and the docs site do not ship in the Worker.
 ### S13 Kill switch and activity log
 
 - paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`gateAdmit`, `gateFinish`,
-  `gateRecord`, `gateSuspend`, `gateResume`, `gateSuspension`, `gateActivity`), `src/routes/data.ts`
+  `gateRecord`, `gateSuspend`, `gateLift`, `gateSuspension`, `gateActivity`, the hand-over's alarm),
+  `src/directory/suspensions.ts` (`setClientSuspension`, `syncSuspensions`), `src/shard/suspensions.ts`
+  and `src/shard/base.ts` `writeAs` (the shard's check), `src/routes/data.ts`
   (`handleData`, `gatedWrite`), `src/routes/admin.ts` (change-set approval of a suspended proposer),
+  `src/coordinator/changesets.ts` (the apply's ticket, the recovery alarm),
   `src/routes/activity.ts`, `src/routes/whoami.ts`, `src/routes/admin.ts`
   (`/admin/clients/<name>/suspend|resume|activity`), `src/routes/mcp.ts` (`my_activity`)
 - reached by: P5 (suspend, resume, read any client's log); P2, P3 and the tokens acting for them (minted
@@ -866,15 +878,21 @@ and the docs site do not ship in the Worker.
   named client; `cursor`, `limit` (and, for operators, `token`, `grant`, `route`, `outcome`, `since`) of a
   log page
 - threats considered:
-  - A runaway or compromised agent: suspension refuses its requests, whatever credential of its client it
-    holds, at once for the writes of an exact client and within about 10 seconds otherwise (I45, N13),
-    without deleting it (its approvals, log and grants stay for the investigation). It may still let go
-    of what it holds (release a lease, ack or release a claimed queue item, revoke a token it minted),
-    nothing new; a change set it proposed is refused approval while it is suspended, but one approved
-    before, whose commit the coordinator's alarm repeats, is still applied (a known gap, I45).
-  - A write racing the suspension: on the exact path it is admitted before (it holds a ticket, and
-    `suspend` waits for it) or refused; never admitted after (I45). On the cached path, `effectiveBy`
-    bounds it (N13).
+  - A runaway or compromised agent: suspension refuses its writes, whatever credential of its client it
+    holds, at once on every shard the suspension reached (I63) and at the gate of an exact client, and
+    its reads within about 10 seconds (I45, N13), without deleting it (its approvals, log and grants stay
+    for the investigation). It may still let go of what it holds (release a lease, ack or release a
+    claimed queue item, revoke a token it minted), nothing new; a change set it proposed is not applied
+    while it is suspended, by the operator's approval or by the coordinator's alarm (I64).
+  - A write racing the suspension: it passes its shard's check before the suspension reached the shard,
+    and is applied then, or is refused; never applied after, but for the commit of a part prepared
+    before, which `suspend` counts (`shards.inDoubt`, I63). On the exact path it is also admitted before
+    (it holds a ticket, and `suspend` waits for it) or refused (I45). On a shard the hand-over has not
+    reached, the cached path's `effectiveBy` bounds it (N13).
+  - A shard that missed the suspension or its lifting: the client's Budget object and the Directory keep
+    each change, in order, and their alarms hand it over again until every shard holds it; until then the
+    gate stops what it stopped before, and a shard that missed a lifting refuses the client's writes for
+    that long (I63).
   - The log as a leak: it holds no key, path, value or account id (I46), and a caller reads only its own
     client's entries, a minted token only its own, an OAuth caller only its grant's (I49).
   - Fabricated or lost history: entries are made only from admitted tickets, by the object; a ticket whose
@@ -890,18 +908,13 @@ and the docs site do not ship in the Worker.
     object first (`admitWrite`, one synchronous step that checks the suspension, counts the write budget
     and takes a ticket), and an object that cannot be reached refuses the write (503). For every other
     named client, each write and read is refused while suspended by an answer at most 10 seconds old in
-    its isolate (N13), and `suspend` answers `effectiveBy`, `drained: false`. Both through `handleData`
+    its isolate (N13), and, on every shard the suspension reached, each write at once (I63); `suspend`
+    answers `drained: true` once every shard holds it, else `effectiveBy`. Both through `handleData`
     (`gatedWrite`), so MCP tool calls, minted tokens, OIDC and OAuth callers are covered; reads take the
     cached answer on both paths, and only while the client is suspended from everything (`scope:
 "all"`). The one exception is letting go: releasing a lease, acking or releasing a claimed queue item,
     revoking a minted token (`isCleanup`). A change set its client proposed is refused approval while it
-    is suspended, as the approval's check finds it. Two known gaps, left to a later change that fixes
-    both: the check takes no ticket, so a suspension that lands between it and the commit answers
-    `drained: true` and the change set's writes land after (two operators acting on one agent at once);
-    and the coordinator's alarm (`ChangesetEngine.recover`) repeats the commit of a change set approved
-    before the suspension, whose route's commit failed, with no look at the suspension, so it is applied
-    while its proposer is suspended. Both are modelled in `specs/changeset-approval.spock`
-    (`approval_races_drain`, `known_gap_recovery`, expected to fail; `ticketed` the fix). A suspension with an end (`until`) stops nothing once it has passed, in the object and
+    is suspended, and is not applied while it is (I64). A suspension with an end (`until`) stops nothing once it has passed, in the object and
     in the isolate alike (the clock decides only whether it stands); deleting the client ends it; only an
     existing client can be suspended; `GET /whoami` stays open and shows `suspended`, never the reason.
     Only the admin token suspends or resumes (I2). Enforced: `src/worker/gate.ts`, `src/routes/data.ts`
@@ -909,10 +922,59 @@ and the docs site do not ship in the Worker.
     (the check and the ticket in two steps, no ticket, the ticket given back before the answer, the drain
     counting before the flag and a lease shorter than a write as bugs); checked by semguard
     `admin-token-routes` (no data route reaches `suspendClient`, `resumeClient`, `clientActivity`,
-    `gateSuspend` or `gateResume`) and
+    `gateSuspend` or `gateLift`) and
     `gated-data-routes` (`handleData` routes nothing before its gate), and by test/budget/gate.test.ts and
     test/routes/kill-switch.test.ts (a racing write is before the suspension and recorded, or refused;
     none lands after).
+  - I63 A suspension is handed to every shard before `suspend` answers, and each shard refuses the
+    suspended client's writes itself, in the same synchronous transaction as the write (`writeAs`), by
+    the client the Worker attributed the request to (`ctx.client`, never a value of the request), from
+    an in-memory copy of its table, so a write pays no statement and no call for it. So once the hand-over
+    reaches a shard, no write of the client is applied there, on either path, whatever isolate or
+    credential sent it: key-value writes and commits, accounts and transfers, the prepare of a
+    transfer's leg or of a multi-slot commit's part (refused there as a definite no, so the coordinator
+    aborts), leases and queues but for letting go. The one kind that still lands is the commit of a part
+    prepared before, whose coordinator decided it: a decided two-phase commit is never undone, so
+    `suspend` counts those parts (`shards.inDoubt`) and answers `drained: true` only when every shard was
+    reached, none held one, and no ticket is held (on the exact path, the tickets alone decide, as I45).
+    A replay of a write applied before is answered (it changes nothing); a dry run is never refused by
+    the shard (it writes nothing). The shards target the map's every shard, placement shards included,
+    the targets of a slot move or carve under way and a promotion's copies; a move, carve or promotion
+    step waits until its targets hold every suspension, so the record survives them, and a restore
+    leaves the table in place. A shard the hand-over missed (unreachable, or new) keeps the gate's
+    protection, never less: the Budget object retries its hand-over to the Directory from its alarm,
+    and the Directory its hand-over to the shards from its alarm, every 10 seconds, until each holds the
+    newest version (each change carries a version per client, and a shard keeps only a newer one, so
+    a late or repeated hand-over changes nothing). Resuming is handed over the same way, so a shard
+    that missed it refuses the client's writes until the alarm reaches it. A change made by code that
+    hands nothing over (a release before this one, after a rollback, or a suspension that stood before
+    this one) is found by the object's first call after the deploy that names the client (a request of
+    the client's, the operator's look at it), which compares the suspension with the one last handed
+    over, and handed over from its alarm. A shard tells the Directory which of its rows it holds, so a
+    shard whose storage was wiped (a restored copy discarded and restored again) is handed them all
+    again: by the operator's next suspend or resume, which asks every shard, and by a promotion, which asks each copy just before it takes over (a copy can be discarded and restored as planned while its promotion runs). A write without a client (from a Worker of the release
+    before, during a deploy) is not refused by the shards. Enforced:
+    `src/shard/base.ts` `writeAs`, `src/shard/suspensions.ts`, `src/directory/suspensions.ts`,
+    `src/budget/budget.ts` `gateSuspend`, `gateLift`, `alarm`; modelled in `specs/kill-switch.spock`
+    (`fixed`, `cached`; the check outside the write's transaction, the answer ignoring parts in doubt
+    and a drain with no shard as bugs); tested by test/routes/kill-switch-shards.test.ts,
+    test/shard/suspensions.test.ts and test/directory/suspensions.test.ts.
+  - I64 A change set is applied only while its proposer is not suspended: the operator's approval and
+    the coordinator's recovery alarm each take a ticket at the proposer's gate before the commit and
+    give it back after (so `suspend` waits for an apply under way, and the entry lands in the proposer's
+    log), and the shards refuse its writes once the suspension reached them (I63). An apply refused
+    because the proposer is suspended aborts and releases the change set (`conflicted`, failure
+    `client_suspended`), unless its commit was already decided, which is finished: a decided two-phase
+    commit applies all its writes or none (I8), and undoing it would break that. A gate that cannot be
+    reached refuses the apply (it is retried, fail closed). One window remains: whether a one-slot
+    commit is in is told by a dry run of it on its shard (a replay, or not), not by a durable record,
+    so a commit the route sent before its coordinator was reset, still on its way to a shard the
+    suspension has not reached, can land after the alarm released the change set as `conflicted`;
+    once the shard holds the suspension, that commit is refused there too (I63). Enforced: `src/coordinator/changesets.ts`
+    (`admit`, `settleSuspended`), `src/coordinator/kv-commits.ts` `settleUndecided`; modelled in
+    `specs/changeset-approval.spock` (`fixed`; `approval_races_drain`, `recovery_ignores_suspension`,
+    `ticket_only` and `shard_check_only` as bugs); tested by test/routes/changesets.test.ts ("a proposer
+    suspended after the operator's check").
   - I46 An activity entry holds only `ActivityFacts` and its outcome: a fixed route name (`routeNameOf`),
     method, status, error code, the request id, the caller's well-formed `x-request-id`, a `logRef` of a
     valid `Idempotency-Key`, the credential kind, a minted token's or grant's id and a key count; the
@@ -1180,25 +1242,25 @@ and the docs site do not ship in the Worker.
 - threats considered:
   - A branch write reaching the base without review: through the key-value store, a slot copy, a restore,
     the change log, the read cache, or a proposal that overwrites a base write made after the branch first
-    wrote the key, or one the agent never saw (I64).
+    wrote the key, or one the agent never saw (I66).
   - Reading or changing another client's branch by guessing or learning its id, or a token reaching a key
-    of a branch outside its own scope (I63).
+    of a branch outside its own scope (I65).
   - A proposal staging something other than what the branch held when it was proposed: a write racing the
     proposal; a change set staged and then lost track of (a discard, an expiry or a drop while it was
-    being made) (I65).
+    being made) (I67).
   - Branches as a way around the guard rails: a read-only, suspended or over-budget client writing one, a
-    write in maintenance, a dry run on one (I66).
+    write in maintenance, a dry run on one (I68).
   - Storage growth and orphans: branches never proposed or discarded, left on a shard that gave the slot
-    up, or one client filling a shard for the others (I66).
+    up, or one client filling a shard for the others (I68).
   - A rollback to a release from before branches, or a client still sending the header of an earlier
     design: a request on a branch must never be served as one on the base. A branch is read and written
     only under `/branches/<id>/`, which no such release serves (it answers 404, and the client library
     throws that as an error, never an absent key), and the header `X-Stratadb-Branch` is refused (400) on
-    every route (I67; docs/runbook.md, "Rolling back past branches").
+    every route (I69; docs/runbook.md, "Rolling back past branches").
   - Keys and values in logs (G1): log lines name a branch by nothing but its count in a sweep or a
     promotion's purge.
 - invariants:
-  - I63 A branch is its client's. The prefix of a new branch, and of every request on one (`?prefix=`), is
+  - I65 A branch is its client's. The prefix of a new branch, and of every request on one (`?prefix=`), is
     validated and checked against the token's scope, and a key-value request on one checks its keys, before
     any shard is called (I5, I7); the shard holding it answers only the client that made it (and that
     client's minted tokens and OAuth grants, which act as the client, each still within its own scope); for
@@ -1207,7 +1269,7 @@ and the docs site do not ship in the Worker.
     the proposing token's scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
     `requireBranch`; checked by semguard `scoped-data-routes` and `data-routes-call-allowed-rpcs`; tested by
     test/routes/branches.test.ts ("stays in the token's scope and with its client").
-  - I64 What a branch writes reaches the base only through a change set an operator approves (I50, I51). A
+  - I66 What a branch writes reaches the base only through a change set an operator approves (I50, I51). A
     branch write changes only `kv_branches` and `kv_branch_keys` rows, which only `src/kv/branches.ts` writes,
     and which writes no other table (checked by semguard `branch-tables-confined`, which also sees quoted and
     `main.`-qualified names; a table name built at run time or behind a comment is beyond it, noted in the
@@ -1225,30 +1287,39 @@ and the docs site do not ship in the Worker.
     the approval; ETags; the linearizability checker over base and branch writes racing) and by the
     simulation (test/sim/run.ts `branchFlow`: no read of the base returns a branch's value before its change
     set is approved).
-  - I65 A proposal stages exactly what the branch held, and its change set is never lost track of: the
+  - I67 A proposal stages exactly what the branch held, and its change set is never lost track of: the
     branch is closed to writes (`proposing`, under the proposal's idempotency key) in the same synchronous
     step of the shard that reads its keys, before anything is staged; a write meanwhile is refused with
     `branch_closed`. A refusal before the coordinator is called opens it again; once the coordinator was
-    called, it stays `proposing` whatever the answer, takes no discard (`branch_closed`), and outlives its
-    expiry by an hour, and the same key again finishes the proposal or replays the change set. A branch
-    dropped meanwhile (a promotion, a restore) does not lose the staged change set: the proposal answers it.
+    called, it stays `proposing` whatever the answer and outlives its expiry by an hour, and the same key
+    again finishes the proposal or replays the change set. It takes a discard only once the key's
+    coordinator answers (`changesetStaged`) that nothing at all is staged under that key, so a proposal the
+    coordinator refused for good is not stuck; anything staged, or no answer, and the discard is refused
+    (`branch_closed`; an older shard or coordinator refuses too). A branch dropped meanwhile (a discard
+    after that check, a promotion, a restore) does not lose the staged change set: the proposal answers it.
     Enforced: `src/kv/branches.ts` `freezeBranch`, `discardBranch`, `sweepBranches`,
-    `src/routes/branches.ts` `proposeBranch`, `src/shard/branch-rpcs.ts`; modelled in `specs/branches.spock`
-    (`unfrozen`, `orphan`); tested by test/routes/branches.test.ts ("closes a branch to writes while it is
-    proposed", "a branch being proposed").
-  - I66 Branches stay inside the guard rails and their bounds. Every request on a branch but its reads is a
+    `src/routes/branches.ts` `proposeBranch`, `discardUnstaged`, `src/shard/branch-rpcs.ts`,
+    `src/coordinator/changesets.ts` `stagedUnder`; modelled in `specs/branches.spock` (`unfrozen`, `orphan`);
+    tested by test/routes/branches.test.ts ("closes a branch to writes while it is proposed", "a branch
+    being proposed", among them "is discarded when its coordinator refused it and staged nothing").
+  - I68 Branches stay inside the guard rails and their bounds. Every request on a branch but its reads is a
     write: it passes the client's gate (suspension, the kill switch, budgets), is refused for a read-only
-    client and in maintenance, and has no dry run. A branch holds at most 16 keys of text up to 64 KiB, a
+    client and in maintenance, and has no dry run; making, writing and proposing one goes through the
+    shard's `writeAs`, so a suspension is enforced on the shard (I63) even while a Worker's gate cache
+    still says free, and on the target of a slot move, which the suspensions reach before the branches
+    do. A branch holds at most 16 keys of text up to 64 KiB, a
     client 8 branches open or being proposed per shard and 64 with proposed ones, which hold no values
     (`branch_full`), for 60 seconds to 7 days; there is no shared limit per shard that one client could fill
     for the others: the clients an operator creates bound the total. The shard's alarm deletes expired
     ones. A slot move or a placement's carve carries a slot's branches to the target in its frozen pass
     (whole, while the freeze refuses requests on them) and the source's purge deletes them; a promotion's
-    purge drops them (answering and logging how many live ones), and a restore starts without any.
+    purge drops them (counting the live ones in the promotion's answer, `branchesDropped`, and logging them), and a restore starts without any.
     Enforced: `src/kv/branches.ts`, `src/shard/slot-data.ts`, `src/shard/promotion-rpcs.ts`,
     `src/shard/shard.ts`; tested by test/routes/branches.test.ts (caps, expiry, a slot move, a carve, a
-    purge's count, a shard rebuilt from R2) and test/directory/placements.test.ts (a carve and a rebalance).
-  - I67 Off by default, free when off, and closed to releases without it: a request off a branch runs as
+    purge's count, a shard rebuilt from R2, a suspended client refused on the shard),
+    test/shard/promotion.test.ts ("answers how many live branches the source's purge dropped") and
+    test/directory/placements.test.ts (a carve, a rebalance, a suspended client's carried branches).
+  - I69 Off by default, free when off, and closed to releases without it: a request off a branch runs as
     before, with no statement or call more (the shard's alarm spends one index step on branches, and is
     armed for them only once one exists); checked by test/routes/cost-budgets.test.ts and
     test/routes/branches.test.ts ("costs a shard without a branch due one statement of its alarm"). A

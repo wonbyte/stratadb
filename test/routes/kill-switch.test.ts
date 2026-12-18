@@ -82,6 +82,12 @@ async function suspend(
   inFlight: number;
   exact: boolean;
   effectiveBy: number | null;
+  shards: {
+    shards: number;
+    reached: number;
+    pending: number;
+    inDoubt: number;
+  } | null;
 }> {
   const response = await callJson(
     "POST",
@@ -142,11 +148,17 @@ describe("suspending a client", () => {
       agent.name,
       "loops on refunds; token may be leaked",
     );
-    // A client without a budget is on the cached path: every isolate
-    // stops it within the cache time, and its writes in flight end by
-    // `effectiveBy`; `drained` is only ever true on the exact path.
-    expect(suspended).toMatchObject({ exact: false, drained: false });
-    expect(suspended.effectiveBy).toBeGreaterThanOrEqual(
+    // A client without a budget is on the cached path, but the
+    // suspension reached every shard before the answer (I63): no write of
+    // it lands from now on, so it is drained, effective now.
+    expect(suspended).toMatchObject({
+      exact: false,
+      drained: true,
+      shards: { pending: 0, inDoubt: 0 },
+    });
+    expect(suspended.shards?.reached).toBe(suspended.shards?.shards);
+    expect(suspended.effectiveBy).toBeGreaterThanOrEqual(askedAt);
+    expect(suspended.effectiveBy).toBeLessThan(
       askedAt + SUSPENSION_CACHE_MS + LONGEST_WRITE_MS,
     );
 
@@ -242,7 +254,8 @@ describe("suspending a client", () => {
       scope: "writes",
       until,
       exact: false,
-      drained: false,
+      // Every shard was reached (I63).
+      drained: true,
     });
     const write = await as(agent.token, "PUT", `/kv/${key}`, "v2");
     expect(write.status).toBe(403);
