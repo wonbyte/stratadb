@@ -1470,8 +1470,9 @@ and apply the write only while the lease is held, now, with exactly that
 token, checked atomically with the write (409 `lease_lost` and nothing
 written otherwise). The lease must live in the written keys' slot, so
 give it their hash tag: a lease `{job:42}` fences `{job:42}:state` and
-`{job:42}:output` (422 `keys_not_colocated` otherwise, and for a commit
-whose keys span slots). A [dry run](#dry-runs) of a fenced write checks
+`{job:42}:output` (422 `keys_not_colocated` otherwise, for a commit
+whose keys span slots, and for keys of one slot on both sides of a
+[tenant placement](#tenant-placement)'s prefix). A [dry run](#dry-runs) of a fenced write checks
 the fence the same way. The lease name is checked against the token's
 key prefixes. A retry of a fenced write that was applied, under its
 `Idempotency-Key`, replays its answer even after the lease ended.
@@ -1865,6 +1866,43 @@ which is where an MCP client starts.
 | `DELETE /admin/push/<prefix>`             | 200     | stop pushing it                                                                               |
 | `DELETE /admin/oauth/grants/<client>`     | 200     | `{ "revoked" }`: revoke every OAuth grant of a client                                         |
 | `DELETE /admin/oauth/grants/<c>/<id>`     | 200     | revoke one OAuth grant                                                                        |
+| `GET /admin/placements`                   | 200     | `{ "placements" }`: [tenant placements](#tenant-placement) and where each stands              |
+| `POST /admin/placements`                  | 201     | `{ "prefix", "shards"? }`: place a prefix on shards of its own (1 to 16; nothing moves yet)   |
+| `GET /admin/placements/<id>`              | 200     | one placement: its shards, slots placed, moves by state, `state`                              |
+| `DELETE /admin/placements/<id>`           | 200     | forget a placement none of whose keys have moved                                              |
+| `POST /admin/placements/<id>/migrate`     | 202     | move its keys to its shards, slot by slot, online                                             |
+| `DELETE /admin/placements/<id>/migrate`   | 202     | abort that migration: moves that have not committed are undone                                |
+
+#### Tenant placement
+
+A placement keeps the keys under one prefix (a tenant's) on shards of
+their own, `placement-<id>-shard-<n>`, which hold no other key: no other
+tenant's reads, writes or searches share a Durable Object with them. Keys
+still hash to the same slots; in each slot, the placement's keys are
+served by the placement's shard for that slot (`slot % shards`), the
+rest of the slot by its owner as before. The prefix is not empty, holds
+no `{` or `}` (a hash tag is wholly in or out of a placement), and
+neither starts nor is started by another placement's prefix.
+
+`POST /admin/placements` answers the placement (`state: "created"`), and
+the same prefix and count again answer it again. `POST
+/admin/placements/<id>/migrate` moves its keys online, one slot at a
+time, with the fenced steps of a slot move (`state: "migrating"`, then
+`"placed"`; `"aborting"` and `"partial"` after an abort). While a slot's
+keys move, requests for them may answer 503 `slot_migrating`, as in a
+rebalance. A migration is refused (409 `rebalance_in_progress`) while a
+rebalance, a promotion or another migration runs, and a rebalance while a
+migration runs; a promotion and a cluster restore are refused (409
+`promotion_refused`) once any placement holds keys. Removing a placement
+whose keys have moved is not supported yet.
+
+What clients see: nothing, but for one case: a transaction or a fenced
+write whose keys share a hash tag but are on both sides of a placement's
+prefix (`{t}:a` and `tenant/{t}:a`) is refused with 422
+`keys_not_colocated`, as one whose keys span slots. A search whose prefix
+is under a placement asks only that placement's shards. The data routes
+never reach a placement's settings or its migration. Operators:
+docs/runbook.md, "Tenant placement".
 
 `POST /admin/clients` takes `{ "name", "scope"?, "policy"? }` (a name of
 1 to 32 lowercase letters, digits and `-`, not `default` or `admin`,

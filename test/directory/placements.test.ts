@@ -1,0 +1,544 @@
+/**
+ * Tenant placement (src/directory/placements.ts, src/shard/placement-carve.ts):
+ * the operator routes, the migration of a prefix's keys onto shards of
+ * their own under concurrent writes, its abort, routing with a stale map,
+ * the guards that keep a placed key on one shard, and a rebalance that
+ * carries a slot's carves along.
+ */
+import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { Directory } from "../../src/directory/directory";
+import type {
+  PlacementMigration,
+  PlacementStatus,
+} from "../../src/directory/placements";
+import type { Result } from "../../src/core/errors";
+import { clearMapCache } from "../../src/cluster/router";
+import {
+  ownerOfKey,
+  ownerOfSlot,
+  parseShardMap,
+  placementShardName,
+  SHARD_MAP_KV_KEY,
+  type ShardMap,
+} from "../../src/cluster/shard-map";
+import { SLOT_COUNT, slotOf } from "../../src/slots/partition";
+import type { Shard } from "../../src/shard/shard";
+import {
+  directory,
+  finishRebalance,
+  planRebalance,
+  resetCluster,
+  shardStub,
+} from "../support/cluster";
+import {
+  call,
+  callAnonymous,
+  callJson,
+  seededRandom,
+  type ErrorBody,
+} from "../support/helpers";
+import {
+  HistoryRecorder,
+  isLinearizable,
+  type Operation,
+} from "../support/linearizability";
+import { runtimeNow } from "../support/clock";
+
+beforeEach(resetCluster);
+
+const PREFIX = "acme/";
+
+/** Makes a placement through the operator route. */
+async function createPlacement(
+  prefix = PREFIX,
+  shards = 2,
+): Promise<PlacementStatus> {
+  const response = await callJson("POST", "/admin/placements", {
+    prefix,
+    shards,
+  });
+  expect(response.status, await response.clone().text()).toBe(201);
+  return response.json<PlacementStatus>();
+}
+
+/** Plans a migration and removes the alarm, so the test steps it. */
+function planMigration(id: number): Promise<Result<PlacementMigration>> {
+  return runInDurableObject(directory(), async (instance: Directory, state) => {
+    const plan = await instance.migratePlacement(id);
+    await state.storage.deleteAlarm();
+    return plan;
+  });
+}
+
+async function placementStatus(id: number): Promise<PlacementStatus> {
+  const response = await call(`/admin/placements/${id}`);
+  expect(response.status).toBe(200);
+  return response.json<PlacementStatus>();
+}
+
+async function put(key: string, value: string): Promise<number> {
+  const response = await call(`/kv/${encodeURIComponent(key)}`, {
+    method: "PUT",
+    body: value,
+  });
+  expect(response.status, await response.clone().text()).toBeLessThan(300);
+  await response.body?.cancel();
+  return response.status;
+}
+
+async function read(key: string): Promise<string | null> {
+  const response = await call(`/kv/${encodeURIComponent(key)}`);
+  if (response.status === 404) {
+    await response.body?.cancel();
+    return null;
+  }
+  expect(response.status, key).toBe(200);
+  return response.text();
+}
+
+/** Keys under the placement and outside it, written through the Worker. */
+async function writeTenants(count: number): Promise<Map<string, string>> {
+  const written = new Map<string, string>();
+  for (let index = 0; index < count; index++) {
+    for (const key of [`${PREFIX}k${index}`, `other/k${index}`]) {
+      await put(key, `v-${key}`);
+      written.set(key, `v-${key}`);
+    }
+  }
+  return written;
+}
+
+/** Every version row of `key` a shard holds. */
+function rowsOf(shard: string, key: string): Promise<number> {
+  return runInDurableObject(
+    shardStub(shard),
+    (_instance: Shard, state) =>
+      state.storage.sql
+        .exec<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM kv_versions WHERE key = ?",
+          key,
+        )
+        .one().n,
+  );
+}
+
+async function authoritativeMap(): Promise<ShardMap> {
+  return directory().getMap();
+}
+
+describe("with no placement", () => {
+  it("routes every key by its slot alone, and the map has no placements", async () => {
+    const map = await authoritativeMap();
+    expect(map.placements).toBeUndefined();
+    const random = seededRandom(7);
+    for (let index = 0; index < 500; index++) {
+      const key = `k${Math.floor(random() * 1e9)}`;
+      expect(ownerOfKey(map, key)).toBe(ownerOfSlot(map, slotOf(key)));
+    }
+    const published = parseShardMap(
+      await env.SHARD_MAP.get(SHARD_MAP_KV_KEY, "json"),
+    );
+    expect(published).not.toBeNull();
+    expect(published?.placements).toBeUndefined();
+  });
+});
+
+describe("the operator routes", () => {
+  it("are refused to a data token, and to no token", async () => {
+    for (const [method, path] of [
+      ["GET", "/admin/placements"],
+      ["POST", "/admin/placements"],
+      ["GET", "/admin/placements/1"],
+      ["DELETE", "/admin/placements/1"],
+      ["POST", "/admin/placements/1/migrate"],
+      ["DELETE", "/admin/placements/1/migrate"],
+    ] as const) {
+      const asData = await callAnonymous(path, {
+        method,
+        headers: { authorization: `Bearer ${env.API_TOKEN}` },
+      });
+      // The admin token only: a data token is not one (I2, I11).
+      expect(asData.status, `${method} ${path}`).toBe(401);
+      await asData.body?.cancel();
+      const anonymous = await callAnonymous(path, { method });
+      expect(anonymous.status, `${method} ${path}`).toBe(401);
+      await anonymous.body?.cancel();
+    }
+    expect((await authoritativeMap()).placements).toBeUndefined();
+  });
+
+  it("make, list and remove a placement; nothing moves until asked", async () => {
+    const made = await createPlacement(PREFIX, 3);
+    expect(made).toMatchObject({
+      prefix: PREFIX,
+      shardCount: 3,
+      slotsPlaced: 0,
+      state: "created",
+      shards: [0, 1, 2].map((n) => placementShardName(made.id, 3, n)),
+    });
+    // A retried request answers the same placement.
+    expect((await createPlacement(PREFIX, 3)).id).toBe(made.id);
+    const list = await call("/admin/placements");
+    expect(
+      (await list.json<{ placements: PlacementStatus[] }>()).placements,
+    ).toHaveLength(1);
+    const map = await authoritativeMap();
+    expect(map.placements).toEqual([
+      {
+        id: made.id,
+        prefix: PREFIX,
+        slots: new Array(SLOT_COUNT).fill(null),
+      },
+    ]);
+    // Routing is unchanged until keys move.
+    expect(ownerOfKey(map, `${PREFIX}x`)).toBe(
+      ownerOfSlot(map, slotOf(`${PREFIX}x`)),
+    );
+    const removed = await call(`/admin/placements/${made.id}`, {
+      method: "DELETE",
+    });
+    expect(removed.status).toBe(200);
+    await removed.body?.cancel();
+    expect((await authoritativeMap()).placements).toBeUndefined();
+    const gone = await call(`/admin/placements/${made.id}`);
+    expect(gone.status).toBe(404);
+    await gone.body?.cancel();
+  });
+
+  it("refuse a prefix that nests with another, or names a hash tag", async () => {
+    await createPlacement("acme/", 1);
+    for (const prefix of ["acme/eu/", "acm", "{acme}/", ""]) {
+      const response = await callJson("POST", "/admin/placements", {
+        prefix,
+        shards: 1,
+      });
+      expect(response.status, prefix).toBe(400);
+      await response.body?.cancel();
+    }
+    const bad = await call("/admin/placements/x1");
+    expect(bad.status).toBe(400);
+    await bad.body?.cancel();
+  });
+});
+
+describe("migrating a placement", () => {
+  it("moves the prefix's keys, and only them, to the placement's shards", async () => {
+    const written = await writeTenants(12);
+    const made = await createPlacement(PREFIX, 2);
+    const plan = await planMigration(made.id);
+    expect(plan.ok && plan.value.moves).toBe(SLOT_COUNT);
+    expect((await placementStatus(made.id)).state).toBe("migrating");
+    await finishRebalance();
+
+    const status = await placementStatus(made.id);
+    expect(status).toMatchObject({ slotsPlaced: SLOT_COUNT, state: "placed" });
+    const map = await authoritativeMap();
+    for (const [key, value] of written) {
+      expect(await read(key), key).toBe(value);
+      const slot = slotOf(key);
+      if (key.startsWith(PREFIX)) {
+        const placed = placementShardName(made.id, 2, slot);
+        expect(ownerOfKey(map, key)).toBe(placed);
+        expect(await rowsOf(placed, key), key).toBeGreaterThan(0);
+        // Gone from the slot's owner.
+        expect(await rowsOf(ownerOfSlot(map, slot), key), key).toBe(0);
+      } else {
+        expect(ownerOfKey(map, key)).toBe(ownerOfSlot(map, slot));
+      }
+    }
+    // Keys written after the move go to the placement's shards.
+    await put(`${PREFIX}new`, "fresh");
+    expect(await read(`${PREFIX}new`)).toBe("fresh");
+    expect(
+      await rowsOf(
+        placementShardName(made.id, 2, slotOf(`${PREFIX}new`)),
+        `${PREFIX}new`,
+      ),
+    ).toBe(1);
+    // The audit sees one owner per slot and per placement.
+    const audit = await call("/admin/audit");
+    const report = await audit.json<{
+      consistent: boolean;
+      doublyOwnedSlots: number[];
+      misplacedSlots: number[];
+    }>();
+    expect(report.doublyOwnedSlots).toEqual([]);
+    expect(report.misplacedSlots).toEqual([]);
+    expect(report.consistent).toBe(true);
+  }, 120_000);
+
+  it("refuses a rebalance while it runs, and a second migration of another placement", async () => {
+    const first = await createPlacement("acme/", 1);
+    const second = await createPlacement("beta/", 1);
+    await planMigration(first.id);
+    const rebalance = await callJson("POST", "/admin/rebalance", {
+      shardCount: 5,
+    });
+    expect(rebalance.status).toBe(409);
+    await rebalance.body?.cancel();
+    const other = await call(`/admin/placements/${second.id}/migrate`, {
+      method: "POST",
+    });
+    expect(other.status).toBe(409);
+    await other.body?.cancel();
+    // A placement with moves under way cannot be removed.
+    const removal = await call(`/admin/placements/${first.id}`, {
+      method: "DELETE",
+    });
+    expect(removal.status).toBe(409);
+    await removal.body?.cancel();
+  });
+
+  it("stays linearizable for a placed key written and read throughout its move", async () => {
+    // A key in a low slot: its move is among the first.
+    let key = "";
+    for (let index = 0; key === ""; index++) {
+      const candidate = `${PREFIX}register-${index}`;
+      if (slotOf(candidate) < 3) {
+        key = candidate;
+      }
+    }
+    const made = await createPlacement(PREFIX, 1);
+    await planMigration(made.id);
+    const recorder = new HistoryRecorder();
+    const random = seededRandom(11);
+    let counter = 0;
+    let moving = true;
+    const path = `/kv/${encodeURIComponent(key)}`;
+    async function client(): Promise<void> {
+      while (moving) {
+        const invokedAt = recorder.tick();
+        if (random() < 0.5) {
+          counter += 1;
+          const value = `v${counter}`;
+          const response = await call(path, { method: "PUT", body: value });
+          await response.body?.cancel();
+          recorder.record({
+            kind: "write",
+            value,
+            invokedAt,
+            returnedAt: response.status < 500 ? recorder.tick() : null,
+          });
+        } else {
+          const response = await call(path);
+          const body = await response.text();
+          if (response.status < 500) {
+            recorder.record({
+              kind: "read",
+              value: response.status === 404 ? null : body,
+              invokedAt,
+              returnedAt: recorder.tick(),
+            });
+          }
+        }
+      }
+    }
+    async function stepThroughTheKeysSlot(): Promise<void> {
+      const slot = slotOf(key);
+      for (;;) {
+        const moves = (await directory().status()).moves;
+        if (!moves.some((move) => move.slot === slot)) {
+          break;
+        }
+        await directory().stepMoves();
+      }
+      moving = false;
+    }
+    await Promise.all([client(), client(), client(), stepThroughTheKeysSlot()]);
+    const history: Operation[] = recorder.operations;
+    expect(history.filter((op) => op.kind === "write").length).toBeGreaterThan(
+      3,
+    );
+    expect(isLinearizable(history)).toBe(true);
+    // The last acknowledged state reads back from the placement's shard.
+    const map = await authoritativeMap();
+    expect(ownerOfKey(map, key)).toBe(placementShardName(made.id, 1, 0));
+    const final = await read(key);
+    const lastWrite = history
+      .filter((op) => op.kind === "write")
+      .at(-1) as Operation;
+    expect(final).toBe(lastWrite.value);
+  }, 120_000);
+
+  it("aborts: the keys are served where they were, and the placement can go", async () => {
+    const written = await writeTenants(6);
+    const made = await createPlacement(PREFIX, 1);
+    await planMigration(made.id);
+    // Some moves commit, some are frozen or copying when the abort comes.
+    for (let step = 0; step < 40; step++) {
+      await directory().stepMoves();
+    }
+    const abort = await call(`/admin/placements/${made.id}/migrate`, {
+      method: "DELETE",
+    });
+    expect(abort.status).toBe(202);
+    await abort.body?.cancel();
+    expect((await placementStatus(made.id)).state).toMatch(
+      /aborting|migrating/,
+    );
+    await finishRebalance();
+    const status = await placementStatus(made.id);
+    expect(status.slotsPlaced).toBeLessThan(SLOT_COUNT);
+    expect(status.state).toMatch(/partial|created/);
+    expect(status.moves).toEqual({});
+    // Every key reads back, placed or not, and takes writes.
+    for (const [key, value] of written) {
+      expect(await read(key), key).toBe(value);
+      await put(key, `${value}+`);
+      expect(await read(key), key).toBe(`${value}+`);
+    }
+    // No slot is held by two shards for the prefix.
+    const map = await authoritativeMap();
+    for (const key of written.keys()) {
+      if (!key.startsWith(PREFIX)) {
+        continue;
+      }
+      const holders = [
+        ownerOfSlot(map, slotOf(key)),
+        placementShardName(made.id, 1, 0),
+      ];
+      let rows = 0;
+      for (const holder of holders) {
+        rows += (await rowsOf(holder, key)) > 0 ? 1 : 0;
+      }
+      expect(rows, key).toBe(1);
+    }
+    // Migrating again finishes the rest.
+    await planMigration(made.id);
+    await finishRebalance();
+    expect((await placementStatus(made.id)).state).toBe("placed");
+    for (const [key, value] of written) {
+      expect(await read(key), key).toBe(`${value}+`);
+    }
+  }, 180_000);
+});
+
+describe("a placed prefix", () => {
+  async function placeAll(shards = 1): Promise<PlacementStatus> {
+    const made = await createPlacement(PREFIX, shards);
+    await planMigration(made.id);
+    await finishRebalance();
+    return placementStatus(made.id);
+  }
+
+  it("routes a write sent with a stale map to its placement's shard", async () => {
+    await put(`${PREFIX}stale`, "before");
+    const before = await authoritativeMap();
+    const placed = await placeAll();
+    // The Worker forgets what it learned and finds the old map in KV.
+    clearMapCache();
+    await env.SHARD_MAP.put(SHARD_MAP_KV_KEY, JSON.stringify(before));
+    await put(`${PREFIX}stale`, "after");
+    expect(await read(`${PREFIX}stale`)).toBe("after");
+    const shard = placementShardName(placed.id, 1, 0);
+    expect(await rowsOf(shard, `${PREFIX}stale`)).toBe(2);
+    // The slot's owner refuses the key itself, whatever map is used.
+    const owner = ownerOfSlot(before, slotOf(`${PREFIX}stale`));
+    const refused = await shardStub(owner).readLatest(`${PREFIX}stale`, null);
+    expect(refused.ok).toBe(false);
+    expect(!refused.ok && refused.error.code).toBe("stale_map");
+  }, 120_000);
+
+  it("refuses a transaction mixing placed and other keys of one slot", async () => {
+    const placed = await placeAll();
+    void placed;
+    // Two keys of one slot, one under the prefix: same hash tag.
+    const response = await callJson(
+      "POST",
+      "/transactions/commit",
+      {
+        reads: [],
+        writes: [
+          { key: `${PREFIX}{t1}:a`, value: "1" },
+          { key: `{t1}:b`, value: "2" },
+        ],
+      },
+      { "idempotency-key": "mixed-1" },
+    );
+    expect(response.status).toBe(422);
+    expect((await response.json<ErrorBody>()).error).toBe("keys_not_colocated");
+    // Each alone is fine.
+    await put(`${PREFIX}{t1}:a`, "1");
+    await put(`{t1}:b`, "2");
+  }, 120_000);
+
+  it("is refused by storage on the shard that gave it up, whatever code writes", async () => {
+    const before = await authoritativeMap();
+    const made = await placeAll();
+    const key = `${PREFIX}guarded`;
+    const owner = ownerOfSlot(before, slotOf(key));
+    await expect(
+      runInDurableObject(shardStub(owner), (_instance: Shard, state) => {
+        state.storage.sql.exec(
+          `INSERT INTO kv_versions (key, seq, slot, value, written_at)
+           VALUES (?, 1, ?, 'x', 0)`,
+          key,
+          slotOf(key),
+        );
+      }),
+    ).rejects.toThrow(/not this shard's to write/);
+    // Other keys of the slot are written as before.
+    await runInDurableObject(shardStub(owner), (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO kv_versions (key, seq, slot, value, written_at)
+         VALUES (?, 999999, ?, 'x', 0)`,
+        `other-${key}`,
+        slotOf(key),
+      );
+    });
+    // And the placement's shard takes only the placement's keys.
+    const placed = placementShardName(made.id, 1, slotOf(key));
+    await expect(
+      runInDurableObject(shardStub(placed), (_instance: Shard, state) => {
+        state.storage.sql.exec(
+          `INSERT INTO kv_versions (key, seq, slot, value, written_at)
+           VALUES (?, 1, ?, 'x', 0)`,
+          `other-${key}`,
+          slotOf(key),
+        );
+      }),
+    ).rejects.toThrow(/not this shard's to write/);
+    await runInDurableObject(shardStub(placed), (_instance: Shard, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO kv_versions (key, seq, slot, value, written_at)
+         VALUES (?, 999999, ?, 'x', 0)`,
+        key,
+        slotOf(key),
+      );
+    });
+  }, 120_000);
+
+  it("keeps its carves through a rebalance of the slots", async () => {
+    const written = await writeTenants(6);
+    const placed = await placeAll();
+    const rebalance = await planRebalance(6);
+    expect(rebalance.ok).toBe(true);
+    await finishRebalance();
+    const map = await authoritativeMap();
+    for (const [key, value] of written) {
+      expect(await read(key), key).toBe(value);
+    }
+    // Every new owner of a slot refuses the placed keys of it.
+    for (const key of written.keys()) {
+      if (!key.startsWith(PREFIX)) {
+        continue;
+      }
+      const owner = ownerOfSlot(map, slotOf(key));
+      expect(owner).not.toBe(placementShardName(placed.id, 1, 0));
+      const refused = await shardStub(owner).readLatest(key, null);
+      expect(!refused.ok && refused.error.code, key).toBe("stale_map");
+    }
+  }, 180_000);
+
+  it("refuses a cluster restore and a promotion while it holds keys", async () => {
+    await placeAll();
+    const response = await callJson("POST", "/admin/cluster-restore", {
+      suffix: "r1",
+      time: runtimeNow(),
+    });
+    expect(response.status).toBe(409);
+    expect((await response.json<ErrorBody>()).error).toBe("promotion_refused");
+  }, 120_000);
+});

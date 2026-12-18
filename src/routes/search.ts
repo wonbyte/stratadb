@@ -215,12 +215,17 @@ async function search(ctx: RequestContext): Promise<Response> {
   if (await knownUncovered(ctx.env.SHARD_MAP, need, prefixes)) {
     throw uncovered(need);
   }
-  const answers = await callEveryShard(ctx.env, slots, (shard) =>
-    shard.searchText({
-      query: wantText ? request.query : null,
-      prefixes: [...prefixes],
-      limit: request.limit * 2,
-    }),
+  // A scope wholly under placements asks only their shards (router.ts).
+  const answers = await callEveryShard(
+    ctx.env,
+    slots,
+    (shard) =>
+      shard.searchText({
+        query: wantText ? request.query : null,
+        prefixes: [...prefixes],
+        limit: request.limit * 2,
+      }),
+    prefixes,
   );
   const indexed = new Map<string, SearchPrefix>();
   for (const answer of answers) {

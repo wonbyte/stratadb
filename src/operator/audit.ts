@@ -27,7 +27,7 @@ import {
 import { SLOT_COUNT } from "../slots/partition";
 import { directoryStub, shardStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
-import { slotsByShard } from "../cluster/shard-map";
+import { allShards } from "../cluster/shard-map";
 import type { SlotRecord } from "../slots/ownership";
 
 /** The audit of one shard. */
@@ -199,12 +199,15 @@ async function auditOnce(
   // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII: UTF-16 order is SQLite's
   const shardNames = [
     ...new Set([
-      ...slotsByShard(map).keys(),
+      ...allShards(map),
       ...moves.flatMap((move) => [move.from, move.to]),
     ]),
   ].sort();
 
   const owners = new Array<string[]>(SLOT_COUNT);
+  // A placement's shard owns its slots for the placement's prefix only:
+  // counted per placement, apart from the slot's owner.
+  const placedOwners = new Map<string, string[]>();
   const shards: ShardAudit[] = [];
   for (const name of shardNames) {
     // semguard: -typescript/no-await-in-loop -- one shard's full-ledger audit at a time, so the scans do not load every shard at once
@@ -214,8 +217,18 @@ async function auditOnce(
     ]);
     shards.push({ shard: name, ledger, slots: countStates(records) });
     for (const record of records) {
-      if (record.state === "owned") {
+      if (record.state !== "owned") {
+        continue;
+      }
+      // From an older shard, `restrictions` is absent: held whole.
+      const only = (record.restrictions ?? []).find(
+        (restriction) => restriction.kind === "only",
+      );
+      if (only === undefined) {
         (owners[record.slot] ??= []).push(name);
+      } else {
+        const unit = `${record.slot}\u0000${only.prefix}`;
+        placedOwners.set(unit, [...(placedOwners.get(unit) ?? []), name]);
       }
     }
   }
@@ -231,6 +244,17 @@ async function auditOnce(
       misplacedSlots.push(slot);
     }
   });
+  for (const placement of map.placements ?? []) {
+    placement.slots.forEach((mapOwner, slot) => {
+      const claimed =
+        placedOwners.get(`${slot}\u0000${placement.prefix}`) ?? [];
+      if (claimed.length > 1) {
+        doublyOwnedSlots.push(slot);
+      } else if (!moving.has(slot) && (claimed[0] ?? null) !== mapOwner) {
+        misplacedSlots.push(slot);
+      }
+    });
+  }
 
   // Each slot's rows are counted once, on the shard that is authoritative
   // for it, so a slot being copied is not counted twice.

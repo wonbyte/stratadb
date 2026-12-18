@@ -106,10 +106,11 @@ Inside the Durable Objects:
 
 - Shard (`src/shard/shard.ts`, the class bound, with the alarm; it
   extends, one area per file, `promotion-rpcs.ts`, `backup-rpcs.ts`,
-  `slot-rpcs.ts`, `data-rpcs.ts` and `base.ts` (storage, write path,
-  alarm scheduling), so the RPC surface stays one; `schema.ts` (its
-  migrations), `promotion.ts`, `slot-data.ts`, `slot-moves.ts` beside it:
-  promotion, slot copies and moves): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
+  `placement-rpcs.ts`, `slot-rpcs.ts`, `data-rpcs.ts` and `base.ts`
+  (storage, write path, alarm scheduling), so the RPC surface stays one;
+  `schema.ts` (its migrations), `promotion.ts`, `slot-data.ts`,
+  `slot-moves.ts`, `placement-carve.ts` beside it: promotion, slot copies
+  and moves, a tenant placement's carve of a slot): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
   transaction parts), `src/kv/leases.ts` and `src/kv/queues.ts` (leases
   with fencing tokens, work queues; `src/kv/keyed.ts` their shared slot
   counter and idempotency records), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
@@ -127,7 +128,8 @@ Inside the Durable Objects:
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
   inside it).
 - Directory (`src/directory/directory.ts`, the class bound; it extends,
-  one area per file, `promotions.ts` (promotion), `moves.ts`
+  one area per file, `feeds.ts`, `placements.ts` (tenant placements and
+  their migrations), `promotions.ts` (promotion), `moves.ts`
   (rebalancing, slot moves) and `store.ts` (tables, the map, KV publish,
   shard calls), so the RPC surface stays one): the orphan sweep
   (`src/directory/orphan-sweep.ts`) and the alarm.

@@ -22,9 +22,41 @@
  * one pass; those pages are a consistent snapshot on their own.
  */
 
-import { readSlotMeta, writeSlotMeta, type KvSlotMeta } from "../kv/kv";
+import {
+  prefixUpperBound,
+  readSlotMeta,
+  writeSlotMeta,
+  type KvSlotMeta,
+} from "../kv/kv";
 import type { AccountKind } from "../ledger/ledger";
+import {
+  clearRestrictions,
+  slotRestrictions,
+  writeRestriction,
+  type SlotRestriction,
+} from "../slots/ownership";
 import { applyDelta, readDelta, type RowChange } from "./slot-moves";
+
+/**
+ * The keys a carve copies (placement-carve.ts): those from `from` up to
+ * `to` (exclusive; null: no end), a placement's prefix. Of the slot's
+ * other rows, a carve copies the idempotency records (all of them: they
+ * do not say which keys they wrote, and a retry of a placed key's commit
+ * must still be a replay on the placement's shard) and nothing of the
+ * ledger, which placements do not cover.
+ */
+export interface KeyRange {
+  readonly from: string;
+  readonly to: string | null;
+}
+
+/** The range of the keys under `prefix`. */
+export function rangeOf(prefix: string): KeyRange {
+  return { from: prefix, to: prefixUpperBound(prefix) };
+}
+
+/** The whole slot: every key. */
+const WHOLE: KeyRange = { from: "", to: null };
 
 /** One version of a key in transit (see kv.ts). A null value is a tombstone. */
 export interface KvRecord {
@@ -160,6 +192,11 @@ export interface SlotPage {
   /** Changed-row images, on pages of the frozen pass only. */
   readonly changes?: readonly RowChange[];
   /**
+   * The slot's carves for placements, on the page with `meta` of a move
+   * of the whole slot, when it has any. Absent from older senders.
+   */
+  readonly restrictions?: readonly SlotRestriction[];
+  /**
    * The slot's commit sequence and snapshot floor. Sent on the first page
    * only; null on all others.
    */
@@ -215,7 +252,12 @@ function exportMeta(_sql: SqlStorage, _slot: number): SlotPage {
 }
 
 /** Every version of every key: history moves along, so snapshots survive. */
-function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
+function exportKv(
+  sql: SqlStorage,
+  slot: number,
+  cursor: SlotCursor,
+  range: KeyRange,
+): SlotPage {
   const kv: KvRecord[] = [];
   let bytes = 0;
   let exhausted = true;
@@ -237,10 +279,14 @@ function exportKv(sql: SqlStorage, slot: number, cursor: SlotCursor): SlotPage {
             expires_at, blob, written_by
      FROM kv_versions
      WHERE slot = ? AND (key, seq) > (?, ?)
+       AND key >= ? AND (? IS NULL OR key < ?)
      ORDER BY key, seq LIMIT ?`,
     slot,
     cursor.key,
     cursor.version,
+    range.from,
+    range.to,
+    range.to,
     EXPORT_PAGE_ROWS + 1,
   )) {
     if (kv.length === EXPORT_PAGE_ROWS || bytes >= EXPORT_PAGE_BYTES) {
@@ -593,6 +639,7 @@ function exportLeases(
   sql: SqlStorage,
   slot: number,
   cursor: SlotCursor,
+  range: KeyRange,
 ): SlotPage {
   const leases = sql
     .exec<{
@@ -603,9 +650,13 @@ function exportLeases(
       acquired_at: number;
     }>(
       `SELECT name, holder, token, expires_at, acquired_at FROM leases
-       WHERE slot = ? AND name > ? ORDER BY name LIMIT ?`,
+       WHERE slot = ? AND name > ? AND name >= ? AND (? IS NULL OR name < ?)
+       ORDER BY name LIMIT ?`,
       slot,
       cursor.key,
+      range.from,
+      range.to,
+      range.to,
       EXPORT_PAGE_ROWS,
     )
     .toArray()
@@ -633,6 +684,7 @@ function exportQueueItems(
   sql: SqlStorage,
   slot: number,
   cursor: SlotCursor,
+  range: KeyRange,
 ): SlotPage {
   const queueItems: QueueItemRecord[] = [];
   let bytes = 0;
@@ -652,10 +704,14 @@ function exportQueueItems(
             claim_token, dead, enqueued_at
      FROM queue_items
      WHERE slot = ? AND (queue, id) > (?, ?)
+       AND queue >= ? AND (? IS NULL OR queue < ?)
      ORDER BY queue, id LIMIT ?`,
     slot,
     cursor.key,
     cursor.version,
+    range.from,
+    range.to,
+    range.to,
     EXPORT_PAGE_ROWS + 1,
   )) {
     if (queueItems.length === EXPORT_PAGE_ROWS || bytes >= EXPORT_PAGE_BYTES) {
@@ -688,26 +744,35 @@ function exportPhase(
   sql: SqlStorage,
   slot: number,
   cursor: SlotCursor,
+  range: KeyRange,
 ): SlotPage {
+  const carve = range !== WHOLE;
   switch (cursor.phase) {
     case "meta":
       return exportMeta(sql, slot);
     case "kv":
-      return exportKv(sql, slot, cursor);
+      return exportKv(sql, slot, cursor, range);
     case "accounts":
-      return exportAccounts(sql, slot, cursor);
     case "entries":
-      return exportEntries(sql, slot, cursor);
     case "holds":
-      return exportHolds(sql, slot, cursor);
+      // The ledger is not placed: a carve leaves it where it is.
+      return carve
+        ? { ...EMPTY_PAGE, next: { phase: "commits", key: "", version: 0 } }
+        : cursor.phase === "accounts"
+          ? exportAccounts(sql, slot, cursor)
+          : cursor.phase === "entries"
+            ? exportEntries(sql, slot, cursor)
+            : exportHolds(sql, slot, cursor);
     case "commits":
       return exportCommits(sql, slot, cursor);
     case "lost_legs":
-      return exportLostLegs(sql, slot, cursor);
+      return carve
+        ? { ...EMPTY_PAGE, next: afterLostLegs(sql, slot) }
+        : exportLostLegs(sql, slot, cursor);
     case "leases":
-      return exportLeases(sql, slot, cursor);
+      return exportLeases(sql, slot, cursor, range);
     case "queue_items":
-      return exportQueueItems(sql, slot, cursor);
+      return exportQueueItems(sql, slot, cursor, range);
     case "delta":
       // Reached only through exportDeltaPage, which checks the slot state.
       throw new Error("the frozen pass is read with exportDeltaPage");
@@ -741,13 +806,35 @@ export function exportSlotPage(
   sql: SqlStorage,
   slot: number,
   cursor: SlotCursor,
+  range: KeyRange = WHOLE,
 ): SlotPage {
   const meta = cursor.phase === "meta" ? readSlotMeta(sql, slot) : null;
-  let page = exportPhase(sql, slot, cursor);
+  let page = exportPhase(sql, slot, cursor, range);
   while (!hasRows(page) && page.next !== null) {
-    page = exportPhase(sql, slot, page.next);
+    page = exportPhase(sql, slot, page.next, range);
   }
-  return { ...page, meta };
+  return { ...page, meta, ...restrictionsOf(sql, slot, meta, range) };
+}
+
+/**
+ * The slot's carves, for the page that carries its sequence state, when
+ * the whole slot moves: its keys that left for placements must stay
+ * refused on its new owner. Absent from other pages, from a carve's own
+ * pages (the target's restriction is its own), and when there are none.
+ */
+function restrictionsOf(
+  sql: SqlStorage,
+  slot: number,
+  meta: KvSlotMeta | null,
+  range: KeyRange,
+): { restrictions?: readonly SlotRestriction[] } {
+  if (meta === null || range !== WHOLE) {
+    return {};
+  }
+  const carved = slotRestrictions(sql, slot).filter(
+    (restriction) => restriction.kind === "carved",
+  );
+  return carved.length === 0 ? {} : { restrictions: carved };
 }
 
 /**
@@ -760,6 +847,7 @@ export function exportDeltaPage(
   sql: SqlStorage,
   slot: number,
   cursor: SlotCursor,
+  range: KeyRange = WHOLE,
 ): SlotPage {
   const first = cursor.pk === undefined;
   const delta = readDelta(
@@ -768,10 +856,13 @@ export function exportDeltaPage(
     first ? null : { tbl: cursor.key, pk: cursor.pk ?? "" },
     EXPORT_PAGE_ROWS,
     EXPORT_PAGE_BYTES,
+    range === WHOLE ? null : (tbl, pk) => carriedByCarve(tbl, pk, range),
   );
+  const meta = first ? readSlotMeta(sql, slot) : null;
   return {
     ...EMPTY_PAGE,
-    meta: first ? readSlotMeta(sql, slot) : null,
+    ...restrictionsOf(sql, slot, meta, range),
+    meta,
     changes: delta.changes,
     next:
       delta.next === null
@@ -786,6 +877,23 @@ export function exportDeltaPage(
 }
 
 /**
+ * Whether a changed row (`pk`: its primary key as JSON, slot_dirty) goes
+ * with a carve of `range`: a version, lease or queue item of a key in
+ * the range, or an idempotency record; never a row of the ledger.
+ */
+function carriedByCarve(tbl: string, pk: string, range: KeyRange): boolean {
+  if (tbl === "kv_commits") {
+    return true;
+  }
+  if (tbl !== "kv_versions" && tbl !== "leases" && tbl !== "queue_items") {
+    return false;
+  }
+  // Written by the tracking triggers: the key (name, queue) comes first.
+  const [key] = JSON.parse(pk) as unknown[];
+  return typeof key === "string" && key.startsWith(range.from);
+}
+
+/**
  * Writes one page into this shard. Upserts, so applying a page twice is
  * harmless. The caller must have checked that the slot is `importing` and
  * must run this inside `transactionSync`.
@@ -797,6 +905,15 @@ export function importSlotPage(
 ): void {
   if (page.meta !== null) {
     writeSlotMeta(sql, slot, page.meta);
+  }
+  if (page.meta !== null && page.restrictions !== undefined) {
+    // The source's carves of the slot come with it: the placed keys
+    // stay refused here as they were there.
+    clearRestrictions(sql, slot);
+    for (const restriction of page.restrictions) {
+      writeRestriction(sql, { ...restriction, slot });
+    }
+    ensureCarveGuards(sql, page.restrictions);
   }
   if (page.changes !== undefined) {
     applyDelta(sql, slot, page.changes);
@@ -941,4 +1058,125 @@ export function purgeSlot(sql: SqlStorage, slot: number): void {
   sql.exec("DELETE FROM accounts WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_locks WHERE slot = ?", slot);
   sql.exec("DELETE FROM kv_parts WHERE slot = ?", slot);
+  clearRestrictions(sql, slot);
+}
+
+/**
+ * Deletes the rows of the keys under a carve's range from a slot that
+ * gave them up (placement-carve.ts): their versions, leases and queue
+ * items. The slot's idempotency records and ledger stay. Must run inside
+ * `transactionSync` with the carve's release.
+ */
+export function purgeRange(
+  sql: SqlStorage,
+  slot: number,
+  range: KeyRange,
+): void {
+  sql.exec(
+    "DELETE FROM kv_versions WHERE slot = ? AND key >= ? AND (? IS NULL OR key < ?)",
+    slot,
+    range.from,
+    range.to,
+    range.to,
+  );
+  sql.exec(
+    "DELETE FROM leases WHERE slot = ? AND name >= ? AND (? IS NULL OR name < ?)",
+    slot,
+    range.from,
+    range.to,
+    range.to,
+  );
+  sql.exec(
+    "DELETE FROM queue_items WHERE slot = ? AND queue >= ? AND (? IS NULL OR queue < ?)",
+    slot,
+    range.from,
+    range.to,
+    range.to,
+  );
+}
+
+/**
+ * The guard triggers of carves: storage itself refuses a new version,
+ * lease or queue item (or a change to one) of a key under a carve that
+ * is frozen or given up, and, on a placement's shard, of a key outside
+ * the placement, whatever code writes it. They are what keeps a release
+ * of the code from before placements (a rollback), which knows nothing
+ * of carves, from writing a placed key on the shard that gave it up, or
+ * another key on a placement's shard (THREAT-MODEL.md, I62). Made by the
+ * first carve or placement import that needs them (none before: a shard
+ * with no placement pays nothing on its writes), and never dropped.
+ */
+const CARVE_GUARD_STATEMENTS: readonly string[] = [
+  `CREATE TRIGGER IF NOT EXISTS kv_versions_carve_guard_insert
+     BEFORE INSERT ON kv_versions
+     WHEN EXISTS (SELECT 1 FROM slot_prefixes AS p
+                  WHERE p.slot = NEW.slot
+                    AND ((p.kind = 'carved' AND p.state IN ('exporting', 'released')
+                          AND substr(NEW.key, 1, length(p.prefix)) = p.prefix)
+                      OR (p.kind = 'only'
+                          AND substr(NEW.key, 1, length(p.prefix)) <> p.prefix)))
+     BEGIN SELECT RAISE(ABORT, 'the key is not this shard''s to write'); END`,
+  `CREATE TRIGGER IF NOT EXISTS kv_versions_carve_guard_update
+     BEFORE UPDATE ON kv_versions
+     WHEN EXISTS (SELECT 1 FROM slot_prefixes AS p
+                  WHERE p.slot = NEW.slot
+                    AND ((p.kind = 'carved' AND p.state IN ('exporting', 'released')
+                          AND substr(NEW.key, 1, length(p.prefix)) = p.prefix)
+                      OR (p.kind = 'only'
+                          AND substr(NEW.key, 1, length(p.prefix)) <> p.prefix)))
+     BEGIN SELECT RAISE(ABORT, 'the key is not this shard''s to write'); END`,
+  `CREATE TRIGGER IF NOT EXISTS leases_carve_guard_insert
+     BEFORE INSERT ON leases
+     WHEN EXISTS (SELECT 1 FROM slot_prefixes AS p
+                  WHERE p.slot = NEW.slot
+                    AND ((p.kind = 'carved' AND p.state IN ('exporting', 'released')
+                          AND substr(NEW.name, 1, length(p.prefix)) = p.prefix)
+                      OR (p.kind = 'only'
+                          AND substr(NEW.name, 1, length(p.prefix)) <> p.prefix)))
+     BEGIN SELECT RAISE(ABORT, 'the lease is not this shard''s to write'); END`,
+  `CREATE TRIGGER IF NOT EXISTS leases_carve_guard_update
+     BEFORE UPDATE ON leases
+     WHEN EXISTS (SELECT 1 FROM slot_prefixes AS p
+                  WHERE p.slot = NEW.slot
+                    AND ((p.kind = 'carved' AND p.state IN ('exporting', 'released')
+                          AND substr(NEW.name, 1, length(p.prefix)) = p.prefix)
+                      OR (p.kind = 'only'
+                          AND substr(NEW.name, 1, length(p.prefix)) <> p.prefix)))
+     BEGIN SELECT RAISE(ABORT, 'the lease is not this shard''s to write'); END`,
+  `CREATE TRIGGER IF NOT EXISTS queue_items_carve_guard_insert
+     BEFORE INSERT ON queue_items
+     WHEN EXISTS (SELECT 1 FROM slot_prefixes AS p
+                  WHERE p.slot = NEW.slot
+                    AND ((p.kind = 'carved' AND p.state IN ('exporting', 'released')
+                          AND substr(NEW.queue, 1, length(p.prefix)) = p.prefix)
+                      OR (p.kind = 'only'
+                          AND substr(NEW.queue, 1, length(p.prefix)) <> p.prefix)))
+     BEGIN SELECT RAISE(ABORT, 'the queue is not this shard''s to write'); END`,
+  `CREATE TRIGGER IF NOT EXISTS queue_items_carve_guard_update
+     BEFORE UPDATE ON queue_items
+     WHEN EXISTS (SELECT 1 FROM slot_prefixes AS p
+                  WHERE p.slot = NEW.slot
+                    AND ((p.kind = 'carved' AND p.state IN ('exporting', 'released')
+                          AND substr(NEW.queue, 1, length(p.prefix)) = p.prefix)
+                      OR (p.kind = 'only'
+                          AND substr(NEW.queue, 1, length(p.prefix)) <> p.prefix)))
+     BEGIN SELECT RAISE(ABORT, 'the queue is not this shard''s to write'); END`,
+];
+
+/** Makes the guard triggers when one of `restrictions` needs them. */
+export function ensureCarveGuards(
+  sql: SqlStorage,
+  restrictions: readonly SlotRestriction[],
+): void {
+  if (
+    restrictions.some(
+      (restriction) =>
+        restriction.kind === "only" || restriction.state !== "tracking",
+    )
+  ) {
+    for (const statement of CARVE_GUARD_STATEMENTS) {
+      // semguard: -sql-text-from-constants -- the guard triggers are module constants
+      sql.exec(statement);
+    }
+  }
 }

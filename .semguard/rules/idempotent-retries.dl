@@ -78,6 +78,19 @@ idempotent(assignSlots). idempotent(beginSlotExport). idempotent(beginSlotImport
 idempotent(beginSlotTracking). idempotent(importSlotPage). idempotent(activateSlot).
 idempotent(releaseSlot). idempotent(abortSlotExport). idempotent(abortSlotImport).
 idempotent(rebalance). idempotent(abortMoves). idempotent(trashOrphans).
+% A placement's carves (src/shard/placement-rpcs.ts) are slot moves of a
+% key range: each call carries the move's id and a fence. The operator's
+% placement calls (src/directory/placements.ts): reads; making one, which
+% the same prefix and count answer with the placement made; starting a
+% migration, which a repeat answers with the plan under way; aborting
+% one, which finds nothing more to abort. Never `removePlacement` (a
+% repeat finds it gone): it is called once.
+idempotent(beginScopedImport). idempotent(beginCarve). idempotent(freezeCarve).
+idempotent(exportCarvePage). idempotent(exportCarveDelta).
+idempotent(releaseCarve). idempotent(abortCarve). idempotent(listRestrictions).
+idempotent(listPlacements). idempotent(placementStatus).
+idempotent(createPlacement). idempotent(migratePlacement).
+idempotent(abortPlacementMigration).
 % Promotion and restore steps: a repeat resumes or finds the step done.
 idempotent(promote). idempotent(promoteCluster). idempotent(promoteCopy).
 idempotent(fenceForPromotion). idempotent(purgeAfterPromotion).

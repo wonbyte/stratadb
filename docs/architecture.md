@@ -188,6 +188,87 @@ Every step is persisted before it is acted on and is idempotent. If the
 Directory crashes or is evicted mid-move, its alarm resumes the move from
 the last durable step.
 
+### Tenant placement
+
+A placement (`/admin/placements`, off until an operator makes one) keeps
+the keys under one prefix on shards of their own,
+`placement-<id>-shard-<n>`, which hold no other key: a tenant's reads,
+writes, storage, backups and searches share no Durable Object with
+another tenant's, so its load is not a neighbour's latency, and its
+search timings say nothing of anyone else's data (THREAT-MODEL.md N14).
+
+Keys still hash to the same 256 slots (`slotOf` is unchanged). A
+placement **carves** its prefix out of each slot: the slot's owner keeps
+the slot for every other key, and the placement's shard for that slot
+(`slot % shards`) holds the slot for the prefix only. The map carries,
+per placement, its prefix and the shard holding its keys in each slot
+(the `placements` field of the same versioned document, published with
+it); a Worker routes a key to its placement's shard when the slot has
+been placed, else to the slot's owner. A map with no placement is the map
+as before, and routing does exactly what it did.
+
+Each shard keeps, per slot, its restrictions (table `slot_prefixes`): a
+`carved` prefix it is giving up or gave up (`tracking`, `exporting`,
+`released`), or the `only` prefix it holds the slot for. The ownership
+check every data operation runs reads them **in the same SQL statement**
+as the slot's state, so a shard with no placement runs exactly the
+statements it ran before (the cost budgets check that), and refuses a
+key of a prefix it gave up (`stale_map`), one being frozen
+(`slot_migrating`), one outside its `only` prefix (`stale_map`), and a
+transaction whose keys of one slot are on both sides of a prefix
+(`keys_not_colocated`). A Worker with an old map is therefore refused,
+reloads the map from the Directory and retries: a stale map costs a
+retry, never a write on the wrong shard.
+
+A migration moves a placement's keys **one slot at a time with the
+slot-move machinery** narrowed to a key range: the same move ids,
+fences from the Directory's counter, change tracking, live pass, freeze
+(of the prefix only: the slot's other keys go on being served), frozen
+pass, commit of the map before the placement's shard serves, release
+(the source deletes the keys and keeps the restriction), and abort with
+the target dropping its copy first. Unexpired idempotency records go
+with each carve, since they do not name keys. The moves live in their
+own Directory table (`placement_moves`), which a Directory from before
+placements never reads.
+
+What a placement means elsewhere:
+
+- **Transactions and transfers**: keys of different slots commit through
+  the coordinator as before, placed or not; keys of one slot on both
+  sides of a prefix cannot (422). The ledger is not placed: accounts stay
+  on the slots' owners.
+- **Leases and queues** are placed by name, like keys.
+- **Search** asks, for a prefix wholly under a placement, only that
+  placement's shards; each shard answers which slots and restrictions it
+  served, and a read that finds a shard answering for less than it
+  expected (a released carve its map does not know of) reloads the map
+  and asks again. A shard asked for prefixes that all lie in carves it
+  released runs no query at all.
+- **Search, push and export** run on placement shards like on any shard
+  (the Directory hands its feed settings to every shard in the map,
+  placement shards included); rows deleted by a carve's release are not
+  changes and are not exported or pushed.
+- **Backups and restores**: placement shards are backed up like any
+  shard. `restore-keys` routes each key to its holder. A promotion and a
+  cluster restore assume whole slots, and are refused while any
+  placement holds keys.
+- **Rebalancing** moves slots with their carves (the restrictions travel
+  on the first page), and is refused while a migration runs.
+- **Residency**: every Durable Object of a deployment is in its one
+  jurisdiction (`src/cluster/residency.ts`), a placement's shards
+  included. A tenant in another jurisdiction is a deployment of its own.
+- **Rollback**: a release from before placements ignores the map's
+  `placements`, the new table and column. Its writes of a placed key on
+  the shard that gave it up are refused by storage (guard triggers made
+  by the first carve: THREAT-MODEL.md I62), but it would read those keys
+  as missing: once a placement holds keys, roll back only to a release
+  that has placements (docs/runbook.md, "Tenant placement").
+
+Not done yet: removing a placement whose keys have moved (moving them
+back), spreading a placement's slots over its shards other than by
+`slot % shards`, placing ledger accounts, and promotions and cluster
+restores with placements.
+
 ### Versions, MVCC and transactions
 
 Each shard keeps **every version** of a key for five minutes, numbered by a
@@ -727,6 +808,7 @@ saving its place after each page:
 | --------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
 | How to partition                        | 256 fixed slots, not consistent hashing                      | Moves are explicit and small, ownership is checkable per slot, hash tags give co-location              |
 | Where the shard map lives               | Authority in a Durable Object, hint in KV                    | KV is fast everywhere but eventually consistent; shards enforce ownership, so a stale hint is harmless |
+| How to give a tenant its own shards     | Carve a prefix out of each slot, with the slot-move steps    | No new hashing: keys keep their slots, and the fenced move machinery is reused for a key range         |
 | How to avoid split brain during a move  | Source freezes and stops serving before the target activates | Briefly unavailable beats briefly inconsistent; the freeze lasts only while the changed rows are sent  |
 | How to make retries safe                | Idempotency key in the same SQLite transaction as the effect | There is no window where the effect exists without its record, or the reverse                          |
 | How to do cross-shard atomicity         | 2PC with durable holds and attempt fencing                   | Holds make "yes" binding; attempts stop a leftover hold from an old attempt being committed            |
@@ -797,6 +879,7 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/large-values.spock`       | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `specs/orphan-sweep.spock`       | The orphan sweep asking several shards while a slot moves                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | A sweep with no fence on the map version                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `specs/slot-moves.spock`         | Slot moves: live copy, change tracking, freeze, commit, abort, move ids, fences, stale routing, crashes, late calls, a target gone for good                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | No ownership check, change tracking or freeze; no move ids (before 992e482); no fences                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `specs/placement.spock`          | Tenant placement: a placed prefix carved out of a slot with the slot-move steps, writes from Workers with any map and from the release before placements racing the migration and an abort: no acknowledged write lost, one shard takes writes of a placed key, a write is accepted only by the key's holder                                                                                                                                                                                                                                                                                                                                                                                                                                    | No change tracking; no freeze; an ownership check without the restrictions (a stale map writes on the wrong shard); no guard triggers (a rolled-back Worker writes a placed key on the shard that gave it up)                                                                                                                                                                                                                                                                                                      |
 | `specs/holds-paging.spock`       | The live copy of a slot's holds across a deploy or rollback mid-copy: every hold reaches the target; an account with more holds than a page is the known limit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Pages that end inside an account (the code of 83be5c5)                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `specs/move-alarm.spock`         | The Directory's alarm with one move that fails for good: every other move still ends (per-move backoff)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | A failed step ending the alarm's run (the code of 83be5c5)                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `specs/backup-restore.spock`     | Log shipping, fuzzy snapshots, pruning and a restore by LSN: exact when it succeeds, always possible inside the retention window                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Replay from the snapshot's end; pruning at the base's end; the target checked before a gap (before 4add856)                                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -953,45 +1036,48 @@ What the Worker and the Durable Objects share:
 
 The Durable Objects and what runs inside them:
 
-| File                              | Purpose                                                        |
-| --------------------------------- | -------------------------------------------------------------- |
-| `src/shard/shard.ts`              | Shard Durable Object: the class bound; alarm, sweeps, export   |
-| `src/shard/base.ts`               | Shard storage, write path and alarm scheduling                 |
-| `src/shard/data-rpcs.ts`          | Shard RPCs: key-value, ledger, two-phase commit parts, audits  |
-| `src/shard/slot-rpcs.ts`          | Shard RPCs: slot ownership and moves                           |
-| `src/shard/backup-rpcs.ts`        | Shard RPCs: backups, restores, restored copies                 |
-| `src/shard/promotion-rpcs.ts`     | Shard RPCs: promotion of a restored copy, large values' heirs  |
-| `src/shard/coordination-rpcs.ts`  | Shard RPCs: leases and work queues                             |
-| `src/shard/feed-rpcs.ts`          | Shard RPCs and alarm work of the feeds: search and change push |
-| `src/shard/schema.ts`             | The Shard's schema migrations                                  |
-| `src/shard/slot-data.ts`          | Paged export, import and purge of a slot                       |
-| `src/shard/slot-moves.ts`         | Move ids and change tracking for live slot copies              |
-| `src/shard/promotion.ts`          | Putting a restored copy into service: shard side               |
-| `src/kv/kv.ts`                    | Versioned key-value store: commits, snapshots, GC              |
-| `src/kv/txn.ts`                   | Participant side of multi-slot key-value transactions          |
-| `src/kv/keyed.ts`                 | The slot's sequence and idempotency records for keyed writes   |
-| `src/kv/leases.ts`                | Leases with fencing tokens, and the fence check                |
-| `src/kv/queues.ts`                | Work queues: enqueue, claim, ack, release, dead items          |
-| `src/ledger/ledger.ts`            | Double-entry ledger logic and audit                            |
-| `src/ledger/holds.ts`             | Participant side of transfers: prepare, commit, abort          |
-| `src/backup/changelog.ts`         | Trigger-based change log, replay, digests                      |
-| `src/backup/backup.ts`            | Log shipping, snapshots and restore with R2                    |
-| `src/backup/export.ts`            | The opt-in export of the change log to a Pipelines stream      |
-| `src/backup/feeds.ts`             | The feed settings: indexed and pushed prefixes                 |
-| `src/backup/search-index.ts`      | The FTS5 search index, its vectors queue, and the hits' check  |
-| `src/backup/push.ts`              | The change push to a queue: messages, cursor, gaps, markers    |
-| `src/backup/feed-bindings.ts`     | The feeds' bindings (Workers AI, Vectorize, the queue)         |
-| `src/coordinator/coordinator.ts`  | Coordinator Durable Object: two-phase commit of transfers      |
-| `src/coordinator/kv-commits.ts`   | Two-phase commit of multi-slot key-value transactions          |
-| `src/directory/directory.ts`      | Directory Durable Object: the alarm, the orphan sweep          |
-| `src/directory/store.ts`          | Directory base class: tables, the map, KV publish, shard calls |
-| `src/directory/moves.ts`          | Directory: rebalancing and the slot-move state machine         |
-| `src/directory/promotions.ts`     | Directory: putting restored copies into service                |
-| `src/directory/feeds.ts`          | Directory: the feed settings, handed to every shard            |
-| `src/directory/orphan-sweep.ts`   | Trashing R2 objects no version references                      |
-| `src/operator/cluster-restore.ts` | Cluster-wide consistent restore and its promotion              |
-| `src/operator/restore-keys.ts`    | Copying single keys back from a restored copy                  |
-| `src/operator/audit.ts`           | Cluster-wide invariant checker                                 |
+| File                              | Purpose                                                             |
+| --------------------------------- | ------------------------------------------------------------------- |
+| `src/shard/shard.ts`              | Shard Durable Object: the class bound; alarm, sweeps, export        |
+| `src/shard/base.ts`               | Shard storage, write path and alarm scheduling                      |
+| `src/shard/data-rpcs.ts`          | Shard RPCs: key-value, ledger, two-phase commit parts, audits       |
+| `src/shard/slot-rpcs.ts`          | Shard RPCs: slot ownership and moves                                |
+| `src/shard/placement-rpcs.ts`     | Shard RPCs: a placement's carve of a slot, its scoped import        |
+| `src/shard/placement-carve.ts`    | The source side of a carve: tracking, freeze, pages, release, abort |
+| `src/shard/backup-rpcs.ts`        | Shard RPCs: backups, restores, restored copies                      |
+| `src/shard/promotion-rpcs.ts`     | Shard RPCs: promotion of a restored copy, large values' heirs       |
+| `src/shard/coordination-rpcs.ts`  | Shard RPCs: leases and work queues                                  |
+| `src/shard/feed-rpcs.ts`          | Shard RPCs and alarm work of the feeds: search and change push      |
+| `src/shard/schema.ts`             | The Shard's schema migrations                                       |
+| `src/shard/slot-data.ts`          | Paged export, import and purge of a slot                            |
+| `src/shard/slot-moves.ts`         | Move ids and change tracking for live slot copies                   |
+| `src/shard/promotion.ts`          | Putting a restored copy into service: shard side                    |
+| `src/kv/kv.ts`                    | Versioned key-value store: commits, snapshots, GC                   |
+| `src/kv/txn.ts`                   | Participant side of multi-slot key-value transactions               |
+| `src/kv/keyed.ts`                 | The slot's sequence and idempotency records for keyed writes        |
+| `src/kv/leases.ts`                | Leases with fencing tokens, and the fence check                     |
+| `src/kv/queues.ts`                | Work queues: enqueue, claim, ack, release, dead items               |
+| `src/ledger/ledger.ts`            | Double-entry ledger logic and audit                                 |
+| `src/ledger/holds.ts`             | Participant side of transfers: prepare, commit, abort               |
+| `src/backup/changelog.ts`         | Trigger-based change log, replay, digests                           |
+| `src/backup/backup.ts`            | Log shipping, snapshots and restore with R2                         |
+| `src/backup/export.ts`            | The opt-in export of the change log to a Pipelines stream           |
+| `src/backup/feeds.ts`             | The feed settings: indexed and pushed prefixes                      |
+| `src/backup/search-index.ts`      | The FTS5 search index, its vectors queue, and the hits' check       |
+| `src/backup/push.ts`              | The change push to a queue: messages, cursor, gaps, markers         |
+| `src/backup/feed-bindings.ts`     | The feeds' bindings (Workers AI, Vectorize, the queue)              |
+| `src/coordinator/coordinator.ts`  | Coordinator Durable Object: two-phase commit of transfers           |
+| `src/coordinator/kv-commits.ts`   | Two-phase commit of multi-slot key-value transactions               |
+| `src/directory/directory.ts`      | Directory Durable Object: the alarm, the orphan sweep               |
+| `src/directory/store.ts`          | Directory base class: tables, the map, KV publish, shard calls      |
+| `src/directory/moves.ts`          | Directory: rebalancing and the slot-move state machine              |
+| `src/directory/promotions.ts`     | Directory: putting restored copies into service                     |
+| `src/directory/placements.ts`     | Directory: tenant placements and their migrations                   |
+| `src/directory/feeds.ts`          | Directory: the feed settings, handed to every shard                 |
+| `src/directory/orphan-sweep.ts`   | Trashing R2 objects no version references                           |
+| `src/operator/cluster-restore.ts` | Cluster-wide consistent restore and its promotion                   |
+| `src/operator/restore-keys.ts`    | Copying single keys back from a restored copy                       |
+| `src/operator/audit.ts`           | Cluster-wide invariant checker                                      |
 
 Around the code:
 

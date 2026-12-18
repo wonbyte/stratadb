@@ -58,7 +58,11 @@ import {
   type SearchPrefix,
 } from "./feeds";
 import { compareKeys, latestItem, prefixUpperBound } from "../kv/kv";
-import { findSlot } from "../slots/ownership";
+import {
+  findSlot,
+  servedSlotRecords,
+  type SlotRestriction,
+} from "../slots/ownership";
 import { hash32, slotOf } from "../slots/partition";
 
 /**
@@ -1167,12 +1171,19 @@ export function searchProgressIn(
   };
 }
 
-/** The slots this shard serves reads for. */
-export function servedSlots(sql: SqlStorage): number[] {
-  return sql
-    .exec<{
-      slot: number;
-    }>("SELECT slot FROM slots WHERE state IN ('owned', 'exporting')")
-    .toArray()
-    .map((row) => row.slot);
+/**
+ * The slots this shard serves reads for, and the placement restrictions
+ * of those it serves only in part (slots/ownership.ts): what a search
+ * spanning shards checks it covered (router.ts callEveryShard).
+ */
+export function servedSlots(sql: SqlStorage): {
+  readonly servedSlots: number[];
+  readonly restrictions?: SlotRestriction[];
+} {
+  const records = servedSlotRecords(sql);
+  const restrictions = records.flatMap((record) => record.restrictions ?? []);
+  return {
+    servedSlots: records.map((record) => record.slot),
+    ...(restrictions.length === 0 ? {} : { restrictions }),
+  };
 }

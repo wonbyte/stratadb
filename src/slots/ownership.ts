@@ -36,12 +36,40 @@ import type { Migration } from "../core/migrations";
 /** The state of a slot within one shard. */
 export type SlotState = "owned" | "exporting" | "importing" | "released";
 
+/**
+ * A slot a shard holds only in part, for tenant placement
+ * (docs/architecture.md, "Tenant placement"):
+ *
+ *   carved  the keys under `prefix` are leaving, or have left, for the
+ *           placement's shard: served while `tracking` (copied live),
+ *           refused with `slot_migrating` while `exporting` (frozen) and
+ *           with `stale_map` once `released`;
+ *   only    a placement's shard: it serves the slot's keys under `prefix`
+ *           and refuses every other key (`stale_map`); state `owned`.
+ *
+ * A key routes by its slot alone, so these are what keep a placed
+ * prefix's keys in one place while the rest of its slot stays where it
+ * was. A slot with no row here is held whole, as before placements.
+ */
+export interface SlotRestriction {
+  readonly slot: number;
+  readonly prefix: string;
+  readonly kind: "carved" | "only";
+  readonly state: "tracking" | "exporting" | "released" | "owned";
+}
+
 /** A slot's ownership record. */
 export interface SlotRecord {
   readonly slot: number;
   readonly state: SlotState;
   /** The shard map version at which this state was entered. */
   readonly mapVersion: number;
+  /**
+   * The slot's placement restrictions; absent when it is held whole (so
+   * that a record, and the RPC answers made of it, are as before
+   * placements while none is in use).
+   */
+  readonly restrictions?: readonly SlotRestriction[];
 }
 
 /** Schema of the ownership table. */
@@ -54,6 +82,22 @@ export const SLOTS_MIGRATION_STATEMENTS: Migration["statements"] = [
    )`,
 ];
 
+/**
+ * Schema of the placement restrictions (see SlotRestriction). Not data:
+ * neither logged nor backed up (changelog.ts), like `slot_moves`; a slot
+ * move carries a slot's restrictions with it (slot-data.ts).
+ */
+export const SLOT_PREFIXES_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE TABLE slot_prefixes (
+     slot INTEGER NOT NULL,
+     prefix TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('carved', 'only')),
+     state TEXT NOT NULL
+       CHECK (state IN ('tracking', 'exporting', 'released', 'owned')),
+     PRIMARY KEY (slot, prefix)
+   ) WITHOUT ROWID`,
+];
+
 const SLOT_STATES: readonly SlotState[] = [
   "owned",
   "exporting",
@@ -63,15 +107,52 @@ const SLOT_STATES: readonly SlotState[] = [
 
 function toSlotRecord(
   slot: number,
-  row: { state: string; map_version: number },
+  row: { state: string; map_version: number; restrictions?: string | null },
 ): SlotRecord {
   const state = SLOT_STATES.find((candidate) => candidate === row.state);
   if (state === undefined) {
     // Unreachable: the CHECK constraint only admits the four states.
     throw new Error(`slot ${slot} has unknown state ${row.state}`);
   }
-  return { slot, state, mapVersion: row.map_version };
+  return row.restrictions === undefined || row.restrictions === null
+    ? { slot, state, mapVersion: row.map_version }
+    : {
+        slot,
+        state,
+        mapVersion: row.map_version,
+        restrictions: parseRestrictions(slot, row.restrictions),
+      };
 }
+
+/** Reads the JSON the queries below make of a slot's restrictions. */
+function parseRestrictions(slot: number, json: string): SlotRestriction[] {
+  // Made by json_group_array(json_array(prefix, kind, state)) over rows
+  // the CHECK constraints admit.
+  return (JSON.parse(json) as [string, string, string][]).map(
+    ([prefix, kind, state]) => ({
+      slot,
+      prefix,
+      kind: kind === "only" ? "only" : "carved",
+      state:
+        state === "tracking" ||
+        state === "exporting" ||
+        state === "released" ||
+        state === "owned"
+          ? state
+          : "released",
+    }),
+  );
+}
+
+/**
+ * The restrictions of the slot of the row at hand, as JSON, or null when
+ * it has none: one subquery of the same statement, so that a slot held
+ * whole costs no statement more than before placements.
+ */
+const RESTRICTIONS_COLUMN = `CASE WHEN EXISTS (SELECT 1 FROM slot_prefixes AS p WHERE p.slot = slots.slot)
+       THEN (SELECT json_group_array(json_array(p.prefix, p.kind, p.state))
+             FROM slot_prefixes AS p WHERE p.slot = slots.slot)
+     END AS restrictions`;
 
 /** Reads a slot's record, or null when this shard never held the slot. */
 export function findSlot(sql: SqlStorage, slot: number): SlotRecord | null {
@@ -79,7 +160,11 @@ export function findSlot(sql: SqlStorage, slot: number): SlotRecord | null {
     .exec<{
       state: string;
       map_version: number;
-    }>("SELECT state, map_version FROM slots WHERE slot = ?", slot)
+      restrictions: string | null;
+    }>(
+      `SELECT state, map_version, ${RESTRICTIONS_COLUMN} FROM slots WHERE slot = ?`,
+      slot,
+    )
     .toArray()[0];
   if (row === undefined) {
     return null;
@@ -112,11 +197,34 @@ function writeSlot(
  *   caller should wait briefly and retry.
  * @throws DomainError `stale_map` when this shard does not own the slot: the
  *   caller routed with an outdated map and must fetch a fresh one.
+ *
+ * @param keys the keys (or lease or queue names, or a scan's prefix,
+ *   which a placement's prefix cannot split: shard-map.ts
+ *   validatePlacementPrefix) the operation reads or writes, checked
+ *   against the slot's placement restrictions; null for what is not
+ *   keyed by a key (the ledger), which a placement's shard never holds.
+ *   With no restriction on the slot, nothing more is read.
  */
-export function requireOwned(sql: SqlStorage, slot: number): void {
+export function requireOwned(
+  sql: SqlStorage,
+  slot: number,
+  keys: readonly string[] | null,
+): void {
+  requireServes(requireOwnedSlot(sql, slot), keys);
+}
+
+/**
+ * The slot part of {@link requireOwned} alone, for a step of a
+ * multi-slot transaction's part that was prepared here: its prepare
+ * checked its keys, and no slot is frozen while it holds parts
+ * (requireNoParts), so the keys are still this shard's.
+ * @returns the slot's record.
+ * @throws DomainError as {@link requireOwned}.
+ */
+export function requireOwnedSlot(sql: SqlStorage, slot: number): SlotRecord {
   const record = findSlot(sql, slot);
   if (record?.state === "owned") {
-    return;
+    return record;
   }
   if (record?.state === "exporting" || record?.state === "importing") {
     throw new DomainError(
@@ -125,6 +233,124 @@ export function requireOwned(sql: SqlStorage, slot: number): void {
     );
   }
   throw new DomainError("stale_map", `slot ${slot} is not owned by this shard`);
+}
+
+/** What a slot's restrictions say of one key. */
+function keyVerdict(
+  restrictions: readonly SlotRestriction[],
+  key: string | null,
+): "ok" | "stale_map" | "slot_migrating" {
+  const only = restrictions.find((restriction) => restriction.kind === "only");
+  if (only !== undefined) {
+    return key !== null && key.startsWith(only.prefix) ? "ok" : "stale_map";
+  }
+  if (key === null) {
+    return "ok";
+  }
+  const carve = restrictions.find(
+    (restriction) =>
+      restriction.kind === "carved" && key.startsWith(restriction.prefix),
+  );
+  if (carve === undefined || carve.state === "tracking") {
+    return "ok";
+  }
+  return carve.state === "exporting" ? "slot_migrating" : "stale_map";
+}
+
+/**
+ * The key check of {@link requireOwned}, for a slot this shard serves:
+ * every key must be one the slot's restrictions leave here. Keys some of
+ * which are here and some not (a placed and an unplaced key of one slot)
+ * are refused as not colocated: no one shard can serve them together.
+ * @throws DomainError `stale_map`, `slot_migrating`, `keys_not_colocated`.
+ */
+export function requireServes(
+  record: SlotRecord,
+  keys: readonly string[] | null,
+): void {
+  const restrictions = record.restrictions;
+  if (restrictions === undefined) {
+    return;
+  }
+  const verdicts = new Set(
+    (keys === null ? [null] : keys).map((key) => keyVerdict(restrictions, key)),
+  );
+  if (verdicts.size === 1 && verdicts.has("ok")) {
+    return;
+  }
+  if (verdicts.has("ok")) {
+    throw new DomainError(
+      "keys_not_colocated",
+      "these keys are held by different shards: keys under a placed prefix cannot be read or written together with keys outside it",
+    );
+  }
+  if (verdicts.has("slot_migrating")) {
+    throw new DomainError(
+      "slot_migrating",
+      `slot ${record.slot} is being moved between shards`,
+    );
+  }
+  throw new DomainError(
+    "stale_map",
+    `slot ${record.slot} is not owned by this shard for these keys`,
+  );
+}
+
+/** Lists the restrictions of `slot`. */
+export function slotRestrictions(
+  sql: SqlStorage,
+  slot: number,
+): SlotRestriction[] {
+  return findSlot(sql, slot)?.restrictions?.slice() ?? [];
+}
+
+/** Lists every restriction this shard keeps, ordered by slot and prefix. */
+export function listRestrictions(sql: SqlStorage): SlotRestriction[] {
+  return sql
+    .exec<{ slot: number; prefix: string; kind: string; state: string }>(
+      "SELECT slot, prefix, kind, state FROM slot_prefixes ORDER BY slot, prefix",
+    )
+    .toArray()
+    .flatMap((row) =>
+      parseRestrictions(
+        row.slot,
+        JSON.stringify([[row.prefix, row.kind, row.state]]),
+      ),
+    );
+}
+
+/** Sets (or replaces) one restriction of a slot. */
+export function writeRestriction(
+  sql: SqlStorage,
+  restriction: SlotRestriction,
+): void {
+  sql.exec(
+    `INSERT INTO slot_prefixes (slot, prefix, kind, state) VALUES (?, ?, ?, ?)
+     ON CONFLICT (slot, prefix) DO UPDATE
+       SET kind = excluded.kind, state = excluded.state`,
+    restriction.slot,
+    restriction.prefix,
+    restriction.kind,
+    restriction.state,
+  );
+}
+
+/** Forgets one restriction of a slot. */
+export function deleteRestriction(
+  sql: SqlStorage,
+  slot: number,
+  prefix: string,
+): void {
+  sql.exec(
+    "DELETE FROM slot_prefixes WHERE slot = ? AND prefix = ?",
+    slot,
+    prefix,
+  );
+}
+
+/** Forgets every restriction of a slot (it leaves, or arrives afresh). */
+export function clearRestrictions(sql: SqlStorage, slot: number): void {
+  sql.exec("DELETE FROM slot_prefixes WHERE slot = ?", slot);
 }
 
 function conflict(slot: number, action: string, record: SlotRecord | null) {
@@ -283,11 +509,32 @@ export function abortExport(sql: SqlStorage, slot: number): void {
   writeSlot(sql, slot, "owned", record.mapVersion);
 }
 
+/** The records of the slots this shard serves reads for (owned, exporting). */
+export function servedSlotRecords(sql: SqlStorage): SlotRecord[] {
+  return sql
+    .exec<{
+      slot: number;
+      state: string;
+      map_version: number;
+      restrictions: string | null;
+    }>(
+      `SELECT slot, state, map_version, ${RESTRICTIONS_COLUMN} FROM slots
+       WHERE state IN ('owned', 'exporting')`,
+    )
+    .toArray()
+    .map((row) => toSlotRecord(row.slot, row));
+}
+
 /** Lists every slot record of this shard, ordered by slot. */
 export function listSlots(sql: SqlStorage): SlotRecord[] {
   return sql
-    .exec<{ slot: number; state: string; map_version: number }>(
-      "SELECT slot, state, map_version FROM slots ORDER BY slot",
+    .exec<{
+      slot: number;
+      state: string;
+      map_version: number;
+      restrictions: string | null;
+    }>(
+      `SELECT slot, state, map_version, ${RESTRICTIONS_COLUMN} FROM slots ORDER BY slot`,
     )
     .toArray()
     .map((row) => toSlotRecord(row.slot, row));

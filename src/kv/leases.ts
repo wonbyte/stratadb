@@ -185,7 +185,7 @@ export function getLease(
   now: number,
 ): LeaseState {
   validateLease({ name });
-  requireOwned(sql, slotOf(name));
+  requireOwned(sql, slotOf(name), [name]);
   const row = readLease(sql, name);
   if (row === null || row.expires_at <= now) {
     return { name, held: false, holder: null, token: null, expiresAt: null };
@@ -221,7 +221,7 @@ export function acquireLease(
   validateLease(lease);
   const { name, holder } = lease;
   const slot = slotOf(name);
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, [name]);
   const replay = findKeyed(sql, slot, op, now);
   const row = readLease(sql, name);
   if (replay !== null) {
@@ -283,7 +283,7 @@ export function renewLease(
   validateLease(lease);
   const { name, fencingToken } = lease;
   const slot = slotOf(name);
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, [name]);
   const replay = findKeyed(sql, slot, op, now);
   const row = readLease(sql, name);
   if (
@@ -331,7 +331,7 @@ export function releaseLease(
   validateLease(lease);
   const { name, fencingToken } = lease;
   const slot = slotOf(name);
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, [name]);
   if (findKeyed(sql, slot, op, now) !== null) {
     return { replayed: true };
   }
@@ -365,7 +365,7 @@ export function requireFence(
   if (slotOf(fence.name) !== slot) {
     throw notColocated();
   }
-  requireOwned(sql, slot);
+  requireOwned(sql, slot, [fence.name]);
   if (isRecorded(sql, slot, idempotencyKey, now)) {
     return;
   }

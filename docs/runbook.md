@@ -770,6 +770,70 @@ A target lost **after** its move committed owns the slot: an abort cannot
 help, and the slot is unavailable until the shard is back or restored
 (see "Backup and restore").
 
+## Tenant placement
+
+A placement puts one key prefix (a tenant) on shards of its own, so that
+no other tenant's traffic, storage or searches share a Durable Object
+with it ([API](api.md#tenant-placement), design in
+[architecture](architecture.md#tenant-placement)).
+
+```sh
+# 1. Make it: nothing moves yet. "shards" is 1 to 16.
+curl -s -X POST -H "$AUTH" -H 'content-type: application/json' \
+  "$URL/admin/placements" -d '{"prefix":"tenant-a/","shards":2}'
+# 2. Move its keys there, slot by slot, online.
+curl -s -X POST -H "$AUTH" "$URL/admin/placements/1/migrate"
+watch -n 5 "curl -s -H '$AUTH' $URL/admin/placements/1 | jq '{state, slotsPlaced, moves}'"
+# 3. Check: the audit counts each placed key once, on its placement's shard.
+curl -s -H "$AUTH" "$URL/admin/audit" | jq .consistent
+```
+
+**Before the first migration**, know the release floor: once a
+placement holds keys, rolling back to a release from before placements
+is not safe for reads. That release routes the placed keys to the slots'
+old owners, which no longer hold them, and reads them as missing (its
+writes of them fail: storage refuses them, THREAT-MODEL.md I62). Roll
+back only to a release that has placements. Making a placement without
+migrating it changes nothing for an older release.
+
+A migration moves one slot at a time, each in the steps of a slot move
+(the same log lines, the same `slot_migrating` answers with
+`Retry-After` for the placement's keys of the slot while it is frozen;
+the slot's other keys are not affected). It takes about as long as a
+rebalance of the placement's share of the data. While it runs, a
+rebalance, a promotion and another migration are refused (409); once any
+placement holds keys, promotions and cluster restores are refused (409
+`promotion_refused`): put keys back with `restore-keys` instead (it
+routes each key to its holder, placed or not). A rebalance after a
+migration moves the slots' other keys and keeps the placement's where
+they are.
+
+**What to watch:** `state` goes `created` → `migrating` → `placed`;
+`moves` by state; `slotsPlaced` up to 256. A move stuck in one state is
+read as in "Rebalancing" (`rebalance step failed` in the log, with the
+reason). A frozen move waits for multi-slot transactions of its slot, as
+a rebalance does. Placement shards' metrics and logs carry their names,
+`placement-<id>-shard-<n>`; their storage is in
+`GET /admin/shards/<name>/backup` like any shard's, and they are backed
+up, exported, indexed and pushed like the others.
+
+**Aborting a migration:**
+
+```sh
+curl -s -X DELETE -H "$AUTH" "$URL/admin/placements/1/migrate"
+```
+
+Every move of it that has not committed is undone (its placement shard
+drops its copy, the slot's owner serves the keys again); slots already
+committed stay placed (`state: "partial"`). Migrating again moves the
+rest. A placement none of whose keys have moved can be removed
+(`DELETE /admin/placements/1`); moving placed keys back is not supported
+yet.
+
+**Residency:** a placement's shards are in the deployment's
+jurisdiction, as every Durable Object of it. A tenant that must live in
+another jurisdiction needs a deployment of its own.
+
 ## Transfers
 
 **A client got 503 on a transfer.** Its outcome is unknown to the client.

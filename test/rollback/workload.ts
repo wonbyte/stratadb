@@ -58,6 +58,12 @@ export interface Manifest {
   >;
   readonly approvals: readonly string[];
   readonly search: { readonly prefix: string; readonly keys: string[] } | null;
+  /**
+   * A tenant placement, made and not migrated: a release before
+   * placements reads the map and the Directory with it (a migrated one
+   * is past the release floor, docs/runbook.md "Tenant placement").
+   */
+  readonly placement: { readonly id: number; readonly prefix: string } | null;
   /** Steps a release without their routes skipped. */
   readonly skipped: string[];
 }
@@ -130,6 +136,7 @@ export const FEATURES = [
   "schemas",
   "search",
   "whoami",
+  "placements",
 ] as const;
 export type Feature = (typeof FEATURES)[number];
 
@@ -642,6 +649,20 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     await put("rb-doc/c", "nothing to find here");
     search = { prefix: "rb-doc/", keys };
   }
+  let placement: Manifest["placement"] = null;
+  const placed = await steps.json(
+    "placement",
+    [201],
+    () =>
+      send("POST", "/admin/placements", {
+        body: { prefix: "rb-tenant/", shards: 1 },
+      }),
+    "placements",
+  );
+  if (placed !== null) {
+    placement = { id: placed["id"] as number, prefix: "rb-tenant/" };
+    await put("rb-tenant/doc", "a tenant's key, not moved");
+  }
   await runEveryAlarm();
   return {
     kv,
@@ -655,6 +676,7 @@ export async function populate(steps = new Steps()): Promise<Manifest> {
     changesets,
     approvals,
     search,
+    placement,
     skipped: steps.skipped,
   };
 }
@@ -837,6 +859,25 @@ export async function verify(
         "search finds what was indexed",
         results.map((result) => result["key"]).sort(),
         [...manifest.search.keys].sort(),
+      );
+    }
+  }
+  if (manifest.placement !== null) {
+    const listed = await steps.json(
+      "placements",
+      [200],
+      () => send("GET", "/admin/placements"),
+      "placements",
+    );
+    if (listed !== null) {
+      const placements = (listed["placements"] as Json[] | undefined) ?? [];
+      steps.equal(
+        "placements",
+        placements.map((entry) => ({
+          id: entry["id"],
+          prefix: entry["prefix"],
+        })),
+        [manifest.placement],
       );
     }
   }

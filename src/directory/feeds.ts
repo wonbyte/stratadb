@@ -32,11 +32,11 @@ import {
 import {
   INITIAL_SHARD_COUNT,
   initialShardMap,
-  slotsByShard,
+  allShards,
 } from "../cluster/shard-map";
 import { unwrap } from "../core/errors";
 import { errorFields, log } from "../core/log";
-import { DirectoryPromotions } from "./promotions";
+import { DirectoryPlacements } from "./placements";
 
 /** How long before shards that missed the settings are tried again. */
 export const FEED_SYNC_RETRY_MS = 60_000;
@@ -53,7 +53,7 @@ export interface FeedSync {
   readonly pending: number;
 }
 
-export abstract class DirectoryFeeds extends DirectoryPromotions {
+export abstract class DirectoryFeeds extends DirectoryPlacements {
   /** The feed settings (version 0 and nothing enabled until set). */
   getFeeds(): FeedsConfig {
     return this.readFeeds();
@@ -110,7 +110,7 @@ export abstract class DirectoryFeeds extends DirectoryPromotions {
       this.sql.exec("SELECT 1 FROM shard_map").toArray().length === 0
         ? initialShardMap(INITIAL_SHARD_COUNT)
         : this.readMap();
-    const shards = new Set<string>(slotsByShard(map).keys());
+    const shards = new Set<string>(allShards(map));
     for (const move of this.readMoves()) {
       shards.add(move.to);
     }

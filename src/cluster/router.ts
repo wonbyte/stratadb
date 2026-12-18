@@ -18,12 +18,15 @@
 
 import { DomainError, type Result } from "../core/errors";
 import { errorFields, log } from "../core/log";
-import { SLOT_COUNT, slotOf } from "../slots/partition";
+import { SLOT_COUNT } from "../slots/partition";
+import type { SlotRestriction } from "../slots/ownership";
 import { directoryStub, shardStub, type ShardStub } from "./residency";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
 import {
+  ownerOfKey,
   ownerOfSlot,
   parseShardMap,
+  prefixesNest,
   SHARD_MAP_KV_KEY,
   type ShardMap,
 } from "./shard-map";
@@ -264,7 +267,7 @@ export const NOT_COLOCATED = Symbol("not colocated");
  * when they are spread over several shards.
  */
 function sharedOwner(map: ShardMap, keys: readonly string[]): string | null {
-  const owners = new Set(keys.map((key) => ownerOfSlot(map, slotOf(key))));
+  const owners = new Set(keys.map((key) => ownerOfKey(map, key)));
   const [owner, ...others] = owners;
   return owner === undefined || others.length > 0 ? null : owner;
 }
@@ -379,7 +382,7 @@ export async function groupByOwner(
   const map = await hintedMap(source, () => sharedAuthoritativeRead(source));
   const groups = new Map<string, string[]>();
   for (const key of keys) {
-    const owner = ownerOfSlot(map, slotOf(key));
+    const owner = ownerOfKey(map, key);
     const group = groups.get(owner);
     if (group === undefined) {
       groups.set(owner, [key]);
@@ -412,18 +415,13 @@ export async function callOwner<T>(
 export interface ServedSlots {
   /** The slots the shard serves reads for, when it answered. */
   readonly servedSlots: readonly number[];
+  /**
+   * The placement restrictions of those slots (slots/ownership.ts);
+   * absent when there are none, and from a shard that predates them.
+   */
+  readonly restrictions?: readonly SlotRestriction[];
 }
 
-/**
- * Calls an IDEMPOTENT read on every shard that owns one of `slots` (every
- * slot when null), in parallel, and unwraps their Results: for a read
- * that spans shards, such as a search. Each answer names the slots its
- * shard serves; a slot no answer served (the map was stale: a slot moved
- * meanwhile) has its owner asked after reading the Directory's map, once.
- *
- * @throws DomainError for a shard's domain failure; `unavailable` when a
- *   slot was still not served (a move in progress).
- */
 /** One shard's answer to a call of {@link callEveryShard}, retried. */
 function askShard<T>(
   env: Cloudflare.Env,
@@ -433,23 +431,161 @@ function askShard<T>(
   return withRetry(() => call(shardStub(env, owner)));
 }
 
+/**
+ * One part of the data a read spanning shards must cover: a slot's keys
+ * outside every placement (`placement` null), or a slot's keys under one
+ * placement's prefix.
+ */
+interface ReadUnit {
+  readonly slot: number;
+  readonly placement: { readonly id: number; readonly prefix: string } | null;
+}
+
+/**
+ * The units a read of the keys under `prefixes` covers in `slots`. A
+ * prefix under a placement needs only that placement's units: such a read
+ * never asks the shards of the rest. With no placement in the map, one
+ * unit per slot, as before placements.
+ */
+function readUnits(
+  map: ShardMap,
+  slots: readonly number[],
+  prefixes: readonly string[] | null,
+): ReadUnit[] {
+  const placements = map.placements ?? [];
+  const relevant = placements.filter(
+    (placement) =>
+      prefixes === null ||
+      prefixes.some((prefix) => prefixesNest(placement.prefix, prefix)),
+  );
+  const onlyPlaced =
+    prefixes !== null &&
+    prefixes.length > 0 &&
+    prefixes.every((prefix) =>
+      placements.some((placement) => prefix.startsWith(placement.prefix)),
+    );
+  const units: ReadUnit[] = [];
+  for (const slot of slots) {
+    if (!onlyPlaced) {
+      units.push({ slot, placement: null });
+    }
+    for (const placement of relevant) {
+      units.push({
+        slot,
+        placement: { id: placement.id, prefix: placement.prefix },
+      });
+    }
+  }
+  return units;
+}
+
+/** The shard `map` sends a unit to. */
+function ownerOfUnit(map: ShardMap, unit: ReadUnit): string {
+  if (unit.placement !== null) {
+    const id = unit.placement.id;
+    const placed = map.placements?.find((entry) => entry.id === id)?.slots[
+      unit.slot
+    ];
+    if (placed !== undefined && placed !== null) {
+      return placed;
+    }
+  }
+  return ownerOfSlot(map, unit.slot);
+}
+
+/**
+ * Whether an answer covers a unit, by what the shard says of itself (not
+ * by the map, which may be stale): it serves the slot, and either holds
+ * all of it, or holds only the unit's placement, or has not given that
+ * placement's keys up (a slot carved for a placement still serves them
+ * until the carve is released). A slot's keys outside placements are not
+ * covered by a shard that gave up keys the read wants to a placement the
+ * map does not know: the map is older than the placement, and the read
+ * must learn of it to ask its shards.
+ */
+function covers(
+  answer: ServedSlots,
+  unit: ReadUnit,
+  map: ShardMap,
+  prefixes: readonly string[] | null,
+): boolean {
+  if (!answer.servedSlots.includes(unit.slot)) {
+    return false;
+  }
+  const restrictions = (answer.restrictions ?? []).filter(
+    (restriction) => restriction.slot === unit.slot,
+  );
+  const only = restrictions.find((restriction) => restriction.kind === "only");
+  if (unit.placement === null) {
+    return (
+      only === undefined &&
+      !restrictions.some(
+        (restriction) =>
+          restriction.kind === "carved" &&
+          restriction.state === "released" &&
+          (prefixes === null ||
+            prefixes.some((prefix) =>
+              prefixesNest(prefix, restriction.prefix),
+            )) &&
+          !(map.placements ?? []).some(
+            (placement) => placement.prefix === restriction.prefix,
+          ),
+      )
+    );
+  }
+  if (only !== undefined) {
+    return only.prefix === unit.placement.prefix;
+  }
+  const prefix = unit.placement.prefix;
+  return !restrictions.some(
+    (restriction) =>
+      restriction.kind === "carved" &&
+      restriction.prefix === prefix &&
+      restriction.state === "released",
+  );
+}
+
+/**
+ * Calls an IDEMPOTENT read on every shard that holds keys under
+ * `prefixes` (every key when null) in one of `slots` (every slot when
+ * null), in parallel, and unwraps their Results: for a read that spans
+ * shards, such as a search. Each answer names the slots its shard serves
+ * (and, for slots it serves in part, how: placements); a part no answer
+ * covered (the map was stale: a slot moved meanwhile) has its owner asked
+ * after reading the Directory's map, once. A read whose prefixes are all
+ * under placements asks only the placements' shards (THREAT-MODEL.md,
+ * I61).
+ *
+ * @throws DomainError for a shard's domain failure; `unavailable` when a
+ *   slot was still not served (a move in progress).
+ */
 export async function callEveryShard<T extends ServedSlots>(
   env: Cloudflare.Env,
   slots: readonly number[] | null,
   call: (shard: ShardStub) => Promise<Result<T>>,
+  prefixes: readonly string[] | null = null,
 ): Promise<T[]> {
   const source = mapSourceFor(env);
-  const wanted = new Set(
-    slots ?? Array.from({ length: SLOT_COUNT }, (_, slot) => slot),
-  );
+  const slotList =
+    slots ?? Array.from({ length: SLOT_COUNT }, (_, slot) => slot);
   const asked = new Set<string>();
   const answers: T[] = [];
+  let wanted: ReadUnit[] = [];
+  let known: ShardMap | null = null;
+  const covered = (unit: ReadUnit): boolean => {
+    const map = known;
+    return (
+      map !== null &&
+      answers.some((answer) => covers(answer, unit, map, prefixes))
+    );
+  };
+  const uncovered = (): ReadUnit[] => wanted.filter((unit) => !covered(unit));
   const ask = async (map: ShardMap): Promise<void> => {
-    const served = new Set(answers.flatMap((answer) => answer.servedSlots));
+    known = map;
+    wanted = readUnits(map, slotList, prefixes);
     const owners = new Set(
-      [...wanted]
-        .filter((slot) => !served.has(slot))
-        .map((slot) => ownerOfSlot(map, slot))
+      uncovered()
+        .map((unit) => ownerOfUnit(map, unit))
         .filter((owner) => !asked.has(owner)),
     );
     const results = await Promise.all(
@@ -465,13 +601,9 @@ export async function callEveryShard<T extends ServedSlots>(
     answers.push(...results);
   };
   await ask(await hintedMap(source, () => sharedAuthoritativeRead(source)));
-  const missing = (): boolean => {
-    const served = new Set(answers.flatMap((answer) => answer.servedSlots));
-    return [...wanted].some((slot) => !served.has(slot));
-  };
-  if (missing()) {
+  if (uncovered().length > 0) {
     await ask(remember(await sharedAuthoritativeRead(source)));
-    if (missing()) {
+    if (uncovered().length > 0) {
       throw new DomainError(
         "unavailable",
         "the data is being moved between shards; retry shortly",

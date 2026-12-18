@@ -56,6 +56,12 @@
  *                            application; never a token
  *   DELETE /admin/oauth/grants/<client>[/<grant>]  revoke one grant, or
  *                            every grant a client's token made
+ *   GET  /admin/placements   tenant placements and where each stands
+ *   POST /admin/placements   make one: { "prefix", "shards" } (nothing moves)
+ *   GET  /admin/placements/<id>     one placement's status
+ *   DELETE /admin/placements/<id>   forget one whose keys never moved
+ *   POST /admin/placements/<id>/migrate    move its keys to its shards
+ *   DELETE /admin/placements/<id>/migrate  abort the moves not committed
  *   ...  /admin/shards/<name>/...   backups of one shard (routes/backup.ts)
  */
 
@@ -68,6 +74,14 @@ import {
 } from "../operator/cluster-restore";
 import type { Directory } from "../directory/directory";
 import type { AbortReport, RebalancePlan } from "../directory/moves";
+import type {
+  PlacementMigration,
+  PlacementStatus,
+} from "../directory/placements";
+import {
+  validatePlacementId,
+  validatePlacementPrefix,
+} from "../cluster/shard-map";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import {
   dispatch,
@@ -140,6 +154,95 @@ import { utf8ByteLength } from "../core/validation";
 
 function directory(env: Cloudflare.Env): DurableObjectStub<Directory> {
   return directoryStub(env);
+}
+
+// Tenant placements (src/directory/placements.ts)
+
+/** Every placement and where it stands. Read-only: retried. */
+async function getPlacements(ctx: RequestContext): Promise<Response> {
+  const placements = await withRetry(
+    async (): Promise<PlacementStatus[]> =>
+      await directory(ctx.env).listPlacements(),
+  );
+  return jsonResponse(200, { placements });
+}
+
+/**
+ * Makes a placement; nothing moves yet. Safe to retry: the same prefix
+ * and count answer the placement made.
+ */
+async function postPlacement(ctx: RequestContext): Promise<Response> {
+  const body = await readJsonObject(ctx.request);
+  const prefix = validatePlacementPrefix(body["prefix"]);
+  const shards = body["shards"] ?? 1;
+  if (typeof shards !== "number") {
+    throw new DomainError("invalid_request", "shards must be a number");
+  }
+  const status = unwrap(
+    await withRetry(
+      async (): Promise<Result<PlacementStatus>> =>
+        await directory(ctx.env).createPlacement(prefix, shards),
+    ),
+  );
+  return jsonResponse(201, status);
+}
+
+/** One placement's status. Read-only: retried. */
+async function getPlacement(
+  ctx: RequestContext,
+  id: number,
+): Promise<Response> {
+  const status = unwrap(
+    await withRetry(
+      async (): Promise<Result<PlacementStatus>> =>
+        await directory(ctx.env).placementStatus(id),
+    ),
+  );
+  return jsonResponse(200, status);
+}
+
+/**
+ * Forgets a placement whose keys never moved. Called once, not retried:
+ * a repeat after it was removed would answer `not_found`.
+ */
+async function deletePlacement(
+  ctx: RequestContext,
+  id: number,
+): Promise<Response> {
+  const removed = unwrap(await directory(ctx.env).removePlacement(id));
+  return jsonResponse(200, removed);
+}
+
+/**
+ * Starts moving a placement's keys to its shards and answers 202: the
+ * Directory's alarm does the work; follow it with GET
+ * /admin/placements/<id>. A repeat answers the plan under way.
+ */
+async function postMigration(
+  ctx: RequestContext,
+  id: number,
+): Promise<Response> {
+  const plan = unwrap(
+    await withRetry(
+      async (): Promise<Result<PlacementMigration>> =>
+        await directory(ctx.env).migratePlacement(id),
+    ),
+  );
+  return jsonResponse(202, plan);
+}
+
+/** Aborts a placement's migration; the alarm undoes it. Idempotent. */
+async function deleteMigration(
+  ctx: RequestContext,
+  id: number,
+): Promise<Response> {
+  const report = unwrap(
+    await withRetry(
+      async (): Promise<Result<PlacementMigration>> =>
+        await directory(ctx.env).abortPlacementMigration(id),
+    ),
+  );
+  return jsonResponse(202, report);
 }
 
 /** Read-only, so it goes through the retry policy. */
@@ -778,6 +881,22 @@ export function handleAdmin(
     }
     return null;
   }
+  if (first === "placements" && name !== undefined && rest.length === 0) {
+    const id = validatePlacementId(name);
+    if (action === undefined) {
+      return dispatch(ctx, {
+        GET: () => getPlacement(ctx, id),
+        DELETE: () => deletePlacement(ctx, id),
+      });
+    }
+    if (action === "migrate") {
+      return dispatch(ctx, {
+        POST: () => postMigration(ctx, id),
+        DELETE: () => deleteMigration(ctx, id),
+      });
+    }
+    return null;
+  }
   if (first === "search" || first === "push") {
     // The feeds (search index, change push): routes/backup.ts.
     return handleFeedAdmin(ctx, first, segments.slice(1));
@@ -831,6 +950,9 @@ export function handleAdmin(
   }
   if (segments[0] === "shard-map") {
     return dispatch(ctx, { GET: getShardMap });
+  }
+  if (segments[0] === "placements") {
+    return dispatch(ctx, { GET: getPlacements, POST: postPlacement });
   }
   if (segments[0] === "rebalance") {
     return dispatch(ctx, { POST: postRebalance, DELETE: deleteRebalance });

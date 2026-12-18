@@ -170,6 +170,17 @@ async function plan(
       "slots are being moved or promoted; try again once that is done",
     );
   }
+  if (
+    (status.map.placements ?? []).some((placement) =>
+      placement.slots.some((owner) => owner !== null),
+    )
+  ) {
+    // Its copies could not be promoted (promotions.ts): say so first.
+    throw new DomainError(
+      "promotion_refused",
+      "tenant placements hold keys: a cluster restore is not supported with placements yet; restore single keys with POST /admin/restore-keys",
+    );
+  }
   // semguard: -keys-compared-in-sqlite-order -- shard names are ASCII: UTF-16 order is SQLite's
   return [...slotsByShard(status.map).keys()].sort().map((source) => ({
     source,

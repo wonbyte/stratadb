@@ -384,6 +384,13 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
         "slots are being moved; promote once the rebalance is done",
       );
     }
+    if (this.hasPlacedSlots()) {
+      // A copy restored from a backup has no placement restrictions
+      // (they are not data): it would serve keys a placement holds.
+      return refuse(
+        "tenant placements hold keys: promoting restored copies is not supported with placements yet",
+      );
+    }
     if (facts.length === 0) {
       return refuse("no copies named");
     }
@@ -499,6 +506,13 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       throw new DomainError(
         "rebalance_in_progress",
         "slots are being moved; promote once the rebalance is done",
+      );
+    }
+    if (this.hasPlacedSlots()) {
+      // A copy restored from a backup has no placement restrictions
+      // (they are not data): it would serve keys a placement holds.
+      return refuse(
+        "tenant placements hold keys: promoting restored copies is not supported with placements yet",
       );
     }
     const map = this.readMap();

@@ -109,6 +109,9 @@ const BREAKERS: Record<string, () => Promise<Manifest>> = {
   "search finds what was indexed": changed((copy) => {
     copy.search = { prefix: "rb-doc/", keys: ["rb-doc/a"] };
   }),
+  placements: changed((copy) => {
+    copy.placement = { id: 1, prefix: "rb-other/" };
+  }),
   "change set": changed((copy) => {
     const [id] = Object.keys(copy.changesets);
     const entry = id === undefined ? undefined : copy.changesets[id];

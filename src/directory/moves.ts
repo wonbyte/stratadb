@@ -45,7 +45,7 @@ export interface AbortReport {
 export const ABORT_TARGET_MAX_FAILURES = 30;
 
 /** A fence higher than every one handed out before. */
-function nextFence(sql: SqlStorage): number {
+export function nextFence(sql: SqlStorage): number {
   return sql
     .exec<{
       last: number;
@@ -266,6 +266,12 @@ export abstract class DirectoryMoves extends DirectoryStore {
       throw new DomainError(
         "rebalance_in_progress",
         "a promotion of a restored copy is in progress",
+      );
+    }
+    if (this.readMoves().some((move) => move.placement !== undefined)) {
+      throw new DomainError(
+        "rebalance_in_progress",
+        "a placement's keys are being moved; rebalance once that is done",
       );
     }
     if (this.readMoves().length > 0) {
