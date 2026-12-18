@@ -5,11 +5,18 @@
 % it must not be able to approve it itself. `Coordinator.decideApproval`
 % is called from one place, `decideApprovalRoute` in src/routes/admin.ts,
 % behind the admin token (I2, I11); no data route, the MCP server or any
-% other function in src/ calls it. CONTRIBUTING.md, "Security rules".
+% other function in src/ calls it. So too a change set (I50): it writes
+% an agent's staged keys only when an operator approves it, and
+% `Coordinator.decideChangeset` is called only from `decideChangesetRoute`
+% in src/routes/admin.ts. CONTRIBUTING.md, "Security rules".
 
 found(File, Line, "decideApproval") :-
   ts:expr(_, W, call, decideApproval, File, Line),
   startsWith(File, "src/"),
   W != "src/routes/admin.ts#decideApprovalRoute".
+found(File, Line, "decideChangeset") :-
+  ts:expr(_, W, call, decideChangeset, File, Line),
+  startsWith(File, "src/"),
+  W != "src/routes/admin.ts#decideChangesetRoute".
 
 found(File, Line, What)

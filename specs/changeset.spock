@@ -1,0 +1,299 @@
+// A change set: key-value writes an agent stages for an operator's
+// review (src/coordinator/changesets.ts: propose, decide, apply, end and
+// the alarm's recover; src/routes/changesets.ts, src/routes/admin.ts).
+//
+// Staging writes nothing and locks nothing: the record keeps the writes
+// and the version each key had then. Three things can end the wait, each
+// a compare-and-set on the change set still pending: the operator
+// approves (only before it expires: one that comes later expires it
+// instead), the operator rejects, or the alarm finds it expired. Approved,
+// the writes are applied as one commit under the change set's own
+// idempotency key, conditioned on every key still being at its staged
+// version: committed, it is `applied`; refused because a key changed, it
+// is `conflicted`. A commit whose answer is lost (the call failed, the
+// object was evicted) leaves the change set approved, and the alarm runs
+// the same commit again: the shard's record of the key replays it.
+//
+// What must hold: of approve, reject and expiry exactly one takes
+// effect; the writes are applied at most once, only on an approval given
+// before the expiry, and never over a write made by anyone else after the
+// staging; the outcome says what happened (applied means written once;
+// rejected, expired and conflicted mean nothing written).
+//
+// Abstracted away: the keys (one flag stands for "some staged key was
+// written by someone else since the staging", one counter for the writes
+// applied together: the commit is atomic, kv.ts and specs/transfer.spock
+// for its two-phase form across slots); the commit's own record expiring
+// a day after it (modelled only once the change set has an outcome,
+// which happens within the alarm's retries, long before); and the clock
+// but for one step, the expiry passing.
+
+// Whether approve checks the expiry in the same step as the state.
+const EXPIRY_CHECKED: Bool;
+// Whether each decision is a compare-and-set on the change set pending.
+const DECISIONS_CAS: Bool;
+// Whether the commit requires every key at its staged version.
+const VERSION_CONDITIONS: Bool;
+
+type Status =
+    | Pending
+    | Approved
+    | Applied
+    | Rejected
+    | Expired
+    | Conflicted
+
+struct State {
+    status: Status,
+    past_expiry: Bool,
+    // Someone else wrote a staged key after the staging.
+    other_write: Bool,
+    // The shard holds the record of the change set's commit key.
+    key_recorded: Bool,
+    // How many times the staged writes were applied.
+    applied: 0..=2,
+    // Whether they were applied over someone else's later write.
+    over_other: Bool,
+    // How many decisions took effect.
+    decisions: 0..=3,
+    // Whether an approve took effect after the expiry.
+    approved_late: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            status: Pending,
+            past_expiry: false,
+            other_write: false,
+            key_recorded: false,
+            applied: 0,
+            over_other: false,
+            decisions: 0,
+            approved_late: false,
+        }
+    }
+
+    // A decision may take effect: with the compare-and-set, only on a
+    // change set still pending.
+    fn open(self) -> Bool {
+        !DECISIONS_CAS || self.status == Pending
+    }
+
+    fn terminal(self) -> Bool {
+        self.status == Applied
+        || self.status == Rejected
+        || self.status == Expired
+        || self.status == Conflicted
+    }
+
+    // Whether the commit's conditions hold: no staged key moved, by
+    // anyone else or by an earlier application of these writes.
+    fn versions_hold(self) -> Bool {
+        !VERSION_CONDITIONS || (!self.other_write && self.applied == 0)
+    }
+
+    // ---- The decisions ------------------------------------------------------
+
+    action approve(self) -> State {
+        require self.open() && self.decisions < 3;
+        if EXPIRY_CHECKED && self.past_expiry {
+            // Too late: expires it instead.
+            Self {
+                ..self,
+                status: Expired,
+                decisions: self.decisions + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                status: Approved,
+                decisions: self.decisions + 1,
+                approved_late: self.approved_late || self.past_expiry,
+            }
+        }
+    }
+
+    action reject(self) -> State {
+        require self.open() && self.decisions < 3;
+        Self {
+            ..self,
+            status: Rejected,
+            decisions: self.decisions + 1,
+        }
+    }
+
+    action expire(self) -> State {
+        require self.past_expiry && self.open() && self.decisions < 3;
+        Self {
+            ..self,
+            status: Expired,
+            decisions: self.decisions + 1,
+        }
+    }
+
+    action tick(self) -> State {
+        require !self.past_expiry;
+        Self {
+            ..self,
+            past_expiry: true,
+        }
+    }
+
+    // ---- The world ----------------------------------------------------------
+
+    // Another client writes a staged key, at any time.
+    action write_elsewhere(self) -> State {
+        require !self.other_write;
+        Self {
+            ..self,
+            other_write: true,
+        }
+    }
+
+    // ---- The commit ---------------------------------------------------------
+
+    // The commit, with its answer: a replay of a recorded commit, a
+    // conflict, or the writes applied.
+    action apply(self) -> State {
+        require self.status == Approved;
+        if self.key_recorded {
+            Self {
+                ..self,
+                status: Applied,
+            }
+        } else if !self.versions_hold() {
+            Self {
+                ..self,
+                status: Conflicted,
+            }
+        } else {
+            // Bounds the counter in the bug models, which stop at 2.
+            require self.applied < 2;
+            Self {
+                ..self,
+                status: Applied,
+                applied: self.applied + 1,
+                over_other: self.over_other || self.other_write,
+                key_recorded: true,
+            }
+        }
+    }
+
+    // The commit applied, but its answer lost: the change set stays
+    // approved and the alarm runs the commit again (apply).
+    action apply_lost(self) -> State {
+        require self.status == Approved && !self.key_recorded;
+        // `applied < 2` bounds the counter in the bug models.
+        require self.versions_hold() && self.applied < 2;
+        Self {
+            ..self,
+            applied: self.applied + 1,
+            over_other: self.over_other || self.other_write,
+            key_recorded: true,
+        }
+    }
+
+    // The shard forgets the commit's key, a day later.
+    action forget_key(self) -> State {
+        require self.key_recorded && self.terminal();
+        Self {
+            ..self,
+            key_recorded: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.approve(),
+            self.reject(),
+            self.expire(),
+            self.tick(),
+            self.write_elsewhere(),
+            self.apply(),
+            self.apply_lost(),
+            self.forget_key(),
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn one_decision(self) -> Bool {
+        self.decisions <= 1
+    }
+
+    fn applied_at_most_once(self) -> Bool {
+        self.applied <= 1
+    }
+
+    fn never_over_a_later_write(self) -> Bool {
+        !self.over_other
+    }
+
+    fn applied_only_when_approved_in_time(self) -> Bool {
+        self.applied == 0 || !self.approved_late
+    }
+
+    fn outcome_says_what_happened(self) -> Bool {
+        (self.status != Applied || self.applied == 1)
+        && (
+            (self.status != Rejected && self.status != Expired && self.status != Conflicted)
+            || self.applied == 0
+        )
+    }
+}
+
+model fixed {
+    const EXPIRY_CHECKED = true;
+    const DECISIONS_CAS = true;
+    const VERSION_CONDITIONS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::one_decision,
+        State::applied_at_most_once,
+        State::never_over_a_later_write,
+        State::applied_only_when_approved_in_time,
+        State::outcome_says_what_happened,
+    ];
+    deadlock = false;
+}
+
+// An approve that does not look at the clock in its own step: the
+// operator approves a change set that has expired but that the alarm has
+// not expired yet, and its writes are applied on an approval no longer
+// valid.
+model approve_after_expiry {
+    ..fixed;
+    const EXPIRY_CHECKED = false;
+    expect = invariant(State::applied_only_when_approved_in_time);
+}
+
+// A commit without the version conditions: the writes are applied over
+// a write someone made after the staging, which the reviewer never saw.
+model no_version_conditions {
+    ..fixed;
+    const VERSION_CONDITIONS = false;
+    expect = invariant(State::never_over_a_later_write);
+}
+
+// Decisions without the compare-and-set: two operators approve the same
+// change set (or one approves after another rejected), and two decisions
+// take effect.
+model no_compare_and_set {
+    ..fixed;
+    const DECISIONS_CAS = false;
+    expect = invariant(State::one_decision);
+}
+
+// A second approve of an applied change set, once the commit's key is
+// forgotten, with no version conditions to stop it: the writes are
+// applied twice.
+model double_approve {
+    ..fixed;
+    const DECISIONS_CAS = false;
+    const VERSION_CONDITIONS = false;
+    // Two decisions are this model's premise; what it checks is the writes.
+    invariants = [State::applied_at_most_once];
+    expect = invariant(State::applied_at_most_once);
+}

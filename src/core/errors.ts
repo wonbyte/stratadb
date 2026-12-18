@@ -50,6 +50,8 @@ export const ERROR_CODES = [
   "queue_full",
   "budget_exceeded",
   "approval_refused",
+  "changeset_required",
+  "schema_violation",
   "overloaded",
   "unavailable",
   "misconfigured",

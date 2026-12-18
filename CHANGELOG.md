@@ -10,6 +10,44 @@ changes.
 
 ### Unreleased
 
+- Change sets: an agent stages key-value writes for a person's review
+  (`POST /changesets`, Idempotency-Key required; MCP `changeset_propose`)
+  and nothing is written or locked. The answer's `diff` shows per key its
+  version, bounded previews of its value now and proposed, `change`
+  (`created`, `updated`, `deleted`, `none`), the JSON `fields` an update
+  changes, and any schema warnings. An operator lists them
+  (`GET /admin/changesets[/<id>]`) and approves or rejects one with an
+  optional `note` (`POST /admin/changesets/<id>/approve|reject`);
+  approved, the writes are applied as ONE commit, only if every key is
+  still at its staged version (otherwise `conflicted`, nothing written),
+  at most once, recorded as the proposer's. Exactly one of approve,
+  reject and expiry (60 seconds to 7 days, default a day) takes effect.
+  The agent follows its own with `GET /changesets/<id>` (MCP
+  `changeset_status`), the operator's note included. A client's new
+  policy field `requireChangesets: { prefixes }` refuses direct writes
+  under those prefixes (`PUT`/`DELETE /kv`, commits, undo, their MCP
+  tools) with the new error `changeset_required` (403). Staging counts as
+  one write against a budget; a dry run stages nothing. Kept in the
+  coordinator pool (coordinator migration 10); modelled in
+  `specs/changeset.spock` (THREAT-MODEL.md S14, I50-I52).
+- Key schemas: JSON Schemas per key prefix, stored by the operator
+  (`GET /admin/schemas`, `PUT`/`DELETE /admin/schemas/<prefix>`) in
+  Workers KV and enforced on every key-value write path (`PUT /kv`, commit
+  writes, change sets when staged and when approved, dry runs) before any
+  shard call, by the longest matching prefix. A violation is the new
+  error `schema_violation` (422) with `violations` (key, JSON Pointer,
+  keyword, never the value). A hand-written subset of JSON Schema (type,
+  properties, required, additionalProperties, items, enum, const, numeric
+  bounds, lengths in code points, pattern, minItems/maxItems), anything
+  else refused when stored; patterns run on a linear-time NFA, so no
+  schema can stall a write. Large values are checked up to 1 MiB. A
+  schema can be tried first in warn mode (`?mode=warn`): violations are
+  written and reported (`schemaWarnings`, `X-Stratadb-Schema-Warnings`).
+  Agents read the schemas that apply to their keys, with a plain-language
+  `summary`, at `GET /schemas` (MCP `schema_get`, resource
+  `stratadb://schema/{prefix}`). Undo is exempt (THREAT-MODEL.md S14,
+  I53-I54).
+
 - OAuth 2.1 for the MCP server, so hosted agents (claude.ai custom
   connectors, other MCP clients) can connect to `/mcp` without being handed
   a token. Off by default: the runtime configuration's new `oauthEnabled`
@@ -1438,6 +1476,14 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- `changesets.propose(writes, { ttlSeconds?, idempotencyKey?, dryRun? })`
+  and `changesets.status(id)`: stage writes for an operator's review and
+  follow them (`Changeset`, `ChangesetDiffEntry`); `schemas(prefix?)`
+  lists the key schemas that apply (`KeySchema`, with `summary`). New
+  error codes `changeset_required` and `schema_violation` (its
+  `details.violations`). `put` and `transactions.commit` results carry
+  `schemaWarnings` (empty unless a candidate schema reported some).
 
 - `ledger.transfer` answers a transfer held for approval with
   `status: "pending_approval"`, its `approvalId` and `expiresAt` (a

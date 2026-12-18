@@ -123,7 +123,8 @@ agents](api.md#guard-rails-for-agents)):
   "policy": {
     "approval": { "transferOverMinor": 100000 },
     "budget": { "transferMinorPerDay": 5000000, "writesPerHour": 2000 },
-    "delegation": true
+    "delegation": true,
+    "requireChangesets": { "prefixes": ["{config}:"] }
   }
 }
 ```
@@ -144,6 +145,59 @@ agents](api.md#guard-rails-for-agents)):
   (an hour by default, a day at most), and revoke it when the sub-agent
   is done (`DELETE /tokens/<id>`, MCP `token_revoke`). A minted token
   cannot mint.
+- **Change sets.** Under a prefix in `requireChangesets`, a direct write
+  answers 403 `changeset_required`. See below.
+
+## Propose changes for review
+
+A change set lets an agent show a person what it wants to change before
+anything is written ([Change sets](api.md#change-sets)). Any agent can
+use one for a change a person should see first. Under a prefix in its
+client's `requireChangesets`, it is the only way to write.
+
+1. Stage the writes with `POST /changesets` (MCP `changeset_propose`).
+   Use the same `writes` as a commit, at most 16, plus an
+   `Idempotency-Key`. Nothing is written and nothing is locked. The
+   answer has an `id`, `status: "pending"`, `expiresAt` and a `diff`. For
+   each key, the diff shows its version now, previews of its value now
+   and of the proposed value, `change` (`created`, `updated`, `deleted`
+   or `none`), and for a JSON object or array the `fields` that change.
+   Show that diff to the user if they are watching.
+2. Follow the change set with `GET /changesets/<id>` (MCP
+   `changeset_status`). Poll slowly; a decision can take hours.
+   - `applied`: written as one commit. `versions` has each key's new
+     version.
+   - `conflicted`: a key changed after you staged, and nothing was
+     written. `changed` lists the keys that moved. Re-read them, then
+     propose again if the change still makes sense.
+   - `rejected` or `expired`: nothing was written. Read the operator's
+     `note`; it may say why.
+3. Never write around a refusal. Do not split the writes, and do not try
+   another route: the commit, the undo and the MCP tools all check the
+   same policy.
+
+An agent cannot approve its own change set. No data token can.
+
+## Shape values to their schema
+
+An operator can give a key prefix a JSON Schema
+([Key schemas](api.md#key-schemas)). A value written under that prefix
+must be JSON that matches it, or the write answers 422
+`schema_violation`. Each entry of `violations` gives a JSON Pointer
+(`path`) and the `keyword` that failed. Fix the value and send it again.
+
+- **Read the schema before writing.** Call `GET /schemas?prefix=<prefix>`
+  (MCP `schema_get`, resource `stratadb://schema/{prefix}`). Each schema
+  comes with a `summary` in plain lines, such as
+  `/name: string; 1 to 64 characters`.
+- **Fix warnings early.** A schema under trial (a `candidate`) refuses
+  nothing; instead the answer carries `schemaWarnings` and an
+  `X-Stratadb-Schema-Warnings` header. The candidate may be enforced
+  soon, so fix those values now.
+- **Lengths count characters.** `minLength` and `maxLength` count Unicode
+  characters, so an emoji is one.
+- **Undo is exempt.** An undo puts back what was there before, even if it
+  no longer matches.
 
 ## First call: whoami
 
@@ -291,7 +345,8 @@ transaction read, 16 writes in a commit; a listing or feed page of at most
 
 No data token, and so no agent, reaches `/admin`: it cannot create or
 delete clients, change the configuration, rebalance, back up, restore,
-audit or approve a transfer held for approval. No MCP tool calls an operator route. An agent sees only the keys
+audit, approve a transfer held for approval, decide a change set or set
+a key schema. No MCP tool calls an operator route. An agent sees only the keys
 and accounts its scope names, and a read-only agent changes nothing.
 
 ## For operators
@@ -304,6 +359,13 @@ and accounts its scope names, and a read-only agent changes nothing.
 - **Hold large transfers for a person** with an approval policy, and cap
   what an agent can spend or write with a budget; decide pending
   approvals as in the [runbook](runbook.md#transfer-approvals).
+- **Review an agent's writes before they land.** Give its client
+  `requireChangesets` for the prefixes that matter. Then review its
+  change sets as described in the
+  [runbook](runbook.md#reviewing-change-sets), and leave a `note` that
+  the agent will read.
+- **Keep values in shape** with [key schemas](runbook.md#key-schemas).
+  Try a new schema in warn mode first, then enforce it.
 - **Keep tokens out of prompts and logs.** Put the token in the MCP
   client's configuration or an environment variable, never in a prompt,
   a chat or a file the agent can read back and repeat. stratadb itself

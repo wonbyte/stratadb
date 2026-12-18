@@ -22,8 +22,12 @@
 % followed); and `coordinatorFor(...)` is only ever the receiver of a
 % `.run(...)` (a transfer), `.propose(...)` (a transfer that waits for an
 % operator's approval: it can only hold the money, never decide it),
-% `.transferStatus(...)` (a read of one) or `.runKv(...)` (a multi-slot
-% commit) call; never `decideApproval`, an operator's (I32). A
+% `.transferStatus(...)` (a read of one), `.runKv(...)` (a multi-slot
+% commit) or `.proposeChangeset(...)` (staging a change set, which writes
+% no key) call; never `decideApproval`, an operator's (I32); and
+% `coordinatorOfChangeset(...)` only of a `.changesetStatus(...)` call (a
+% read of the caller's own change set), never `decideChangeset` or
+% `changesetForReview`, an operator's (I50). A
 % new data RPC is added to the list here, where a reviewer sees it.
 % CONTRIBUTING.md, "Security rules".
 
@@ -81,11 +85,26 @@ coordinator_call(C, File, Line) :-
 run_receiver(C) :-
   ts:expr(M, _, member, P, _, _),
   ts:operand(M, 0, C),
-  matchesRegex(P, "^(run|runKv|propose|transferStatus)$"),
+  matchesRegex(P, "^(run|runKv|propose|transferStatus|proposeChangeset)$"),
   ts:expr(Call, _, call, P, _, _),
   ts:operand(Call, 0, M).
-found(File, Line, "coordinatorFor used but to run, runKv, propose or transferStatus") :-
+found(File, Line, "coordinatorFor used but to run, runKv, propose, transferStatus or proposeChangeset") :-
   coordinator_call(C, File, Line),
   !run_receiver(C).
+
+% A change set's coordinator, taken by its id, asked only for the status.
+changeset_coordinator(C, File, Line) :-
+  ts:expr(C, _, call, _, File, Line),
+  data_route(File),
+  ts:operand(C, 0, Callee),
+  ts:names(Callee, "src/coordinator/coordinator.ts#coordinatorOfChangeset").
+status_receiver(X) :-
+  ts:expr(M, _, member, "changesetStatus", _, _),
+  ts:operand(M, 0, X),
+  ts:expr(Call, _, call, "changesetStatus", _, _),
+  ts:operand(Call, 0, M).
+found(File, Line, "coordinatorOfChangeset used but to read changesetStatus") :-
+  changeset_coordinator(C, File, Line),
+  !status_receiver(C).
 
 found(File, Line, What)

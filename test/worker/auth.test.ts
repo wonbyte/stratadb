@@ -940,11 +940,13 @@ describe("client scopes", () => {
           writesPerHour: Number.MAX_SAFE_INTEGER,
         },
         delegation: true,
+        // As many change set prefixes as a scope has key prefixes.
+        requireChangesets: { prefixes: keys },
       },
     });
     expect(body.length).toBeGreaterThan(60_000);
     expect(body.length).toBeLessThanOrEqual(MAX_CREATE_CLIENT_BODY_BYTES);
-    expect(MAX_CREATE_CLIENT_BODY_BYTES, "as docs/api.md says").toBe(93_087);
+    expect(MAX_CREATE_CLIENT_BODY_BYTES, "as docs/api.md says").toBe(154_588);
     const created = await call("/admin/clients", {
       method: "POST",
       headers: { "content-type": "application/json" },
