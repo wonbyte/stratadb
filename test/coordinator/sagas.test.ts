@@ -27,6 +27,8 @@ import {
   type ChaosStats,
 } from "../support/chaos";
 import { runtimeNow } from "../support/clock";
+import type { Result } from "../../src/core/errors";
+import type { KvTxnOutcome } from "../../src/coordinator/kv-commits";
 import { call, unique } from "../support/helpers";
 
 /** Fault rates a test changes as it goes. */
@@ -144,20 +146,16 @@ function submission(steps: readonly SagaStepPlan[]): SagaSubmission {
 async function withEngine<T>(
   faulty: Cloudflare.Env,
   work: (engine: SagaEngine) => Promise<T>,
+  runKv: () => Promise<Result<KvTxnOutcome>> = () =>
+    Promise.reject(new Error("single-slot steps only")),
 ): Promise<T> {
   const stub = poolStub();
   return runInDurableObject(stub, async (_instance, state) => {
-    const engine = new SagaEngine(
-      state.storage,
-      faulty,
-      () => POOL,
-      () => Promise.reject(new Error("single-slot steps only")),
-      {
-        run: () => Promise.reject(new Error("no transfers")),
-        propose: () => Promise.reject(new Error("no transfers")),
-        status: () => Promise.reject(new Error("no transfers")),
-      },
-    );
+    const engine = new SagaEngine(state.storage, faulty, () => POOL, runKv, {
+      run: () => Promise.reject(new Error("no transfers")),
+      propose: () => Promise.reject(new Error("no transfers")),
+      status: () => Promise.reject(new Error("no transfers")),
+    });
     return work(engine);
   });
 }
@@ -347,6 +345,45 @@ describe("a step in doubt for too long, or refused on a resend", () => {
     expect(stuck.steps[0]?.state).toBe("running");
     // Not sent again: their write stands.
     expect((await read(key))?.value).toBe("theirs");
+  });
+
+  it("is stuck in doubt, not failed, when a commit across slots was decided but its parts' records are gone", async () => {
+    const tag = unique("np");
+    const first = `{${tag}}:a`;
+    const [b, c] = [`{${tag}-b}:b`, `{${tag}-c}:c`];
+    const id = await withEngine(
+      env,
+      async (engine) => {
+        const started = engine.submit(
+          submission([
+            kvStep([{ key: first, value: "one" }]),
+            kvStep([
+              { key: b, value: "two" },
+              { key: c, value: "two" },
+            ]),
+          ]),
+          "test",
+        );
+        await engine.drive(started.id, "test");
+        return started.id;
+      },
+      // kv-commits' answer for a transaction it decided committed whose
+      // parts' prepared rows and records are gone: its writes may be in.
+      () =>
+        Promise.resolve({
+          ok: false,
+          error: {
+            code: "transaction_not_prepared",
+            reason: "committed; the part in slot 1 had no prepared part",
+          },
+        }),
+    );
+    const stuck = await view(id);
+    // Review: this was "failed", and the first step compensated, though
+    // the second's writes may have landed.
+    expect(stuck).toMatchObject({ state: "stuck", stuckReason: "in_doubt" });
+    expect(stuck.steps.map((step) => step.state)).toEqual(["done", "running"]);
+    expect((await read(first))?.value).toBe("one");
   });
 
   it("is stuck in doubt, not failed, when a resend is refused on a version; an operator's retry plans it again", async () => {

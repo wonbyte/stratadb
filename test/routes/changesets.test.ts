@@ -872,6 +872,34 @@ describe("a proposer suspended after the operator's check", () => {
     expect(recovered.state).toBe("conflicted");
     expect(recovered.failure?.code).toBe("client_suspended");
     expect(await valueOf(key)).toBeNull();
+    // Its commit, sent before and still on its way, arrives now at a shard
+    // the suspension has not reached: refused for good, since the release
+    // settled its key on the shard (review, I64: a dry run had said "not
+    // in" and left the key free for it to land).
+    const fingerprint = await runInDurableObject(
+      coordinatorOfChangeset(env, pending.id),
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{
+            fingerprint: string;
+          }>("SELECT fingerprint FROM changesets WHERE id = ?", pending.id)
+          .one().fingerprint,
+    );
+    const late = await shardStub(initialOwner(key)).commitKeys(
+      {
+        reads: [{ key, version: null }],
+        writes: [{ key, value: "v", expiresAt: null }],
+        idempotencyKey: changesetCommitKey(pending.id),
+        fingerprint,
+        by: agent.name,
+      },
+      "late",
+    );
+    expect(late).toMatchObject({
+      ok: false,
+      error: { code: "idempotency_conflict" },
+    });
+    expect(await valueOf(key)).toBeNull();
 
     // Decided before: finished, and the record says so.
     expect((await recover(done.id)).state).toBe("applied");

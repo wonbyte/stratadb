@@ -20,6 +20,8 @@
 % `branchWrite`, `branchDiff`, `freezeBranch`, `reopenBranch`,
 % `markBranchProposed`, `discardBranch`, `branchProposalKey`: each acts
 % only on the calling client's branch and writes only the branch tables, I65, I66);
+% `commitNote` (a read of the record and note of the caller's own commit,
+% under its client-scoped Idempotency-Key, for an undo's replay);
 % dry runs, which write nothing (src/shard/base.ts `rehearse`, semguard
 % dry-runs-write-nothing): `dryRunPut`, `dryRunDelete`, `dryRunCommit`,
 % `dryRunKvPart`, `dryRunCreateAccount`, `dryRunTransfer` and
@@ -32,7 +34,10 @@
 % commit) or `.proposeChangeset(...)` (staging a change set, which writes
 % no key) call, and in src/routes/branches.ts only, of
 % `.reserveBranchDiscard(...)` (holding a stuck branch proposal's own key
-% against staging, for its discard; it writes no key either); never `decideApproval`, an operator's (I32); and
+% against staging, for its discard; it writes no key either), and in
+% src/routes/undo.ts only, of `.kvCommittedNote(...)` (a read of the
+% caller's own committed undo, under its client-scoped key, for its
+% replay); never `decideApproval`, an operator's (I32); and
 % `coordinatorOfChangeset(...)` only of a `.changesetStatus(...)` call (a
 % read of the caller's own change set), never `decideChangeset` or
 % `changesetForReview`, an operator's (I50). A
@@ -60,7 +65,7 @@ allowed("searchText"). allowed("searchCheck").
 allowed("createBranch"). allowed("branchRead"). allowed("branchScan").
 allowed("branchWrite"). allowed("branchDiff"). allowed("freezeBranch").
 allowed("reopenBranch"). allowed("markBranchProposed"). allowed("discardBranch").
-allowed("branchProposalKey").
+allowed("branchProposalKey"). allowed("commitNote").
 
 owner_call(C, File, Line) :-
   ts:expr(C, _, call, _, File, Line),
@@ -100,6 +105,11 @@ run_receiver(C) :-
   ts:operand(M, 0, C),
   matchesRegex(P, "^(run|runKv|propose|transferStatus|proposeChangeset)$"),
   ts:expr(Call, _, call, P, _, _),
+  ts:operand(Call, 0, M).
+run_receiver(C) :-
+  ts:expr(M, _, member, "kvCommittedNote", "src/routes/undo.ts", _),
+  ts:operand(M, 0, C),
+  ts:expr(Call, _, call, "kvCommittedNote", _, _),
   ts:operand(Call, 0, M).
 run_receiver(C) :-
   ts:expr(M, _, member, "reserveBranchDiscard", "src/routes/branches.ts", _),

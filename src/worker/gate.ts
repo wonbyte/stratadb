@@ -65,9 +65,13 @@ import {
   type SuspensionTerms,
   type SuspendOutcome,
 } from "../budget/gate";
-import { isMissingMethod } from "../directory/promotions";
 import type { SuspensionFanout } from "../directory/suspensions";
-import { DomainError, RetryLaterError, type ErrorCode } from "../core/errors";
+import {
+  DomainError,
+  isMissingMethod,
+  RetryLaterError,
+  type ErrorCode,
+} from "../core/errors";
 import { errorFields, log, logRef } from "../core/log";
 import { routeNameOf } from "../core/observability";
 import {

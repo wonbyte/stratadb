@@ -519,6 +519,17 @@ and the docs site do not ship in the Worker.
     on (A7), the source marks the history the promotion discarded on its stream (a `superseded` record
     per slot, or for every slot in a cluster promotion, at an LSN above all of it), so a consumer that drops
     it rebuilds the promoted state.
+  - I84 Keys are put back (`POST /admin/restore-keys`) only from a copy that speaks for them by the
+    current map: a key a tenant placement holds only from a copy of that placement's shard; any other key
+    only from a copy of a shard of the main map, never of a placement's shard. Which main-map shard is not
+    checked: a copy taken before a rebalance still speaks for the slots it owned then, and a key whose slot
+    a copy did not own is skipped and listed, not deleted. A copy of a placement's shard holds its slots
+    whole, so it would read a key outside the placement as absent and delete it, and the slot's shard
+    would do the same for a placed key; such a request is refused whole (`invalid_request`) before any
+    read. Enforced: `src/operator/restore-keys.ts` `requireCopySpeaksFor`, `src/cluster/shard-map.ts`
+    `copySpeaksFor`; tested by test/operator/restore-keys.test.ts ("restoring keys around a tenant
+    placement": the slot owner's copy refused for placed keys, the placement's copy refused for keys
+    outside it).
 - sinks: R2 backups, R2 large-value objects (trash), shard replacement, shard map, runtime config, the
   optional export stream (A7).
 
@@ -662,6 +673,15 @@ and the docs site do not ship in the Worker.
     key is refused when the object is gone. Enforced: `src/routes/undo.ts`; checked by semguard
     `scoped-data-routes`, `data-routes-call-allowed-rpcs`, `idempotency-keys-client-scoped`, and by
     test/routes/undo.test.ts.
+  - I85 An undo sent again with the same `Idempotency-Key` changes nothing and answers what the first
+    attempt answered. Before planning, the route looks up the first attempt's commit record (the shard's,
+    or the coordinator's for one across slots) under the same fingerprint, and answers from the summary
+    kept beside it (its keys and outcome, `Idempotent-Replayed: true`), whatever happened to the keys or
+    their history since; a record kept by older code, without a summary, falls back to planning again,
+    which answers `nothing_to_undo` or `cursor_expired` and writes nothing. The summary is read only for
+    the token's own scope (checked first, I5) and its stored key (I6). Enforced: `src/routes/undo.ts`
+    `recordedUndo`, `replayAnswer`, `src/kv/kv.ts` `findCommitNote`, `src/coordinator/kv-commits.ts`
+    `committedNote`; tested by test/routes/undo.test.ts ("replays ...") and the simulation.
 - sinks: shard SQL through the existing write paths; R2 (an undo's copies of large values).
 
 ### S10 Leases and work queues
@@ -967,15 +987,19 @@ and the docs site do not ship in the Worker.
     because the proposer is suspended aborts and releases the change set (`conflicted`, failure
     `client_suspended`), unless its commit was already decided, which is finished: a decided two-phase
     commit applies all its writes or none (I8), and undoing it would break that. A gate that cannot be
-    reached refuses the apply (it is retried, fail closed). One window remains: whether a one-slot
-    commit is in is told by a dry run of it on its shard (a replay, or not), not by a durable record,
-    so a commit the route sent before its coordinator was reset, still on its way to a shard the
-    suspension has not reached, can land after the alarm released the change set as `conflicted`;
-    once the shard holds the suspension, that commit is refused there too (I63). Enforced: `src/coordinator/changesets.ts`
-    (`admit`, `settleSuspended`), `src/coordinator/kv-commits.ts` `settleUndecided`; modelled in
+    reached refuses the apply (it is retried, fail closed). Whether a one-slot commit is in is settled
+    for good on its shard (`settleCommitKey`, `src/kv/kv.ts`): its idempotency record, or else a
+    stand-in record under its key, with a fingerprint no commit has, so that the commit, should it still
+    be on its way (sent before its coordinator was reset, to a shard the suspension has not reached), is
+    refused `idempotency_conflict` and writes nothing after the change set was released as
+    `conflicted`. The stand-in is an ordinary idempotency record (logged, moved with its slot, kept a
+    day, longer than any commit is in flight). Left: during a deploy, a shard from before
+    `settleCommitKey` is asked by a dry run instead, which leaves that window open there, as before,
+    until the shard holds the suspension (I63). Enforced: `src/coordinator/changesets.ts`
+    (`admit`, `settleSuspended`), `src/kv/kv.ts` `settleCommitKey`, `src/coordinator/kv-commits.ts` `settleUndecided`; modelled in
     `specs/changeset-approval.spock` (`fixed`; `approval_races_drain`, `recovery_ignores_suspension`,
     `ticket_only` and `shard_check_only` as bugs); tested by test/routes/changesets.test.ts ("a proposer
-    suspended after the operator's check").
+    suspended after the operator's check", a late commit refused).
   - I46 An activity entry holds only `ActivityFacts` and its outcome: a fixed route name (`routeNameOf`),
     method, status, error code, the request id, the caller's well-formed `x-request-id`, a `logRef` of a
     valid `Idempotency-Key`, the credential kind, a minted token's or grant's id and a key count; the
@@ -1042,11 +1066,13 @@ and the docs site do not ship in the Worker.
     multi-slot commit of the coordinator, I8), with a read condition per key, under the idempotency key
     `@@changeset:<id>` that no client can send (`idempotency-keys-client-scoped`). Otherwise the change set
     ends `conflicted` and nothing is written. An unknown outcome leaves it `approved` for the alarm, which
-    repeats the same commit (replayed if it was applied). The writes are attributed to the proposing
+    repeats the same commit (replayed if it was applied). A commit across slots that the coordinator
+    answers `transaction_not_prepared` (decided, but the record of some part gone: purged, or lost to a restored copy rolled back before its prepare) is not sent again: the
+    change set ends `applied` with that `failure` and a null version for each key of a part whose record is gone (some parts or all), for the operator to check those keys; a resume that finds the stand-in record of a release while the client was suspended (I64) ends it `conflicted` with `client_suspended`. The writes are attributed to the proposing
     client (I28). Enforced: `ChangesetEngine.apply`, `commit`; modelled in `specs/changeset.spock` (writes
     applied at most once and never over a later write; the bugs of a commit without version conditions
     and of a double approval); tested by test/routes/changesets.test.ts ("conflicts ...") and
-    test/coordinator/changesets.test.ts ("applies it once").
+    test/coordinator/changesets.test.ts ("applies it once", "ends applied, with the failure").
   - I52 A client whose policy names `requireChangesets` writes under those prefixes only through a change
     set: `PUT` and `DELETE /kv/<key>`, `POST /transactions/commit` and `POST /kv-undo` (its prefix, keys and
     planned changes) refuse with `changeset_required` before any shard call, and MCP tool calls reach those
@@ -1221,8 +1247,12 @@ and the docs site do not ship in the Worker.
     so from the first migration on, rollbacks go only to releases with placements, unless every migration
     was aborted and no placement move remains, with no slot placed (docs/runbook.md, "Tenant placement";
     the rollback check's workload plays that case).
-    Enforced: `src/shard/slot-data.ts` `ensureCarveGuards`; modelled in `specs/placement.spock`
-    (`no_guards`); tested by test/directory/placements.test.ts.
+    The triggers are dropped again in the transaction that removes a shard's last restriction (every
+    carve aborted, the restricted slots gone), when their conditions can refuse nothing, so a shard that
+    ends with no placement stops paying their probe on its writes; the next restriction that needs them
+    makes them again first. Enforced: `src/shard/slot-data.ts` `ensureCarveGuards`,
+    `dropCarveGuardsWhenUnused`; modelled in `specs/placement.spock` (`no_guards`); tested by
+    test/directory/placements.test.ts and test/shard/abort-move.test.ts ("a carve's guard triggers").
   - Off by default, and free when off: with no placement the map has no `placements`, routing is as
     before, and every data operation runs the statements it ran before (the restrictions are read by the
     ownership check's own statement), checked by test/routes/cost-budgets.test.ts.
@@ -1292,10 +1322,11 @@ and the docs site do not ship in the Worker.
     branch is closed to writes (`proposing`, under the proposal's idempotency key) in the same synchronous
     step of the shard that reads its keys, before anything is staged; a write meanwhile is refused with
     `branch_closed`. A refusal before the coordinator is called opens it again; once the coordinator was
-    called, it stays `proposing` whatever the answer and outlives its expiry by an hour, and the same key
-    again finishes the proposal or replays the change set. It takes a discard only once the key's
+    called, a definite refusal of the proposal itself (anything but `unavailable` or
+    `idempotency_conflict`) opens it again too. Otherwise it stays `proposing` whatever the answer and
+    outlives its expiry by an hour, and the same key again finishes the proposal or replays the change set. It takes a discard only once the key's
     coordinator has reserved the key (`reserveBranchDiscard`): in one step, it answers that nothing of the
-    client's is staged under the key and holds the key for an hour, so that a proposal still in flight is
+    client's proposed from this branch (`proposed_from`; a change set stored by older code counts) is staged under the key and holds the key for an hour, so that a proposal still in flight is
     refused (`idempotency_conflict`) instead of staging after the discard answered. A proposal the
     coordinator refused for good is therefore not stuck; anything staged, or no answer, and the discard is
     refused (`branch_closed`; an older shard or coordinator refuses too). A branch dropped meanwhile (a
@@ -1457,7 +1488,9 @@ and the docs site do not ship in the Worker.
     says to do only once the operator found it not applied. A transfer has no such limit: a ledger keeps
     its transfer ids. Only idempotent RPCs are retried (semguard `idempotent-retries`, which lists the
     saga RPCs). Enforced: `src/coordinator/sagas.ts` `forward`, `plan`, `compensationOf`, `issue`,
-    `tooLateToResend`, `doubtOnResend`; modelled in `specs/saga.spock` (`rerun_without_idempotency`,
+    `tooLateToResend`, `doubtOnResend`; a resend across slots the coordinator answers
+    `transaction_not_prepared` (decided, but its parts' records gone) is in doubt too, never failed
+    (`sendKv`); modelled in `specs/saga.spock` (`rerun_without_idempotency`,
     `compensated_before_outcome_known`, `resend_after_expiry`); tested by test/coordinator/sagas.test.ts
     (answers lost through `test/support/chaos.ts`, an eviction, a cancel while a step is in doubt, random
     faults, a step in doubt past the limit, a resend refused on a version) and test/routes/sagas.test.ts.
@@ -1476,7 +1509,8 @@ and the docs site do not ship in the Worker.
     and test/coordinator/saga-alarm.test.ts.
   - I75 Sagas stay inside the guard rails and their bounds. The request is a write (refused for a
     read-only client and in maintenance, budgeted, gated); each further key-value step counts a write and
-    each transfer and compensating transfer reserves its amount at submission, the unused given back once.
+    each transfer and compensating transfer reserves its amount at submission, the unused given back once (a compensation still `compensating`, whose
+    outcome is not known, stays counted).
     A key under a `requireChangesets` prefix is refused (`changeset_required`), for steps and
     compensations alike: a saga has no reviewer, so it is no way around one. A transfer the client's
     policy holds waits for its approval (polled by a read, no ticket). Before every send the alarm checks

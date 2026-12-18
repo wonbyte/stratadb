@@ -81,6 +81,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   capture,
   DomainError,
+  type ErrorCode,
   type Failure,
   type Result,
 } from "../core/errors";
@@ -105,6 +106,7 @@ import {
   ChangesetEngine,
   CHANGESETS_MIGRATION,
   DISCARDS_MIGRATION,
+  PROPOSED_FROM_MIGRATION,
   changesetPoolIndex,
   type ChangesetProposal,
   type ChangesetReview,
@@ -380,7 +382,7 @@ export function coordinatorFor(
  * Prepare failures that are a definite "no" from a participant. Anything
  * else is an infrastructure problem with an unknown outcome and is retried.
  */
-const NO_VOTE_CODES: ReadonlySet<string> = new Set([
+const NO_VOTE_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "invalid_request",
   "account_not_found",
   "insufficient_funds",
@@ -534,6 +536,14 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     // A new table only (coordinator/changesets.ts): code from before
     // ignores it, and stages as before (expand-then-contract).
     statements: DISCARDS_MIGRATION,
+  },
+  {
+    version: 12,
+    name: "where a change set was proposed from",
+    // A nullable column only (coordinator/changesets.ts PROPOSED_FROM_MIGRATION):
+    // code from before never names it, and a row it stages reads as of
+    // unknown origin (expand-then-contract).
+    statements: PROPOSED_FROM_MIGRATION,
   },
 ];
 
@@ -978,9 +988,18 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * under it: false when a change set of the client's is staged under it
    * (ChangesetEngine.reserveDiscard). Repeating it answers the same.
    */
-  reserveBranchDiscard(idempotencyKey: string, client: string): boolean {
+  reserveBranchDiscard(
+    idempotencyKey: string,
+    client: string,
+    branch?: string,
+  ): boolean {
     this.ensureSchema();
-    return this.changesets.reserveDiscard(idempotencyKey, client, Date.now());
+    return this.changesets.reserveDiscard(
+      idempotencyKey,
+      client,
+      Date.now(),
+      branch,
+    );
   }
 
   /** One change set of `client`'s; null for none (or another client's). */
@@ -1042,6 +1061,22 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   ): Promise<Result<KvTxnOutcome>> {
     this.ensureSchema();
     return this.kv.run(request, requestId);
+  }
+
+  /**
+   * A committed key-value transaction's sequences and note, for a replay
+   * that answers from them (routes/undo.ts); null when it cannot.
+   * Read-only.
+   */
+  kvCommittedNote(
+    txnId: string,
+    fingerprint: string,
+  ): {
+    readonly sequences: Readonly<Record<number, number>>;
+    readonly note: string | null;
+  } | null {
+    this.ensureSchema();
+    return this.kv.committedNote(txnId, fingerprint);
   }
 
   /** Answers a shard about a prepared transaction part. Read-only. */

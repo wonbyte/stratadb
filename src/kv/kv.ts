@@ -107,6 +107,13 @@ export interface KvCommit {
    * Absent from older Workers, and for writes no client made: null.
    */
   readonly by?: string | null;
+  /**
+   * A summary kept with the commit's idempotency record, for a replay to
+   * answer from (an undo's plan, routes/undo.ts): stored only when the
+   * commit is applied, never for a replay. Absent from older Workers and
+   * from other commits: none.
+   */
+  readonly note?: string;
 }
 
 /** The result of a commit. */
@@ -242,6 +249,145 @@ export const KV_MIGRATION_STATEMENTS: Migration["statements"] = [
      PRIMARY KEY (slot, idempotency_key)
    ) WITHOUT ROWID`,
 ];
+
+/**
+ * Shard migration 36: the notes a commit keeps beside its idempotency
+ * record (KvCommit.note: an undo's plan, for its replay). Expand only: a
+ * new table, which code from before never reads. Not logged and not
+ * moved with a slot: a note is a convenience of a replay, which plans
+ * again without one, as before (routes/undo.ts). A note goes once the
+ * record would (CLIENT_KEY_RETENTION_MS), deleted by the next note's
+ * commit on the shard, or with its slot (slot-data.ts purgeSlot).
+ */
+export const KV_COMMIT_NOTES_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE TABLE kv_commit_notes (
+     slot INTEGER NOT NULL,
+     idempotency_key TEXT NOT NULL,
+     fingerprint TEXT NOT NULL,
+     note TEXT NOT NULL,
+     expires_at INTEGER NOT NULL,
+     PRIMARY KEY (slot, idempotency_key)
+   ) WITHOUT ROWID`,
+  "CREATE INDEX kv_commit_notes_by_expiry ON kv_commit_notes (expires_at)",
+];
+
+/** Expired notes the next note's commit deletes, at most. */
+const NOTE_GC_BATCH = 16;
+
+/**
+ * The record of an applied commit with key `idempotencyKey` in the slot
+ * of `key` (which this shard must serve), and the note it was applied
+ * with: null when there is no such record (never applied, or expired),
+ * or its fingerprint is another's; `note` null when none was kept (a
+ * commit by an older Worker, a slot moved or restored since).
+ */
+export function findCommitNote(
+  sql: SqlStorage,
+  key: string,
+  idempotencyKey: string,
+  fingerprint: string,
+  now: number,
+): { readonly seq: number; readonly note: string | null } | null {
+  const slot = slotOf(key);
+  requireOwned(sql, slot, [key]);
+  const row = sql
+    .exec<{ seq: number; fingerprint: string; note: string | null }>(
+      `SELECT c.seq AS seq, c.fingerprint AS fingerprint, n.note AS note
+       FROM kv_commits AS c
+       LEFT JOIN kv_commit_notes AS n
+         ON n.slot = c.slot AND n.idempotency_key = c.idempotency_key
+           AND n.fingerprint = c.fingerprint
+       WHERE c.slot = ? AND c.idempotency_key = ? AND c.expires_at >= ?`,
+      slot,
+      idempotencyKey,
+      now,
+    )
+    .toArray()[0];
+  if (row === undefined || row.fingerprint !== fingerprint) {
+    return null;
+  }
+  return { seq: row.seq, note: row.note };
+}
+
+/**
+ * The prefix of a settled key's stand-in fingerprint (settleCommitKey):
+ * no Worker's fingerprint starts with it (they are hex digests).
+ */
+export const SETTLED_FINGERPRINT_PREFIX = "settled:";
+
+/**
+ * Settles, durably, whether the one-slot commit `fingerprint` under
+ * `idempotencyKey` (in the slot of `key`, which this shard must serve) is
+ * in: true when its record is here; otherwise it never will be, as this
+ * records a stand-in under the key (a fingerprint no commit has, with no
+ * write), so that the commit, should it still arrive (sent before, still
+ * on its way), is refused `idempotency_conflict` and writes nothing. For
+ * a change set whose proposer is suspended (coordinator/changesets.ts
+ * settleSuspended, THREAT-MODEL.md I64). Asked again, it answers the
+ * same. The stand-in is an idempotency record like any: logged, moved
+ * with its slot, kept CLIENT_KEY_RETENTION_MS.
+ */
+export function settleCommitKey(
+  sql: SqlStorage,
+  key: string,
+  idempotencyKey: string,
+  fingerprint: string,
+  now: number,
+): boolean {
+  const slot = slotOf(key);
+  requireOwned(sql, slot, [key]);
+  dropExpiredRecord(sql, slot, idempotencyKey, now);
+  const row = sql
+    .exec<{ fingerprint: string }>(
+      "SELECT fingerprint FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+      slot,
+      idempotencyKey,
+    )
+    .toArray()[0];
+  if (row !== undefined) {
+    return row.fingerprint === fingerprint;
+  }
+  sql.exec(
+    `INSERT INTO kv_commits (slot, idempotency_key, fingerprint, seq, expires_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    slot,
+    idempotencyKey,
+    `${SETTLED_FINGERPRINT_PREFIX}${fingerprint}`,
+    readSlotMeta(sql, slot).seq,
+    now + CLIENT_KEY_RETENTION_MS,
+  );
+  return false;
+}
+
+/** Keeps a commit's note beside its record; drops some expired ones. */
+function keepNote(
+  sql: SqlStorage,
+  slot: number,
+  commit: KvCommit,
+  expiresAt: number,
+  now: number,
+): void {
+  if (commit.note === undefined) {
+    return;
+  }
+  sql.exec(
+    `DELETE FROM kv_commit_notes WHERE (slot, idempotency_key) IN (
+       SELECT slot, idempotency_key FROM kv_commit_notes
+       WHERE expires_at < ? ORDER BY expires_at LIMIT ?)`,
+    now,
+    NOTE_GC_BATCH,
+  );
+  sql.exec(
+    `INSERT OR REPLACE INTO kv_commit_notes
+       (slot, idempotency_key, fingerprint, note, expires_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    slot,
+    commit.idempotencyKey,
+    commit.fingerprint,
+    commit.note,
+    expiresAt,
+  );
+}
 
 /**
  * Whether the one key a single-key commit wrote existed before it (see
@@ -1320,6 +1466,7 @@ export function commitKeys(
     now + retention,
     existedBefore === null ? null : existedBefore ? 1 : 0,
   );
+  keepNote(sql, slot, commit, now + retention, now);
   collectGarbage(sql, slot, now);
   return { snapshot: seq, replayed: false, existedBefore };
 }

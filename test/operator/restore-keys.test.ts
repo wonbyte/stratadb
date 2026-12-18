@@ -1,14 +1,23 @@
 /**
  * Restoring single keys from a restored copy into the live cluster.
  */
+import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import type { Directory } from "../../src/directory/directory";
+import {
+  INITIAL_SHARD_COUNT,
+  initialShardMap,
+  ownerOfSlot,
+  placementShardName,
+} from "../../src/cluster/shard-map";
+import { slotOf } from "../../src/slots/partition";
 import {
   MAX_RESTORE_KEYS,
   type RestoreKeysReport,
 } from "../../src/operator/restore-keys";
 import { MAX_KEY_BYTES } from "../../src/core/validation";
 import { directory, resetCluster, shardStub } from "../support/cluster";
-import { call, callJson, uniqueOnShard } from "../support/helpers";
+import { call, callJson, unique, uniqueOnShard } from "../support/helpers";
 import { runtimeNow, instantBetween } from "../support/clock";
 
 const SOURCE = "shard-1";
@@ -43,12 +52,12 @@ async function read(key: string): Promise<string | null> {
   return response.text();
 }
 
-/** Restores SOURCE as of now into a copy, after shipping its log. */
-async function copyOfNow(copy: string): Promise<void> {
-  await shardStub(SOURCE).flushLog();
+/** Restores `from` (SOURCE) as of now into a copy, after shipping its log. */
+async function copyOfNow(copy: string, from = SOURCE): Promise<void> {
+  await shardStub(from).flushLog();
   const time = await instantBetween();
   const restored = await callJson("POST", `/admin/shards/${copy}/restore`, {
-    from: SOURCE,
+    from,
     time,
   });
   expect(restored.status, await restored.clone().text()).toBe(200);
@@ -235,5 +244,95 @@ describe("restoring keys into the live cluster", () => {
     });
     expect(dry.status, JSON.stringify(dry.body)).toBe(200);
     expect(dry.body.results).toHaveLength(MAX_RESTORE_KEYS);
+  });
+});
+
+describe("restoring keys around a tenant placement", () => {
+  /** Makes a placement of `prefix` on one shard and migrates it whole. */
+  async function placeAll(prefix: string): Promise<string> {
+    const created = await callJson("POST", "/admin/placements", {
+      prefix,
+      shards: 1,
+    });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const { id } = await created.json<{ id: number }>();
+    await runInDurableObject(
+      directory(),
+      async (instance: Directory, state) => {
+        await instance.migratePlacement(id);
+        await state.storage.deleteAlarm();
+      },
+    );
+    while ((await directory().stepMoves()) !== "idle") {
+      // Each step copies a page or moves the migration on.
+    }
+    return placementShardName(id, 1, 0);
+  }
+
+  it("refuses a copy of a slot's owner for keys a placement holds (review: it deleted them)", async () => {
+    const tag = unique("t");
+    const prefix = `acme/{${tag}}:`;
+    const key = `${prefix}a`;
+    const owner = ownerOfSlot(
+      initialShardMap(INITIAL_SHARD_COUNT),
+      slotOf(key),
+    );
+    await put(key, "before-carve");
+    await placeAll("acme/");
+    await put(key, "after-carve");
+
+    // The copy holds the slot whole, and the carve's purge is in its log:
+    // it has nothing under the prefix.
+    const copy = `${owner}-rk-placed`;
+    await copyOfNow(copy, owner);
+    for (const body of [
+      { from: copy, prefix, dryRun: true },
+      { from: copy, prefix },
+      { from: copy, keys: [key] },
+    ]) {
+      const result = await restoreKeys(body);
+      expect(result.status, JSON.stringify(result.body)).toBe(400);
+      expect(JSON.stringify(result.body)).toContain("placement's shard");
+    }
+    expect(await read(key)).toBe("after-carve");
+  });
+
+  it("restores placed keys from a copy of the placement's shard", async () => {
+    const tag = unique("t");
+    const prefix = `acme/{${tag}}:`;
+    const key = `${prefix}a`;
+    const shard = await placeAll("acme/");
+    await put(key, "good");
+    const copy = `${shard}-rk`;
+    await copyOfNow(copy, shard);
+    await put(key, "bad");
+    const result = await restoreKeys({ from: copy, prefix });
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body.results).toEqual([{ key, action: "write" }]);
+    expect(await read(key)).toBe("good");
+  });
+
+  it("refuses a copy of a placement's shard for keys outside the placement", async () => {
+    const tag = unique("t");
+    const placed = `acme/{${tag}}:a`;
+    // The same tag, so the same slot, but outside the placement's prefix:
+    // the slot's owner holds it.
+    const prefix = `other/{${tag}}:`;
+    const outside = `${prefix}b`;
+    const shard = await placeAll("acme/");
+    await put(placed, "placed");
+    await put(outside, "outside");
+    const copy = `${shard}-rk-out`;
+    await copyOfNow(copy, shard);
+    for (const body of [
+      { from: copy, prefix, dryRun: true },
+      { from: copy, prefix },
+      { from: copy, keys: [outside] },
+    ]) {
+      const result = await restoreKeys(body);
+      expect(result.status, JSON.stringify(result.body)).toBe(400);
+      expect(JSON.stringify(result.body)).toContain("slot's shard");
+    }
+    expect(await read(outside)).toBe("outside");
   });
 });

@@ -374,6 +374,16 @@ describe("commit records that expire part by part", () => {
     expect(await coordinator.advanceKv(txnId)).toBe("committed");
     expect((await read(a)).value).toBe(`v-${a}`);
     expect((await read(b)).value).toBe(`v-${b}`);
+    // Its answer says so: a's sequence is unknown, and why (review: it
+    // was an answer like any other, so a change set ended applied with
+    // a null version and no failure).
+    const answer = await coordinator.runKv(request, "r2");
+    expect(answer.ok).toBe(true);
+    if (answer.ok) {
+      expect(answer.value.sequences[slotOf(a)]).toBeUndefined();
+      expect(answer.value.sequences[slotOf(b)]).toBeTypeOf("number");
+      expect(answer.value.incomplete?.code).toBe("transaction_not_prepared");
+    }
   });
 
   it("re-runs a forgotten transaction whole, not in the slots whose records were collected", async () => {

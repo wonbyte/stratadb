@@ -235,6 +235,9 @@ describe("change capture", () => {
           // backed up, dropped with their slot (THREAT-MODEL.md, I68).
           "kv_branches",
           "kv_branch_keys",
+          // An undo's summary beside its commit record (kv.ts keepNote):
+          // a replay without it plans again, which writes nothing.
+          "kv_commit_notes",
           // The search index and its cursor (search-index.ts): derived
           // from the data, and rebuilt from it after a restore.
           "search_state",

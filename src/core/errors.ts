@@ -150,3 +150,14 @@ export function unwrap<T>(result: Result<T>): T {
   }
   throw new DomainError(result.error.code, result.error.reason);
 }
+
+/**
+ * Whether a Durable Object call failed because the object runs code that
+ * lacks the method: an older version, during a rolling deploy.
+ */
+export function isMissingMethod(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /RPC receiver does not implement/.test(error.message)
+  );
+}

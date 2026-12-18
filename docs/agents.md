@@ -462,7 +462,10 @@ there answers 403 `changeset_required`.
 2. Follow it with `GET /changesets/<id>` (MCP `changeset_status`). Poll
    slowly; a decision can take hours.
    - `applied`: written as one commit. `versions` has each key's new
-     version.
+     version. Rarely it carries a `failure` (`transaction_not_prepared`):
+     the commit was decided but not confirmed, and a key whose version is
+     `null` may not have been written. Read those keys to check before
+     acting on them.
    - `conflicted`: a key changed after you staged, and nothing was
      written. `changed` lists the keys that moved. Re-read them, then
      propose again if the change still makes sense.
@@ -525,8 +528,10 @@ curl -s "$URL/changesets/cs_7_..." -H "authorization: Bearer $TOKEN"
   branch takes writes again after a proposal refused this way.
 - Once proposed, the branch takes no writes (409 `branch_closed`) and
   holds only the change set's id. While a proposal is being made, and
-  after one the coordinator refused, the branch takes no writes: send
-  the same proposal again (its `Idempotency-Key`). A discard of it is
+  after one whose answer was lost (503, a dropped connection) or an
+  `idempotency_conflict`, the branch takes no writes: send the same
+  proposal again (its `Idempotency-Key`). A proposal the coordinator
+  refused outright (429, say) opens the branch again. A discard of it is
   refused (409 `branch_closed`) only if the proposal staged a change
   set; one the coordinator refused for good, staging nothing, can be
   discarded. `DELETE /branches/<id>?prefix=...` (MCP
@@ -720,7 +725,9 @@ one of those keys since, nothing is undone and the 409
 `transaction_conflict` lists them in `changed`: decide again, never
 overwrite. More than 16 changed keys answer 400 with `changedKeys`:
 undo them with `keys`, a page at a time. Dry-run the undo to see the
-plan first. Past five minutes (410 `cursor_expired`), ask an operator
+plan first. Sent again with the same `Idempotency-Key`, an undo answers
+what it answered the first time (`Idempotent-Replayed: true`), so a lost
+answer is safe to retry. Past five minutes (410 `cursor_expired`), ask an operator
 to restore from a backup. Ledger transfers are never undone: send a
 transfer back ([Undo](api.md#key-value)).
 

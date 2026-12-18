@@ -24,6 +24,7 @@ import {
 import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
 import { measure } from "../support/cost";
 import { call, callAnonymous, unique } from "../support/helpers";
+import { startEarlyInWindow } from "../support/clock";
 
 const ORIGIN = "https://stratadb.test";
 
@@ -184,9 +185,14 @@ describe("on", () => {
   });
 
   it("is rate limited per address, before anything else", async () => {
-    const address = "203.0.113.77";
+    // An address of its own: whoami.test.ts counts 203.0.113.77.
+    const address = "203.0.113.78";
     let limited: Response | null = null;
-    // RATE_LIMITER keeps its production limit of 600 a minute.
+    // RATE_LIMITER keeps its production limit of 600 a minute, counted in
+    // fixed windows from the epoch: a burst that crossed a window's end
+    // would start counting again and never see a 429 (review: it failed
+    // so under the full suite's load). Start it early in a window.
+    await startEarlyInWindow(60_000, 15_000);
     for (let i = 0; i < 700 && limited === null; i++) {
       // semguard: -typescript/no-await-in-loop -- one request after another, until the limit answers
       const response = await fetchWith("on", CONSOLE_PATH, {

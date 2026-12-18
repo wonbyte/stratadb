@@ -124,8 +124,9 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Shard.commitKvPart": 2,
     "rpc Shard.prepareKvPart": 2,
     // A fresh coordinator per commit: its migrations count (11, a
-    // discarded branch proposal's keys, added 3 statements).
-    "sql Coordinator": 67,
+    // discarded branch proposal's keys, added 3 statements; 12, where a
+    // change set was proposed from, 2).
+    "sql Coordinator": 69,
     "sql Shard": 82,
   },
   "POST /ledger/transfers (two shards)": {
@@ -134,8 +135,9 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Coordinator.run": 1,
     "rpc Shard.commitTransfer": 2,
     "rpc Shard.prepareTransfer": 2,
-    // A fresh coordinator per transfer: its migrations count (11 added 3).
-    "sql Coordinator": 94,
+    // A fresh coordinator per transfer: its migrations count (11 added 3,
+    // 12 added 2).
+    "sql Coordinator": 96,
     "sql Shard": 56,
   },
   "POST /ledger/transfers (one shard)": {

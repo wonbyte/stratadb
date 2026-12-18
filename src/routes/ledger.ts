@@ -22,7 +22,12 @@ import {
 } from "../coordinator/coordinator";
 import { releaseBudget, reserveBudget } from "../worker/budget";
 import { isDryRun } from "../worker/dry-run";
-import { DomainError, unwrap, type Result } from "../core/errors";
+import {
+  DomainError,
+  type ErrorCode,
+  unwrap,
+  type Result,
+} from "../core/errors";
 import {
   dispatch,
   jsonResponse,
@@ -236,7 +241,7 @@ export async function requireSystemToDebitSystem(
  * reservation is given back. Any other (unavailable, internal,
  * transfer_in_progress) may still move money, and keeps it.
  */
-const NOTHING_MOVED: ReadonlySet<string> = new Set([
+const NOTHING_MOVED: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   "invalid_request",
   "forbidden",
   "account_not_found",

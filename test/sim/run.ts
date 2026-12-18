@@ -2053,19 +2053,12 @@ export class Sim {
         body: { cursors: [cursor], prefix },
         write: true,
       },
-      (answer, outcome, _sentAt, retried) => {
+      (answer, outcome) => {
         if (outcome !== "ok" || answer === null) {
           this.model.endWrites(
             pending,
             outcome === "open" ? "open" : "discard",
           );
-          return;
-        }
-        if (retried && answer.json?.["outcome"] === "nothing_to_undo") {
-          // The first attempt may have undone them: a retry then finds
-          // nothing left to undo. The check below reads what is there.
-          undone = new Set(keys);
-          this.model.endWrites(pending, "open");
           return;
         }
         const listed = answer.json?.["keys"];
@@ -2081,15 +2074,6 @@ export class Sim {
           pending.filter((write) => set.has(write.key)),
           "applied",
         );
-        if (retried && answer.headers.get("idempotent-replayed") === "true") {
-          // A replay of an earlier attempt's commit, but under a plan made
-          // again: a key that attempt undid shows as "unchanged" (it
-          // does not replay the first answer, as docs/api.md says).
-          this.model.endWrites(
-            pending.filter((write) => !set.has(write.key)),
-            "open",
-          );
-        }
       },
     );
     if (undone === null) {

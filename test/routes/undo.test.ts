@@ -121,7 +121,11 @@ type ShardHooks = Record<
 >;
 
 /** Sends an undo through the Worker, its shard calls going through `hooks`. */
-function undoThrough(hooks: ShardHooks, body: object): Promise<Response> {
+function undoThrough(
+  hooks: ShardHooks,
+  body: object,
+  idempotencyKey = unique("undo"),
+): Promise<Response> {
   const shards = new Proxy(env.SHARD, {
     get(target, property) {
       if (property !== "getByName") {
@@ -147,7 +151,7 @@ function undoThrough(hooks: ShardHooks, body: object): Promise<Response> {
     headers: {
       authorization: `Bearer ${env.API_TOKEN}`,
       "content-type": "application/json",
-      "idempotency-key": unique("undo"),
+      "idempotency-key": idempotencyKey,
     },
     body: JSON.stringify(body),
   }) as WorkerRequest;
@@ -251,31 +255,47 @@ describe("POST /kv-undo", () => {
     const headers = { "idempotency-key": unique("undo") };
     const first = await undo({ cursors: [point], prefix }, headers);
     expect(first.status).toBe(200);
-    const answer = await first.json<UndoAnswer>();
-    // The retry plans again (the restored key is at a new version now)
-    // and its commit, under the same key, replays the first.
+    const answer = await first.json<UndoAnswer & { snapshots: unknown }>();
+    // The retry answers from the first attempt's record: the same keys,
+    // undone and unchanged, and the same versions (it does not plan
+    // again from the data its own commit changed).
     const again = await undo({ cursors: [point], prefix }, headers);
     expect(again.status).toBe(200);
     expect(again.headers.get("idempotent-replayed")).toBe("true");
-    const replayed = await again.json<UndoAnswer>();
-    expect(replayed.outcome).toBe("undone");
-    expect(replayed.keys.find((key) => key.key === `${prefix}k`)?.version).toBe(
-      answer.keys.find((key) => key.key === `${prefix}k`)?.version,
-    );
+    expect(await again.json()).toEqual(answer);
     expect(await values([`${prefix}k`, `${prefix}new`])).toEqual(["v0", null]);
-    // Keys that are already as they were at the point: nothing to undo.
+    // A dry run of it says it would replay, with the same keys.
+    const dry = await undo(
+      { cursors: [point], prefix },
+      {
+        ...headers,
+        "x-stratadb-dry-run": "true",
+      },
+    );
+    expect(await dry.json()).toMatchObject({
+      outcome: "would_replay",
+      keys: answer.keys,
+    });
+    // An undo that only deleted keys: its retry finds them absent, which
+    // a plan made again would read as nothing to undo (review: it then
+    // answered "nothing_to_undo", with no replayed header).
     const deletedOnly = `{${unique("ur2")}}:`;
     const second = await cursorOf(deletedOnly);
     await put(`${deletedOnly}k`, "v");
     const once = { "idempotency-key": unique("undo") };
-    await (
+    const deleted = await (
       await undo({ cursors: [second], prefix: deletedOnly }, once)
-    ).body?.cancel();
-    expect(
-      await (
-        await undo({ cursors: [second], prefix: deletedOnly }, once)
-      ).json(),
-    ).toMatchObject({ outcome: "nothing_to_undo" });
+    ).json<UndoAnswer>();
+    expect(deleted).toMatchObject({
+      outcome: "undone",
+      keys: [{ key: `${deletedOnly}k`, action: "deleted" }],
+    });
+    const replayed = await undo(
+      { cursors: [second], prefix: deletedOnly },
+      once,
+    );
+    expect(replayed.headers.get("idempotent-replayed")).toBe("true");
+    expect(await replayed.json()).toEqual(deleted);
     const without = await call("/kv-undo", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -283,6 +303,44 @@ describe("POST /kv-undo", () => {
     });
     expect(without.status).toBe(400);
     await without.body?.cancel();
+  });
+
+  it("replays an undo across slots, and one whose history is gone, from its record", async () => {
+    const [a, b] = [`{${unique("ux")}}:k`, `{${unique("uy")}}:k`];
+    const cursors = [await cursorOf(a), await cursorOf(b)];
+    await put(a, "x");
+    await put(b, "y");
+    const key = unique("undo");
+    const first = await undo(
+      { cursors, keys: [a, b] },
+      { "idempotency-key": key },
+    );
+    expect(first.status, await first.clone().text()).toBe(200);
+    const answer = await first.json<UndoAnswer>();
+    expect(answer.keys.map((item) => item.action)).toEqual([
+      "deleted",
+      "deleted",
+    ]);
+    expect(await values([a, b])).toEqual([null, null]);
+    // The retry comes after the five minutes of history: a read at the
+    // point is refused. Review: it answered cursor_expired, "nothing was
+    // undone", though the first attempt had undone both keys.
+    const late = await undoThrough(
+      {
+        readKeys: (shard, ...args: Parameters<Shard["readKeys"]>) =>
+          args[1] === null
+            ? shard.readKeys(...args)
+            : Promise.resolve({
+                ok: false,
+                error: { code: "snapshot_expired", reason: "injected" },
+              }),
+      },
+      { cursors, keys: [a, b] },
+      key,
+    );
+    expect(late.status, await late.clone().text()).toBe(200);
+    expect(late.headers.get("idempotent-replayed")).toBe("true");
+    expect(await late.json()).toEqual(answer);
   });
 
   it("never overwrites a write made while it planned: it lists the key instead", async () => {

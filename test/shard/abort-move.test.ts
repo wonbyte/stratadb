@@ -179,3 +179,45 @@ describe("aborting a rebalance", () => {
     expect((await status()).moves).toEqual([]);
   });
 });
+
+describe("a carve's guard triggers", () => {
+  /** How many of the carve guard triggers `shard` has. */
+  function guards(shard: string): Promise<number> {
+    return runInDurableObject(
+      shardStub(shard),
+      (_instance: Shard, state) =>
+        state.storage.sql
+          .exec(
+            `SELECT 1 FROM sqlite_master
+             WHERE type = 'trigger' AND name LIKE '%carve_guard%'`,
+          )
+          .toArray().length,
+    );
+  }
+
+  it("are dropped once the shard holds no restriction (review: they stayed forever)", async () => {
+    const key = keyInSlot(0);
+    expect(await put(key, "v")).toBeLessThan(300);
+    const owner = ownerOfSlot(await directory().getMap(), 0);
+    const shard = shardStub(owner);
+    const ok = (result: { ok: boolean }) =>
+      expect(result).toEqual({ ok: true });
+    ok(await shard.beginCarve(0, "acme/", "carve-a", 1));
+    ok(await shard.freezeCarve(0, "acme/", "carve-a", 2));
+    // A second carve of the same slot, still tracking.
+    ok(await shard.beginCarve(0, "other/", "carve-a", 3));
+    expect(await guards(owner)).toBe(6);
+    ok(await shard.abortCarve(0, "acme/", "carve-a", 4));
+    // One restriction is left: the triggers stay.
+    expect(await guards(owner)).toBe(6);
+    ok(await shard.abortCarve(0, "other/", "carve-a", 5));
+    expect(await guards(owner)).toBe(0);
+    // The slot takes writes as before; a new frozen carve makes them again.
+    expect(await put(key, "w")).toBeLessThan(300);
+    ok(await shard.beginCarve(0, "acme/", "carve-b", 6));
+    ok(await shard.freezeCarve(0, "acme/", "carve-b", 7));
+    expect(await guards(owner)).toBe(6);
+    ok(await shard.abortCarve(0, "acme/", "carve-b", 8));
+    expect(await guards(owner)).toBe(0);
+  });
+});

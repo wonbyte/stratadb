@@ -39,6 +39,7 @@ import {
   type SlotRestriction,
 } from "../slots/ownership";
 import {
+  dropCarveGuardsWhenUnused,
   ensureCarveGuards,
   exportDeltaPage,
   exportSlotPage,
@@ -265,6 +266,7 @@ export function abortCarve(
   }
   if (carve !== null) {
     deleteRestriction(sql, slot, prefix);
+    dropCarveGuardsWhenUnused(sql);
   }
   if (record?.moveId === moveId && record.tracking) {
     endTracking(sql, slot);

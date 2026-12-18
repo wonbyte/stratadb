@@ -742,7 +742,14 @@ how long the change set waits for a decision: 60 to 604,800, default
 - `status` is one of the following:
   - `pending`: waiting for a decision.
   - `approved`: the commit is running.
-  - `applied`: written. `versions` has each key's new version.
+  - `applied`: written. `versions` has each key's new version. Rarely,
+    for a change set across slots, `failure` is present
+    (`transaction_not_prepared`): the commit was decided but not
+    confirmed, because the record of some or every part is gone (purged
+    before it could be confirmed, or lost to a restored copy rolled back
+    to before its prepare). The keys of those parts have a `null`
+    version and may not have been written: read them to check. It is not
+    sent again.
   - `conflicted`: nothing written. `failure` is present when the cause
     was something other than a changed key.
   - `rejected` or `expired`: nothing written.
@@ -900,16 +907,19 @@ is ever seen outside it.
   breaks its [key schema](#key-schemas) now (422 `schema_violation`),
   or when the branch changes nothing (400). The branch then takes writes
   again: rebase the changed keys (above) and propose again. A refusal
-  from the change set's coordinator (the pool full, 429, say) leaves the
-  branch being proposed: send the same request again (its
+  from the change set's coordinator that stages nothing (the pool full,
+  429, say) opens the branch again too. Only when the answer is unknown
+  (503 `unavailable`, a dropped connection) or an `idempotency_conflict`
+  does the branch stay being proposed: send the same request again (its
   `Idempotency-Key`), which finishes the proposal or answers the same
   change set (200, `Idempotent-Replayed: true`).
 - **While it is being proposed** a branch takes no writes, and outlives
   its expiry by an hour, so that a change set the proposal may have
   staged is never lost track of. A discard is refused (409
   `branch_closed`) while the proposal's change set's coordinator holds
-  anything under its `Idempotency-Key`: follow it by sending the
-  proposal again. One the coordinator refused without staging anything
+  anything proposed from this branch under its `Idempotency-Key` (a
+  change set the key staged directly, or from another branch, does not
+  count): follow it by sending the proposal again. One the coordinator refused without staging anything
   (an `idempotency_conflict`, say, which would only repeat) can be
   discarded; a proposal of it still under way is then refused (409
   `idempotency_conflict`), and stages nothing.
@@ -1068,7 +1078,10 @@ could at once (most sagas end within the request):
 - Each step's `state`: `pending`, `running` (sent, its answer not known
   yet), `done`, `failed`, `compensating`, `compensated` or `skipped` (never
   run). `versions` has each key a key-value step wrote (`null` for a
-  delete); `compensationKeys` the keys its compensation writes (a
+  delete, or, rarely, for a value written across slots whose part's
+  record was gone, so its write is not confirmed: read the key to check;
+  a later step that reads it as `{ "step": n }` requires it absent, and
+  fails rather than act on it); `compensationKeys` the keys its compensation writes (a
   restore's are the step's), `compensationTransfer` a compensating
   transfer; `error` and `compensationError` say why the step, or its
   compensation, failed the last time. Values are never shown.
@@ -1650,9 +1663,13 @@ two-phase across slots), conditioned on every key still being at the
 version the undo read: if any changed meanwhile, nothing is undone and it
 answers 409 `transaction_conflict` with
 `"changed": [{ "key", "planned", "now" }]`. A later write, by anyone, is
-never overwritten. A retry with the same `Idempotency-Key` replays the
-first answer (`Idempotent-Replayed: true`), or answers `nothing_to_undo`
-when the keys are already as they were. The undo is itself a change,
+never overwritten. A retry with the same `Idempotency-Key` (and the same
+body) is answered from the first attempt's record, kept a day: the same
+keys and versions, `Idempotent-Replayed: true`, whatever was written to
+the keys since and however old the cursor is now (a dry run of it
+answers `would_replay`). An undo committed by an older release, whose
+record keeps no summary, is planned again instead, and answers
+`nothing_to_undo` (or `cursor_expired`), writing nothing. The undo is itself a change,
 recorded with the client that sent it, and it takes a [dry
 run](#dry-runs), which answers the plan.
 
@@ -1779,9 +1796,14 @@ bytes (64 keys of the longest length even when JSON escapes every byte).
 
 A commit that touches one slot answers `{ "snapshot", "snapshots":
 { "<slot>": n }, "versions": { "<key>": n } }`; a multi-slot commit the
-same without `snapshot`. A multi-slot commit that took more than a day to
-reach one of its shards may answer `null` for the versions of a slot whose
-part was applied long before (its record of the sequence is gone).
+same without `snapshot`. A multi-slot commit may answer `null` for the
+versions of a slot whose part's record is gone: one that took more than
+a day to reach one of its shards, whose part was applied long before, or
+one whose shard was replaced by a restored copy rolled back to before
+its prepare, where the part may never have landed. Its answer then also
+carries `"failure": { "code": "transaction_not_prepared", "reason" }`:
+the commit was decided, but those keys' writes are not confirmed; read
+them to check.
 
 All keys of one **read** must share a **slot**. Put a hash tag in the key
 to guarantee that: keys with the same `{tag}`, such as `{order:42}:header`

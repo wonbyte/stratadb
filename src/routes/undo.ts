@@ -35,11 +35,20 @@
  * one the token may write), an Idempotency-Key (stored per client as a
  * commit's), refused for read-only clients and in maintenance, and a dry
  * run (`X-Stratadb-Dry-Run: true`) that plans, checks and writes nothing.
+ *
+ * A retry with the same Idempotency-Key looks for the first attempt's
+ * commit FIRST (recordedUndo): the plan's summary is kept with the
+ * commit's record (a note: on the shard for one slot, in the
+ * coordinator's record across slots), and a replay answers from it, the
+ * same keys undone and unchanged as the first answer. Only without one
+ * (no commit yet, its record forgotten, a note not kept: an older
+ * release's commit, a slot moved or restored since) does it plan again,
+ * as a first attempt does.
  */
 
 import { ownedBucket } from "../core/bucket-owner";
 import { sha256Hex } from "../core/digest";
-import { DomainError } from "../core/errors";
+import { DomainError, isMissingMethod } from "../core/errors";
 import { maxJsonArray, maxJsonString, MAX_KEY_BYTES } from "../core/validation";
 import { validateKey, validatePrefix } from "../core/validation";
 import {
@@ -48,6 +57,7 @@ import {
   callSharedOwner,
   NOT_COLOCATED,
   requireWholeParts,
+  routingMap,
 } from "../cluster/router";
 import {
   compareKeys,
@@ -66,6 +76,9 @@ import {
   uploadBlob,
 } from "../kv/large-values";
 import { slotOf } from "../slots/partition";
+import { slotPartOf } from "../cluster/shard-map";
+import { withRetry } from "../core/retry";
+import { coordinatorFor } from "../coordinator/coordinator";
 import { validateClientName } from "../worker/clients";
 import { isDryRun } from "../worker/dry-run";
 import {
@@ -300,7 +313,7 @@ async function planSlot(
     if (error instanceof DomainError && error.code === "snapshot_expired") {
       throw new DomainError(
         "cursor_expired",
-        "the history back to that cursor is gone (versions are kept five minutes): nothing was undone",
+        "the history back to that cursor is gone (versions are kept five minutes): this request undid nothing (an earlier attempt with the same Idempotency-Key that committed would have been answered from its record, which is kept a day)",
       );
     }
     throw error;
@@ -459,6 +472,130 @@ async function changedSince(
     .filter((item) => item.planned !== item.now);
 }
 
+/** One key of the plan, as the answer lists it and the note keeps it. */
+interface SummaryKey {
+  readonly key: string;
+  readonly action: Action;
+  readonly restoredVersion: number | null;
+  readonly fromVersion: number | null;
+}
+
+/** The plan's summary kept with the commit (KvCommit.note). */
+interface UndoNote {
+  readonly undo: 1;
+  readonly keys: readonly SummaryKey[];
+}
+
+function noteOf(keys: readonly SummaryKey[]): string {
+  return JSON.stringify({ undo: 1, keys } satisfies UndoNote);
+}
+
+/** A note as kept; null for one this code does not read. */
+function readNote(note: string | null): readonly SummaryKey[] | null {
+  if (note === null) {
+    return null;
+  }
+  const parsed = JSON.parse(note) as Partial<UndoNote>;
+  return parsed.undo === 1 && Array.isArray(parsed.keys) ? parsed.keys : null;
+}
+
+/** What the first attempt's commit did, from its record and note. */
+interface Recorded {
+  readonly keys: readonly SummaryKey[];
+  /** Per slot, the commit's sequence: its undone keys' new version. */
+  readonly sequences: ReadonlyMap<number, number>;
+}
+
+/**
+ * The first attempt's commit under this Idempotency-Key, with the plan
+ * it kept, or null: none yet, one forgotten (its record is kept a day),
+ * or one without a note (an older release's, or a slot moved or
+ * restored since, which does not carry notes). One slot: its shard's
+ * record; several: the coordinator's (run under the key, as
+ * runCommit's). An object from before notes cannot answer: null.
+ */
+async function recordedUndo(
+  ctx: RequestContext,
+  undo: UndoRequest,
+  idempotencyKey: string,
+  fingerprint: string,
+): Promise<Recorded | null> {
+  try {
+    if (undo.points.size === 1) {
+      const routing = undo.prefix ?? undo.keys?.[0];
+      if (routing === undefined) {
+        return null;
+      }
+      const found = await callOwner(ctx.env, [routing], (shard) =>
+        shard.commitNote(routing, idempotencyKey, fingerprint),
+      );
+      const keys = found === null ? null : readNote(found.note);
+      return found === null || keys === null
+        ? null
+        : {
+            keys,
+            sequences: new Map(
+              [...undo.points.keys()].map((slot) => [slot, found.seq]),
+            ),
+          };
+    }
+    const found = await withRetry(
+      async () =>
+        await coordinatorFor(ctx.env, idempotencyKey).kvCommittedNote(
+          idempotencyKey,
+          fingerprint,
+        ),
+    );
+    const keys = found === null ? null : readNote(found.note);
+    return found === null || keys === null
+      ? null
+      : {
+          keys,
+          sequences: new Map(
+            Object.entries(found.sequences).map(([slot, seq]) => [
+              Number(slot),
+              seq,
+            ]),
+          ),
+        };
+  } catch (error) {
+    if (isMissingMethod(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/** The answer to a replay, from what the first attempt recorded. */
+async function replayAnswer(
+  ctx: RequestContext,
+  recorded: Recorded,
+  dryRun: boolean,
+): Promise<Response> {
+  const map = await routingMap(ctx.env);
+  const snapshots: Record<string, number> = {};
+  for (const item of recorded.keys) {
+    const seq = recorded.sequences.get(slotOf(item.key));
+    if (seq !== undefined) {
+      snapshots[slotPartOf(map, item.key)] = seq;
+    }
+  }
+  const answer = {
+    outcome: dryRun ? "would_replay" : "undone",
+    keys: recorded.keys.map((item) => ({
+      ...item,
+      version:
+        item.action === "unchanged"
+          ? item.fromVersion
+          : (recorded.sequences.get(slotOf(item.key)) ?? null),
+    })),
+    snapshots,
+  };
+  return dryRun
+    ? dryRunAnswer(answer)
+    : jsonResponse(200, answer, { [REPLAYED_HEADER]: "true" });
+}
+
 async function postUndo(ctx: RequestContext): Promise<Response> {
   const dryRun = isDryRun(ctx.request);
   const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
@@ -481,6 +618,17 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
   } else {
     requireKeys(ctx, undo.keys ?? []);
     requireDirectWrites(ctx, undo.keys ?? []);
+  }
+  const fingerprint = await fingerprintOf(undo);
+  // A retry: answered from what the first attempt committed, not planned
+  // again from the data as it is now (where its own writes would read as
+  // nothing to undo, and the history may be gone). Every undo pays this
+  // one lookup RPC (a shard's commitNote, or the coordinator's
+  // kvCommittedNote across slots) before it plans; no cost budget in
+  // test/routes/cost-budgets.test.ts covers /kv-undo.
+  const recorded = await recordedUndo(ctx, undo, idempotencyKey, fingerprint);
+  if (recorded !== null) {
+    return replayAnswer(ctx, recorded, dryRun);
   }
   let keys: readonly string[];
   if (undo.prefix !== null) {
@@ -509,7 +657,7 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
     )
   ).flat();
   const { writes, uploads } = await writesOf(ctx, plan, dryRun, bySlot.size);
-  const summary = plan.map((item) => ({
+  const summary: SummaryKey[] = plan.map((item) => ({
     key: item.key,
     action: item.action,
     restoredVersion: item.then.version,
@@ -534,7 +682,8 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
         reads,
         writes,
         idempotencyKey,
-        fingerprint: await fingerprintOf(undo),
+        fingerprint,
+        note: noteOf(summary),
       },
       dryRun,
     );

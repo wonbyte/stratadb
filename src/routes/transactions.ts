@@ -268,6 +268,12 @@ export interface CommitResult {
   readonly versions: Readonly<Record<string, number | null>>;
   /** A retry of a commit already applied (or, dry, one that would be). */
   readonly replayed: boolean;
+  /**
+   * Across slots: the commit was decided, but the record of some part is
+   * gone (`transaction_not_prepared`), so its keys' versions are null and
+   * their writes are not confirmed. Absent otherwise.
+   */
+  readonly failure?: { readonly code: string; readonly reason: string };
 }
 
 /**
@@ -368,6 +374,7 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
     ...(result.snapshot === undefined ? {} : { snapshot: result.snapshot }),
     snapshots: result.snapshots,
     versions: result.versions,
+    ...(result.failure === undefined ? {} : { failure: result.failure }),
     // A candidate schema's violations: written anyway (worker/schemas.ts).
     ...(warnings.length === 0 ? {} : { schemaWarnings: warnings }),
   };
@@ -421,7 +428,15 @@ async function runMultiSlotCommit(
   }
   const split: KvTxnPart[] = [...parts]
     .sort(([a], [b]) => a - b)
-    .map(([slot, part]) => ({ slot, ...part, by: commit.by ?? null }));
+    .map(([slot, part], index) => ({
+      slot,
+      ...part,
+      by: commit.by ?? null,
+      // The commit's note goes with the stored request, once.
+      ...(index === 0 && commit.note !== undefined
+        ? { note: commit.note }
+        : {}),
+    }));
   if (dryRun) {
     const attempt = nextAttempt(0);
     const peers = split.map((part) => part.slot);
@@ -487,6 +502,14 @@ async function runMultiSlotCommit(
       ]),
     ),
     replayed: outcome.replayed,
+    ...(outcome.incomplete === undefined
+      ? {}
+      : {
+          failure: {
+            code: outcome.incomplete.code,
+            reason: outcome.incomplete.reason,
+          },
+        }),
   };
 }
 

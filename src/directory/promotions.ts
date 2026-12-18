@@ -3,7 +3,13 @@
  * (src/shard/promotion.ts has the shard's). See `promote`.
  */
 
-import { capture, DomainError, unwrap, type Result } from "../core/errors";
+import {
+  capture,
+  DomainError,
+  isMissingMethod,
+  unwrap,
+  type Result,
+} from "../core/errors";
 import { errorFields, log } from "../core/log";
 import { SLOT_COUNT } from "../slots/partition";
 import {
@@ -87,17 +93,6 @@ export function supersededBy(
     restoredLsn: copy.restoredLsn,
     everySlot: promotion.copies.length > 1 || promotion.sources.length > 1,
   };
-}
-
-/**
- * Whether a Durable Object call failed because the object runs code that
- * lacks the method: an older version, during a rolling deploy.
- */
-export function isMissingMethod(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    /RPC receiver does not implement/.test(error.message)
-  );
 }
 
 /**

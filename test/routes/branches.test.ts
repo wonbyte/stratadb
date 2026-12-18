@@ -801,6 +801,50 @@ describe("a branch being proposed", () => {
     expect(await baseValue(key)).toBe(null);
   });
 
+  it("opens the branch again when its coordinator refused the proposal outright", async () => {
+    const prefix = `{${unique("limit")}}:`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, `${prefix}k`, "mine");
+    // Too many change sets wait for review: nothing was staged.
+    const full = workerAround(async (): Promise<Result<never>> => ({
+      ok: false,
+      error: { code: "rate_limited", reason: "injected" },
+    }));
+    const refused = await proposeThrough(full, branch, "limit-1");
+    expect((await errorOf(refused)).error).toBe("rate_limited");
+    // Review: it stayed closed (branch_closed) until it expired.
+    await branchPutOk(branch.id, `${prefix}more`, "x");
+    const proposed = await propose(branch, "limit-1");
+    expect(proposed.status, await proposed.clone().text()).toBe(201);
+    await proposed.body?.cancel();
+  });
+
+  it("is discarded when the client's key staged an unrelated change set", async () => {
+    const prefix = `{${unique("reuse")}}:`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, `${prefix}k`, "mine");
+    const key = unique("reuse-key");
+    // The same Idempotency-Key, used first for a change set of its own.
+    const direct = await callJson(
+      "POST",
+      "/changesets",
+      { writes: [{ key: `{${unique("other")}}:k`, value: "v" }] },
+      { "idempotency-key": key },
+    );
+    expect(direct.status, await direct.clone().text()).toBe(201);
+    await direct.body?.cancel();
+    const refused = await propose(branch, key);
+    expect((await errorOf(refused)).error).toBe("idempotency_conflict");
+    // Review: refused as "a change set staged under the key", which a
+    // proposal sent again could never follow.
+    const discard = await call(
+      `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
+      { method: "DELETE" },
+    );
+    expect(discard.status, await discard.clone().text()).toBe(200);
+    expect(await discard.json()).toEqual({ id: branch.id, discarded: true });
+  });
+
   it("refuses a proposal still in flight once a discard has answered", async () => {
     const prefix = `{${unique("racing")}}:`;
     const key = `${prefix}k`;

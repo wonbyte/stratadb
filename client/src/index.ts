@@ -516,6 +516,12 @@ export interface CommitResult {
   /** For a dry run: an earlier commit with the key would be replayed. */
   readonly replayed: boolean;
   /**
+   * Present only for a commit across slots that was decided but the
+   * record of some part is gone (`transaction_not_prepared`): the keys
+   * answered `null` in `versions` are not confirmed; read them to check.
+   */
+  readonly failure?: { readonly code: string; readonly reason: string };
+  /**
    * True for a dry run: nothing was written, and `versions` and
    * `snapshot`/`snapshots` are empty or null (a dry run across slots
    * takes no versions).
@@ -796,7 +802,11 @@ export interface Changeset {
   readonly expiresAt: number;
   readonly decidedAt: number | null;
   readonly diff: readonly ChangesetDiffEntry[];
-  /** Applied: each key's new version. */
+  /**
+   * Applied: each key's new version. Null for a key whose write was
+   * decided but not confirmed (`failure` is then `transaction_not_prepared`):
+   * read it to check.
+   */
   readonly versions?: Readonly<Record<string, number | null>>;
   /** Conflicted: the keys that changed since they were staged. */
   readonly changed?: readonly {
@@ -804,6 +814,11 @@ export interface Changeset {
     readonly staged: number | null;
     readonly now: number | null;
   }[];
+  /**
+   * Conflicted for another reason than a changed key; or, on applied,
+   * `transaction_not_prepared`: decided but not confirmed for the keys
+   * whose version is null.
+   */
   readonly failure?: { readonly code: string; readonly reason: string };
   /** The operator's note with the decision; null for none. */
   readonly note: string | null;
@@ -909,6 +924,10 @@ export interface Saga {
       | "skipped";
     readonly keys?: readonly string[];
     readonly transfer?: Required<SagaTransfer>;
+    /**
+     * Each key's new version: null for a delete, or, rarely, for a value
+     * written across slots whose write is not confirmed (read it).
+     */
     readonly versions?: Readonly<Record<string, number | null>>;
     readonly compensation: "restore" | "kv" | "transfer" | "none";
     readonly compensationTransferId?: string;
@@ -2651,8 +2670,10 @@ export class TransactionsApi {
       outcome?: string;
       dryRun?: boolean;
       schemaWarnings?: SchemaWarning[];
+      failure?: { code: string; reason: string };
     }>(response);
     return {
+      ...(body.failure === undefined ? {} : { failure: body.failure }),
       snapshot: body.snapshot ?? null,
       snapshots: body.snapshots ?? {},
       versions: body.versions ?? {},
