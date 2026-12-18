@@ -29,6 +29,7 @@ import {
   unique,
   uniqueOnShard,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 beforeEach(resetCluster);
 
@@ -256,7 +257,7 @@ describe("a transfer waiting for approval", () => {
   it("expires at its time, through the alarm, releasing its holds", async () => {
     const transfer = await aTransfer();
     const approvalId = await pending(transfer, 1_000);
-    await clockPast(Date.now() + 1_000);
+    await clockPast(runtimeNow() + 1_000);
     await fireAlarm(transfer.transferId);
     expect(await statusOf(transfer.transferId)).toBe("expired");
     await fireAlarm(transfer.transferId);
@@ -273,7 +274,7 @@ describe("a transfer waiting for approval", () => {
   it("refuses an approve after the expiry even before the alarm ran", async () => {
     const transfer = await aTransfer();
     const approvalId = await pending(transfer, 1_000);
-    await clockPast(Date.now() + 1_000);
+    await clockPast(runtimeNow() + 1_000);
     expect(await decide(transfer, approvalId, "approve")).toMatchObject({
       decided: false,
       status: "expired",
@@ -291,7 +292,7 @@ describe("a transfer waiting for approval", () => {
       const expiring = round % 2 === 1;
       const approvalId = await pending(transfer, expiring ? 1_000 : DAY_MS);
       if (expiring) {
-        await clockPast(Date.now() + 1_000);
+        await clockPast(runtimeNow() + 1_000);
       }
       const decision = async (choice: "approve" | "reject"): Promise<boolean> =>
         (await decide(transfer, approvalId, choice)).decided;

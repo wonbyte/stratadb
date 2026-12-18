@@ -35,6 +35,7 @@ import {
   uniqueOnShard,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 beforeEach(resetCluster);
 
@@ -166,7 +167,7 @@ async function recordOnly(transfer: TransferRequest): Promise<void> {
     async (instance: Coordinator, state) => {
       const { attempt } = instance.begin(transfer, REQUEST_ID);
       recordedAttempts.set(transfer.transferId, attempt);
-      await state.storage.setAlarm(Date.now() + ONE_HOUR_MS);
+      await state.storage.setAlarm(runtimeNow() + ONE_HOUR_MS);
     },
   );
 }
@@ -1101,7 +1102,7 @@ describe("pooled coordinators", () => {
         attempt,
       );
       // Its recovery alarm, as the earlier scheme always left armed.
-      await state.storage.setAlarm(Date.now() + 5_000);
+      await state.storage.setAlarm(runtimeNow() + 5_000);
     });
     await prepareLeg(debit);
     await prepareLeg(credit);

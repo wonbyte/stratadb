@@ -19,6 +19,8 @@ import {
   unique,
   uniqueOnShard,
 } from "../support/helpers";
+import { instantBetween } from "../support/clock";
+import { forAll, type Gen } from "../support/fuzz";
 
 /** A small seeded generator, so a failure can be replayed from its seed. */
 function random(seed: number): () => number {
@@ -119,6 +121,57 @@ describe("compareKeys", () => {
       expect([...keys].sort(compareKeys), `seed ${seed}`).toEqual(sqlite);
     }
   });
+
+  it("compares any two keys as SQLite's = and < do", async () => {
+    // Every plane, not only the ranges above: any code point but a
+    // surrogate (no key holds a lone one), and pairs that share a prefix,
+    // so the comparison is decided deep in the key.
+    const codePoint = (gen: Gen): number => {
+      const point = gen.chance(0.5)
+        ? Math.min(0x10ffff, Math.max(0, gen.pick(POINTS) + gen.between(-2, 2)))
+        : gen.int(0x110000);
+      return point >= 0xd800 && point <= 0xdfff ? point + 0x800 : point;
+    };
+    const piece = (gen: Gen): string =>
+      gen.join(gen.int(4), () => String.fromCodePoint(codePoint(gen)));
+    const pairs: [string, string][] = [];
+    await forAll(
+      "key pairs",
+      { seeds: SEEDS, cases: 300 },
+      (gen) => {
+        const shared = piece(gen);
+        const a = shared + piece(gen);
+        return [a, gen.chance(0.1) ? a : shared + piece(gen)] as const;
+      },
+      ([a, b]) => {
+        pairs.push([a, b]);
+      },
+    );
+    const shard = await freshShard();
+    const sqlite = await runInDurableObject(shard, (_instance: Shard, state) =>
+      pairs.map(([a, b]) => {
+        const row = state.storage.sql
+          .exec<{ order: number }>(
+            'SELECT CASE WHEN ? < ? THEN -1 WHEN ? = ? THEN 0 ELSE 1 END AS "order"',
+            a,
+            b,
+            a,
+            b,
+          )
+          .one();
+        return row.order;
+      }),
+    );
+    pairs.forEach(([a, b], index) => {
+      expect(
+        Math.sign(compareKeys(a, b)),
+        `pair ${index} of seeds ${SEEDS.join(", ")}: ${JSON.stringify([a, b])}`,
+      ).toBe(sqlite[index]);
+      expect(Math.sign(compareKeys(b, a))).toBe(
+        -(sqlite[index] as number) || 0,
+      );
+    });
+  });
 });
 
 describe("prefix pages", () => {
@@ -191,9 +244,7 @@ describe("restore-keys pages", () => {
         await put(key, `old-${key}`);
       }
       await shardStub(source).flushLog();
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      const time = Date.now();
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      const time = await instantBetween();
       const copy = `shard-1-order-${seed}`;
       const restored = await callJson("POST", `/admin/shards/${copy}/restore`, {
         from: source,

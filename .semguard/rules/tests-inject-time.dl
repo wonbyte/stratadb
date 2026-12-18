@@ -1,0 +1,58 @@
+% Tests read no wall clock and wait no real time but through
+% test/support/clock.ts.
+%
+% A test whose outcome depends on when it runs fails some of the time:
+% near the end of an hour (a budget window, 07bf9ae), a minute (a rate
+% limit window) or a day, or on a slow machine. So a test hands the code
+% under test its time where the code takes one (`now`, a `RetryPolicy`,
+% `ReadDeps`, `vi.spyOn(Date, "now")`) and otherwise goes through the
+% helpers of test/support/clock.ts, each of which says what it is for:
+% `runtimeNow` (the clock the code itself reads), `clockPast`,
+% `instantBetween`, `stopwatch`, `startEarlyInWindow`. In test/, outside
+% that file, nothing calls `Date.now()`, `performance.now()`, `new Date()`
+% without an argument, `setTimeout`, `setInterval` or `scheduler.wait`; a
+% real wait none of the helpers covers (showing that nothing happens over
+% an interval) carries a `// semguard: -tests-inject-time -- <reason>`
+% comment. Tests run nothing in production, so no THREAT-MODEL id: it keeps
+% the tests that check the invariants deterministic. CONTRIBUTING.md,
+% "Security rules".
+
+checked(File) :-
+  ts:file(File),
+  startsWith(File, "test/"),
+  !clock_module(File).
+clock_module("test/support/clock.ts").
+
+% `X.now()` for X in Date, performance.
+found(File, Line, Clock) :-
+  ts:expr(C, _, call, now, File, Line),
+  checked(File),
+  ts:operand(C, 0, M),
+  ts:expr(M, _, member, now, _, _),
+  ts:operand(M, 0, O),
+  ts:expr(O, _, name, Clock, _, _),
+  clock_object(Clock).
+clock_object("Date").
+clock_object("performance").
+
+% `new Date()`: now, as a Date.
+found(File, Line, "new Date()") :-
+  ts:expr(N, _, new, "Date", File, Line),
+  checked(File),
+  !ts:argument(N, 0, _).
+
+% A real timer: `setTimeout(...)`, `setInterval(...)`, `scheduler.wait(...)`.
+found(File, Line, Timer) :-
+  ts:expr(_, _, call, Timer, File, Line),
+  checked(File),
+  timer(Timer).
+timer("setTimeout").
+timer("setInterval").
+found(File, Line, "scheduler.wait") :-
+  ts:expr(C, _, call, wait, File, Line),
+  checked(File),
+  ts:operand(C, 0, M),
+  ts:operand(M, 0, O),
+  ts:expr(O, _, name, scheduler, _, _).
+
+found(File, Line, What)

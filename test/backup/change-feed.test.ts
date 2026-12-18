@@ -40,6 +40,7 @@ import {
   type ErrorBody,
 } from "../support/helpers";
 import { INITIAL_SHARD_COUNT, ownerOfSlot } from "../../src/cluster/shard-map";
+import { runtimeNow, stopwatch } from "../support/clock";
 
 beforeEach(async () => {
   await resetCluster();
@@ -235,7 +236,7 @@ describe("GET /kv-changes", () => {
     });
     expect(page.changes[0]).not.toHaveProperty("value");
     expect(page.changes[1]?.value).toBe("soon");
-    expect(page.changes[1]?.expiresAt).toBeGreaterThan(Date.now());
+    expect(page.changes[1]?.expiresAt).toBeGreaterThan(runtimeNow());
   });
 
   it("validates the prefix, the cursor, the limit and the wait", async () => {
@@ -283,7 +284,7 @@ describe("GET /kv-changes", () => {
   it("long-polls: a wait ends when a commit lands under the prefix", async () => {
     const prefix = `{${unique("poll")}}:`;
     const head = await feed(prefix);
-    const started = Date.now();
+    const elapsed = stopwatch();
     const waiting = feed(prefix, head.cursor, "&wait=20");
     // A commit of another prefix of the same slot (or none) does not end
     // it; this one does.
@@ -291,7 +292,7 @@ describe("GET /kv-changes", () => {
     await put(`${prefix}k`, "woke");
     const page = await waiting;
     expect(page.changes.map((change) => change.value)).toEqual(["woke"]);
-    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(elapsed()).toBeLessThan(15_000);
   });
 
   it("keeps its cursor across a slot move", async () => {
@@ -371,7 +372,7 @@ describe("Shard.kvChanges", () => {
     const middle = await head(shard, prefix);
     await runInDurableObject(shard, (_instance, state) => {
       const sql = state.storage.sql;
-      const later = Date.now() + VERSION_RETENTION_MS + 1_000;
+      const later = runtimeNow() + VERSION_RETENTION_MS + 1_000;
       state.storage.transactionSync(() =>
         collectGarbage(sql, slotOf(key), later),
       );
@@ -405,7 +406,7 @@ describe("Shard.kvChanges", () => {
     );
     await runInDurableObject(shard, (_instance, state) => {
       const sql = state.storage.sql;
-      const later = Date.now() + VERSION_RETENTION_MS + 10_000;
+      const later = runtimeNow() + VERSION_RETENTION_MS + 10_000;
       state.storage.transactionSync(() =>
         collectGarbage(sql, slotOf(key), later),
       );
@@ -427,7 +428,7 @@ describe("Shard.kvChanges", () => {
     const start = await head(shard, prefix);
     const txnId = unique("txn");
     // An attempt number is at least the time it was made (coordinator.ts).
-    const attempt = Date.now();
+    const attempt = runtimeNow();
     unwrap(
       await shard.prepareKvPart(
         {
@@ -507,7 +508,7 @@ describe("Shard.kvChanges", () => {
     await stub().assignSlots(ALL_SLOTS, 1);
     const prefix = `{${unique("evict")}}:`;
     const start = await head(stub(), prefix);
-    const started = Date.now();
+    const elapsed = stopwatch();
     const waiting = stub()
       .kvChanges({ prefix, from: start, limit: 10, waitMs: 20_000 })
       .then(
@@ -524,7 +525,7 @@ describe("Shard.kvChanges", () => {
     // the same cursor, which nothing has moved.
     const ended = await waiting;
     expect(ended.settled).toBe("failed");
-    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(elapsed()).toBeLessThan(10_000);
     unwrap(
       await stub().putValue(`${prefix}k`, "after", { kind: "any" }, autoKey()),
     );

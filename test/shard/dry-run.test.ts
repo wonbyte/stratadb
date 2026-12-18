@@ -16,6 +16,7 @@ import {
   unassignedShard,
   unique,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 const REQUEST_ID = "test-request";
 
@@ -172,7 +173,7 @@ describe("dry runs write nothing", () => {
         await shard.dryRunKvPart({
           txnId: autoKey(),
           // An attempt is numbered by when it began (coordinator.ts).
-          attempt: Date.now(),
+          attempt: runtimeNow(),
           slot: slotOf(key),
           reads: [{ key, version }],
           writes: [{ key, value: "p" }],

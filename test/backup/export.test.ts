@@ -29,6 +29,7 @@ import {
   unassignedShard,
   unique,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -240,7 +241,7 @@ describe("export to a pipeline stream", () => {
       shard,
       (instance: Shard) => instance["exportRetryAt"],
     );
-    expect(waiting).toBeGreaterThan(Date.now());
+    expect(waiting).toBeGreaterThan(runtimeNow());
 
     sink.failing = false;
     await bind(shard, sink);
@@ -498,7 +499,7 @@ describe("export throughput and its backlog", () => {
     }
     const written = await cursors(shard);
     await runInDurableObject(shard, (_instance: Shard, state) =>
-      state.storage.setAlarm(Date.now()),
+      state.storage.setAlarm(runtimeNow()),
     );
     await runDurableObjectAlarm(shard);
     const after = await cursors(shard);
@@ -535,7 +536,7 @@ describe("export throughput and its backlog", () => {
         [instance["exportBehind"], await state.storage.getAlarm()] as const,
     );
     expect(behind).toBe(true);
-    expect(alarm ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(Date.now());
+    expect(alarm ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(runtimeNow());
     // And runs until it has caught up.
     for (let run = 0; run < 100; run++) {
       if ((await cursors(shard)).exported === after.lsn) {

@@ -19,6 +19,7 @@ import {
   type SuspensionTerms,
 } from "../../src/budget/gate";
 import { unique } from "../support/helpers";
+import { runtimeNow, clockPast } from "../support/clock";
 
 const T = Date.UTC(2026, 2, 4, 10, 15);
 
@@ -67,7 +68,7 @@ function terms(
 describe("the client's gate", () => {
   it("admits writes until suspended, refuses them after, and again after a resume", async () => {
     const stub = gate();
-    await admitted(stub, {}, Date.now());
+    await admitted(stub, {}, runtimeNow());
     expect(await stub.gateSuspension()).toBeNull();
     const suspended = await stub.gateSuspend(terms("rogue loop"), 0);
     expect(suspended).toMatchObject({ drained: false, inFlight: 1 });
@@ -126,9 +127,10 @@ describe("the client's gate", () => {
 
   it("waits for the writes admitted before a suspension, and answers drained once they end", async () => {
     const stub = gate();
-    const ticket = await admitted(stub, {}, Date.now());
+    const ticket = await admitted(stub, {}, runtimeNow());
     const suspending = stub.gateSuspend(terms(null), 5_000);
     // While it waits, the write it waits for ends.
+    // semguard: -tests-inject-time -- gives the drain loop time to start waiting; no event marks that it has
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(await stub.gateFinish(ticket, { status: 201, error: null })).toBe(
       true,
@@ -139,7 +141,7 @@ describe("the client's gate", () => {
 
   it("ends a suspension with an end by itself, and a later one starts afresh", async () => {
     const stub = gate();
-    const until = Date.now() + 60_000;
+    const until = runtimeNow() + 60_000;
     const suspended = await stub.gateSuspend(
       terms("cool off", { until, scope: "writes" }),
       0,
@@ -176,10 +178,10 @@ describe("the client's gate", () => {
   it("starts afresh once a suspension has ended by itself, and resumes as false", async () => {
     const stub = gate();
     const ended = await stub.gateSuspend(
-      terms("first", { until: Date.now() + 1 }),
+      terms("first", { until: runtimeNow() + 1 }),
       0,
     );
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await clockPast(runtimeNow() + 1);
     expect(await stub.gateSuspension()).toBeNull();
     // A new suspension replaces the ended one whole: a new time, and no
     // reason carried over.
@@ -190,8 +192,9 @@ describe("the client's gate", () => {
       until: null,
     });
     await stub.gateResume();
-    await stub.gateSuspend(terms(null, { until: Date.now() + 1 }), 0);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    const until = runtimeNow() + 1;
+    await stub.gateSuspend(terms(null, { until }), 0);
+    await clockPast(until);
     expect(await stub.gateResume()).toBe(false);
   });
 });

@@ -23,6 +23,7 @@ import {
   unique,
   uniqueOnShard,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 function valueOf<T>(result: Result<T>): T {
   if (!result.ok) {
@@ -53,7 +54,7 @@ async function bind(name: string, stream: Stream): Promise<void> {
 async function alarm(name: string): Promise<void> {
   const stub = shardStub(name);
   await runInDurableObject(stub, (_instance: Shard, state) =>
-    state.storage.setAlarm(Date.now()),
+    state.storage.setAlarm(runtimeNow()),
   );
   await runDurableObjectAlarm(stub);
 }
@@ -244,8 +245,8 @@ describe("the export across a promotion", () => {
     for (const name of allShardNames()) {
       await shardStub(name).flushLog();
     }
-    await clockPast(Date.now());
-    const time = Date.now();
+    await clockPast(runtimeNow());
+    const time = runtimeNow();
     await clockPast(time);
     // After the cut: lost by the restore.
     const lost = unique("after-the-cut");

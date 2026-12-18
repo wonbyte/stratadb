@@ -470,3 +470,9 @@ src/worker/auth.ts:7 constant-time-secret-compare
 src/worker/auth.ts:73 admin-token-routes
 src/worker/auth.ts:73 data-routes-reach-objects-via-router
 src/worker/auth.ts:73 secrets-only-in-secretFor
+test/clock.test.ts:10 tests-inject-time
+test/clock.test.ts:11 tests-inject-time
+test/clock.test.ts:12 tests-inject-time
+test/clock.test.ts:13 tests-inject-time
+test/clock.test.ts:8 tests-inject-time
+test/clock.test.ts:9 tests-inject-time

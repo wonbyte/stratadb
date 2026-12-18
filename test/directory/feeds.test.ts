@@ -16,6 +16,7 @@ import {
   resetCluster,
   shardStub,
 } from "../support/cluster";
+import { stopwatch } from "../support/clock";
 
 beforeEach(resetCluster);
 
@@ -152,12 +153,12 @@ describe("feed settings", () => {
         })) as unknown as Directory["shard"];
         instance["feedSyncDeadlineMs"] = () => 20;
         await state.storage.deleteAlarm();
-        const started = Date.now();
+        const elapsed = stopwatch();
         await instance.alarm();
         return {
           order,
           tries,
-          took: Date.now() - started,
+          took: elapsed(),
           alarm: await state.storage.getAlarm(),
         };
       },

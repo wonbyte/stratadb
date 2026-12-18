@@ -16,6 +16,7 @@ import {
   uniqueOnShard,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 /**
  * These tests go through the Worker and use the real Cache API of the test
@@ -189,7 +190,7 @@ describe("cache entries planted by another Worker on the zone", () => {
     await caches.default.put(
       `${origin}/__cache/v1/pointer/${encoded}`,
       new Response(
-        JSON.stringify({ version, snapshot: version, storedAt: Date.now() }),
+        JSON.stringify({ version, snapshot: version, storedAt: runtimeNow() }),
         { headers: { "cache-control": "max-age=60" } },
       ),
     );

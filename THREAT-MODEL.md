@@ -183,6 +183,20 @@ and the docs site do not ship in the Worker.
 - V3 The "checked by semguard" claims below hold only for files semguard can parse: it reads a file it
   cannot parse as one with no syntax, where no rule finds anything. A parse error is a violation of its
   own, checked by semguard `files-parse`, so `scripts/semguard.sh check` fails on one.
+- V4 Schema and RPC changes are expand-then-contract, so that a rollback runs the old code against the new
+  data: `npm run rollback` (`scripts/rollback-check.mjs`, a CI job on every pull request and on `main`)
+  runs the previous release on storage the new code wrote (every Durable Object class, KV and R2), reads
+  it back, runs its alarms and writes and a slice of its own tests, and the other way round; a contract
+  step taken too early fails it (`test/rollback/contract.test.ts`, `npm run rollback -- --self-test`).
+- V5 What a request costs (Durable Object RPCs, SQL statements, KV, R2 and Cache API calls) is budgeted
+  per main request path, features off and on, in `test/routes/cost-budgets.test.ts`: a change that makes
+  a path cost more, which is also more work a caller can make the service do per request, fails it until
+  the budget is raised in review.
+- V6 A test's outcome does not depend on when it runs (the hour, a rate limit or budget window, the
+  machine's speed), so a failure of a test that checks an invariant is a finding, not a flake. Tests hand
+  the code under test its time where it takes one, and otherwise read the clock and wait only through
+  `test/support/clock.ts`; a real wait it does not cover carries a reviewed exception. Checked by semguard
+  `tests-inject-time`.
 
 ## Surfaces
 
@@ -497,9 +511,11 @@ and the docs site do not ship in the Worker.
     requests and pushes to `main` on GitHub-hosted runners, with a `contents: read` `GITHUB_TOKEN` and
     checkouts that keep no credentials. No workflow deploys or talks to Cloudflare, and the repository
     holds no Actions secrets, so a pull request (forks, branches of this repository and Dependabot alike)
-    has nothing to steal. Enforced: `.github/workflows/ci.yml` (`permissions`,
+    has nothing to steal. The rollback job (V4) runs the previous release's code from git in the same
+    job, with the same token and no secret. Enforced: `.github/workflows/ci.yml` (`permissions`,
     `persist-credentials: false`, no `secrets.` reference), approval for fork pull requests,
-    docs/deploying.md "Continuous integration".
+    docs/deploying.md "Continuous integration"; checked by test/repo/repo-config.test.ts (every action
+    pinned by its commit, every job bounded in time, no credentials kept, no secret, only a read token).
   - I15 Only `main` can publish the client: `client.yml`'s publish job runs in the `npm` environment,
     whose deployment-branch rule admits only `main`, and npm's trusted publisher accepts only that
     repository, workflow and environment. It holds no npm token (OIDC, `id-token: write` on that job
@@ -840,11 +856,16 @@ and the docs site do not ship in the Worker.
     cached answer on both paths, and only while the client is suspended from everything (`scope:
 "all"`). The one exception is letting go: releasing a lease, acking or releasing a claimed queue item,
     revoking a minted token (`isCleanup`). A change set its client proposed is refused approval while it
-    is suspended. A suspension with an end (`until`) stops nothing once it has passed, in the object and
+    is suspended, as the approval's check finds it: the check takes no ticket, so a suspension that lands
+    between it and the commit answers `drained: true` and the change set's writes land after (two
+    operators acting on one agent at once; `specs/changeset-approval.spock` `approval_races_drain`, and
+    its `ticketed` model the fix). A suspension with an end (`until`) stops nothing once it has passed, in the object and
     in the isolate alike (the clock decides only whether it stands); deleting the client ends it; only an
     existing client can be suspended; `GET /whoami` stays open and shows `suspended`, never the reason.
     Only the admin token suspends or resumes (I2). Enforced: `src/worker/gate.ts`, `src/routes/data.ts`
-    `handleData`, `src/budget/budget.ts` `gateAdmit`, `gateSuspend`; checked by semguard
+    `handleData`, `src/budget/budget.ts` `gateAdmit`, `gateSuspend`; modelled in `specs/kill-switch.spock`
+    (the check and the ticket in two steps, no ticket, the ticket given back before the answer, the drain
+    counting before the flag and a lease shorter than a write as bugs); checked by semguard
     `admin-token-routes` (no data route reaches `suspendClient`, `resumeClient`, `clientActivity`,
     `gateSuspend` or `gateResume`) and
     `gated-data-routes` (`handleData` routes nothing before its gate), and by test/budget/gate.test.ts and
@@ -907,8 +928,9 @@ and the docs site do not ship in the Worker.
     or after `expiresAt` expires the change set instead. An approval is refused in maintenance mode and
     when a value fails its key's schema as it is now. Enforced: `ChangesetEngine.decide`, `recover`;
     `src/routes/admin.ts` `decideChangesetRoute`; modelled in `specs/changeset.spock` (one decision; an
-    approve after the expiry and decisions without the compare-and-set as bugs); checked by semguard
-    `approvals-decided-by-operators`, `admin-token-routes`, `data-routes-call-allowed-rpcs`, and by
+    approve after the expiry and decisions without the compare-and-set as bugs) and, step by step against
+    a suspension, a rejection and a write to a staged key, in `specs/changeset-approval.spock`; checked by
+    semguard `approvals-decided-by-operators`, `admin-token-routes`, `data-routes-call-allowed-rpcs`, and by
     test/routes/changesets.test.ts and test/coordinator/changesets.test.ts (racing decisions).
   - I51 An approved change set's writes are applied at most once, all or none, and only if every key is
     still at the version its diff showed (absent where it was absent): ONE commit (on one shard, or a

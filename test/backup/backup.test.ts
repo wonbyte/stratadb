@@ -43,6 +43,7 @@ import {
   unassignedShard,
   unique,
 } from "../support/helpers";
+import { runtimeNow, instantBetween } from "../support/clock";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -582,9 +583,7 @@ describe("point-in-time restore", () => {
     await writeMixedData(shard, "r1");
     const dumpThen = await dump(shard);
     // Real time has to pass: record timestamps come from the clock.
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    const time = Date.now();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const time = await instantBetween();
     await writeMixedData(shard, "r2");
     await shard.flushLog();
 
@@ -782,7 +781,7 @@ describe("snapshots", () => {
           (error: unknown) => (error as { code?: string }).code,
         ),
       );
-    const replacedAt = Date.now();
+    const replacedAt = runtimeNow();
     // Inside the window (the state was replaced just now): restorable.
     expect(await restore(replacedAt + BACKUP_RETENTION_MS - 60_000)).toBe(
       point,
@@ -1151,7 +1150,7 @@ describe("restore safety", () => {
 
     await runInDurableObject(copy, async (_instance: Shard, state) => {
       await state.storage.sql.exec("UPDATE holds SET check_at = 0");
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(copy);
     expect((await copy.auditLedger()).pendingHolds).toBe(1);
@@ -1230,7 +1229,7 @@ describe("a restored copy", () => {
     // discardCopy relies on it, with no deleteAlarm of its own.
     const copy = await restoredCopy();
     await runInDurableObject(copy, (_instance: Shard, state) =>
-      state.storage.setAlarm(Date.now() + 60_000),
+      state.storage.setAlarm(runtimeNow() + 60_000),
     );
     valueOf(await copy.discardCopy());
     expect(
@@ -1400,7 +1399,7 @@ describe("retention", () => {
     await runInDurableObject(shard, (_instance: Shard, state) => {
       state.storage.sql.exec(
         "UPDATE backup_state SET snapshot_at = ?",
-        Date.now() - SNAPSHOT_MAX_AGE_MS,
+        runtimeNow() - SNAPSHOT_MAX_AGE_MS,
       );
     });
     await runDurableObjectAlarm(shard);

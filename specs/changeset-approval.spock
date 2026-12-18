@@ -1,0 +1,390 @@
+// An operator's approval of a change set, step by step as the route takes
+// it, against a suspension of the agent that proposed it and a write made
+// by someone else (src/routes/admin.ts decideChangesetRoute;
+// src/worker/gate.ts suspensionOfProposer; src/coordinator/changesets.ts
+// decide and apply, and the alarm's recover; specs/changeset.spock has the
+// change set's own life: one decision, replays, the commit's key).
+//
+// The route reads the change set, then asks the proposer's object whether
+// it is suspended and refuses the approval if so (I45), then decides: a
+// compare-and-set on the change set still pending, which expires it
+// instead when it is past its expiry. Approved, the writes are applied as
+// one commit conditioned on every staged key still being at its staged
+// version (conflicted otherwise). A commit the route cannot finish (its
+// call failed before reaching the shard) is left approved, and the alarm
+// runs it later. Meanwhile another operator may reject it or suspend the
+// proposer, the alarm may expire it, and anyone may write a staged key.
+//
+// What must hold (the `fixed` model):
+// - the writes are never applied over a write made after the staging;
+// - an approval whose suspension check comes after the suspension is
+//   refused;
+// - the outcome says what happened; an approval past the expiry applies
+//   nothing.
+//
+// What does not hold, and the `approval_races_drain` model shows: the
+// check is a read, not a gate ticket, so a suspension that lands between
+// the route's check and its commit answers `drained: true` (it waits for
+// tickets only) and the change set's writes, which are the proposer's,
+// land after that answer. Two operators acting on one agent at once; the
+// `ticketed` model is a fix (take a ticket of the proposer's gate with
+// the check, end it after the commit's answer, and have the alarm leave a
+// suspended proposer's commit for later), which `ticket_only` shows needs
+// both halves.
+//
+// Abstracted away: the keys (one flag for "a staged key was written by
+// someone else"), schemas (a violation decides nothing), replays and the
+// commit's key (specs/changeset.spock), the proposer's other writes (they
+// only make the drain wait longer), resuming, and the clock but for one
+// step, the expiry passing.
+
+type Status =
+    | Pending
+    | Approved
+    | Applied
+    | Rejected
+    | Expired
+    | Conflicted
+
+type Route =
+    | Idle
+    | Reviewed
+    | Checked
+    | Decided
+    | Done
+    | Refused
+
+// Whether the route asks for the proposer's suspension before deciding.
+const SUSPENSION_CHECKED: Bool;
+// Whether the commit requires every key at its staged version.
+const VERSION_CONDITIONS: Bool;
+// Whether the decision checks the expiry in its own step.
+const EXPIRY_CHECKED: Bool;
+// Whether the route holds a ticket of the proposer's gate from its check
+// to its commit's answer (a proposed fix; the code holds none).
+const TICKETED: Bool;
+// Whether the alarm leaves a suspended proposer's commit for later.
+const ALARM_RESPECTS_SUSPENSION: Bool;
+
+struct State {
+    status: Status,
+    route: Route,
+    ticket: Bool,
+    suspended: Bool,
+    answered: Bool,
+    drained: Bool,
+    past_expiry: Bool,
+    other_write: Bool,
+    applied: 0..=1,
+    // Ghosts: what the route saw and what went wrong.
+    suspended_at_check: Bool,
+    approved_late: Bool,
+    over_other: Bool,
+    after_drained: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            status: Pending,
+            route: Idle,
+            ticket: false,
+            suspended: false,
+            answered: false,
+            drained: false,
+            past_expiry: false,
+            other_write: false,
+            applied: 0,
+            suspended_at_check: false,
+            approved_late: false,
+            over_other: false,
+            after_drained: false,
+        }
+    }
+
+    // The commit: conflicted, or the writes applied.
+    fn commit(self) -> State {
+        if VERSION_CONDITIONS && self.other_write {
+            Self {
+                ..self,
+                status: Conflicted,
+            }
+        } else {
+            Self {
+                ..self,
+                status: Applied,
+                applied: 1,
+                over_other: self.over_other || self.other_write,
+                after_drained: self.after_drained || (self.answered && self.drained),
+            }
+        }
+    }
+
+    // ---- The approving operator's route -------------------------------------
+
+    action review(self) -> State {
+        require self.route == Idle && self.status == Pending;
+        Self {
+            ..self,
+            route: Reviewed,
+        }
+    }
+
+    // suspensionOfProposer, with the ticket when there is one.
+    action check(self) -> State {
+        require self.route == Reviewed;
+        if SUSPENSION_CHECKED && self.suspended {
+            Self {
+                ..self,
+                route: Refused,
+            }
+        } else {
+            Self {
+                ..self,
+                route: Checked,
+                ticket: TICKETED,
+                suspended_at_check: self.suspended,
+            }
+        }
+    }
+
+    // decideChangeset: the compare-and-set, and the expiry.
+    action decide(self) -> State {
+        require self.route == Checked;
+        if self.status != Pending {
+            Self {
+                ..self,
+                route: Done,
+            }
+        } else if EXPIRY_CHECKED && self.past_expiry {
+            Self {
+                ..self,
+                route: Done,
+                status: Expired,
+            }
+        } else {
+            Self {
+                ..self,
+                route: Decided,
+                status: Approved,
+                approved_late: self.approved_late || self.past_expiry,
+            }
+        }
+    }
+
+    // The route's commit, with its answer. The change set is approved:
+    // only this route's commit, or the alarm once the route is done, ends
+    // that.
+    action route_commit(self) -> State {
+        require self.route == Decided;
+        Self {
+            ..self.commit(),
+            route: Done,
+        }
+    }
+
+    // The route's commit call fails before it reaches the shard: the
+    // change set stays approved, for the alarm.
+    action route_commit_fails(self) -> State {
+        require self.route == Decided;
+        Self {
+            ..self,
+            route: Done,
+        }
+    }
+
+    // The ticket ends after the route's answer. Only the models of the
+    // fix hold one (lint warns of it in fixed).
+    action finish(self) -> State {
+        require self.ticket && self.route == Done;
+        Self {
+            ..self,
+            ticket: false,
+        }
+    }
+
+    // ---- Everyone else ------------------------------------------------------
+
+    // The alarm's recover: runs the commit of a change set left approved.
+    action alarm_commit(self) -> State {
+        require self.status == Approved && self.route == Done;
+        require !ALARM_RESPECTS_SUSPENSION || !self.suspended;
+        self.commit()
+    }
+
+    action reject(self) -> State {
+        require self.status == Pending;
+        Self {
+            ..self,
+            status: Rejected,
+        }
+    }
+
+    action expire(self) -> State {
+        require self.status == Pending && self.past_expiry;
+        Self {
+            ..self,
+            status: Expired,
+        }
+    }
+
+    action tick(self) -> State {
+        require !self.past_expiry;
+        Self {
+            ..self,
+            past_expiry: true,
+        }
+    }
+
+    action write_elsewhere(self) -> State {
+        require !self.other_write;
+        Self {
+            ..self,
+            other_write: true,
+        }
+    }
+
+    // Another operator suspends the proposer: the flag, then the answer,
+    // drained when no ticket is held (or not, when its wait runs out).
+    action suspend(self) -> State {
+        require !self.suspended;
+        Self {
+            ..self,
+            suspended: true,
+        }
+    }
+
+    action answer(self) -> State {
+        require self.suspended && !self.answered;
+        any {
+            Self {
+                ..self,
+                answered: true,
+                drained: !self.ticket,
+            },
+            Self {
+                ..self,
+                answered: true,
+                drained: false,
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.review(),
+            self.check(),
+            self.decide(),
+            self.route_commit(),
+            self.route_commit_fails(),
+            self.finish(),
+            self.alarm_commit(),
+            self.reject(),
+            self.expire(),
+            self.tick(),
+            self.write_elsewhere(),
+            self.suspend(),
+            self.answer(),
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn never_over_a_later_write(self) -> Bool {
+        !self.over_other
+    }
+
+    fn refused_when_suspended_first(self) -> Bool {
+        self.applied == 0 || !self.suspended_at_check
+    }
+
+    fn applied_only_when_approved_in_time(self) -> Bool {
+        self.applied == 0 || !self.approved_late
+    }
+
+    fn outcome_says_what_happened(self) -> Bool {
+        (self.status != Applied || self.applied == 1)
+        && (
+            (self.status != Rejected && self.status != Expired && self.status != Conflicted)
+            || self.applied == 0
+        )
+    }
+
+    fn nothing_lands_after_drained(self) -> Bool {
+        !self.after_drained
+    }
+}
+
+model fixed {
+    const SUSPENSION_CHECKED = true;
+    const VERSION_CONDITIONS = true;
+    const EXPIRY_CHECKED = true;
+    const TICKETED = false;
+    const ALARM_RESPECTS_SUSPENSION = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_over_a_later_write,
+        State::refused_when_suspended_first,
+        State::applied_only_when_approved_in_time,
+        State::outcome_says_what_happened,
+    ];
+    deadlock = false;
+}
+
+// No suspension check: a suspended agent's staged writes are applied by
+// an operator who did not know.
+model no_suspension_check {
+    ..fixed;
+    const SUSPENSION_CHECKED = false;
+    expect = invariant(State::refused_when_suspended_first);
+}
+
+// No version conditions: a write made after the staging, which the
+// reviewer never saw, is overwritten.
+model no_version_conditions {
+    ..fixed;
+    const VERSION_CONDITIONS = false;
+    expect = invariant(State::never_over_a_later_write);
+}
+
+// A decision that does not look at the clock: an approval given after
+// the expiry applies the writes.
+model approve_after_expiry {
+    ..fixed;
+    const EXPIRY_CHECKED = false;
+    expect = invariant(State::applied_only_when_approved_in_time);
+}
+
+// The code as it is, held to the drain's promise: the suspension lands
+// between the route's check and its commit, answers drained, and the
+// proposer's staged writes land after (a known gap; see the header).
+model approval_races_drain {
+    ..fixed;
+    invariants = [State::nothing_lands_after_drained];
+    expect = invariant(State::nothing_lands_after_drained);
+}
+
+// Half the fix: a ticket held by the route, but the alarm still runs a
+// suspended proposer's commit, after the drain.
+model ticket_only {
+    ..fixed;
+    const TICKETED = true;
+    invariants = [State::nothing_lands_after_drained];
+    expect = invariant(State::nothing_lands_after_drained);
+}
+
+// The whole fix: the drain waits for the route's ticket, and the alarm
+// waits for a resume.
+model ticketed {
+    ..fixed;
+    const TICKETED = true;
+    const ALARM_RESPECTS_SUSPENSION = true;
+    invariants = [
+        State::never_over_a_later_write,
+        State::refused_when_suspended_first,
+        State::applied_only_when_approved_in_time,
+        State::outcome_says_what_happened,
+        State::nothing_lands_after_drained,
+    ];
+}

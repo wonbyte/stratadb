@@ -37,6 +37,9 @@ SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
 scripts/semguard.sh query '<datalog>'      # try a query
 scripts/semguard.sh facts --file src/x.ts  # what the rules see in a file
 npm run types              # after any change to cloudflare.config.ts
+npm run rollback           # the previous release on the new code's storage, and back (not in check)
+npm run rollback -- --self-test   # the rollback check failing on a broken migration, as it must
+npx vitest run test/routes/cost-budgets.test.ts   # per-request costs; prints the table to copy
 npm run format             # prettier --write .
 npm run docs               # build the docs site into site/
 npm run dev                # local Worker on http://localhost:8787 (creates .dev.vars if missing)
@@ -140,7 +143,10 @@ Around the code:
   component's tests in the folder of the same name), plus `test/e2e/`
   (the client and the chaos verification against the whole Worker),
   `test/repo/` (the repository's own configuration) and `test/support/`
-  (shared helpers, fault injection, the linearizability checker).
+  (shared helpers, fault injection, the linearizability checker; `clock.ts`
+  the only clock and real waits, `fuzz.ts` seeded property inputs, `cost.ts`
+  per-request cost counting), `test/rollback/` (the rollback check's
+  workload, snapshot and phases; `contract.test.ts` runs in the suite).
   `specs/`: spock models of the protocols.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.
@@ -149,7 +155,8 @@ Around the code:
   (`npm run dev` creates `.dev.vars` with it; `npm run setup` prepares a
   first deploy, and deploys nothing); `smoke.mjs`,
   `load.mjs`, `readme-tour.mjs`, `restore-drill.mjs`, `latency-check.mjs`
-  (operator tools that talk to a deployment). `load.mjs` and
+  (operator tools that talk to a deployment); `rollback-check.mjs`
+  (`npm run rollback`, local only: old and new code from git, in workerd). `load.mjs` and
   `readme-tour.mjs` refuse a non-local host unless `LOAD_CONFIRM` /
   `TOUR_CONFIRM` repeats its name; `smoke.mjs` and `restore-drill.mjs`
   have no such guard. `agent-conformance.mjs` and `playground.mjs`
@@ -235,7 +242,7 @@ And in the code:
   clients keys of their own; clients may not send keys starting with
   `auto:` or `@` (semguard `idempotency-keys-client-scoped`).
 - Schema and RPC changes are expand-then-contract: a rollback runs the old
-  code against the new data.
+  code against the new data (`npm run rollback` checks it, a CI job).
 - No runtime dependencies (`package.json` has only `devDependencies`).
 - No dependency install scripts: `.npmrc` sets `ignore-scripts=true` (npm
   does not enforce `allowScripts`); one a dependency needs is run by name,
@@ -286,8 +293,15 @@ invariant it models in THREAT-MODEL.md.
 - Storage is shared by every test in a file: give each test its own key,
   account or shard name with `unique()` (`test/support/helpers.ts`).
 - Inject time, randomness and sleeps (`RetryPolicy`, `ReadDeps`) instead
-  of waiting; `test/support/chaos.ts` injects faults, `test/support/linearizability.ts`
-  checks histories.
+  of waiting; read the clock or wait only through `test/support/clock.ts`
+  (semguard `tests-inject-time`), or with a
+  `// semguard: -tests-inject-time -- <reason>` comment;
+  `test/support/chaos.ts` injects faults, `test/support/linearizability.ts`
+  checks histories, `forAll` (`test/support/fuzz.ts`) runs seeded
+  property tests.
+- A change that makes a request path cost more (an RPC, a SQL statement,
+  a KV, R2 or Cache call) fails `test/routes/cost-budgets.test.ts`: raise
+  the budget there and say why (CONTRIBUTING, "Cost budgets").
 - A bug fix comes with a test that fails without it.
 
 ## Never

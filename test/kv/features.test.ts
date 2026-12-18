@@ -1,6 +1,6 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { coordinatorFor } from "../../src/coordinator/coordinator";
 import type { KvTxnRequest } from "../../src/coordinator/kv-commits";
 import {
@@ -35,6 +35,7 @@ import {
   uniqueOnShard as uniqueOn,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow, instantBetween } from "../support/clock";
 
 beforeEach(async () => {
   await resetCluster();
@@ -87,13 +88,13 @@ async function blobObjects(): Promise<string[]> {
 describe("expiring keys", () => {
   it("reads a key until its time-to-live passes, then as absent", async () => {
     const key = unique("ttl");
-    const before = Date.now();
+    const before = runtimeNow();
     await put(key, "soon gone", { "x-stratadb-ttl": "60" });
     const live = await read(key);
     expect(live.status).toBe(200);
     const expiresAt = Number(live.headers.get("x-stratadb-expires-at"));
     expect(expiresAt).toBeGreaterThanOrEqual(before + 60_000);
-    expect(expiresAt).toBeLessThan(Date.now() + 61_000);
+    expect(expiresAt).toBeLessThan(runtimeNow() + 61_000);
     expect(await live.text()).toBe("soon gone");
 
     await age(key, 61_000);
@@ -120,7 +121,7 @@ describe("expiring keys", () => {
     await age(key, VERSION_RETENTION_MS + 10_000);
     const owner = shardStub(initialOwner(key));
     await runInDurableObject(owner, async (_instance: Shard, state) => {
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(owner);
     const rows = await runInDurableObject(
@@ -257,14 +258,9 @@ describe("large values", () => {
     expect(refused.status).toBe(412);
     await refused.body?.cancel();
     // The discards run after the responses.
-    for (
-      let tries = 0;
-      tries < 50 && (await blobObjects()).length > 1;
-      tries++
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(await blobObjects()).toHaveLength(1);
+    await vi.waitFor(async () => {
+      expect(await blobObjects()).toHaveLength(1);
+    });
     expect(await (await read(key)).text()).toBe(big("a"));
   });
 
@@ -283,13 +279,13 @@ describe("large values", () => {
     );
     expect(trash).toHaveLength(1);
     expect(trash[0]?.delete_after).toBeGreaterThan(
-      Date.now() + 30 * 86_400_000,
+      runtimeNow() + 30 * 86_400_000,
     );
     expect(await blobObjects()).toHaveLength(1);
 
     await runInDurableObject(owner, async (_i: Shard, state) => {
       state.storage.sql.exec("UPDATE blob_trash SET delete_after = 0");
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(owner);
     expect(await blobObjects()).toHaveLength(0);
@@ -302,9 +298,7 @@ describe("large values", () => {
     const gone = uniqueOn("large-gone", source);
     await (await put(kept, big("restored"))).body?.cancel();
     await shardStub(source).flushLog();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    const time = Date.now();
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    const time = await instantBetween();
     // After the restore point: the old shard overwrites the value the
     // copy will still hold, and writes and drops one the copy never sees.
     await (await put(kept, "small")).body?.cancel();
@@ -336,7 +330,7 @@ describe("large values", () => {
         state.storage.sql.exec("SELECT blob FROM blob_trash").toArray(),
       ).toHaveLength(2);
       state.storage.sql.exec("UPDATE blob_trash SET delete_after = 0");
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(old);
     // The copy's value is intact; the one nobody holds is gone.
@@ -840,7 +834,7 @@ describe("prefix scans over deleted keys", () => {
             fingerprint: "put",
           },
           "transaction_conflict",
-          Date.now(),
+          runtimeNow(),
         );
         // All but the last two deleted.
         commitKeys(
@@ -852,7 +846,7 @@ describe("prefix scans over deleted keys", () => {
             fingerprint: "delete",
           },
           "transaction_conflict",
-          Date.now(),
+          runtimeNow(),
         );
       });
     });
@@ -869,7 +863,7 @@ describe("prefix scans over deleted keys", () => {
             snapshot: null,
             withValues: false,
           },
-          { now: Date.now(), waitForCommits: false },
+          { now: runtimeNow(), waitForCommits: false },
           4,
         );
         found.push({

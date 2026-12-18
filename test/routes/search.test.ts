@@ -25,6 +25,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 afterEach(() => {
   overrideFeedBindings(null);
@@ -76,7 +77,7 @@ async function indexAll(): Promise<void> {
         shardStub(name),
         async (instance: Shard) => {
           await instance["runFeeds"]();
-          return instance["feedWakeAt"](Date.now()) !== null;
+          return instance["feedWakeAt"](runtimeNow()) !== null;
         },
       );
       busy ||= more;

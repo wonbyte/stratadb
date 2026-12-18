@@ -9,9 +9,9 @@ import {
 import { MAX_KEY_BYTES } from "../../src/core/validation";
 import { directory, resetCluster, shardStub } from "../support/cluster";
 import { call, callJson, uniqueOnShard } from "../support/helpers";
+import { runtimeNow, instantBetween } from "../support/clock";
 
 const SOURCE = "shard-1";
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function put(
   key: string,
@@ -46,9 +46,7 @@ async function read(key: string): Promise<string | null> {
 /** Restores SOURCE as of now into a copy, after shipping its log. */
 async function copyOfNow(copy: string): Promise<void> {
   await shardStub(SOURCE).flushLog();
-  await pause(5);
-  const time = Date.now();
-  await pause(5);
+  const time = await instantBetween();
   const restored = await callJson("POST", `/admin/shards/${copy}/restore`, {
     from: SOURCE,
     time,
@@ -141,7 +139,7 @@ describe("restoring keys into the live cluster", () => {
     const ttl = await call(`/kv/${encodeURIComponent(keys[1] as string)}`);
     expect(await ttl.text()).toBe(`v-${keys[1]}`);
     expect(Number(ttl.headers.get("x-stratadb-expires-at"))).toBeGreaterThan(
-      Date.now(),
+      runtimeNow(),
     );
     expect(await read(`${tag}:9`)).toBeNull();
   });

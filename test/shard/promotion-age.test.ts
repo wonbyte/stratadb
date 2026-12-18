@@ -19,6 +19,7 @@ import {
   uniqueOnShard,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 function valueOf<T>(result: Result<T>): T {
   if (!result.ok) {
@@ -118,14 +119,14 @@ describe("the age of a restored copy", () => {
     const source = shardStub(SOURCE);
     await put(key, "one");
     const { currentLsn } = await source.flushLog();
-    const before = Date.now();
+    const before = runtimeNow();
     await put(key, "two");
     await source.flushLog();
     valueOf(await shardStub(copy).restoreFrom(SOURCE, { lsn: currentLsn }));
     const { restoredReplacedAt } = await shardStub(copy).backupStatus();
     // The time of the source's first change after the restore point.
     expect(restoredReplacedAt).toBeGreaterThanOrEqual(before);
-    expect(restoredReplacedAt).toBeLessThanOrEqual(Date.now());
+    expect(restoredReplacedAt).toBeLessThanOrEqual(runtimeNow());
     await age(copy, COPY_PROMOTABLE_MS - DAY_MS);
     const promoted = await promote(copy);
     expect(promoted.status, await promoted.clone().text()).toBe(200);

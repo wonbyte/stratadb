@@ -18,6 +18,11 @@ import { callJson, present, unique, uniqueOnShard } from "../support/helpers";
 import { compareKeys } from "../../src/kv/kv";
 import { slotOf } from "../../src/slots/partition";
 import { encodeChangeCursor } from "../../src/routes/kv";
+import {
+  runtimeNow,
+  startEarlyInBudgetWindow,
+  stopwatch,
+} from "../support/clock";
 
 function worker(request: Request): Promise<Response> {
   return exports.default.fetch(request);
@@ -121,7 +126,7 @@ describe("client: key-value", () => {
     await db.kv.putJson(doc, { items: [1, 2] }, { ttlSeconds: 60 });
     const read = await db.kv.getJson<{ items: number[] }>(doc);
     expect(read?.value.items).toEqual([1, 2]);
-    expect(read?.expiresAt).toBeGreaterThan(Date.now());
+    expect(read?.expiresAt).toBeGreaterThan(runtimeNow());
   });
 
   it("replays a write sent again with the same idempotency key", async () => {
@@ -278,6 +283,7 @@ describe("client: change feed", () => {
       const waiting = watch.next().catch((thrown: unknown) => thrown);
       // What is checked is that nothing is asked for half a second: there
       // is no event to wait on, and the client takes no clock or sleep.
+      // semguard: -tests-inject-time -- as below
       // semguard: -typescript/no-sleep-in-tests -- the test asserts the absence of a request over a real interval; the client's pause is a real timer it cannot be handed
       await new Promise((resolve) => setTimeout(resolve, 500));
       stop.abort(new Error("stopped"));
@@ -294,7 +300,7 @@ describe("client: change feed", () => {
     const db = client({ timeoutMs: 1_000, retries: 0 });
     const prefix = `{${unique("changes-wait")}}:`;
     const start = await db.kv.changes(prefix);
-    const began = Date.now();
+    const elapsed = stopwatch();
     const page = await db.kv.changes(prefix, {
       cursor: start.cursor,
       waitSeconds: 2,
@@ -302,7 +308,7 @@ describe("client: change feed", () => {
     expect(page.changes).toEqual([]);
     expect(page.cursor).toBe(start.cursor);
     // The server held it for the wait: the attempt outlived timeoutMs.
-    expect(Date.now() - began).toBeGreaterThanOrEqual(1_000);
+    expect(elapsed()).toBeGreaterThanOrEqual(1_000);
   });
 
   it("waits no longer than its attempts' time limit allows", () => {
@@ -1052,7 +1058,7 @@ describe("client: leases and queues", () => {
     expect(await db.queues.claim(queue)).toEqual([]);
     const [one, two] = claimed;
     const extended = await db.queues.extend(queue, present(one, "one"), 60_000);
-    expect(extended.claimExpiresAt).toBeGreaterThan(Date.now());
+    expect(extended.claimExpiresAt).toBeGreaterThan(runtimeNow());
     await db.queues.ack(queue, present(one, "one"));
     const late = await db.queues
       .ack(queue, present(one, "one"))
@@ -1126,6 +1132,11 @@ describe("client: ledger", () => {
 });
 
 describe("client: guard rails", () => {
+  // Budgets count in hour windows: each test stays inside one.
+  beforeEach(async () => {
+    await startEarlyInBudgetWindow();
+  });
+
   async function policyClient(
     policy: unknown,
     scope?: unknown,

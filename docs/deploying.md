@@ -49,8 +49,13 @@ GitHub Actions builds and tests stratadb and publishes the client; it
 never deploys. `.github/workflows/ci.yml` runs on every pull request and
 every push to `main`: **check** (`npm run check`, on the Node.js of
 `.nvmrc`) and **oldest-node** (the same check on Node.js 22.23, the oldest
-that `package.json` allows). Both run on GitHub-hosted runners with a
-read-only `GITHUB_TOKEN`.
+that `package.json` allows), and **rollback** (`npm run rollback`: the
+previous release, the pull request's base or the commit before a push,
+run on the storage this code wrote and the other way round; a fast slice
+of the old release's tests on pull requests, the full one on `main`).
+All run on GitHub-hosted runners with a read-only `GITHUB_TOKEN`, actions
+pinned by commit and no secret; `test/repo/repo-config.test.ts` checks
+that they stay so.
 
 `.github/workflows/client.yml` publishes the TypeScript client
 (`@wonbyte/stratadb-client`) when a push to `main` changes `client/` and its

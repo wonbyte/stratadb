@@ -10,6 +10,24 @@ changes.
 
 ### Unreleased
 
+- Verification of the whole project, not only of a change: a rollback
+  check (`npm run rollback`, a CI job on pull requests and on `main`)
+  runs the previous release on the storage the new code wrote (every
+  Durable Object class, KV and R2), with its alarms, writes and a slice
+  of its own tests, and the other way round; per-request cost budgets
+  (`test/routes/cost-budgets.test.ts`: Durable Object RPCs, SQL
+  statements, KV, R2 and Cache API calls of each main path, features off
+  and on); a semguard rule, `tests-inject-time`, that keeps the wall
+  clock and real waits out of tests but through `test/support/clock.ts`
+  (every test moved to it, so none depends on the hour or a rate limit
+  window); spock models of the kill switch's drain
+  (`specs/kill-switch.spock`) and of a change set's approval against a
+  suspension (`specs/changeset-approval.spock`, which shows a known gap:
+  a suspension landing between an approval's check and its commit); and
+  seeded property tests of the JSON Schema subset, safe patterns, the
+  key, prefix, id and path validators and key order. CI's workflow is
+  checked for pinned actions, time limits, a read-only token and no
+  secrets.
 - Search for agents, opt-in per prefix: `PUT /admin/search/<prefix>`
   (`{ "text"?, "embed"? }`: the JSON fields to index, or the whole value)
   has each shard keep an FTS5 index (contentless: the text is not stored

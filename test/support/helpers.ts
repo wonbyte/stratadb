@@ -321,13 +321,5 @@ export async function waitingForWrite(
   );
 }
 
-/**
- * Resolves once `Date.now()` is past `time`. workerd moves its clock only
- * across I/O, so each turn reads a KV key that is not there.
- */
-export async function clockPast(time: number): Promise<void> {
-  const probe = unique("clock-probe");
-  while (Date.now() <= time) {
-    await env.CONFIG.get(probe);
-  }
-}
+/** Moved to clock.ts with the other clock helpers; kept here for imports. */
+export { clockPast } from "./clock";

@@ -28,6 +28,7 @@ import {
   uniqueOnShard,
 } from "../support/helpers";
 import { env } from "cloudflare:workers";
+import { runtimeNow, clockPast, instantBetween } from "../support/clock";
 
 function valueOf<T>(result: Result<T>): T {
   if (!result.ok) {
@@ -35,8 +36,6 @@ function valueOf<T>(result: Result<T>): T {
   }
   return result.value;
 }
-
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Keys spread over every initial shard. */
 const KEYS = Array.from({ length: 40 }, (_, index) => `cut-${index}`);
@@ -119,10 +118,7 @@ async function flushAll(): Promise<void> {
 /** A restore point: everything before it is shipped, nothing at it. */
 async function restorePoint(): Promise<number> {
   await flushAll();
-  await pause(5);
-  const time = Date.now();
-  await pause(5);
-  return time;
+  return await instantBetween();
 }
 
 async function clusterRestore(
@@ -310,7 +306,7 @@ describe("cluster-wide consistent restore", () => {
     const right = uniqueOnShard("right", "shard-1");
     const txnId = "kv-ahead";
     // An attempt's number is the time it began (coordinator.ts nextAttempt).
-    const attempt = Date.now();
+    const attempt = runtimeNow();
     const part = (key: string, peers: number[]) => ({
       txnId,
       attempt,
@@ -366,7 +362,7 @@ describe("cluster-wide consistent restore", () => {
     while (slotOfKey(single) === slotOfKey(left)) {
       single = uniqueOnShard("single-s", "shard-0");
     }
-    const txnId = `kv-ahead-${Date.now()}`;
+    const txnId = unique("kv-ahead");
     const written = await call(`/kv/${single}`, {
       method: "PUT",
       body: "single",
@@ -374,7 +370,7 @@ describe("cluster-wide consistent restore", () => {
     });
     expect(written.status, await written.clone().text()).toBe(201);
     await written.body?.cancel();
-    const attempt = Date.now();
+    const attempt = runtimeNow();
     const peers = [slotOfKey(left), slotOfKey(right)];
     const part = (key: string) => ({
       txnId,
@@ -425,8 +421,8 @@ describe("cluster-wide consistent restore", () => {
     const left = uniqueOnShard("other-l", "shard-0");
     const right = uniqueOnShard("other-r", "shard-1");
     const far = uniqueOnShard("other-f", "shard-2");
-    const txnId = `kv-reused-${Date.now()}`;
-    const attempt = Date.now();
+    const txnId = unique("kv-reused");
+    const attempt = runtimeNow();
     const committedPart = {
       txnId,
       attempt,
@@ -484,7 +480,7 @@ describe("cluster-wide consistent restore", () => {
     // own slot (found by the security audit).
     const left = uniqueOnShard("lone", "shard-0");
     const right = uniqueOnShard("single", "shard-1");
-    const txnId = `kv-shared-${Date.now()}`;
+    const txnId = unique("kv-shared");
     const written = await call(`/kv/${right}`, {
       method: "PUT",
       body: "single",
@@ -492,7 +488,7 @@ describe("cluster-wide consistent restore", () => {
     });
     expect(written.status, await written.clone().text()).toBe(201);
     await written.body?.cancel();
-    const attempt = Date.now();
+    const attempt = runtimeNow();
     valueOf(
       await shardStub("shard-0").prepareKvPart(
         {
@@ -555,7 +551,7 @@ describe("cluster-wide consistent restore", () => {
   it("validates the request", async () => {
     const bad = await callJson("POST", "/admin/cluster-restore", {
       suffix: "Not OK",
-      time: Date.now(),
+      time: runtimeNow(),
     });
     expect(bad.status).toBe(400);
     await bad.body?.cancel();
@@ -587,7 +583,8 @@ describe("closing the cut", () => {
         most = Math.max(most, reading);
         listed.push(options.prefix ?? "");
         try {
-          await pause(5);
+          // One I/O round trip, so that the listings overlap.
+          await clockPast(runtimeNow());
           return await env.BACKUPS.list(options);
         } finally {
           reading -= 1;
@@ -600,7 +597,7 @@ describe("closing the cut", () => {
       envWith({ BACKUPS: bucket }),
       pairs,
       restoredLsns,
-      Date.now(),
+      runtimeNow(),
     );
     expect(closed.advanced).toEqual([]);
     // Every source's log was looked at, in pair order, a batch at a time.
