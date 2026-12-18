@@ -44,6 +44,37 @@
  *
  *  An aborted transfer applied nothing, so (as on the single-shard path) it
  *  is not final: sending the same id again starts a fresh attempt.
+ *
+ * Transfers waiting for an operator's approval
+ *  A client whose policy asks for approval (clients.ts `needsApproval`)
+ *  proposes its transfer here (`propose`) instead of running it. The
+ *  record carries an approval: its id, `pending`, and when it expires.
+ *  The attempt prepares as any other, so both legs are held (holds.ts) and
+ *  the money cannot be spent twice; then, both shards having said yes, it
+ *  does not decide: it waits, still `preparing`, due at its expiry. Out of
+ *  `pending` there is exactly one way, each a compare-and-set on the
+ *  approval still `pending` and the attempt still `preparing`, in one
+ *  synchronous transaction:
+ *
+ *    approve  (`decideApproval`, before the expiry) -> approved; the next
+ *             prepare round decides committing
+ *    reject   (`decideApproval`)                    -> rejected + aborting
+ *    expire   (the alarm, or a late approve)        -> expired  + aborting
+ *
+ *  So an approval has one outcome, the money moves at most once (the
+ *  commit is the ordinary one, under the transfer id), and a rejected or
+ *  expired one releases its holds by the ordinary abort. Every prepare
+ *  round re-reads the approval after its votes: while it is `pending` no
+ *  round decides to commit, whoever runs it (a retry, another client
+ *  sending the same id through `run`, the alarm). A rejected or expired
+ *  record binds its id, as a committed one does, until it is purged.
+ *  specs/approval.spock models it.
+ *
+ *  Why here. The coordinator of a transfer id already is the one place
+ *  that decides its outcome, durably, with a recovery alarm, and the
+ *  shards' in-doubt checks already ask it (a pending approval answers
+ *  them "pending", so their holds stay). The approval is one more
+ *  condition on the same decision, so it cannot race with it.
  */
 
 import { DurableObject } from "cloudflare:workers";
@@ -79,6 +110,100 @@ import { validateAmount, validateId } from "../core/validation";
 /** The stages of a transaction. See the module comment. */
 export type TxnState =
   "preparing" | "committing" | "committed" | "aborting" | "aborted";
+
+/** Where an approval stands. */
+export type ApprovalState = "pending" | "approved" | "rejected" | "expired";
+
+/** A transfer's approval, as its record keeps it. */
+export interface ApprovalRecord {
+  /** `apr_<pool>_<24 hex digits>`: names the coordinator, says nothing else. */
+  readonly id: string;
+  readonly state: ApprovalState;
+  /** The client that proposed the transfer. */
+  readonly client: string;
+  readonly requestedAt: number;
+  readonly expiresAt: number;
+  /** Whether both legs are held: the transfer only waits for the decision. */
+  readonly held: boolean;
+}
+
+/** What a proposal asks: who proposes, and how long it may wait. */
+export interface ApprovalRequest {
+  readonly client: string;
+  readonly ttlMs: number;
+}
+
+/** Where a coordinated transfer stands, as the API shows it. */
+export type TransferStatusName =
+  | "pending_approval"
+  | "approved"
+  | "preparing"
+  | "committing"
+  | "committed"
+  | "aborting"
+  | "aborted"
+  | "rejected"
+  | "expired";
+
+/** A coordinated transfer, as its client and an operator see it. */
+export interface TransferStatus {
+  readonly transferId: string;
+  readonly fromAccount: string;
+  readonly toAccount: string;
+  readonly amount: number;
+  readonly status: TransferStatusName;
+  readonly approvalId: string | null;
+  /** The client that proposed it, when it waited for approval. */
+  readonly client: string | null;
+  readonly requestedAt: number | null;
+  readonly expiresAt: number | null;
+  /** Why it was aborted, rejected or expired. */
+  readonly failure: Failure | null;
+}
+
+/** How a proposal ended for its caller. */
+export type ProposeOutcome =
+  | {
+      readonly status: "pending_approval";
+      readonly approvalId: string;
+      readonly transferId: string;
+      readonly expiresAt: number;
+    }
+  | {
+      readonly status: "committed";
+      readonly transfer: TransferRequest;
+      readonly replayed: boolean;
+    };
+
+/** An approval id: the pool object's index, then 24 random hex digits. */
+export const APPROVAL_ID_PATTERN = /^apr_(\d{1,3})_[0-9a-f]{24}$/;
+
+/**
+ * An approval id, as a path names it.
+ * @throws DomainError `not_found` for one that cannot name an approval.
+ */
+export function validateApprovalId(approvalId: string): string {
+  if (!APPROVAL_ID_PATTERN.test(approvalId)) {
+    throw new DomainError("not_found", "no such approval");
+  }
+  return approvalId;
+}
+
+/**
+ * The coordinator that keeps the approval `approvalId`, or null for an id
+ * that names none.
+ */
+export function coordinatorOfApproval(
+  env: Cloudflare.Env,
+  approvalId: string,
+): DurableObjectStub<Coordinator> | null {
+  const match = APPROVAL_ID_PATTERN.exec(approvalId);
+  const index = Number(match?.[1] ?? NaN);
+  if (!Number.isInteger(index) || index < 0 || index >= COORDINATOR_POOL_SIZE) {
+    return null;
+  }
+  return coordinatorStub(env, `pool#${index}`);
+}
 
 /** What a participant is told when it asks about a hold it is unsure of. */
 export type Decision = "commit" | "abort" | "pending";
@@ -120,6 +245,13 @@ export interface TxnRecord {
    * Never applied later: an in-doubt hold of one is told to abort.
    */
   readonly lostAccounts: readonly string[];
+  /** Its approval, when it waits, or waited, for one; null otherwise. */
+  readonly approval: ApprovalRecord | null;
+  /**
+   * The client that sent the attempt (attribution), handed on with its
+   * legs; null for a record from before it was kept.
+   */
+  readonly by: string | null;
 }
 
 /**
@@ -294,6 +426,30 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     name: "remembered key-value transactions without a rowid",
     statements: KV_COMMITTED_WITHOUT_ROWID_MIGRATION,
   },
+  {
+    version: 8,
+    name: "the client that sent each transfer",
+    // Attribution (THREAT-MODEL.md, I28): handed to both legs' prepares,
+    // and so to the entries their commits make. NULL for a record from
+    // before: its legs record no client.
+    statements: ["ALTER TABLE txns ADD COLUMN written_by TEXT"],
+  },
+  {
+    version: 9,
+    name: "transfers waiting for an operator's approval",
+    statements: [
+      // All NULL for a transfer that needs no approval, and for every
+      // record from before approvals.
+      "ALTER TABLE txns ADD COLUMN approval_id TEXT",
+      "ALTER TABLE txns ADD COLUMN approval_state TEXT",
+      "ALTER TABLE txns ADD COLUMN approval_client TEXT",
+      "ALTER TABLE txns ADD COLUMN approval_requested_at INTEGER",
+      "ALTER TABLE txns ADD COLUMN approval_expires_at INTEGER",
+      "ALTER TABLE txns ADD COLUMN approval_held INTEGER NOT NULL DEFAULT 0",
+      `CREATE UNIQUE INDEX txns_by_approval ON txns (approval_id)
+       WHERE approval_id IS NOT NULL`,
+    ],
+  },
 ];
 
 type TxnRow = {
@@ -311,6 +467,13 @@ type TxnRow = {
   attempt: number;
   known_since: number | null;
   lost_accounts: string | null;
+  approval_id: string | null;
+  approval_state: ApprovalState | null;
+  approval_client: string | null;
+  approval_requested_at: number | null;
+  approval_expires_at: number | null;
+  approval_held: number;
+  written_by: string | null;
 };
 
 function toRecord(row: TxnRow): TxnRecord {
@@ -332,6 +495,80 @@ function toRecord(row: TxnRow): TxnRecord {
     attempt: row.attempt,
     knownSince: row.known_since ?? 0,
     lostAccounts: row.lost_accounts === null ? [] : parseIds(row.lost_accounts),
+    by: row.written_by,
+    approval:
+      row.approval_id === null || row.approval_state === null
+        ? null
+        : {
+            id: row.approval_id,
+            state: row.approval_state,
+            client: row.approval_client ?? "",
+            requestedAt: row.approval_requested_at ?? 0,
+            expiresAt: row.approval_expires_at ?? 0,
+            held: row.approval_held === 1,
+          },
+  };
+}
+
+/** What a transfer waiting for its approval answers `run`. */
+function awaitingFailure(): Failure {
+  return {
+    code: "transfer_in_progress",
+    reason:
+      "the transfer waits for an operator's approval; nothing has moved yet: GET /ledger/transfers/<id> says when it is decided",
+  };
+}
+
+/**
+ * Whether the attempt only waits for an operator: both legs held, the
+ * approval pending. Nothing but a decision on it moves it on.
+ */
+function awaitingApproval(record: TxnRecord): boolean {
+  return (
+    record.state === "preparing" &&
+    record.approval?.state === "pending" &&
+    record.approval.held
+  );
+}
+
+/** Whether an operator rejected the approval, or it expired. */
+function approvalRefused(record: TxnRecord): boolean {
+  return (
+    record.approval?.state === "rejected" ||
+    record.approval?.state === "expired"
+  );
+}
+
+/** The record as the API shows it. */
+export function statusOf(record: TxnRecord): TransferStatus {
+  const approval = record.approval;
+  let status: TransferStatusName = record.state;
+  if (approval?.state === "rejected" || approval?.state === "expired") {
+    status = approval.state;
+  } else if (record.state === "preparing" && approval?.state === "pending") {
+    status = "pending_approval";
+  } else if (record.state === "preparing" && approval?.state === "approved") {
+    status = "approved";
+  }
+  return {
+    ...record.transfer,
+    status,
+    approvalId: approval?.id ?? null,
+    client: approval?.client ?? null,
+    requestedAt: approval?.requestedAt ?? null,
+    expiresAt: approval?.expiresAt ?? null,
+    failure: record.failure,
+  };
+}
+
+/** The failure a refused approval answers a retry of its transfer with. */
+function refusedFailure(record: TxnRecord): Failure {
+  return {
+    code: "approval_refused",
+    reason:
+      record.approval?.state === "expired"
+        ? "the transfer's approval expired before an operator approved it; nothing moved"
+        : "an operator rejected the transfer; nothing moved",
   };
 }
 
@@ -359,7 +596,7 @@ function sameTransfer(a: TransferRequest, b: TransferRequest): boolean {
 /** The two legs of an attempt: the debit first, then the credit. */
 function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
   const { transferId, fromAccount, toAccount, amount } = record.transfer;
-  const { attempt } = record;
+  const { attempt, by } = record;
   return [
     {
       transferId,
@@ -367,6 +604,7 @@ function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
       counterparty: toAccount,
       amount: -amount,
       attempt,
+      by,
     },
     {
       transferId,
@@ -374,6 +612,7 @@ function legsOf(record: TxnRecord): [TransferLeg, TransferLeg] {
       counterparty: fromAccount,
       amount,
       attempt,
+      by,
     },
   ];
 }
@@ -471,15 +710,26 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   async run(
     request: TransferRequest,
     requestId: string,
+    by: string | null = null,
   ): Promise<Result<TransferOutcome>> {
     // Date.now() inside a Durable Object only moves on across I/O, which is
     // exactly the granularity wanted here: each phase is I/O.
     const startedAt = Date.now();
     const begun = capture(() =>
-      this.ctx.storage.transactionSync(() => this.begin(request, requestId)),
+      this.ctx.storage.transactionSync(() =>
+        this.begin(request, requestId, by),
+      ),
     );
     if (!begun.ok) {
       return begun;
+    }
+    if (approvalRefused(begun.value)) {
+      return { ok: false, error: refusedFailure(begun.value) };
+    }
+    if (begun.value.approval?.state === "pending") {
+      // Proposed by a client whose transfers wait for approval: whoever
+      // sends the id now joins the wait, and moves nothing meanwhile.
+      return { ok: false, error: awaitingFailure() };
     }
     if (begun.value.state === "committed") {
       if (begun.value.lostAccounts.length === legsOf(begun.value).length) {
@@ -532,6 +782,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
             "this attempt was aborted and the transfer id has been used again; retry with the same idempotency key to see the current attempt",
         },
       };
+    }
+    if (awaitingApproval(final)) {
+      return { ok: false, error: awaitingFailure() };
     }
     if (final.state === "committed") {
       if (final.lostAccounts.length === legsOf(final).length) {
@@ -646,7 +899,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    *
    * @throws DomainError `invalid_request`, `idempotency_conflict`.
    */
-  begin(request: TransferRequest, requestId: string): TxnRecord {
+  begin(
+    request: TransferRequest,
+    requestId: string,
+    by: string | null = null,
+    approval?: ApprovalRequest,
+  ): TxnRecord {
     this.ensureSchema();
     validateId(request.transferId, "transferId");
     validateId(request.fromAccount, "fromAccount");
@@ -662,8 +920,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const existing = this.read(request.transferId);
     // An aborted attempt applied nothing, so the id may be used again, even
     // for different parameters, as a NEW attempt. Any other state binds the
-    // id to its request.
-    if (existing !== null && existing.state !== "aborted") {
+    // id to its request, and so does an approval refused: a retry is told
+    // so, instead of asking the operator again.
+    if (
+      existing !== null &&
+      (existing.state !== "aborted" || approvalRefused(existing))
+    ) {
       if (!sameTransfer(existing.transfer, request)) {
         throw new DomainError(
           "idempotency_conflict",
@@ -673,19 +935,28 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       return existing;
     }
     const attempt = nextAttempt(existing?.attempt ?? 0);
+    const now = Date.now();
     this.sql.exec(
       `INSERT OR REPLACE INTO txns
          (transfer_id, from_account, to_account, amount, state, request_id,
-          attempt, due_at, known_since)
-       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?, ?)`,
+          attempt, due_at, known_since, written_by, approval_id,
+          approval_state, approval_client, approval_requested_at,
+          approval_expires_at, approval_held)
+       VALUES (?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       request.transferId,
       request.fromAccount,
       request.toAccount,
       request.amount,
       requestId,
       attempt,
-      Date.now() + RECOVERY_DELAY_MS,
+      now + RECOVERY_DELAY_MS,
       existing === null ? attempt : existing.knownSince,
+      by,
+      approval === undefined ? null : this.newApprovalId(),
+      approval === undefined ? null : "pending",
+      approval?.client ?? null,
+      approval === undefined ? null : now,
+      approval === undefined ? null : now + approval.ttlMs,
     );
     return this.require(request.transferId);
   }
@@ -789,8 +1060,18 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       }
       return;
     }
+    if (
+      row.state === "preparing" &&
+      row.approval_state === "pending" &&
+      (row.approval_expires_at ?? 0) <= now
+    ) {
+      this.refuseApproval(toRecord(row), "expired");
+    }
     try {
-      await this.drive(transferId, row.attempt);
+      const final = await this.drive(transferId, row.attempt);
+      if (awaitingApproval(final) && final.approval !== null) {
+        this.setDue(transferId, final.attempt, final.approval.expiresAt);
+      }
     } catch (error) {
       const attempts = this.noteFailedRecovery(transferId, row.attempt);
       if (attempts === null) {
@@ -834,6 +1115,11 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     for (;;) {
       const current = this.require(transferId);
       if (attempt !== undefined && current.attempt !== attempt) {
+        return current;
+      }
+      if (awaitingApproval(current)) {
+        // Held and waiting: only an operator's decision, or the expiry,
+        // moves it on (decideApproval, recover).
         return current;
       }
       // semguard: -typescript/no-await-in-loop -- two-phase commit steps run in order: each advance reads the state the previous one stored
@@ -908,12 +1194,19 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       const alreadyApplied = votes.every(
         (vote) => vote.yes && vote.outcome === "applied",
       );
-      this.decide(
-        alreadyApplied ? "committed" : "committing",
-        null,
-        alreadyApplied,
-        record,
-      );
+      // The approval as it is now, after the votes: an operator may have
+      // decided while they were collected. While it is pending, nothing
+      // here decides to commit (`hold` waits instead); a rejection or an
+      // expiry has already decided aborting, so the decision below does
+      // nothing and the abort of this round's legs follows.
+      if (alreadyApplied || !this.holdForApproval(record)) {
+        this.decide(
+          alreadyApplied ? "committed" : "committing",
+          null,
+          alreadyApplied,
+          record,
+        );
+      }
     }
 
     const now = this.require(record.transfer.transferId);
@@ -1067,6 +1360,289 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     }
   }
 
+  // Approvals
+
+  /**
+   * Proposes a transfer that waits for an operator's approval: records it
+   * with a pending approval, prepares both legs (holds), and answers
+   * `pending_approval` once they are held. Idempotent: the same request
+   * again answers the same approval, or its outcome once decided (the
+   * transfer, a refusal). A refusal from a shard (insufficient funds...)
+   * aborts it as any transfer. An id already committed, by any path,
+   * answers as a replay.
+   */
+  async propose(
+    request: TransferRequest,
+    requestId: string,
+    approval: ApprovalRequest,
+  ): Promise<Result<ProposeOutcome>> {
+    const begun = capture(() =>
+      this.ctx.storage.transactionSync(() =>
+        this.begin(request, requestId, approval.client, approval),
+      ),
+    );
+    if (!begun.ok) {
+      return begun;
+    }
+    await this.armAlarm();
+    let final: TxnRecord;
+    try {
+      final =
+        isTerminal(begun.value.state) || awaitingApproval(begun.value)
+          ? begun.value
+          : await this.drive(request.transferId, begun.value.attempt);
+    } catch (error) {
+      log("warn", "proposed transfer left to the recovery alarm", {
+        requestId,
+        transferRef: logRef(request.transferId),
+        ...errorFields(error),
+      });
+      return {
+        ok: false,
+        error: {
+          code: "unavailable",
+          reason:
+            "the transfer is still being prepared and its outcome is unknown; retry with the same idempotency key",
+        },
+      };
+    }
+    if (final.attempt !== begun.value.attempt) {
+      return { ok: false, error: awaitingFailure() };
+    }
+    return this.proposalOutcome(final, request);
+  }
+
+  private proposalOutcome(
+    record: TxnRecord,
+    request: TransferRequest,
+  ): Result<ProposeOutcome> {
+    if (record.approval !== null && awaitingApproval(record)) {
+      return {
+        ok: true,
+        value: {
+          status: "pending_approval",
+          approvalId: record.approval.id,
+          transferId: record.transfer.transferId,
+          expiresAt: record.approval.expiresAt,
+        },
+      };
+    }
+    if (approvalRefused(record)) {
+      return { ok: false, error: refusedFailure(record) };
+    }
+    if (record.state === "committed") {
+      if (record.lostAccounts.length === legsOf(record).length) {
+        return {
+          ok: false,
+          error: record.failure ?? {
+            code: "transfer_not_prepared",
+            reason:
+              "all legs of the transfer were lost to a restore and not applied",
+          },
+        };
+      }
+      // Approved, or committed before it was ever proposed: either way
+      // the caller's request is done.
+      return {
+        ok: true,
+        value: {
+          status: "committed",
+          transfer: request,
+          replayed:
+            record.replayed ||
+            record.approval === null ||
+            record.approval.state === "approved",
+        },
+      };
+    }
+    if (record.state === "aborted" || record.state === "aborting") {
+      return {
+        ok: false,
+        error: record.failure ?? {
+          code: "internal",
+          reason: "the transfer was aborted without a recorded reason",
+        },
+      };
+    }
+    // Approved and still being committed (the operator's call runs it).
+    return { ok: false, error: awaitingFailure() };
+  }
+
+  /**
+   * An operator's decision on an approval: approve (before it expires) or
+   * reject. Each is a compare-and-set on the approval still pending and
+   * its attempt still preparing, so of approve, reject and expiry exactly
+   * one takes effect; an approve that comes too late expires it instead.
+   * Then drives the transfer to its outcome, as far as it can now (the
+   * alarm finishes what it cannot). Idempotent: deciding an approval
+   * already decided changes nothing and answers where it stands, with
+   * `decided: false`.
+   * @returns `not_found` for an approval this object does not know.
+   */
+  async decideApproval(
+    approvalId: string,
+    decision: "approve" | "reject",
+    requestId: string,
+  ): Promise<Result<{ decided: boolean; transfer: TransferStatus }>> {
+    this.ensureSchema();
+    const found = this.findApproval(approvalId);
+    if (found === null) {
+      return {
+        ok: false,
+        error: { code: "not_found", reason: "no such approval" },
+      };
+    }
+    const decided = this.ctx.storage.transactionSync(() => {
+      const record = this.require(found);
+      if (
+        record.state !== "preparing" ||
+        record.approval?.state !== "pending"
+      ) {
+        return false;
+      }
+      if (record.approval.expiresAt <= Date.now()) {
+        this.refuseApproval(record, "expired");
+        return false;
+      }
+      if (decision === "reject") {
+        return this.refuseApproval(record, "rejected");
+      }
+      const { rowsWritten } = this.sql.exec(
+        `UPDATE txns SET approval_state = 'approved', due_at = ?
+         WHERE transfer_id = ? AND attempt = ? AND state = 'preparing'
+           AND approval_state = 'pending' AND approval_expires_at > ?`,
+        Date.now() + RECOVERY_DELAY_MS,
+        found,
+        record.attempt,
+        Date.now(),
+      );
+      return rowsWritten > 0;
+    });
+    if (decided) {
+      log("info", "transfer approval decided", {
+        transferRef: logRef(found),
+        requestId,
+        decision,
+      });
+    }
+    await this.armAlarm();
+    const record = this.require(found);
+    if (!isTerminal(record.state)) {
+      try {
+        await this.drive(found, record.attempt);
+      } catch (error) {
+        // The alarm carries on from where this stopped.
+        log("warn", "approved transfer left to the recovery alarm", {
+          requestId,
+          transferRef: logRef(found),
+          ...errorFields(error),
+        });
+      }
+    }
+    return {
+      ok: true,
+      value: { decided, transfer: statusOf(this.require(found)) },
+    };
+  }
+
+  /** The approvals waiting here, oldest first. Read-only. */
+  listApprovals(): TransferStatus[] {
+    this.ensureSchema();
+    return this.sql
+      .exec<{ transfer_id: string }>(
+        `SELECT transfer_id FROM txns
+         WHERE approval_state = 'pending' AND state = 'preparing'
+         ORDER BY approval_requested_at`,
+      )
+      .toArray()
+      .map((row) => statusOf(this.require(row.transfer_id)));
+  }
+
+  /** Where one transfer stands, as the API shows it; null if unknown. */
+  transferStatus(transferId: string): TransferStatus | null {
+    const record = this.read(transferId);
+    return record === null ? null : statusOf(record);
+  }
+
+  /**
+   * Rejects or expires a pending approval: in one step, the approval out
+   * of `pending` and the attempt decided aborting, so its holds are
+   * released by the ordinary abort. Both compare-and-set; returns whether
+   * this call made the change.
+   */
+  private refuseApproval(
+    record: TxnRecord,
+    outcome: "rejected" | "expired",
+  ): boolean {
+    const { rowsWritten } = this.sql.exec(
+      `UPDATE txns SET approval_state = ?
+       WHERE transfer_id = ? AND attempt = ? AND state = 'preparing'
+         AND approval_state = 'pending'`,
+      outcome,
+      record.transfer.transferId,
+      record.attempt,
+    );
+    if (rowsWritten === 0) {
+      return false;
+    }
+    const refused = this.require(record.transfer.transferId);
+    this.decide("aborting", refusedFailure(refused), false, refused);
+    this.setDue(refused.transfer.transferId, refused.attempt, Date.now());
+    return true;
+  }
+
+  /**
+   * After both legs said "prepared": while the approval is still pending,
+   * marks the legs held and the record due at the expiry, and returns
+   * true (no decision now). False when there is no approval or it is
+   * pending no longer: the round decides as any other.
+   */
+  private holdForApproval(record: TxnRecord): boolean {
+    const now = this.read(record.transfer.transferId);
+    if (
+      now === null ||
+      now.attempt !== record.attempt ||
+      now.approval?.state !== "pending"
+    ) {
+      return false;
+    }
+    this.sql.exec(
+      `UPDATE txns SET approval_held = 1, due_at = approval_expires_at
+       WHERE transfer_id = ? AND attempt = ? AND state = 'preparing'
+         AND approval_state = 'pending'`,
+      record.transfer.transferId,
+      record.attempt,
+    );
+    return true;
+  }
+
+  /** The transfer id an approval belongs to, or null. */
+  private findApproval(approvalId: string): string | null {
+    return (
+      this.sql
+        .exec<{ transfer_id: string }>(
+          "SELECT transfer_id FROM txns WHERE approval_id = ?",
+          approvalId,
+        )
+        .toArray()[0]?.transfer_id ?? null
+    );
+  }
+
+  /** A new approval id naming this pool object. */
+  private newApprovalId(): string {
+    const index = /^pool#(\d+)$/.exec(this.ctx.id.name ?? "")?.[1];
+    if (index === undefined) {
+      throw new DomainError(
+        "invalid_request",
+        "approvals are kept by the pooled coordinators only",
+      );
+    }
+    const random = [...crypto.getRandomValues(new Uint8Array(12))]
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+    return `apr_${index}_${random}`;
+  }
+
   // Recovery bookkeeping
 
   /**
@@ -1164,7 +1740,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
           `SELECT transfer_id, from_account, to_account, amount, state,
                   failure_code, failure_reason, replayed, request_id,
                   recovery_attempts, purge_at, attempt, known_since,
-                  lost_accounts
+                  lost_accounts, written_by, approval_id, approval_state,
+                  approval_client, approval_requested_at,
+                  approval_expires_at, approval_held
            FROM txns WHERE transfer_id = ?`,
           transferId,
         )

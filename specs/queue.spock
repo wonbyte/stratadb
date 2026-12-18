@@ -1,0 +1,252 @@
+// A work queue's delivery of one item (src/kv/queues.ts claimItems,
+// ackItem, releaseItem; the claim token from src/kv/keyed.ts nextSeq).
+//
+// Workers claim the item: a claim hides it for its visibility timeout,
+// counts an attempt and gives the claimer a new claim token, the slot's
+// next commit sequence. The claimer acks it (it is deleted) or releases it
+// (it is visible again), both with its token; or the claimer stalls, the
+// timeout passes and the item is visible again, still naming the lapsed
+// claim's token, for the next claim to take. A claim that finds the item
+// lapsed after its last attempt dead-letters it instead, as a release
+// after the last attempt does. A worker that stalled past its timeout may
+// still come back and ack: the item may be in another worker's hands by
+// then.
+//
+// What must hold:
+// - the item is acked at most once;
+// - an ack, or a release, is accepted only from the claim that holds the
+//   item now: never a lapsed claim's, after the item was handed out again;
+// - (liveness, with workers that keep claiming and claims that lapse) no
+//   item is lost: it ends acked or dead.
+//
+// Abstracted away: other items and their order (claims take the oldest
+// visible items first, by id, which the tests check), the extension of a
+// claim (it moves the timeout and changes nothing else here), delays
+// (an item hidden for a while, then visible, as a lapse makes it),
+// idempotency keys and replays (a replay answers what was done and
+// changes nothing), the requeue of a dead item (it starts over: the same
+// run again), slot moves, backups and promotions (the rows and the
+// counter move with the slot, as for key versions), and wall clocks (a
+// claim lapses or not).
+
+type Worker =
+    | A
+    | B
+
+const MAX_ATTEMPTS: Int;
+// The code as it is: an ack and a release check the claim token and that
+// the claim has not lapsed, an ack deletes the item, and a claim takes a
+// lapsed item too.
+const CHECKS_CLAIM: Bool;
+const ACK_DELETES: Bool;
+const LAPSED_RECLAIMABLE: Bool;
+
+type Phase =
+    | Stored
+    | Acked
+    | Dead
+
+struct State {
+    phase: Phase,
+    attempts: 0..=MAX_ATTEMPTS,
+    // The counter claim tokens come from, the token the item names, and
+    // whether that claim still hides it.
+    seq: 0..=MAX_ATTEMPTS,
+    claim: Option<Int>,
+    hidden: Bool,
+    // The token each worker holds the item with, as far as it knows.
+    holding: Map<Worker, Option<Int>>,
+    // Ghosts (an ack needs a claim, so there are no more acks than
+    // attempts).
+    acks: 0..=MAX_ATTEMPTS,
+    stale_accepted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            phase: Stored,
+            attempts: 0,
+            seq: 0,
+            claim: None,
+            hidden: false,
+            holding: {w -> None for w: Worker},
+            acks: 0,
+            stale_accepted: false,
+        }
+    }
+
+    fn visible(self) -> Bool {
+        self.phase == Stored && !self.hidden
+    }
+
+    // Whether `token` holds the item now.
+    fn holds(self, token: Int) -> Bool {
+        self.phase == Stored && self.hidden && self.claim == Some(token)
+    }
+
+    // claimItems: the item if visible, dead-lettered first if its last
+    // attempt's claim lapsed.
+    action claim(self, w: Worker) -> State {
+        require self.visible();
+        require LAPSED_RECLAIMABLE || self.claim == None;
+        if self.attempts >= MAX_ATTEMPTS {
+            Self {
+                ..self,
+                phase: Dead,
+                claim: None,
+            }
+        } else {
+            let token = self.seq + 1;
+            Self {
+                ..self,
+                seq: token,
+                attempts: self.attempts + 1,
+                claim: Some(token),
+                hidden: true,
+                holding: self.holding.update(w, Some(token)),
+            }
+        }
+    }
+
+    // The claim's visibility timeout passes (only a stored item is
+    // hidden).
+    action lapse(self) -> State {
+        require self.hidden;
+        Self {
+            ..self,
+            hidden: false,
+        }
+    }
+
+    fn accepts(self, token: Int) -> Bool {
+        if CHECKS_CLAIM { self.holds(token) } else { self.phase == Stored }
+    }
+
+    // ackItem: claim_lost unless the token holds the item.
+    action ack(self, w: Worker) -> State {
+        match self.holding[w] {
+            None => {
+                require false;
+                self
+            },
+            Some(t) => {
+                let done = Self {
+                    ..self,
+                    holding: self.holding.update(w, None),
+                };
+                if self.accepts(t) {
+                    Self {
+                        ..done,
+                        phase: if ACK_DELETES { Acked } else { Stored },
+                        claim: None,
+                        hidden: false,
+                        acks: self.acks + 1,
+                        stale_accepted: self.stale_accepted || !self.holds(t),
+                    }
+                } else {
+                    done
+                }
+            },
+        }
+    }
+
+    // releaseItem: visible again, or dead after its last attempt.
+    action release(self, w: Worker) -> State {
+        match self.holding[w] {
+            None => {
+                require false;
+                self
+            },
+            Some(t) => {
+                let done = Self {
+                    ..self,
+                    holding: self.holding.update(w, None),
+                };
+                if self.accepts(t) {
+                    Self {
+                        ..done,
+                        phase: if self.attempts >= MAX_ATTEMPTS { Dead } else { Stored },
+                        claim: None,
+                        hidden: false,
+                        stale_accepted: self.stale_accepted || !self.holds(t),
+                    }
+                } else {
+                    done
+                }
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any { self.lapse(), any w: Worker { self.claim(w), self.ack(w), self.release(w), }, }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn acked_at_most_once(self) -> Bool {
+        self.acks <= 1
+    }
+
+    fn only_the_current_claim(self) -> Bool {
+        !self.stale_accepted
+    }
+
+    fn stored(self) -> Bool {
+        self.phase == Stored
+    }
+
+    fn settled(self) -> Bool {
+        self.phase != Stored
+    }
+
+    fn nothing_lost() -> Temporal {
+        leads_to(State::stored, State::settled)
+    }
+}
+
+model fixed {
+    const MAX_ATTEMPTS = 3;
+    const CHECKS_CLAIM = true;
+    const ACK_DELETES = true;
+    const LAPSED_RECLAIMABLE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::acked_at_most_once,
+        State::only_the_current_claim,
+    ];
+    properties = [State::nothing_lost];
+    fairness = [
+        weakly_fair(fn(s: State) { s.lapse() }),
+        weakly_fair(fn(s: State) { s.claim(A) }),
+    ];
+    deadlock = false;
+}
+
+// An ack that checks only that the item is there: a worker whose claim
+// lapsed acks the item another worker claimed since, and it is gone
+// while the other still works on it.
+model late_ack_accepted {
+    ..fixed;
+    const CHECKS_CLAIM = false;
+    properties = [];
+    expect = invariant(State::only_the_current_claim);
+}
+
+// An ack that only hands the item back: it is delivered and acked again.
+model ack_keeps_item {
+    ..fixed;
+    const ACK_DELETES = false;
+    properties = [];
+    expect = invariant(State::acked_at_most_once);
+}
+
+// A claim that takes only items no claim names: an item whose claim
+// lapsed is never claimed again, nor dead-lettered, and is lost.
+model lapsed_item_stuck {
+    ..fixed;
+    const LAPSED_RECLAIMABLE = false;
+    invariants = [];
+    expect = property(State::nothing_lost);
+}

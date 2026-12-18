@@ -61,20 +61,23 @@ or token. Run `cf` and Wrangler with `CF_SEND_TELEMETRY=false` and
 
 `src/` is grouped by component, and each folder imports only the folders
 before it in this order: `core/`, `slots/`, `cluster/`, `ledger/`, `kv/`,
-`backup/`, `coordinator/`, `shard/`, `directory/`, `worker/`, `operator/`,
-`routes/`; `src/index.ts` imports them all. A cycle between folders is
+`backup/`, `coordinator/`, `shard/`, `directory/`, `budget/`, `worker/`,
+`operator/`, `routes/`; `src/index.ts` imports them all. A cycle between folders is
 reported by semguard (`structure/no-module-cycles`).
 
 A request's path:
 
 - `src/index.ts` `route`: `/health` without credentials; otherwise
   `enforceRateLimit` (`src/worker/rate-limit.ts`), `requireBearerToken`
-  (`src/worker/auth.ts`, client tokens in `src/worker/clients.ts`, OIDC
-  tokens in `src/worker/oidc.ts`) and `refuseWritesWhenReadOnly` (runtime
+  (`src/worker/auth.ts`, client tokens and their `policy` in
+  `src/worker/clients.ts`, tokens a client minted in
+  `src/worker/delegation.ts`, OIDC tokens in `src/worker/oidc.ts`) and `refuseWritesWhenReadOnly` (runtime
   config, `src/core/config.ts`), then the route modules.
 - `src/routes/`: `data.ts` (`handleData`: the data routing, and
   `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
-  `ledger.ts` (data); `mcp.ts` (`POST /mcp`, an MCP server whose tools are
+  `ledger.ts`, `undo.ts` (`POST /kv-undo`), `leases.ts`, `queues.ts`,
+  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts` (data); `mcp.ts`
+  (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
   `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,
   prompts in `mcp-prompts.ts`); `oauth.ts` (the OAuth endpoints for MCP
@@ -83,7 +86,10 @@ A request's path:
   `backup.ts` (`/admin`, admin token only). Helpers:
   `src/worker/http.ts` (`dispatch`, bounded body reads, `errorResponse`),
   `src/core/validation.ts` (path and body validators), `src/worker/scope.ts`
-  (a token's key and ledger scope).
+  (a token's key and ledger scope), `src/worker/dry-run.ts` (the
+  `X-Stratadb-Dry-Run` header: which routes take it). A dry run runs the
+  real write body inside `ShardBase.rehearse` and rolls it back (semguard
+  `dry-runs-write-nothing`).
 - `src/cluster/`: `router.ts` (shard map cache, `callOwner` /
   `callSharedOwner`: Shard RPC with retries, `src/core/retry.ts`),
   `residency.ts` (every Durable Object stub, in the jurisdiction),
@@ -98,14 +104,16 @@ Inside the Durable Objects:
   alarm scheduling), so the RPC surface stays one; `schema.ts` (its
   migrations), `promotion.ts`, `slot-data.ts`, `slot-moves.ts` beside it:
   promotion, slot copies and moves): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
-  transaction parts), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
+  transaction parts), `src/kv/leases.ts` and `src/kv/queues.ts` (leases
+  with fencing tokens, work queues; `src/kv/keyed.ts` their shared slot
+  counter and idempotency records), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
   (ledger, transfer legs), `src/slots/ownership.ts` (slot ownership) and
   `src/slots/partition.ts` (key to slot), `src/backup/changelog.ts` and
   `src/backup/backup.ts` (change log, R2 backups, restore),
   `src/backup/export.ts` (the opt-in export to a Basin Pipelines stream),
   `src/core/migrations.ts`, `src/core/digest.ts`.
 - Coordinators: `src/coordinator/coordinator.ts` (transfers' two-phase
-  commit, and the Durable Object class) and
+  commit, transfers waiting for approval, and the Durable Object class) and
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
   inside it).
 - Directory (`src/directory/directory.ts`, the class bound; it extends,
@@ -113,6 +121,9 @@ Inside the Durable Objects:
   (rebalancing, slot moves) and `store.ts` (tables, the map, KV publish,
   shard calls), so the RPC surface stays one): the orphan sweep
   (`src/directory/orphan-sweep.ts`) and the alarm.
+- Budget (`src/budget/budget.ts`): a client's write and spend counters,
+  one object per client (and per minted token with a budget), reserved
+  from `src/worker/budget.ts` before a request is routed.
 - Operator flows (`src/operator/`): `cluster-restore.ts`,
   `restore-keys.ts`, `audit.ts`.
 

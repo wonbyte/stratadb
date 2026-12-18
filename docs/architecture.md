@@ -265,6 +265,51 @@ marked, not inlined; and every write on a shard wakes every waiting feed
 on it, each a small indexed read, so a shard holding thousands of
 waiting feeds and many writes a second spends noticeable time on them.
 
+### Dry runs, attribution and undo
+
+Three features let an AI agent write with a safety net.
+
+**Dry runs** rehearse the write's own code. A route asked for a dry run
+(`X-Stratadb-Dry-Run: true`, `src/worker/dry-run.ts`) calls the Shard's
+`dryRun*` RPC instead of the write: the same function body, run inside
+`transactionSync` by `rehearse` (`src/shard/base.ts`), which throws at the
+end so SQLite rolls everything back: the rows, the change-log rows the
+triggers wrote, the idempotency record, a hold or prepared part. Nothing
+outside SQLite is touched (no shipping alarm, no waiter woken), and the
+route uploads no R2 object and calls no coordinator. Since the answer
+comes from the write's own checks, a dry run cannot drift from the
+write. A commit across slots and a transfer across shards rehearse each
+part's prepare on its own shard instead of running the two-phase commit:
+a check of each side at that moment, not a reservation. New RPC names
+keep a rolling deploy safe: a Worker of the new code that reaches a
+shard of the old one gets "no such method", never a write.
+
+**Attribution** is a nullable column (migration 30) on every row a
+change writes: `written_by` on key-value versions, prepared parts, holds
+and ledger entries, `created_by` on accounts, set in the same
+transaction from the client name the Worker passes as an RPC argument.
+The change-log triggers were recreated with the column, so backups,
+restores, slot moves and the export stream carry it; a multi-slot commit
+carries it in its parts, a cross-shard transfer in its legs and the
+coordinator's record (coordinator migration 8). Older rows, and rows
+written by old code mid-rollout, read `null`. The feed's `by` filter is
+applied by the shard (the cursor still moves past other clients'
+changes) and again by the Worker, for a shard of older code that ignores
+it. A list of one client's changes across the whole deployment would
+scan every slot, so there is none: the filter is per prefix.
+
+**Undo** (`POST /kv-undo`, `src/routes/undo.ts`) is a plan and then an
+existing commit. It finds the keys (the prefix's feed after the cursor,
+filtered by `by`, or the keys named), reads each at the cursor's
+sequence (a snapshot read, within the five minutes versions are kept)
+and now, and commits, as one transaction (two-phase across slots), the
+old value of each key that changed, or its delete, with every planned key
+in `reads` at the version the plan saw. A write that lands between the
+plan and the commit fails the commit's condition, so the undo never
+overwrites it; the refusal lists the keys. A large value is restored as a
+fresh copy of its R2 object, since a reference belongs to the one version
+that wrote it and goes with that version's collection.
+
 ### The cached read path
 
 Values are cached under **immutable `(key, version)` entries**, plus a small
@@ -383,6 +428,42 @@ What makes it safe:
   ledger: an entry that pairs with it means the transfer committed.
 - **Resharding-safe.** Participants are addressed by account through the
   stale-map-aware router, and holds move with their slot.
+
+### Guard rails: approvals, budgets and minted tokens
+
+A client's `policy` ([Guard rails for
+agents](api.md#guard-rails-for-agents)) adds three checks, each where the
+state it needs already lives:
+
+- **Approvals are a condition on the coordinator's decision.** A transfer
+  over the client's threshold is sent to its coordinator with `propose`
+  (whatever shards its accounts are on), which records it with an approval
+  `pending`, prepares both legs as usual (the money is held), and then
+  does not decide: the attempt stays `preparing`, due again at the
+  approval's expiry. An operator's approve, reject, or the alarm's expiry
+  is a compare-and-set on the approval still pending and the attempt
+  still preparing; approve lets the next prepare round decide commit,
+  reject and expiry decide abort in the same step. The coordinator is
+  the place for it because the transfer's single decision already lives
+  there: an approval is one more condition on that compare-and-set, so the
+  two-phase commit's guarantees (one outcome, holds released on abort, the
+  recovery alarm, the record binding the id) cover it unchanged, and an
+  approval id names its pool object, so a decision goes straight to it.
+  While it waits, its shards ask the coordinator about the held legs as
+  they do for any prepared transfer (every 10 seconds; a pending approval
+  answers "pending" and changes nothing). `GET /admin/approvals` reads all
+  64 pool objects. Modelled in `specs/approval.spock`.
+- **Budgets are counted in a Budget Durable Object per client** (and per
+  minted token with a budget of its own): fixed UTC windows, an hour for
+  writes and a day for transfers, one synchronous reservation at a time,
+  a transfer counted once per id and window. The Worker reserves after
+  authentication and before routing, and gives a reservation back only
+  when the request did nothing. A client without a budget never calls it;
+  one with a budget is refused if it cannot be reached.
+- **Minted tokens are records in Workers KV**, beside the client records:
+  a SHA-256 hash, the scope and budget, the expiry and the parent's
+  creation time. A minted token authenticates as its client, its scope
+  checked again against the client's on every request.
 
 ### Backup, restore and point-in-time recovery
 
@@ -595,6 +676,7 @@ to fail) next to the model of the code as it is (expected to pass):
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `specs/transfer.spock`         | Cross-shard transfers: prepare, commit, abort, give-up, in-doubt checks, retried and reused ids, lost messages; a shard rewound by a promotion, settling its restored holds; a committed transfer sent again after its record's purge, its hold adopted, the attempt given up: whole at quiescence, money conserved, a leg recorded lost never applied later, nor in the ledger while its record is kept (with three messages in flight, a late prepare and commit of its attempt included); with two attempts and three messages in flight, a very late abort or losing run of the first attempt reaching the rewound shard                                                                                                                    | Holds without attempt numbers (audit finding H1): money lost, a stale hold committed; a rewound shard without decideForgotten, or with a hold of an earlier attempt aborted; an adopted hold dropped by the adopting attempt's abort; an earlier attempt's hold aborted by a commit; a lost leg applied by a late in-doubt check, or by a late prepare and commit with no tombstone; a superseded run aborting a committed attempt's leg, and a late abort dropping a restored hold that a later attempt committed |
 | `specs/transfer-paths.spock`   | One transfer id through the coordinator while its accounts are apart and the one-shard path once a rebalance put them together, with a leg lost to a rewound shard: each leg applied at most once; a resend on one shard puts the lost leg right                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | The one-shard path refusing a half-applied transfer for ever; a heal that applies the whole transfer again                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `specs/approval.spock`         | A transfer held for an operator's approval: approve, reject and the expiry racing, the legs prepared before or after the decision: one decision takes effect; money moves at most once and only on an approval given before the expiry; a refused transfer moves nothing and holds nothing once settled                                                                                                                                                                                                                                                                                                                                                                                                                                         | An approve that does not check the expiry in its own step; decisions without the compare-and-set (a double approve)                                                                                                                                                                                                                                                                                                                                                                                                |
 | `specs/kv-idempotency.spock`   | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Before commit 60bc21a, and with half of its fix                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `specs/large-values.spock`     | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `specs/orphan-sweep.spock`     | The orphan sweep asking several shards while a slot moves                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | A sweep with no fence on the map version                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -611,6 +693,15 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/read-cache.spock`       | The read cache of one key: value and pointer entries, puts without compare-and-set (a slow put replacing a newer pointer), lost puts and evictions, planted value entries, the digest check, `max-stale` and `minSnapshot`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | No digest check; no `minSnapshot` check; a pointer stamped when its put lands                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `specs/export-log.spock`       | One shard's change log shared by shipping to R2 (the alarm's, flushLog's, a snapshot's), the opt-in export to a pipeline stream and trimming, with writes during every await, failed and cut-short puts and sends, the backlog cap (only while the stream fails), the binding added and removed between alarm runs, slot-move imports, a restored copy settled by a cluster restore and promoted: every record in R2 before it leaves the log; the cursor never moves back nor past a record not sent, logged as skipped or imported; an import is never sent, and never counts towards the cap; the stream misses only skipped ranges, imports and what R2 had before the export was turned on; the alarm ends, and R2 and the stream catch up | The log trimmed to `shipped_lsn` while the export is on; the cursor advanced before the send; the export turned on after shipping; a promotion that leaves the cursor behind (a false "missing from the log" error, no record lost); an import's records sent again; an import counted in the backlog (the cap skips commits); the cap applied to a stream that takes every send; a promotion that drops the settling's records                                                                                    |
 | `specs/residency-record.spock` | The data residency record in KV across two locations with stale reads, a deploy that changes `JURISDICTION` with both versions live, a deployment from before the record, first writes of the record that fail: data created in one jurisdiction only, when the jurisdiction changes only once the record is everywhere                                                                                                                                                                                                                                                                                                                                                                                                                         | A change within KV's propagation window after the first record, or before any request while the first version serves (both create data in two jurisdictions: the documented assumption is needed); no shard map check for a deployment from before the record; a request served after its first write of the record failed with a jurisdiction configured                                                                                                                                                          |
+| `specs/lease.spock`            | A lease's grants, renewals, releases and fenced writes by two agents, across expiries, the sweep of an expired lease, a backup and the promotion of the restored copy: a fencing token is never issued twice; a fenced write lands only while its token holds the lease, unexpired; no write, renewal or release by a replaced token is accepted                                                                                                                                                                                                                                                                                                                                                                                                | A token counted per lease (reset when its row is released or swept); a fence that does not check the expiry; a promotion without the sequence jump; a promotion that keeps the restored leases                                                                                                                                                                                                                                                                                                                     |
+| `specs/queue.spock`            | One queue item delivered to two workers: claims, lapsed claims, acks and releases with claim tokens, dead-lettering after the last attempt: acked at most once; an ack or a release accepted only from the claim that holds the item now; no item lost (it ends acked or dead)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | An ack that checks only that the item is there; an ack that hands the item back; a claim that skips an item whose claim lapsed                                                                                                                                                                                                                                                                                                                                                                                     |
+
+Dry runs, attribution and undo add no protocol of their own, so no
+model: a dry run is the write's code rolled back (`semguard`
+`dry-runs-write-nothing` checks that the `dryRun*` methods only
+rehearse), attribution is a column written with each row, and an undo is
+reads followed by the conditional commit that `specs/kv-idempotency.spock`
+and `specs/kv-commit-expiry.spock` already model.
 
 In `specs/slot-moves.spock` a call sent by a Directory step that crashed
 may arrive at any later time, after the calls of the steps that followed,
@@ -665,6 +756,7 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/worker/oauth.ts`         | OAuth for MCP clients: registrations, codes, grants, token digests in KV  |
 | `src/worker/http.ts`          | Responses, error-to-HTTP mapping, bounded bodies                          |
 | `src/worker/scope.ts`         | A token's scope: key prefixes, ledger level, account prefixes             |
+| `src/worker/dry-run.ts`       | The dry-run header, and which routes have a dry run                       |
 | `src/routes/data.ts`          | The data routes behind the guards (`handleData`), and the read-only gate  |
 | `src/routes/mcp.ts`           | `POST /mcp`: MCP server whose tools are in-process data-route requests    |
 | `src/routes/mcp-resources.ts` | MCP resources, read through the data routes like tools                    |
@@ -674,6 +766,9 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/routes/batch.ts`         | `POST /batch/get`: keys from any slots in one request                     |
 | `src/routes/transactions.ts`  | Multi-key read and commit routes                                          |
 | `src/routes/ledger.ts`        | Ledger routes                                                             |
+| `src/routes/leases.ts`        | Lease routes, and the fence header of fenced writes                       |
+| `src/routes/queues.ts`        | Work queue routes                                                         |
+| `src/routes/undo.ts`          | `POST /kv-undo`: keys back to a feed cursor, as one conditional commit    |
 | `src/routes/admin.ts`         | Operator routes                                                           |
 | `src/routes/backup.ts`        | Backup and restore operator routes                                        |
 
@@ -709,12 +804,16 @@ The Durable Objects and what runs inside them:
 | `src/shard/slot-rpcs.ts`          | Shard RPCs: slot ownership and moves                           |
 | `src/shard/backup-rpcs.ts`        | Shard RPCs: backups, restores, restored copies                 |
 | `src/shard/promotion-rpcs.ts`     | Shard RPCs: promotion of a restored copy, large values' heirs  |
+| `src/shard/coordination-rpcs.ts`  | Shard RPCs: leases and work queues                             |
 | `src/shard/schema.ts`             | The Shard's schema migrations                                  |
 | `src/shard/slot-data.ts`          | Paged export, import and purge of a slot                       |
 | `src/shard/slot-moves.ts`         | Move ids and change tracking for live slot copies              |
 | `src/shard/promotion.ts`          | Putting a restored copy into service: shard side               |
 | `src/kv/kv.ts`                    | Versioned key-value store: commits, snapshots, GC              |
 | `src/kv/txn.ts`                   | Participant side of multi-slot key-value transactions          |
+| `src/kv/keyed.ts`                 | The slot's sequence and idempotency records for keyed writes   |
+| `src/kv/leases.ts`                | Leases with fencing tokens, and the fence check                |
+| `src/kv/queues.ts`                | Work queues: enqueue, claim, ack, release, dead items          |
 | `src/ledger/ledger.ts`            | Double-entry ledger logic and audit                            |
 | `src/ledger/holds.ts`             | Participant side of transfers: prepare, commit, abort          |
 | `src/backup/changelog.ts`         | Trigger-based change log, replay, digests                      |

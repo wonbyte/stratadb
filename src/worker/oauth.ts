@@ -58,6 +58,8 @@ import {
   DEFAULT_CLIENT,
   LEDGER_ACCESS,
   MAX_SCOPE_PREFIXES,
+  NO_POLICY,
+  type ClientPolicy,
   type ClientScope,
   type LedgerAccess,
 } from "./clients";
@@ -444,19 +446,25 @@ export interface TokenSet {
 /**
  * Whether the stratadb client a grant acts for still exists as it was
  * when it was granted: deleting the client (or creating it again) revokes
- * every grant it made.
+ * every grant it made. Its policy as it stands now when it does, which is
+ * what an OAuth caller is held to (budgets, approvals): a grant stores
+ * none, so the consent page cannot drop or loosen one. Delegation is
+ * always off for an OAuth caller: an OAuth token mints no child token.
+ * Null when it does not stand.
  */
-async function clientStands(
+async function standingPolicy(
   env: Cloudflare.Env,
   client: string,
   createdAt: number | null,
   beforeLookup?: () => Promise<void>,
-): Promise<boolean> {
+): Promise<ClientPolicy | null> {
   if (client === DEFAULT_CLIENT) {
-    return createdAt === null;
+    return createdAt === null ? NO_POLICY : null;
   }
   const record = await clientByName(env, client, beforeLookup);
-  return record !== null && record.createdAt === createdAt;
+  return record !== null && record.createdAt === createdAt
+    ? { ...record.policy, delegation: false }
+    : null;
 }
 
 async function issueTokens(kv: KVNamespace, grant: Grant): Promise<TokenSet> {
@@ -597,11 +605,11 @@ export async function redeemCode(
     throw new OAuthError("invalid_client", "the client is not registered");
   }
   if (
-    !(await clientStands(
+    (await standingPolicy(
       env,
       record.grant.client,
       record.grant.clientCreatedAt,
-    ))
+    )) === null
   ) {
     throw refused("the token that authorized this was revoked");
   }
@@ -658,7 +666,9 @@ export async function refreshTokens(
   if (grant === null) {
     throw refused("the grant was revoked");
   }
-  if (!(await clientStands(env, grant.client, grant.clientCreatedAt))) {
+  if (
+    (await standingPolicy(env, grant.client, grant.clientCreatedAt)) === null
+  ) {
     await kv.delete(grantKey(record.client, record.grantId));
     throw refused("the token that authorized this was revoked");
   }
@@ -709,14 +719,19 @@ export async function revokeToken(
  * Only for the request it is meant for: one to `/mcp` of the origin it
  * was issued for (its audience, RFC 8707), so it opens no data route and
  * no other deployment's endpoint. Checks, on every use, that the token
- * has not expired, its grant stands, and the authorizing client too.
+ * has not expired, its grant stands, and the authorizing client too; the
+ * client's policy is read then, as it stands (`standingPolicy`).
  */
 export async function clientOfOAuthToken(
   env: Cloudflare.Env,
   presented: string,
   requestUrl: string,
   beforeLookup?: () => Promise<void>,
-): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
+): Promise<{
+  readonly name: string;
+  readonly scope: ClientScope;
+  readonly policy: ClientPolicy;
+} | null> {
   if (!ACCESS_TOKEN_PATTERN.test(presented)) {
     return null;
   }
@@ -738,13 +753,16 @@ export async function clientOfOAuthToken(
   );
   if (
     grant === null ||
-    grant.resource !== `${url.origin}${OAUTH_RESOURCE_PATH}` ||
-    !(await clientStands(env, grant.client, grant.clientCreatedAt))
+    grant.resource !== `${url.origin}${OAUTH_RESOURCE_PATH}`
   ) {
     return null;
   }
+  const policy = await standingPolicy(env, grant.client, grant.clientCreatedAt);
+  if (policy === null) {
+    return null;
+  }
   // semguard: -scope-prefixes-validated -- a stored grant's, narrowed and checked by narrowScope when it was granted
-  return { name: grant.client, scope: grant.scope };
+  return { name: grant.client, scope: grant.scope, policy };
 }
 
 // Narrowing a scope on the consent page

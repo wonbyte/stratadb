@@ -34,8 +34,10 @@
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
 import {
+  isObject,
   MAX_ID_BYTES,
   MAX_KEY_BYTES,
+  MAX_TRANSFER_MINOR,
   maxJsonArray,
   maxJsonString,
   validatePrefix,
@@ -48,13 +50,19 @@ export const CLIENT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const DEFAULT_CLIENT = "default";
 
 /**
+ * The client name of ADMIN_TOKEN: what attribution records for the keys an
+ * operator puts back (`POST /admin/restore-keys`).
+ */
+export const ADMIN_CLIENT = "admin";
+
+/**
  * An account id prefix: the characters of an account id (validation.ts),
  * ending in a separator (`:` `.` `@` `_` `-`), so that it names whole
  * segments: "shop:" covers "shop:till-1" but not "shopify:till-1", which a
  * bare "shop" would. Required since account prefixes were introduced, so
  * no client was ever given another kind.
  */
-const ACCOUNT_PREFIX_PATTERN = /^[A-Za-z0-9_.:@-]*[_.:@-]$/;
+export const ACCOUNT_PREFIX_PATTERN = /^[A-Za-z0-9_.:@-]*[_.:@-]$/;
 
 const TOKEN_PATTERN = /^sdb_([a-z0-9][a-z0-9-]{0,31})_([A-Za-z0-9_-]{43})$/;
 const KV_PREFIX = "client:";
@@ -80,12 +88,18 @@ export type LedgerAccess = (typeof LEDGER_ACCESS)[number];
 
 /**
  * Which credential a request authenticated with: `API_TOKEN` (or its
- * `_NEXT`), a client token (`sdb_...`), a Workers OIDC token (oidc.ts), an
+ * `_NEXT`), a client token (`sdb_...`), a child token minted by a client
+ * (`sdbt_...`, delegation.ts), a Workers OIDC token (oidc.ts), an
  * OAuth access token delegated from one of the first two (oauth.ts), or
  * `ADMIN_TOKEN`, which opens only /admin.
  */
 export type CredentialKind =
-  "api-token" | "client-token" | "oidc" | "oauth" | "admin-token";
+  | "api-token"
+  | "client-token"
+  | "delegated-token"
+  | "oidc"
+  | "oauth"
+  | "admin-token";
 
 /** What a token may touch. */
 export interface ClientScope {
@@ -133,17 +147,267 @@ export const UNSCOPED_CLIENT: ClientScope = {
 export const MAX_SCOPE_PREFIXES = 20;
 
 /**
+ * Transfers that wait for an operator's approval (coordinator.ts): those
+ * of more than `transferOverMinor` out of an account under `accounts`
+ * (every account when null). They are held, not executed, until an
+ * operator approves (`POST /admin/approvals/<id>/approve`), rejects, or
+ * `ttlSeconds` pass.
+ */
+export interface ApprovalPolicy {
+  readonly transferOverMinor: number;
+  readonly accounts: readonly string[] | null;
+  readonly ttlSeconds: number;
+}
+
+/**
+ * What a client may spend and write per fixed UTC window, counted in its
+ * Budget object (src/budget/budget.ts); null for no limit.
+ */
+export interface BudgetPolicy {
+  /** Minor units its transfers may move out per UTC day. */
+  readonly transferMinorPerDay: number | null;
+  /** Write requests per UTC hour. */
+  readonly writesPerHour: number | null;
+}
+
+/**
+ * The operator's guard rails on a client, beyond its scope. Absent in
+ * records from before policies, which means none: no approvals, no
+ * budget, no delegation (expand-then-contract).
+ */
+export interface ClientPolicy {
+  readonly approval: ApprovalPolicy | null;
+  readonly budget: BudgetPolicy | null;
+  /** Whether its token may mint short-lived child tokens (delegation.ts). */
+  readonly delegation: boolean;
+}
+
+/**
+ * A short-lived child token's own facts (delegation.ts): it authenticates
+ * as its parent client, with its own, narrower, scope and budget.
+ */
+export interface Delegation {
+  /** The token's id: 16 hex digits, not a secret. */
+  readonly id: string;
+  readonly label: string;
+  /** When it stops working, in epoch milliseconds. */
+  readonly expiresAt: number;
+  /** Its own budget, counted besides its parent's; null for none. */
+  readonly budget: BudgetPolicy | null;
+}
+
+/** No guard rails beyond the scope: the default token's, and old records'. */
+export const NO_POLICY: ClientPolicy = {
+  approval: null,
+  budget: null,
+  delegation: false,
+};
+
+/** How long an approval waits when the policy names no time, in seconds. */
+export const DEFAULT_APPROVAL_TTL_SECONDS = 24 * 60 * 60;
+/** The longest an approval may wait, in seconds. */
+export const MAX_APPROVAL_TTL_SECONDS = 7 * 24 * 60 * 60;
+/** The shortest an approval may wait, in seconds. */
+export const MIN_APPROVAL_TTL_SECONDS = 60;
+
+/**
+ * Validates a budget as an operator, or a client minting a child token,
+ * gives it. One with no figure is no budget (null).
+ * @throws DomainError `invalid_request`.
+ */
+export function validateBudget(
+  raw: unknown,
+  label: string,
+): BudgetPolicy | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (!isObject(raw)) {
+    throw new DomainError("invalid_request", `${label} must be an object`);
+  }
+  const { transferMinorPerDay, writesPerHour, ...rest } = raw;
+  if (Object.keys(rest).length > 0) {
+    throw new DomainError(
+      "invalid_request",
+      `${label} takes only transferMinorPerDay and writesPerHour`,
+    );
+  }
+  const figure = (value: unknown, name: string): number | null => {
+    if (value === undefined || value === null) {
+      return null;
+    }
+    if (
+      typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 0
+    ) {
+      throw new DomainError(
+        "invalid_request",
+        `${label}.${name} must be null or a non-negative integer`,
+      );
+    }
+    return value;
+  };
+  const budget: BudgetPolicy = {
+    transferMinorPerDay: figure(transferMinorPerDay, "transferMinorPerDay"),
+    writesPerHour: figure(writesPerHour, "writesPerHour"),
+  };
+  return budget.transferMinorPerDay === null && budget.writesPerHour === null
+    ? null
+    : budget;
+}
+
+/** Validates account id prefixes (`label` names them in the error). */
+export function validateAccountPrefixes(
+  accounts: unknown,
+  label: string,
+): string[] | null {
+  if (accounts === undefined || accounts === null) {
+    return null;
+  }
+  if (
+    !Array.isArray(accounts) ||
+    accounts.length === 0 ||
+    accounts.length > MAX_SCOPE_PREFIXES ||
+    !accounts.every(
+      (prefix) =>
+        typeof prefix === "string" &&
+        prefix.length > 0 &&
+        prefix.length <= MAX_ID_BYTES &&
+        ACCOUNT_PREFIX_PATTERN.test(prefix),
+    )
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `${label} must be null or 1 to ${MAX_SCOPE_PREFIXES} account id prefixes, each ending in one of : . @ _ -`,
+    );
+  }
+  return [...(accounts as string[])];
+}
+
+function validateApproval(raw: unknown): ApprovalPolicy | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (!isObject(raw)) {
+    throw new DomainError(
+      "invalid_request",
+      "policy.approval must be an object",
+    );
+  }
+  const { transferOverMinor, accounts, ttlSeconds, ...rest } = raw;
+  if (Object.keys(rest).length > 0) {
+    throw new DomainError(
+      "invalid_request",
+      "policy.approval takes only transferOverMinor, accounts and ttlSeconds",
+    );
+  }
+  if (
+    typeof transferOverMinor !== "number" ||
+    !Number.isSafeInteger(transferOverMinor) ||
+    transferOverMinor < 0 ||
+    transferOverMinor > MAX_TRANSFER_MINOR
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `policy.approval.transferOverMinor must be an integer from 0 to ${MAX_TRANSFER_MINOR}`,
+    );
+  }
+  const ttl = ttlSeconds ?? DEFAULT_APPROVAL_TTL_SECONDS;
+  if (
+    typeof ttl !== "number" ||
+    !Number.isSafeInteger(ttl) ||
+    ttl < MIN_APPROVAL_TTL_SECONDS ||
+    ttl > MAX_APPROVAL_TTL_SECONDS
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `policy.approval.ttlSeconds must be an integer from ${MIN_APPROVAL_TTL_SECONDS} to ${MAX_APPROVAL_TTL_SECONDS}`,
+    );
+  }
+  return {
+    transferOverMinor,
+    accounts: validateAccountPrefixes(accounts, "policy.approval.accounts"),
+    ttlSeconds: ttl,
+  };
+}
+
+/**
+ * Validates a policy as `POST /admin/clients` takes it.
+ * @throws DomainError `invalid_request`.
+ */
+export function validatePolicy(raw: unknown): ClientPolicy {
+  if (raw === undefined || raw === null) {
+    return NO_POLICY;
+  }
+  if (!isObject(raw)) {
+    throw new DomainError("invalid_request", "policy must be an object");
+  }
+  const { approval, budget, delegation, ...rest } = raw;
+  if (Object.keys(rest).length > 0) {
+    throw new DomainError(
+      "invalid_request",
+      `policy takes only approval, budget and delegation, not ${Object.keys(rest).join(", ")}`,
+    );
+  }
+  if (delegation !== undefined && typeof delegation !== "boolean") {
+    throw new DomainError(
+      "invalid_request",
+      "policy.delegation must be true or false",
+    );
+  }
+  return {
+    approval: validateApproval(approval),
+    budget: validateBudget(budget, "policy.budget"),
+    delegation: delegation === true,
+  };
+}
+
+/** A stored policy as it is enforced: what an older record lacks is none. */
+function storedPolicy(policy: Partial<ClientPolicy> | undefined): ClientPolicy {
+  return {
+    approval: policy?.approval ?? null,
+    budget: policy?.budget ?? null,
+    // Only `true` lets a client delegate.
+    delegation: policy?.delegation === true,
+  };
+}
+
+/**
+ * The approval policy a transfer of `amount` out of `fromAccount` waits
+ * under, or null when it needs none.
+ */
+export function needsApproval(
+  policy: ClientPolicy,
+  fromAccount: string,
+  amount: number,
+): ApprovalPolicy | null {
+  const approval = policy.approval;
+  if (approval === null || amount <= approval.transferOverMinor) {
+    return null;
+  }
+  if (
+    approval.accounts !== null &&
+    !approval.accounts.some((prefix) => fromAccount.startsWith(prefix))
+  ) {
+    return null;
+  }
+  return approval;
+}
+
+/**
  * The largest body POST /admin/clients reads: `{ "name", "scope" }` with
  * the longest name and scope validateScope accepts, every string at its
  * longest JSON, plus room for the field names and punctuation. A body
  * with whitespace on top may pass it (413).
  */
 export const MAX_CREATE_CLIENT_BODY_BYTES =
-  256 +
+  512 +
   maxJsonString(32) +
   maxJsonArray(MAX_SCOPE_PREFIXES, MAX_KEY_BYTES) +
   maxJsonString("system".length) +
-  maxJsonArray(MAX_SCOPE_PREFIXES, MAX_ID_BYTES);
+  // The scope's account prefixes, and the approval policy's.
+  2 * maxJsonArray(MAX_SCOPE_PREFIXES, MAX_ID_BYTES);
 
 /** A stored scope as it is enforced: what an older record lacks is "all". */
 function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {
@@ -163,12 +427,15 @@ export interface ClientInfo {
   readonly name: string;
   readonly createdAt: number;
   readonly scope: ClientScope;
+  readonly policy: ClientPolicy;
 }
 
 interface ClientRecord {
   readonly hash: string;
   readonly createdAt: number;
   readonly scope?: Partial<ClientScope>;
+  /** Absent in records from before policies: none. */
+  readonly policy?: Partial<ClientPolicy>;
 }
 
 /** Most client records one Worker keeps in memory. */
@@ -260,7 +527,11 @@ export async function clientOfToken(
   env: Cloudflare.Env,
   presented: string,
   beforeLookup?: () => Promise<void>,
-): Promise<{ readonly name: string; readonly scope: ClientScope } | null> {
+): Promise<{
+  readonly name: string;
+  readonly scope: ClientScope;
+  readonly policy: ClientPolicy;
+} | null> {
   const match = TOKEN_PATTERN.exec(presented);
   // A malformed token names no client, so no record is looked up for it:
   // before, it looked up the default name's (which never exists) without
@@ -282,7 +553,11 @@ export async function clientOfToken(
   }
   // Both are 64 hex digits; compared in constant time.
   return digestsEqual(hash, record.hash)
-    ? { name, scope: storedScope(record.scope) }
+    ? {
+        name,
+        scope: storedScope(record.scope),
+        policy: storedPolicy(record.policy),
+      }
     : null;
 }
 
@@ -300,11 +575,17 @@ export async function clientByName(
   readonly name: string;
   readonly scope: ClientScope;
   readonly createdAt: number;
+  readonly policy: ClientPolicy;
 } | null> {
   const record = await readRecord(env, name, beforeLookup);
   return record === null
     ? null
-    : { name, scope: storedScope(record.scope), createdAt: record.createdAt };
+    : {
+        name,
+        scope: storedScope(record.scope),
+        createdAt: record.createdAt,
+        policy: storedPolicy(record.policy),
+      };
 }
 
 /**
@@ -312,7 +593,10 @@ export async function clientByName(
  * "admin" for ADMIN_TOKEN. A client with one of them would share their rate
  * limit and their label in logs and metrics.
  */
-const RESERVED_NAMES: ReadonlySet<string> = new Set([DEFAULT_CLIENT, "admin"]);
+const RESERVED_NAMES: ReadonlySet<string> = new Set([
+  DEFAULT_CLIENT,
+  ADMIN_CLIENT,
+]);
 
 /** A client name an operator may give: well formed and not reserved. */
 export function validateName(name: unknown): string {
@@ -330,6 +614,19 @@ export function validateName(name: unknown): string {
 }
 
 /**
+ * A client name as attribution records it (`by` of a change, an entry,
+ * an account): "default" (API_TOKEN), "admin" (an operator's restore of
+ * keys) or a client's own. For filters (`GET /kv-changes?by=`, an undo).
+ * @throws DomainError `invalid_request` for anything else.
+ */
+export function validateClientName(name: unknown): string {
+  if (name === DEFAULT_CLIENT || name === ADMIN_CLIENT) {
+    return name;
+  }
+  return validateName(name);
+}
+
+/**
  * Workers KV's limit on a key's metadata, in bytes of its JSON. A record
  * keeps its scope in the metadata too (so a listing needs no reads) when
  * it fits; a longer scope is only in the record (see listClients).
@@ -341,10 +638,16 @@ interface ClientMetadata {
   readonly createdAt: number;
   /** Absent when it did not fit, and in records from before scopes. */
   readonly scope?: Partial<ClientScope>;
+  /** Absent when it did not fit, and in records from before policies. */
+  readonly policy?: Partial<ClientPolicy>;
 }
 
-function metadataOf(createdAt: number, scope: ClientScope): ClientMetadata {
-  const full: ClientMetadata = { createdAt, scope };
+function metadataOf(
+  createdAt: number,
+  scope: ClientScope,
+  policy: ClientPolicy,
+): ClientMetadata {
+  const full: ClientMetadata = { createdAt, scope, policy };
   return encoder.encode(JSON.stringify(full)).byteLength <= MAX_METADATA_BYTES
     ? full
     : { createdAt };
@@ -371,13 +674,16 @@ export async function createClient(
   env: Cloudflare.Env,
   rawName: unknown,
   rawScope?: unknown,
+  rawPolicy?: unknown,
 ): Promise<{
   readonly name: string;
   readonly token: string;
   readonly scope: ClientScope;
+  readonly policy: ClientPolicy;
 }> {
   const name = validateName(rawName);
   const scope = validateScope(rawScope);
+  const policy = validatePolicy(rawPolicy);
   const taken = () =>
     new DomainError(
       "client_exists",
@@ -392,9 +698,10 @@ export async function createClient(
     hash: await sha256Hex(token),
     createdAt,
     scope,
+    policy,
   };
   await env.CONFIG.put(`${KV_PREFIX}${name}`, JSON.stringify(record), {
-    metadata: metadataOf(createdAt, scope),
+    metadata: metadataOf(createdAt, scope, policy),
   });
   cache.delete(name);
   misses.delete(name);
@@ -405,10 +712,10 @@ export async function createClient(
   if (!digestsEqual(record.hash, stored?.hash ?? "")) {
     throw taken();
   }
-  return { name, token, scope };
+  return { name, token, scope, policy };
 }
 
-function validateScope(raw: unknown): ClientScope {
+export function validateScope(raw: unknown): ClientScope {
   if (raw === undefined || raw === null) {
     return UNSCOPED_CLIENT;
   }
@@ -431,25 +738,7 @@ function validateScope(raw: unknown): ClientScope {
       "scope.readOnly must be true or false",
     );
   }
-  if (
-    accounts !== undefined &&
-    accounts !== null &&
-    (!Array.isArray(accounts) ||
-      accounts.length === 0 ||
-      accounts.length > MAX_SCOPE_PREFIXES ||
-      !accounts.every(
-        (prefix) =>
-          typeof prefix === "string" &&
-          prefix.length > 0 &&
-          prefix.length <= MAX_ID_BYTES &&
-          ACCOUNT_PREFIX_PATTERN.test(prefix),
-      ))
-  ) {
-    throw new DomainError(
-      "invalid_request",
-      `scope.accounts must be null or 1 to ${MAX_SCOPE_PREFIXES} account id prefixes, each ending in one of : . @ _ -`,
-    );
-  }
+  const accountPrefixes = validateAccountPrefixes(accounts, "scope.accounts");
   if (
     keys !== undefined &&
     keys !== null &&
@@ -483,10 +772,7 @@ function validateScope(raw: unknown): ClientScope {
   return {
     keys: keys === undefined || keys === null ? null : [...(keys as string[])],
     ledger: access as LedgerAccess,
-    accounts:
-      accounts === undefined || accounts === null
-        ? null
-        : [...(accounts as string[])],
+    accounts: accountPrefixes,
     readOnly: readOnly === true,
   };
 }
@@ -519,10 +805,18 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
       prefix: KV_PREFIX,
       ...(cursor === undefined ? {} : { cursor }),
     });
+    // Metadata that has the scope has the policy too, when there is one:
+    // metadataOf keeps both or neither.
     const missing = page.keys.filter(
       (key) => key.metadata?.scope === undefined,
     );
-    const fetched = new Map<string, Partial<ClientScope> | undefined>();
+    const fetched = new Map<
+      string,
+      {
+        readonly scope: Partial<ClientScope> | undefined;
+        readonly policy: Partial<ClientPolicy> | undefined;
+      }
+    >();
     for (let i = 0; i < missing.length; i += LIST_CONCURRENCY) {
       const batch = missing.slice(i, i + LIST_CONCURRENCY);
       // semguard: -typescript/no-await-in-loop -- one bounded batch of LIST_CONCURRENCY record reads at a time
@@ -532,18 +826,22 @@ export async function listClients(env: Cloudflare.Env): Promise<ClientInfo[]> {
         ),
       );
       batch.forEach((key, index) => {
-        fetched.set(key.name, records[index]?.scope);
+        fetched.set(key.name, {
+          scope: records[index]?.scope,
+          policy: records[index]?.policy,
+        });
       });
     }
     for (const key of page.keys) {
-      const scope =
-        key.metadata?.scope !== undefined
-          ? key.metadata.scope
-          : fetched.get(key.name);
+      const read = fetched.get(key.name);
+      const scope = key.metadata?.scope ?? read?.scope;
+      const policy =
+        key.metadata?.scope !== undefined ? key.metadata.policy : read?.policy;
       clients.push({
         name: key.name.slice(KV_PREFIX.length),
         createdAt: key.metadata?.createdAt ?? 0,
         scope: storedScope(scope),
+        policy: storedPolicy(policy),
       });
     }
     cursor = page.list_complete ? undefined : page.cursor;

@@ -1,0 +1,15 @@
+% Only the admin route decides a transfer's approval.
+%
+% A transfer a client's policy holds for approval moves money only when
+% an operator approves it (THREAT-MODEL.md, I32): the agent that proposed
+% it must not be able to approve it itself. `Coordinator.decideApproval`
+% is called from one place, `decideApprovalRoute` in src/routes/admin.ts,
+% behind the admin token (I2, I11); no data route, the MCP server or any
+% other function in src/ calls it. CONTRIBUTING.md, "Security rules".
+
+found(File, Line, "decideApproval") :-
+  ts:expr(_, W, call, decideApproval, File, Line),
+  startsWith(File, "src/"),
+  W != "src/routes/admin.ts#decideApprovalRoute".
+
+found(File, Line, What)

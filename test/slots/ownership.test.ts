@@ -770,7 +770,7 @@ describe("copying while serving", () => {
     // More values than this code knows (newer code), or too few to name
     // the row and its slot, are refused.
     for (const row of [
-      [alice, "x2", SLOT, "elsewhere", -5, 123, 2, null, 0],
+      [alice, "x2", SLOT, "elsewhere", -5, 123, 2, null, null, 0],
       [alice, "x2"],
     ]) {
       expect(

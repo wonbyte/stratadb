@@ -41,6 +41,7 @@
 import { BACKUP_RETENTION_MS } from "../backup/backup";
 import { DomainError } from "../core/errors";
 import { readSlotMeta, writeSlotMeta } from "../kv/kv";
+import { endLeases } from "../kv/leases";
 import { endTracking } from "./slot-moves";
 import { purgeSlot } from "./slot-data";
 import { findSlot, listSlots, type SlotRecord } from "../slots/ownership";
@@ -439,6 +440,9 @@ export function adoptSlots(sql: SqlStorage, plan: PromotionPlan): void {
     if (seq > 0) {
       writeSlotMeta(sql, slot, { seq, snapshotFloor: seq });
     }
+    // The source may have handed the leases on after the restore point:
+    // no token issued before the promotion passes a fence after it.
+    endLeases(sql, slot);
   }
 }
 

@@ -44,6 +44,12 @@ export const ERROR_CODES = [
   "restore_target_not_empty",
   "client_exists",
   "promotion_refused",
+  "lease_held",
+  "lease_lost",
+  "claim_lost",
+  "queue_full",
+  "budget_exceeded",
+  "approval_refused",
   "overloaded",
   "unavailable",
   "misconfigured",
@@ -77,11 +83,37 @@ export type Result<T> =
 export class DomainError extends Error {
   /** The machine-readable code for this failure. */
   readonly code: ErrorCode;
+  /**
+   * Fields the error body carries besides the standard ones (an undo's
+   * keys that changed, say), built by the Worker from what the request
+   * named and the data it may read. Never sent over RPC, never logged.
+   */
+  readonly details: Readonly<Record<string, unknown>> | undefined;
 
-  constructor(code: ErrorCode, reason: string) {
+  constructor(
+    code: ErrorCode,
+    reason: string,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
     super(reason);
     this.name = "DomainError";
     this.code = code;
+    this.details = details;
+  }
+}
+
+/**
+ * A domain error that knows when sending the request again can succeed
+ * (a budget's window resets then): the response's Retry-After, in
+ * seconds, instead of the default. Stays in this isolate: a Failure that
+ * crosses RPC carries only its code and reason.
+ */
+export class RetryLaterError extends DomainError {
+  readonly retryAfterSeconds: number;
+
+  constructor(code: ErrorCode, reason: string, retryAfterSeconds: number) {
+    super(code, reason);
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 

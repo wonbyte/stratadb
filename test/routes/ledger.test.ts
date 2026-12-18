@@ -103,6 +103,8 @@ describe("accounts over HTTP", () => {
       kind: "user",
       balance: 0,
       version: 0,
+      // The client whose token opened it: API_TOKEN's is "default".
+      createdBy: "default",
     });
     const retried = await createAccount(accountId);
     expect(retried.status).toBe(200);

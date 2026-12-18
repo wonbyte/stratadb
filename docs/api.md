@@ -40,6 +40,78 @@ token.
 
 Errors are listed, with whether to retry, under [Errors](#errors).
 
+### Dry runs
+
+Every key-value and ledger write takes a **dry run**: send `X-Stratadb-Dry-Run: true` and the
+request is checked exactly as the write would be (authentication, rate
+limit, scope, validation, its conditions, balances and limits, the
+`Idempotency-Key`'s earlier use) and answered with what it would do,
+writing nothing: no data, no change-feed or export record, no
+idempotency record, no R2 object, no cache invalidation, no hold. The
+routes that have one:
+
+| Request                     | Dry-run answer (200)                                          |
+| --------------------------- | ------------------------------------------------------------- |
+| `PUT /kv/<key>`             | `{ "dryRun": true, "key", "outcome", "version" }`             |
+| `DELETE /kv/<key>`          | `{ "dryRun": true, "key", "outcome" }`                        |
+| `POST /transactions/commit` | `{ "dryRun": true, "outcome", "snapshots", "versions", ... }` |
+| `PUT /ledger/accounts/<id>` | `{ "dryRun": true, "outcome", "account" }`                    |
+| `POST /ledger/transfers`    | `{ "dryRun": true, "outcome", "transfer" }`                   |
+| `POST /kv-undo`             | `{ "dryRun": true, "outcome", "keys", "snapshots" }`          |
+
+`outcome` is what the write would answer: `created` or `updated` for a
+put (with the `version` it would get), `deleted` or `absent` for a
+delete, `committed` for a commit or a transfer, `created` or `existed`
+for an account, `undone` or `nothing_to_undo` for an undo, and
+`would_replay` when the `Idempotency-Key` (or transfer id) was used
+before for the same request, so the write would answer the stored result. A
+transfer that the client's policy would hold for approval answers
+`would_pend_approval` (its accounts and funds checked as for any other;
+nothing proposed, nothing held).
+A refusal is the write's own error: 412 `precondition_failed`, 409
+`transaction_conflict` or `idempotency_conflict`, 422
+`insufficient_funds`, 403 `forbidden`, and so on.
+
+A dry run is a check at one moment, **not a reservation**: the write sent
+next may still be refused, because someone else wrote the key or spent
+the money meanwhile. A commit across slots and a transfer across shards
+are checked on each slot or account's own shard, without the two-phase
+commit; the one refusal that misses is a transfer id reused for two other
+accounts while the coordinator that ran the first still remembers it
+(see [Ledger](#ledger)). A commit's dry run across slots answers no
+`versions`.
+
+A read-only client may dry-run, and so may anyone while the deployment
+is in read-only mode: nothing is written, and the shard enforces it (the
+header selects a rehearsal that the shard rolls back). A dry run counts
+against the rate limit like any request, but never against a client's
+[budget](#guard-rails-for-agents). The header on a route without a
+dry run (a read, `POST /batch/get`, a lease or queue route, `/tokens`,
+an operator route), or with a value
+other than `true` or `false`, answers 400 `invalid_request`, and the
+request is not carried out.
+
+### Who wrote what
+
+Every change records the **client** whose token made it: the client's
+name, `default` for `API_TOKEN`, `admin` for an operator's
+[restore of keys](#backup-and-restore). It comes from the token alone,
+never from the request. It appears as `by` on each change of the
+[change feed](#key-value) and on each [ledger entry](#ledger), and as
+`createdBy` on an account; it is `null` for changes made before stratadb
+recorded it. `GET /kv-changes?prefix=<p>&cursor=<c>&by=<client>` follows
+only the changes that client made under `p` (the cursor still moves past
+the others, so a page may be empty and have `more`). The filter is a
+narrowing of the feed: a token reads it only under the prefixes it may
+already read, where it sees the names of every client that wrote there.
+There is no listing of what one client did across the whole deployment
+(that would read every slot): follow the feed of each prefix it may
+write, with `by`, or read its accounts' entries. Leases and queue items
+record no client: a lease names its `holder`. A [token a client
+minted](#guard-rails-for-agents) writes as its client: its changes carry
+the client's name, and the token's id is only in the request log
+(`tokenId`).
+
 ### Per-client tokens and scopes
 
 An operator can give each application its own token, created and revoked
@@ -87,7 +159,8 @@ A client can be limited with a **scope**:
 - `readOnly`: `true` for a client that may only read: `GET` and `HEAD`
   routes, `POST /batch/get` and `POST /transactions/read`. Every other
   request it sends, whatever its path, is refused 403 `forbidden` before
-  it is routed, so it changes nothing. `false` (the default, and what a
+  it is routed, so it changes nothing, but for a [dry run](#dry-runs) of
+  a write, which writes nothing either. `false` (the default, and what a
   client created before the flag is) leaves its other limits as they
   are. It narrows the rest of the scope, never widens it: a read-only
   client that should read the ledger still needs `ledger: "read"` or
@@ -98,7 +171,10 @@ A client can be limited with a **scope**:
   client: a token that leaks or is misused then writes nothing.
 
 Without a scope a client may use every key and every account, and has
-ledger `"write"`.
+ledger `"write"`. Besides a scope, an operator may give a client a
+**policy**: transfer approvals, a spend and write budget, and the right
+to mint tokens for sub-agents ([Guard rails for
+agents](#guard-rails-for-agents)).
 `API_TOKEN` has every key and ledger `"system"`. Scopes isolate what a
 token may touch; they are not separate namespaces: two clients that use
 the same key see the same value. Idempotency keys are separated where a
@@ -129,8 +205,8 @@ scope allows it:
 ### Who am I
 
 `GET /whoami` answers what the calling token may do, and reads nothing
-stored, so a program (an AI agent above all) can find out before it
-tries instead of learning from 403s:
+stored but a budgeted client's counters, so a program (an AI agent above
+all) can find out before it tries instead of learning from 403s:
 
 ```json
 {
@@ -142,6 +218,11 @@ tries instead of learning from 403s:
     "accounts": null,
     "readOnly": true
   },
+  "policy": { "approval": null, "budget": null, "delegation": false },
+  "budget": { "client": null, "token": null },
+  "delegatedFrom": null,
+  "token": null,
+  "expiresAt": null,
   "limits": {
     "maxKeyBytes": 512,
     "maxValueBytes": 65536,
@@ -163,7 +244,8 @@ tries instead of learning from 403s:
 
 - `client`: the client's name, or `"default"` for `API_TOKEN`.
 - `auth`: `"api-token"` (`API_TOKEN` or `API_TOKEN_NEXT`),
-  `"client-token"` (`sdb_...`) or `"oidc"` (a Workers OIDC token, below).
+  `"client-token"` (`sdb_...`), `"delegated-token"` (a token a client
+  minted, `sdbt_...`) or `"oidc"` (a Workers OIDC token, below).
 - `scope`: as in [Per-client tokens and scopes](#per-client-tokens-and-scopes),
   every field filled in: `null` means every key or every account.
   `API_TOKEN` has every key and account, ledger `"system"`, and may write.
@@ -175,6 +257,20 @@ tries instead of learning from 403s:
   change feed page; the longest account id, transfer id or
   `Idempotency-Key`; the largest transfer, in minor units; and the
   largest page of ledger entries.
+- `policy`: the client's guard rails ([Guard rails for
+  agents](#guard-rails-for-agents)): `approval` (`null`, or
+  `{ "transferOverMinor", "accounts", "ttlSeconds" }`), `budget` (`null`,
+  or `{ "transferMinorPerDay", "writesPerHour" }`) and `delegation`. A
+  minted token shows its parent's, with `delegation: false`.
+- `budget`: where the budgets stand now: `client` for the client's,
+  `token` for a minted token's own, each `null` for none or
+  `{ "transfer"?, "write"? }` of `{ "limit", "used", "remaining",
+"resetAt" }` (`used` and `remaining` `null` when the counter could not
+  be read).
+- `delegatedFrom`, `token`, `expiresAt`: for a minted token, the client
+  that minted it, the token's `{ "id", "label", "expiresAt", "budget" }`,
+  and when it stops working (milliseconds since the epoch); `null`
+  otherwise.
 - `readOnly`: `true` while the deployment is in maintenance mode, when
   every write answers 503 `read_only` (to every token).
 
@@ -193,6 +289,116 @@ counts against the client it is bound to. The limit itself is the same
 for every client (see [Observability and limits](#observability-and-limits)):
 the Workers Rate Limiting binding fixes it at deploy time, so no
 per-client override exists.
+
+### Guard rails for agents
+
+Three things let an operator give an AI agent real power and still keep
+it in bounds. They are set on the client, as its `policy`, when it is
+created (`POST /admin/clients`, [Operations](#operations)); a client
+without one (and every client created before policies) has none of
+them, and `API_TOKEN` has none:
+
+```json
+{
+  "name": "treasury-agent",
+  "scope": { "ledger": "write", "accounts": ["treasury:"] },
+  "policy": {
+    "approval": { "transferOverMinor": 100000, "ttlSeconds": 86400 },
+    "budget": { "transferMinorPerDay": 5000000, "writesPerHour": 2000 },
+    "delegation": true
+  }
+}
+```
+
+**Approvals.** A transfer of more than `transferOverMinor` out of an
+account under `approval.accounts` (every account when left out) is not
+executed: it is proposed. The money is reserved at once (both legs held,
+as in a two-phase commit, so it cannot be spent twice) and the request
+answers **202** `{ "status": "pending_approval", "approvalId",
+"transferId", "expiresAt" }`. An operator lists the pending approvals
+(`GET /admin/approvals`) and approves one (it commits, exactly once,
+under its transfer id) or rejects it (its holds are released; nothing
+moves). One not decided within `ttlSeconds` (60 to 604,800, default
+86,400) expires and is released the same way. Exactly one of approve,
+reject and expiry takes effect, even when they race.
+
+- Sending the transfer again with the same `Idempotency-Key` answers the
+  same 202 while it waits, the transfer (200 with `Idempotent-Replayed:
+true`) once approved and committed, and 409 `approval_refused` once
+  rejected or expired, for as long as the coordinator remembers it (a day
+  after the decision). Never send it under a new id to "unstick" it: that
+  is a second transfer, proposed again.
+- `GET /ledger/transfers/<id>` says where it stands: `{ "transferId",
+"fromAccount", "toAccount", "amount", "status", "approvalId", "client",
+"requestedAt", "expiresAt", "failure" }`, `status` one of
+  `pending_approval`, `approved`, `preparing`, `committing`, `committed`,
+  `aborting`, `aborted`, `rejected` or `expired`. It needs ledger access
+  `read`, and a client with account prefixes reads only transfer ids (and
+  debited accounts) under them. Any transfer run by a coordinator is
+  found, for a day after it ended; one run on a single shard is not
+  (404): send it again with the same key to learn its outcome.
+- Only the admin token decides: no data token, minted token or MCP tool
+  reaches an approval's decision. A minted token's transfers wait for its
+  parent's approvals.
+- While a transfer waits, its accounts' shards ask its coordinator about
+  the held legs every few seconds, as for any prepared transfer.
+
+**Budgets.** `transferMinorPerDay` caps the minor units the client's
+transfers may move out per UTC day; `writesPerHour` caps its write
+requests (every request but a read: a `GET`, `HEAD`, `POST /batch/get`
+or `POST /transactions/read`; so lease acquire, renew and release, every
+queue `POST` and `DELETE`, `POST /kv-undo`, `/tokens` writes and MCP
+write tools count; a [dry run](#dry-runs) does not) per UTC hour.
+The windows are fixed: they reset at 00:00 UTC and on the hour. Over
+either, the request is refused before it is routed: 429
+`budget_exceeded`, nothing done, with `Retry-After` the seconds until the
+window resets. What counts:
+
+- A write counts when it is let through. One refused with a 4xx did
+  nothing and is given back; one that succeeded, or whose outcome is
+  unknown (a 5xx), stays counted.
+- A transfer counts its amount once per transfer id and day: a retry of
+  it is not counted again. A transfer refused for a definite reason
+  (`insufficient_funds`, `account_not_found`, `forbidden`,
+  `idempotency_conflict`, ...) is given back, and so is a replay of one
+  moved on an earlier day. A transfer waiting for approval counts, and a
+  rejected or expired one is not given back: be conservative with what
+  may have been asked.
+- The counters live in a Durable Object per client. If it cannot be
+  reached, a client with a budget is refused (503 `unavailable`, nothing
+  done): budgets fail closed. A client without one never calls it.
+- `GET /whoami` shows the limits, what is used and when each resets.
+
+**Tokens for sub-agents.** A client with `delegation: true` may mint
+short-lived tokens for its sub-agents, each at most as powerful as its
+own:
+
+| Request               | Success | Notes                                                     |
+| --------------------- | ------- | --------------------------------------------------------- |
+| `POST /tokens`        | 201     | `{ "label"?, "ttlSeconds"?, "scope"?, "budget"? }`        |
+| `GET /tokens`         | 200     | `{ "tokens": [...] }`: the live ones, never their secrets |
+| `DELETE /tokens/<id>` | 204     | revoke one; idempotent                                    |
+
+- The token, `sdbt_<client>_<id>_<secret>`, is in the mint's answer only
+  (`{ "token", "id", "label", "createdAt", "expiresAt", "scope",
+"budget", "delegatedFrom" }`); stratadb stores its SHA-256.
+- `scope`: each field left out is the minting token's; each given must
+  be within it: key prefixes and account prefixes each starting with one
+  of the minter's, ledger access no higher, and `readOnly: true` if the
+  minter is read-only. Anything wider is refused, 403 `forbidden`.
+- `budget`: each figure at most the minter's. The minted token's writes
+  and transfers count against its own budget and its client's.
+- `ttlSeconds`: 60 to 86,400 (default 3,600). At its expiry it answers 401. A client may hold 100 live minted tokens.
+- A minted token authenticates as its client (`client` in `/whoami` is
+  the client's name, with `delegatedFrom` and `expiresAt`): the client's
+  rate limit, metrics, idempotency keys and approvals. Its id appears in
+  the request log as `tokenId`.
+- It cannot mint, list or revoke tokens (403): no chains. Nor can
+  `API_TOKEN`, which has no policy; a Workers OIDC token can when the
+  client it is bound to allows delegation.
+- Revoking (`DELETE /tokens/<id>`), deleting the client, or creating the
+  client again revokes it; like a client token, a revocation takes up to
+  about two minutes to reach every location.
 
 ### Workers OIDC tokens (prototype)
 
@@ -237,8 +443,9 @@ rotated its keys, and the operator pins the new one (see the
 | `PUT /kv/<key>`              | 201 created, 200 update | body is the value, at most 25 MiB         |
 | `DELETE /kv/<key>`           | 204                     | idempotent: 204 even if missing           |
 | `GET /kv?prefix=<p>`         | 200, a page of keys     | `after`, `limit`, `snapshot`, `values`    |
-| `GET /kv-changes?prefix=<p>` | 200, a page of changes  | `cursor`, `limit`, `wait`                 |
+| `GET /kv-changes?prefix=<p>` | 200, a page of changes  | `cursor`, `limit`, `wait`, `by`           |
 | `POST /batch/get`            | 200                     | `{ "keys": [...] }`, up to 100, any slots |
+| `POST /kv-undo`              | 200                     | **Undo**, below                           |
 
 A `PUT` answers `{ "key", "outcome": "created" | "updated", "version" }`
 with the version also in `ETag` and the slot snapshot in
@@ -304,14 +511,21 @@ the listing answers if you page), and follow the feed from there. With
 {
   "slot": 42,
   "changes": [
-    { "key": "{user:42}:a", "version": 17, "value": "1" },
-    { "key": "{user:42}:b", "version": 18, "deleted": true },
-    { "key": "{user:42}:c", "version": 19, "large": true, "size": 70000 },
+    { "key": "{user:42}:a", "version": 17, "value": "1", "by": "app" },
+    { "key": "{user:42}:b", "version": 18, "deleted": true, "by": "agent" },
+    {
+      "key": "{user:42}:c",
+      "version": 19,
+      "large": true,
+      "size": 70000,
+      "by": "agent"
+    },
     {
       "key": "{user:42}:d",
       "version": 19,
       "value": "x",
-      "expiresAt": 1797000000000
+      "expiresAt": 1797000000000,
+      "by": "agent"
     }
   ],
   "cursor": "1.16.j",
@@ -336,6 +550,9 @@ request a long poll: when nothing is new it waits for a commit in the
 slot, up to that long, then answers (with the same cursor, or one moved
 past other prefixes' commits).
 
+Each change's `by` names the client that made it ([Who wrote
+what](#who-wrote-what)); `by=<client>` keeps only that client's.
+
 What the feed does not show: a key's expiry by its time-to-live is not a
 change (the put shows `expiresAt`; the key then reads as absent), and a
 delete of a key that does not exist changes nothing. A prepared
@@ -351,6 +568,77 @@ cursor. The TypeScript client's `kv.watchPrefix(prefix, { cursor })`
 follows a feed as an async iterator, long-polling, retrying network
 errors and 503s with the same cursor, and throws a `StrataError` with
 code `cursor_expired`.
+
+**Undo.** `POST /kv-undo` puts keys back as they were at a point of the
+change feed, in one atomic commit. It takes an `Idempotency-Key` (required)
+and either a prefix:
+
+```json
+{ "cursors": ["1.16.j"], "prefix": "{user:42}:", "by": "agent" }
+```
+
+which undoes every key the feed of `prefix` shows changed after the
+cursor (only those `by` changed, when given), or keys of any slots, with
+a cursor for each of their slots:
+
+```json
+{ "cursors": ["1.16.j", "1.2a.k"], "keys": ["{a}:x", "{b}:y"] }
+```
+
+The point is a cursor `GET /kv-changes` answered for that slot (taken
+before the changes to undo). Each key gets back what a read at the point
+saw: a key that did not exist then is deleted, a deleted one comes back,
+an overwritten one gets its value (and its time-to-live as it was) as a
+new version; a key unchanged since is left alone. It answers
+
+```json
+{
+  "outcome": "undone",
+  "keys": [
+    {
+      "key": "{user:42}:a",
+      "action": "restored",
+      "restoredVersion": 17,
+      "fromVersion": 21,
+      "version": 23
+    },
+    {
+      "key": "{user:42}:b",
+      "action": "deleted",
+      "restoredVersion": null,
+      "fromVersion": 22,
+      "version": 23
+    }
+  ],
+  "snapshots": { "42": 23 }
+}
+```
+
+(`outcome` `nothing_to_undo` with nothing written when every key is as it
+was). The undo is one conditional commit (a [transaction](#transactions),
+two-phase across slots), conditioned on every key still being at the
+version the undo read: if any changed meanwhile, nothing is undone and it
+answers 409 `transaction_conflict` with
+`"changed": [{ "key", "planned", "now" }]`. A later write, by anyone, is
+never overwritten. A retry with the same `Idempotency-Key` replays the
+first answer (`Idempotent-Replayed: true`), or answers `nothing_to_undo`
+when the keys are already as they were. The undo is itself a change,
+recorded with the client that sent it, and it takes a [dry
+run](#dry-runs), which answers the plan.
+
+Its limits: at most 16 keys, the commit's limit; a prefix with more
+changed keys answers 400 `invalid_request` with `"changedKeys": [...]`
+(up to 200), to undo by `keys` a page at a time. History is kept five
+minutes, so a cursor older than that answers 410 `cursor_expired`; for
+older mistakes an operator restores keys from a backup
+([`/admin/restore-keys`](#backup-and-restore)). A large value comes back
+as a copy of its R2 object; when that object is gone the undo answers 400
+with `"unrestorableKeys": [...]` (leave those keys out), and a large value
+is undone only by an undo of keys of one slot (`"largeKeys"` otherwise).
+Ledger entries are never undone: a transfer is reversed by a new
+transfer. The token's scope must cover the prefix or every key (403
+otherwise, before anything is read); a read-only client and read-only
+mode refuse it, but for a dry run.
 
 **Batch reads.** `POST /batch/get` with `{ "keys": [...] }` reads up to 100
 keys in one request, from any slots, asking each shard once, in parallel.
@@ -484,15 +772,19 @@ is therefore always zero.
 | `GET /ledger/accounts/<id>`         | 200                      |
 | `GET /ledger/accounts/<id>/entries` | 200, `?after=&limit=`    |
 | `POST /ledger/transfers`            | 201, or 200 on a replay  |
+| `GET /ledger/transfers/<id>`        | 200                      |
 
 `PUT /ledger/accounts/<id>` takes an optional body `{ "kind": "user" }`
 (the default) or `{ "kind": "system" }`, and answers the account,
-`{ "accountId", "kind", "balance", "version" }` (`GET` answers the same);
+`{ "accountId", "kind", "balance", "version", "createdBy" }` (`GET` answers
+the same; `createdBy` is the client that opened it, null for accounts
+opened before it was recorded);
 opening an account that exists with another kind is a 409
 `account_conflict`. `.../entries` answers
-`{ "entries": [{ "version", "transferId", "counterparty", "amount", "balanceAfter" }], "nextAfter" }`:
+`{ "entries": [{ "version", "transferId", "counterparty", "amount", "balanceAfter", "by" }], "nextAfter" }`:
 the account's history oldest first, `amount` signed (negative for a
-debit), `limit` 1 to 200 (default 50); send `nextAfter` back as `after`
+debit), `by` the client that made the transfer (null before it was
+recorded), `limit` 1 to 200 (default 50); send `nextAfter` back as `after`
 for the next page, until it is null. A transfer answers
 `{ "transferId", "fromAccount", "toAccount", "amount" }`.
 
@@ -523,6 +815,133 @@ sent again later.
 A 503 on a transfer means its outcome is unknown to the caller. Retry with
 the same key: the transfer is completed in the background either way, and
 the retry reports what happened.
+
+A client whose policy asks for approval of large transfers gets **202**
+`{ "status": "pending_approval", "approvalId", "transferId", "expiresAt" }`
+for one: held, nothing moved yet. `GET /ledger/transfers/<id>` follows
+it ([Guard rails for agents](#guard-rails-for-agents)).
+
+Ledger entries are never undone or edited: a mistaken transfer is
+reversed by a new transfer the other way. Opening an account and a
+transfer take a [dry run](#dry-runs).
+
+### Leases
+
+A lease is a lock with a **fencing token**, for agents or workers that
+must not work on the same thing at once.
+
+| Request                       | Success | Body                    |
+| ----------------------------- | ------- | ----------------------- |
+| `GET /leases/<name>`          | 200     |                         |
+| `POST /leases/<name>/acquire` | 200     | `{ "holder", "ttlMs" }` |
+| `POST /leases/<name>/renew`   | 200     | `{ "token", "ttlMs" }`  |
+| `POST /leases/<name>/release` | 200     | `{ "token" }`           |
+
+A lease name is a key: the same rules, checked against the token's key
+prefixes, and stored in that key's slot. `holder` is an id (like an
+`Idempotency-Key`) naming whoever holds it; `ttlMs` is 1,000 to 3,600,000
+(an hour; renew for longer).
+
+`acquire` succeeds when the lease is free or its expiry has passed, and
+answers `{ "name", "holder", "token", "expiresAt" }`; while another grant
+holds it, 409 `lease_held` (the same holder included: one grant at a
+time). The `token` is new on every acquire and larger than every token
+the lease had before, also across expiry, slot moves, backups, restores
+and promotions: it is the slot's next commit sequence, the counter key
+versions come from. `renew` moves the expiry to `ttlMs` from now and
+`release` ends the lease; both answer 409 `lease_lost` unless the token
+still holds it (an expired lease is lost; `release` of an expired lease
+still named by its token succeeds). `GET` answers `{ "name", "held",
+"holder", "token", "expiresAt" }`, the last three null when free.
+
+Every POST takes an optional `Idempotency-Key`: a retry answers the same
+grant while it still holds the lease (`Idempotent-Replayed: true`), and
+`lease_lost` once it has ended. Expiry is decided by the clock; tokens
+never are.
+
+**Fenced writes.** A lease alone cannot stop a holder that paused past its
+expiry (a long garbage collection, a lost network) from writing after the
+next holder took over. The token can: `PUT /kv/<key>`, `DELETE
+/kv/<key>` and `POST /transactions/commit` take a header
+
+    X-Stratadb-Fence: <lease name, percent-encoded>=<token>
+
+and apply the write only while the lease is held, now, with exactly that
+token, checked atomically with the write (409 `lease_lost` and nothing
+written otherwise). The lease must live in the written keys' slot, so
+give it their hash tag: a lease `{job:42}` fences `{job:42}:state` and
+`{job:42}:output` (422 `keys_not_colocated` otherwise, and for a commit
+whose keys span slots). A [dry run](#dry-runs) of a fenced write checks
+the fence the same way. The lease name is checked against the token's
+key prefixes. A retry of a fenced write that was applied, under its
+`Idempotency-Key`, replays its answer even after the lease ended.
+
+A promotion of a restored copy ends every lease of the slots it takes
+over (holders acquire again, with new tokens), so no token issued before
+it passes a fence after it.
+
+### Work queues
+
+A queue hands each item to one worker at a time, and again only when
+that worker's claim lapses.
+
+| Request                                  | Success                 | Body                                      |
+| ---------------------------------------- | ----------------------- | ----------------------------------------- |
+| `GET /queues/<name>`                     | 200                     |                                           |
+| `POST /queues/<name>/items`              | 201, or 200 on a replay | `{ "value", "delayMs"?, "maxAttempts"? }` |
+| `POST /queues/<name>/claim`              | 200                     | `{ "max"?, "visibilityTimeoutMs"? }`      |
+| `POST /queues/<name>/items/<id>/ack`     | 200                     | `{ "claimToken" }`                        |
+| `POST /queues/<name>/items/<id>/release` | 200                     | `{ "claimToken", "delayMs"? }`            |
+| `POST /queues/<name>/items/<id>/extend`  | 200                     | `{ "claimToken", "visibilityTimeoutMs" }` |
+| `GET /queues/<name>/dead`                | 200, `?after=&limit=`   |                                           |
+| `POST /queues/<name>/dead/<id>/requeue`  | 200                     |                                           |
+| `DELETE /queues/<name>/dead/<id>`        | 200                     |                                           |
+
+A queue name is a key, as for leases; a queue lives in one slot, so on
+one shard: its throughput is that shard's (some hundreds of writes a
+second, shared with the slot's other data), and heavy work is spread over
+several queue names. A queue holds at most 10,000 items, dead ones
+included (409 `queue_full`).
+
+**Enqueue** takes any JSON `value` (up to 65,536 bytes as JSON),
+`delayMs` (0 to 86,400,000) and `maxAttempts` (1 to 100, default 5), and
+answers `{ "queue", "id" }`. Ids grow in enqueue order and are never
+reused; the queue is first in, first out by id, never by clock. With an
+`Idempotency-Key` an enqueue happens at most once (for 24 hours): a retry
+answers the same id and adds nothing, even after the item was acked.
+
+**Claim** takes `max` (1 to 32, default 1) and `visibilityTimeoutMs`
+(1,000 to 43,200,000, default 30,000) and answers `{ "queue", "items":
+[{ "id", "value", "attempts", "maxAttempts", "claimToken",
+"claimExpiresAt", "enqueuedAt" }] }`, the oldest visible items first (none
+when nothing is visible). Each claimed item gets the claim's token and one
+more attempt, and is invisible to other claims until `claimExpiresAt`. A
+retry under the same `Idempotency-Key` answers the items still claimed
+with that token and claims nothing more.
+
+**Ack** deletes the item; **release** makes it visible again after
+`delayMs` (answering `{ "dead", "visibleAt" }`); **extend** moves the
+claim's timeout (answering `{ "claimExpiresAt" }`). Each answers 409
+`claim_lost` unless the item is claimed with that token and its timeout
+has not passed: a worker whose claim lapsed, and whose item another
+worker then claimed under a new token, can no longer ack, release or
+extend it. An item is therefore acked at most once; it is delivered at
+least once, so make the work idempotent.
+
+An item claimed `maxAttempts` times and not acked (its last claim lapsed,
+or it was released) is **dead**: never claimed again. `GET .../dead`
+lists dead items oldest first (`{ "items": [{ "id", "value", "attempts",
+"maxAttempts", "enqueuedAt" }], "next" }`, `limit` 1 to 100, default 50;
+send `next` back as `after`); `requeue` makes one visible again with no
+attempts (`{ "requeued" }`, false when it is not dead), and `DELETE`
+deletes one (`{ "deleted" }`, false when missing or not dead). `GET
+/queues/<name>` answers `{ "queue", "ready", "delayed", "claimed",
+"dead", "total", "oldestReadyEnqueuedAt" }`.
+
+Leases and queue items travel with their slot when it moves, are in the
+shard's change log and backups, and are restored with it; they are not
+in the [export](deploying.md) to a pipeline stream. Neither takes an
+alarm: expiry and visibility are worked out when they are read.
 
 ### MCP
 
@@ -562,39 +981,69 @@ against the [rate limit](#observability-and-limits). Requests that carry
 an `Origin` other than the Worker's own are refused (403), against DNS
 rebinding.
 
-| Tool                    | Route                               | Read-only | Destructive | Idempotent |
-| ----------------------- | ----------------------------------- | --------- | ----------- | ---------- |
-| `kv_get`                | `GET /kv/<key>`                     | yes       | no          | yes        |
-| `kv_put`                | `PUT /kv/<key>`                     | no        | yes         | yes        |
-| `kv_delete`             | `DELETE /kv/<key>`                  | no        | yes         | yes        |
-| `kv_list`               | `GET /kv?prefix=`                   | yes       | no          | yes        |
-| `kv_batch_get`          | `POST /batch/get`                   | yes       | no          | yes        |
-| `kv_changes`            | `GET /kv-changes?prefix=`           | yes       | no          | yes        |
-| `transaction_read`      | `POST /transactions/read`           | yes       | no          | yes        |
-| `transaction_commit`    | `POST /transactions/commit`         | no        | yes         | no         |
-| `ledger_create_account` | `PUT /ledger/accounts/<id>`         | no        | no          | yes        |
-| `ledger_get_account`    | `GET /ledger/accounts/<id>`         | yes       | no          | yes        |
-| `ledger_list_entries`   | `GET /ledger/accounts/<id>/entries` | yes       | no          | yes        |
-| `ledger_transfer`       | `POST /ledger/transfers`            | no        | yes         | yes        |
-| `whoami`                | `GET /whoami`                       | yes       | no          | yes        |
+| Tool                    | Route                                    | Read-only | Destructive | Idempotent |
+| ----------------------- | ---------------------------------------- | --------- | ----------- | ---------- |
+| `kv_get`                | `GET /kv/<key>`                          | yes       | no          | yes        |
+| `kv_put`                | `PUT /kv/<key>`                          | no        | yes         | yes        |
+| `kv_delete`             | `DELETE /kv/<key>`                       | no        | yes         | yes        |
+| `kv_list`               | `GET /kv?prefix=`                        | yes       | no          | yes        |
+| `kv_batch_get`          | `POST /batch/get`                        | yes       | no          | yes        |
+| `kv_changes`            | `GET /kv-changes?prefix=`                | yes       | no          | yes        |
+| `transaction_read`      | `POST /transactions/read`                | yes       | no          | yes        |
+| `transaction_commit`    | `POST /transactions/commit`              | no        | yes         | no         |
+| `ledger_create_account` | `PUT /ledger/accounts/<id>`              | no        | no          | yes        |
+| `ledger_get_account`    | `GET /ledger/accounts/<id>`              | yes       | no          | yes        |
+| `ledger_list_entries`   | `GET /ledger/accounts/<id>/entries`      | yes       | no          | yes        |
+| `ledger_transfer`       | `POST /ledger/transfers`                 | no        | yes         | yes        |
+| `transfer_status`       | `GET /ledger/transfers/<id>`             | yes       | no          | yes        |
+| `token_mint`            | `POST /tokens`                           | no        | no          | no         |
+| `token_list`            | `GET /tokens`                            | yes       | no          | yes        |
+| `token_revoke`          | `DELETE /tokens/<id>`                    | no        | yes         | yes        |
+| `lease_acquire`         | `POST /leases/<name>/acquire`            | no        | no          | no         |
+| `lease_renew`           | `POST /leases/<name>/renew`              | no        | no          | yes        |
+| `lease_release`         | `POST /leases/<name>/release`            | no        | yes         | no         |
+| `lease_get`             | `GET /leases/<name>`                     | yes       | no          | yes        |
+| `queue_enqueue`         | `POST /queues/<name>/items`              | no        | no          | no         |
+| `queue_claim`           | `POST /queues/<name>/claim`              | no        | no          | no         |
+| `queue_ack`             | `POST /queues/<name>/items/<id>/ack`     | no        | yes         | no         |
+| `queue_release`         | `POST /queues/<name>/items/<id>/release` | no        | no          | no         |
+| `queue_extend`          | `POST /queues/<name>/items/<id>/extend`  | no        | no          | yes        |
+| `queue_stats`           | `GET /queues/<name>`                     | yes       | no          | yes        |
+| `queue_dead`            | `GET /queues/<name>/dead`                | yes       | no          | yes        |
+| `kv_undo`               | `POST /kv-undo`                          | no        | yes         | yes        |
+| `whoami`                | `GET /whoami`                            | yes       | no          | yes        |
 
 `tools/list` gives each tool's arguments as a JSON Schema (snake_case:
 `if_version`, `if_absent`, `ttl`, `idempotency_key`, `account_id`,
 `transfer_id`, ...). Arguments that do not match it answer a tool error
 `invalid_request` naming the argument, before any request is made.
 
-- **Idempotency.** `kv_put`, `kv_delete` and `transaction_commit` take an
-  optional `idempotency_key`; without one, a key is generated for the
+- **Idempotency.** `kv_put`, `kv_delete`, `transaction_commit`,
+  `kv_undo` and the lease and queue write tools take an optional
+  `idempotency_key`; without one, a key is generated for the
   call (`mcp-<uuid>`). Either way the result, and an error result, carry
   it as `idempotencyKey`: after an unknown outcome, call again with it.
   `ledger_transfer` requires its `transfer_id`, which is the transfer's
   idempotency key, as on the route.
+- **Fences.** `kv_put`, `kv_delete` and `transaction_commit` take an
+  optional `fence: { lease, token }`, sent as `X-Stratadb-Fence` (see
+  [Leases](#leases)).
+- **Dry runs.** Every key-value and ledger write tool (not the lease and
+  queue tools, whose routes have no dry run) takes `dry_run: true`, which sends the
+  [dry-run header](#dry-runs): the result is the route's dry-run answer
+  (`dryRun: true`, `outcome`) and nothing is written. A read-only token
+  may dry-run.
+- **Attribution and undo.** `kv_changes` takes `by` (a client name);
+  `kv_undo` takes `cursors` and `prefix` (with `by`) or `keys`, and an
+  `idempotency_key` like the other writes.
 - **Results.** A tool's result has the route's JSON answer as
   `structuredContent` and as JSON text in `content`, with what the route
   says in headers added: `replayed`, a read's `version`, `snapshot` and
   `expiresAt`, an account's `created`. `kv_get` answers `found: false`
   for a missing key, returns values up to 1 MiB (larger ones are
-  described, not returned) and binary values in base64.
+  described, not returned) and binary values in base64. `ledger_transfer`
+  adds `status`: `committed`, or `pending_approval` with the `approvalId`
+  and `expiresAt` when the transfer waits for an operator.
 - **Errors.** An error the route answers is a tool result with `isError:
 true` and the route's [error body](#errors) as it is (`error`,
   `reason`, `requestId`, and any other field), plus its HTTP `status` and
@@ -661,7 +1110,16 @@ gave out: on the consent page, a person types a client token (or
 acts as that client, with its scope or a narrower one, **on `/mcp`
 only**. It opens no data route, no `/admin`, and no other deployment
 (it is bound to this origin's `/mcp`, RFC 8707). `GET /whoami` (and the
-`whoami` tool) shows `auth: "oauth"`.
+`whoami` tool) shows `auth: "oauth"`. The client's
+[guard rails](#guard-rails-for-agents) apply unchanged, as they stand at
+each request: its approval threshold (a large `ledger_transfer` answers
+`pending_approval`) and its budget (every write counts, reads do not),
+and its changes are recorded under its name. A grant keeps no policy of
+its own, so consent can narrow the scope but never loosen a guard rail.
+An OAuth token never mints, lists or revokes child tokens (`token_mint`
+and the other token tools answer `forbidden`), whatever the client's
+`delegation`; and a minted `sdbt_` token, like an OAuth or OIDC token,
+is refused on the consent page.
 
 These are the only paths served without a bearer token besides
 `/health`. Each request is rate limited per client address first.
@@ -755,7 +1213,10 @@ which is where an MCP client starts.
 | `POST /admin/orphan-sweep`              | 200     | run that sweep now for a bounded time; answers what it did   |
 | `GET /admin/clients`                    | 200     | named API clients (never their tokens)                       |
 | `POST /admin/clients`                   | 201     | create a client; answers its token, once                     |
-| `DELETE /admin/clients/<name>`          | 204     | revoke a client's token                                      |
+| `DELETE /admin/clients/<name>`          | 204     | revoke a client's token, and the tokens it minted            |
+| `GET /admin/approvals`                  | 200     | `{ "approvals" }`: transfers waiting for approval            |
+| `POST /admin/approvals/<id>/approve`    | 200     | let one commit, exactly once                                 |
+| `POST /admin/approvals/<id>/reject`     | 200     | abort it: its money released, nothing moved                  |
 | `GET /admin/oidc`                       | 200     | `{ "oidc" }`: the Workers OIDC settings, or `null`           |
 | `PUT /admin/oidc`                       | 200     | replace them: issuer, audience, keys, subject bindings       |
 | `DELETE /admin/oidc`                    | 204     | turn Workers OIDC tokens off                                 |
@@ -763,13 +1224,26 @@ which is where an MCP client starts.
 | `DELETE /admin/oauth/grants/<client>`   | 200     | `{ "revoked" }`: revoke every OAuth grant of a client        |
 | `DELETE /admin/oauth/grants/<c>/<id>`   | 200     | revoke one OAuth grant                                       |
 
-`POST /admin/clients` takes `{ "name", "scope"? }` (a name of 1 to 32
-lowercase letters, digits and `-`, not `default` or `admin`, which name
-the deployment's own tokens; the scope as in
+`POST /admin/clients` takes `{ "name", "scope"?, "policy"? }` (a name of
+1 to 32 lowercase letters, digits and `-`, not `default` or `admin`,
+which name the deployment's own tokens; the scope as in
 [Per-client tokens and scopes](#per-client-tokens-and-scopes), with
-`readOnly` for a client that may only read) and answers
-`{ "name", "token", "scope" }`. Its body may be up to 77,410 bytes, room
-for the largest valid scope however its strings are escaped.
+`readOnly` for a client that may only read; the policy as in [Guard
+rails for agents](#guard-rails-for-agents)) and answers
+`{ "name", "token", "scope", "policy" }`. Its body may be up to 93,087
+bytes, room for the largest valid scope and policy however their strings
+are escaped. A policy cannot be changed in place, as a scope cannot:
+delete the client and create it again.
+
+`GET /admin/approvals` answers `{ "approvals": [...] }`, oldest first,
+each as `GET /ledger/transfers/<id>` shows a transfer (with the
+`client` that proposed it). `POST /admin/approvals/<id>/approve` and
+`.../reject` answer `{ "decided", "transfer" }`: `decided` is `true` when
+this call made the decision, `false` when the approval had already been
+decided or had expired (an approve after the expiry expires it instead);
+`transfer` is where it stands now (`committed` once approved, unless a
+shard could not be reached: then the coordinator finishes it). An unknown
+approval id is 404.
 `PUT /admin/oidc` takes `{ "issuer", "audience", "keys", "subjects" }`
 (up to 16,384 bytes): the issuer as above; the audience the binding was
 configured with; 1 to 4 EC P-256 public keys as JWKs (`kty`, `crv`, `kid`,
@@ -896,7 +1370,10 @@ Things to know:
 Every error answers `{ "error": "<code>", "reason": "<text>", "requestId",
 "retryable": <bool>, "hint": "<text>" }`. Branch on `error`, never on
 `reason` or `hint` (their wording can change). The TypeScript client
-exposes these as `StrataError.code`, `.retryable` and `.hint`.
+exposes these as `StrataError.code`, `.retryable` and `.hint`. A few
+errors add fields of their own, named where the route is described (an
+undo's `changed`, `changedKeys`, `unrestorableKeys`, `largeKeys`); the
+client exposes them as `StrataError.details`.
 
 `retryable` and `hint` are fixed per code (the table below), so they
 never repeat anything the request named. `retryable` is `true` only when
@@ -913,43 +1390,49 @@ or retried freely. **Outcome unknown** means a write may or may not have
 been applied: retry it with the **same** `Idempotency-Key`, never a new
 one. Reads never change anything, so for a read every error is "known".
 
-| Code                       | Status | Retry?                      | Meaning                                                     | `retryable` | `hint`                                                                                                                   |
-| -------------------------- | ------ | --------------------------- | ----------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `invalid_request`          | 400    | no, fix the request         | malformed input; `reason` says what                         | `false`     | Fix the request as the reason says, then send it again.                                                                  |
-| `unauthorized`             | 401    | no                          | missing or wrong token                                      | `false`     | Send a valid token as Authorization: Bearer; a revoked client token stays refused.                                       |
-| `forbidden`                | 403    | no                          | the token's scope does not allow this key or ledger action  | `false`     | This token's scope does not allow this; GET /whoami lists what it may use.                                               |
-| `not_found`                | 404    | no                          | no such key, route, shard or client                         | `false`     | Nothing exists there; check the route, or create the resource first.                                                     |
-| `account_not_found`        | 404    | no                          | no such ledger account                                      | `false`     | Open the account first (PUT on the account), then send this again.                                                       |
-| `method_not_allowed`       | 405    | no                          | see the `Allow` header                                      | `false`     | Use one of the methods the Allow header lists.                                                                           |
-| `account_conflict`         | 409    | no                          | the account exists with a different kind                    | `false`     | The account exists with another kind; use it as it is or choose another id.                                              |
-| `idempotency_conflict`     | 409    | no, use a new key           | the key was used before for a different request             | `false`     | That Idempotency-Key was used for a different request; send this one under a new key.                                    |
-| `transaction_conflict`     | 409    | yes, after re-reading       | a key changed since it was read; nothing was written        | `false`     | Nothing was written: re-read the keys, then commit with their current versions under a new Idempotency-Key.              |
-| `rebalance_in_progress`    | 409    | later                       | operator: one rebalance at a time                           | `true`      | One rebalance runs at a time: retry once the running one has finished.                                                   |
-| `backup_incomplete`        | 409    | no                          | operator: the backup cannot reach that point                | `false`     | The backup cannot reach that point; choose an earlier one.                                                               |
-| `snapshot_in_progress`     | 409    | later                       | operator: a snapshot is already running                     | `true`      | A snapshot is already running: retry once it has finished.                                                               |
-| `restore_target_not_empty` | 409    | no                          | operator: restore only into a new shard                     | `false`     | Restore only into a new, empty shard.                                                                                    |
-| `client_exists`            | 409    | no                          | operator: that client name is taken                         | `false`     | That client name is taken: delete the client first or choose another name.                                               |
-| `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason` | `false`     | The copy cannot be put into service as it is; the reason says why.                                                       |
-| `snapshot_expired`         | 410    | no, read without `snapshot` | that snapshot is older than five minutes                    | `false`     | Read again without the snapshot, which is older than old versions are kept.                                              |
-| `cursor_expired`           | 410    | no, read again, new cursor  | the change feed's history after that cursor is gone         | `false`     | The history after that cursor is gone: read the keys again, then follow changes from a new cursor.                       |
-| `precondition_failed`      | 412    | after re-reading            | `If-Match` / `If-None-Match` failed; nothing was written    | `false`     | Nothing was written: re-read the key, then write again with its current ETag.                                            |
-| `payload_too_large`        | 413    | no                          | over a size limit                                           | `false`     | Send less: GET /whoami lists the size limits.                                                                            |
-| `insufficient_funds`       | 422    | no                          | a user account would go negative; nothing moved             | `false`     | Nothing moved: credit the account first or transfer a smaller amount, under a new transfer id.                           |
-| `balance_limit_exceeded`   | 422    | no                          | a balance would pass 4 x 10^15                              | `false`     | Nothing moved: transfer a smaller amount, under a new transfer id.                                                       |
-| `keys_not_colocated`       | 422    | no                          | a transaction read spans slots; use one hash tag            | `false`     | Read only keys of one slot together: give them the same {hash tag}.                                                      |
-| `rate_limited`             | 429    | after `Retry-After`         | too many requests; nothing was done                         | `true`      | Slow down: retry after the Retry-After header's seconds, a write with the same Idempotency-Key.                          |
-| `read_only`                | 503    | after `Retry-After`         | maintenance mode; nothing was written                       | `true`      | The deployment is in maintenance mode and nothing was written: retry the write later; reads still work.                  |
-| `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done     | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                          |
-| `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                       | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                          |
-| `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                        | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                          |
-| `overloaded`               | 503    | same key, after Retry-After | the shard is too busy; **outcome unknown** for a write      | `true`      | The service is busy and the outcome is unknown: retry after Retry-After with the same Idempotency-Key.                   |
-| `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)      | `true`      | The outcome is unknown until the first attempt finishes: retry after Retry-After with the same Idempotency-Key.          |
-| `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied          | `true`      | The outcome is unknown: retry after Retry-After with the same Idempotency-Key.                                           |
-| `misconfigured`            | 503    | after the operator fixes it | the deployment's settings are invalid; nothing was done     | `false`     | The deployment's settings are invalid and nothing was done; an operator must fix them.                                   |
-| `transaction_not_prepared` | 500    | same key, then report it    | internal: a commit's part was not prepared                  | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats. |
-| `transfer_not_prepared`    | 500    | same key, then report it    | internal: a transfer's leg was not prepared                 | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats. |
-| `slot_state_conflict`      | 500    | no                          | internal: a slot was not in the state a step needed         | `false`     | The slot is not in the state this step needs; read the shard map, and report the requestId if a data request sees this.  |
-| `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more          | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats. |
+| Code                       | Status | Retry?                      | Meaning                                                                            | `retryable` | `hint`                                                                                                                                   |
+| -------------------------- | ------ | --------------------------- | ---------------------------------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_request`          | 400    | no, fix the request         | malformed input; `reason` says what                                                | `false`     | Fix the request as the reason says, then send it again.                                                                                  |
+| `unauthorized`             | 401    | no                          | missing or wrong token                                                             | `false`     | Send a valid token as Authorization: Bearer; a revoked client token stays refused.                                                       |
+| `forbidden`                | 403    | no                          | the token's scope does not allow this key or ledger action                         | `false`     | This token's scope does not allow this; GET /whoami lists what it may use.                                                               |
+| `not_found`                | 404    | no                          | no such key, route, shard or client                                                | `false`     | Nothing exists there; check the route, or create the resource first.                                                                     |
+| `account_not_found`        | 404    | no                          | no such ledger account                                                             | `false`     | Open the account first (PUT on the account), then send this again.                                                                       |
+| `method_not_allowed`       | 405    | no                          | see the `Allow` header                                                             | `false`     | Use one of the methods the Allow header lists.                                                                                           |
+| `account_conflict`         | 409    | no                          | the account exists with a different kind                                           | `false`     | The account exists with another kind; use it as it is or choose another id.                                                              |
+| `idempotency_conflict`     | 409    | no, use a new key           | the key was used before for a different request                                    | `false`     | That Idempotency-Key was used for a different request; send this one under a new key.                                                    |
+| `transaction_conflict`     | 409    | yes, after re-reading       | a key changed since it was read; nothing was written                               | `false`     | Nothing was written: re-read the keys, then commit with their current versions under a new Idempotency-Key.                              |
+| `rebalance_in_progress`    | 409    | later                       | operator: one rebalance at a time                                                  | `true`      | One rebalance runs at a time: retry once the running one has finished.                                                                   |
+| `backup_incomplete`        | 409    | no                          | operator: the backup cannot reach that point                                       | `false`     | The backup cannot reach that point; choose an earlier one.                                                                               |
+| `snapshot_in_progress`     | 409    | later                       | operator: a snapshot is already running                                            | `true`      | A snapshot is already running: retry once it has finished.                                                                               |
+| `restore_target_not_empty` | 409    | no                          | operator: restore only into a new shard                                            | `false`     | Restore only into a new, empty shard.                                                                                                    |
+| `client_exists`            | 409    | no                          | operator: that client name is taken                                                | `false`     | That client name is taken: delete the client first or choose another name.                                                               |
+| `promotion_refused`        | 409    | no                          | operator: the copy cannot be put into service; see `reason`                        | `false`     | The copy cannot be put into service as it is; the reason says why.                                                                       |
+| `lease_held`               | 409    | after its `expiresAt`       | another grant holds the lease; nothing was done                                    | `true`      | Another holder has the lease: acquire again after its expiresAt, or work on something else meanwhile.                                    |
+| `lease_lost`               | 409    | no, acquire again           | the token no longer holds the lease; nothing was done                              | `false`     | This token no longer holds the lease and nothing was done: stop the work it guarded, then acquire the lease again for a new token.       |
+| `claim_lost`               | 409    | no, claim again             | the claim no longer holds the item; nothing was done                               | `false`     | This claim no longer holds the item and nothing was done: the item may be with another worker; claim again for new work.                 |
+| `queue_full`               | 409    | later                       | the queue holds 10,000 items; nothing was added                                    | `true`      | The queue is at its size limit and nothing was added: retry once workers have acked items, or delete dead items.                         |
+| `approval_refused`         | 409    | no, ask the operator        | the transfer's approval was rejected or expired; no money moved                    | `false`     | Nothing moved: an operator rejected this transfer or its approval expired; ask the operator, then send it again under a new transfer id. |
+| `snapshot_expired`         | 410    | no, read without `snapshot` | that snapshot is older than five minutes                                           | `false`     | Read again without the snapshot, which is older than old versions are kept.                                                              |
+| `cursor_expired`           | 410    | no, read again, new cursor  | the change feed's history after that cursor is gone                                | `false`     | The history after that cursor is gone: read the keys again, then follow changes from a new cursor.                                       |
+| `precondition_failed`      | 412    | after re-reading            | `If-Match` / `If-None-Match` failed; nothing was written                           | `false`     | Nothing was written: re-read the key, then write again with its current ETag.                                                            |
+| `payload_too_large`        | 413    | no                          | over a size limit                                                                  | `false`     | Send less: GET /whoami lists the size limits.                                                                                            |
+| `insufficient_funds`       | 422    | no                          | a user account would go negative; nothing moved                                    | `false`     | Nothing moved: credit the account first or transfer a smaller amount, under a new transfer id.                                           |
+| `balance_limit_exceeded`   | 422    | no                          | a balance would pass 4 x 10^15                                                     | `false`     | Nothing moved: transfer a smaller amount, under a new transfer id.                                                                       |
+| `keys_not_colocated`       | 422    | no                          | a transaction read, or a fenced write and its lease, spans slots; use one hash tag | `false`     | Use only keys of one slot together (a fenced write's keys with its lease): give them the same {hash tag}.                                |
+| `rate_limited`             | 429    | after `Retry-After`         | too many requests; nothing was done                                                | `true`      | Slow down: retry after the Retry-After header's seconds, a write with the same Idempotency-Key.                                          |
+| `budget_exceeded`          | 429    | after `Retry-After`         | the client's spend or write budget is used up; nothing done                        | `true`      | Nothing was done: the budget is used up until its window resets; retry after the Retry-After header's seconds.                           |
+| `read_only`                | 503    | after `Retry-After`         | maintenance mode; nothing was written                                              | `true`      | The deployment is in maintenance mode and nothing was written: retry the write later; reads still work.                                  |
+| `key_locked`               | 503    | after `Retry-After`         | a transaction is applying to that key; nothing was done                            | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                                          |
+| `stale_map`                | 503    | after `Retry-After`         | the slot just moved; nothing was done                                              | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                                          |
+| `slot_migrating`           | 503    | after `Retry-After`         | the slot is moving; nothing was done                                               | `true`      | Nothing was done: retry after the Retry-After header's seconds.                                                                          |
+| `overloaded`               | 503    | same key, after Retry-After | the shard is too busy; **outcome unknown** for a write                             | `true`      | The service is busy and the outcome is unknown: retry after Retry-After with the same Idempotency-Key.                                   |
+| `transfer_in_progress`     | 503    | same key                    | **outcome unknown** until the transfer finishes (soon)                             | `true`      | The outcome is unknown until the first attempt finishes: retry after Retry-After with the same Idempotency-Key.                          |
+| `unavailable`              | 503    | same key                    | **outcome unknown**: a write may have been applied                                 | `true`      | The outcome is unknown: retry after Retry-After with the same Idempotency-Key.                                                           |
+| `misconfigured`            | 503    | after the operator fixes it | the deployment's settings are invalid; nothing was done                            | `false`     | The deployment's settings are invalid and nothing was done; an operator must fix them.                                                   |
+| `transaction_not_prepared` | 500    | same key, then report it    | internal: a commit's part was not prepared                                         | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.                 |
+| `transfer_not_prepared`    | 500    | same key, then report it    | internal: a transfer's leg was not prepared                                        | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.                 |
+| `slot_state_conflict`      | 500    | no                          | internal: a slot was not in the state a step needed                                | `false`     | The slot is not in the state this step needs; read the shard map, and report the requestId if a data request sees this.                  |
+| `internal`                 | 500    | same key, then report it    | a bug; the log line with the `requestId` says more                                 | `true`      | An internal error with the outcome unknown: retry with the same Idempotency-Key, and report the requestId if it repeats.                 |
 
 The Worker already retries internal hiccups (a moved slot, a restarted
 shard) before answering, so a 503 reaching you means they persisted. The

@@ -24,7 +24,7 @@
     {
       "rule": "typescript/comment-change-narration",
       "bindings": {
-        "C": "src/kv/kv.ts~c19",
+        "C": "src/kv/kv.ts~c20",
         "Text": "For a commit that writes one key: whether that key had a live value\njust before the commit. Stored with the idempotency record, so a replay\nreports what the original write found even after the old version has\nbeen garbage-collected. Null for other commits, and for records stored\nbefore this was kept."
       }
     },
@@ -253,8 +253,8 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/routes/kv.ts#putValue~f0~e10",
-        "T": "src/routes/kv.ts#putValue~f0~t0"
+        "E": "src/routes/kv.ts#putValue~f1~e10",
+        "T": "src/routes/kv.ts#putValue~f1~t0"
       }
     },
     {

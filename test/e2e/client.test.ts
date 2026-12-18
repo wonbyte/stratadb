@@ -923,6 +923,132 @@ describe("client: transactions", () => {
   });
 });
 
+describe("client: leases and queues", () => {
+  it("acquires, renews and releases a lease, and fences writes with it", async () => {
+    const db = client();
+    const tag = unique("{lease-client}");
+    const lease = `${tag}:lock`;
+    const key = `${tag}:data`;
+
+    const grant = await db.leases.acquire(lease, "agent-1", 10_000);
+    expect(grant).toMatchObject({ name: lease, holder: "agent-1" });
+    expect(grant.token).toBeGreaterThan(0);
+    expect(await db.leases.get(lease)).toMatchObject({
+      held: true,
+      holder: "agent-1",
+      token: grant.token,
+    });
+    const busy = await db.leases
+      .acquire(lease, "agent-2", 10_000)
+      .catch(asStrataError);
+    expect(busy).toMatchObject({ status: 409, code: "lease_held" });
+
+    const fence = { lease, token: grant.token };
+    await db.kv.put(key, "one", { fence });
+    await db.transactions.commit(
+      { writes: [{ key, value: "two" }] },
+      { fence },
+    );
+    expect((await db.kv.get(key))?.value).toBe("two");
+
+    const renewed = await db.leases.renew(lease, grant.token, 20_000);
+    expect(renewed.token).toBe(grant.token);
+    await db.leases.release(lease, grant.token);
+
+    // The lease passed on: the old token's writes are refused.
+    const next = await db.leases.acquire(lease, "agent-2", 10_000);
+    expect(next.token).toBeGreaterThan(grant.token);
+    const late = await db.kv.put(key, "late", { fence }).catch(asStrataError);
+    expect(late).toMatchObject({ status: 409, code: "lease_lost" });
+    const lateDelete = await db.kv.delete(key, { fence }).catch(asStrataError);
+    expect(lateDelete).toMatchObject({ code: "lease_lost" });
+    expect((await db.kv.get(key))?.value).toBe("two");
+    const lateRenew = await db.leases
+      .renew(lease, grant.token, 10_000)
+      .catch(asStrataError);
+    expect(lateRenew).toMatchObject({ code: "lease_lost" });
+  });
+
+  it("replays an acquire sent again with the same idempotency key", async () => {
+    const db = client();
+    const lease = unique("{lease-replay}:lock");
+    const first = await db.leases.acquire(lease, "a", 10_000, {
+      idempotencyKey: "acquire-1",
+    });
+    const again = await db.leases.acquire(lease, "a", 10_000, {
+      idempotencyKey: "acquire-1",
+    });
+    expect(again).toMatchObject({ token: first.token, replayed: true });
+  });
+
+  it("refuses a fence in another slot than the write", async () => {
+    const db = client();
+    const lease = unique("{fence-a}:lock");
+    const grant = await db.leases.acquire(lease, "a", 10_000);
+    const refused = await db.kv
+      .put(unique("{fence-b}:data"), "x", {
+        fence: { lease, token: grant.token },
+      })
+      .catch(asStrataError);
+    expect(refused).toMatchObject({ code: "keys_not_colocated" });
+    const badToken = await db.kv
+      .put(unique("{fence-c}:data"), "x", { fence: { lease, token: 0 } })
+      .catch(asStrataError);
+    expect(badToken).toMatchObject({ status: 400, code: "invalid_request" });
+  });
+
+  it("enqueues, claims, acks, releases and dead-letters items", async () => {
+    const db = client();
+    const queue = unique("{queue-client}:jobs");
+    const first = await db.queues.enqueue(queue, { job: 1 });
+    const second = await db.queues.enqueue(
+      queue,
+      { job: 2 },
+      { maxAttempts: 1 },
+    );
+    expect(second.id).toBeGreaterThan(first.id);
+    expect(await db.queues.stats(queue)).toMatchObject({ ready: 2, total: 2 });
+
+    const claimed = await db.queues.claim<{ job: number }>(queue, { max: 2 });
+    expect(claimed.map((item) => item.value.job)).toEqual([1, 2]);
+    expect(await db.queues.claim(queue)).toEqual([]);
+    const [one, two] = claimed;
+    const extended = await db.queues.extend(queue, present(one, "one"), 60_000);
+    expect(extended.claimExpiresAt).toBeGreaterThan(Date.now());
+    await db.queues.ack(queue, present(one, "one"));
+    const late = await db.queues
+      .ack(queue, present(one, "one"))
+      .catch(asStrataError);
+    expect(late).toMatchObject({ status: 409, code: "claim_lost" });
+
+    // One attempt allowed: released, it is dead.
+    expect(await db.queues.release(queue, present(two, "two"))).toMatchObject({
+      dead: true,
+    });
+    const dead = await db.queues.dead<{ job: number }>(queue);
+    expect(dead.items.map((item) => item.value.job)).toEqual([2]);
+    await db.queues.requeue(queue, second.id);
+    const again = await db.queues.claim(queue);
+    expect(again.map((item) => item.id)).toEqual([second.id]);
+    await db.queues.release(queue, present(again[0], "again"));
+    await db.queues.deleteDead(queue, second.id);
+    expect(await db.queues.stats(queue)).toMatchObject({ total: 0 });
+  });
+
+  it("enqueues once per idempotency key", async () => {
+    const db = client();
+    const queue = unique("{queue-once}:jobs");
+    const first = await db.queues.enqueue(queue, "x", {
+      idempotencyKey: "enqueue-1",
+    });
+    const again = await db.queues.enqueue(queue, "x", {
+      idempotencyKey: "enqueue-1",
+    });
+    expect(again).toEqual({ id: first.id, replayed: true });
+    expect((await db.queues.stats(queue)).total).toBe(1);
+  });
+});
+
 describe("client: ledger", () => {
   it("opens accounts, moves money once and pages history", async () => {
     const db = client();
@@ -958,6 +1084,208 @@ describe("client: ledger", () => {
       .transfer({ from: alice, to: bank, amount: 10_000 })
       .catch((error: unknown) => error);
     expect(broke).toMatchObject({ status: 422, code: "insufficient_funds" });
+  });
+});
+
+describe("client: guard rails", () => {
+  async function policyClient(
+    policy: unknown,
+    scope?: unknown,
+  ): Promise<Strata> {
+    const name = unique("client-guard").toLowerCase().slice(0, 32);
+    const response = await callJson("POST", "/admin/clients", {
+      name,
+      scope,
+      policy,
+    });
+    expect(response.status).toBe(201);
+    const { token } = await response.json<{ token: string }>();
+    return client({ token });
+  }
+
+  it("follows a transfer held for approval", async () => {
+    const db = await policyClient(
+      { approval: { transferOverMinor: 10 } },
+      { ledger: "system" },
+    );
+    const bank = uniqueOnShard("client-bank", "shard-0");
+    const alice = uniqueOnShard("client-alice", "shard-1");
+    await client().ledger.openAccount(bank, "system");
+    await client().ledger.openAccount(alice);
+    const id = unique("client-held");
+    expect(
+      await db.ledger.transfer(
+        { from: bank, to: alice, amount: 50, id },
+        { dryRun: true },
+      ),
+    ).toMatchObject({ dryRun: true, status: "pending_approval" });
+    expect(await db.ledger.transferStatus(id)).toBeNull();
+    const held = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 50,
+      id,
+    });
+    expect(held).toMatchObject({
+      transferId: id,
+      status: "pending_approval",
+      replayed: false,
+    });
+    expect(held.approvalId).toMatch(/^apr_/);
+    expect(await db.ledger.transferStatus(id)).toMatchObject({
+      status: "pending_approval",
+      approvalId: held.approvalId,
+    });
+    expect(await db.ledger.transferStatus(unique("client-none"))).toBeNull();
+
+    const decided = await exports.default.fetch(
+      new Request(
+        `https://stratadb.test/admin/approvals/${held.approvalId ?? ""}/reject`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` },
+        },
+      ),
+    );
+    expect(decided.status).toBe(200);
+    await decided.body?.cancel();
+    const refused = await db.ledger
+      .transfer({ from: bank, to: alice, amount: 50, id })
+      .catch((error: unknown) => error);
+    expect(refused).toMatchObject({ status: 409, code: "approval_refused" });
+
+    const small = await db.ledger.transfer({
+      from: bank,
+      to: alice,
+      amount: 5,
+    });
+    expect(small.status).toBe("committed");
+  });
+
+  it("mints, lists and revokes a token for a sub-agent, and stops at its budget", async () => {
+    const db = await policyClient({
+      delegation: true,
+      budget: { writesPerHour: 3 },
+    });
+    const minted = await db.mintToken({
+      label: "helper",
+      ttlSeconds: 300,
+      scope: { ledger: "read" },
+    });
+    expect(minted.token).toMatch(/^sdbt_/);
+    const sub = client({ token: minted.token });
+    expect(await sub.whoami()).toMatchObject({
+      auth: "delegated-token",
+      expiresAt: minted.expiresAt,
+    });
+    expect((await db.listTokens()).map((one) => one.id)).toEqual([minted.id]);
+    await db.revokeToken(minted.id);
+    expect(await db.listTokens()).toEqual([]);
+
+    // The mint was one write, the revoke another: one left.
+    await db.kv.put(unique("client-budget"), "v");
+    const over = await db.kv
+      .put(unique("client-budget"), "v")
+      .catch((error: unknown) => error);
+    expect(over).toMatchObject({ status: 429, code: "budget_exceeded" });
+    expect(asStrataError(over).retryAfter).toBeGreaterThan(0);
+  });
+});
+
+describe("client: dry runs, attribution and undo", () => {
+  it("dry-runs writes, writing nothing", async () => {
+    const db = client();
+    const key = `{${unique("cdry")}}:k`;
+    const rehearsed = await db.kv.put(key, "v", { dryRun: true });
+    expect(rehearsed).toMatchObject({
+      key,
+      created: true,
+      dryRun: true,
+      replayed: false,
+    });
+    expect(await db.kv.get(key)).toBeNull();
+    const written = await db.kv.put(key, "v", { idempotencyKey: "ck-1" });
+    expect(written.dryRun).toBe(false);
+    expect(
+      await db.kv.put(key, "v", { idempotencyKey: "ck-1", dryRun: true }),
+    ).toMatchObject({ replayed: true, dryRun: true });
+    expect(await db.kv.delete(key, { dryRun: true })).toEqual({
+      dryRun: true,
+      key,
+      outcome: "deleted",
+    });
+    expect(await db.kv.delete(key)).toBeUndefined();
+    const commit = await db.transactions.commit(
+      { writes: [{ key, value: "c" }] },
+      { dryRun: true },
+    );
+    expect(commit.dryRun).toBe(true);
+    expect(await db.kv.get(key)).toBeNull();
+
+    const bank = uniqueOnShard("cdry-bank", "shard-0");
+    const alice = uniqueOnShard("cdry-alice", "shard-1");
+    expect(
+      await db.ledger.openAccount(bank, "system", { dryRun: true }),
+    ).toMatchObject({ dryRun: true, outcome: "created" });
+    expect(await db.ledger.account(bank)).toBeNull();
+    await db.ledger.openAccount(bank, "system");
+    const opened = await db.ledger.openAccount(alice);
+    expect(opened.createdBy).toBe("default");
+    const transfer = await db.ledger.transfer(
+      { from: bank, to: alice, amount: 5 },
+      { dryRun: true },
+    );
+    expect(transfer).toMatchObject({ dryRun: true, replayed: false });
+    expect((await db.ledger.account(alice))?.balance).toBe(0);
+  });
+
+  it("reads who wrote, and undoes, keeping the error's details", async () => {
+    const db = client();
+    const prefix = `{${unique("cund")}}:`;
+    await db.kv.put(`${prefix}a`, "0");
+    const point = (await db.kv.changes(prefix)).cursor;
+    await db.kv.put(`${prefix}a`, "1");
+    await db.kv.put(`${prefix}b`, "1");
+    const changes = await db.kv.changes(prefix, {
+      cursor: point,
+      by: "default",
+    });
+    expect(changes.changes.map((change) => change.by)).toEqual([
+      "default",
+      "default",
+    ]);
+    const planned = await db.kv.undo(
+      { cursors: [point], prefix, by: "default" },
+      { dryRun: true },
+    );
+    expect(planned).toMatchObject({ dryRun: true, outcome: "undone" });
+    const undone = await db.kv.undo({ cursors: [point], prefix });
+    expect(undone).toMatchObject({ dryRun: false, outcome: "undone" });
+    expect(undone.keys.map((key) => key.action)).toEqual([
+      "restored",
+      "deleted",
+    ]);
+    expect((await db.kv.get(`${prefix}a`))?.value).toBe("0");
+    expect(await db.kv.get(`${prefix}b`)).toBeNull();
+
+    const many = `{${unique("cmany")}}:`;
+    const from = (await db.kv.changes(many)).cursor;
+    for (let batch = 0; batch < 2; batch++) {
+      await db.transactions.commit({
+        writes: Array.from({ length: 9 }, (_, index) => ({
+          key: `${many}${batch}-${index}`,
+          value: "v",
+        })),
+      });
+    }
+    const refused = asStrataError(
+      await db.kv.undo({ cursors: [from], prefix: many }).then(
+        () => null,
+        (error: unknown) => error,
+      ),
+    );
+    expect(refused.code).toBe("invalid_request");
+    expect(refused.details["changedKeys"]).toHaveLength(18);
   });
 });
 

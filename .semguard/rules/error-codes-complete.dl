@@ -46,6 +46,12 @@ code("snapshot_in_progress", "\"snapshot_in_progress\"").
 code("restore_target_not_empty", "\"restore_target_not_empty\"").
 code("client_exists", "\"client_exists\"").
 code("promotion_refused", "\"promotion_refused\"").
+code("lease_held", "\"lease_held\"").
+code("lease_lost", "\"lease_lost\"").
+code("claim_lost", "\"claim_lost\"").
+code("queue_full", "\"queue_full\"").
+code("budget_exceeded", "\"budget_exceeded\"").
+code("approval_refused", "\"approval_refused\"").
 code("overloaded", "\"overloaded\"").
 code("unavailable", "\"unavailable\"").
 code("misconfigured", "\"misconfigured\"").

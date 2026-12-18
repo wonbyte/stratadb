@@ -142,7 +142,14 @@ describe("retryable and hint", () => {
     for (const code of ERROR_CODES) {
       const status = STATUS_BY_CODE[code];
       if (status >= 400 && status < 500 && status !== 429) {
-        const later = ["rebalance_in_progress", "snapshot_in_progress"];
+        // Waits for something else to change: another job, a lease's
+        // expiry, workers acking a full queue.
+        const later = [
+          "rebalance_in_progress",
+          "snapshot_in_progress",
+          "lease_held",
+          "queue_full",
+        ];
         expect(ERROR_GUIDANCE[code].retryable, code).toBe(later.includes(code));
       }
     }

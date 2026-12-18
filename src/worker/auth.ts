@@ -11,21 +11,26 @@
  * make it `API_TOKEN` and delete the `_NEXT` secret.
  *
  * Data routes also accept per-client tokens that an operator creates and
- * revokes at run time (see clients.ts), and Workers OIDC tokens from a
- * Worker bound to a client (see oidc.ts). The shared `API_TOKEN` counts as
+ * revokes at run time (see clients.ts), short-lived child tokens a client
+ * mints for a sub-agent (see delegation.ts), and Workers OIDC tokens from
+ * a Worker bound to a client (see oidc.ts). The shared `API_TOKEN` counts as
  * the client "default". On `/mcp` alone, and only while the runtime
  * configuration's `oauthEnabled` is on, they also accept OAuth access
- * tokens (oauth.ts) that a holder of one of those tokens delegated to an
- * MCP client on the consent page (routes/oauth.ts).
+ * tokens (oauth.ts) that a holder of a client token or `API_TOKEN`
+ * delegated to an MCP client on the consent page (routes/oauth.ts).
  */
 
 import {
   clientOfToken,
   DEFAULT_CLIENT,
   FULL_SCOPE,
+  NO_POLICY,
+  type ClientPolicy,
   type ClientScope,
   type CredentialKind,
+  type Delegation,
 } from "./clients";
+import { clientOfChildToken } from "./delegation";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { clientOfOidcToken, looksLikeJwt } from "./oidc";
@@ -200,8 +205,9 @@ export async function requireBearerToken(
  * (routes/oauth.ts): `API_TOKEN` (or its `_NEXT`) or a client token, as
  * `requireBearerToken` checks one for a data route, with the same
  * fail-closed checks of the deployment's secrets. Never a delegated
- * credential: an OAuth access token or a Workers OIDC token is refused,
- * so a delegation is never made from another one.
+ * credential: an OAuth access token, a child token minted by a client
+ * (`sdbt_...`) or a Workers OIDC token is refused, so a delegation is
+ * never made from another one.
  * @throws DomainError `unauthorized` or `unavailable`, as requireBearerToken.
  */
 export async function requireConsentToken(
@@ -227,6 +233,8 @@ export interface Caller {
   readonly client: string;
   readonly scope: ClientScope;
   readonly auth: CredentialKind;
+  readonly policy: ClientPolicy;
+  readonly delegation: Delegation | null;
 }
 
 async function authenticate(
@@ -237,7 +245,7 @@ async function authenticate(
   presented: string | undefined,
   beforeLookup: (() => Promise<void>) | undefined,
   oauth: boolean,
-  oidcAllowed = true,
+  delegatedAllowed = true,
 ): Promise<Caller> {
   const secret = secretFor(env, scope);
   const name: "ADMIN_TOKEN" | "API_TOKEN" = secret.name;
@@ -283,14 +291,17 @@ async function authenticate(
   // token shaped like a JWT is checked as a Workers OIDC token too (data
   // routes only): no client token has that shape (`sdb_...`, no dots).
   // One shaped like an OAuth access token (`sdbo_...`, which no client
-  // token is either) is checked as one, when OAuth is on.
+  // token is either) is checked as one, when OAuth is on. A child token
+  // (`sdbt_...`) matches neither a client token's pattern nor a JWT's, so
+  // at most one of the lookups below finds anything. `delegatedAllowed`
+  // false (the consent page) looks up neither a JWT nor a child token.
   const oidc =
-    oidcAllowed && presented !== undefined && looksLikeJwt(presented);
+    delegatedAllowed && presented !== undefined && looksLikeJwt(presented);
   const delegated =
     oauth && presented !== undefined && looksLikeOAuthToken(presented);
-  const [current, upcoming, client] =
+  const [current, upcoming, client, child] =
     presented === undefined
-      ? [false, false, null]
+      ? [false, false, null, null]
       : await Promise.all([
           secretsMatch(presented, expected),
           next ? secretsMatch(presented, next) : Promise.resolve(false),
@@ -301,12 +312,19 @@ async function authenticate(
                 ? clientOfOAuthToken(env, presented, request.url, beforeLookup)
                 : clientOfToken(env, presented, beforeLookup)
             : Promise.resolve(null),
+          scope === "api"
+            ? delegatedAllowed
+              ? clientOfChildToken(env, presented, beforeLookup)
+              : Promise.resolve(null)
+            : Promise.resolve(null),
         ]);
   if (current || upcoming) {
     return {
       client: scope === "admin" ? "admin" : DEFAULT_CLIENT,
       scope: FULL_SCOPE,
       auth: scope === "admin" ? "admin-token" : "api-token",
+      policy: NO_POLICY,
+      delegation: null,
     };
   }
   if (client !== null) {
@@ -314,6 +332,17 @@ async function authenticate(
       client: client.name,
       scope: client.scope,
       auth: oidc ? "oidc" : delegated ? "oauth" : "client-token",
+      policy: client.policy,
+      delegation: null,
+    };
+  }
+  if (child !== null) {
+    return {
+      client: child.name,
+      scope: child.scope,
+      auth: "delegated-token",
+      policy: child.policy,
+      delegation: child.delegation,
     };
   }
   throw new DomainError(

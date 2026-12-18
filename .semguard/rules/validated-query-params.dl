@@ -7,7 +7,8 @@
 % `const { searchParams } = ctx.url`, or a `new URLSearchParams(...)`)
 % is, where it is read, compared (`=== "true"`) or handed straight to a
 % checker (one of the validators of src/core/validation.ts and
-% src/operator/cluster-restore.ts, `optionalInteger`, `integerParam`, a regular
+% src/operator/cluster-restore.ts, `validateClientName` of
+% src/worker/clients.ts, `optionalInteger`, `integerParam`, a regular
 % expression's `test`: by name, so a made-up `validateAnything` is not
 % one), or bound to a name that goes to such a checker before it goes to
 % any other call. The parameters themselves are only read one at a time
@@ -57,7 +58,7 @@ query_get(G, File, Line) :-
 
 checker(N) :-
   ts:expr(_, _, call, N, _, _),
-  matchesRegex(N, "^(validate(Key|Prefix|Id|Amount|Suffix)|optionalInteger|integerParam|test)$").
+  matchesRegex(N, "^(validate(Key|Prefix|Id|Amount|Suffix|ClientName)|optionalInteger|integerParam|test)$").
 
 comparison("==="). comparison("!=="). comparison("=="). comparison("!=").
 compared(G) :-

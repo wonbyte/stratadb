@@ -4,7 +4,9 @@
  *   PUT  /ledger/accounts/<id>           create an account (idempotent)
  *   GET  /ledger/accounts/<id>           read an account
  *   GET  /ledger/accounts/<id>/entries   page through an account's history
- *   POST /ledger/transfers               move money (Idempotency-Key header)
+ *   POST /ledger/transfers               move money (Idempotency-Key header);
+ *                                        202 when it waits for approval
+ *   GET  /ledger/transfers/<id>          where a coordinated transfer stands
  */
 
 import {
@@ -12,8 +14,14 @@ import {
   requireLedger,
   requireTransferId,
 } from "../worker/scope";
-import { DEFAULT_CLIENT } from "../worker/clients";
-import { coordinatorFor } from "../coordinator/coordinator";
+import { DEFAULT_CLIENT, needsApproval } from "../worker/clients";
+import {
+  coordinatorFor,
+  nextAttempt,
+  type ProposeOutcome,
+} from "../coordinator/coordinator";
+import { releaseBudget, reserveBudget } from "../worker/budget";
+import { isDryRun } from "../worker/dry-run";
 import { DomainError, unwrap, type Result } from "../core/errors";
 import {
   dispatch,
@@ -63,8 +71,18 @@ async function putAccount(
   // A system account may go negative: opening one mints money.
   requireLedger(ctx, kind === "system" ? "system" : "write");
   requireAccounts(ctx, [accountId]);
+  if (isDryRun(ctx.request)) {
+    const rehearsed = await callOwner(ctx.env, [accountId], (shard) =>
+      shard.dryRunCreateAccount(accountId, kind, ctx.client),
+    );
+    return jsonResponse(200, {
+      dryRun: true,
+      outcome: rehearsed.created ? "created" : "existed",
+      account: rehearsed.account,
+    });
+  }
   const outcome = await callOwner(ctx.env, [accountId], (shard) =>
-    shard.createAccount(accountId, kind),
+    shard.createAccount(accountId, kind, ctx.client),
   );
   return jsonResponse(outcome.created ? 201 : 200, outcome.account);
 }
@@ -153,7 +171,7 @@ async function transferOnOneShard(
     const outcome = await callSharedOwner(
       ctx.env,
       [transfer.fromAccount, transfer.toAccount],
-      (shard) => shard.transfer(transfer, ctx.requestId),
+      (shard) => shard.transfer(transfer, ctx.requestId, ctx.client),
     );
     return outcome === NOT_COLOCATED ? null : outcome;
   } catch (error) {
@@ -181,6 +199,7 @@ async function transferAcrossShards(
         await coordinatorFor(ctx.env, transfer.transferId).run(
           transfer,
           ctx.requestId,
+          ctx.client,
         ),
     ),
   );
@@ -213,9 +232,30 @@ async function requireSystemToDebitSystem(
 }
 
 /**
+ * Failures after which a transfer certainly moved nothing: its budget
+ * reservation is given back. Any other (unavailable, internal,
+ * transfer_in_progress) may still move money, and keeps it.
+ */
+const NOTHING_MOVED: ReadonlySet<string> = new Set([
+  "invalid_request",
+  "forbidden",
+  "account_not_found",
+  "insufficient_funds",
+  "balance_limit_exceeded",
+  "idempotency_conflict",
+  "approval_refused",
+]);
+
+/**
  * Answers 201 when the transfer was committed by this request and 200 with
  * `Idempotent-Replayed: true` when it had already been committed by an
  * earlier request with the same key. The body is identical in both cases.
+ *
+ * A transfer the client's policy holds for approval (clients.ts
+ * `needsApproval`) is proposed to its coordinator instead, and answers 202
+ * `{ status: "pending_approval", approvalId, transferId, expiresAt }`
+ * while it waits: its money held, nothing moved. A client with a spend
+ * budget reserves the amount first (worker/budget.ts).
  */
 async function postTransfer(ctx: RequestContext): Promise<Response> {
   requireLedger(ctx, "write");
@@ -226,6 +266,60 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
   requireAccounts(ctx, [transfer.fromAccount]);
   requireTransferId(ctx, transfer.transferId);
   await requireSystemToDebitSystem(ctx, transfer.fromAccount);
+  if (isDryRun(ctx.request)) {
+    // Nothing is reserved, proposed or moved: a dry run spends no budget.
+    return dryRunResponse(ctx, transfer);
+  }
+  const held = await reserveBudget(
+    ctx,
+    "transfer",
+    transfer.amount,
+    transfer.transferId,
+  );
+  let response: Response;
+  try {
+    response = await executeTransfer(ctx, transfer);
+  } catch (error) {
+    if (error instanceof DomainError && NOTHING_MOVED.has(error.code)) {
+      await releaseBudget(ctx, held);
+    }
+    throw error;
+  }
+  if (response.headers.get(REPLAYED_HEADER) === "true") {
+    // Moved by an earlier request: counted then, if in this window.
+    await releaseBudget(ctx, held);
+  }
+  return response;
+}
+
+/** Runs, or proposes, a transfer whose scope and budget are checked. */
+async function executeTransfer(
+  ctx: RequestContext,
+  transfer: TransferRequest,
+): Promise<Response> {
+  const approval = needsApproval(
+    ctx.policy,
+    transfer.fromAccount,
+    transfer.amount,
+  );
+  if (approval !== null) {
+    const outcome = unwrap(
+      await withRetry(
+        async (): Promise<Result<ProposeOutcome>> =>
+          await coordinatorFor(ctx.env, transfer.transferId).propose(
+            transfer,
+            ctx.requestId,
+            { client: ctx.client, ttlMs: approval.ttlSeconds * 1_000 },
+          ),
+      ),
+    );
+    if (outcome.status === "pending_approval") {
+      return jsonResponse(202, outcome);
+    }
+    return outcome.replayed
+      ? jsonResponse(200, outcome.transfer, { [REPLAYED_HEADER]: "true" })
+      : jsonResponse(201, outcome.transfer);
+  }
   const startedAt = Date.now();
   const local = await transferOnOneShard(ctx, transfer);
   const outcome = local ?? (await transferAcrossShards(ctx, transfer));
@@ -248,6 +342,90 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
         [REPLAYED_HEADER]: "true",
       })
     : jsonResponse(201, outcome.transfer, headers);
+}
+
+/**
+ * Answers a dry run of a transfer. A transfer the client's policy would
+ * hold for approval is checked as any other (its accounts, balances and
+ * limits) and reported `would_pend_approval`: nothing is proposed to a
+ * coordinator, nothing is held, and no budget is reserved.
+ */
+async function dryRunResponse(
+  ctx: RequestContext,
+  transfer: TransferRequest,
+): Promise<Response> {
+  const rehearsed = await dryRunTransfer(ctx, transfer);
+  const outcome =
+    rehearsed === "committed" &&
+    needsApproval(ctx.policy, transfer.fromAccount, transfer.amount) !== null
+      ? "would_pend_approval"
+      : rehearsed;
+  return jsonResponse(200, { dryRun: true, outcome, transfer });
+}
+
+/**
+ * A dry run of a transfer: what `postTransfer` would answer, moving
+ * nothing. Two accounts of one shard are rehearsed there whole
+ * (`dryRunTransfer`, the single-shard path's own code, rolled back);
+ * accounts of two shards each have their leg's prepare rehearsed on its
+ * own shard (`dryRunPrepareTransfer`), with no coordinator, no hold and
+ * no two-phase commit: a check of each account as it is, not a
+ * reservation, so a transfer sent next may still be refused (the money
+ * spent meanwhile). A transfer id in flight through a coordinator is
+ * checked the same way, leg by leg.
+ * @returns "committed" when the transfer would move the money now,
+ *   "would_replay" when it was already applied (a retry).
+ * @throws DomainError what the transfer would be refused with.
+ */
+async function dryRunTransfer(
+  ctx: RequestContext,
+  transfer: TransferRequest,
+): Promise<"committed" | "would_replay"> {
+  try {
+    const local = await callSharedOwner(
+      ctx.env,
+      [transfer.fromAccount, transfer.toAccount],
+      (shard) => shard.dryRunTransfer(transfer, ctx.client),
+    );
+    if (local !== NOT_COLOCATED) {
+      return local.replayed ? "would_replay" : "committed";
+    }
+  } catch (error) {
+    if (!(
+      error instanceof DomainError && error.code === "transfer_in_progress"
+    )) {
+      throw error;
+    }
+  }
+  const attempt = nextAttempt(0);
+  const legs = [
+    {
+      transferId: transfer.transferId,
+      accountId: transfer.fromAccount,
+      counterparty: transfer.toAccount,
+      amount: -transfer.amount,
+      attempt,
+      by: ctx.client,
+    },
+    {
+      transferId: transfer.transferId,
+      accountId: transfer.toAccount,
+      counterparty: transfer.fromAccount,
+      amount: transfer.amount,
+      attempt,
+      by: ctx.client,
+    },
+  ];
+  const outcomes = await Promise.all(
+    legs.map((leg) =>
+      callOwner(ctx.env, [leg.accountId], (shard) =>
+        shard.dryRunPrepareTransfer(leg),
+      ),
+    ),
+  );
+  return outcomes.every((outcome) => outcome === "applied")
+    ? "would_replay"
+    : "committed";
 }
 
 /** Response header: where a transfer spent its time (API_TOKEN only). */
@@ -276,6 +454,34 @@ function serverTiming(
 }
 
 /**
+ * GET /ledger/transfers/<id>: where a transfer run by a coordinator
+ * stands: one waiting for approval above all, and for a day after it is
+ * decided. A transfer run on one shard leaves no record there: 404, and
+ * sending it again with the same id answers its outcome.
+ */
+async function getTransfer(
+  ctx: RequestContext,
+  transferId: string,
+): Promise<Response> {
+  requireLedger(ctx, "read");
+  requireTransferId(ctx, transferId);
+  const status = await withRetry(
+    async () =>
+      // semguard: -ledger-account-scope -- requireTransferId above keeps the id within the token's account prefixes; the record's debited account is checked below
+      await coordinatorFor(ctx.env, transferId).transferStatus(transferId),
+  );
+  if (status === null) {
+    throw new DomainError(
+      "not_found",
+      "no coordinated transfer with that id is known now: one run on a single shard, or decided more than a day ago, leaves no record; send it again with the same Idempotency-Key to learn its outcome",
+    );
+  }
+  // Its debited account must be the token's, as for sending it.
+  requireAccounts(ctx, [status.fromAccount]);
+  return jsonResponse(200, status);
+}
+
+/**
  * Routes a path below /ledger. `segments` are the decoded path segments
  * after "ledger". Returns null when no ledger route matches.
  */
@@ -289,6 +495,10 @@ export function handleLedger(
   }
   if (collection === "transfers" && id === undefined) {
     return dispatch(ctx, { POST: postTransfer });
+  }
+  if (collection === "transfers" && id !== undefined && child === undefined) {
+    validateId(id, "transferId");
+    return dispatch(ctx, { GET: () => getTransfer(ctx, id) });
   }
   if (id === undefined) {
     return null;

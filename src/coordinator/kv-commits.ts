@@ -48,6 +48,12 @@ export interface KvTxnPart {
   readonly slot: number;
   readonly reads: readonly KvRead[];
   readonly writes: readonly KvWrite[];
+  /**
+   * The client that sent the transaction (attribution), handed to the
+   * part's prepare. Kept in the stored request's JSON, so recovery hands
+   * it on too. Absent from older Workers and records: null.
+   */
+  readonly by?: string | null;
 }
 
 /** A multi-slot transaction to run. */
@@ -645,6 +651,7 @@ export class KvTxnEngine {
             writes: part.writes,
             fingerprint: record.fingerprint,
             peers: record.parts.map((each) => each.slot),
+            by: part.by ?? null,
           },
           record.requestId,
         ),

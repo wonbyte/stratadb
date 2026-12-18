@@ -19,8 +19,12 @@
  *   POST /admin/orphan-sweep run it now for a bounded time, starting a pass
  *                            if none is under way
  *   GET  /admin/clients      named API clients (never their tokens)
- *   POST /admin/clients      create one: { "name": "..." } -> its token, once
- *   DELETE /admin/clients/<name>  revoke one
+ *   POST /admin/clients      create one: { "name", "scope"?, "policy"? }
+ *                            -> its token, once
+ *   DELETE /admin/clients/<name>  revoke one, and its child tokens
+ *   GET  /admin/approvals    transfers waiting for an operator's approval
+ *   POST /admin/approvals/<id>/approve  let one commit, exactly once
+ *   POST /admin/approvals/<id>/reject   abort it: its holds released
  *   GET  /admin/oidc         Workers OIDC token settings (oidc.ts), or null
  *   PUT  /admin/oidc         replace them: issuer, audience, pinned keys,
  *                            subject bindings
@@ -71,6 +75,14 @@ import type { OrphanSweepStatus } from "../directory/orphan-sweep";
 import { directoryStub } from "../cluster/residency";
 import { withRetry } from "../core/retry";
 import { handleShardAdmin } from "./backup";
+import { revokeChildren } from "../worker/delegation";
+import {
+  COORDINATOR_POOL_SIZE,
+  coordinatorOfApproval,
+  validateApprovalId,
+  type TransferStatus,
+} from "../coordinator/coordinator";
+import { coordinatorStub } from "../cluster/residency";
 
 function directory(env: Cloudflare.Env): DurableObjectStub<Directory> {
   return directoryStub(env);
@@ -229,19 +241,30 @@ async function getClients(ctx: RequestContext): Promise<Response> {
 /** The token is in this response only; it is not stored and not logged. */
 async function postClient(ctx: RequestContext): Promise<Response> {
   const body = await readJsonObject(ctx.request, MAX_CREATE_CLIENT_BODY_BYTES);
-  const created = await createClient(ctx.env, body["name"], body["scope"]);
+  const created = await createClient(
+    ctx.env,
+    body["name"],
+    body["scope"],
+    body["policy"],
+  );
   // Not the prefixes, which are key and account id prefixes (G1): how many
   // there are, 0 for every key or account (a scope's list is never empty).
   const keyPrefixes: number = created.scope.keys?.length ?? 0;
   const accountPrefixes: number = created.scope.accounts?.length ?? 0;
   const client: string = created.name;
   const ledger: LedgerAccess = created.scope.ledger;
+  const approvals: boolean = created.policy.approval !== null;
+  const budget: boolean = created.policy.budget !== null;
+  const delegation: boolean = created.policy.delegation;
   log("info", "api client created", {
     requestId: ctx.requestId,
     client,
     ledger,
     keyPrefixes,
     accountPrefixes,
+    approvals,
+    budget,
+    delegation,
   });
   return jsonResponse(201, created);
 }
@@ -251,8 +274,15 @@ async function deleteClientRoute(
   name: string,
 ): Promise<Response> {
   await deleteClient(ctx.env, name);
+  // Its child tokens stop working with it anyway (their parent's record
+  // is gone); their records are deleted too, so none lingers in KV.
+  const childTokens: number = await revokeChildren(ctx.env, name);
   const client: string = name;
-  log("info", "api client revoked", { requestId: ctx.requestId, client });
+  log("info", "api client revoked", {
+    requestId: ctx.requestId,
+    client,
+    childTokens,
+  });
   return new Response(null, { status: 204 });
 }
 
@@ -283,6 +313,54 @@ async function deleteOAuthGrants(
 }
 
 /**
+ * GET /admin/approvals: every transfer waiting for approval, from every
+ * pooled coordinator (where approvals are kept), oldest first.
+ */
+async function getApprovals(ctx: RequestContext): Promise<Response> {
+  const lists = await Promise.all(
+    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, index) =>
+      withRetry(
+        async (): Promise<TransferStatus[]> =>
+          await coordinatorStub(ctx.env, `pool#${index}`).listApprovals(),
+      ),
+    ),
+  );
+  const approvals = lists
+    .flat()
+    .sort((a, b) => (a.requestedAt ?? 0) - (b.requestedAt ?? 0));
+  return jsonResponse(200, { approvals });
+}
+
+/**
+ * POST /admin/approvals/<id>/approve or /reject: the operator's decision.
+ * Admin token only (route, src/index.ts): no data token reaches it
+ * (THREAT-MODEL.md, I32). Sent once, not retried: a repeat is harmless
+ * (it answers `decided: false`), but the first answer says who decided.
+ */
+async function decideApprovalRoute(
+  ctx: RequestContext,
+  approvalId: string,
+  decision: "approve" | "reject",
+): Promise<Response> {
+  const coordinator = coordinatorOfApproval(ctx.env, approvalId);
+  if (coordinator === null) {
+    throw new DomainError("not_found", "no such approval");
+  }
+  const result = unwrap(
+    await coordinator.decideApproval(approvalId, decision, ctx.requestId),
+  );
+  const decided: boolean = result.decided;
+  const outcome: string = result.transfer.status;
+  log("info", "approval decided", {
+    requestId: ctx.requestId,
+    decision,
+    decided,
+    outcome,
+  });
+  return jsonResponse(200, result);
+}
+
+/**
  * Routes a path below /admin. Returns null when no admin route matches.
  */
 export function handleAdmin(
@@ -304,6 +382,18 @@ export function handleAdmin(
     // semguard: -validated-path-params -- revokeGrants validates the client name and grant id (worker/oauth.ts) before it touches KV
     const revoke = () => deleteOAuthGrants(ctx, action, grant ?? null);
     return dispatch(ctx, { DELETE: revoke });
+  }
+  if (
+    first === "approvals" &&
+    name !== undefined &&
+    (action === "approve" || action === "reject") &&
+    rest.length === 0
+  ) {
+    const approvalId = validateApprovalId(name);
+    const decision = action === "approve" ? "approve" : "reject";
+    return dispatch(ctx, {
+      POST: () => decideApprovalRoute(ctx, approvalId, decision),
+    });
   }
   if (first === "clients" && name !== undefined && action === undefined) {
     // semguard: -validated-path-params -- deleteClient validates the name (clients.ts, validateName) before it touches KV
@@ -327,6 +417,9 @@ export function handleAdmin(
   }
   if (segments[0] === "clients") {
     return dispatch(ctx, { GET: getClients, POST: postClient });
+  }
+  if (segments[0] === "approvals") {
+    return dispatch(ctx, { GET: getApprovals });
   }
   if (segments[0] === "restore-keys") {
     return dispatch(ctx, {

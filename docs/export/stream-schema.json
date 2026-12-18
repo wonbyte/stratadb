@@ -124,6 +124,16 @@
       "name": "restored_lsn",
       "type": "int64",
       "required": false
+    },
+    {
+      "name": "written_by",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "created_by",
+      "type": "string",
+      "required": false
     }
   ]
 }

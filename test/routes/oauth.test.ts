@@ -921,3 +921,192 @@ function whoamiOnOrigin(url: string, accessToken: string): Promise<Response> {
   }) as Parameters<typeof worker.fetch>[0];
   return worker.fetch(request, env, createExecutionContext());
 }
+
+describe("OAuth callers keep their client's guard rails", () => {
+  async function policyClient(
+    policy: unknown,
+  ): Promise<{ name: string; token: string }> {
+    const name = unique("oap").toLowerCase().slice(0, 32);
+    const response = await callJson("POST", "/admin/clients", {
+      name,
+      policy,
+    });
+    expect(response.status, await response.clone().text()).toBe(201);
+    return { name, token: (await response.json<{ token: string }>()).token };
+  }
+
+  async function tool(
+    accessToken: string,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{
+    isError?: boolean;
+    structuredContent: Record<string, unknown>;
+  }> {
+    const response = await mcp(accessToken, "tools/call", {
+      name,
+      arguments: args,
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json<{
+      result: {
+        isError?: boolean;
+        structuredContent: Record<string, unknown>;
+      };
+    }>();
+    return body.result;
+  }
+
+  it("counts an OAuth caller's writes against its client's budget, not its reads, and names the client", async () => {
+    const client = await policyClient({ budget: { writesPerHour: 2 } });
+    const tokens = await exchange(await authorized(client.token));
+    const prefix = `{${unique("oab")}}:`;
+    const start = await tool(tokens.access_token, "kv_changes", { prefix });
+    for (const value of ["1", "2"]) {
+      const put = await tool(tokens.access_token, "kv_put", {
+        key: `${prefix}k`,
+        value,
+      });
+      expect(put.isError, JSON.stringify(put)).toBeUndefined();
+    }
+    // Reads, tools and resources alike, spend nothing.
+    for (let i = 0; i < 3; i += 1) {
+      expect(
+        (await tool(tokens.access_token, "kv_get", { key: `${prefix}k` }))
+          .isError,
+      ).toBeUndefined();
+      const read = await mcp(tokens.access_token, "resources/read", {
+        uri: `stratadb://kv/${encodeURIComponent(`${prefix}k`)}`,
+      });
+      const body = await read.json<{ error?: unknown }>();
+      expect(body.error).toBeUndefined();
+    }
+    const over = await tool(tokens.access_token, "kv_put", {
+      key: `${prefix}k`,
+      value: "3",
+    });
+    expect(over.isError).toBe(true);
+    expect(over.structuredContent["error"]).toBe("budget_exceeded");
+    // The same budget as the client's own token: it is used up there too.
+    const direct = await callAnonymous(
+      `/kv/${encodeURIComponent(`${prefix}k`)}`,
+      {
+        method: "PUT",
+        headers: { authorization: `Bearer ${client.token}` },
+        body: "4",
+      },
+    );
+    expect(direct.status).toBe(429);
+    await direct.body?.cancel();
+    // Its writes are recorded as the client's.
+    const changes = await tool(tokens.access_token, "kv_changes", {
+      prefix,
+      cursor: start.structuredContent["cursor"],
+    });
+    expect(changes.structuredContent["changes"]).toEqual([
+      expect.objectContaining({ key: `${prefix}k`, by: client.name }),
+      expect.objectContaining({ key: `${prefix}k`, by: client.name }),
+    ]);
+  });
+
+  it("holds an OAuth caller's transfer over its client's threshold for approval", async () => {
+    const client = await policyClient({
+      approval: { transferOverMinor: 100 },
+    });
+    const tokens = await exchange(await authorized(client.token));
+    const bank = unique("oabank");
+    const from = unique("oafrom");
+    const to = unique("oato");
+    await (
+      await callJson("PUT", `/ledger/accounts/${bank}`, { kind: "system" })
+    ).body?.cancel();
+    for (const account of [from, to]) {
+      await (
+        await callJson("PUT", `/ledger/accounts/${account}`, {})
+      ).body?.cancel();
+    }
+    const funded = await callJson(
+      "POST",
+      "/ledger/transfers",
+      { fromAccount: bank, toAccount: from, amount: 1_000 },
+      { "idempotency-key": unique("oafund") },
+    );
+    expect(funded.status).toBe(201);
+    await funded.body?.cancel();
+
+    const big = await tool(tokens.access_token, "ledger_transfer", {
+      transfer_id: unique("oabig"),
+      from_account: from,
+      to_account: to,
+      amount: 500,
+    });
+    expect(big.isError, JSON.stringify(big)).toBeUndefined();
+    expect(big.structuredContent).toMatchObject({
+      status: "pending_approval",
+    });
+    const account = await call(`/ledger/accounts/${to}`);
+    expect(await account.json()).toMatchObject({ balance: 0 });
+
+    const small = await tool(tokens.access_token, "ledger_transfer", {
+      transfer_id: unique("oasmall"),
+      from_account: from,
+      to_account: to,
+      amount: 50,
+    });
+    expect(small.isError, JSON.stringify(small)).toBeUndefined();
+    expect(small.structuredContent["status"]).not.toBe("pending_approval");
+  });
+
+  it("refuses token_mint to an OAuth caller even when its client may delegate", async () => {
+    const client = await policyClient({ delegation: true });
+    const tokens = await exchange(await authorized(client.token));
+    for (const [name, args] of [
+      ["token_mint", { label: "sub", ttl_seconds: 120 }],
+      ["token_list", {}],
+      ["token_revoke", { id: "0123456789abcdef" }],
+    ] as const) {
+      const refused = await tool(tokens.access_token, name, args);
+      expect(refused.isError, name).toBe(true);
+      expect(refused.structuredContent).toMatchObject({ error: "forbidden" });
+      expect(String(refused.structuredContent["reason"])).toContain("OAuth");
+    }
+    // The client's own token may.
+    const minted = await callAnonymous("/tokens", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${client.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ label: "sub", ttlSeconds: 120 }),
+    });
+    expect(minted.status).toBe(201);
+    await minted.body?.cancel();
+  });
+
+  it("refuses a minted child token as the consent token", async () => {
+    const client = await policyClient({ delegation: true });
+    const minted = await callAnonymous("/tokens", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${client.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ label: "sub", ttlSeconds: 120 }),
+    });
+    expect(minted.status).toBe(201);
+    const child = (await minted.json<{ token: string }>()).token;
+    expect(child).toMatch(/^sdbt_/);
+    // It works as a data token...
+    const who = await callAnonymous("/whoami", {
+      headers: { authorization: `Bearer ${child}` },
+    });
+    expect(who.status).toBe(200);
+    await who.body?.cancel();
+    // ...but delegates nothing further.
+    const clientId = await register();
+    const page = await consentPage(clientId, (await pkce()).challenge);
+    const response = await submit(page, { token: child });
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("was not accepted");
+  });
+});
