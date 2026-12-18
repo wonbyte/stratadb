@@ -31,6 +31,7 @@
  * are not secrets (they appear in logs and metrics); the secret is.
  */
 
+import { CLIENT_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
 import {
@@ -65,7 +66,7 @@ export const ADMIN_CLIENT = "admin";
 export const ACCOUNT_PREFIX_PATTERN = /^[A-Za-z0-9_.:@-]*[_.:@-]$/;
 
 const TOKEN_PATTERN = /^sdb_([a-z0-9][a-z0-9-]{0,31})_([A-Za-z0-9_-]{43})$/;
-const KV_PREFIX = "client:";
+const KV_PREFIX = CLIENT_RECORD_PREFIX;
 /** How long a Worker keeps a client record it read, in milliseconds. */
 const CACHE_TTL_MS = 30_000;
 /**

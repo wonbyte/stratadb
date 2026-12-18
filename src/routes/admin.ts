@@ -48,6 +48,13 @@
  *   POST /admin/changesets/<id>/approve  apply its writes as one commit,
  *                            if no key changed since it was staged
  *   POST /admin/changesets/<id>/reject   drop it; nothing is written
+ *   GET  /admin/sagas[?status=]  sagas of every client (stuck ones above
+ *                            all), from every pooled coordinator
+ *   GET  /admin/sagas/<id>   one, step by step
+ *   POST /admin/sagas/<id>/cancel   stop a running one; it compensates
+ *   POST /admin/sagas/<id>/retry    a stuck one tries again, attempts reset
+ *   POST /admin/sagas/<id>/abandon  end a stuck one; the operator takes
+ *                            over what is left ({ "note" } optional)
  *   GET  /admin/schemas      the JSON Schemas per key prefix
  *   PUT  /admin/schemas/<prefix>    store a prefix's schema
  *   DELETE /admin/schemas/<prefix>  remove it
@@ -154,7 +161,18 @@ import {
   type ChangesetReview,
   type ChangesetView,
 } from "../coordinator/changesets";
-import { coordinatorOfChangeset } from "../coordinator/coordinator";
+import {
+  coordinatorOfChangeset,
+  coordinatorOfSaga,
+} from "../coordinator/coordinator";
+import {
+  validateSagaId,
+  SAGA_STATES,
+  SAGA_STATE_PATTERN,
+  sagaStateOf,
+  type SagaView,
+} from "../coordinator/sagas";
+import { answerOf as sagaAnswerOf } from "./sagas";
 import {
   deleteSchema,
   listedSchemas,
@@ -822,6 +840,106 @@ async function decideChangesetRoute(
   });
 }
 
+/** The most sagas GET /admin/sagas answers. */
+const ADMIN_SAGA_LIST_LIMIT = 100;
+
+/**
+ * GET /admin/sagas[?status=]: the sagas of every client, from every
+ * pooled coordinator: the stuck ones first, then the newest, 100 at most.
+ * `status=stuck` lists only those waiting for an operator.
+ */
+async function getSagas(ctx: RequestContext): Promise<Response> {
+  const raw = ctx.url.searchParams.get("status");
+  if (raw !== null && !SAGA_STATE_PATTERN.test(raw)) {
+    throw new DomainError(
+      "invalid_request",
+      `status must be one of: ${SAGA_STATES.join(", ")}`,
+    );
+  }
+  const state = sagaStateOf(raw);
+  const lists = await Promise.all(
+    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, index) =>
+      withRetry(
+        async (): Promise<SagaView[]> =>
+          await coordinatorStub(ctx.env, `pool#${index}`).listAllSagas(state),
+      ),
+    ),
+  );
+  const sagas = lists
+    .flat()
+    .sort(
+      (a, b) =>
+        Number(b.state === "stuck") - Number(a.state === "stuck") ||
+        // semguard: -clock-orders-nothing -- a listing's display order across objects, which share no sequence; nothing is decided by it
+        b.createdAt - a.createdAt,
+    )
+    .slice(0, ADMIN_SAGA_LIST_LIMIT);
+  return jsonResponse(200, { sagas: sagas.map(sagaAnswerOf) });
+}
+
+/** GET /admin/sagas/<id>: any saga, step by step. */
+async function getSagaRoute(
+  ctx: RequestContext,
+  id: string,
+): Promise<Response> {
+  const saga = await withRetry(
+    async (): Promise<SagaView | null> =>
+      await coordinatorOfSaga(ctx.env, id).sagaForReview(id),
+  );
+  if (saga === null) {
+    throw new DomainError("not_found", "no such saga");
+  }
+  return jsonResponse(200, { saga: sagaAnswerOf(saga) });
+}
+
+/**
+ * POST /admin/sagas/<id>/cancel, /retry or /abandon: the operator's
+ * hand on a saga. Cancel stops a running one (it compensates what it
+ * applied); retry puts a stuck one back where it stood, its attempts
+ * reset; abandon ends a stuck one, the operator taking over what is left
+ * (the body may carry `{ "note" }`, kept with it). Sent once, not
+ * retried; a repeat answers `changed: false`. A retry or a cancel writes
+ * as the saga's client, through its gate (a suspended client's saga
+ * still waits), so it is refused in maintenance mode.
+ */
+async function sagaActionRoute(
+  ctx: RequestContext,
+  id: string,
+  action: "cancel" | "retry" | "abandon",
+): Promise<Response> {
+  const note = noteOf(await readJsonObject(ctx.request));
+  if (action !== "abandon" && (await loadConfig(ctx.env)).readOnly) {
+    throw new DomainError(
+      "read_only",
+      "the service is in read-only mode for maintenance; act on the saga later",
+    );
+  }
+  const coordinator = coordinatorOfSaga(ctx.env, id);
+  if (action === "cancel") {
+    const result = unwrap(
+      await coordinator.cancelSagaAsOperator(id, ctx.requestId),
+    );
+    return jsonResponse(200, {
+      changed: result.cancelled,
+      saga: sagaAnswerOf(result.saga),
+    });
+  }
+  const result = unwrap(
+    await coordinator.resolveSaga(id, action, note, ctx.requestId),
+  );
+  const changed: boolean = result.changed;
+  log("info", "saga resolved", {
+    requestId: ctx.requestId,
+    sagaRef: logRef(id),
+    action,
+    changed,
+  });
+  return jsonResponse(200, {
+    changed: result.changed,
+    saga: sagaAnswerOf(result.saga),
+  });
+}
+
 /** Longest note an operator may give with a decision, in characters. */
 export const MAX_DECISION_NOTE_CHARS = 1_000;
 
@@ -972,6 +1090,19 @@ export function handleAdmin(
     }
     return null;
   }
+  if (first === "sagas" && name !== undefined && rest.length === 0) {
+    const id = validateSagaId(name);
+    if (action === undefined) {
+      return dispatch(ctx, { GET: () => getSagaRoute(ctx, id) });
+    }
+    if (action === "cancel" || action === "retry" || action === "abandon") {
+      const chosen = action;
+      return dispatch(ctx, {
+        POST: () => sagaActionRoute(ctx, id, chosen),
+      });
+    }
+    return null;
+  }
   if (first === "placements" && name !== undefined && rest.length === 0) {
     const id = validatePlacementId(name);
     if (action === undefined) {
@@ -1034,6 +1165,9 @@ export function handleAdmin(
   }
   if (segments[0] === "changesets") {
     return dispatch(ctx, { GET: getChangesets });
+  }
+  if (segments[0] === "sagas") {
+    return dispatch(ctx, { GET: getSagas });
   }
   if (segments[0] === "schemas") {
     return dispatch(ctx, { GET: getSchemas });

@@ -30,6 +30,7 @@
  *    reach every location (KV, clients.ts).
  */
 
+import { CHILD_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
 import { isObject } from "../core/validation";
@@ -63,7 +64,7 @@ export function validateChildId(id: string): string {
   }
   return id;
 }
-const KV_PREFIX = "token:";
+const KV_PREFIX = CHILD_RECORD_PREFIX;
 /** A child token's longest life, and its default, in seconds. */
 export const MAX_CHILD_TTL_SECONDS = 24 * 60 * 60;
 export const DEFAULT_CHILD_TTL_SECONDS = 60 * 60;

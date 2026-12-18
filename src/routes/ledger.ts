@@ -213,7 +213,7 @@ async function transferAcrossShards(
  * @throws DomainError `forbidden` when a token below "system" debits a
  *   system account; `account_not_found` when the account does not exist.
  */
-async function requireSystemToDebitSystem(
+export async function requireSystemToDebitSystem(
   ctx: RequestContext,
   fromAccount: string,
 ): Promise<void> {

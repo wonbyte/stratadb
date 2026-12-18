@@ -1379,6 +1379,129 @@ and the docs site do not ship in the Worker.
   404 or 405, then one `whoami` for its life.
 - sinks: the `/health` and `/whoami` answers; the client's requests to its own origin
 
+### S19 Sagas
+
+- paths: `src/routes/sagas.ts` (`/sagas`, `/sagas/<id>`, `/sagas/<id>/cancel`), `src/routes/admin.ts`
+  (`/admin/sagas`), `src/coordinator/sagas.ts` (`sagas`, `saga_steps`), `src/coordinator/coordinator.ts`
+  (the saga RPCs, the alarm), `src/core/credentials.ts`, `src/routes/mcp.ts` (`saga_*`)
+- reached by: P2, P3 (an application or an AI agent handing over a plan); P5 cancels, retries and
+  abandons them
+- input: up to 16 steps (each a commit's writes and conditions, or a transfer, and its compensation),
+  `ttlSeconds` and an `Idempotency-Key`; a saga id (`sg_<pool>_<24 hex>`); an operator's note
+- threats considered:
+  - A saga as a way around the token's scope: a step, or a compensation, on a key or account outside it;
+    a later step run after the token was narrowed or revoked; another client's saga read or cancelled
+    (I72).
+  - A step applied twice (a resend after a lost answer, a retry after an eviction), or compensated while
+    its outcome is unknown, so that a step that did land is never undone (I73).
+  - A saga left half done without anyone seeing it: compensations skipped after an eviction, a
+    compensation that keeps failing, a client deleted mid-way (I74).
+  - A saga as a way around the guard rails: a suspended client's steps going on from the alarm, writes
+    in maintenance mode, a review prefix written without review, a budget or an approval skipped, an
+    over-large plan or too many open sagas filling a coordinator (I75).
+  - A revoked credential. Two answers were possible, pausing (as for a suspension) or compensating; a
+    saga **compensates**: a revocation is meant to end what the token started, and a paused saga would
+    hold its applied steps (and reserved budget) until its deadline. Its compensations are allowed,
+    with the client's standing only: they undo what the credential was allowed to do, inside the scope
+    checked at submission, and refusing them would leave the half-done state the revocation's owner
+    least wants. A suspension **pauses** instead, compensations included: the kill switch stops every
+    write of the client, and an operator who resumes it, or deletes it, decides what happens next (I75).
+  - A step in doubt for longer than its idempotency record lives (a day): a saga paused by a suspension
+    or maintenance mode, or retried by an operator days later, would send a key-value step again after
+    the shard forgot it, and apply it a second time over a newer write, or, conditioned, have it refused
+    and taken as failed, so that a step that did land is never undone (I73, I74).
+  - A minted token that expires before its saga ends: the saga would be cancelled by a clock the agent
+    chose. Refused at submission (I75).
+  - A Workers OIDC subject binding removed while a saga started with its token runs: accepted. The
+    binding lives in one CONFIG record (`oidc`), which `credentialLapse` does not read: checking it would
+    add a KV read per forward step for a prototype credential, and the token is short-lived. Removing the
+    binding stops new requests; a saga started before goes on as its client, inside the scope checked at
+    submission; an operator cancels it (`POST /admin/sagas/<id>/cancel`) or suspends or deletes the
+    client, which the saga does see (I75).
+  - A restore or a promotion rewinding a shard under a saga: a step recorded applied whose write is gone
+    (its `restore` is refused, I73, and the saga is stuck for an operator), or a transfer step resent (its
+    id is kept with the ledger, I10).
+  - Keys, values and accounts in logs (G1): saga log lines carry `sagaRef` (`logRef`), a step index and an
+    error code only.
+- invariants:
+  - I72 A saga is its client's, and stays inside its token's scope. At submission every key a step or a
+    compensation reads or writes is checked against the token's scope and its write permission, every
+    account a step or compensation debits against its ledger level and accounts, and every transfer id,
+    before any coordinator, shard, budget or cache call (I5, I7); a step on a branch is refused. Every
+    step and compensation is then written as the client (`by`), through its gate and the shards'
+    `writeAs` (I63). `GET /sagas/<id>` and its cancel answer only the calling client's own sagas whose
+    keys and debited accounts the token may reach (404 otherwise), and the list keeps only those; a saga
+    with transfers is shown only to a token with ledger read; a cancel, which writes the compensations,
+    also needs the token's scope over the compensations' keys and debited accounts; the coordinator
+    refuses another client's id itself. Enforced: `src/routes/sagas.ts` `requireSagaScope`,
+    `requireSagaView`, `requireSagaCancel`, `src/coordinator/sagas.ts` `view`, `cancel`; checked by semguard
+    `scoped-data-routes`, `data-routes-call-allowed-rpcs` and `data-routes-reach-objects-via-router`;
+    tested by test/routes/sagas.test.ts ("refuses keys and accounts outside the token's scope", "shows a
+    client only its own sagas", "shows transfers only to a token that may read the ledger, and cancels
+    only within the compensations' scope").
+  - I73 Each step is applied at most once, and compensated only once its outcome is known. A step's exact
+    request is stored, and the step marked `running`, before it is sent, under its own idempotency key
+    (`@@saga:<id>:<step>.<attempt>`; a compensation's `@@saga:<id>:<step>:undo.<n>`; no client may send a key
+    starting with `@`, semguard `idempotency-keys-client-scoped`) or its transfer id; a step in doubt is
+    resolved by sending the same request again, and nothing is compensated, nor a later step run, while
+    one is. Each step is one commit or one transfer, so I8 and I10 hold for it unchanged. A `restore`
+    compensation writes back the values read before the step, conditioned on every key still being at
+    the version the step wrote, and the step itself on the versions read, so neither ever overwrites a
+    write made by anyone else in between. A key-value request is sent again only within
+    `SAGA_RESEND_LIMIT_MS` of its first send (`sentAt`, stored just before the request first leaves for a
+    shard, so a request held by maintenance mode or the client's gate is no resend): an hour short of the shards'
+    idempotency records' day (`CLIENT_KEY_RETENTION_MS`, on which it is based, so a rollback to code
+    that purges at a day stays safe); past it, or when a resend is refused on a version (which may be
+    about an earlier send that landed), the saga is stuck with `stuckReason: "in_doubt"`, never taken as
+    failed nor re-planned; an operator's retry then plans it again under a new key, which the runbook
+    says to do only once the operator found it not applied. A transfer has no such limit: a ledger keeps
+    its transfer ids. Only idempotent RPCs are retried (semguard `idempotent-retries`, which lists the
+    saga RPCs). Enforced: `src/coordinator/sagas.ts` `forward`, `plan`, `compensationOf`, `issue`,
+    `tooLateToResend`, `doubtOnResend`; modelled in `specs/saga.spock` (`rerun_without_idempotency`,
+    `compensated_before_outcome_known`, `resend_after_expiry`); tested by test/coordinator/sagas.test.ts
+    (answers lost through `test/support/chaos.ts`, an eviction, a cancel while a step is in doubt, random
+    faults, a step in doubt past the limit, a resend refused on a version) and test/routes/sagas.test.ts.
+  - I74 Every saga ends where it is seen: `completed`, `compensated`, or `stuck`, stored and listed by
+    `GET /admin/sagas?status=stuck`, never a silent half. Its phase is stored with its steps, so an
+    eviction resumes compensating where it stopped; every open saga is due on the coordinator's alarm,
+    which an instance fresh after an eviction finds on its first re-arming and an agent's look at an
+    open saga re-arms; a run driving a saga holds it for `SAGA_LEASE_MS`, so the alarm does not fire in
+    a loop meanwhile; a step or compensation failing `MAX_SAGA_ATTEMPTS` (8) times in a row leaves it
+    stuck (`failing`), a step in doubt too long leaves it stuck (`in_doubt`), its step and error shown,
+    the stuck ones listed first; an operator's retry sends the same stored request (or, in doubt, plans
+    it again), and an abandon writes nothing. A saga past its deadline, or whose credential lapsed, is cancelled and compensates. Enforced:
+    `src/coordinator/sagas.ts` `drive`, `advance`, `retryLater`, `stick`, `resolve`; modelled in
+    `specs/saga.spock` (`fixed`, `ends` under fair alarms; `compensation_skipped_on_crash`); tested by
+    test/routes/sagas.test.ts ("is stuck when a compensation keeps failing, and an operator abandons it")
+    and test/coordinator/saga-alarm.test.ts.
+  - I75 Sagas stay inside the guard rails and their bounds. The request is a write (refused for a
+    read-only client and in maintenance, budgeted, gated); each further key-value step counts a write and
+    each transfer and compensating transfer reserves its amount at submission, the unused given back once.
+    A key under a `requireChangesets` prefix is refused (`changeset_required`), for steps and
+    compensations alike: a saga has no reviewer, so it is no way around one. A transfer the client's
+    policy holds waits for its approval (polled by a read, no ticket). Before every send the alarm checks
+    maintenance mode and the client's gate: either makes the saga wait, without counting an attempt.
+    Before every forward step the credential that started it must still stand (the client record of its
+    creation, the minted token unrevoked and unexpired, the OAuth grant), or the saga compensates; a
+    saga started with a minted token may not run past the token's expiry (400 at submission). A Workers
+    OIDC binding is not checked (accepted above).
+    Bounds: 16 steps, a body of 256 KiB, 16 sagas not yet ended per client (`rate_limited`), an ended
+    saga deleted a day later. Enforced: `src/routes/sagas.ts` `reserveSagaBudget`, `requireSagaData`,
+    `src/coordinator/sagas.ts` `issue`, `lapse`, `submit`, `src/core/credentials.ts` `credentialLapse`;
+    tested by test/routes/sagas.test.ts ("guard rails mid-saga": a suspension pauses, maintenance mode
+    waits, a revoked minted token compensates; "refuses review prefixes, branches and malformed plans").
+  - I76 Free when unused, and closed to releases without it: no other route reads or writes a saga; the
+    tables are created by a pool object's first saga only, never by a migration, the alarm or a listing;
+    the coordinator's re-arming asks whether they exist in the statement it runs anyway, and reads the
+    sagas' due times only where they do (checked by test/routes/cost-budgets.test.ts, unchanged, and
+    test/coordinator/saga-alarm.test.ts, a cross-shard transfer, its alarm and the operators' listings
+    leaving every pool object without the tables); the tables are new, so an earlier release runs beside
+    them untouched, answers 404 on `/sagas`, and leaves the sagas where they stopped until the release
+    with them is back; the client sends no saga call to a server whose `features` lack `sagas`. Checked by
+    the rollback check (test/rollback/workload.ts) and test/compat/client-compat.test.ts.
+- sinks: the coordinators' `sagas` and `saga_steps` (plans, values a `restore` keeps, until a day after the
+  end); the shards' writes and transfers as the client; the client's activity log and budgets
+
 ### S20 Operator console
 
 - paths: `src/routes/console.ts`, `src/routes/console-page.ts` (generated), `operator-console/` (`page.html`,

@@ -72,6 +72,10 @@
       "description": "Private copy-on-write branches of a key prefix, proposed as change sets"
     },
     {
+      "name": "sagas",
+      "description": "Plans of steps run to completion, or compensated newest first"
+    },
+    {
       "name": "search",
       "description": "Finding keys by the text or meaning of their values"
     }
@@ -3982,6 +3986,614 @@
           }
         ]
       }
+    },
+    "/sagas": {
+      "get": {
+        "tags": ["sagas"],
+        "operationId": "listSagas",
+        "summary": "This client's sagas",
+        "description": "Running sagas and those ended within a day, newest first, 100 at most; only those whose keys and debited accounts the token may reach (and with transfers, a token with ledger read).",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "running",
+                "compensating",
+                "completed",
+                "compensated",
+                "stuck",
+                "abandoned"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The sagas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["sagas"],
+                  "properties": {
+                    "sagas": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Saga"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      },
+      "post": {
+        "tags": ["sagas"],
+        "operationId": "startSaga",
+        "summary": "Run steps to completion, or compensate them",
+        "description": "Runs the steps (key-value commits, transfers) in order. If one fails for good, or the saga is cancelled or expires, the applied steps are compensated, newest first. Not atomic: other readers see each step land. A step whose answer is lost is sent again under its own idempotency key, never applied twice; nothing is compensated while a step is in doubt. A transfer the policy holds for approval waits; a suspended client pauses the saga; a revoked credential cancels it. Keys under a `requireChangesets` prefix are refused (403 `changeset_required`). Counts one write per key-value step and reserves each transfer's amount against the budgets.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Required: the same key answers the same saga (200, `Idempotent-Replayed: true`); another body under it is 409 `idempotency_conflict`. Must not start with `auto:` or `@`.",
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/DryRun"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["steps"],
+                "additionalProperties": false,
+                "properties": {
+                  "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "required": ["kv"],
+                          "additionalProperties": false,
+                          "properties": {
+                            "kv": {
+                              "type": "object",
+                              "required": ["writes"],
+                              "additionalProperties": false,
+                              "properties": {
+                                "writes": {
+                                  "type": "array",
+                                  "minItems": 1,
+                                  "maxItems": 16,
+                                  "items": {
+                                    "type": "object",
+                                    "required": ["key"],
+                                    "properties": {
+                                      "key": {
+                                        "$ref": "#/components/schemas/KeyString"
+                                      },
+                                      "value": {
+                                        "type": "string",
+                                        "maxLength": 65536
+                                      },
+                                      "ttl": {
+                                        "type": "integer",
+                                        "minimum": 1
+                                      },
+                                      "delete": {
+                                        "const": true
+                                      }
+                                    }
+                                  }
+                                },
+                                "reads": {
+                                  "type": "array",
+                                  "maxItems": 64,
+                                  "items": {
+                                    "type": "object",
+                                    "required": ["key", "version"],
+                                    "properties": {
+                                      "key": {
+                                        "$ref": "#/components/schemas/KeyString"
+                                      },
+                                      "version": {
+                                        "oneOf": [
+                                          {
+                                            "type": "integer",
+                                            "minimum": 0
+                                          },
+                                          {
+                                            "type": "null"
+                                          },
+                                          {
+                                            "type": "object",
+                                            "required": ["step"],
+                                            "properties": {
+                                              "step": {
+                                                "type": "integer",
+                                                "minimum": 0
+                                              }
+                                            },
+                                            "additionalProperties": false
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "compensation": {
+                              "oneOf": [
+                                {
+                                  "enum": ["restore", "none"]
+                                },
+                                {
+                                  "type": "object",
+                                  "required": ["kv"],
+                                  "properties": {
+                                    "kv": {
+                                      "type": "object",
+                                      "required": ["writes"],
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "writes": {
+                                          "type": "array",
+                                          "minItems": 1,
+                                          "maxItems": 16,
+                                          "items": {
+                                            "type": "object",
+                                            "required": ["key"],
+                                            "properties": {
+                                              "key": {
+                                                "$ref": "#/components/schemas/KeyString"
+                                              },
+                                              "value": {
+                                                "type": "string",
+                                                "maxLength": 65536
+                                              },
+                                              "ttl": {
+                                                "type": "integer",
+                                                "minimum": 1
+                                              },
+                                              "delete": {
+                                                "const": true
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "reads": {
+                                          "type": "array",
+                                          "maxItems": 64,
+                                          "items": {
+                                            "type": "object",
+                                            "required": ["key", "version"],
+                                            "properties": {
+                                              "key": {
+                                                "$ref": "#/components/schemas/KeyString"
+                                              },
+                                              "version": {
+                                                "oneOf": [
+                                                  {
+                                                    "type": "integer",
+                                                    "minimum": 0
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  },
+                                                  {
+                                                    "type": "object",
+                                                    "required": ["step"],
+                                                    "properties": {
+                                                      "step": {
+                                                        "type": "integer",
+                                                        "minimum": 0
+                                                      }
+                                                    },
+                                                    "additionalProperties": false
+                                                  }
+                                                ]
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "required": ["transfer"],
+                                  "properties": {
+                                    "transfer": {
+                                      "type": "object",
+                                      "required": ["transferId"],
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "transferId": {
+                                          "$ref": "#/components/schemas/Id"
+                                        },
+                                        "fromAccount": {
+                                          "$ref": "#/components/schemas/Id"
+                                        },
+                                        "toAccount": {
+                                          "$ref": "#/components/schemas/Id"
+                                        },
+                                        "amount": {
+                                          "$ref": "#/components/schemas/Amount"
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                }
+                              ],
+                              "description": "How the step is undone: `restore` (a key-value step's keys put back; its default), `none` (the last step only), or an explicit action. A compensating transfer's other fields default to the step's reversed."
+                            }
+                          }
+                        },
+                        {
+                          "type": "object",
+                          "required": ["transfer", "compensation"],
+                          "additionalProperties": false,
+                          "properties": {
+                            "transfer": {
+                              "type": "object",
+                              "required": [
+                                "transferId",
+                                "fromAccount",
+                                "toAccount",
+                                "amount"
+                              ],
+                              "additionalProperties": false,
+                              "properties": {
+                                "transferId": {
+                                  "$ref": "#/components/schemas/Id"
+                                },
+                                "fromAccount": {
+                                  "$ref": "#/components/schemas/Id"
+                                },
+                                "toAccount": {
+                                  "$ref": "#/components/schemas/Id"
+                                },
+                                "amount": {
+                                  "$ref": "#/components/schemas/Amount"
+                                }
+                              }
+                            },
+                            "compensation": {
+                              "oneOf": [
+                                {
+                                  "enum": ["restore", "none"]
+                                },
+                                {
+                                  "type": "object",
+                                  "required": ["kv"],
+                                  "properties": {
+                                    "kv": {
+                                      "type": "object",
+                                      "required": ["writes"],
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "writes": {
+                                          "type": "array",
+                                          "minItems": 1,
+                                          "maxItems": 16,
+                                          "items": {
+                                            "type": "object",
+                                            "required": ["key"],
+                                            "properties": {
+                                              "key": {
+                                                "$ref": "#/components/schemas/KeyString"
+                                              },
+                                              "value": {
+                                                "type": "string",
+                                                "maxLength": 65536
+                                              },
+                                              "ttl": {
+                                                "type": "integer",
+                                                "minimum": 1
+                                              },
+                                              "delete": {
+                                                "const": true
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "reads": {
+                                          "type": "array",
+                                          "maxItems": 64,
+                                          "items": {
+                                            "type": "object",
+                                            "required": ["key", "version"],
+                                            "properties": {
+                                              "key": {
+                                                "$ref": "#/components/schemas/KeyString"
+                                              },
+                                              "version": {
+                                                "oneOf": [
+                                                  {
+                                                    "type": "integer",
+                                                    "minimum": 0
+                                                  },
+                                                  {
+                                                    "type": "null"
+                                                  },
+                                                  {
+                                                    "type": "object",
+                                                    "required": ["step"],
+                                                    "properties": {
+                                                      "step": {
+                                                        "type": "integer",
+                                                        "minimum": 0
+                                                      }
+                                                    },
+                                                    "additionalProperties": false
+                                                  }
+                                                ]
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "required": ["transfer"],
+                                  "properties": {
+                                    "transfer": {
+                                      "type": "object",
+                                      "required": ["transferId"],
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "transferId": {
+                                          "$ref": "#/components/schemas/Id"
+                                        },
+                                        "fromAccount": {
+                                          "$ref": "#/components/schemas/Id"
+                                        },
+                                        "toAccount": {
+                                          "$ref": "#/components/schemas/Id"
+                                        },
+                                        "amount": {
+                                          "$ref": "#/components/schemas/Amount"
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "additionalProperties": false
+                                }
+                              ],
+                              "description": "How the step is undone: `restore` (a key-value step's keys put back; its default), `none` (the last step only), or an explicit action. A compensating transfer's other fields default to the step's reversed."
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 604800,
+                    "default": 3600,
+                    "description": "With a minted token, at most the token's remaining life (400 `invalid_request` otherwise)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A replay of the saga started under this Idempotency-Key, or a dry run (`dryRun: true`, `outcome: \"would_run\"`, `steps`; nothing run or recorded).",
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              },
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Saga"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunResult"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Started, and run as far as it goes now: often `completed` or `compensated` already.",
+            "headers": {
+              "X-Stratadb-Schema-Warnings": {
+                "$ref": "#/components/headers/SchemaWarnings"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Saga"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/sagas/{id}": {
+      "get": {
+        "tags": ["sagas"],
+        "operationId": "getSaga",
+        "summary": "Where a saga this client started stands",
+        "description": "Only the calling client's own sagas whose keys and debited accounts the token may reach (any other id is 404; a saga with transfers needs ledger read, 403), while they run and for a day after they end.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^sg_\\d{1,3}_[0-9a-f]{24}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The saga",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Saga"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/sagas/{id}/cancel": {
+      "post": {
+        "tags": ["sagas"],
+        "operationId": "cancelSaga",
+        "summary": "Stop a saga going forward; it compensates what it applied",
+        "description": "Once a step in doubt, or one waiting for an approval, is resolved, the applied steps are compensated, newest first. The token's scope must also cover the compensations' keys and debited accounts (403 otherwise). `cancelled: false` when the saga had ended or was cancelled already. Safe to send again.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^sg_\\d{1,3}_[0-9a-f]{24}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The saga, with `cancelled`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Saga"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4469,7 +5081,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What this server serves, by stable names (`activity`, `approvals`, `branches`, `changes`, `changesets`, `dry-run`, `leases`, `mcp`, `placements`, `queues`, `schemas`, `search`, `tokens`, `undo`; new names are added). Depends on the code, not the configuration. Absent before 0.2.0."
+            "description": "What this server serves, by stable names (`activity`, `approvals`, `branches`, `changes`, `changesets`, `dry-run`, `leases`, `mcp`, `placements`, `queues`, `sagas`, `schemas`, `search`, `tokens`, `undo`; new names are added). Depends on the code, not the configuration. Absent before 0.2.0."
           }
         }
       },
@@ -5676,6 +6288,223 @@
                 }
               ]
             }
+          }
+        }
+      },
+      "SagaStep": {
+        "type": "object",
+        "required": ["index", "kind", "state", "compensation"],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "kind": {
+            "enum": ["kv", "transfer"]
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "running",
+              "done",
+              "failed",
+              "compensating",
+              "compensated",
+              "skipped"
+            ],
+            "description": "`running`: sent, its answer not known yet (sent again, never applied twice)."
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A key-value step's keys, written and read."
+          },
+          "transfer": {
+            "type": "object",
+            "required": ["transferId", "fromAccount", "toAccount", "amount"],
+            "properties": {
+              "transferId": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "fromAccount": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "toAccount": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "amount": {
+                "$ref": "#/components/schemas/Amount"
+              }
+            }
+          },
+          "versions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": ["integer", "null"]
+            },
+            "description": "An applied key-value step: each key's new version (null: deleted)."
+          },
+          "compensation": {
+            "enum": ["restore", "kv", "transfer", "none"]
+          },
+          "compensationTransferId": {
+            "type": "string"
+          },
+          "compensationKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A key-value compensation's keys (a restore's are the step's). A cancel needs the token's scope over them."
+          },
+          "compensationTransfer": {
+            "type": "object",
+            "required": ["transferId", "fromAccount", "toAccount", "amount"],
+            "properties": {
+              "transferId": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "fromAccount": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "toAccount": {
+                "$ref": "#/components/schemas/Id"
+              },
+              "amount": {
+                "$ref": "#/components/schemas/Amount"
+              }
+            }
+          },
+          "error": {
+            "type": "object",
+            "required": ["code", "reason"],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          },
+          "compensationError": {
+            "type": "object",
+            "required": ["code", "reason"],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "Saga": {
+        "type": "object",
+        "required": [
+          "id",
+          "client",
+          "status",
+          "position",
+          "createdAt",
+          "updatedAt",
+          "expiresAt",
+          "finishedAt",
+          "waiting",
+          "cancel",
+          "failure",
+          "attempts",
+          "stuckReason",
+          "steps",
+          "note"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^sg_\\d{1,3}_[0-9a-f]{24}$"
+          },
+          "client": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "compensating",
+              "completed",
+              "compensated",
+              "stuck",
+              "abandoned"
+            ],
+            "description": "`stuck`: a step or compensation failed 8 times, or its outcome is in doubt (`stuckReason`); an operator retries or abandons it."
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "integer"
+          },
+          "updatedAt": {
+            "type": "integer"
+          },
+          "expiresAt": {
+            "type": "integer"
+          },
+          "finishedAt": {
+            "type": ["integer", "null"]
+          },
+          "waiting": {
+            "enum": ["approval", "client_suspended", "read_only", null]
+          },
+          "cancel": {
+            "enum": ["agent", "operator", "expired", "credential", null]
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "required": ["step", "code", "reason"],
+                "properties": {
+                  "step": {
+                    "type": ["integer", "null"]
+                  },
+                  "code": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stuckReason": {
+            "enum": ["in_doubt", "failing", null],
+            "description": "Why it is stuck: `in_doubt`, a key-value step or compensation whose outcome is not known and that is no longer sent again (its idempotency record may be gone, or a resend was refused on a version); `failing`, one that failed 8 times. Null unless stuck."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SagaStep"
+            }
+          },
+          "note": {
+            "type": ["string", "null"]
+          },
+          "cancelled": {
+            "type": "boolean",
+            "description": "On a cancel's answer only: whether this call cancelled it."
           }
         }
       }

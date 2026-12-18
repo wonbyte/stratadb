@@ -115,6 +115,8 @@ idempotent(branchProposalKey).
 idempotent(reserveBranchDiscard).
 idempotent(searchText). idempotent(searchCheck). idempotent(feedStatus).
 idempotent(applyFeeds). idempotent(getFeeds). idempotent(setFeedPrefix).
+idempotent(startSaga). idempotent(sagaStatus). idempotent(listSagas).
+idempotent(cancelSaga). idempotent(listAllSagas). idempotent(sagaForReview).
 
 % A function handed to a retrying helper, and the closures written in it.
 retried(F) :-

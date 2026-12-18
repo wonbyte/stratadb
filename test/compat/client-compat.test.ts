@@ -220,6 +220,23 @@ describe("the client against a supported server", () => {
     expect(await db.kv.get(key)).toMatchObject({ value: "v" });
   });
 
+  it("never sends a saga call to a server without sagas", async () => {
+    const lacking = withFeatures(BASELINE_FEATURES);
+    const db = client(lacking.fetch);
+    await db.server();
+    const key = unique("saga");
+    for (const call of [
+      () => db.sagas.start([{ kv: { writes: [{ key, value: "v" }] } }]),
+      () => db.sagas.status(`sg_0_${"0".repeat(24)}`),
+      () => db.sagas.list(),
+      () => db.sagas.cancel(`sg_0_${"0".repeat(24)}`),
+    ]) {
+      // semguard: -typescript/no-await-in-loop -- each refusal is checked in turn
+      await expect(call()).rejects.toMatchObject({ code: "unsupported" });
+    }
+    expect(lacking.paths).toEqual(["/whoami"]);
+  });
+
   it("finds out about branches from a 404, then refuses or serves them", async () => {
     // Against a server before branches, the route's 404 is told from a
     // missing branch by one whoami; against this one, branches work.

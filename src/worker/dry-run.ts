@@ -72,7 +72,8 @@ export function hasDryRun(method: string, path: string): boolean {
         path === "/transactions/commit" ||
         path === "/ledger/transfers" ||
         path === "/kv-undo" ||
-        path === "/changesets"
+        path === "/changesets" ||
+        path === "/sagas"
       );
     default:
       return false;
@@ -101,7 +102,7 @@ export function dryRunOf(
   if (!hasDryRun(method, path)) {
     throw new DomainError(
       "invalid_request",
-      "this route has no dry run; X-Stratadb-Dry-Run is for PUT and DELETE /kv/<key>, POST /transactions/commit, PUT /ledger/accounts/<id>, POST /ledger/transfers, POST /kv-undo and POST /changesets",
+      "this route has no dry run; X-Stratadb-Dry-Run is for PUT and DELETE /kv/<key>, POST /transactions/commit, PUT /ledger/accounts/<id>, POST /ledger/transfers, POST /kv-undo, POST /changesets and POST /sagas",
     );
   }
   return true;

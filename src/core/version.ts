@@ -47,6 +47,7 @@ export const SERVER_FEATURES = [
   "mcp",
   "placements",
   "queues",
+  "sagas",
   "schemas",
   "search",
   "tokens",

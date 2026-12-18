@@ -135,6 +135,7 @@ const INSTRUCTIONS = [
   "Values under some key prefixes must match a JSON Schema: `schema_get` (or the resource `stratadb://schema/{prefix}`) shows the schemas that apply to your keys; a value that does not match answers `schema_violation`, whose `violations` give a JSON Pointer and keyword for each problem; `schemaWarnings` in a write's answer are the same for a schema not yet enforced, worth fixing before it is.",
   'To find data by what it says rather than by key, use `search` (words, `mode: "text"`; meaning, `semantic`; or both, `hybrid`) under prefixes an operator indexed: it returns only keys this token may read, checked against the data now, and trails writes by about a second.',
   "To try changes out first, `branch_create` a branch of a prefix in your scope and pass its id as `branch` to kv_get, kv_put, kv_delete, kv_list and kv_batch_get: they then read and write the branch (your writes; the live data for every key you have not written), and nothing reaches the real keys. `branch_diff` shows what it would change; `branch_propose` turns it into a change set for an operator to approve (followed with `changeset_status`); `branch_discard` throws it away.",
+  "For work of several steps that must all happen or be undone (a write, then a transfer, then another write), `saga_start` declares each step with its compensation; the server runs them in order and, if one fails for good or you `saga_cancel`, compensates the applied ones newest first. It is not atomic: others see each step as it lands. Follow it with `saga_status`: `completed`, `compensated`, or `stuck` (an operator must act).",
   "A failed tool call returns `isError` with the API's error body: branch on `error`, never on `reason`; `requestId` identifies the request in the server's logs, and `retryable` and `hint` say what to do when present.",
 ].join(" ");
 
@@ -222,6 +223,10 @@ type McpToolName =
   | "branch_diff"
   | "branch_propose"
   | "branch_discard"
+  | "saga_start"
+  | "saga_status"
+  | "saga_list"
+  | "saga_cancel"
   | "schema_get"
   | "search"
   | "whoami";
@@ -1684,6 +1689,136 @@ const TOOLS: readonly Tool[] = [
       method: "DELETE",
       path: `/branches/${encode(str(args, "id"))}`,
       query: { prefix: str(args, "prefix") },
+    }),
+  },
+  {
+    name: "saga_start",
+    title: "Run steps to completion, or undo them",
+    description: `Runs up to 16 steps in order, each a key-value commit (\`{kv: {writes, reads?}}\`, writes as for transaction_commit, reads \`{key, version}\` where version may be \`{step: n}\`, what step n wrote) or a transfer (\`{transfer: {transferId, fromAccount, toAccount, amount}}\`), with a \`compensation\`: for kv, "restore" (the default: its keys put back unless written since), "none" (last step only), or an explicit \`{kv}\` or \`{transfer}\`; a transfer step must name one (\`{transfer: {transferId}}\` reverses it). If a step fails for good, the steps applied are compensated newest first. Not atomic. Returns the saga (\`id\`, \`status\`, \`steps\`): follow with saga_status. Retry an unknown outcome with the same idempotency_key. \`ttl_seconds\` (60 to 604800, default 3600): when it stops and compensates; with a minted token, at most the token's remaining life.`,
+    inputSchema: object(
+      {
+        steps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 16,
+          items: { type: "object" },
+          description: "The steps, in the order they run.",
+        },
+        ttl_seconds: {
+          type: "integer",
+          minimum: 60,
+          maximum: 604_800,
+          description: "How long the saga may run before it compensates.",
+        },
+        idempotency_key: IDEMPOTENCY_KEY,
+        dry_run: DRY_RUN,
+      },
+      ["steps"],
+    ),
+    outputSchema: output({
+      id: { type: "string" },
+      status: { type: "string" },
+      steps: { type: "array" },
+      dryRun: { type: "boolean" },
+      outcome: { type: "string" },
+      replayed: { type: "boolean" },
+      idempotencyKey: { type: "string" },
+    }),
+    annotations: write(true, true),
+    build: (args) => {
+      const idempotencyKey = idempotencyKeyOf(args);
+      return {
+        method: "POST",
+        path: "/sagas",
+        json: {
+          steps: args["steps"],
+          ...(args["ttl_seconds"] === undefined
+            ? {}
+            : { ttlSeconds: args["ttl_seconds"] }),
+        },
+        headers: {
+          ...dryRunHeaders(args),
+          [IDEMPOTENCY_KEY_HEADER]: idempotencyKey,
+        },
+        idempotencyKey,
+      };
+    },
+    read: async (response) => ({
+      ok: true,
+      value: { ...(await jsonBody(response)), replayed: replayed(response) },
+    }),
+  },
+  {
+    name: "saga_status",
+    title: "Follow a saga",
+    description:
+      "Where a saga this client started stands: `running`, `compensating`, `completed` (every step applied), `compensated` (the applied steps undone), `stuck` (an operator must act; `stuckReason` says why: `failing`, a compensation kept failing, or `in_doubt`, a step's outcome is no longer known) or `abandoned`. Each step has its `state`, the `versions` it wrote and any `error`; `waiting` says when it waits: for an approval, a suspended client, or maintenance mode (`read_only`). Known for a day after it ends.",
+    inputSchema: object(
+      {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "The saga's id, from saga_start.",
+        },
+      },
+      ["id"],
+    ),
+    annotations: READ,
+    build: (args) => ({
+      method: "GET",
+      path: `/sagas/${encode(str(args, "id"))}`,
+    }),
+  },
+  {
+    name: "saga_list",
+    title: "List your sagas",
+    description:
+      "This client's sagas, newest first, 100 at most: running ones and those ended within a day. `status` keeps only those in one state (running, compensating, completed, compensated, stuck, abandoned).",
+    inputSchema: object({
+      status: {
+        type: "string",
+        enum: [
+          "running",
+          "compensating",
+          "completed",
+          "compensated",
+          "stuck",
+          "abandoned",
+        ],
+      },
+    }),
+    annotations: READ,
+    build: (args) => {
+      const status = opt(args, "status");
+      return {
+        method: "GET",
+        path: "/sagas",
+        ...(status === undefined ? {} : { query: { status: String(status) } }),
+      };
+    },
+  },
+  {
+    name: "saga_cancel",
+    title: "Stop a saga and undo it",
+    description:
+      "Stops a running saga: no further step starts, and the steps applied are compensated newest first (a step in doubt or waiting for an approval is resolved first). `cancelled: false` when it was no longer running. Safe to send again.",
+    inputSchema: object(
+      {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "The saga's id, from saga_start.",
+        },
+      },
+      ["id"],
+    ),
+    annotations: write(true, true),
+    build: (args) => ({
+      method: "POST",
+      path: `/sagas/${encode(str(args, "id"))}/cancel`,
+      json: {},
     }),
   },
   {

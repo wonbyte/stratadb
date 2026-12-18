@@ -111,13 +111,22 @@ import {
   type ChangesetView,
   type GateFacts,
 } from "./changesets";
+import {
+  SagaEngine,
+  sagaPoolIndex,
+  sagaPoolKey,
+  type SagaState,
+  type SagaSubmission,
+  type SagaTransfers,
+  type SagaView,
+} from "./sagas";
 import { recordTransfer } from "../core/observability";
 import {
   coordinatorStub,
   holdIfStranded,
   isCoordinatorNamed,
 } from "../cluster/residency";
-import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "../core/retry";
+import { backoffDelayMs, DEFAULT_RETRY_POLICY, withRetry } from "../core/retry";
 import { callOwner } from "../cluster/router";
 import { validateAmount, validateId } from "../core/validation";
 
@@ -202,6 +211,34 @@ export function coordinatorOfChangeset(
   const index = changesetPoolIndex(id);
   if (index === null || index >= COORDINATOR_POOL_SIZE) {
     throw new DomainError("not_found", "no such change set");
+  }
+  return coordinatorStub(env, `pool#${index}`);
+}
+
+/**
+ * The coordinator that keeps `client`'s sagas: every one of a client's in
+ * one pool object, which counts them (coordinator/sagas.ts).
+ */
+export function sagaCoordinatorFor(
+  env: Cloudflare.Env,
+  client: string,
+): DurableObjectStub<Coordinator> {
+  return coordinatorFor(env, sagaPoolKey(client));
+}
+
+/**
+ * The coordinator that keeps the saga `id`. The data routes ask it only
+ * about the caller's own saga (with its client), the admin routes about
+ * any.
+ * @throws DomainError `not_found` for an id that names no pool object.
+ */
+export function coordinatorOfSaga(
+  env: Cloudflare.Env,
+  id: string,
+): DurableObjectStub<Coordinator> {
+  const index = sagaPoolIndex(id);
+  if (index === null || index >= COORDINATOR_POOL_SIZE) {
+    throw new DomainError("not_found", "no such saga");
   }
   return coordinatorStub(env, `pool#${index}`);
 }
@@ -697,6 +734,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   /** Change sets waiting for review (coordinator/changesets.ts). */
   private readonly changesets: ChangesetEngine;
 
+  /** Sagas (coordinator/sagas.ts). */
+  private readonly sagas: SagaEngine;
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -719,6 +759,202 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       (request, requestId) => this.kv.run(request, requestId),
       (txnId, failure) => this.kv.settleUndecided(txnId, failure),
     );
+    this.sagas = new SagaEngine(
+      ctx.storage,
+      env,
+      () => this.poolIndex(),
+      (request, requestId) => this.kv.run(request, requestId),
+      this.sagaTransfers(),
+    );
+  }
+
+  // Sagas (coordinator/sagas.ts)
+
+  /**
+   * Records a saga, or finds the one its Idempotency-Key recorded
+   * (`replayed`), and runs it as far as it goes now; the alarm does the
+   * rest. Answers where it stands.
+   */
+  async startSaga(
+    submission: SagaSubmission,
+    requestId: string,
+  ): Promise<Result<{ saga: SagaView; replayed: boolean }>> {
+    this.ensureSchema();
+    const recorded = capture(() => this.sagas.submit(submission, requestId));
+    if (!recorded.ok) {
+      return recorded;
+    }
+    await this.armAlarm();
+    await this.sagas.drive(recorded.value.id, requestId);
+    await this.armAlarm();
+    const saga = this.sagas.view(recorded.value.id, null);
+    if (saga === null) {
+      return {
+        ok: false,
+        error: { code: "not_found", reason: "no such saga" },
+      };
+    }
+    return { ok: true, value: { saga, replayed: recorded.value.replayed } };
+  }
+
+  /**
+   * One saga of `client`'s; null for none (or another client's). An open
+   * one has the alarm armed for it (a no-op when it is already), so that
+   * a saga left with no alarm (an object evicted between recording it and
+   * arming it) is woken by its agent's next look.
+   */
+  async sagaStatus(id: string, client: string): Promise<SagaView | null> {
+    this.ensureSchema();
+    const saga = this.sagas.view(id, client);
+    if (
+      saga !== null &&
+      (saga.state === "running" || saga.state === "compensating")
+    ) {
+      await this.armAlarm();
+    }
+    return saga;
+  }
+
+  /** `client`'s sagas here, newest first; with `state`, only those. */
+  listSagas(client: string, state: SagaState | null): SagaView[] {
+    this.ensureSchema();
+    return this.sagas.list(client, state);
+  }
+
+  /**
+   * Asks `client`'s running saga to stop and compensate what it applied,
+   * and runs it as far as it goes now. Idempotent: `cancelled` says
+   * whether this call asked it.
+   */
+  async cancelSaga(
+    id: string,
+    client: string,
+    requestId: string,
+  ): Promise<Result<{ cancelled: boolean; saga: SagaView }>> {
+    return this.cancelAs(id, client, requestId);
+  }
+
+  /**
+   * Every saga here (operators), stuck ones first, then newest first;
+   * with `state`, only those.
+   */
+  listAllSagas(state: SagaState | null): SagaView[] {
+    this.ensureSchema();
+    return this.sagas.list(null, state);
+  }
+
+  /** Any saga (operators). */
+  sagaForReview(id: string): SagaView | null {
+    this.ensureSchema();
+    return this.sagas.view(id, null);
+  }
+
+  /** An operator's cancel of any running saga. */
+  async cancelSagaAsOperator(
+    id: string,
+    requestId: string,
+  ): Promise<Result<{ cancelled: boolean; saga: SagaView }>> {
+    return this.cancelAs(id, null, requestId);
+  }
+
+  /**
+   * An operator's way out of a stuck saga: retry it (and run it as far as
+   * it goes now) or abandon it. Idempotent: `changed` says whether this
+   * call changed it.
+   */
+  async resolveSaga(
+    id: string,
+    action: "retry" | "abandon",
+    note: string | null,
+    requestId: string,
+  ): Promise<Result<{ changed: boolean; saga: SagaView }>> {
+    this.ensureSchema();
+    const changed = capture(() => this.sagas.resolve(id, action, note));
+    if (!changed.ok) {
+      return changed;
+    }
+    await this.armAlarm();
+    if (changed.value && action === "retry") {
+      await this.sagas.drive(id, requestId);
+      await this.armAlarm();
+    }
+    const saga = this.sagas.view(id, null);
+    if (saga === null) {
+      return {
+        ok: false,
+        error: { code: "not_found", reason: "no such saga" },
+      };
+    }
+    return { ok: true, value: { changed: changed.value, saga } };
+  }
+
+  private async cancelAs(
+    id: string,
+    client: string | null,
+    requestId: string,
+  ): Promise<Result<{ cancelled: boolean; saga: SagaView }>> {
+    this.ensureSchema();
+    const cancelled = capture(() =>
+      this.sagas.cancel(id, client, client === null ? "operator" : "agent"),
+    );
+    if (!cancelled.ok) {
+      return cancelled;
+    }
+    await this.armAlarm();
+    await this.sagas.drive(id, requestId);
+    await this.armAlarm();
+    const saga = this.sagas.view(id, client);
+    if (saga === null) {
+      return {
+        ok: false,
+        error: { code: "not_found", reason: "no such saga" },
+      };
+    }
+    return { ok: true, value: { cancelled: cancelled.value, saga } };
+  }
+
+  /**
+   * How a saga's transfer reaches its coordinator: this object itself
+   * when the transfer id names it (a call to its own stub could wait on
+   * itself), another pool object's stub otherwise. Each call idempotent:
+   * keyed by the transfer id.
+   */
+  private sagaTransfers(): SagaTransfers {
+    const own = (transferId: string): boolean =>
+      coordinatorName(transferId) === `pool#${this.poolIndex()}`;
+    return {
+      run: async (transfer, requestId, by) =>
+        own(transfer.transferId)
+          ? this.run(transfer, requestId, by)
+          : await withRetry(
+              async (): Promise<Result<TransferOutcome>> =>
+                await coordinatorFor(this.env, transfer.transferId).run(
+                  transfer,
+                  requestId,
+                  by,
+                ),
+            ),
+      propose: async (transfer, requestId, approval) =>
+        own(transfer.transferId)
+          ? this.propose(transfer, requestId, approval)
+          : await withRetry(
+              async (): Promise<Result<ProposeOutcome>> =>
+                await coordinatorFor(this.env, transfer.transferId).propose(
+                  transfer,
+                  requestId,
+                  approval,
+                ),
+            ),
+      status: async (transferId) =>
+        own(transferId)
+          ? this.transferStatus(transferId)
+          : await withRetry(
+              async (): Promise<TransferStatus | null> =>
+                await coordinatorFor(this.env, transferId).transferStatus(
+                  transferId,
+                ),
+            ),
+    };
   }
 
   // Change sets (coordinator/changesets.ts)
@@ -1169,6 +1405,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       ...this.changesets
         .due(now, ALARM_BATCH)
         .map((id) => this.changesets.recover(id, now)),
+      ...this.sagas
+        .due(now, ALARM_BATCH)
+        .map((id) => this.sagas.recover(id, now)),
     ]);
     await this.armAlarm();
   }
@@ -1878,6 +2117,45 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   }
 
   /**
+   * When the agents' work is next due: change sets, and sagas where their
+   * tables exist (coordinator/sagas.ts creates them with an object's first
+   * saga). One statement each time, so a transfer re-arming the alarm at
+   * each step pays nothing for sagas: until the tables are seen, the
+   * change sets' due time and whether the tables exist, together (and
+   * where they do, a second statement once, the sagas' due time: an
+   * instance fresh after an eviction or a deploy still wakes the sagas
+   * it holds); then both due times together.
+   */
+  private agentsDue(): number | null {
+    if (this.sagas.known) {
+      return this.sql
+        .exec<{ next: number | null }>(
+          `SELECT MIN(next) AS next FROM (
+             SELECT MIN(due_at) AS next FROM changesets
+             UNION ALL SELECT MIN(due_at) AS next FROM sagas
+           )`,
+        )
+        .one().next;
+    }
+    const found = this.sql
+      .exec<{ next: number | null; sagas: number }>(
+        `SELECT (SELECT MIN(due_at) FROM changesets) AS next,
+           EXISTS (SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'saga_steps') AS sagas`,
+      )
+      .one();
+    if (found.sagas === 1) {
+      this.sagas.learn();
+    }
+    const sagas = found.sagas === 1 ? this.sagas.nextDue() : null;
+    return found.next === null
+      ? sagas
+      : sagas === null
+        ? found.next
+        : Math.min(found.next, sagas);
+  }
+
+  /**
    * Points the alarm at the earliest due transaction, unless it is known
    * to be set no later than that already. A storage operation, committed
    * with the writes before it.
@@ -1887,16 +2165,22 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     const transfers = this.sql
       .exec<{ next: number | null }>("SELECT MIN(due_at) AS next FROM txns")
       .one().next;
+    const agents = this.agentsDue();
     // Tombstones of committed key-value transactions are forgotten by the
     // alarm too, also once no transaction is left to wake it.
     const due = [
       transfers,
       this.kv.nextDue(),
       this.kv.nextForget(),
-      this.changesets.nextDue(),
+      agents,
     ].filter((at): at is number => at !== null);
     const next = due.length === 0 ? null : Math.min(...due);
     const now = Date.now();
+    // A fresh instance learns the alarm an earlier one set (a saga's,
+    // say), so that it never replaces it with a later one.
+    if (this.alarmAt === null && next !== null) {
+      this.alarmAt = await this.ctx.storage.getAlarm();
+    }
     if (
       next === null ||
       // semguard: -keys-compared-in-sqlite-order -- alarmAt, now, and next are epoch ms, not keys

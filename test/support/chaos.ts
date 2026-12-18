@@ -120,8 +120,9 @@ function chaoticStub<T extends object>(
   });
 }
 
-/** Wraps a namespace so that every stub it hands out is chaotic. */
-function chaoticNamespace<N extends DurableObjectNamespace>(
+/** Wraps a namespace so that every stub it hands out is chaotic (also for
+ * an object's own calls: test/coordinator/sagas.test.ts). */
+export function chaoticNamespace<N extends DurableObjectNamespace>(
   namespace: N,
   rates: ChaosRates,
   random: () => number,

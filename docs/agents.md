@@ -558,7 +558,105 @@ expired one answers 409 `approval_refused` when sent again.
 An agent cannot approve its own transfer or change set: no data token
 can.
 
-## 9. Budgets and tokens for sub-agents
+## 9. Several steps, undone if one fails: sagas
+
+Some work takes more than one commit: reserve stock, charge the
+customer, write the receipt. If the charge fails, the reservation must
+be undone. A [saga](api.md#sagas) hands that whole plan to the server:
+each step with its **compensation**, the step that undoes it. The server
+runs the steps in order. If one fails for good, it runs the
+compensations of the steps already applied, newest first. You get one
+of three ends: `completed`, `compensated`, or `stuck` (an operator must
+step in). You never have to clean up half a job yourself.
+
+Use the right tool for the job:
+
+- Writes that must land together, or not at all: **one transaction**
+  (`POST /transactions/commit`), even across slots. Nobody ever sees
+  half of it.
+- Writes a person must see first: a **change set**.
+- Steps that cannot be one commit (a transfer, then writes; writes
+  under different tags that are too many for one commit; a step that
+  waits for an approval), where an undo is the right answer to a
+  failure: a **saga**. It is **not atomic**: between steps, and while
+  it compensates, other readers see the steps land one by one.
+
+A worked example: an order paid for from the customer's account.
+
+```sh
+curl -sX POST "$URL/sagas" -H "authorization: Bearer $TOKEN" \
+  -H "idempotency-key: order-42" -d '{
+  "steps": [
+    { "kv": { "writes": [{ "key": "{order:42}:state", "value": "reserved" }],
+              "reads":  [{ "key": "{order:42}:state", "version": null }] } },
+    { "transfer": { "transferId": "order-42-pay", "fromAccount": "cust-42",
+                    "toAccount": "shop", "amount": 1250 },
+      "compensation": { "transfer": { "transferId": "order-42-refund" } } },
+    { "kv": { "writes": [{ "key": "{order:42}:state", "value": "paid" }],
+              "reads":  [{ "key": "{order:42}:state", "version": { "step": 0 } }] },
+      "compensation": "none" }
+  ]}'
+# {"id":"sg_3_9a1f...","status":"completed","steps":[{"index":0,"state":"done",...},...]}
+```
+
+- Step 0 creates the order's state only if it does not exist yet
+  (`version: null`). Its compensation is the default, `"restore"`: the
+  key is put back as it was before (here, deleted), unless someone wrote
+  it since.
+- Step 1 charges the customer. A transfer step must name its
+  compensation: here a refund, a transfer of its own id; its other
+  fields default to the charge reversed.
+- Step 2 marks the order paid, only if the state is still what step 0
+  wrote (`{ "step": 0 }`: read your own step). It is the last step, so
+  it may have no compensation.
+- If the customer cannot pay (`insufficient_funds`), step 1 fails for
+  good. Step 0 is restored, and the answer is `status: "compensated"`,
+  with `failure: { "step": 1, "code": "insufficient_funds" }`.
+
+Over MCP: `saga_start` with the same `steps`, then `saga_status` with the
+`id`. `saga_list` lists your sagas; `saga_cancel` stops one.
+
+What to know:
+
+1. **Follow it to its end.** Most sagas end within the request. One that
+   answers `running` is waiting: `waiting: "approval"` (a transfer held
+   for an operator; a rejection fails the step and the saga
+   compensates), `waiting: "client_suspended"` (it pauses while your
+   client is suspended), `waiting: "read_only"` (maintenance mode), or a
+   step whose answer was lost (the server
+   sends it again by itself). Poll `GET /sagas/<id>` slowly.
+2. **Send it again with the same `Idempotency-Key`** after a lost
+   answer, never a new one. The same key answers the same saga, which
+   never runs twice; a new key would start a second saga.
+3. **Choose compensations that can work later.** A `"restore"` is
+   refused if someone wrote the key after the step, because undoing it
+   would destroy their write. A refused compensation is retried, and
+   after 8 failures the saga is `stuck` (`stuckReason: "failing"`): an
+   operator sees it, settles it by hand, and abandons or retries it. A
+   key-value step whose answer stays lost for 23 hours (a long
+   suspension, say) is `stuck` with `stuckReason: "in_doubt"`: the
+   server no longer knows if it landed, and an operator checks. Keep the keys a saga writes to
+   yourself, or name an explicit compensation that makes sense whatever
+   happened since.
+4. **Cancel to stop it.** `POST /sagas/<id>/cancel` (MCP `saga_cancel`)
+   stops it going forward and compensates what it applied. A step whose
+   outcome is not known yet is resolved first: nothing is undone before
+   the server knows it was done. A saga past its `ttlSeconds` (an hour
+   by default) is cancelled the same way.
+5. **Your scope and guard rails hold for every step.** Every key and
+   debited account of every step and compensation is checked when you
+   start it, and each step is written as your client, through your
+   budgets, suspension and approvals. A key under a `requireChangesets`
+   prefix answers `changeset_required`: stage a change set instead. If
+   the token that started the saga is revoked before a step starts, the
+   saga compensates. A minted token may not start a saga whose
+   `ttlSeconds` runs past its expiry (400 `invalid_request`): start long
+   sagas with a token that lives long enough. Cancelling needs your
+   token's scope over the compensations' keys and accounts too, and
+   seeing a saga with transfers needs ledger read. A branch has no
+   sagas.
+
+## 10. Budgets and tokens for sub-agents
 
 - **Budgets.** Past `transferMinorPerDay` minor units moved out in a UTC
   day, or `writesPerHour` writes in a UTC hour, requests answer 429
@@ -575,7 +673,7 @@ can.
   metrics, the client's policy, approvals and suspension; its own id in
   the activity log (`tokenId`).
 
-## 10. Look back: activity, attribution and undo
+## 11. Look back: activity, attribution and undo
 
 **What did I do?** An agent that lost its context (a crash, a new
 session, a handoff to another agent) can ask instead of guessing:
@@ -626,7 +724,7 @@ plan first. Past five minutes (410 `cursor_expired`), ask an operator
 to restore from a backup. Ledger transfers are never undone: send a
 transfer back ([Undo](api.md#key-value)).
 
-## 11. When an operator steps in
+## 12. When an operator steps in
 
 An operator can stop a client without deleting it (the kill switch;
 [Suspending a client](api.md#suspending-a-client)): its writes stop at

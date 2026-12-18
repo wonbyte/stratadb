@@ -495,6 +495,108 @@ request off a branch takes no step more than before
 (`test/routes/cost-budgets.test.ts`). THREAT-MODEL.md S17 has the
 invariants.
 
+### Sagas
+
+A saga (`src/coordinator/sagas.ts`, `src/routes/sagas.ts`) is a plan of
+up to 16 steps, key-value commits and ledger transfers, each with its
+compensation, that the server runs to its end: every step applied, or
+the applied ones compensated newest first. It is not atomic, and that
+is what sets it apart from the other ways to write several things:
+
+| Tool                                                  | Atomic                    | Who decides | Undo                                    |
+| ----------------------------------------------------- | ------------------------- | ----------- | --------------------------------------- |
+| One commit (`/transactions/commit`, across slots too) | yes: all or none, at once | the code    | none needed                             |
+| A change set (`/changesets`)                          | yes: one commit           | an operator | none needed (rejected: nothing written) |
+| A saga (`/sagas`)                                     | no: one commit per step   | the code    | each step's compensation, newest first  |
+
+Sagas live in the coordinator pool, beside transfers and change sets
+(two new tables, `sagas` and `saga_steps`, created by a pool object's
+first use of sagas rather than by a coordinator migration, so a
+coordinator that only runs transfers and commits never pays for them). All of a client's sagas are in one pool object, the one
+`@saga/<client>` hashes to, so its open sagas are counted in one place
+(16 at most); the id (`sg_<pool>_<24 hex>`) names the object. The
+Worker checks the plan, the scope, the review prefixes and the schemas,
+reserves the budgets, and hands it over; the object runs it at once and
+answers where it stands, and its alarm runs whatever is left.
+
+The rules that make it end well:
+
+- **Persist before acting.** A step's exact request is stored, and the
+  step marked `running`, before it is sent: its idempotency key
+  (`@@saga:<id>:<step>.<attempt>`, a key no client may send), its
+  conditions, its values, and for a `restore` compensation the values
+  the step overwrites, read just before. A compensation is stored the
+  same way, under `@@saga:<id>:<step>:undo.<n>` (`<n>` new when it is
+  planned again after a definite refusal or an operator's retry).
+- **Resolve before deciding.** A step `running` is in doubt. It is
+  resolved by sending the same request again, which the shard's record of
+  the key (a day) or the transfer id (forever) answers as it did the
+  first time. Nothing is compensated, and no later step starts, while a
+  step is in doubt: a cancel, the deadline and a lapsed credential wait
+  for the answer. Its version conditions make a late first attempt
+  impossible once a second was refused.
+- **Never resend past the record.** A shard's record of an idempotency
+  key lasts a day (`CLIENT_KEY_RETENTION_MS`). A key-value request
+  stores when it first left for a shard (just before the call: a wait
+  before that, for maintenance mode or a suspended client, sends
+  nothing and counts nothing), and is sent again only within an hour
+  short of that day (`SAGA_RESEND_LIMIT_MS`); past it, or when a resend
+  is refused on a version (which may be about what an earlier send
+  wrote), the saga is stuck with `stuckReason: "in_doubt"`, for an
+  operator, who checks the keys and either retries (the step planned
+  again, under a new key) or abandons it. So a step in doubt holds a
+  saga at most 23 hours; a transfer, whose id the ledger keeps forever,
+  is resent for as long as it takes.
+- **Undo exactly what was done.** A `restore` puts back the values read
+  before the step, conditioned on every key being still at the version
+  the step wrote, so it never undoes someone else's later write (it is
+  refused, retried, and the saga is left stuck). A step's own commit is
+  conditioned on the versions read, so the values kept are the ones it
+  replaced (a conflict plans the step again, at most 3 times). A
+  compensating transfer is a transfer with an id of its own.
+- **Ordered by sequence, never by the clock.** Steps run by index, sagas
+  are listed by a sequence column, newest first; `Date.now()` only
+  expires sagas, bounds resends and spaces retries (2 seconds, doubling
+  to 5 minutes; 8 failures in a row leave the saga `stuck`, for an
+  operator). A run driving a saga holds it for 30 seconds
+  (`SAGA_LEASE_MS`), so the alarm, due meanwhile, looks again later
+  rather than firing in a loop.
+- **No alarm lost.** The coordinator's re-arming asks, in the statement
+  it runs anyway, whether the sagas' tables exist, and reads the sagas'
+  due times where they do: an instance fresh after an eviction, or a
+  deploy, wakes the sagas recorded by the one before; and an agent's
+  look at an open saga re-arms the alarm.
+- **Every step as the client.** Each step and compensation passes the
+  client's gate (`admitAtGate` in `src/coordinator/changesets.ts`, an
+  activity entry `/sagas/step` or `/sagas/compensate`), carries the
+  client as `by`, and so meets every shard's suspension check (`writeAs`,
+  I63). A suspended client's saga waits (`client_suspended`), forward
+  and compensating alike: a compensation is a write too, and pausing
+  keeps the kill switch absolute. Maintenance mode (`readOnly`, which only
+  the Worker enforces on requests) is checked before every send, and the
+  saga waits it out (`read_only`). A transfer the policy holds for
+  approval is proposed and waits (`approval`), polled by a read that
+  takes no ticket.
+- **The credential stands, or the saga compensates.** Before a forward
+  step starts, `credentialLapse` (`src/core/credentials.ts`) checks that
+  the client record is the one that started it, that a minted token is
+  still there and unexpired, and that an OAuth grant is not revoked; a
+  lapse cancels the saga. Compensations need only the client: they undo
+  what the credential was allowed to do, within the keys and accounts
+  checked at submission. A deleted client's saga is left stuck. A saga
+  may not outlive the minted token that starts it (refused at
+  submission). A Workers OIDC binding is not checked (THREAT-MODEL S19).
+- **Budgets at submission.** The request counts one write, each further
+  key-value step another, and each transfer and compensating transfer
+  reserves its amount by its id; what was never used is given back once,
+  when the saga ends.
+
+A step whose keys span slots runs as the coordinator's own multi-slot
+commit; a transfer runs on one shard when its accounts share one, and
+otherwise through the coordinator that owns its id. A slot move, a
+`stale_map` or `slot_migrating` is a retry like any other. Modelled in
+`specs/saga.spock`.
+
 ### The cached read path
 
 Values are cached under **immutable `(key, version)` entries**, plus a small
@@ -1067,6 +1169,7 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/transfer-paths.spock`     | One transfer id through the coordinator while its accounts are apart and the one-shard path once a rebalance put them together, with a leg lost to a rewound shard: each leg applied at most once; a resend on one shard puts the lost leg right                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | The one-shard path refusing a half-applied transfer for ever; a heal that applies the whole transfer again                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `specs/approval.spock`           | A transfer held for an operator's approval: approve, reject and the expiry racing, the legs prepared before or after the decision: one decision takes effect; money moves at most once and only on an approval given before the expiry; a refused transfer moves nothing and holds nothing once settled                                                                                                                                                                                                                                                                                                                                                                                                                                         | An approve that does not check the expiry in its own step; decisions without the compare-and-set (a double approve)                                                                                                                                                                                                                                                                                                                                                                                                |
 | `specs/changeset.spock`          | A change set staged for review: approve, reject and the expiry racing, a direct write to a staged key in between, the commit repeated after an unknown outcome: one decision takes effect; the writes are applied at most once, all or none, and never over a write made after staging                                                                                                                                                                                                                                                                                                                                                                                                                                                          | An approve that does not check the expiry in its own step; a commit without version conditions (a lost update); decisions without the compare-and-set (a double approve)                                                                                                                                                                                                                                                                                                                                           |
+| `specs/saga.spock`               | A saga of two or three steps run under lost answers, lost sends, refusals, failing compensations, a cancel, an eviction, and a day passing with a step in doubt and its idempotency record expiring: each step applied at most once and its compensation landed at most once; a step marked failed applied nothing; completed means every step applied once, compensated means every applied step undone; stuck shows the step in doubt or whose compensation did not land; every saga ends (completed, compensated or stuck) under fair alarms                                                                                                                                                                                                 | The compensating phase kept only in memory, an eviction skipping the compensations left (`compensation_skipped_on_crash`); a step sent again without its idempotency key (`rerun_without_idempotency`); a step with no answer taken as failed and the others compensated at once (`compensated_before_outcome_known`); a step in doubt sent again after its idempotency record expired (`resend_after_expiry`)                                                                                                     |
 | `specs/kv-idempotency.spock`     | An Idempotency-Key shared by a multi-slot transaction and a single-slot write                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Before commit 60bc21a, and with half of its fix                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `specs/large-values.spock`       | Large-value objects in R2 on retried writes, with the orphan sweep beside them: never lose a referenced object, and which orphans may be left                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Before commit 60bc21a; retries slower than version collection; a sweep with no age guard                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `specs/orphan-sweep.spock`       | The orphan sweep asking several shards while a slot moves                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | A sweep with no fence on the map version                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -1201,6 +1304,7 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/routes/queues.ts`        | Work queue routes                                                         |
 | `src/routes/undo.ts`          | `POST /kv-undo`: keys back to a feed cursor, as one conditional commit    |
 | `src/routes/branches.ts`      | `/branches`, and key-value requests on a branch (`/branches/<id>/kv`)     |
+| `src/routes/sagas.ts`         | `/sagas`: a saga's plan checked, its budget reserved, handed over         |
 | `src/routes/activity.ts`      | `GET /me/activity`: the caller's own activity log                         |
 | `src/routes/search.ts`        | `POST /search`: text, semantic and hybrid search, each hit checked        |
 | `src/routes/admin.ts`         | Operator routes                                                           |
@@ -1216,6 +1320,7 @@ What the Worker and the Durable Objects share:
 | `src/core/retry.ts`         | The one retry policy (backoff, jitter, no overload)             |
 | `src/core/validation.ts`    | Limits and validators shared by Worker and shard                |
 | `src/core/config.ts`        | Runtime configuration in Workers KV                             |
+| `src/core/credentials.ts`   | Whether the credential that started a saga still stands         |
 | `src/core/digest.ts`        | SHA-256 fingerprints of requests and values                     |
 | `src/core/migrations.ts`    | Numbered, forward-only schema migrations                        |
 | `src/core/jurisdiction.ts`  | The `JURISDICTION` setting and how it is read                   |
@@ -1265,6 +1370,8 @@ The Durable Objects and what runs inside them:
 | `src/backup/feed-bindings.ts`        | The feeds' bindings (Workers AI, Vectorize, the queue)              |
 | `src/coordinator/coordinator.ts`     | Coordinator Durable Object: two-phase commit of transfers           |
 | `src/coordinator/kv-commits.ts`      | Two-phase commit of multi-slot key-value transactions               |
+| `src/coordinator/sagas.ts`           | Sagas: steps run to completion or compensated, by the alarm         |
+| `src/coordinator/changesets.ts`      | Change sets, and the client's gate for the coordinator's writes     |
 | `src/directory/directory.ts`         | Directory Durable Object: the alarm, the orphan sweep               |
 | `src/directory/store.ts`             | Directory base class: tables, the map, KV publish, shard calls      |
 | `src/directory/moves.ts`             | Directory: rebalancing and the slot-move state machine              |
