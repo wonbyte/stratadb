@@ -78,14 +78,16 @@ jobs:
   # request's base; on main, the commit before the push) and this one run
   # on each other's storage, in both directions, inside workerd: every
   # object opened, everything read back, every alarm run, writes on every
-  # path, and a slice of each release's own tests (scripts/rollback-check.mjs,
-  # CONTRIBUTING.md "Rollback check"). A few test files on pull requests,
-  # more on main. Not when client.yml calls this workflow: the client's
+  # path, each release's calls into its objects replayed against the
+  # other's, and a slice of each release's own tests
+  # (scripts/rollback-check.mjs, CONTRIBUTING.md "Rollback check"). A few
+  # test files on pull requests, more on main; rollback.yml checks against
+  # several releases back, nightly. Not when client.yml calls this workflow: the client's
   # publish does not wait for it.
   rollback:
     if: github.workflow == 'CI'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

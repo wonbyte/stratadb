@@ -32,6 +32,15 @@
 // suspended proposer's commit for later), which `ticket_only` shows needs
 // both halves.
 //
+// Nor does a second, simpler promise: the alarm's recovery
+// (src/coordinator/changesets.ts recover, then apply) runs the commit of
+// a change set left approved with no look at the proposer's suspension,
+// so a change set approved before the suspension, whose route's commit
+// failed, is applied while its proposer is suspended (the model
+// `known_gap_recovery`, expected to fail). Both gaps are known and left
+// to a later change (batch L), which is to fix the route and the alarm
+// together; `ticketed` is what it must pass.
+//
 // Abstracted away: the keys (one flag for "a staged key was written by
 // someone else"), schemas (a violation decides nothing), replays and the
 // commit's key (specs/changeset.spock), the proposer's other writes (they
@@ -81,6 +90,7 @@ struct State {
     approved_late: Bool,
     over_other: Bool,
     after_drained: Bool,
+    recovered_while_suspended: Bool,
 }
 
 impl State {
@@ -99,6 +109,7 @@ impl State {
             approved_late: false,
             over_other: false,
             after_drained: false,
+            recovered_while_suspended: false,
         }
     }
 
@@ -209,7 +220,12 @@ impl State {
     action alarm_commit(self) -> State {
         require self.status == Approved && self.route == Done;
         require !ALARM_RESPECTS_SUSPENSION || !self.suspended;
-        self.commit()
+        let after = self.commit();
+        Self {
+            ..after,
+            recovered_while_suspended:
+                self.recovered_while_suspended || (self.suspended && after.status == Applied),
+        }
     }
 
     action reject(self) -> State {
@@ -310,6 +326,10 @@ impl State {
         )
     }
 
+    fn recovery_waits_for_resume(self) -> Bool {
+        !self.recovered_while_suspended
+    }
+
     fn nothing_lands_after_drained(self) -> Bool {
         !self.after_drained
     }
@@ -365,6 +385,14 @@ model approval_races_drain {
     expect = invariant(State::nothing_lands_after_drained);
 }
 
+// A known gap (batch L): the alarm's recovery applies an approved change
+// set while its proposer is suspended.
+model known_gap_recovery {
+    ..fixed;
+    invariants = [State::recovery_waits_for_resume];
+    expect = invariant(State::recovery_waits_for_resume);
+}
+
 // Half the fix: a ticket held by the route, but the alarm still runs a
 // suspended proposer's commit, after the drain.
 model ticket_only {
@@ -386,5 +414,6 @@ model ticketed {
         State::applied_only_when_approved_in_time,
         State::outcome_says_what_happened,
         State::nothing_lands_after_drained,
+        State::recovery_waits_for_resume,
     ];
 }

@@ -283,7 +283,7 @@ describe("safe patterns", () => {
     }
   });
 
-  it("match catastrophic patterns in linear time", () => {
+  it("match catastrophic patterns in linear time", async () => {
     const evil = "a".repeat(5_000) + "!";
     for (const source of [
       "^(a+)+$",
@@ -293,10 +293,10 @@ describe("safe patterns", () => {
       "\\d*\\d*\\d*\\d*\\d*x",
       "^(.*a){12}$",
     ]) {
-      const elapsed = stopwatch();
+      const elapsed = await stopwatch();
       const pattern = compilePattern(source);
       expect(pattern.test(evil)).toBe(false);
-      expect(elapsed()).toBeLessThan(2_000);
+      expect(await elapsed()).toBeLessThan(2_000);
     }
   });
 

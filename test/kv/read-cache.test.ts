@@ -3,6 +3,7 @@ import { sha256Hex } from "../../src/core/digest";
 import {
   POINTER_REFRESH_MS,
   readThroughCache,
+  SMALL_VALUE_CHARS,
   type CacheStore,
   type LatestRead,
   type ReadDeps,
@@ -10,6 +11,14 @@ import {
 } from "../../src/kv/read-cache";
 
 const KEY = "greeting";
+
+/**
+ * A value too large to skip the cache lookup (SMALL_VALUE_CHARS): only
+ * such a value is served from the cache after the shard confirms it.
+ */
+function big(text: string): string {
+  return text.padEnd(SMALL_VALUE_CHARS + 1, ".");
+}
 
 /** An in-memory stand-in for the Cache API that records what it is asked. */
 class FakeStore implements CacheStore {
@@ -101,17 +110,17 @@ function stale(maxStaleMs: number, minSnapshot = 0): ReadOptions {
 describe("confirmed reads (the default)", () => {
   it("misses first, then hits without the value leaving the shard", async () => {
     const { shard, deps } = setup();
-    shard.write("hello");
+    shard.write(big("hello"));
 
     const first = await readThroughCache(deps, KEY, CONSISTENT);
     expect(first).toMatchObject({
-      item: { key: KEY, value: "hello", version: 1 },
+      item: { key: KEY, value: big("hello"), version: 1 },
       snapshot: 1,
       cache: "miss",
     });
     const second = await readThroughCache(deps, KEY, CONSISTENT);
     expect(second).toMatchObject({
-      item: { value: "hello", version: 1 },
+      item: { value: big("hello"), version: 1 },
       cache: "hit",
     });
     // First call knew nothing; second asked "still version 1?".
@@ -120,13 +129,13 @@ describe("confirmed reads (the default)", () => {
 
   it("always asks the shard, so a new value is seen at once", async () => {
     const { shard, deps } = setup();
-    shard.write("old");
+    shard.write(big("old"));
     await readThroughCache(deps, KEY, CONSISTENT);
-    shard.write("new");
+    shard.write(big("new"));
 
     const read = await readThroughCache(deps, KEY, CONSISTENT);
     expect(read).toMatchObject({
-      item: { value: "new", version: 2 },
+      item: { value: big("new"), version: 2 },
       cache: "miss",
     });
     // And the new version is what is cached from here on.
@@ -193,7 +202,7 @@ describe("confirmed reads (the default)", () => {
 
   it("never serves a cached value that does not match the shard's digest", async () => {
     const { store, shard, deps } = setup();
-    shard.write("genuine");
+    shard.write(big("genuine"));
     await readThroughCache(deps, KEY, CONSISTENT);
     // Another Worker on the zone plants a different value under the same
     // (key, version) entry.
@@ -203,13 +212,16 @@ describe("confirmed reads (the default)", () => {
       }
     }
     const read = await readThroughCache(deps, KEY, CONSISTENT);
-    expect(read).toMatchObject({ item: { value: "genuine" }, cache: "miss" });
+    expect(read).toMatchObject({
+      item: { value: big("genuine") },
+      cache: "miss",
+    });
     // Asked "still version 1?", got a digest that did not match, and then
     // asked for the value itself.
     expect(shard.calls).toEqual([null, 1, null]);
     // The bad entry was overwritten, so the next read is a hit again.
     expect(await readThroughCache(deps, KEY, CONSISTENT)).toMatchObject({
-      item: { value: "genuine" },
+      item: { value: big("genuine") },
       cache: "hit",
     });
   });
@@ -239,7 +251,7 @@ describe("confirmed reads (the default)", () => {
 
   it("rewrites the pointer at most once per refresh interval", async () => {
     const { store, shard, clock, deps } = setup();
-    shard.write("hello");
+    shard.write(big("hello"));
     await readThroughCache(deps, KEY, CONSISTENT);
     const afterFirst = store.puts;
     // One value entry and one pointer.
@@ -262,6 +274,98 @@ describe("confirmed reads (the default)", () => {
     expect(
       [...store.entries.keys()].some((url) => url.includes("/pointer/")),
     ).toBe(false);
+  });
+});
+
+describe("small values (SMALL_VALUE_CHARS)", () => {
+  /** Counts the cache lookups `read` makes. */
+  async function lookups(
+    store: FakeStore,
+    read: () => Promise<unknown>,
+  ): Promise<string[]> {
+    const urls: string[] = [];
+    const match = store.match.bind(store);
+    store.match = (url) => {
+      urls.push(url);
+      return match(url);
+    };
+    try {
+      await read();
+      return urls;
+    } finally {
+      store.match = match;
+    }
+  }
+
+  it("are fetched with the version check: one lookup, the pointer", async () => {
+    const { store, shard, deps } = setup();
+    shard.write("x".repeat(SMALL_VALUE_CHARS));
+    await readThroughCache(deps, KEY, CONSISTENT);
+    const urls = await lookups(store, async () => {
+      expect(await readThroughCache(deps, KEY, CONSISTENT)).toMatchObject({
+        item: { value: "x".repeat(SMALL_VALUE_CHARS), version: 1 },
+        cache: "miss",
+      });
+    });
+    expect(urls.map((url) => url.includes("/pointer/"))).toEqual([true]);
+    expect(shard.calls).toEqual([null, null]);
+  });
+
+  it("records the size in the pointer, and a larger value is looked up", async () => {
+    const { store, shard, deps } = setup();
+    shard.write(big("v"));
+    await readThroughCache(deps, KEY, CONSISTENT);
+    const pointer = [...store.entries.entries()].find(([url]) =>
+      url.includes("/pointer/"),
+    );
+    expect(JSON.parse(await (pointer?.[1] ?? "{}"))).toMatchObject({
+      version: 1,
+      size: SMALL_VALUE_CHARS + 1,
+    });
+    expect(
+      (await lookups(store, () => readThroughCache(deps, KEY, CONSISTENT)))
+        .length,
+    ).toBe(2);
+  });
+
+  it("treat a pointer without a size (an older release's) as before", async () => {
+    const { store, shard, deps } = setup();
+    shard.write("hello");
+    await readThroughCache(deps, KEY, CONSISTENT);
+    for (const [url, body] of [...store.entries.entries()]) {
+      if (url.includes("/pointer/")) {
+        const { size: _size, ...older } = JSON.parse(await body) as Record<
+          string,
+          unknown
+        >;
+        store.entries.set(url, JSON.stringify(older));
+      }
+    }
+    const urls = await lookups(store, async () => {
+      expect(await readThroughCache(deps, KEY, CONSISTENT)).toMatchObject({
+        item: { value: "hello" },
+        cache: "hit",
+      });
+    });
+    expect(urls.length).toBe(2);
+    expect(shard.calls).toEqual([null, 1]);
+  });
+
+  it("are not written to the cache again on every read", async () => {
+    const { store, shard, deps } = setup();
+    shard.write("hello");
+    await readThroughCache(deps, KEY, CONSISTENT);
+    const afterFirst = store.puts;
+    expect(afterFirst).toBe(2);
+    for (let read = 0; read < 5; read++) {
+      // semguard: -typescript/no-await-in-loop -- reads one after the other
+      await readThroughCache(deps, KEY, CONSISTENT);
+    }
+    expect(store.puts).toBe(afterFirst);
+    // A stale-tolerant reader still finds the value entry.
+    expect((await readThroughCache(deps, KEY, stale(60_000))).cache).toBe(
+      "stale",
+    );
   });
 });
 

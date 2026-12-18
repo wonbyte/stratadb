@@ -19,7 +19,13 @@
 // What must hold (THREAT-MODEL.md, I45):
 // - no write is admitted once the suspension is set;
 // - once the suspension answers `drained: true`, no write of the client
-//   lands.
+//   lands, but for one thing this model leaves out: a write whose
+//   outcome its caller saw as unknown (a timeout or a 503 after the
+//   write reached a coordinator) may still be settled later by that
+//   coordinator, a transfer's or a multi-slot commit's two-phase commit
+//   finishing from its record, as for any client (I45 says so). Its
+//   ticket ended with the Worker's answer; the coordinator's settling is
+//   the decision taken before, not a new write.
 //
 // Abstracted away: the clock (a ticket's lease is modelled by when it may
 // lapse: only once its write can no longer land), budgets (a refusal over

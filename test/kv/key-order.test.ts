@@ -20,7 +20,7 @@ import {
   uniqueOnShard,
 } from "../support/helpers";
 import { instantBetween } from "../support/clock";
-import { forAll, type Gen } from "../support/fuzz";
+import { Gen } from "../support/fuzz";
 
 /** A small seeded generator, so a failure can be replayed from its seed. */
 function random(seed: number): () => number {
@@ -134,43 +134,39 @@ describe("compareKeys", () => {
     };
     const piece = (gen: Gen): string =>
       gen.join(gen.int(4), () => String.fromCodePoint(codePoint(gen)));
-    const pairs: [string, string][] = [];
-    await forAll(
-      "key pairs",
-      { seeds: SEEDS, cases: 300 },
-      (gen) => {
+    const shard = await freshShard();
+    for (const seed of SEEDS) {
+      const gen = new Gen(seed);
+      const pairs = Array.from({ length: 300 }, (): [string, string] => {
         const shared = piece(gen);
         const a = shared + piece(gen);
-        return [a, gen.chance(0.1) ? a : shared + piece(gen)] as const;
-      },
-      ([a, b]) => {
-        pairs.push([a, b]);
-      },
-    );
-    const shard = await freshShard();
-    const sqlite = await runInDurableObject(shard, (_instance: Shard, state) =>
-      pairs.map(([a, b]) => {
-        const row = state.storage.sql
-          .exec<{ order: number }>(
-            'SELECT CASE WHEN ? < ? THEN -1 WHEN ? = ? THEN 0 ELSE 1 END AS "order"',
-            a,
-            b,
-            a,
-            b,
-          )
-          .one();
-        return row.order;
-      }),
-    );
-    pairs.forEach(([a, b], index) => {
-      expect(
-        Math.sign(compareKeys(a, b)),
-        `pair ${index} of seeds ${SEEDS.join(", ")}: ${JSON.stringify([a, b])}`,
-      ).toBe(sqlite[index]);
-      expect(Math.sign(compareKeys(b, a))).toBe(
-        -(sqlite[index] as number) || 0,
+        return [a, gen.chance(0.1) ? a : shared + piece(gen)];
+      });
+      // semguard: -typescript/no-await-in-loop -- one batch of SQLite comparisons per seed
+      const sqlite = await runInDurableObject(
+        shard,
+        (_instance: Shard, state) =>
+          pairs.map(
+            ([a, b]) =>
+              state.storage.sql
+                .exec<{ order: number }>(
+                  'SELECT CASE WHEN ? < ? THEN -1 WHEN ? = ? THEN 0 ELSE 1 END AS "order"',
+                  a,
+                  b,
+                  a,
+                  b,
+                )
+                .one().order,
+          ),
       );
-    });
+      pairs.forEach(([a, b], index) => {
+        const where = `seed ${seed}, case ${index}: ${JSON.stringify([a, b])}`;
+        expect(Math.sign(compareKeys(a, b)), where).toBe(sqlite[index]);
+        expect(Math.sign(compareKeys(b, a)), where).toBe(
+          -(sqlite[index] as number) || 0,
+        );
+      });
+    }
   });
 });
 

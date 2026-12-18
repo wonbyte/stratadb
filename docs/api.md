@@ -489,6 +489,10 @@ policy, and takes effect within about 10 seconds for any other.**
   claim, extend, enqueue or mint.
 - A change set it proposed cannot be approved while it is suspended
   (403 `client_suspended`; rejecting it still works): resume it first.
+  One approved before the suspension whose commit had not finished is
+  still applied when the coordinator repeats the commit; reject pending
+  change sets you do not want applied, and check `GET /admin/changesets`
+  for approved ones.
 - The answer is `{ "client", "suspended": true, "since", "until",
 "scope", "exact", "effectiveBy", "drained", "inFlight" }`: `exact`
   says which kind of client it is; `effectiveBy` is, for an exact
@@ -894,6 +898,10 @@ the prefix (or, for `semantic` and `hybrid`, when no vector index does,
 or the deployment has no `AI` and `SEARCH_VECTORS` bindings), and 503
 `unavailable` when a shard did not answer: no partial results are
 returned as if they were whole.
+A prefix an operator has just indexed is searchable at once through the
+Worker that served the `PUT /admin/search`, and within 30 seconds
+everywhere: a Worker may answer `search_unavailable` for a search the
+shards refused less than 30 seconds before without asking them again.
 
 Text is taken from the indexed fields of each value: every string and
 number of a JSON value (or the text itself when it is not JSON), or only
@@ -1284,6 +1292,10 @@ stale. Each response says how it was served in `x-stratadb-cache`:
 | `hit`    | the shard confirmed the version; the value came from the cache |
 | `stale`  | served from the cache alone, because the client allowed it     |
 | `bypass` | the cache was not used (snapshot read, or switched off)        |
+
+A value of at most 1,024 characters is always sent by the shard with its
+version check (`miss`): looking it up in the cache would cost more than
+sending it.
 
 By default every read is confirmed with the shard, so it is exactly as
 fresh as an uncached read; a `GET` with `If-None-Match` answers 304 when

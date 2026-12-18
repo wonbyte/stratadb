@@ -8,3 +8,10 @@ export async function clockPast(time: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 1));
   }
 }
+
+export const START_EARLY_TIMEOUT_MS = 30_000;
+
+export async function startEarlyInBudgetWindow(): Promise<number> {
+  await clockPast(Date.now());
+  return Date.now();
+}

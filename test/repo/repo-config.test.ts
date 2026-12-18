@@ -212,6 +212,7 @@ describe("workflows", () => {
     expect(Object.keys(files).sort()).toEqual([
       "../../.github/workflows/ci.yml",
       "../../.github/workflows/client.yml",
+      "../../.github/workflows/rollback.yml",
     ]);
   });
 
@@ -380,11 +381,13 @@ describe("workflows", () => {
     ).toEqual(["a: no timeout-minutes", "a: not on a GitHub-hosted runner"]);
   });
 
-  it("gives CI only a read token and no secret", () => {
-    const ci = files["../../.github/workflows/ci.yml"] ?? "";
-    expect(ci).toMatch(/^permissions:\n {2}contents: read\n\n/m);
-    expect(ci).not.toMatch(/secrets\./);
-    expect(ci).not.toMatch(/^\s+permissions:/m);
+  it("gives CI and the rollback runs only a read token and no secret", () => {
+    for (const name of ["ci.yml", "rollback.yml"]) {
+      const text = files[`../../.github/workflows/${name}`] ?? "";
+      expect(text, name).toMatch(/^permissions:\n {2}contents: read\n\n/m);
+      expect(text, name).not.toMatch(/secrets\./);
+      expect(text, name).not.toMatch(/^\s+permissions:/m);
+    }
   });
 
   // Expand-then-contract is checked, not only argued (CONTRIBUTING.md,
@@ -400,5 +403,10 @@ describe("workflows", () => {
     expect(JSON.parse(packageText).scripts.rollback).toBe(
       "node scripts/rollback-check.mjs",
     );
+    // And against several releases back, on a schedule.
+    const nightly = files["../../.github/workflows/rollback.yml"] ?? "";
+    expect(nightly).toMatch(/^ {2}schedule:/m);
+    expect(nightly).toMatch(/npm run rollback -- --bases [0-9]+/);
+    expect(nightly).toMatch(/fetch-depth: 0/);
   });
 });

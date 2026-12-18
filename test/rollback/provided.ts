@@ -5,10 +5,18 @@ declare module "vitest" {
     rollbackSink: string;
     /** The read phase: the other release's snapshot, as JSON. */
     rollbackDump: string;
-    /** Whether steps whose route this release lacks may be skipped. */
-    rollbackLenient: boolean;
+    /**
+     * The features of the release running the phase (workload.ts
+     * `FEATURES`), from its tree; absent outside the check (all).
+     */
+    rollbackFeatures?: string[];
     /** This release's own test files the read phase runs too. */
     rollbackSlice: string[];
+    /**
+     * Whether this read phase is a rollback (the older release reading
+     * the newer's storage) or a deploy (the newer reading the older's).
+     */
+    rollbackDirection: "rollback" | "deploy";
     /** A fixtures.ts contract violation to play (the self-test), or "". */
     rollbackMutation: string;
   }

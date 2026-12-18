@@ -118,7 +118,21 @@ export const VALUE_TTL_SECONDS = 3_600;
  */
 export const POINTER_REFRESH_MS = 5_000;
 
-/** Bumped if the entry formats ever change, so old entries are ignored. */
+/**
+ * A value at most this long (in UTF-16 code units, as `size` counts it) is
+ * fetched from the shard with its version check rather than looked up in
+ * the cache first: one Cache API call fewer for the cost of sending a
+ * small value over RPC. A larger one is still looked up, so that the shard
+ * can withhold it.
+ */
+export const SMALL_VALUE_CHARS = 1_024;
+
+/**
+ * Bumped if the entry formats ever change incompatibly, so old entries are
+ * ignored. Adding an optional field (`size`) is compatible both ways: an
+ * older reader ignores it, and this one reads an entry without it as
+ * before.
+ */
 const CACHE_FORMAT = "v1";
 
 /** The Cache API of the data center the Worker is running in. */
@@ -136,6 +150,11 @@ interface Pointer {
   readonly storedAt: number;
   /** When that version expires; null (or absent, in older entries) never. */
   readonly expiresAt?: number | null;
+  /**
+   * The value's length in UTF-16 code units; null (or absent, in older
+   * entries) when not known: a large value in R2, or no value.
+   */
+  readonly size?: number | null;
 }
 
 function pointerUrl(origin: string, key: string): string {
@@ -180,7 +199,7 @@ async function readPointer(
     return null;
   }
   try {
-    const { version, snapshot, storedAt, expiresAt } =
+    const { version, snapshot, storedAt, expiresAt, size } =
       await response.json<Record<string, unknown>>();
     if (
       (version === null || typeof version === "number") &&
@@ -188,9 +207,16 @@ async function readPointer(
       typeof storedAt === "number" &&
       (expiresAt === undefined ||
         expiresAt === null ||
-        typeof expiresAt === "number")
+        typeof expiresAt === "number") &&
+      (size === undefined || size === null || typeof size === "number")
     ) {
-      return { version, snapshot, storedAt, expiresAt: expiresAt ?? null };
+      return {
+        version,
+        snapshot,
+        storedAt,
+        expiresAt: expiresAt ?? null,
+        size: size ?? null,
+      };
     }
   } catch {
     // Not JSON: treat as absent.
@@ -281,22 +307,46 @@ function putInBackground(
   );
 }
 
-/** Records what the shard just confirmed, for later readers. */
+/** Whether a pointer says its value is small enough to skip the lookup. */
+function smallValue(pointer: Pointer): boolean {
+  const size = pointer.size ?? null;
+  return size !== null && size <= SMALL_VALUE_CHARS;
+}
+
+/**
+ * Records what the shard just confirmed, for later readers.
+ * `valueMissing`: the value entry was looked up and not found.
+ */
 function remember(
   deps: ReadDeps,
   key: string,
   latest: LatestRead,
   previous: Pointer | null,
   options: ReadOptions,
+  valueMissing: boolean,
 ): void {
   const { item, snapshot } = latest;
+  const now = deps.now();
+  const pointerIsFresh =
+    previous !== null &&
+    previous.version === item.version &&
+    snapshot <= previous.snapshot &&
+    now - previous.storedAt < POINTER_REFRESH_MS;
+  const writePointer = !pointerIsFresh && options.pointerTtlSeconds > 0;
   // A large value's bytes live in R2 and are not copied into the cache;
-  // without a value entry, its readers always ask the shard.
+  // without a value entry, its readers always ask the shard. A small value
+  // is sent by the shard on every read (no lookup first), so its entry is
+  // written only with its pointer, when its version is new, or when a
+  // lookup found it missing: not once per read.
   if (
     !latest.unchanged &&
     item.version !== null &&
     item.value !== null &&
-    (item.blob ?? null) === null
+    (item.blob ?? null) === null &&
+    (writePointer ||
+      valueMissing ||
+      previous === null ||
+      previous.version !== item.version)
   ) {
     putInBackground(
       deps,
@@ -304,13 +354,7 @@ function remember(
       cacheable(item.value, VALUE_TTL_SECONDS),
     );
   }
-  const now = deps.now();
-  const pointerIsFresh =
-    previous !== null &&
-    previous.version === item.version &&
-    snapshot <= previous.snapshot &&
-    now - previous.storedAt < POINTER_REFRESH_MS;
-  if (pointerIsFresh || options.pointerTtlSeconds <= 0) {
+  if (!writePointer) {
     return;
   }
   // The cache has no compare-and-set, so a slow write can still replace a
@@ -322,6 +366,10 @@ function remember(
     snapshot,
     storedAt: now,
     expiresAt: item.expiresAt ?? null,
+    size:
+      item.value !== null && (item.blob ?? null) === null
+        ? item.value.length
+        : null,
   };
   putInBackground(
     deps,
@@ -352,15 +400,19 @@ export async function readThroughCache(
 
   // Only claim to know a version if its value is really in the cache;
   // otherwise the shard would withhold a value this Worker cannot supply.
+  // A small value is not looked up: the shard sends it (SMALL_VALUE_CHARS).
   const knownVersion = pointer?.version ?? null;
-  const knownValue =
-    knownVersion === null || valueMissed
-      ? null
-      : await readValue(deps, key, knownVersion);
+  const lookUp =
+    pointer !== null &&
+    knownVersion !== null &&
+    !valueMissed &&
+    !smallValue(pointer);
+  const knownValue = lookUp ? await readValue(deps, key, knownVersion) : null;
+  const valueMissing = valueMissed || (lookUp && knownValue === null);
   let latest = await deps.loadLatest(knownValue === null ? null : knownVersion);
   if (latest.unchanged && knownValue !== null) {
     if (await matchesDigest(knownValue, latest.digest ?? null)) {
-      remember(deps, key, latest, pointer, options);
+      remember(deps, key, latest, pointer, options, false);
       return {
         item: { ...latest.item, value: knownValue },
         snapshot: latest.snapshot,
@@ -371,8 +423,10 @@ export async function readThroughCache(
     // again for the value itself, and overwrite the bad entry with it.
     log("warn", "cache entry does not match the shard; ignored", {});
     latest = await deps.loadLatest(null);
+    remember(deps, key, latest, pointer, options, true);
+    return { item: latest.item, snapshot: latest.snapshot, cache: "miss" };
   }
-  remember(deps, key, latest, pointer, options);
+  remember(deps, key, latest, pointer, options, valueMissing);
   return { item: latest.item, snapshot: latest.snapshot, cache: "miss" };
 }
 

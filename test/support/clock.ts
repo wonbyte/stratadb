@@ -33,6 +33,24 @@ export function runtimeNow(): number {
 
 let probes = 0;
 
+/** How far past a window's boundary `startEarlyInWindow` wakes. */
+const WAKE_MARGIN_MS = 100;
+
+/**
+ * The timeout a hook that calls a `startEarlyIn*` helper passes
+ * (`beforeEach(startEarlyInBudgetWindow, START_EARLY_TIMEOUT_MS)`):
+ * vitest's default hook timeout, 10 seconds, is shorter than the wait,
+ * which would make the hook fail near the end of every window, the flake
+ * the wait is there to remove (semguard `tests-inject-time` checks it).
+ * The helper's wait leaves at least WORK_MS of it for the hook's or the
+ * test's own work. A test calling one is bounded by `testTimeout` (vitest.config.ts),
+ * the same 30 seconds.
+ */
+export const START_EARLY_TIMEOUT_MS = 30_000;
+
+/** What a start-early wait leaves of START_EARLY_TIMEOUT_MS for the work. */
+const WORK_MS = 10_000;
+
 /**
  * Resolves once `runtimeNow()` is past `time`. workerd moves its clock only
  * across I/O, so each turn reads a KV key that is not there: no timer.
@@ -61,11 +79,24 @@ export async function instantBetween(): Promise<number> {
 /**
  * Measures how long something took on the runtime's clock: for an upper
  * bound on a bounded operation (a long poll returning early, a check that
- * must stay fast), never for an exact duration.
+ * must stay fast), never for an exact duration. workerd moves its clock
+ * only across I/O, so both the start and each reading cross some (a KV
+ * read): a reading after nothing but synchronous work would be 0, and a
+ * bound on it would pass whatever the work took.
  */
-export function stopwatch(): () => number {
+export async function stopwatch(): Promise<() => Promise<number>> {
+  await crossIo();
   const started = Date.now();
-  return () => Date.now() - started;
+  return async () => {
+    await crossIo();
+    return Date.now() - started;
+  };
+}
+
+/** Lets workerd's clock catch up with real time: one KV read. */
+async function crossIo(): Promise<void> {
+  probes += 1;
+  await env.CONFIG.get(`clock-probe-${probes}`);
 }
 
 /**
@@ -80,11 +111,14 @@ export async function startEarlyInWindow(
   periodMs: number,
   minRemainingMs: number,
 ): Promise<number> {
+  if (minRemainingMs + WAKE_MARGIN_MS > START_EARLY_TIMEOUT_MS - WORK_MS) {
+    throw new Error("the wait could outlast the hook or test around it");
+  }
   const remaining = periodMs - (Date.now() % periodMs);
   if (remaining < minRemainingMs) {
     // A little past the boundary, so clock skew between this isolate and
     // whatever counts the window cannot leave the burst in the old one.
-    await scheduler.wait(remaining + 100);
+    await scheduler.wait(remaining + WAKE_MARGIN_MS);
   }
   return Math.floor(Date.now() / periodMs);
 }

@@ -8,6 +8,7 @@ import {
 } from "../../src/core/config";
 import type { Account } from "../../src/ledger/ledger";
 import { cacheOrigin } from "../../src/routes/kv";
+import { SMALL_VALUE_CHARS } from "../../src/kv/read-cache";
 import {
   call,
   callJson,
@@ -67,29 +68,40 @@ async function setConfig(config: Partial<RuntimeConfig>): Promise<Response> {
 }
 
 describe("cached key-value reads", () => {
+  // Values longer than SMALL_VALUE_CHARS: a smaller one is sent by the
+  // shard with its version check, never looked up (read-cache.ts).
+  const ONE = "one".padEnd(SMALL_VALUE_CHARS + 1, ".");
+  const TWO = "two".padEnd(SMALL_VALUE_CHARS + 1, ".");
+
   it("misses once, then hits, and a write is visible immediately", async () => {
     const key = unique("k");
-    await put(key, "one");
+    await put(key, ONE);
 
-    expect(await get(key)).toMatchObject({ body: "one", cache: "miss" });
-    expect(await get(key)).toMatchObject({ body: "one", cache: "hit" });
+    expect(await get(key)).toMatchObject({ body: ONE, cache: "miss" });
+    expect(await get(key)).toMatchObject({ body: ONE, cache: "hit" });
 
-    await put(key, "two");
+    await put(key, TWO);
     // Confirmed reads never return the old value, cached or not.
-    expect(await get(key)).toMatchObject({ body: "two", cache: "miss" });
-    expect(await get(key)).toMatchObject({ body: "two", cache: "hit" });
+    expect(await get(key)).toMatchObject({ body: TWO, cache: "miss" });
+    expect(await get(key)).toMatchObject({ body: TWO, cache: "hit" });
   });
 
   it("makes the hit rate measurable from the response header", async () => {
-    const key = unique("k");
-    await put(key, "v");
     const READS = 20;
-    const statuses = new Map<string, number>();
-    for (let read = 0; read < READS; read++) {
-      const { cache } = await get(key);
-      statuses.set(cache ?? "none", (statuses.get(cache ?? "none") ?? 0) + 1);
+    async function statusesOf(value: string): Promise<Record<string, number>> {
+      const key = unique("k");
+      await put(key, value);
+      const statuses = new Map<string, number>();
+      for (let read = 0; read < READS; read++) {
+        // semguard: -typescript/no-await-in-loop -- reads one after the other
+        const { cache } = await get(key);
+        statuses.set(cache ?? "none", (statuses.get(cache ?? "none") ?? 0) + 1);
+      }
+      return Object.fromEntries(statuses);
     }
-    expect(Object.fromEntries(statuses)).toEqual({ miss: 1, hit: READS - 1 });
+    expect(await statusesOf(ONE)).toEqual({ miss: 1, hit: READS - 1 });
+    // A small value always comes from the shard.
+    expect(await statusesOf("v")).toEqual({ miss: READS });
   });
 
   it("reports the snapshot of every read and write", async () => {

@@ -22,6 +22,7 @@ import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, type RuntimeConfig } from "../../src/core/config";
 import { pkceChallenge } from "../../src/worker/oauth";
+import { SMALL_VALUE_CHARS } from "../../src/kv/read-cache";
 import { allShardNames, shardStub } from "../support/cluster";
 import { runtimeNow } from "../support/clock";
 import {
@@ -46,7 +47,16 @@ const ORIGIN = "https://stratadb.test";
  * not listed is 0.
  */
 const BUDGETS: Readonly<Record<string, Cost>> = {
+  // A small value: the pointer only, the shard sends the value with its
+  // version check (read-cache.ts SMALL_VALUE_CHARS).
   "GET /kv (default)": {
+    "cache match": 1,
+    "objects Shard": 1,
+    "rpc Shard.readLatest": 1,
+    "sql Shard": 4,
+  },
+  // A larger value: the pointer and the value, which the shard confirms.
+  "GET /kv (larger value)": {
     "cache match": 2,
     "objects Shard": 1,
     "rpc Shard.readLatest": 1,
@@ -138,6 +148,9 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Shard.searchText": 4,
     "sql Shard": 32,
   },
+  // Refused from the published prefixes and the isolate's last refusal
+  // (src/worker/search-coverage.ts): no shard is asked.
+  "POST /search (another prefix indexed)": {},
   "PUT /kv (search on for the prefix)": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
@@ -155,7 +168,7 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "sql Budget": 1,
   },
   "POST /mcp kv_get (API_TOKEN)": {
-    "cache match": 2,
+    "cache match": 1,
     "objects Shard": 1,
     "rpc Shard.readLatest": 1,
     "sql Shard": 4,
@@ -454,6 +467,16 @@ describe("key-value", () => {
     await costOf("GET /kv (default)", () =>
       request("GET", `/kv/${encodeURIComponent(k)}`, env.API_TOKEN),
     );
+    const larger = key("get-larger");
+    await (
+      await call(`/kv/${encodeURIComponent(larger)}`, {
+        method: "PUT",
+        body: "v".repeat(SMALL_VALUE_CHARS + 1),
+      })
+    ).body?.cancel();
+    await costOf("GET /kv (larger value)", () =>
+      request("GET", `/kv/${encodeURIComponent(larger)}`, env.API_TOKEN),
+    );
     await costOf("GET /kv (max-stale, cached)", () =>
       request("GET", `/kv/${encodeURIComponent(k)}`, env.API_TOKEN, undefined, {
         "cache-control": "max-stale=30",
@@ -615,6 +638,15 @@ describe("search, whoami, MCP", () => {
     await (
       await call("/kv/cost-doc/a", { method: "PUT", body: "alpha words" })
     ).body?.cancel();
+    await costOf(
+      "POST /search (another prefix indexed)",
+      () =>
+        request("POST", "/search", env.API_TOKEN, {
+          query: "anything",
+          prefix: "cost-none/",
+        }),
+      expectStatus(409),
+    );
     await costOf("PUT /kv (search on for the prefix)", () =>
       request("PUT", `/kv/cost-doc/${serial++}`, env.API_TOKEN, "beta words"),
     );

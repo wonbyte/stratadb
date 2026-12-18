@@ -53,6 +53,9 @@ that `package.json` allows), and **rollback** (`npm run rollback`: the
 previous release, the pull request's base or the commit before a push,
 run on the storage this code wrote and the other way round; a fast slice
 of the old release's tests on pull requests, the full one on `main`).
+`.github/workflows/rollback.yml` runs the rollback check nightly (and on
+demand) against each of the last five merges to `main`, since a deploy
+may be rolled back past more than one.
 All run on GitHub-hosted runners with a read-only `GITHUB_TOKEN`, actions
 pinned by commit and no secret; `test/repo/repo-config.test.ts` checks
 that they stay so.

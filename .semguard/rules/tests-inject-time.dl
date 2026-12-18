@@ -13,7 +13,18 @@
 % without an argument, `setTimeout`, `setInterval` or `scheduler.wait`; a
 % real wait none of the helpers covers (showing that nothing happens over
 % an interval) carries a `// semguard: -tests-inject-time -- <reason>`
-% comment. Tests run nothing in production, so no THREAT-MODEL id: it keeps
+% comment. The clock objects are caught through `globalThis.`, through an
+% alias (`const D = Date; D.now()`, `const clock = Date.now; clock()`,
+% `const { now } = Date; now()`, `const wait = scheduler.wait`), and as
+% `Date()` without `new` and `new Date(undefined)`. Aliases are matched by
+% name within the file, which can only report too much. Not caught: a
+% clock passed through a function's parameter or an object's property, a
+% computed member (`Date["now"]`), `Reflect.apply`, and an alias made in
+% one file and used in another; review those in a diff. A hook that calls
+% a `startEarlyIn*` helper, which can wait about 15 seconds, passes
+% `START_EARLY_TIMEOUT_MS` as its timeout: vitest's default for hooks is
+% 10 seconds, and the hook would fail near the end of every window.
+% Tests run nothing in production, so no THREAT-MODEL id: it keeps
 % the tests that check the invariants deterministic. CONTRIBUTING.md,
 % "Security rules".
 
@@ -23,36 +34,134 @@ checked(File) :-
   !clock_module(File).
 clock_module("test/support/clock.ts").
 
-% `X.now()` for X in Date, performance.
-found(File, Line, Clock) :-
-  ts:expr(C, _, call, now, File, Line),
-  checked(File),
-  ts:operand(C, 0, M),
-  ts:expr(M, _, member, now, _, _),
-  ts:operand(M, 0, O),
-  ts:expr(O, _, name, Clock, _, _),
-  clock_object(Clock).
 clock_object("Date").
 clock_object("performance").
+clock_object("scheduler").
 
-% `new Date()`: now, as a Date.
-found(File, Line, "new Date()") :-
-  ts:expr(N, _, new, "Date", File, Line),
+% The clock functions, and how a finding names them.
+clock_function("Date", "now", "Date.now()").
+clock_function("performance", "now", "performance.now()").
+clock_function("scheduler", "wait", "scheduler.wait").
+
+% An expression that is a clock object: `Date`, `globalThis.Date`, or a
+% name bound in the same file to one (`const D = Date`).
+clock_object_expr(E, Object) :-
+  ts:expr(E, _, name, Object, _, _),
+  clock_object(Object).
+clock_object_expr(E, Object) :-
+  ts:expr(E, _, member, Object, _, _),
+  clock_object(Object),
+  ts:operand(E, 0, G),
+  ts:expr(G, _, name, "globalThis", _, _).
+clock_object_expr(E, Object) :-
+  ts:expr(E, _, name, Name, File, _),
+  object_alias(File, Name, Object).
+object_alias(File, Name, Object) :-
+  ts:binding(B, _, _, Name, File, _),
+  ts:binding_init(B, I),
+  clock_object_expr(I, Object).
+
+% An expression that is a clock function: `Date.now` on any of those.
+clock_function_expr(E, What) :-
+  ts:expr(E, _, member, Method, _, _),
+  ts:operand(E, 0, O),
+  clock_object_expr(O, Object),
+  clock_function(Object, Method, What).
+
+% A name bound in the file to a clock function: `const clock = Date.now`,
+% or destructured from a clock object (`const { now } = Date`).
+function_alias(File, Name, What) :-
+  ts:binding(B, _, _, Name, File, _),
+  ts:binding_init(B, I),
+  clock_function_expr(I, What).
+function_alias(File, Name, What) :-
+  ts:binding(B, _, _, Name, File, _),
+  ts:destructures(B, I),
+  clock_object_expr(I, Object),
+  clock_function(Object, _, What).
+
+% A call of a clock function, directly or through an alias.
+found(File, Line, What) :-
+  ts:expr(C, _, call, _, File, Line),
   checked(File),
-  !ts:argument(N, 0, _).
+  ts:operand(C, 0, F),
+  clock_function_expr(F, What).
+found(File, Line, What) :-
+  ts:expr(C, _, call, Name, File, Line),
+  checked(File),
+  ts:operand(C, 0, F),
+  ts:expr(F, _, name, Name, _, _),
+  function_alias(File, Name, What).
 
-% A real timer: `setTimeout(...)`, `setInterval(...)`, `scheduler.wait(...)`.
+% `Date()` without `new`: now, as a string.
+found(File, Line, "Date()") :-
+  ts:expr(C, _, call, _, File, Line),
+  checked(File),
+  ts:operand(C, 0, F),
+  clock_object_expr(F, "Date").
+
+% `new Date()` and `new Date(undefined)`: now, as a Date.
+found(File, Line, "new Date()") :-
+  ts:expr(N, _, new, _, File, Line),
+  checked(File),
+  new_date(N),
+  !ts:argument(N, 0, _).
+found(File, Line, "new Date(undefined)") :-
+  ts:expr(N, _, new, _, File, Line),
+  checked(File),
+  new_date(N),
+  ts:argument(N, 0, A),
+  ts:expr(A, _, name, "undefined", _, _),
+  !ts:argument(N, 1, _).
+new_date(N) :-
+  ts:expr(N, _, new, "Date", _, _).
+new_date(N) :-
+  ts:operand(N, 0, F),
+  clock_object_expr(F, "Date").
+
+% A real timer: `setTimeout(...)`, `setInterval(...)` (also as
+% `globalThis.setTimeout(...)`).
 found(File, Line, Timer) :-
   ts:expr(_, _, call, Timer, File, Line),
   checked(File),
   timer(Timer).
 timer("setTimeout").
 timer("setInterval").
-found(File, Line, "scheduler.wait") :-
-  ts:expr(C, _, call, wait, File, Line),
-  checked(File),
-  ts:operand(C, 0, M),
-  ts:operand(M, 0, O),
-  ts:expr(O, _, name, scheduler, _, _).
+
+% A start-early helper in a hook that does not pass
+% START_EARLY_TIMEOUT_MS: called in the hook's function, or the hook's
+% function itself.
+found(File, Line, "a start-early wait in a hook without START_EARLY_TIMEOUT_MS") :-
+  ts:expr(H, _, call, Hook, File, Line),
+  startsWith(File, "test/"),
+  hook(Hook),
+  ts:argument(H, 0, Fn),
+  waits_early(Fn),
+  !hook_bounded(H).
+found(File, Line, "a start-early wait in a hook without START_EARLY_TIMEOUT_MS") :-
+  ts:expr(H, _, call, Hook, File, Line),
+  startsWith(File, "test/"),
+  hook(Hook),
+  ts:argument(H, 0, Fn),
+  ts:expr(Fn, _, name, Helper, _, _),
+  start_early(Helper),
+  !hook_bounded(H).
+% A function that calls a start-early helper, itself or in a function
+% nested in it.
+waits_early(Fn) :-
+  ts:expr(_, Fn, call, Helper, _, _),
+  start_early(Helper).
+waits_early(Fn) :-
+  ts:function(Inner, Fn, _, _, _),
+  waits_early(Inner).
+hook_bounded(H) :-
+  ts:argument(H, 1, T),
+  ts:expr(T, _, name, "START_EARLY_TIMEOUT_MS", _, _).
+hook("beforeEach").
+hook("beforeAll").
+hook("afterEach").
+hook("afterAll").
+start_early("startEarlyInWindow").
+start_early("startEarlyInBudgetWindow").
 
 found(File, Line, What)

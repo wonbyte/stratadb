@@ -58,6 +58,69 @@ export interface FeedsConfig {
 /** No feed enabled: what a shard and the Directory start with. */
 export const NO_FEEDS: FeedsConfig = { version: 0, search: [], push: [] };
 
+/**
+ * The search prefixes as the Directory publishes them to Workers KV (the
+ * SHARD_MAP namespace, at SEARCH_PREFIXES_KV_KEY) whenever the settings
+ * change, before it answers the operator: what a Worker reads to refuse a
+ * search that no index covers without asking every shard
+ * (src/worker/search-coverage.ts). A hint, like the shard map: KV is
+ * eventually consistent, so a Worker trusts a refusal it reads here only
+ * as far as search-coverage.ts says.
+ */
+export interface PublishedSearch {
+  /** The settings' version (FeedsConfig.version). */
+  readonly version: number;
+  readonly prefixes: readonly {
+    readonly prefix: string;
+    readonly text: boolean;
+    readonly embed: boolean;
+  }[];
+}
+
+/** The KV key of the published search prefixes. */
+export const SEARCH_PREFIXES_KV_KEY = "search-prefixes";
+
+/** What the Directory publishes of `config`. */
+export function publishedSearchOf(config: FeedsConfig): PublishedSearch {
+  return {
+    version: config.version,
+    prefixes: config.search.map((entry) => ({
+      prefix: entry.prefix,
+      text: entry.text !== null,
+      embed: entry.embed !== null,
+    })),
+  };
+}
+
+/** A published record read back, or null when it is not one. */
+export function parsePublishedSearch(raw: unknown): PublishedSearch | null {
+  if (
+    !isObject(raw) ||
+    typeof raw["version"] !== "number" ||
+    !Array.isArray(raw["prefixes"])
+  ) {
+    return null;
+  }
+  const prefixes: PublishedSearch["prefixes"][number][] = [];
+  const listed: readonly unknown[] = raw["prefixes"];
+  for (const entry of listed) {
+    if (
+      !isObject(entry) ||
+      typeof entry["prefix"] !== "string" ||
+      typeof entry["text"] !== "boolean" ||
+      typeof entry["embed"] !== "boolean"
+    ) {
+      return null;
+    }
+    prefixes.push({
+      prefix: entry["prefix"],
+      text: entry["text"],
+      embed: entry["embed"],
+    });
+  }
+  return { version: raw["version"], prefixes };
+}
+
 /** Most prefixes per feed. */
 export const MAX_FEED_PREFIXES = 64;
 /** Most field paths per spec, and the longest path. */

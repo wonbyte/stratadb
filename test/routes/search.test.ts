@@ -8,7 +8,7 @@
  */
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   overrideFeedBindings,
   type VectorBindings,
@@ -16,7 +16,9 @@ import {
 } from "../../src/backup/feed-bindings";
 import { clearClientCache } from "../../src/worker/clients";
 import { fuseRanks, RRF_K } from "../../src/routes/search";
-import type { Shard } from "../../src/shard/shard";
+import { Shard } from "../../src/shard/shard";
+import { SEARCH_PREFIXES_KV_KEY } from "../../src/backup/feeds";
+import { clearSearchCoverageCache } from "../../src/worker/search-coverage";
 import { allShardNames, shardStub } from "../support/cluster";
 import {
   call,
@@ -222,6 +224,84 @@ describe("POST /search", () => {
     const body = await response.json<ErrorBody>();
     expect(body.error).toBe("search_unavailable");
     expect(body.retryable).toBe(false);
+  });
+
+  describe("a search no index covers", () => {
+    /** Calls `run` and says how many shards it asked. */
+    async function shardsAsked(run: () => Promise<void>): Promise<number> {
+      const spy = vi.spyOn(Shard.prototype, "searchText");
+      try {
+        await run();
+        return spy.mock.calls.length;
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    async function expectStatus(
+      body: Record<string, unknown>,
+      status: number,
+    ): Promise<void> {
+      const response = await search(body);
+      expect(response.status, await response.clone().text()).toBe(status);
+      await response.body?.cancel();
+    }
+
+    it("is refused again without asking the shards, until a prefix is indexed", async () => {
+      // Some other prefix indexed: the Directory publishes the record.
+      await enable("search", `${unique("other")}/`);
+      clearSearchCoverageCache();
+      const prefix = `${unique("uncovered")}/`;
+      const body = { query: "words", prefix };
+      expect(await shardsAsked(() => expectStatus(body, 409))).toBeGreaterThan(
+        0,
+      );
+      expect(await shardsAsked(() => expectStatus(body, 409))).toBe(0);
+      // Another prefix, or another mode, is asked once.
+      expect(
+        await shardsAsked(() =>
+          expectStatus({ ...body, prefix: `${prefix}x/` }, 409),
+        ),
+      ).toBeGreaterThan(0);
+      // Indexed now: served at once, by the shards.
+      await enable("search", prefix);
+      await putKey(`${prefix}a`, "some words");
+      expect(await shardsAsked(() => expectStatus(body, 200))).toBeGreaterThan(
+        0,
+      );
+    });
+
+    it("asks the shards every time while the prefixes are not published", async () => {
+      clearSearchCoverageCache();
+      await env.SHARD_MAP.delete(SEARCH_PREFIXES_KV_KEY);
+      const body = { query: "words", prefix: `${unique("unpublished")}/` };
+      for (let round = 0; round < 2; round++) {
+        // semguard: -typescript/no-await-in-loop -- in order: each must ask the shards
+        expect(
+          await shardsAsked(() => expectStatus(body, 409)),
+        ).toBeGreaterThan(0);
+      }
+    });
+
+    it("serves a prefix the published record misses", async () => {
+      // As after a failed publish, or settings an older release changed.
+      const prefix = `${unique("missed")}/`;
+      await enable("search", prefix);
+      await putKey(`${prefix}a`, "some words");
+      const published = await env.SHARD_MAP.get<{ version: number }>(
+        SEARCH_PREFIXES_KV_KEY,
+        "json",
+      );
+      expect(published?.version).toBeGreaterThan(0);
+      await env.SHARD_MAP.put(
+        SEARCH_PREFIXES_KV_KEY,
+        JSON.stringify({ version: published?.version, prefixes: [] }),
+      );
+      clearSearchCoverageCache();
+      const body = { query: "words", prefix };
+      await expectStatus(body, 200);
+      await expectStatus(body, 200);
+    });
   });
 
   it("refuses a malformed request before anything is asked", async () => {

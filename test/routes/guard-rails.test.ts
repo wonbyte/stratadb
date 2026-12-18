@@ -29,15 +29,17 @@ import {
   uniqueOnShard,
   type ErrorBody,
 } from "../support/helpers";
-import { runtimeNow, startEarlyInBudgetWindow } from "../support/clock";
+import {
+  runtimeNow,
+  START_EARLY_TIMEOUT_MS,
+  startEarlyInBudgetWindow,
+} from "../support/clock";
 
 type WorkerRequest = Parameters<typeof worker.fetch>[0];
 
 // Budgets count in hour and day windows: every test here starts far
 // enough from the end of one to stay inside it.
-beforeEach(async () => {
-  await startEarlyInBudgetWindow();
-});
+beforeEach(startEarlyInBudgetWindow, START_EARLY_TIMEOUT_MS);
 
 afterEach(() => {
   clearChildCache();

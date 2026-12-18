@@ -20,6 +20,7 @@ import { slotOf } from "../../src/slots/partition";
 import { encodeChangeCursor } from "../../src/routes/kv";
 import {
   runtimeNow,
+  START_EARLY_TIMEOUT_MS,
   startEarlyInBudgetWindow,
   stopwatch,
 } from "../support/clock";
@@ -300,7 +301,7 @@ describe("client: change feed", () => {
     const db = client({ timeoutMs: 1_000, retries: 0 });
     const prefix = `{${unique("changes-wait")}}:`;
     const start = await db.kv.changes(prefix);
-    const elapsed = stopwatch();
+    const elapsed = await stopwatch();
     const page = await db.kv.changes(prefix, {
       cursor: start.cursor,
       waitSeconds: 2,
@@ -308,7 +309,7 @@ describe("client: change feed", () => {
     expect(page.changes).toEqual([]);
     expect(page.cursor).toBe(start.cursor);
     // The server held it for the wait: the attempt outlived timeoutMs.
-    expect(elapsed()).toBeGreaterThanOrEqual(1_000);
+    expect(await elapsed()).toBeGreaterThanOrEqual(1_000);
   });
 
   it("waits no longer than its attempts' time limit allows", () => {
@@ -1133,9 +1134,7 @@ describe("client: ledger", () => {
 
 describe("client: guard rails", () => {
   // Budgets count in hour windows: each test stays inside one.
-  beforeEach(async () => {
-    await startEarlyInBudgetWindow();
-  });
+  beforeEach(startEarlyInBudgetWindow, START_EARLY_TIMEOUT_MS);
 
   async function policyClient(
     policy: unknown,

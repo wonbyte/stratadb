@@ -18,8 +18,8 @@ Analytics Engine (metrics) and the Cache API (read cache).
 This repository runs no deployment. Operators deploy it by hand to their
 own accounts with Cloudflare's `cf` CLI (`cloudflare.config.ts` is the
 configuration; Wrangler stays for secrets, `wrangler tail` and
-rollbacks, and is what `cf` bundles with). GitHub Actions only builds and tests (`ci.yml`) and
-publishes the client to npm (`client.yml`).
+rollbacks, and is what `cf` bundles with). GitHub Actions only builds and tests (`ci.yml`, and
+the nightly rollback check, `rollback.yml`) and publishes the client to npm (`client.yml`).
 
 ## Commands
 
@@ -38,6 +38,7 @@ scripts/semguard.sh query '<datalog>'      # try a query
 scripts/semguard.sh facts --file src/x.ts  # what the rules see in a file
 npm run types              # after any change to cloudflare.config.ts
 npm run rollback           # the previous release on the new code's storage, and back (not in check)
+npm run rollback -- --bases 5     # against each of the last 5 merges (nightly: rollback.yml)
 npm run rollback -- --self-test   # the rollback check failing on a broken migration, as it must
 npx vitest run test/routes/cost-budgets.test.ts   # per-request costs; prints the table to copy
 npm run format             # prettier --write .
@@ -80,7 +81,8 @@ A request's path:
   `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
   `ledger.ts`, `undo.ts` (`POST /kv-undo`), `leases.ts`, `queues.ts`,
   `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `search.ts`
-  (`POST /search`) (data); `mcp.ts`
+  (`POST /search`; a search no index covers is refused from
+  `src/worker/search-coverage.ts`) (data); `mcp.ts`
   (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
   `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,
@@ -146,7 +148,10 @@ Around the code:
   (shared helpers, fault injection, the linearizability checker; `clock.ts`
   the only clock and real waits, `fuzz.ts` seeded property inputs, `cost.ts`
   per-request cost counting), `test/rollback/` (the rollback check's
-  workload, snapshot and phases; `contract.test.ts` runs in the suite).
+  workload, snapshot and phases; `rpc.ts` records and replays Durable
+  Object RPCs, `cache.ts` carries Cache API entries, `mixed.phase.ts`
+  runs this Worker before older objects; `contract.test.ts` runs in the
+  suite and breaks each of the workload's checks once).
   `specs/`: spock models of the protocols.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.

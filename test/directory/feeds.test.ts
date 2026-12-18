@@ -5,8 +5,13 @@
  * without holding up anything else.
  */
 import { runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { unwrap } from "../../src/core/errors";
+import {
+  parsePublishedSearch,
+  SEARCH_PREFIXES_KV_KEY,
+} from "../../src/backup/feeds";
 import { INITIAL_SHARD_COUNT, shardNames } from "../../src/cluster/shard-map";
 import type { Directory } from "../../src/directory/directory";
 import {
@@ -64,6 +69,36 @@ describe("feed settings", () => {
       const status = unwrap(await shardStub(name).feedStatus());
       expect(status.version, name).toBe(1);
     }
+  });
+
+  it("publish the search prefixes to KV before answering", async () => {
+    await env.SHARD_MAP.delete(SEARCH_PREFIXES_KV_KEY);
+    await directory().setFeedPrefix(SEARCH);
+    expect(
+      parsePublishedSearch(
+        await env.SHARD_MAP.get(SEARCH_PREFIXES_KV_KEY, "json"),
+      ),
+    ).toEqual({
+      version: 1,
+      prefixes: [{ prefix: "notes/", text: true, embed: false }],
+    });
+    // A push prefix leaves the record as it is.
+    await directory().setFeedPrefix({
+      feed: "push",
+      prefix: "orders/",
+      settings: { prefix: "orders/", values: true },
+    });
+    expect(
+      parsePublishedSearch(
+        await env.SHARD_MAP.get(SEARCH_PREFIXES_KV_KEY, "json"),
+      )?.version,
+    ).toBe(1);
+    await directory().setFeedPrefix({ ...SEARCH, settings: null });
+    expect(
+      parsePublishedSearch(
+        await env.SHARD_MAP.get(SEARCH_PREFIXES_KV_KEY, "json"),
+      ),
+    ).toEqual({ version: 3, prefixes: [] });
   });
 
   it("reach every shard, and a move's target before it imports", async () => {
@@ -153,12 +188,12 @@ describe("feed settings", () => {
         })) as unknown as Directory["shard"];
         instance["feedSyncDeadlineMs"] = () => 20;
         await state.storage.deleteAlarm();
-        const elapsed = stopwatch();
+        const elapsed = await stopwatch();
         await instance.alarm();
         return {
           order,
           tries,
-          took: elapsed(),
+          took: await elapsed(),
           alarm: await state.storage.getAlarm(),
         };
       },

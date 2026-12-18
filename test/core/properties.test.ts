@@ -8,7 +8,6 @@
  * and input. (compareKeys against SQLite: test/kv/key-order.test.ts.)
  */
 
-import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { DomainError } from "../../src/core/errors";
 import { compileSchema, validateJson } from "../../src/core/json-schema";
@@ -21,7 +20,7 @@ import {
   validatePrefix,
 } from "../../src/core/validation";
 import { decodePath } from "../../src/routes/data";
-import { clockPast, runtimeNow } from "../support/clock";
+import { stopwatch } from "../support/clock";
 import { forAll, type Gen } from "../support/fuzz";
 
 const SEEDS = [1, 2, 3, 20261218];
@@ -161,8 +160,7 @@ describe("safe patterns", () => {
   it("take time linear in the text, where RegExp backtracks", async () => {
     // Each of these takes RegExp exponential or high-polynomial time on
     // a few dozen characters ending in a mismatch (do not run them
-    // there). workerd moves its clock only across I/O, so the time is
-    // read on each side of a KV read.
+    // there). The stopwatch crosses I/O on each side, so it measures.
     const adversarial = [
       "(a+)+$",
       "(a|aa)+$",
@@ -180,15 +178,27 @@ describe("safe patterns", () => {
         `${"1".repeat(20_000)}!`,
         `${"ab ".repeat(7_000)}!`,
       ]) {
-        await clockPast(runtimeNow());
-        const started = runtimeNow();
+        const elapsed = await stopwatch();
         safe.test(sample);
-        await env.CONFIG.get("properties-clock-probe");
         // 20,000 characters times at most 512 states: well under this
         // on any machine; a backtracking engine would not finish.
-        expect(runtimeNow() - started, source).toBeLessThan(2_000);
+        expect(await elapsed(), source).toBeLessThan(2_000);
       }
     }
+  });
+});
+
+describe("the stopwatch", () => {
+  it("sees synchronous work, which workerd's clock alone does not", async () => {
+    // Without crossing I/O, Date.now() reads the same before and after
+    // this loop, and every time bound above would pass vacuously.
+    const elapsed = await stopwatch();
+    let sum = 0;
+    for (let index = 0; index < 20_000_000; index++) {
+      sum = (sum + index) % 1_000_003;
+    }
+    expect(sum).toBeGreaterThanOrEqual(0);
+    expect(await elapsed()).toBeGreaterThan(0);
   });
 });
 

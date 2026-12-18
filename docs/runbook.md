@@ -247,7 +247,9 @@ GROUP BY caller, colo
 ORDER BY requests DESC
 ```
 
-Cache hit rate of key-value reads:
+Cache hit rate of key-value reads (a value of at most 1,024 characters
+is always a `miss`: the shard sends it with its version check, which is
+cheaper than looking it up):
 
 ```sql
 SELECT blob5 AS cache, SUM(_sample_interval) AS reads
@@ -971,6 +973,11 @@ curl -s -X DELETE -H "$AUTH" "$URL/admin/push/orders/"
 handed to every shard; retrying`); a slot move to it, or a promotion of
   it, waits until it has them. `GET` shows each shard's `version`: all
   should match the answer's.
+- **Searches no index covers.** The Directory publishes the search
+  prefixes to the `SHARD_MAP` namespace (key `search-prefixes`) before it
+  answers; a failure logs `search prefixes publish failed` and is
+  harmless: a Worker still serves a newly indexed prefix within 30
+  seconds. Setting any search prefix again publishes the record anew.
 - **Search progress.** Per shard: `indexedLsn` against `currentLsn` (the
   log records still to index), `rebuilding` (prefixes being built from
   the data), `vectorQueue` (keys waiting to be embedded) and `documents`.

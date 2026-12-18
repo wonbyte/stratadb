@@ -315,8 +315,12 @@ that wrote it and goes with that version's collection.
 Values are cached under **immutable `(key, version)` entries**, plus a small
 pointer entry for the latest version. A normal read asks the shard only for
 the current _version_ (cheap) and takes the value from the cache, so it is
-exactly as fresh as an uncached read. A client that prefers latency can opt
-into bounded staleness.
+exactly as fresh as an uncached read. The pointer records the value's
+size: a value of at most 1,024 characters (`SMALL_VALUE_CHARS`) is not
+looked up but sent by the shard with the version check, which saves one
+Cache API call per read for a few bytes more over RPC; such a read is a
+`miss`. A pointer without a size (written by an older release) is read as
+before. A client that prefers latency can opt into bounded staleness.
 
 ```mermaid
 flowchart TD
@@ -324,7 +328,9 @@ flowchart TD
     snap -- yes --> bypass["read the shard<br/><code>x-stratadb-cache: bypass</code>"]
     snap -- no --> stale{"Cache-Control:<br/>max-stale=s?"}
     stale -- "yes, pointer fresh enough<br/>and at or above min-snapshot" --> st["serve from cache only<br/><code>stale</code>"]
-    stale -- no --> ver["ask the shard for<br/>the current version"]
+    stale -- no --> small{"pointer says<br/>a small value?"}
+    small -- yes --> m
+    small -- no --> ver["ask the shard for<br/>the current version"]
     ver --> hit{"(key, version)<br/>in cache?"}
     hit -- yes --> h["value from cache<br/><code>hit</code>"]
     hit -- no --> m["value from shard,<br/>cache it in the background<br/><code>miss</code>"]
@@ -636,6 +642,16 @@ the work from its alarm, never on the write path.
   from its own text (the query's words it has, then their share of its
   words), never by bm25, whose weights come from every key in the shard:
   nothing in an answer depends on keys outside the caller's scope.
+  A search no index covers is answered `search_unavailable` by the
+  shards; so that a client that keeps asking does not make every shard
+  work each time, the Directory publishes the indexed prefixes to Workers
+  KV (`search-prefixes`, before it answers the operator), and a Worker
+  that read them refuses the same search again without asking any shard,
+  for at most 30 seconds after the shards last refused it
+  (`src/worker/search-coverage.ts`). So a prefix indexed meanwhile is
+  served at most 30 seconds after its `PUT /admin/search`, however late
+  KV is; without the record (a deployment that never indexed anything, or
+  a Directory from before it) every search asks the shards, as before.
 - **Change push** (`src/backup/push.ts`). With a `CHANGES_QUEUE` binding,
   each shard turns its log records of the pushed prefixes into messages
   (the export's records, with the key's `slot` and `seq` and the writer)
@@ -797,19 +813,28 @@ to fail) next to the model of the code as it is (expected to pass):
 | `specs/lease.spock`              | A lease's grants, renewals, releases and fenced writes by two agents, across expiries, the sweep of an expired lease, a backup and the promotion of the restored copy: a fencing token is never issued twice; a fenced write lands only while its token holds the lease, unexpired; no write, renewal or release by a replaced token is accepted                                                                                                                                                                                                                                                                                                                                                                                                | A token counted per lease (reset when its row is released or swept); a fence that does not check the expiry; a promotion without the sequence jump; a promotion that keeps the restored leases                                                                                                                                                                                                                                                                                                                     |
 | `specs/queue.spock`              | One queue item delivered to two workers: claims, lapsed claims, acks and releases with claim tokens, dead-lettering after the last attempt: acked at most once; an ack or a release accepted only from the claim that holds the item now; no item lost (it ends acked or dead)                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | An ack that checks only that the item is there; an ack that hands the item back; a claim that skips an item whose claim lapsed                                                                                                                                                                                                                                                                                                                                                                                     |
 | `specs/kill-switch.spock`        | A client's writes through its gate on the exact path against a suspension: the check and the ticket in one step, a write landing, its ticket given back after the answer, a Worker dying, a ticket lapsing, the drain answering or running out: no write admitted once suspended; none lands after `drained: true`                                                                                                                                                                                                                                                                                                                                                                                                                              | The check and the ticket in two steps; a client off the exact path (no ticket); the ticket given back before the answer; the drain counting before the flag; a lease shorter than a write                                                                                                                                                                                                                                                                                                                          |
-| `specs/changeset-approval.spock` | An operator's approval of a change set step by step (review, suspension check, decision, commit, a commit left to the alarm) against a rejection, the expiry, a write to a staged key and a suspension of the proposer: never over a later write; refused when the suspension came first; nothing applied on a late approval                                                                                                                                                                                                                                                                                                                                                                                                                    | No suspension check; no version conditions; no expiry check; the code held to the drain's promise (`approval_races_drain`, a known gap), and half of its fix (`ticket_only`)                                                                                                                                                                                                                                                                                                                                       |
+| `specs/changeset-approval.spock` | An operator's approval of a change set step by step (review, suspension check, decision, commit, a commit left to the alarm) against a rejection, the expiry, a write to a staged key and a suspension of the proposer: never over a later write; refused when the suspension came first; nothing applied on a late approval                                                                                                                                                                                                                                                                                                                                                                                                                    | No suspension check; no version conditions; no expiry check; the code held to the drain's promise (`approval_races_drain`, a known gap), and half of its fix (`ticket_only`); the alarm's commit of an approved change set while its proposer is suspended (`known_gap_recovery`, a known gap)                                                                                                                                                                                                                     |
 
 `npm run rollback` (`scripts/rollback-check.mjs`) checks that a
 deploy can be rolled back: it runs the new code's workload, snapshots
-every Durable Object (Shard, Directory, Coordinator, Budget) with KV and
-R2, then runs the previous release (by default the merge base with
-`origin/main`) on that storage: it reads everything back, runs every
-object's alarm, writes, and runs a slice of its own tests; then the same
-the other way round. CI runs it on every pull request (a fast slice) and
-on `main` (the full one). `test/rollback/contract.test.ts` shows it
-catching a contract step taken too early (a renamed or dropped column, a
-dropped table), and `npm run rollback -- --self-test` shows the whole
-check failing on one.
+every Durable Object (Shard, Directory, Coordinator, Budget) with KV, R2
+and the Cache API entries it made, then runs the previous release (by
+default the merge base with `origin/main`) on that storage: it reads
+everything back, runs every object's alarm, writes, and runs a slice of
+its own tests; then the same the other way round. Every Durable Object
+RPC the workload made is replayed against the other release's objects
+and its answers compared, and a `mixed` phase runs this release's Worker
+before objects that lack its new methods, reporting the steps that do
+not tolerate them. CI runs it on every pull request (a fast slice, about
+50 seconds) and on `main` (the full one), and nightly against each of
+the last five merges (`--bases 5`, `.github/workflows/rollback.yml`).
+`test/rollback/contract.test.ts` shows it catching a contract step taken
+too early (a renamed or dropped column, a dropped table) and breaks each
+of the workload's checks once, and `npm run rollback -- --self-test`
+shows the whole check failing on one. THREAT-MODEL.md V4 lists what it
+does not prove: among them, a change to the full-text tokenizer or FTS
+table, since an index one release built is searched by the other as it
+is.
 
 `test/routes/cost-budgets.test.ts` counts what each main request path
 costs (Durable Object RPCs by class and method, SQL statements per
