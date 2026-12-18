@@ -752,6 +752,41 @@ flowchart LR
 | Load test               | `scripts/load.mjs`                | throughput and latency, then balances, counters and the audit  |
 | Models                  | `specs/*.spock`                   | every interleaving of the riskiest protocols, at a small size  |
 | Security rules          | `.semguard/rules/*.dl`            | the security invariants, over the code's syntax                |
+| Cluster simulation      | `test/sim/`                       | every feature at once, under seeded faults: see below          |
+
+The cluster simulation (`test/sim/`, in the style of FoundationDB's
+simulator) runs the whole Worker, in workerd, against a mixed workload
+driven by one seed: key-value puts, gets and deletes with idempotency keys,
+one-slot and two-slot transactions, ledger transfers (held for approval
+over a limit), leases and fenced writes, queue claims, acks and releases,
+change sets proposed, approved and rejected, undo, minted tokens with
+budgets, a client suspended and resumed on the exact and the cached path,
+search turned on and off for a prefix, and the operator's slot moves
+(started, stepped, aborted), backups, restores of a point, restore-keys and
+the promotion of a restored shard. The seed also decides the faults: a
+Durable Object call lost before or after its effect, overloaded, or its
+object evicted mid-call (`state.abort`); a request or its answer lost
+between client and Worker; stale Workers KV reads; dropped Cache API puts;
+alarms delayed; the clock jumping; and the client retrying, then settling
+what it could not learn. The clock is virtual (`Date.now`, and sleeps of up
+to two seconds advance it instead of waiting), ids and jitter come from the
+seed, and alarms run only when the simulator runs them, so a seed replays
+the same way every time (a test runs one twice and compares the
+histories). After the run the faults stop, everything settles, and the
+checkers look at the whole history: key-value linearizability per key
+(with versions that never go back, and no value of a write that failed
+ever read), the deep audit and the ledger (double entry, no negative user
+balance, each transfer applied at most once, balances equal to the
+committed transfers), lease fencing, at most one live claim per queue
+item, change sets all or nothing and never over a later write, nothing a
+suspended exact-path client sent after the suspension's answer landing,
+search equal to a scan of the data, every shard's backup restoring to the
+same digest, and one owner for every slot. Three seeds run in
+`npm run check`; `npm run sim -- --seeds 200 --from 1000` runs more
+(`--concurrency 3` interleaves the actors' steps, which is not
+reproducible), and `.github/workflows/sim.yml` runs 200 new seeds of each
+mode every night. A failing seed prints the command that replays it
+([CONTRIBUTING](../CONTRIBUTING.md#the-cluster-simulation)).
 
 The rules in `.semguard/rules` are checked by
 [semguard](https://github.com/leostera/semguard): each is a small Datalog

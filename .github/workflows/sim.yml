@@ -1,0 +1,62 @@
+# The nightly cluster simulation (test/sim/; docs/architecture.md, "How it
+# is verified"): many seeds of a mixed workload under injected faults,
+# each checked for linearizability, ledger, lease, queue, change set,
+# suspension, search, backup and slot-move invariants. `npm run check`
+# runs three seeds; this runs hundreds, new ones every night (the seeds
+# start from the run number), in both modes: sequential, where a failing
+# seed reproduces exactly, and concurrent, where requests overlap.
+#
+# A failing seed prints the command that runs it again
+# (`npm run sim -- --from S --seeds 1`, CONTRIBUTING.md). Like ci.yml it
+# builds and tests only: nothing deploys or talks to Cloudflare, and the
+# workflow holds no secret.
+
+name: Simulation
+
+on:
+  schedule:
+    # Every night, at an odd minute (on-the-hour schedules are delayed).
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+# The job's GITHUB_TOKEN can only read the repository's code.
+permissions:
+  contents: read
+
+# cf and Wrangler send anonymous usage telemetry by default; CI sends none.
+env:
+  CF_SEND_TELEMETRY: "false"
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    # Always bounded, so a hung job cannot run for hours.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        concurrency: [1, 3]
+    steps:
+      # Pinned to a full commit SHA, as in ci.yml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # Installs exactly the versions in package-lock.json, without
+      # install scripts (.npmrc).
+      - run: npm ci
+
+      # 200 seeds of each mode, a different 200 every night.
+      - env:
+          CONCURRENCY: ${{ matrix.concurrency }}
+        run: >-
+          npm run sim --
+          --from "$(( GITHUB_RUN_NUMBER * 1000 ))"
+          --seeds 200
+          --concurrency "$CONCURRENCY"

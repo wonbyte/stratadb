@@ -28,6 +28,8 @@ npm ci                     # install exactly package-lock.json, no install scrip
 npm run check              # the gate; must pass before every commit
 npx vitest run test/core/retry.test.ts                  # one test file
 npx vitest run test/core/retry.test.ts -t "overloaded"  # tests whose name matches
+npm run sim -- --seeds 20 --from 1   # the cluster simulation, more seeds (3 run in the check)
+npm run sim -- --from 42 --seeds 1   # replay one failing seed (the failure prints this line)
 scripts/spock.sh                                   # specs formatted, then every model
 scripts/spock.sh check specs/transfer.spock --model fixed   # one model
 scripts/spock.sh fmt specs                         # format the specs
@@ -140,7 +142,10 @@ Around the code:
   component's tests in the folder of the same name), plus `test/e2e/`
   (the client and the chaos verification against the whole Worker),
   `test/repo/` (the repository's own configuration) and `test/support/`
-  (shared helpers, fault injection, the linearizability checker).
+  (shared helpers, fault injection, the linearizability checker) and
+  `test/sim/` (the seeded cluster simulation: `world.ts` the faults and
+  the virtual clock, `run.ts` the workload, `model.ts` the checkers;
+  `scripts/sim.mjs` runs more seeds, `.github/workflows/sim.yml` nightly).
   `specs/`: spock models of the protocols.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.

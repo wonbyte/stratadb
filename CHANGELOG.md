@@ -10,6 +10,29 @@ changes.
 
 ### Unreleased
 
+- A deterministic simulation of the whole cluster (`test/sim/`): one seed
+  drives a workload of every feature at once (key-value, transactions,
+  transfers and approvals, leases, queues, change sets, undo, minted
+  tokens and budgets, suspensions, search, slot moves, backups, restores
+  and promotions) under injected faults (lost calls and answers, evictions
+  mid-call, stale KV, delayed alarms, clock jumps, client retries), then
+  checks linearizability, the ledger, fencing, claims, change sets,
+  suspensions, search, backups and slot ownership. Three seeds run in
+  `npm run check`, more with `npm run sim -- --seeds N --from S`, and
+  `.github/workflows/sim.yml` runs 400 every night (read-only token, no
+  secrets, pinned actions).
+- Fixed: a shard instance started without its name (by an alarm set
+  before 2026-03-15, or a stub got by id) shipped its change log and
+  snapshots to R2 under its hex id, not its name, so a restore of the
+  shard by name missed what that instance shipped. The shard now keeps its
+  name in its synchronous storage and uses it when the runtime gives none.
+  Found by the simulation.
+- Fixed: a promotion run by the operator's request
+  (`POST /admin/shards/<copy>/promote`, and a cluster restore's promote)
+  did not hand the copy the feed settings before it served, as the
+  Directory's alarm does; with search or the change push on, the promoted
+  copy indexed and pushed nothing for the slots it took over until some
+  later alarm, which nothing set. Found by the simulation.
 - Search for agents, opt-in per prefix: `PUT /admin/search/<prefix>`
   (`{ "text"?, "embed"? }`: the JSON fields to index, or the whole value)
   has each shard keep an FTS5 index (contentless: the text is not stored

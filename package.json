@@ -27,7 +27,8 @@
     "test": "vitest run",
     "check": "cf workers types && tsc && tsc -p test && tsc -p client --noEmit && tsc -p examples/queue-consumer && prettier --check . && node scripts/build-docs.mjs && npm run semguard && npm run spock && vitest run",
     "semguard": "scripts/semguard.sh check",
-    "spock": "scripts/spock.sh"
+    "spock": "scripts/spock.sh",
+    "sim": "node scripts/sim.mjs"
   },
   "devDependencies": {
     "@cloudflare/config": "1.2.0",

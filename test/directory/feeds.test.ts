@@ -171,4 +171,25 @@ describe("feed settings", () => {
     // Tried again about a minute later.
     expect(run.alarm).not.toBeNull();
   });
+
+  // Found by the cluster simulation (test/sim, seed 533 at concurrency 3):
+  // the operator's promote ran every step itself without handing the
+  // copy the settings, and only the alarm (which nothing had set) would
+  // have, so the promoted copy indexed and pushed nothing for good.
+  it("reach a promoted copy before it serves, when the operator's request runs the promotion", async () => {
+    await directory().getMap();
+    await directory().setFeedPrefix(SEARCH);
+    const source = "shard-1";
+    const copy = `${source}-promoted-feeds`;
+    const { currentLsn } = await shardStub(source).flushLog();
+    unwrap(await shardStub(copy).restoreFrom(source, { lsn: currentLsn }));
+    expect(unwrap(await shardStub(copy).feedStatus()).version).toBe(0);
+    await runInDurableObject(directory(), (_instance, state) =>
+      state.storage.deleteAlarm(),
+    );
+    unwrap(await directory().promote(copy));
+    const status = unwrap(await shardStub(copy).feedStatus());
+    expect(status.version).toBe(1);
+    expect(status.search.active).toBe(true);
+  });
 });

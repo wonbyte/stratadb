@@ -101,6 +101,12 @@ export function isMissingMethod(error: unknown): boolean {
  */
 export abstract class DirectoryPromotions extends DirectoryMoves {
   /**
+   * Hands the feed settings to `shards` that lack them (feeds.ts).
+   * @throws when one cannot be reached.
+   */
+  protected abstract requireFeedsAt(shards: readonly string[]): Promise<void>;
+
+  /**
    * The tail of the promotion steps under way: every step of a promotion
    * (a caller's run and the alarm's) waits for the one before it, so two
    * runs never act on the same promotion at once. In memory only: after an
@@ -284,6 +290,12 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
             step !== null && step.id === promotion.id;
             step = this.readPromotion()
           ) {
+            // The copies have the feed settings before they serve, as in
+            // the alarm's steps (directory.ts stepMoves, feeds.ts); no
+            // call until a feed is set. A copy that cannot be reached
+            // fails the step: the alarm carries on.
+            // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
+            await this.requireFeedsAt(step.copies.map((part) => part.shard));
             // semguard: -typescript/no-await-in-loop -- promotion steps run in order: each reads the row the previous one stored
             terminal = await this.advancePromotion(step);
           }

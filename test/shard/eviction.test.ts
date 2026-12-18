@@ -49,6 +49,7 @@ import {
   callJson,
   freshShard,
   initialOwner,
+  present,
   unassignedShard,
   unique,
   uniqueOnShard,
@@ -370,5 +371,21 @@ describe("a promotion", () => {
     }
     // No version the source handed out is issued again.
     expect(await put(keys[0] ?? "", "after")).toBeGreaterThan(latest);
+  });
+});
+
+describe("an instance started without its name", () => {
+  it("still files its backups under the shard's name", async () => {
+    // An alarm set before the platform kept names with alarms, or a stub
+    // made from the id's string, starts an instance whose ctx.id has no
+    // name; calls by name then reach that same instance.
+    const shard = await freshShard();
+    const id = env.SHARD.idFromString(shard.id.toString());
+    const name = present(shard.id.name, "the test shard's name");
+    await runInDurableObject(shard, (_instance, state) => {
+      state.abort("a new instance");
+    }).catch(() => undefined);
+    const nameless = env.SHARD.get(id);
+    expect((await nameless.backupStatus()).shard).toBe(name);
   });
 });

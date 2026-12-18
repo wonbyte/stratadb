@@ -44,6 +44,34 @@ needs its script, review the script and run it by name,
 `npm rebuild <package> --ignore-scripts=false`, and say so in the pull
 request. `test/repo/repo-config.test.ts` fails if the setting goes.
 
+### The cluster simulation
+
+`test/sim/` runs the whole cluster under a seeded workload and seeded
+faults, then checks the history (docs/architecture.md, "How it is
+verified"). `npm run check` runs seeds 1 to 3; run more with
+
+```sh
+npm run sim -- --seeds 200 --from 1000          # seeds 1000 to 1199
+npm run sim -- --seeds 50 --from 1 --concurrency 3
+```
+
+`--steps` sets a seed's length (160 rounds by default). A failing seed
+fails with its violations and the one line that replays it, such as
+`npm run sim -- --from 1042 --seeds 1`; with `--concurrency` above 1 the
+actors' steps interleave as the event loop has them, so such a failure may
+not replay: rerun it at concurrency 1 first. To see what happened, pass
+`verbose: true` in the options of `runSeed` (`test/sim/run.ts`), which logs
+every request and its answer, and read `history` in the result. A
+violation is either a bug in the code (write the smallest regression test
+that fails without the fix, beside the component's other tests) or a
+checker that asks for more than the API promises (say which promise, in
+the checker). Never loosen a checker to make a seed pass without that.
+The simulator replaces `Date.now`, `setTimeout`, `Math.random`,
+`crypto.randomUUID`, `crypto.getRandomValues` and `caches.default` only
+while a seed runs, so production code needs no hooks; the one change it
+needed in `src/` is that the retry policy looks up `Math.random` on each
+call.
+
 ### Security rules
 
 After the docs build, `npm run check` runs `npm run semguard`
