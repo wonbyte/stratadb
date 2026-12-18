@@ -20,6 +20,7 @@
 
 import { env } from "cloudflare:workers";
 import { slotOf } from "../../src/slots/partition";
+import { FAILED_LOOKUP_MS } from "../../src/worker/gate";
 import { seededRandom } from "../support/helpers";
 import { Model, type PendingWrite } from "./model";
 import {
@@ -258,7 +259,10 @@ export class Sim {
   private historyHash = 0;
   private readonly random: () => number;
   private readonly actors: Actor[] = [];
-  private readonly unsettled: (() => Promise<void>)[] = [];
+  private readonly unsettled: {
+    actor: Actor;
+    settle: () => Promise<void>;
+  }[] = [];
   private readonly transfers = new Map<string, Transfer>();
   private readonly changesets = new Map<string, Changeset>();
   private readonly restorePoints: RestorePoint[] = [];
@@ -442,10 +446,20 @@ export class Sim {
         actor.client,
         actor.exact,
         invokedAt,
+        this.model.tick(),
         sentAt,
         request.write,
       );
-      if (suspension !== null && !lettingGo(request)) {
+      // The cached path (every read; a write of a client without the
+      // exact path) fails open while a lookup of the suspension fails
+      // and the Worker has no earlier answer, for FAILED_LOOKUP_MS.
+      const failedOpen =
+        (!request.write || !actor.exact) &&
+        this.world.gateLookupFailedBetween(
+          sentAt - FAILED_LOOKUP_MS,
+          this.world.now,
+        );
+      if (suspension !== null && !lettingGo(request) && !failedOpen) {
         this.model.violation(
           `${actor.name} ${request.method} ${request.path}: answered ${answer.status} while ${actor.client} was suspended (${suspension.scope}, sent at tick ${invokedAt}, suspend answered at ${suspension.answeredAt}${suspension.effectiveBy === null ? "" : `, effective by ${suspension.effectiveBy}, sent at ${sentAt}`})`,
         );
@@ -490,14 +504,20 @@ export class Sim {
         continue;
       }
       if (outcome === "stop") {
-        this.unsettled.push(() => this.settle(actor, request, handle, landing));
+        this.unsettled.push({
+          actor,
+          settle: () => this.settle(actor, request, handle, landing),
+        });
         return null;
       }
       handle(answer, outcome, landing.sentAt, unknown, landing.sentTick);
       return answer;
     }
     if (unknown) {
-      this.unsettled.push(() => this.settle(actor, request, handle, landing));
+      this.unsettled.push({
+        actor,
+        settle: () => this.settle(actor, request, handle, landing),
+      });
     } else {
       handle(null, "failed", landing.sentAt, false, landing.sentTick);
     }
@@ -2454,6 +2474,12 @@ export class Sim {
       throw new Error("could not leave maintenance mode");
     }
     this.world.restartIsolate();
+    // The operator's own requests first: a suspend whose answer was lost
+    // would otherwise suspend a client again after the resumes below.
+    const pending = this.unsettled.splice(0);
+    for (const entry of pending.filter((e) => e.actor === this.admin)) {
+      await entry.settle();
+    }
     for (const client of ["agent", "worker"]) {
       this.model.resumed(client, this.model.tick());
       await this.must(this.admin, {
@@ -2464,8 +2490,8 @@ export class Sim {
     }
     // Past every suspension cache.
     this.world.advance(60_000);
-    for (const settle of this.unsettled.splice(0)) {
-      await settle();
+    for (const entry of pending.filter((e) => e.actor !== this.admin)) {
+      await entry.settle();
     }
     for (let round = 0; round < 40; round++) {
       const map = await this.shardMap();

@@ -527,12 +527,14 @@ export class Model {
 
   /**
    * The suspension a request of `client` sent at `invokedAt` (tick) and
-   * `sentAt` (simulated time) must have been refused by, or null.
+   * `sentAt` (simulated time), and answered at `returnedAt` (tick), must
+   * have been refused by, or null.
    */
   mustRefuse(
     client: string,
     exact: boolean,
     invokedAt: number,
+    returnedAt: number,
     sentAt: number,
     isWrite: boolean,
   ): SuspensionModel | null {
@@ -540,7 +542,9 @@ export class Model {
       if (suspension.answeredAt >= invokedAt) {
         continue;
       }
-      if (suspension.resumedAt !== null && suspension.resumedAt <= invokedAt) {
+      // A resume sent before the answer may have taken hold before the
+      // request reached the gate.
+      if (suspension.resumedAt !== null && suspension.resumedAt <= returnedAt) {
         continue;
       }
       if (

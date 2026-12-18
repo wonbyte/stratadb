@@ -302,6 +302,8 @@ export class World {
   private readonly cache = new Map<string, CachedEntry>();
   /** The objects this world called, by kind: their alarms are run. */
   private readonly names = new Map<Kind, Set<string>>();
+  /** When a client's suspension lookup failed (simulated time). */
+  private readonly gateLookupFailures: number[] = [];
   /** Short timers set and not yet fired or cleared. */
   private readonly timers = new Set<number>();
   private timerOrder = 0;
@@ -588,7 +590,7 @@ export class World {
         const invoke: RpcMethod = (...args) =>
           (target as unknown as Record<string, RpcMethod>)[method]?.(...args) ??
           Promise.reject(new TypeError(`no method ${method}`));
-        return async (...args: unknown[]): Promise<unknown> => {
+        const call = async (...args: unknown[]): Promise<unknown> => {
           if (world.halted) {
             throw new Error("sim: halted");
           }
@@ -624,8 +626,30 @@ export class World {
           }
           return invoke(...args);
         };
+        if (kind !== "budget" || method !== "gateSuspension") {
+          return call;
+        }
+        // A failed suspension lookup lets the cached path fail open.
+        return async (...args: unknown[]): Promise<unknown> => {
+          try {
+            return await call(...args);
+          } catch (error) {
+            world.gateLookupFailures.push(world.now);
+            throw error;
+          }
+        };
       },
     });
+  }
+
+  /**
+   * Whether a client's suspension lookup failed between `from` and `to`
+   * (simulated time): a Worker that had no earlier answer then lets the
+   * client's cached-path requests through (src/worker/gate.ts, "fails
+   * open").
+   */
+  gateLookupFailedBetween(from: number, to: number): boolean {
+    return this.gateLookupFailures.some((at) => at >= from && at <= to);
   }
 
   /**

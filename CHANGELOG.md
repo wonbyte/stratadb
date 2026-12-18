@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- Fixed: a promotion (`POST /admin/shards/<copy>/promote`, or a cluster
+  restore's) whose Directory instance was reset while it ran (a deploy,
+  an eviction) was never finished: nothing had set the Directory's alarm,
+  so the source's slots stayed fenced, unavailable, until an operator
+  sent the request again. The alarm is now set before the first step.
+  Found by the simulation.
 - The admin change-set routes (`GET /admin/changesets`,
   `GET /admin/changesets/<id>`, `POST /admin/changesets/<id>/approve` and
   `/reject`) answer each change set's `status`, as the data routes and

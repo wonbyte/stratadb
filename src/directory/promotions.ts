@@ -278,6 +278,10 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
   private async runPromotion(
     promotion: Promotion,
   ): Promise<Result<PromotionReport>> {
+    // The alarm first: this instance may be reset mid-step (a deploy, an
+    // eviction), and then nothing else would finish the promotion, with
+    // the source's slots fenced until an operator sent the request again.
+    await this.armPromotionAlarm();
     let outcome: PromotionOutcome;
     try {
       outcome = await this.serialisePromotion(
@@ -455,6 +459,19 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       slots,
     }));
     return this.insertPromotion(copies, sources, map.version + 1);
+  }
+
+  /**
+   * Sets the alarm, unless one is due sooner, so that it carries on with
+   * a promotion under way. Once the promotion ends, the alarm finds
+   * nothing to do.
+   */
+  private async armPromotionAlarm(): Promise<void> {
+    const at = Date.now() + ALARM_RETRY_DELAY_MS;
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at) {
+      await this.ctx.storage.setAlarm(at);
+    }
   }
 
   /** Persists a new promotion plan, state `fencing`. */
