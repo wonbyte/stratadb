@@ -21,6 +21,7 @@ import {
   unassignedShard,
   unique,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -727,7 +728,7 @@ describe("snapshot reads", () => {
 describe("garbage collection of old versions", () => {
   /** Pretends every stored version was written and superseded long ago. */
   async function ageEverything(shard: ShardStub): Promise<void> {
-    const longAgo = Date.now() - VERSION_RETENTION_MS - 1_000;
+    const longAgo = runtimeNow() - VERSION_RETENTION_MS - 1_000;
     await runInDurableObject(shard, (_instance: Shard, state) => {
       state.storage.sql.exec(
         "UPDATE kv_versions SET written_at = ?, superseded_at = CASE WHEN superseded_seq IS NULL THEN NULL ELSE ? END",

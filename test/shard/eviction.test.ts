@@ -53,6 +53,7 @@ import {
   unique,
   uniqueOnShard,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 beforeEach(async () => {
   await resetCluster();
@@ -76,7 +77,7 @@ function alarmOf(stub: DurableObjectStub): Promise<number | null> {
 /** Runs the object's alarm now, whenever it was set for. */
 async function fireAlarmNow(stub: DurableObjectStub): Promise<boolean> {
   await runInDurableObject(stub, (_instance, state) =>
-    state.storage.setAlarm(Date.now()),
+    state.storage.setAlarm(runtimeNow()),
   );
   return runDurableObjectAlarm(stub);
 }

@@ -27,6 +27,7 @@ import {
   unique,
   uniqueOnShard,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 type ShardStub = DurableObjectStub<Shard>;
 
@@ -96,7 +97,7 @@ async function runFeeds(shard: ShardStub, clearBackoff = true): Promise<void> {
   await runInDurableObject(shard, async (instance: Shard) => {
     if (clearBackoff) {
       instance["pushRetryAt"] =
-        instance["pushRetryAt"] > 0 ? Date.now() - 1 : 0;
+        instance["pushRetryAt"] > 0 ? runtimeNow() - 1 : 0;
     }
     await instance["runFeeds"]();
   });
@@ -227,9 +228,9 @@ describe("change push", () => {
     const backoff = await runInDurableObject(shard, (instance: Shard) => ({
       retryAt: instance["pushRetryAt"],
       delay: instance["pushRetryDelay"],
-      wake: instance["feedWakeAt"](Date.now()),
+      wake: instance["feedWakeAt"](runtimeNow()),
     }));
-    expect(backoff.retryAt).toBeGreaterThan(Date.now());
+    expect(backoff.retryAt).toBeGreaterThan(runtimeNow());
     expect(backoff.delay).toBe(30_000);
     expect(backoff.wake).toBe(backoff.retryAt);
     const status = unwrap(await shard.feedStatus());
@@ -273,7 +274,7 @@ describe("change push", () => {
         await instance["runFeeds"]();
       }
       const before = measured;
-      instance["pushRetryAt"] = Date.now() - 1;
+      instance["pushRetryAt"] = runtimeNow() - 1;
       await instance["runFeeds"](); // due: measured once, then tried
       return { before, after: measured };
     });

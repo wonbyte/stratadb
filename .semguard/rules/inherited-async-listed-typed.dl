@@ -29,6 +29,7 @@ inherited_async(resolvePart). inherited_async(runSnapshot).
 inherited_async(scheduleAlarm). inherited_async(serialisePromotion).
 inherited_async(serialiseStepMoves). inherited_async(withShippingLock).
 inherited_async(runFeeds). inherited_async(syncFeeds). inherited_async(requireFeedsAt).
+inherited_async(publishSearchPrefixes).
 
 % A class that extends a class of another file: the base is named on the
 % line the class is declared on.

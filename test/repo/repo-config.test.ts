@@ -212,6 +212,7 @@ describe("workflows", () => {
     expect(Object.keys(files).sort()).toEqual([
       "../../.github/workflows/ci.yml",
       "../../.github/workflows/client.yml",
+      "../../.github/workflows/rollback.yml",
     ]);
   });
 
@@ -307,5 +308,105 @@ describe("workflows", () => {
         job("permissions:\n  id-token: write\n", "npm ci --ignore-scripts"),
       ),
     ).toEqual(["other: - run: npm ci"]);
+  });
+
+  /**
+   * What CI's hardening rests on, for every job of every workflow: each
+   * action pinned to a full commit SHA, each job bounded in time and on a
+   * GitHub-hosted runner, each checkout keeping no credentials (THREAT-MODEL.md,
+   * I14). A job that calls a reusable workflow (`uses:` at the job's level)
+   * has no steps of its own.
+   */
+  function hardeningGaps(text: string): string[] {
+    const gaps: string[] = [];
+    for (const job of workflowJobs(text).jobs) {
+      if (/^ {4}uses:/m.test(job.text)) {
+        continue;
+      }
+      if (!/^ {4}timeout-minutes:\s*\d+\s*$/m.test(job.text)) {
+        gaps.push(`${job.name}: no timeout-minutes`);
+      }
+      if (!/^ {4}runs-on:\s*ubuntu-latest\s*$/m.test(job.text)) {
+        gaps.push(`${job.name}: not on a GitHub-hosted runner`);
+      }
+      for (const line of job.text.split("\n")) {
+        const action = /^\s*-?\s*uses:\s*(\S+)/.exec(line)?.[1];
+        if (action !== undefined && !/@[0-9a-f]{40}$/.test(action)) {
+          gaps.push(`${job.name}: ${action} is not pinned to a commit`);
+        }
+      }
+      const checkouts = job.text
+        .split(/^\s*- uses: actions\/checkout@/m)
+        .slice(1);
+      for (const checkout of checkouts) {
+        const step = checkout.split(/^\s*- /m)[0] ?? "";
+        if (!/persist-credentials:\s*false/.test(step)) {
+          gaps.push(`${job.name}: a checkout keeps its credentials`);
+        }
+      }
+    }
+    return gaps;
+  }
+
+  it("pins every action, bounds every job and keeps no credentials", () => {
+    for (const [path, text] of Object.entries(files)) {
+      expect(hardeningGaps(text), path).toEqual([]);
+    }
+  });
+
+  it("catches an unpinned action, an unbounded job and a kept credential", () => {
+    const workflow = (
+      steps: string,
+      head = "    runs-on: ubuntu-latest\n    timeout-minutes: 5\n",
+    ) => `on: push\njobs:\n  a:\n${head}    steps:\n${steps}`;
+    const pinned =
+      "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n";
+    expect(hardeningGaps(workflow(pinned))).toEqual([]);
+    expect(
+      hardeningGaps(
+        workflow(
+          "      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n",
+        ),
+      ),
+    ).toEqual(["a: actions/checkout@v7 is not pinned to a commit"]);
+    expect(
+      hardeningGaps(
+        workflow(
+          "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n      - run: npm ci\n",
+        ),
+      ),
+    ).toEqual(["a: a checkout keeps its credentials"]);
+    expect(
+      hardeningGaps(workflow(pinned, "    runs-on: self-hosted\n")),
+    ).toEqual(["a: no timeout-minutes", "a: not on a GitHub-hosted runner"]);
+  });
+
+  it("gives CI and the rollback runs only a read token and no secret", () => {
+    for (const name of ["ci.yml", "rollback.yml"]) {
+      const text = files[`../../.github/workflows/${name}`] ?? "";
+      expect(text, name).toMatch(/^permissions:\n {2}contents: read\n\n/m);
+      expect(text, name).not.toMatch(/secrets\./);
+      expect(text, name).not.toMatch(/^\s+permissions:/m);
+    }
+  });
+
+  // Expand-then-contract is checked, not only argued (CONTRIBUTING.md,
+  // "Rollback check").
+  it("runs the rollback check on pull requests, on main and by hand", () => {
+    const ci = files["../../.github/workflows/ci.yml"] ?? "";
+    const rollback = workflowJobs(ci).jobs.find(
+      (job) => job.name === "rollback",
+    );
+    expect(rollback?.text).toMatch(/npm run rollback\b/);
+    expect(rollback?.text).toMatch(/fetch-depth: 0/);
+    expect(rollback?.text).toMatch(/github\.event\.pull_request\.base\.sha/);
+    expect(JSON.parse(packageText).scripts.rollback).toBe(
+      "node scripts/rollback-check.mjs",
+    );
+    // And against several releases back, on a schedule.
+    const nightly = files["../../.github/workflows/rollback.yml"] ?? "";
+    expect(nightly).toMatch(/^ {2}schedule:/m);
+    expect(nightly).toMatch(/npm run rollback -- --bases [0-9]+/);
+    expect(nightly).toMatch(/fetch-depth: 0/);
   });
 });

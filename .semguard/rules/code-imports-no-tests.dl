@@ -1,0 +1,37 @@
+% Nothing that ships imports from test/.
+%
+% test/ holds what only a test may do: fixed tokens, fault injection that
+% drops or duplicates calls, helpers that patch the Durable Objects' and
+% storage's prototypes to count calls (test/support/cost.ts), and the
+% clock helpers. A Worker module (src/) or the client (client/src/) that
+% imported one would ship it: a test token, a patched prototype or a
+% fault switch in production (THREAT-MODEL.md, G3 and V6: what a test
+% proves holds only if the code under test is the code that ships). So no
+% file of src/ or client/src/ imports a module under test/, whether by a
+% value, a type or for its side effects, nor names a path into test/ that
+% did not resolve. A dynamic `import()` of a computed path is not seen;
+% src/ has none (semguard `no-dynamic-code` keeps code from strings out).
+% CONTRIBUTING.md, "Security rules".
+
+checked(File) :- ts:file(File), matchesRegex(File, "^(src|client/src)/").
+
+% An import that binds a name has a line.
+found(File, Line, Module) :-
+  ts:import(File, _, Module, _, Line),
+  checked(File),
+  startsWith(Module, "test/").
+% One that binds none (`import "../test/x"`, `export * from`), or that did
+% not resolve, is reported on the file's first line.
+found(File, 1, Module) :-
+  ts:import_kind(File, _, Module, _),
+  checked(File),
+  startsWith(Module, "test/"),
+  !named(File, Module).
+found(File, 1, Specifier) :-
+  ts:import_kind(File, Specifier, Module, _),
+  checked(File),
+  matchesRegex(Specifier, "(^|/)test(/|$)"),
+  !startsWith(Module, "test/").
+named(File, Module) :- ts:import(File, _, Module, _, _).
+
+found(File, Line, What)

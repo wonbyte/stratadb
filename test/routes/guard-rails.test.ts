@@ -12,7 +12,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import worker from "../../src/index";
 import { budgetFor, type Budget } from "../../src/budget/budget";
 import type { Account } from "../../src/ledger/ledger";
@@ -29,8 +29,17 @@ import {
   uniqueOnShard,
   type ErrorBody,
 } from "../support/helpers";
+import {
+  runtimeNow,
+  START_EARLY_TIMEOUT_MS,
+  startEarlyInBudgetWindow,
+} from "../support/clock";
 
 type WorkerRequest = Parameters<typeof worker.fetch>[0];
+
+// Budgets count in hour and day windows: every test here starts far
+// enough from the end of one to stay inside it.
+beforeEach(startEarlyInBudgetWindow, START_EARLY_TIMEOUT_MS);
 
 afterEach(() => {
   clearChildCache();
@@ -152,7 +161,7 @@ describe("approvals", () => {
     const pending = await proposed.json<Pending>();
     expect(pending).toMatchObject({ status: "pending_approval", transferId });
     expect(pending.approvalId).toMatch(/^apr_\d+_[0-9a-f]{24}$/);
-    expect(pending.expiresAt).toBeGreaterThan(Date.now() + 86_000_000);
+    expect(pending.expiresAt).toBeGreaterThan(runtimeNow() + 86_000_000);
     // Held, not moved: the balance shows it, and the holds are there.
     expect(await balanceOf(from)).toBe(1_000);
     expect(await pendingHolds()).toBeGreaterThan(0);
@@ -823,7 +832,7 @@ describe("tokens for sub-agents", () => {
     // As if its time had come: KV deletes it a minute later.
     await env.CONFIG.put(
       key,
-      JSON.stringify({ ...stored.value, expiresAt: Date.now() - 1 }),
+      JSON.stringify({ ...stored.value, expiresAt: runtimeNow() - 1 }),
     );
     clearChildCache();
     const response = await as(minted.token, "GET", "/whoami");

@@ -25,6 +25,7 @@ import {
   status,
 } from "../support/cluster";
 import { call, callJson, INITIAL_MAP, uniqueOnShard } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 beforeEach(resetCluster);
 
@@ -385,7 +386,7 @@ describe("rebalance under failure", () => {
     // must swallow the failure and schedule itself again.
     const FAR_FUTURE_MS = 3_600_000;
     await runInDurableObject(directory(), (_instance: Directory, state) =>
-      state.storage.setAlarm(Date.now() + FAR_FUTURE_MS),
+      state.storage.setAlarm(runtimeNow() + FAR_FUTURE_MS),
     );
     expect(await runDurableObjectAlarm(directory())).toBe(true);
     const rescheduledFor = await runInDurableObject(
@@ -394,7 +395,7 @@ describe("rebalance under failure", () => {
     );
     expect(rescheduledFor).not.toBeNull();
     // Rescheduled soon (a retry delay), not left at the far-future time.
-    expect(rescheduledFor ?? 0).toBeLessThan(Date.now() + FAR_FUTURE_MS / 2);
+    expect(rescheduledFor ?? 0).toBeLessThan(runtimeNow() + FAR_FUTURE_MS / 2);
 
     // The failing move stays where it was; the others go on meanwhile.
     const stuck = await status();

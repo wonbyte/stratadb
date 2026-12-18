@@ -1,0 +1,41 @@
+# The rollback check against several releases: the last five commits of
+# main's history before the one checked out, each in turn
+# (scripts/rollback-check.mjs --bases). CI's rollback job checks against
+# the one release before a change; a contract step that lands several
+# pull requests after its expand step (a column dropped while a release
+# that still reads it may yet be rolled back to) is caught here. Nightly
+# and by hand; it builds and tests only, holds no secret and deploys
+# nothing (docs/deploying.md, "Continuous integration").
+
+name: Rollback
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+# The job's GITHUB_TOKEN can only read the repository's code.
+permissions:
+  contents: read
+
+# cf and Wrangler send anonymous usage telemetry by default; CI sends none.
+env:
+  CF_SEND_TELEMETRY: "false"
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The base releases are unpacked from git history.
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: node --version && npm run rollback -- --bases 5 --slice fast

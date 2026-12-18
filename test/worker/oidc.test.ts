@@ -23,6 +23,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 /** An account id: 32 hex digits. */
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
@@ -88,7 +89,7 @@ async function sign(
 }
 
 function now(): number {
-  return Math.floor(Date.now() / 1000);
+  return Math.floor(runtimeNow() / 1000);
 }
 
 function claimsFor(
@@ -153,7 +154,7 @@ describe("Workers OIDC tokens", () => {
       const created = await callJson("POST", "/admin/clients", { name, scope });
       expect(await status(created)).toBe(201);
     }
-    goneCreatedBy = Date.now();
+    goneCreatedBy = runtimeNow();
     const put = await callJson("PUT", "/admin/oidc", {
       issuer: ISSUER,
       audience: AUDIENCE,
@@ -478,7 +479,7 @@ describe("OIDC warnings", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
       // Far ahead of the real clock, so no earlier warning counts.
-      const t0 = Date.now() + 365 * 24 * 3600 * 1000;
+      const t0 = runtimeNow() + 365 * 24 * 3600 * 1000;
       expect(warnOfUnpinnedKey("r1", t0)).toBe(true);
       expect(warnOfUnpinnedKey("r2", t0 + 1)).toBe(false);
       expect(

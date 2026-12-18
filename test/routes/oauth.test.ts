@@ -16,6 +16,7 @@ import {
   randomSecret,
 } from "../../src/worker/oauth";
 import { call, callAnonymous, callJson, unique } from "../support/helpers";
+import { runtimeNow, startEarlyInBudgetWindow } from "../support/clock";
 
 /**
  * OAuth 2.1 for the MCP endpoint (src/routes/oauth.ts, src/worker/oauth.ts):
@@ -738,7 +739,7 @@ describe("OAuth token endpoint refusals", () => {
 
   it("refuses an expired code", async () => {
     const grant = await authorized();
-    const now = Date.now();
+    const now = runtimeNow();
     vi.spyOn(Date, "now").mockReturnValue(now + 61_000);
     const response = await token({
       grant_type: "authorization_code",
@@ -867,7 +868,7 @@ describe("OAuth revocation", () => {
     });
     expect(JSON.stringify(grants)).not.toContain(tokens.access_token);
     // Its last use shows, to the minute, once a token of it is used.
-    const before = Date.now();
+    const before = runtimeNow();
     expect((await whoamiOver(tokens.access_token)).status).toBe(200);
     const used = await call(`/admin/oauth/grants?client=${client.name}`);
     const [usedGrant] = (
@@ -1013,6 +1014,7 @@ describe("OAuth callers keep their client's guard rails", () => {
   }
 
   it("counts an OAuth caller's writes against its client's budget, not its reads, and names the client", async () => {
+    await startEarlyInBudgetWindow();
     const client = await policyClient({ budget: { writesPerHour: 2 } });
     const tokens = await exchange(await authorized(client.token));
     const prefix = `{${unique("oab")}}:`;
@@ -1240,7 +1242,7 @@ describe("OAuth records in the authorizing client's object", () => {
     // As from another isolate: this one's cached answer is not cleared.
     await budgetFor(env, budgetName(client.name)).oauthRevokeGrants(null);
     expect((await whoamiOver(tokens.access_token)).status).toBe(200);
-    const now = Date.now();
+    const now = runtimeNow();
     vi.spyOn(Date, "now").mockReturnValue(now + GRANT_CACHE_MS + 1);
     expect((await whoamiOver(tokens.access_token)).status).toBe(401);
   });
@@ -1270,11 +1272,11 @@ describe("OAuth records in the authorizing client's object", () => {
       oauthClientName: "Test agent",
       scope: FULL_SCOPE,
       resource: RESOURCE,
-      createdAt: Date.now(),
+      createdAt: runtimeNow(),
     };
     const access = `sdbo_${randomSecret()}`;
     const refresh = `sdbr_${randomSecret()}`;
-    const expiresAt = Date.now() + 3_600_000;
+    const expiresAt = runtimeNow() + 3_600_000;
     await env.CONFIG.put(
       `oauth:grant:default:${grantId}`,
       JSON.stringify(grant),

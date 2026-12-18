@@ -43,6 +43,11 @@ import { slotOf } from "../slots/partition";
 import { dispatch, jsonResponse, readJsonObject } from "../worker/http";
 import type { RequestContext } from "../worker/http";
 import { requireSearchScope } from "../worker/scope";
+import {
+  knownUncovered,
+  rememberRefusal,
+  type SearchNeed,
+} from "../worker/search-coverage";
 
 /** The path. */
 export const SEARCH_PATH = "/search";
@@ -164,6 +169,19 @@ function inScope(key: string, prefixes: readonly string[]): boolean {
   return prefixes.some((prefix) => key.startsWith(prefix));
 }
 
+/** The refusal of a search no index of the kind it needs covers. */
+function uncovered(need: SearchNeed): DomainError {
+  return need === "text"
+    ? new DomainError(
+        "search_unavailable",
+        "no full-text index covers these keys: an operator enables one with PUT /admin/search/<prefix>",
+      )
+    : new DomainError(
+        "search_unavailable",
+        "no vector index covers these keys: an operator enables one with PUT /admin/search/<prefix> and embed",
+      );
+}
+
 async function search(ctx: RequestContext): Promise<Response> {
   const request = parseSearchRequest(
     await readJsonObject(ctx.request, MAX_SEARCH_BODY_BYTES),
@@ -183,6 +201,20 @@ async function search(ctx: RequestContext): Promise<Response> {
     : null;
   const wantText = request.mode !== "semantic";
   const wantVectors = request.mode !== "text";
+  const vectors = wantVectors ? vectorBindings(ctx.env) : null;
+  if (wantVectors && vectors === null) {
+    throw new DomainError(
+      "search_unavailable",
+      "semantic search is not set up on this deployment (no AI and SEARCH_VECTORS bindings): use mode text",
+    );
+  }
+  // A search the shards refused a moment ago, that the published prefixes
+  // still say no index covers, is refused again without asking them
+  // (src/worker/search-coverage.ts: at most SEARCH_REFUSAL_TTL_MS stale).
+  const need: SearchNeed = wantVectors ? "embed" : "text";
+  if (await knownUncovered(ctx.env.SHARD_MAP, need, prefixes)) {
+    throw uncovered(need);
+  }
   const answers = await callEveryShard(ctx.env, slots, (shard) =>
     shard.searchText({
       query: wantText ? request.query : null,
@@ -200,27 +232,12 @@ async function search(ctx: RequestContext): Promise<Response> {
     prefixes.some((prefix) => prefixesOverlap(prefix, entry.prefix)),
   );
   if (
-    wantText &&
-    !wantVectors &&
-    !covering.some((entry) => entry.text !== null)
+    !covering.some((entry) =>
+      need === "text" ? entry.text !== null : entry.embed !== null,
+    )
   ) {
-    throw new DomainError(
-      "search_unavailable",
-      "no full-text index covers these keys: an operator enables one with PUT /admin/search/<prefix>",
-    );
-  }
-  const vectors = wantVectors ? vectorBindings(ctx.env) : null;
-  if (wantVectors && vectors === null) {
-    throw new DomainError(
-      "search_unavailable",
-      "semantic search is not set up on this deployment (no AI and SEARCH_VECTORS bindings): use mode text",
-    );
-  }
-  if (wantVectors && !covering.some((entry) => entry.embed !== null)) {
-    throw new DomainError(
-      "search_unavailable",
-      "no vector index covers these keys: an operator enables one with PUT /admin/search/<prefix> and embed",
-    );
+    rememberRefusal(need, prefixes);
+    throw uncovered(need);
   }
 
   // Text hits, best first, one per key (a slot mid-move may answer twice).

@@ -9,6 +9,7 @@ import type { TransferLeg } from "../../src/ledger/holds";
 import type { Shard } from "../../src/shard/shard";
 import { MAX_BALANCE_MINOR } from "../../src/core/validation";
 import { freshShard } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 const REQUEST_ID = "test-request";
 
@@ -313,7 +314,7 @@ describe("attempts", () => {
     expect(holds).toHaveLength(1);
     // Marked as given back (adopted_from its own attempt).
     expect(holds[0]).toMatchObject({ attempt: 1, adopted_from: 1 });
-    expect(holds[0]?.check_at).toBeLessThanOrEqual(Date.now());
+    expect(holds[0]?.check_at).toBeLessThanOrEqual(runtimeNow());
     // A repeated abort of attempt 2 changes nothing. Nor does an abort
     // message of attempt 1: on a promoted copy behind the coordinator, a
     // later attempt may have committed the hold, so only the in-doubt

@@ -14,6 +14,7 @@ import { runInDurableObject } from "cloudflare:test";
 import type { Shard } from "../../src/shard/shard";
 import { allShardNames, shardStub } from "../support/cluster";
 import { call, callAnonymous, callJson, unique } from "../support/helpers";
+import { runtimeNow } from "../support/clock";
 
 /**
  * The MCP endpoint (src/routes/mcp.ts): the protocol, every tool against
@@ -393,7 +394,7 @@ describe("MCP tools", () => {
 
     const got = await ok("kv_get", { key });
     expect(got).toMatchObject({ key, found: true, value: "héllo", version });
-    expect(got["expiresAt"]).toBeGreaterThan(Date.now());
+    expect(got["expiresAt"]).toBeGreaterThan(runtimeNow());
 
     await ok("kv_put", { key: other, value: "2", if_absent: true });
     const listed = await ok("kv_list", { prefix: `{${tag}}:`, limit: 1 });

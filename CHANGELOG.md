@@ -10,6 +10,54 @@ changes.
 
 ### Unreleased
 
+- Verification of the whole project, not only of a change: a rollback
+  check (`npm run rollback`, a CI job on pull requests and on `main`)
+  runs the previous release on the storage the new code wrote (every
+  Durable Object class, KV and R2), with its alarms, writes and a slice
+  of its own tests, and the other way round; per-request cost budgets
+  (`test/routes/cost-budgets.test.ts`: Durable Object RPCs, SQL
+  statements, KV, R2 and Cache API calls of each main path, features off
+  and on); a semguard rule, `tests-inject-time`, that keeps the wall
+  clock and real waits out of tests but through `test/support/clock.ts`
+  (every test moved to it, so none depends on the hour or a rate limit
+  window); spock models of the kill switch's drain
+  (`specs/kill-switch.spock`) and of a change set's approval against a
+  suspension (`specs/changeset-approval.spock`, which shows a known gap:
+  a suspension landing between an approval's check and its commit); and
+  seeded property tests of the JSON Schema subset, safe patterns, the
+  key, prefix, id and path validators and key order. CI's workflow is
+  checked for pinned actions, time limits, a read-only token and no
+  secrets.
+- The rollback check is stricter and reaches further: every check of its
+  workload can fail (each is broken once in its contract test, and the
+  audit is held to `consistent`), a step is skipped only where the
+  release running it lacks the route, and a skip in the new release
+  fails it; the Durable Object RPCs the workload made are replayed
+  against the other release's objects, a `mixed` phase reports which
+  steps do not tolerate objects that lack a new method, and the Cache API
+  entries are carried across. `--bases N` checks the last N merges, which
+  a nightly workflow runs (`.github/workflows/rollback.yml`).
+  THREAT-MODEL.md V4 says what it proves and what it does not.
+- `POST /search` refuses a search that no index covers without asking
+  every shard again: the Directory publishes the indexed prefixes to
+  Workers KV, and a Worker reuses the shards' refusal for up to 30
+  seconds while the record still says nothing covers it, so a newly
+  indexed prefix is served within 30 seconds, however late KV is. Without
+  the record (nothing ever indexed, or an older Directory) every search
+  asks the shards, as before.
+- `GET /kv` makes one Cache API call instead of two for a value of at
+  most 1,024 characters: the cache's pointer now records the value's
+  size, and such a value is sent by the shard with its version check
+  instead of looked up (its reads report `x-stratadb-cache: miss`). A
+  pointer from an older release, without the size, is read as before,
+  and an older release reads the new pointers.
+- Tests: the helpers that start a test early in a rate-limit or budget
+  window run with a hook time limit that covers their wait (semguard
+  `tests-inject-time` checks it, and now also catches the clock reached
+  through an alias), the stopwatch crosses I/O so that it measures
+  something in workerd, and a key-order failure names its seed. New
+  semguard rule `code-imports-no-tests`: nothing under `src/` or
+  `client/src/` imports from `test/`.
 - Search for agents, opt-in per prefix: `PUT /admin/search/<prefix>`
   (`{ "text"?, "embed"? }`: the JSON fields to index, or the whole value)
   has each shard keep an FTS5 index (contentless: the text is not stored

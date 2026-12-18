@@ -29,6 +29,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow, clockPast } from "../support/clock";
 
 type WorkerRequest = Parameters<typeof worker.fetch>[0];
 
@@ -136,7 +137,7 @@ describe("suspending a client", () => {
     expect(before.status).toBe(201);
     await before.body?.cancel();
 
-    const askedAt = Date.now();
+    const askedAt = runtimeNow();
     const suspended = await suspend(
       agent.name,
       "loops on refunds; token may be leaked",
@@ -228,7 +229,7 @@ describe("suspending a client", () => {
     const put = await as(agent.token, "PUT", `/kv/${key}`, "v1");
     expect(put.status).toBe(201);
     await put.body?.cancel();
-    const until = Date.now() + 300;
+    const until = runtimeNow() + 300;
     const response = await callJson(
       "POST",
       `/admin/clients/${agent.name}/suspend`,
@@ -256,9 +257,7 @@ describe("suspending a client", () => {
       scope: "writes",
     });
     // At its end it lifts by itself.
-    await new Promise((resolve) =>
-      setTimeout(resolve, until - Date.now() + 20),
-    );
+    await clockPast(until + 20);
     const later = await as(agent.token, "PUT", `/kv/${key}`, "v3");
     expect(later.status).toBe(200);
     await later.body?.cancel();
@@ -272,9 +271,9 @@ describe("suspending a client", () => {
       { forSeconds: 0 },
       { forSeconds: 1.5 },
       { forSeconds: 400 * 24 * 3600 },
-      { until: Date.now() - 1 },
+      { until: runtimeNow() - 1 },
       { until: "tomorrow" },
-      { until: Date.now() + 60_000, forSeconds: 60 },
+      { until: runtimeNow() + 60_000, forSeconds: 60 },
     ]) {
       // semguard: -typescript/no-await-in-loop -- one refusal at a time
       const refused = await callJson(
@@ -294,7 +293,7 @@ describe("suspending a client", () => {
 
   it("filters the operator's view of the log by route, outcome and time", async () => {
     const agent = await createClient(undefined, { keys: ["ks/"] });
-    const start = Date.now();
+    const start = runtimeNow();
     const ok = await as(agent.token, "PUT", `/kv/${unique("ks/f")}`, "v");
     expect(ok.status).toBe(201);
     await ok.body?.cancel();
@@ -421,6 +420,7 @@ describe("suspending a client", () => {
       }
     }
     // And nothing more lands afterwards.
+    // semguard: -tests-inject-time -- shows that nothing lands over an interval: there is no event to wait for
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(await landed()).toEqual(atSuspend);
     const late = await as(agent.token, "PUT", `/kv/${unique("ks/late")}`, "v");
@@ -461,7 +461,7 @@ describe("suspending a client", () => {
     const staleWrite = await as(cached.token, "PUT", `/kv/${key}`, "v");
     expect(staleWrite.status).toBe(201);
     await staleWrite.body?.cancel();
-    const now = Date.now();
+    const now = runtimeNow();
     vi.spyOn(Date, "now").mockReturnValue(now + SUSPENSION_CACHE_MS + 1);
     const freshRead = await as(cached.token, "GET", `/kv/${key}`);
     expect(freshRead.status).toBe(403);

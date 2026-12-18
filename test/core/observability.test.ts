@@ -21,6 +21,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow, startEarlyInWindow } from "../support/clock";
 
 afterEach(async () => {
   await env.CONFIG.delete(CONFIG_KV_KEY);
@@ -635,7 +636,10 @@ describe("rate limiting", () => {
     // boundary starts counting again from zero partway through and can
     // see up to twice the limit allowed. So start the burst early in a
     // window, waiting for the next one if this one is nearly over.
-    const windowAtStart = await startEarlyInRateLimitWindow();
+    const windowAtStart = await startEarlyInWindow(
+      RATE_LIMIT_PERIOD_MS,
+      MIN_WINDOW_REMAINING_MS,
+    );
     for (let batch = 0; batch < 7; batch++) {
       const responses = await Promise.all(
         Array.from({ length: 100 }, () =>
@@ -647,7 +651,7 @@ describe("rate limiting", () => {
         statuses.set(response.status, (statuses.get(response.status) ?? 0) + 1);
       }
     }
-    expect(rateLimitWindow(Date.now())).toBe(windowAtStart);
+    expect(rateLimitWindow(runtimeNow())).toBe(windowAtStart);
     expect(statuses.get(401)).toBeLessThanOrEqual(LIMIT);
     expect(statuses.get(429) ?? 0).toBeGreaterThanOrEqual(100);
     // An authenticated client at the same address is unaffected.
@@ -676,18 +680,4 @@ const MIN_WINDOW_REMAINING_MS = 15_000;
 /** The local limiter's window number at a given time. */
 function rateLimitWindow(nowMs: number): number {
   return Math.floor(nowMs / RATE_LIMIT_PERIOD_MS);
-}
-
-/**
- * Waits, if needed, until at least MIN_WINDOW_REMAINING_MS remain in the
- * current rate limit window, and returns that window's number.
- */
-async function startEarlyInRateLimitWindow(): Promise<number> {
-  const remaining = RATE_LIMIT_PERIOD_MS - (Date.now() % RATE_LIMIT_PERIOD_MS);
-  if (remaining < MIN_WINDOW_REMAINING_MS) {
-    // A little past the boundary, so clock skew between this isolate and
-    // the limiter cannot leave the burst at the very end of the old window.
-    await scheduler.wait(remaining + 100);
-  }
-  return rateLimitWindow(Date.now());
 }

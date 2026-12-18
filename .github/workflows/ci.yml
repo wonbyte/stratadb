@@ -4,7 +4,9 @@
 # and on the oldest Node.js that package.json's "engines" allows.
 #
 # Runs on every pull request and on every push to main, and is called by
-# client.yml before it publishes the client to npm. GitHub Actions builds
+# client.yml before it publishes the client to npm. The rollback job proves
+# that this change and the release before it can run on each other's
+# storage (scripts/rollback-check.mjs). GitHub Actions builds
 # and tests stratadb and publishes the client; nothing deploys or talks to
 # Cloudflare, and no workflow holds a secret (docs/deploying.md says how to
 # deploy by hand).
@@ -71,3 +73,35 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --version && npm run check
+
+  # The rollback check: the release before this change (the pull
+  # request's base; on main, the commit before the push) and this one run
+  # on each other's storage, in both directions, inside workerd: every
+  # object opened, everything read back, every alarm run, writes on every
+  # path, each release's calls into its objects replayed against the
+  # other's, and a slice of each release's own tests
+  # (scripts/rollback-check.mjs, CONTRIBUTING.md "Rollback check"). A few
+  # test files on pull requests, more on main; rollback.yml checks against
+  # several releases back, nightly. Not when client.yml calls this workflow: the client's
+  # publish does not wait for it.
+  rollback:
+    if: github.workflow == 'CI'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The base release is unpacked from git history.
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # The base release reuses these dependencies when its lock file is
+      # the same, else installs its own with `npm ci --ignore-scripts`.
+      - run: node --version && npm run rollback -- --slice "$SLICE"
+        env:
+          ROLLBACK_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SLICE: ${{ github.event_name == 'pull_request' && 'fast' || 'full' }}

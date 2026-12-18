@@ -90,6 +90,8 @@ in `.semguard/rules`:
 | `no-dynamic-code`                      | Neither `src/` nor `client/src/` names `eval` or `Function`, called or not                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `validated-query-params`               | A `searchParams` value is compared, handed to a named checker, or bound to a name checked before any other call gets it; the parameters are read only with `get`/`has`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `clock-orders-nothing`                 | No binding, property, assignment or function named seq, version, lsn, fence or attempt takes `Date.now()` (`nextAttempt` is the marked exception)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `tests-inject-time`                    | In `test/`, nothing but `test/support/clock.ts` calls `Date.now()`, `performance.now()`, `Date()`, `new Date()` or `new Date(undefined)`, `setTimeout`, `setInterval` or `scheduler.wait`, directly, through `globalThis` or through an alias in the file; a test hands the code its time (`now`, `RetryPolicy`, `ReadDeps`, `vi.spyOn(Date, "now")`) or goes through the clock helpers (`runtimeNow`, `clockPast`, `instantBetween`, `stopwatch`, `startEarlyInWindow`), and a real wait they do not cover carries an exception; a hook that calls a `startEarlyIn*` helper passes `START_EARLY_TIMEOUT_MS` (THREAT-MODEL.md, V6)                                                                                                                                                                                                                                                                                                                                                      |
+| `code-imports-no-tests`                | No file of `src/` or `client/src/` imports from `test/`, by a value, a type or for its side effects (THREAT-MODEL.md, V6)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `idempotency-keys-client-scoped`       | In `routes/kv.ts`, `routes/transactions.ts` and `routes/undo.ts`, the `Idempotency-Key` header's value (its name followed through aliases) goes to `storedIdempotencyKey`, and otherwise only to a validator or a comparison; every `headers.get` names a literal or a constant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `dry-runs-write-nothing`               | Every `dryRun*` method of the Shard (`src/shard/`) calls `rehearse`, and neither it nor a closure in it calls `write`, `transactionSync`, the alarm (`scheduleAlarm`, `setAlarm`, `armShipping`), `wakeWriteWaiters`, the router (`callOwner`, `callSharedOwner`, `withRetry`), `coordinatorFor` or storage `put`/`delete`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `gated-data-routes`                    | In `src/routes/`, `routeData` is called only inside `handleData` (or a closure in it); `handleData` calls `gatedWrite` and `refuseSuspended`, and `gatedWrite` calls `admitWrite` (exact path) and `refuseSuspended` (cached path), so a suspended client is refused before any data route                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -145,6 +147,87 @@ The `*-typed` rules read type facts (`ts:method_target`, the method a
 call resolves to), which semguard gets from scip-typescript, a pinned
 devDependency it finds in `node_modules/.bin`; the fixture has its own
 `tsconfig.json` for that index.
+
+### Rollback check
+
+```sh
+npm run rollback                         # fast slice, against the merge base with origin/main
+npm run rollback -- --slice full         # more of the old release's own tests
+npm run rollback -- --base <commit>      # against another release
+npm run rollback -- --bases 5            # against each of the last 5 merges (nightly in CI)
+npm run rollback -- --bases <a>,<b>      # against each of these
+npm run rollback -- --slice none         # the workload, the replay and the mixed phase only
+npm run rollback -- --self-test          # shows it failing on a broken migration
+```
+
+A deploy can be rolled back (`wrangler rollback`), and the old code then
+runs on whatever the new code wrote. `scripts/rollback-check.mjs` checks
+that it can: it exports the previous release (`--base`, `ROLLBACK_BASE`,
+else the merge base of `HEAD` and `origin/main`, else `HEAD~1`) into a
+temporary directory, copies this branch's harness (`test/rollback/`,
+`vitest.rollback.config.ts`) into it, and runs four phases, each a vitest
+run in workerd: the new code writes a workload (keys, transactions, the
+ledger, clients, minted tokens, held transfers, leases, queues, change
+sets, schemas, search) and snapshots every Durable Object of the four
+classes, KV, R2 and the Cache API entries it made; the old code restores
+that snapshot, reads it all back, runs every object's alarm, writes, and
+runs a slice of its own tests; then the same with old and new swapped.
+A fifth phase, `mixed`, runs this release's Worker before objects that
+lack the methods the other release lacks, as during a deploy before
+every object runs the new code, and reports the steps that fail.
+
+Every check of the workload compares with the exact value written or
+the exact field a route answers, and `test/rollback/contract.test.ts`
+breaks each once to show that it can fail; a new check gets a breaker
+there. The workload reads which features each release has from the
+markers in `FEATURE_MARKERS` (`scripts/rollback-check.mjs`): a step is
+skipped only when the release running it lacks its feature, and a skip
+in this release fails the check. A new feature of the workload gets a
+marker. The Durable Object RPCs the workload made are recorded and
+replayed against the other release's objects on the same storage; a
+call that throws fails the check, and on a deploy so does a method the
+old objects lack or an answer missing a field. The slice's tests that
+start from an empty cluster (`resetCluster`) are excluded by name
+(`SLICE_EXCLUDED`): they would not run on the transplanted storage.
+THREAT-MODEL.md V4 says what all this proves and what it does not.
+
+It does not run in `npm run check` (about 50 seconds with the fast
+slice, a few minutes with the full one); CI runs it as its own job, the
+fast slice on pull requests and the full one on `main`, and
+`.github/workflows/rollback.yml` runs it nightly against each of the
+last five merges. A failure means a contract step (a renamed or dropped
+column or table, a changed RPC) came before the release that stopped
+using the old shape: split the change, expand now and contract later.
+
+### Cost budgets
+
+`test/routes/cost-budgets.test.ts` counts, for each main request path
+with features off and on, the Durable Object RPCs (by class and method),
+SQL statements (per object class), objects touched, KV, R2 and Cache API
+calls of one request, and fails naming each count that grew past its
+budget (`sql Shard: 20, budget 19`). The counting is in
+`test/support/cost.ts` and only in tests. To raise a budget: run
+`npx vitest run test/routes/cost-budgets.test.ts`, copy the new numbers
+from the table it prints into `BUDGETS`, and say in the pull request
+what the extra work buys. A count that shrank is printed too; lower its
+budget in the same change, so that the gain is kept.
+
+### Time and randomness in tests
+
+Tests read the clock and wait only through `test/support/clock.ts`
+(`runtimeNow`, `clockPast`, `instantBetween`, `stopwatch`,
+`startEarlyInWindow`); semguard `tests-inject-time` reports a
+`Date.now()`, `new Date()`, `performance.now()`, timer or
+`scheduler.wait` anywhere else in `test/`, also through `globalThis` or
+an alias in the same file (its header lists what it cannot see). A hook
+that starts a test early in a window must be given
+`START_EARLY_TIMEOUT_MS` as its time limit, which the rule checks too:
+the wait can be longer than vitest's default hook limit. `stopwatch()`
+crosses I/O to read the clock, since workerd's clock moves only then:
+time work that awaits something. Random inputs come from a
+seed: `seededRandom` (`test/support/helpers.ts`) or the property-test
+helper `forAll` (`test/support/fuzz.ts`), which names the seed, the case
+and the input of a failure.
 
 ## Pull requests
 

@@ -24,6 +24,7 @@ import {
   unique,
   type ErrorBody,
 } from "../support/helpers";
+import { runtimeNow, instantBetween } from "../support/clock";
 
 beforeEach(async () => {
   await resetCluster();
@@ -245,7 +246,7 @@ describe("multi-slot key-value transactions", () => {
         "UPDATE kv_txns SET due_at = 0 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(stub);
     expect((await stub.kvStatus(txnId))?.state).toBe("committed");
@@ -291,8 +292,7 @@ describe("multi-slot key-value transactions", () => {
     for (const name of ["shard-0", "shard-1", "shard-2", "shard-3"]) {
       await shardStub(name).flushLog();
     }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    const time = Date.now();
+    const time = await instantBetween();
 
     const response = await callJson("POST", "/admin/cluster-restore", {
       suffix: "kv",
@@ -658,7 +658,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     // The record is purged; what is left of it still answers.
     await runDurableObjectAlarm(stub);
@@ -679,7 +679,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_committed SET forget_at = 1 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
@@ -690,7 +690,7 @@ describe("a promoted copy's prepared parts", () => {
   it("sets its alarm to forget a committed transaction's tombstone when nothing else is left", async () => {
     // A coordinator of its own: its only row is one tombstone.
     const stub = env.COORDINATOR.getByName(unique("idle-coordinator"));
-    const forgetAt = Date.now() + 60_000;
+    const forgetAt = runtimeNow() + 60_000;
     const alarm = await runInDurableObject(
       stub,
       async (instance: Coordinator, state) => {
@@ -746,7 +746,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.kvStatus(txnId)).toBeNull();
@@ -765,7 +765,12 @@ describe("a promoted copy's prepared parts", () => {
     };
     expect(
       await runInDurableObject(owner, (_instance: Shard, state) =>
-        prepareKvPart(state.storage.sql, part, Date.now() + 60_000, Date.now()),
+        prepareKvPart(
+          state.storage.sql,
+          part,
+          runtimeNow() + 60_000,
+          runtimeNow(),
+        ),
       ),
     ).toBe("prepared");
     // ...and the attempt is given up: its abort gives the part back to the
@@ -829,7 +834,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.kvStatus(txnId)).toBeNull();
@@ -868,7 +873,7 @@ describe("a promoted copy's prepared parts", () => {
         "UPDATE kv_txns SET state = 'aborted', purge_at = 1, due_at = 0 WHERE txn_id = ?",
         txnId,
       );
-      await state.storage.setAlarm(Date.now());
+      await state.storage.setAlarm(runtimeNow());
     });
     await runDurableObjectAlarm(stub);
     expect(await stub.resolveKv({ txnId, attempt, slot: slotOf(a) })).toBe(
