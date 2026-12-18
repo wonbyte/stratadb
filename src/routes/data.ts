@@ -32,6 +32,8 @@ import { handleTransactions } from "./transactions";
 import { handleWhoami } from "./whoami";
 import { handleLeases } from "./leases";
 import { handleQueues } from "./queues";
+import { handleChangesets } from "./changesets";
+import { handleSchemas } from "./schemas";
 
 const KV_PREFIX = "/kv/";
 const LEDGER_PREFIX = "/ledger/";
@@ -40,6 +42,8 @@ const BATCH_PREFIX = "/batch/";
 const TOKENS_PATH = "/tokens";
 const LEASES_PREFIX = "/leases/";
 const QUEUES_PREFIX = "/queues/";
+const CHANGESETS_PATH = "/changesets";
+const SCHEMAS_PATH = "/schemas";
 
 /** The operator routes' prefix: the admin token's, and only its. */
 export const ADMIN_PREFIX = "/admin/";
@@ -192,7 +196,8 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
     path.startsWith(TRANSACTIONS_PREFIX) ||
     path.startsWith(BATCH_PREFIX) ||
     path.startsWith(LEASES_PREFIX) ||
-    path.startsWith(QUEUES_PREFIX)
+    path.startsWith(QUEUES_PREFIX) ||
+    path === CHANGESETS_PATH
   ) {
     warmShardMap(ctx.env, ctx.waitUntil);
   }
@@ -213,6 +218,18 @@ function routeData(ctx: RequestContext): Promise<Response> | Response {
   }
   if (path === "/kv") {
     return handleKvCollection(ctx);
+  }
+  if (path === CHANGESETS_PATH || path.startsWith(`${CHANGESETS_PATH}/`)) {
+    const rest = path.slice(CHANGESETS_PATH.length + 1);
+    return (
+      handleChangesets(
+        ctx,
+        path === CHANGESETS_PATH ? [] : rest.split("/").map(decodePath),
+      ) ?? notFound()
+    );
+  }
+  if (path === SCHEMAS_PATH) {
+    return handleSchemas(ctx, []);
   }
   if (path === "/kv-changes") {
     return handleKvChanges(ctx);

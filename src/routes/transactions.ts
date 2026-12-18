@@ -16,7 +16,13 @@
  * than a commit within one slot but just as atomic and serializable.
  */
 
-import { requireKeys, storedIdempotencyKey } from "../worker/scope";
+import {
+  requireDirectWrites,
+  requireKeys,
+  storedIdempotencyKey,
+} from "../worker/scope";
+import { requireValidValues, withSchemaWarnings } from "../worker/schemas";
+import { utf8ByteLength } from "../core/validation";
 import { coordinatorFor, nextAttempt } from "../coordinator/coordinator";
 import { isDryRun } from "../worker/dry-run";
 import { sha256Hex } from "../core/digest";
@@ -107,7 +113,7 @@ function parseRead(item: unknown): KvRead {
 }
 
 /** A parsed write, with its time-to-live as the client sent it. */
-interface ParsedWrite {
+export interface ParsedWrite {
   readonly write: KvWrite;
   readonly ttlMs: number | null;
 }
@@ -116,7 +122,7 @@ interface ParsedWrite {
  * A write is `{ key, value }`, optionally with `ttl` (seconds), or
  * `{ key, delete: true }` to remove it.
  */
-function parseWrite(item: unknown, now: number): ParsedWrite {
+export function parseWrite(item: unknown, now: number): ParsedWrite {
   const write = objectItem(item, "writes");
   const key = keyOf(write, "writes");
   if (write["delete"] === true) {
@@ -229,6 +235,23 @@ async function parseCommit(ctx: RequestContext): Promise<KvCommit> {
   };
 }
 
+/** The written values of a commit, to check against their schemas. */
+export function valuesOf(
+  writes: readonly KvWrite[],
+): { key: string; text: string; size: number }[] {
+  return writes.flatMap((write) =>
+    write.value === null
+      ? []
+      : [
+          {
+            key: write.key,
+            text: write.value,
+            size: utf8ByteLength(write.value),
+          },
+        ],
+  );
+}
+
 /** What a commit did, or (a dry run) would do. */
 export interface CommitResult {
   /** The commit sequence of a commit that touched one slot. */
@@ -310,6 +333,11 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
   ];
   keys.forEach(validateKey);
   requireKeys(ctx, keys);
+  requireDirectWrites(
+    ctx,
+    commit.writes.map((write) => write.key),
+  );
+  const warnings = await requireValidValues(ctx, valuesOf(commit.writes));
   // A fence is checked in the commit's own transaction, on one shard: a
   // fenced commit's keys share one slot with the lease (kv/leases.ts).
   const slots = new Set(keys.map(slotOf));
@@ -319,17 +347,25 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
     ...(result.snapshot === undefined ? {} : { snapshot: result.snapshot }),
     snapshots: result.snapshots,
     versions: result.versions,
+    // A candidate schema's violations: written anyway (worker/schemas.ts).
+    ...(warnings.length === 0 ? {} : { schemaWarnings: warnings }),
   };
   if (dryRun) {
-    return dryRunAnswer({
-      outcome: result.replayed ? "would_replay" : "committed",
-      ...body,
-    });
+    return withSchemaWarnings(
+      dryRunAnswer({
+        outcome: result.replayed ? "would_replay" : "committed",
+        ...body,
+      }),
+      warnings,
+    );
   }
-  return jsonResponse(
-    200,
-    body,
-    result.replayed ? { [REPLAYED_HEADER]: "true" } : {},
+  return withSchemaWarnings(
+    jsonResponse(
+      200,
+      body,
+      result.replayed ? { [REPLAYED_HEADER]: "true" } : {},
+    ),
+    warnings,
   );
 }
 

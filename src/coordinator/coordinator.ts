@@ -101,6 +101,14 @@ import {
 } from "./kv-commits";
 import type { KvPartRef } from "../kv/txn";
 import { runMigrations, type Migration } from "../core/migrations";
+import {
+  ChangesetEngine,
+  CHANGESETS_MIGRATION,
+  changesetPoolIndex,
+  type ChangesetProposal,
+  type ChangesetReview,
+  type ChangesetView,
+} from "./changesets";
 import { recordTransfer } from "../core/observability";
 import { coordinatorStub, holdIfStranded } from "../cluster/residency";
 import { backoffDelayMs, DEFAULT_RETRY_POLICY } from "../core/retry";
@@ -174,6 +182,23 @@ export type ProposeOutcome =
       readonly transfer: TransferRequest;
       readonly replayed: boolean;
     };
+
+/**
+ * The coordinator that keeps the change set `id`. The data route asks it
+ * only for the caller's own change set (`changesetStatus` with the
+ * client), the admin routes for any.
+ * @throws DomainError `not_found` for an id that names no pool object.
+ */
+export function coordinatorOfChangeset(
+  env: Cloudflare.Env,
+  id: string,
+): DurableObjectStub<Coordinator> {
+  const index = changesetPoolIndex(id);
+  if (index === null || index >= COORDINATOR_POOL_SIZE) {
+    throw new DomainError("not_found", "no such change set");
+  }
+  return coordinatorStub(env, `pool#${index}`);
+}
 
 /** An approval id: the pool object's index, then 24 random hex digits. */
 export const APPROVAL_ID_PATTERN = /^apr_(\d{1,3})_[0-9a-f]{24}$/;
@@ -450,6 +475,13 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
        WHERE approval_id IS NOT NULL`,
     ],
   },
+  {
+    version: 10,
+    name: "change sets waiting for an operator's review",
+    // New tables only (coordinator/changesets.ts): code from before
+    // ignores them, so a rollback runs as before (expand-then-contract).
+    statements: CHANGESETS_MIGRATION,
+  },
 ];
 
 type TxnRow = {
@@ -646,6 +678,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   /** Multi-slot key-value transactions (coordinator/kv-commits.ts). */
   private readonly kv: KvTxnEngine;
 
+  /** Change sets waiting for review (coordinator/changesets.ts). */
+  private readonly changesets: ChangesetEngine;
+
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
@@ -661,6 +696,78 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       },
       () => this.armAlarm(),
     );
+    this.changesets = new ChangesetEngine(
+      ctx.storage,
+      env,
+      () => this.poolIndex(),
+      (request, requestId) => this.kv.run(request, requestId),
+    );
+  }
+
+  // Change sets (coordinator/changesets.ts)
+
+  /**
+   * Stages a change set, or answers the one its Idempotency-Key staged
+   * (`replayed`). Nothing is written or locked.
+   */
+  async proposeChangeset(
+    proposal: ChangesetProposal,
+  ): Promise<Result<{ changeset: ChangesetView; replayed: boolean }>> {
+    this.ensureSchema();
+    const result = this.changesets.propose(proposal);
+    await this.armAlarm();
+    return result;
+  }
+
+  /** One change set of `client`'s; null for none (or another client's). */
+  changesetStatus(id: string, client: string): ChangesetView | null {
+    this.ensureSchema();
+    return this.changesets.view(id, client);
+  }
+
+  /** One change set with its staged values, for an operator. Read-only. */
+  changesetForReview(id: string): ChangesetReview | null {
+    this.ensureSchema();
+    return this.changesets.review(id);
+  }
+
+  /** The change sets waiting here (pending or being applied). Read-only. */
+  listChangesets(): ChangesetView[] {
+    this.ensureSchema();
+    return this.changesets.list();
+  }
+
+  /**
+   * An operator's decision on a change set (approve before it expires, or
+   * reject): exactly one of approve, reject and expiry takes effect. An
+   * approved change set's commit runs here before the answer, as far as
+   * it can (the alarm finishes what it cannot). Idempotent: deciding one
+   * already decided answers where it stands, `decided: false`.
+   */
+  async decideChangeset(
+    id: string,
+    decision: "approve" | "reject",
+    requestId: string,
+    note: string | null = null,
+  ): Promise<Result<{ decided: boolean; changeset: ChangesetView }>> {
+    this.ensureSchema();
+    const decided = capture(() => this.changesets.decide(id, decision, note));
+    if (!decided.ok) {
+      return decided;
+    }
+    await this.armAlarm();
+    if (decided.value && decision === "approve") {
+      await this.changesets.apply(id, requestId);
+      await this.armAlarm();
+    }
+    const changeset = this.changesets.view(id, null);
+    if (changeset === null) {
+      return {
+        ok: false,
+        error: { code: "not_found", reason: "no such change set" },
+      };
+    }
+    return { ok: true, value: { decided: decided.value, changeset } };
   }
 
   /** Runs a multi-slot key-value transaction. See coordinator/kv-commits.ts. */
@@ -1030,6 +1137,9 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       ...this.kv
         .due(now, ALARM_BATCH)
         .map((txnId) => this.kv.recover(txnId, now)),
+      ...this.changesets
+        .due(now, ALARM_BATCH)
+        .map((id) => this.changesets.recover(id, now)),
     ]);
     await this.armAlarm();
   }
@@ -1628,15 +1738,21 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     );
   }
 
-  /** A new approval id naming this pool object. */
-  private newApprovalId(): string {
+  /** This pool object's index. */
+  private poolIndex(): number {
     const index = /^pool#(\d+)$/.exec(this.ctx.id.name ?? "")?.[1];
     if (index === undefined) {
       throw new DomainError(
         "invalid_request",
-        "approvals are kept by the pooled coordinators only",
+        "approvals and change sets are kept by the pooled coordinators only",
       );
     }
+    return Number(index);
+  }
+
+  /** A new approval id naming this pool object. */
+  private newApprovalId(): string {
+    const index = this.poolIndex();
     const random = [...crypto.getRandomValues(new Uint8Array(12))]
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
@@ -1716,9 +1832,12 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       .one().next;
     // Tombstones of committed key-value transactions are forgotten by the
     // alarm too, also once no transaction is left to wake it.
-    const due = [transfers, this.kv.nextDue(), this.kv.nextForget()].filter(
-      (at): at is number => at !== null,
-    );
+    const due = [
+      transfers,
+      this.kv.nextDue(),
+      this.kv.nextForget(),
+      this.changesets.nextDue(),
+    ].filter((at): at is number => at !== null);
     const next = due.length === 0 ? null : Math.min(...due);
     const now = Date.now();
     if (

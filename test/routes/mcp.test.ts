@@ -201,6 +201,9 @@ describe("MCP protocol", () => {
       "queue_stats",
       "queue_dead",
       "kv_undo",
+      "changeset_propose",
+      "changeset_status",
+      "schema_get",
       "whoami",
     ]);
     const reads = new Set([
@@ -216,6 +219,8 @@ describe("MCP protocol", () => {
       "queue_dead",
       "transfer_status",
       "token_list",
+      "changeset_status",
+      "schema_get",
       "whoami",
     ]);
     for (const entry of listed.tools) {
@@ -960,6 +965,7 @@ describe("MCP resources", () => {
     expect(templates).toEqual([
       "stratadb://kv/{key}",
       "stratadb://kv-list/{prefix}",
+      "stratadb://schema/{prefix}",
       "stratadb://ledger/accounts/{account_id}",
       "stratadb://ledger/accounts/{account_id}/entries",
     ]);

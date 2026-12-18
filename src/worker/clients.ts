@@ -171,6 +171,16 @@ export interface BudgetPolicy {
 }
 
 /**
+ * Key prefixes under which a client's writes need an operator's review
+ * (src/routes/changesets.ts): a direct write of a key under one (PUT or
+ * DELETE /kv/<key>, a commit, an undo, and their dry runs) is refused
+ * with 403 `changeset_required`; the client stages a change set instead.
+ */
+export interface ChangesetPolicy {
+  readonly prefixes: readonly string[];
+}
+
+/**
  * The operator's guard rails on a client, beyond its scope. Absent in
  * records from before policies, which means none: no approvals, no
  * budget, no delegation (expand-then-contract).
@@ -180,6 +190,11 @@ export interface ClientPolicy {
   readonly budget: BudgetPolicy | null;
   /** Whether its token may mint short-lived child tokens (delegation.ts). */
   readonly delegation: boolean;
+  /**
+   * Prefixes whose writes go through change sets; null for none. Absent
+   * from records from before change sets: none.
+   */
+  readonly requireChangesets: ChangesetPolicy | null;
 }
 
 /**
@@ -201,6 +216,7 @@ export const NO_POLICY: ClientPolicy = {
   approval: null,
   budget: null,
   delegation: false,
+  requireChangesets: null,
 };
 
 /** How long an approval waits when the policy names no time, in seconds. */
@@ -332,6 +348,44 @@ function validateApproval(raw: unknown): ApprovalPolicy | null {
   };
 }
 
+/** Validates `policy.requireChangesets`: `{ prefixes: [...] }` or null. */
+function validateChangesetPolicy(raw: unknown): ChangesetPolicy | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (!isObject(raw)) {
+    throw new DomainError(
+      "invalid_request",
+      "policy.requireChangesets must be an object",
+    );
+  }
+  const { prefixes, ...rest } = raw;
+  if (Object.keys(rest).length > 0) {
+    throw new DomainError(
+      "invalid_request",
+      "policy.requireChangesets takes only prefixes",
+    );
+  }
+  if (
+    !Array.isArray(prefixes) ||
+    prefixes.length === 0 ||
+    prefixes.length > MAX_SCOPE_PREFIXES ||
+    !prefixes.every(
+      (prefix): prefix is string =>
+        typeof prefix === "string" && prefix.length > 0,
+    )
+  ) {
+    throw new DomainError(
+      "invalid_request",
+      `policy.requireChangesets.prefixes must be 1 to ${MAX_SCOPE_PREFIXES} non-empty key prefixes`,
+    );
+  }
+  for (const prefix of prefixes) {
+    validatePrefix(prefix);
+  }
+  return { prefixes: [...prefixes] };
+}
+
 /**
  * Validates a policy as `POST /admin/clients` takes it.
  * @throws DomainError `invalid_request`.
@@ -343,11 +397,11 @@ export function validatePolicy(raw: unknown): ClientPolicy {
   if (!isObject(raw)) {
     throw new DomainError("invalid_request", "policy must be an object");
   }
-  const { approval, budget, delegation, ...rest } = raw;
+  const { approval, budget, delegation, requireChangesets, ...rest } = raw;
   if (Object.keys(rest).length > 0) {
     throw new DomainError(
       "invalid_request",
-      `policy takes only approval, budget and delegation, not ${Object.keys(rest).join(", ")}`,
+      `policy takes only approval, budget, delegation and requireChangesets, not ${Object.keys(rest).join(", ")}`,
     );
   }
   if (delegation !== undefined && typeof delegation !== "boolean") {
@@ -360,6 +414,7 @@ export function validatePolicy(raw: unknown): ClientPolicy {
     approval: validateApproval(approval),
     budget: validateBudget(budget, "policy.budget"),
     delegation: delegation === true,
+    requireChangesets: validateChangesetPolicy(requireChangesets),
   };
 }
 
@@ -370,6 +425,7 @@ function storedPolicy(policy: Partial<ClientPolicy> | undefined): ClientPolicy {
     budget: policy?.budget ?? null,
     // Only `true` lets a client delegate.
     delegation: policy?.delegation === true,
+    requireChangesets: policy?.requireChangesets ?? null,
   };
 }
 
@@ -407,7 +463,9 @@ export const MAX_CREATE_CLIENT_BODY_BYTES =
   maxJsonArray(MAX_SCOPE_PREFIXES, MAX_KEY_BYTES) +
   maxJsonString("system".length) +
   // The scope's account prefixes, and the approval policy's.
-  2 * maxJsonArray(MAX_SCOPE_PREFIXES, MAX_ID_BYTES);
+  2 * maxJsonArray(MAX_SCOPE_PREFIXES, MAX_ID_BYTES) +
+  // The key prefixes that need change sets.
+  maxJsonArray(MAX_SCOPE_PREFIXES, MAX_KEY_BYTES);
 
 /** A stored scope as it is enforced: what an older record lacks is "all". */
 function storedScope(scope: Partial<ClientScope> | undefined): ClientScope {

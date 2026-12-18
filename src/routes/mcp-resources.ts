@@ -7,6 +7,7 @@
  *   stratadb://ledger/accounts/{account_id}        GET /ledger/accounts/<id>
  *   stratadb://ledger/accounts/{account_id}/entries
  *                                                  GET .../entries
+ *   stratadb://schema/{prefix}                     GET /schemas?prefix=
  *
  * A read is a request for that data route, made by routes/mcp.ts as it
  * makes a tool call's: answered in-process by `handleData` with the
@@ -59,6 +60,7 @@ const WHOAMI_URI = "stratadb://whoami";
 const KV = "stratadb://kv/";
 const KV_LIST = "stratadb://kv-list/";
 const ACCOUNTS = "stratadb://ledger/accounts/";
+const SCHEMA = "stratadb://schema/";
 
 const JSON_TYPE = "application/json";
 const CONTENT_TYPE_HEADER = "content-type";
@@ -104,6 +106,14 @@ export function resourceTemplates(): Record<string, unknown> {
         name: "kv-list",
         title: "Keys under a prefix",
         description: `The first ${LIST_LIMIT} keys under a prefix with a whole {hash tag}, with versions; page further with the kv_list tool.`,
+        mimeType: JSON_TYPE,
+      },
+      {
+        uriTemplate: `${SCHEMA}{prefix}`,
+        name: "key-schema",
+        title: "JSON Schemas for keys under a prefix",
+        description:
+          "The JSON Schemas that apply to values under a key prefix (percent-encode it): values written there must match the longest matching prefix's schema.",
         mimeType: JSON_TYPE,
       },
       {
@@ -168,6 +178,12 @@ function callOf(uri: string): ResourceCall | null {
           path: "/kv",
           query: { prefix, values: false, limit: LIST_LIMIT },
         };
+  }
+  if (uri.startsWith(SCHEMA) && uri.length > SCHEMA.length) {
+    const prefix = decode(uri.slice(SCHEMA.length));
+    return prefix === null || prefix === ""
+      ? null
+      : { method: "GET", path: "/schemas", query: { prefix } };
   }
   if (uri.startsWith(ACCOUNTS)) {
     const [raw, entries, ...rest] = uri.slice(ACCOUNTS.length).split("/");

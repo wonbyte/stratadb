@@ -115,6 +115,8 @@ export const STATUS_BY_CODE: Readonly<Record<ErrorCode, number>> = {
   // An operator rejected the transfer's approval, or it expired: nothing
   // moved, and the transfer id answers so until it is forgotten.
   approval_refused: 409,
+  changeset_required: 403,
+  schema_violation: 422,
   overloaded: 503,
   unavailable: 503,
   // The deployment's settings are invalid or contradict its data (the
@@ -293,6 +295,14 @@ export const ERROR_GUIDANCE = {
   approval_refused: {
     retryable: false,
     hint: "Nothing moved: an operator rejected this transfer or its approval expired; ask the operator, then send it again under a new transfer id.",
+  },
+  changeset_required: {
+    retryable: false,
+    hint: "Nothing was written: writes under this prefix need review, so stage them as a change set (POST /changesets) and follow it.",
+  },
+  schema_violation: {
+    retryable: false,
+    hint: "Nothing was written: fix the value at the paths in violations to match its JSON Schema (GET /schemas), then send it again.",
   },
   overloaded: {
     retryable: true,

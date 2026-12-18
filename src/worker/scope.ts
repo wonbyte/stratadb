@@ -155,3 +155,31 @@ export async function storedIdempotencyKey(
     .replace(/=+$/, "");
   return `@${ctx.client}.${encoded}`;
 }
+
+/**
+ * Refuses a direct write of a key under one of the prefixes the client's
+ * policy reserves for change sets (`policy.requireChangesets`,
+ * clients.ts): those writes need an operator's review, so the client
+ * stages them (POST /changesets, routes/changesets.ts) instead. Checked
+ * with the scope, before any shard call, on every route that writes keys
+ * (PUT and DELETE /kv/<key>, /transactions/commit, /kv-undo) and their
+ * dry runs; MCP tool calls reach those routes (THREAT-MODEL.md, I52).
+ * @throws DomainError `changeset_required`.
+ */
+export function requireDirectWrites(
+  ctx: RequestContext,
+  keys: Iterable<string>,
+): void {
+  const prefixes = ctx.policy.requireChangesets?.prefixes ?? null;
+  if (prefixes === null) {
+    return;
+  }
+  for (const key of keys) {
+    if (prefixes.some((prefix) => key.startsWith(prefix))) {
+      throw new DomainError(
+        "changeset_required",
+        "writes under this key prefix need an operator's review: stage them as a change set (POST /changesets)",
+      );
+    }
+  }
+}

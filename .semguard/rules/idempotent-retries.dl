@@ -45,6 +45,10 @@ idempotent(putValue). idempotent(run). idempotent(runKv). idempotent(transfer).
 % budget reservation is retried only with a transfer id as its `ref`,
 % which counts it once (src/worker/budget.ts); their reads too.
 idempotent(propose). idempotent(transferStatus). idempotent(listApprovals).
+% A change set is staged once per Idempotency-Key (changesets.ts propose);
+% the rest are reads.
+idempotent(proposeChangeset). idempotent(changesetStatus).
+idempotent(changesetForReview). idempotent(listChangesets).
 idempotent(reserve). idempotent(usage).
 idempotent(prepareTransfer). idempotent(commitTransfer). idempotent(abortTransfer).
 idempotent(prepareKvPart). idempotent(commitKvPart). idempotent(abortKvPart).
@@ -79,7 +83,7 @@ in_retried(G, F) :- in_retried(P, F), ts:function(G, P, _, _, _).
 
 stub_call(E) :-
   ts:expr(E, _, call, N, _, _),
-  matchesRegex(N, "^(getByName|shardStub|directoryStub|coordinatorStub|shard|directory|coordinatorFor)$").
+  matchesRegex(N, "^(getByName|shardStub|directoryStub|coordinatorStub|shard|directory|coordinatorFor|coordinatorOfChangeset)$").
 stub(E, F) :- in_retried(W, F), ts:expr(E, W, _, _, _, _), stub_call(E).
 stub(E, F) :-
   in_retried(W, F),
