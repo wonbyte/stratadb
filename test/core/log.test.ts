@@ -8,7 +8,8 @@ import {
   logRef,
   logRefs,
 } from "../../src/core/log";
-import { callJson, freshShard, unique } from "../support/helpers";
+import { adminRouteNameOf } from "../../src/core/observability";
+import { call, callJson, freshShard, unique } from "../support/helpers";
 
 describe("logRef", () => {
   it("is the first 16 hex digits of the SHA-256 of the id", async () => {
@@ -170,5 +171,37 @@ describe("log lines of data operations", () => {
     expect(text).toContain('"api client created"');
     expect(text).toContain('"keyPrefixes":1');
     expect(text).not.toContain(prefix);
+  });
+
+  it("logs an operator's action by its route, never a key prefix in its path", async () => {
+    const prefix = `${unique("audit-secret")}:`;
+    const text = await captured(async () => {
+      const path = `/admin/schemas/${encodeURIComponent(prefix)}`;
+      const stored = await callJson("PUT", path, { type: "object" });
+      expect(stored.status, await stored.clone().text()).toBe(200);
+      const deleted = await call(path, { method: "DELETE" });
+      expect(deleted.status).toBeLessThan(300);
+      await deleted.body?.cancel();
+    });
+    expect(text).toContain('"admin request"');
+    expect(text).toContain('"route":"/admin/schemas/*"');
+    expect(text).not.toContain("audit-secret");
+  });
+});
+
+describe("adminRouteNameOf", () => {
+  it("keeps the words the admin routes match, and stars every name, id and prefix", () => {
+    expect(adminRouteNameOf("/admin/schemas/acct%3A")).toBe("/admin/schemas/*");
+    expect(adminRouteNameOf("/admin/clients/shop/suspend")).toBe(
+      "/admin/clients/*/suspend",
+    );
+    expect(adminRouteNameOf("/admin/shards/shard-3/promote")).toBe(
+      "/admin/shards/*/promote",
+    );
+    expect(adminRouteNameOf("/admin/push/a/b")).toBe("/admin/push/*/*");
+    expect(adminRouteNameOf("/admin/rebalance")).toBe("/admin/rebalance");
+    expect(adminRouteNameOf("/admin/sagas/sg_0/retry")).toBe(
+      "/admin/sagas/*/retry",
+    );
   });
 });

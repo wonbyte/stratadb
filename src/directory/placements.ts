@@ -41,12 +41,14 @@ import {
   validatePlacementPrefix,
 } from "../cluster/shard-map";
 import { SLOT_COUNT } from "../slots/partition";
+import { FIRST_DELTA_CURSOR, FIRST_SLOT_CURSOR } from "../shard/slot-data";
 import {
-  FIRST_DELTA_CURSOR,
-  FIRST_SLOT_CURSOR,
-  type SlotCursor,
-} from "../shard/slot-data";
-import { ABORT_TARGET_MAX_FAILURES, nextFence } from "./moves";
+  ABORT_TARGET_MAX_FAILURES,
+  moveOn,
+  nextFence,
+  pageStillCurrent,
+  requireCommitVersion,
+} from "./moves";
 import { DirectoryPromotions } from "./promotions";
 import {
   ALARM_RETRY_DELAY_MS,
@@ -91,39 +93,6 @@ function shardsOf(placement: StoredPlacement): string[] {
   );
 }
 
-/**
- * A step's compare-and-set, as moveOn in moves.ts, on placement_moves.
- */
-function moveOnPlacement(
-  sql: SqlStorage,
-  move: Move,
-  from: MoveState,
-  to: MoveState,
-  cursor?: SlotCursor,
-): void {
-  const current = sql
-    .exec<{ cursor: string }>(
-      "SELECT cursor FROM placement_moves WHERE slot = ? AND move_id = ? AND state = ? AND fence = ?",
-      move.slot,
-      move.id,
-      from,
-      move.fence,
-    )
-    .toArray()[0];
-  if (current === undefined) {
-    return;
-  }
-  sql.exec(
-    "UPDATE placement_moves SET state = ?, fence = ?, cursor = ? WHERE slot = ? AND move_id = ? AND fence = ?",
-    to,
-    nextFence(sql),
-    cursor === undefined ? current.cursor : JSON.stringify(cursor),
-    move.slot,
-    move.id,
-    move.fence,
-  );
-}
-
 /** The placement a move is of. */
 function placementOf(move: Move): { id: number; prefix: string } {
   if (move.placement === undefined) {
@@ -143,8 +112,9 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
    * Makes a placement of `prefix` over `shardCount` shards of its own.
    * Nothing moves until its migration is asked for. The same prefix and
    * count again answer the placement made (a retried request).
-   * @throws DomainError `invalid_request` for a bad prefix or count, a
-   *   prefix that nests with another placement's, or too many placements.
+   * Refuses (as a failed Result) `invalid_request` for a bad prefix or
+   * count, a prefix that nests with another placement's, or too many
+   * placements.
    */
   async createPlacement(
     prefix: string,
@@ -228,7 +198,7 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
     );
   }
 
-  /** One placement and where it stands. @throws `not_found`. */
+  /** One placement and where it stands; refuses `not_found`. */
   async placementStatus(id: number): Promise<Result<PlacementStatus>> {
     await this.getMap();
     return capture(() => this.statusOf(this.requirePlacement(id)));
@@ -238,8 +208,8 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
    * Forgets a placement none of whose keys have moved and none are
    * moving. A placement that holds keys stays: moving them back is not
    * supported yet.
-   * @throws DomainError `not_found`, `invalid_request` (it holds keys),
-   *   `rebalance_in_progress` (its moves are under way).
+   * Refuses (as a failed Result) `not_found`, `invalid_request` (it holds
+   * keys), `rebalance_in_progress` (its moves are under way).
    */
   async removePlacement(id: number): Promise<Result<{ version: number }>> {
     await this.getMap();
@@ -277,8 +247,9 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
    * Plans the moves of the placement's keys out of every slot not yet
    * moved, and starts. Returns at once; the alarm does the work. The same
    * request while its moves run answers the plan under way.
-   * @throws DomainError `not_found`; `rebalance_in_progress` while other
-   *   moves, another placement's migration or a promotion are under way.
+   * Refuses (as a failed Result) `not_found`; `rebalance_in_progress`
+   * while other moves, another placement's migration or a promotion are
+   * under way.
    */
   async migratePlacement(id: number): Promise<Result<PlacementMigration>> {
     await this.getMap();
@@ -294,8 +265,8 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
   /**
    * Aborts the placement's migration: every move of it that has not
    * committed is undone (its target drops the copy, its source serves the
-   * keys again); committed ones finish. Idempotent.
-   * @throws DomainError `not_found`.
+   * keys again); committed ones finish. Idempotent. Refuses (as a failed
+   * Result) `not_found`.
    */
   async abortPlacementMigration(
     id: number,
@@ -465,7 +436,7 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
     await this.callShard(move.from, (shard) =>
       shard.beginCarve(move.slot, prefix, move.id, move.fence),
     );
-    moveOnPlacement(this.sql, move, "pending", "live");
+    moveOn(this.sql, "placement_moves", move, "pending", "live");
   }
 
   /** freezing -> frozen: the source stops serving the prefix's keys. */
@@ -474,7 +445,14 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
     await this.callShard(move.from, (shard) =>
       shard.freezeCarve(move.slot, prefix, move.id, move.fence),
     );
-    moveOnPlacement(this.sql, move, "freezing", "frozen", FIRST_DELTA_CURSOR);
+    moveOn(
+      this.sql,
+      "placement_moves",
+      move,
+      "freezing",
+      "frozen",
+      FIRST_DELTA_CURSOR,
+    );
   }
 
   /**
@@ -509,13 +487,7 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
       shard.importSlotPage(move.slot, page, move.id, move.fence),
     );
     this.ctx.storage.transactionSync(() => {
-      const current = this.readPlacementMove(move.slot);
-      if (
-        current?.state !== pass ||
-        current.id !== move.id ||
-        current.fence !== move.fence ||
-        JSON.stringify(current.cursor) !== JSON.stringify(move.cursor)
-      ) {
+      if (!pageStillCurrent(this.readPlacementMove(move.slot), move, pass)) {
         return;
       }
       if (page.next !== null) {
@@ -527,7 +499,7 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
         return;
       }
       if (pass === "live") {
-        moveOnPlacement(this.sql, move, "live", "freezing");
+        moveOn(this.sql, "placement_moves", move, "live", "freezing");
         return;
       }
       const stored = this.readPlacements();
@@ -566,14 +538,11 @@ export abstract class DirectoryPlacements extends DirectoryPromotions {
 
   /** committed -> activated: the placement's shard serves the keys. */
   private async activateCarve(move: Move): Promise<void> {
-    const version = move.commitVersion;
-    if (version === null) {
-      throw new Error(`move of slot ${move.slot} has no commit version`);
-    }
+    const version = requireCommitVersion(move);
     await this.callShard(move.to, (shard) =>
       shard.activateSlot(move.slot, version, move.id, move.fence),
     );
-    moveOnPlacement(this.sql, move, "committed", "activated");
+    moveOn(this.sql, "placement_moves", move, "committed", "activated");
   }
 
   /** activated -> done: publish, then the source purges the keys. */

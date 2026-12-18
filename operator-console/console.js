@@ -129,6 +129,17 @@
     );
   }
 
+  /**
+   * A panel marked with `data-panel` (a fixed name, never data), so that
+   * the browser test finds it by what it is, not where it stands.
+   * @param {string} name @param {string} title @param {...Node} children
+   */
+  function namedPanel(name, title, ...children) {
+    const node = panel(title, ...children);
+    node.dataset["panel"] = name;
+    return node;
+  }
+
   /** @param {unknown} ms */
   function time(ms) {
     return typeof ms === "number" && ms > 0 ? new Date(ms).toISOString() : "-";
@@ -308,6 +319,12 @@
     decideTransfer: (id, decision) => ({
       method: "POST",
       path: `/admin/approvals/${seg(id)}/${decision}`,
+    }),
+    /** @param {string} id @param {"retry" | "abandon"} action @param {string} note */
+    resolveSaga: (id, action, note) => ({
+      method: "POST",
+      path: `/admin/sagas/${seg(id)}/${action}`,
+      ...(note === "" ? {} : { body: { note } }),
     }),
     /** @param {boolean} readOnly */
     setReadOnly: (readOnly) => ({
@@ -896,7 +913,8 @@
     ]);
     /** @type {Node[]} */
     const nodes = [
-      panel(
+      namedPanel(
+        "changesets",
         "Change sets waiting",
         table(changesets.changesets, [
           ["Id", (c) => el("span", { className: "mono", text: c.id })],
@@ -924,7 +942,8 @@
       );
     }
     nodes.push(
-      panel(
+      namedPanel(
+        "approvals",
         "Transfers waiting for approval",
         table(approvals.approvals, [
           [
@@ -967,8 +986,100 @@
           ],
         ]),
       ),
+      ...(await section(stuckSagas)),
     );
     return nodes;
+  }
+
+  /**
+   * The sagas stuck for an operator (`GET /admin/sagas?status=stuck`),
+   * read-only but for Retry and Abandon, each through the confirm step,
+   * whose text says when it is safe (docs/runbook.md, "Stuck sagas").
+   * @returns {Promise<Node[]>}
+   */
+  async function stuckSagas() {
+    const { sagas } = await read("/admin/sagas?status=stuck");
+    const note = /** @type {HTMLInputElement} */ (el("input", {}));
+    note.placeholder = "note for the agent (optional)";
+    note.setAttribute("aria-label", "saga note");
+    note.maxLength = 1000;
+    /** @param {any} saga */
+    const stepOf = (saga) => saga.steps?.[saga.position] ?? null;
+    /** @param {any} saga */
+    const stepText = (saga) => {
+      const step = stepOf(saga);
+      return step === null ? "-" : `#${step.index} ${step.kind}: ${step.state}`;
+    };
+    /** @param {any} saga */
+    const causeText = (saga) => {
+      const cause = stepOf(saga)?.compensationError ?? stepOf(saga)?.error;
+      return cause ? `${cause.code}: ${cause.reason}` : "";
+    };
+    return [
+      namedPanel(
+        "sagas",
+        "Stuck sagas",
+        el("p", {
+          className: "note",
+          text: 'Stuck until an operator acts: read the step\'s keys first (docs/runbook.md, "Stuck sagas").',
+        }),
+        table(
+          sagas,
+          [
+            ["Id", (g) => el("span", { className: "mono", text: g.id })],
+            ["Client", (g) => g.client],
+            [
+              "Why",
+              (g) =>
+                pill(
+                  g.stuckReason ?? "-",
+                  g.stuckReason === "in_doubt" ? "bad" : "warn",
+                ),
+            ],
+            ["Step", (g) => stepText(g)],
+            ["Cause", (g) => el("pre", { text: causeText(g) })],
+            ["Updated", (g) => time(g.updatedAt)],
+            ["", (g) => sagaActions(g, note)],
+          ],
+          "No saga is stuck.",
+        ),
+        el("div", { className: "row" }, note),
+      ),
+    ];
+  }
+
+  /**
+   * A stuck saga's Retry and Abandon, each through the confirm step, whose
+   * text says when it is safe (docs/runbook.md, "Stuck sagas").
+   * @param {any} saga @param {HTMLInputElement} note
+   */
+  function sagaActions(saga, note) {
+    const retryWhat =
+      saga.stuckReason === "in_doubt"
+        ? `Plan saga ${saga.id}'s step in doubt again and run on. Safe only if you checked that it did not land (its keys do not hold what it wrote): a step that landed would run a second time. If it landed, or you cannot tell, abandon instead.`
+        : `Run saga ${saga.id} again from where it stopped, its attempts reset. Safe once the cause shown is fixed; a step it sent is sent again exactly as before, so nothing is applied twice. If it fails 8 more times, it is stuck again.`;
+    const abandonWhat = `End saga ${saga.id} as abandoned: nothing is undone or written, and its applied steps stay as they are. Safe once you have settled them by hand, or decided to leave them; the agent sees the note.`;
+    return el(
+      "div",
+      { className: "row" },
+      button("Retry…", () =>
+        confirmRequest(
+          "Retry a stuck saga",
+          retryWhat,
+          ACTIONS.resolveSaga(saga.id, "retry", note.value),
+        ),
+      ),
+      button(
+        "Abandon…",
+        () =>
+          confirmRequest(
+            "Abandon a stuck saga",
+            abandonWhat,
+            ACTIONS.resolveSaga(saga.id, "abandon", note.value),
+          ),
+        "danger",
+      ),
+    );
   }
 
   /** @param {any} preview */
@@ -998,7 +1109,8 @@
         ACTIONS.decideChangeset(id, decision, note.value),
       );
     return [
-      panel(
+      namedPanel(
+        "changeset",
         `Change set ${id}`,
         el("p", {
           className: "note",

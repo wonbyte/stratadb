@@ -27,7 +27,7 @@ import { validateId, validateKey } from "../core/validation";
 import { notColocated, type Fence } from "../kv/leases";
 import { slotOf } from "../slots/partition";
 import { REPLAYED_HEADER } from "./ledger";
-import { keyedWriteKey } from "./queues";
+import { optionalIdempotencyKey } from "../worker/scope";
 
 /** Request header of a fenced write: `<percent-encoded name>=<token>`. */
 export const FENCE_HEADER = "x-stratadb-fence";
@@ -116,7 +116,7 @@ async function postAcquire(
   ctx: RequestContext,
   name: string,
 ): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const holder = body["holder"];
   validateId(holder, "holder");
@@ -132,7 +132,7 @@ async function postAcquire(
 }
 
 async function postRenew(ctx: RequestContext, name: string): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const token = integerField(body, "token");
   const ttlMs = integerField(body, "ttlMs");
@@ -154,7 +154,7 @@ async function postRelease(
   ctx: RequestContext,
   name: string,
 ): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const token = integerField(body, "token");
   const outcome = await callOwner(ctx.env, [name], (shard) =>

@@ -16,10 +16,11 @@
  * than a commit within one slot but just as atomic and serializable.
  */
 
+import { splitBySlot } from "../kv/txn";
 import {
+  requiredIdempotencyKey,
   requireDirectWrites,
   requireKeys,
-  storedIdempotencyKey,
 } from "../worker/scope";
 import { requireValidValues, withSchemaWarnings } from "../worker/schemas";
 import { utf8ByteLength } from "../core/validation";
@@ -38,7 +39,6 @@ import {
   MAX_READ_KEYS,
   MAX_TXN_READS,
   MAX_TXN_WRITES,
-  validateClientIdempotencyKey,
   validateCommit,
   type KvCommit,
   type KvRead,
@@ -55,7 +55,7 @@ import {
   validateKey,
   validateValue,
 } from "../core/validation";
-import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { REPLAYED_HEADER } from "./ledger";
 import { dryRunAnswer, itemJson, ttlMsOf } from "./kv";
 import { fenceOf } from "./leases";
 import { notColocated, type Fence } from "../kv/leases";
@@ -206,12 +206,7 @@ async function postRead(ctx: RequestContext): Promise<Response> {
 }
 
 async function parseCommit(ctx: RequestContext): Promise<KvCommit> {
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    throw invalid("the Idempotency-Key header is required");
-  }
-  validateClientIdempotencyKey(supplied);
-  const idempotencyKey = await storedIdempotencyKey(ctx, supplied);
+  const idempotencyKey = await requiredIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request, MAX_COMMIT_BODY_BYTES);
   const rawReads = arrayField(body, "reads");
   if (rawReads.length > MAX_TXN_READS) {
@@ -410,33 +405,16 @@ async function runMultiSlotCommit(
   commit: KvCommit,
   dryRun: boolean,
 ): Promise<CommitResult> {
-  const parts = new Map<number, { reads: KvRead[]; writes: KvWrite[] }>();
-  const partOf = (key: string) => {
-    const slot = slotOf(key);
-    let part = parts.get(slot);
-    if (part === undefined) {
-      part = { reads: [], writes: [] };
-      parts.set(slot, part);
-    }
-    return part;
-  };
-  for (const read of commit.reads) {
-    partOf(read.key).reads.push(read);
-  }
-  for (const write of commit.writes) {
-    partOf(write.key).writes.push(write);
-  }
-  const split: KvTxnPart[] = [...parts]
-    .sort(([a], [b]) => a - b)
-    .map(([slot, part], index) => ({
-      slot,
+  const split: KvTxnPart[] = splitBySlot(commit.reads, commit.writes).map(
+    (part, index) => ({
       ...part,
       by: commit.by ?? null,
       // The commit's note goes with the stored request, once.
       ...(index === 0 && commit.note !== undefined
         ? { note: commit.note }
         : {}),
-    }));
+    }),
+  );
   if (dryRun) {
     const attempt = nextAttempt(0);
     const peers = split.map((part) => part.slot);

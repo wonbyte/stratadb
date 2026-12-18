@@ -154,12 +154,16 @@ export function writerSuspended(
   return until === null || until > now;
 }
 
+/**
+ * What a suspended client is told when its request did nothing; the
+ * Worker's gate (src/worker/gate.ts `suspendedError`) says the same.
+ */
+export const SUSPENDED_MESSAGE =
+  "an operator suspended this client: nothing was done, and nothing will be until an operator resumes it or the suspension ends (GET /whoami says when)";
+
 /** The refusal of a suspended client's write, as the Worker's gate words it. */
 export function suspendedWrite(): DomainError {
-  return new DomainError(
-    "client_suspended",
-    "an operator suspended this client: nothing was done, and nothing will be until an operator resumes it or the suspension ends (GET /whoami says when)",
-  );
+  return new DomainError("client_suspended", SUSPENDED_MESSAGE);
 }
 
 function isValidRow(row: unknown): row is ClientSuspensionRow {

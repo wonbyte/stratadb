@@ -11,7 +11,6 @@
 import { capture, type Result } from "../core/errors";
 import {
   beginImport,
-  listRestrictions,
   writeRestriction,
   type SlotRestriction,
 } from "../slots/ownership";
@@ -180,10 +179,5 @@ export abstract class ShardPlacement extends ShardSlots {
         recordFence(this.sql, slot, fence);
       }),
     );
-  }
-
-  /** This shard's placement restrictions. For operators and tests. */
-  listRestrictions(): SlotRestriction[] {
-    return listRestrictions(this.sql);
   }
 }

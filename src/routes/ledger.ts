@@ -10,6 +10,7 @@
  */
 
 import {
+  IDEMPOTENCY_KEY_HEADER,
   requireAccounts,
   requireLedger,
   requireTransferId,
@@ -46,9 +47,6 @@ import {
 import { withRetry } from "../core/retry";
 import { callOwner, callSharedOwner, NOT_COLOCATED } from "../cluster/router";
 import { validateAmount, validateId } from "../core/validation";
-
-/** Request header carrying the client-chosen transfer id. */
-export const IDEMPOTENCY_KEY_HEADER = "idempotency-key";
 
 /** Response header set to "true" when a transfer was a replayed retry. */
 export const REPLAYED_HEADER = "idempotent-replayed";

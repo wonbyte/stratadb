@@ -24,13 +24,6 @@
     {
       "rule": "typescript/comment-change-narration",
       "bindings": {
-        "C": "src/kv/kv.ts~c20",
-        "Text": "For a commit that writes one key: whether that key had a live value\njust before the commit. Stored with the idempotency record, so a replay\nreports what the original write found even after the old version has\nbeen garbage-collected. Null for other commits, and for records stored\nbefore this was kept."
-      }
-    },
-    {
-      "rule": "typescript/comment-change-narration",
-      "bindings": {
         "C": "test/kv/features.test.ts~c8",
         "Text": "The next write to the slot collects the old version."
       }
@@ -85,13 +78,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "client/src/index.ts#KvApi.put~e18",
-        "T": "client/src/index.ts#KvApi.put~t8"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "client/src/index.ts#json~e0",
         "T": "client/src/index.ts#json~t2"
       }
@@ -136,13 +122,6 @@
       "bindings": {
         "E": "src/cluster/shard-map.ts#initialShardMap~f0~e0",
         "T": "src/cluster/shard-map.ts#initialShardMap~f0~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/cluster/shard-map.ts#parseShardMap~e44",
-        "T": "src/cluster/shard-map.ts#parseShardMap~t7"
       }
     },
     {
@@ -253,13 +232,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/routes/kv.ts#putValue~f1~e10",
-        "T": "src/routes/kv.ts#putValue~f1~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "src/routes/transactions.ts#objectItem~e17",
         "T": "src/routes/transactions.ts#objectItem~t5"
       }
@@ -283,41 +255,6 @@
       "bindings": {
         "E": "src/shard/slot-moves.ts#applyDelta~e86",
         "T": "src/shard/slot-moves.ts#applyDelta~t6"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/shard/slot-moves.ts#readDelta~e41",
-        "T": "src/shard/slot-moves.ts#readDelta~t16"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/shard/slot-moves.ts#readDelta~e46",
-        "T": "src/shard/slot-moves.ts#readDelta~t18"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/worker/clients.ts#validateScope~e146",
-        "T": "src/worker/clients.ts#validateScope~t7"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/worker/clients.ts#validateScope~e158",
-        "T": "src/worker/clients.ts#validateScope~t5"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/worker/clients.ts#validateScope~e170",
-        "T": "src/worker/clients.ts#validateScope~t8"
       }
     },
     {
@@ -535,13 +472,6 @@
       "bindings": {
         "E": "test/core/errors.test.ts~f1~f0~e30",
         "T": "test/core/errors.test.ts~f1~f0~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/core/observability.test.ts#callWith~e12",
-        "T": "test/core/observability.test.ts#callWith~t6"
       }
     },
     {
@@ -967,13 +897,6 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/repo/repo-config.test.ts~f2~f2~e0",
-        "T": "test/repo/repo-config.test.ts~f2~f2~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "test/routes/ledger.test.ts~f1~f0~e5",
         "T": "test/routes/ledger.test.ts~f1~f0~t0"
       }
@@ -1079,50 +1002,8 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/shard/promotion.test.ts~f0~f5~f0~f0~e5",
-        "T": "test/shard/promotion.test.ts~f0~f5~f0~f0~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/shard/promotion.test.ts~f0~f5~f0~f0~e6",
-        "T": "test/shard/promotion.test.ts~f0~f5~f0~f0~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/shard/promotion.test.ts~f2~plan~f0~e0",
-        "T": "test/shard/promotion.test.ts~f2~plan~f0~f0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/shard/promotion.test.ts~f2~staleStep~f0~e0",
-        "T": "test/shard/promotion.test.ts~f2~staleStep~f0~f0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/shard/promotion.test.ts~f3~f0~f1~e0",
-        "T": "test/shard/promotion.test.ts~f3~f0~f1~f0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
         "E": "test/shard/promotion.test.ts~f4~f0~f1~e0",
         "T": "test/shard/promotion.test.ts~f4~f0~f1~f0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "test/shard/promotion.test.ts~f4~f0~f2~e0",
-        "T": "test/shard/promotion.test.ts~f4~f0~f2~f0"
       }
     },
     {
@@ -1359,19 +1240,7 @@
     {
       "rule": "typescript/no-await-in-loop",
       "bindings": {
-        "Aw": 295
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
         "Aw": 297
-      }
-    },
-    {
-      "rule": "typescript/no-await-in-loop",
-      "bindings": {
-        "Aw": 335
       }
     },
     {
@@ -1561,66 +1430,6 @@
       }
     },
     {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/backup/backup.test.ts~f3~f2~f0~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/backup/backup.test.ts~f3~f2~f1~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/kv/features.test.ts~f1~f4~f0~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/kv/features.test.ts~f1~f6~f0~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/kv/features.test.ts~f1~f6~f1~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/kv/key-order.test.ts~f2~f0~f0~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/kv/key-order.test.ts~f2~f0~f1~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/kv/txn.test.ts~f0~f6~f1~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/operator/cluster-restore.test.ts#pause~f0~e0"
-      }
-    },
-    {
-      "rule": "typescript/no-sleep-in-tests",
-      "bindings": {
-        "Call": "test/operator/restore-keys.test.ts#pause~f0~e0"
-      }
-    },
-    {
       "rule": "typescript/sort-has-comparator",
       "bindings": {
         "Call": "scripts/load.mjs#report~e6"
@@ -1660,12 +1469,6 @@
       "rule": "typescript/sort-has-comparator",
       "bindings": {
         "Call": "src/operator/audit.ts#pairKey~e0"
-      }
-    },
-    {
-      "rule": "typescript/sort-has-comparator",
-      "bindings": {
-        "Call": "src/operator/cluster-restore.ts#plan~e19"
       }
     },
     {
@@ -1732,12 +1535,6 @@
       "rule": "typescript/sort-has-comparator",
       "bindings": {
         "Call": "test/ledger/ledger.test.ts~f5~f1~e46"
-      }
-    },
-    {
-      "rule": "typescript/sort-has-comparator",
-      "bindings": {
-        "Call": "test/repo/repo-config.test.ts~f2~f4~e5"
       }
     },
     {

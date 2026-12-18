@@ -525,6 +525,16 @@
           }
         ],
         "responses": {
+          "200": {
+            "description": "A dry run: what the write would do, nothing written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DryRunResult"
+                }
+              }
+            }
+          },
           "204": {
             "description": "Deleted, or already absent",
             "headers": {
@@ -559,16 +569,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
-          },
-          "200": {
-            "description": "A dry run: what the write would do, nothing written.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DryRunResult"
-                }
-              }
-            }
           }
         }
       }
@@ -1474,6 +1474,16 @@
               }
             }
           },
+          "202": {
+            "description": "Waiting for an operator's approval: the money is held, nothing has moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PendingApproval"
+                }
+              }
+            }
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
@@ -1503,16 +1513,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
-          },
-          "202": {
-            "description": "Waiting for an operator's approval: the money is held, nothing has moved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PendingApproval"
-                }
-              }
-            }
           }
         }
       }
@@ -3015,7 +3015,12 @@
         "tags": ["branches"],
         "operationId": "createBranch",
         "summary": "Make a private branch of a key prefix to try writes in",
-        "description": "The prefix must be in the token's scope and contain a whole hash tag. Read and write the branch under `/branches/{id}/kv/{key}`, `/branches/{id}/kv?prefix=` and `/branches/{id}/batch/get`, which a server without branches answers 404. At most 16 keys per branch; per client and shard, 8 branches open or being proposed and 64 with proposed ones (409 `branch_full`). Moves with its slot; not backed up: a promotion or a restore drops it (404 `branch_not_found`). Counts as one write against a write budget.",
+        "description": "The prefix must be in the token's scope and contain a whole hash tag. Read and write the branch under `/branches/{id}/kv/{key}`, `/branches/{id}/kv?prefix=` and `/branches/{id}/batch/get`, which a server without branches answers 404. At most 16 keys per branch; per client and shard, 8 branches open or being proposed and 64 with proposed ones (409 `branch_full`). Moves with its slot; not backed up: a promotion or a restore drops it (404 `branch_not_found`). Counts as one write against a write budget. With an `Idempotency-Key` (optional), the same key sent again for the same prefix answers the branch it made (200, `Idempotent-Replayed: true`) while that branch exists; once it is discarded, the key makes a new, empty one.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3041,6 +3046,21 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "A request sent again with the same `Idempotency-Key`, prefix and `ttlSeconds`: the branch it made, as it stands now. The same key on another request of the prefix's shard, or once its branch is gone, is 409 `idempotency_conflict`.",
+            "headers": {
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Branch"
+                }
+              }
+            }
+          },
           "201": {
             "description": "The branch, `status: \"open\"`.",
             "content": {
@@ -3189,6 +3209,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
@@ -3678,13 +3701,10 @@
         },
         "responses": {
           "200": {
-            "description": "Updated, or a replay of an earlier request with the same `Idempotency-Key` (`Idempotent-Replayed: true`) A dry run answers 200 with `dryRun: true`.",
+            "description": "Updated, or a replay of an earlier request with the same `Idempotency-Key` (`Idempotent-Replayed: true`).",
             "headers": {
               "ETag": {
                 "$ref": "#/components/headers/ETag"
-              },
-              "x-stratadb-snapshot": {
-                "$ref": "#/components/headers/Snapshot"
               },
               "Idempotent-Replayed": {
                 "$ref": "#/components/headers/IdempotentReplayed"
@@ -3696,26 +3716,16 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/PutResult"
-                    },
-                    {
-                      "$ref": "#/components/schemas/DryRunResult"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/BranchWriteResult"
                 }
               }
             }
           },
           "201": {
-            "description": "Created",
+            "description": "Created on the branch",
             "headers": {
               "ETag": {
                 "$ref": "#/components/headers/ETag"
-              },
-              "x-stratadb-snapshot": {
-                "$ref": "#/components/headers/Snapshot"
               },
               "X-Stratadb-Schema-Warnings": {
                 "$ref": "#/components/headers/SchemaWarnings"
@@ -3724,7 +3734,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PutResult"
+                  "$ref": "#/components/schemas/BranchWriteResult"
                 }
               }
             }
@@ -3737,6 +3747,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
@@ -3778,11 +3791,21 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Deleted, or already absent",
+          "200": {
+            "description": "Deleted on the branch (`outcome: deleted`), or already absent as the branch reads it (`absent`); a replay answers `Idempotent-Replayed: true`. Never 204: a branch write always answers its version.",
             "headers": {
-              "x-stratadb-snapshot": {
-                "$ref": "#/components/headers/Snapshot"
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "Idempotent-Replayed": {
+                "$ref": "#/components/headers/IdempotentReplayed"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BranchWriteResult"
+                }
               }
             }
           },
@@ -3794,6 +3817,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
@@ -3812,16 +3838,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
-          },
-          "200": {
-            "description": "A dry run: what the write would do, nothing written.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DryRunResult"
-                }
-              }
-            }
           }
         }
       }
@@ -3899,6 +3915,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "410": {
             "$ref": "#/components/responses/Gone"
           },
@@ -3972,6 +3991,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -6517,6 +6539,34 @@
           "cancelled": {
             "type": "boolean",
             "description": "On a cancel's answer only: whether this call cancelled it."
+          }
+        }
+      },
+      "BranchWriteResult": {
+        "type": "object",
+        "required": ["key", "outcome", "version", "branch"],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": ["created", "updated", "deleted", "absent"],
+            "description": "`deleted` or `absent` for a delete (absent: the key did not exist as the branch read it)."
+          },
+          "version": {
+            "type": "integer",
+            "description": "The key’s version on the branch (its ETag reads `\"b<n>\"`)."
+          },
+          "branch": {
+            "$ref": "#/components/schemas/BranchId"
+          },
+          "schemaWarnings": {
+            "type": "array",
+            "description": "The value's violations of a candidate schema (warn mode): written anyway. Absent when none.",
+            "items": {
+              "$ref": "#/components/schemas/SchemaWarning"
+            }
           }
         }
       }

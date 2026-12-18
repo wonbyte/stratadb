@@ -965,7 +965,7 @@ describe("submission", () => {
     expect(fits.status).toBe("completed");
   });
 
-  it("shows transfers only to a token that may read the ledger, and cancels only within the compensations' scope", async () => {
+  it("shows a saga only to a token whose scope covers its steps and compensations, and answers 404 otherwise", async () => {
     const prefix = `{${unique("comp")}}:`;
     const agent = await createClient({ delegation: true });
     const { user } = await funded(100);
@@ -1010,24 +1010,93 @@ describe("submission", () => {
     expect(mint.status, await mint.clone().text()).toBe(201);
     const child = (await mint.json<{ token: string }>()).token;
 
-    // No ledger read: the transfer's saga is not shown, nor listed.
+    // A saga whose step and compensation are both within the prefix.
+    const inside = await started(
+      {
+        steps: [
+          {
+            kv: { writes: [{ key: `${prefix}c`, value: "v" }] },
+            compensation: {
+              kv: { writes: [{ key: `${prefix}d`, value: "x" }] },
+            },
+          },
+        ],
+      },
+      { token: agent.token },
+    );
+
+    // No ledger read: the transfer's saga is as one that does not exist,
+    // and is not listed.
     const hidden = await as(child, "GET", `/sagas/${paid.id}`);
-    expect(hidden.status).toBe(403);
+    expect(hidden.status).toBe(404);
+    expect((await refusal(hidden)).error).toBe("not_found");
+    // The step's key is the token's, its compensation's is not: the view
+    // would name the other key, so the saga is not shown either.
+    const outside = await as(child, "GET", `/sagas/${written.id}`);
+    expect(outside.status).toBe(404);
+    expect((await refusal(outside)).error).toBe("not_found");
+    const cancel = await as(child, "POST", `/sagas/${written.id}/cancel`);
+    expect(cancel.status).toBe(404);
+    await cancel.body?.cancel();
+    const listed = (
+      await (await as(child, "GET", "/sagas")).json<{ sagas: Saga[] }>()
+    ).sagas.map((each) => each.id);
+    expect(listed).toContain(inside.id);
+    expect(listed).not.toContain(written.id);
+    expect(listed).not.toContain(paid.id);
+
+    // Within the token's scope: shown, and cancelled.
+    const shown = await as(child, "GET", `/sagas/${inside.id}`);
+    expect(shown.status).toBe(200);
+    await shown.body?.cancel();
+    const cancelled = await as(child, "POST", `/sagas/${inside.id}/cancel`);
+    expect(cancelled.status).toBe(200);
+    await cancelled.body?.cancel();
+
+    // The parent token sees and lists all three.
+    for (const saga of [paid, written, inside]) {
+      const own = await as(agent.token, "GET", `/sagas/${saga.id}`);
+      expect(own.status).toBe(200);
+      await own.body?.cancel();
+    }
+  });
+
+  it("does not show a transfer back from an account outside the token's accounts", async () => {
+    const agent = await createClient({ delegation: true });
+    const { user } = await funded(100);
+    const shop = await account("shop", "shard-2");
+    const paid = await started(
+      {
+        steps: [
+          {
+            transfer: {
+              transferId: unique("pay"),
+              fromAccount: user,
+              toAccount: shop,
+              amount: 10,
+            },
+            compensation: { transfer: { transferId: unique("back") } },
+          },
+        ],
+      },
+      { token: agent.token },
+    );
+    // May debit the user's account ("user-..."), not the shop's the
+    // compensation debits.
+    const mint = await as(agent.token, "POST", "/tokens", {
+      label: "user-only",
+      ttlSeconds: 600,
+      scope: { ledger: "write", accounts: ["user-"] },
+    });
+    expect(mint.status, await mint.clone().text()).toBe(201);
+    const child = (await mint.json<{ token: string }>()).token;
+    const hidden = await as(child, "GET", `/sagas/${paid.id}`);
+    expect(hidden.status).toBe(404);
     await hidden.body?.cancel();
     const listed = await (
       await as(child, "GET", "/sagas")
     ).json<{ sagas: Saga[] }>();
-    expect(listed.sagas.map((each) => each.id)).toContain(written.id);
     expect(listed.sagas.map((each) => each.id)).not.toContain(paid.id);
-
-    // The step's key is the token's, its compensation's is not: shown,
-    // but not cancelled.
-    const shown = await as(child, "GET", `/sagas/${written.id}`);
-    expect(shown.status).toBe(200);
-    await shown.body?.cancel();
-    const cancel = await as(child, "POST", `/sagas/${written.id}/cancel`);
-    expect(cancel.status).toBe(403);
-    await cancel.body?.cancel();
   });
 
   it("lists the newest first, and an operator the stuck ones above all", async () => {

@@ -10,6 +10,36 @@ changes.
 
 ### Unreleased
 
+- **Sagas are shown only to a token that reaches all of them.** `GET`
+  and `POST /sagas/<id>/cancel` and `GET /sagas` check the compensations'
+  keys and the accounts a refund debits too, not only the steps'; a saga
+  out of the token's scope is 404 `not_found` (it was 403 for a saga
+  whose transfers needed ledger read), so that its existence is not told.
+- **`POST /branches` takes an optional `Idempotency-Key`.** The same key,
+  prefix and `ttlSeconds` answer the branch the first request made (200,
+  `Idempotent-Replayed: true`) instead of a second branch; the same key on
+  another request, or once its branch is gone, answers 409
+  `idempotency_conflict`. Without a key, each request makes one, as
+  before. A shard migration (37, `kv_branch_requests`, not backed up and
+  not moved with a slot) keeps which branch each key made.
+- **The `/admin` audit log line names the route**, with each name, id
+  and key prefix as `*` (`/admin/schemas/*`), not the whole path, which
+  held a key prefix for `/admin/schemas/<prefix>`.
+- **Recovery backoff has a floor.** A change set, transfer or commit
+  across slots that its coordinator's alarm tries again now waits at
+  least the base delay, as sagas did; with an unlucky draw it could be
+  tried again at once.
+- **Operator console: stuck sagas.** The Reviews tab lists the sagas
+  stuck for an operator (`GET /admin/sagas?status=stuck`) with the step
+  and cause, and offers Retry and Abandon through the confirm step, whose
+  text says when each is safe.
+- **docs/openapi.json** documents a write on a branch as it answers (200
+  with the write's outcome and `ETag`, never 204), the 404
+  `branch_not_found` of the branch routes and the 409 `branch_closed` of
+  `DELETE /branches/<id>`; a test now checks every route's listed
+  statuses against docs/api.md and the refusals each route answers.
+- Removed the unused Shard RPC `listRestrictions`, which nothing called.
+
 - **`POST /kv-undo` replays from its record.** A retry with the same
   `Idempotency-Key` is answered from the first attempt's commit record:
   the same keys and versions and `Idempotent-Replayed: true`, even after
@@ -1983,6 +2013,14 @@ structured logs, tracing and metrics. See the git history for details.
 ## Client
 
 ### Unreleased
+
+- **`branches.create`** sends an `Idempotency-Key` (a new one per call,
+  or `idempotencyKey` given) and keeps it across its retries, so a retry
+  after a lost answer answers the same branch instead of making a
+  second. Against a server before this release the key is ignored, and a
+  retry can still make a second branch.
+- **`mintToken` is never retried**: a retry after a lost answer would
+  mint a second token, whose secret the first answer cannot give back.
 
 - **`transactions.commit`** answers `failure` when the server does (a
   commit across slots decided but not confirmed for the keys whose

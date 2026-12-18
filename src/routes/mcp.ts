@@ -27,6 +27,26 @@
  * Tool arguments (keys, values, ids) are never logged (G1).
  */
 
+import {
+  DEFAULT_CHANGESET_TTL_SECONDS,
+  DEFAULT_SAGA_TTL_SECONDS,
+  MAX_CHANGESET_TTL_SECONDS,
+  MAX_SAGA_STEPS,
+  MAX_SAGA_TTL_SECONDS,
+  MIN_CHANGESET_TTL_SECONDS,
+  MIN_SAGA_TTL_SECONDS,
+} from "../core/limits";
+import {
+  DEFAULT_BRANCH_TTL_SECONDS,
+  MAX_BRANCH_KEYS,
+  MAX_BRANCH_TTL_SECONDS,
+  MIN_BRANCH_TTL_SECONDS,
+} from "../kv/branches";
+import {
+  DEFAULT_CHILD_TTL_SECONDS,
+  MAX_CHILD_TTL_SECONDS,
+  MIN_CHILD_TTL_SECONDS,
+} from "../worker/delegation";
 import { MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, SEARCH_PATH } from "./search";
 import { loadConfig, type RuntimeConfig } from "../core/config";
 import { DomainError } from "../core/errors";
@@ -59,7 +79,8 @@ import {
   SNAPSHOT_HEADER,
   TTL_HEADER,
 } from "./kv";
-import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { REPLAYED_HEADER } from "./ledger";
+import { IDEMPOTENCY_KEY_HEADER } from "../worker/scope";
 import { MAX_COMMIT_BODY_BYTES } from "./transactions";
 import { readResource, resourceList, resourceTemplates } from "./mcp-resources";
 import { getPrompt, promptList } from "./mcp-prompts";
@@ -1088,11 +1109,14 @@ const TOOLS: readonly Tool[] = [
   {
     name: "token_mint",
     title: "Mint a token for a sub-agent",
-    description:
-      "Mints a short-lived token for a sub-agent, at most as powerful as this one: `scope` fields left out are this token's, those given must be within it (key and account prefixes under this token's, ledger access no higher, read-only if this one is); a `budget` at most this token's, counted against both. Lives `ttl_seconds` (default 3600, at most 86400). Answers the token once: hand it to the sub-agent, never log it. Needs a client whose policy allows delegation; a minted token cannot mint.",
+    description: `Mints a short-lived token for a sub-agent, at most as powerful as this one: \`scope\` fields left out are this token's, those given must be within it (key and account prefixes under this token's, ledger access no higher, read-only if this one is); a \`budget\` at most this token's, counted against both. Lives \`ttl_seconds\` (default ${DEFAULT_CHILD_TTL_SECONDS}, at most ${MAX_CHILD_TTL_SECONDS}). Answers the token once: hand it to the sub-agent, never log it. Needs a client whose policy allows delegation; a minted token cannot mint.`,
     inputSchema: object({
       label: { type: "string", minLength: 1, maxLength: 64 },
-      ttl_seconds: { type: "integer", minimum: 60, maximum: 86_400 },
+      ttl_seconds: {
+        type: "integer",
+        minimum: MIN_CHILD_TTL_SECONDS,
+        maximum: MAX_CHILD_TTL_SECONDS,
+      },
       scope: {
         type: "object",
         description:
@@ -1502,7 +1526,7 @@ const TOOLS: readonly Tool[] = [
   {
     name: "changeset_propose",
     title: "Stage writes for review",
-    description: `Stages key-value writes (\`{key, value}\`, optionally with \`ttl\` seconds, or \`{key, delete: true}\`; at most ${MAX_TXN_WRITES}, values text up to 64 KiB) for an operator to review: nothing is written or locked. Returns the change set's \`id\`, \`status: "pending"\`, \`expiresAt\` and a \`diff\` (per key its \`change\`: created, updated, deleted or none; its version now; previews of the value now and proposed; for a JSON object or array, the \`fields\` changed by JSON Pointer; and any \`schemaWarnings\`). Once approved the writes are applied as one commit, only if no key changed since: follow with changeset_status. Use it where a direct write answers \`changeset_required\`, or for any change a person should see first. \`ttl_seconds\` (60 to 604800, default a day) is how long it waits.`,
+    description: `Stages key-value writes (\`{key, value}\`, optionally with \`ttl\` seconds, or \`{key, delete: true}\`; at most ${MAX_TXN_WRITES}, values text up to 64 KiB) for an operator to review: nothing is written or locked. Returns the change set's \`id\`, \`status: "pending"\`, \`expiresAt\` and a \`diff\` (per key its \`change\`: created, updated, deleted or none; its version now; previews of the value now and proposed; for a JSON object or array, the \`fields\` changed by JSON Pointer; and any \`schemaWarnings\`). Once approved the writes are applied as one commit, only if no key changed since: follow with changeset_status. Use it where a direct write answers \`changeset_required\`, or for any change a person should see first. \`ttl_seconds\` (${MIN_CHANGESET_TTL_SECONDS} to ${MAX_CHANGESET_TTL_SECONDS}, default ${DEFAULT_CHANGESET_TTL_SECONDS}) is how long it waits.`,
     inputSchema: object(
       {
         writes: {
@@ -1521,8 +1545,8 @@ const TOOLS: readonly Tool[] = [
         },
         ttl_seconds: {
           type: "integer",
-          minimum: 60,
-          maximum: 604_800,
+          minimum: MIN_CHANGESET_TTL_SECONDS,
+          maximum: MAX_CHANGESET_TTL_SECONDS,
           description: "How long the change set waits for a decision.",
         },
         idempotency_key: IDEMPOTENCY_KEY,
@@ -1588,15 +1612,14 @@ const TOOLS: readonly Tool[] = [
   {
     name: "branch_create",
     title: "Make a branch to try changes in",
-    description:
-      "Makes a private, copy-on-write branch of a key prefix in your scope (with a whole {hash tag}). Pass its `id` as `branch` to kv_get, kv_put, kv_delete, kv_list and kv_batch_get: reads see your branch writes, and the live data for every other key; nothing reaches the live keys until the branch is proposed with branch_propose and an operator approves it. At most 16 keys per branch, text values of up to 64 KiB. `ttl_seconds` (60 to 604800, default a day) is how long it lives.",
+    description: `Makes a private, copy-on-write branch of a key prefix in your scope (with a whole {hash tag}). Pass its \`id\` as \`branch\` to kv_get, kv_put, kv_delete, kv_list and kv_batch_get: reads see your branch writes, and the live data for every other key; nothing reaches the live keys until the branch is proposed with branch_propose and an operator approves it. At most ${MAX_BRANCH_KEYS} keys per branch, text values of up to 64 KiB. \`ttl_seconds\` (${MIN_BRANCH_TTL_SECONDS} to ${MAX_BRANCH_TTL_SECONDS}, default ${DEFAULT_BRANCH_TTL_SECONDS}) is how long it lives.`,
     inputSchema: object(
       {
         prefix: PREFIX,
         ttl_seconds: {
           type: "integer",
-          minimum: 60,
-          maximum: 604_800,
+          minimum: MIN_BRANCH_TTL_SECONDS,
+          maximum: MAX_BRANCH_TTL_SECONDS,
           description: "How long the branch lives.",
         },
       },
@@ -1647,8 +1670,8 @@ const TOOLS: readonly Tool[] = [
         prefix: BRANCH_PREFIX,
         ttl_seconds: {
           type: "integer",
-          minimum: 60,
-          maximum: 604_800,
+          minimum: MIN_CHANGESET_TTL_SECONDS,
+          maximum: MAX_CHANGESET_TTL_SECONDS,
           description: "How long the change set waits for a decision.",
         },
         idempotency_key: IDEMPOTENCY_KEY,
@@ -1694,7 +1717,7 @@ const TOOLS: readonly Tool[] = [
   {
     name: "saga_start",
     title: "Run steps to completion, or undo them",
-    description: `Runs up to 16 steps in order, each a key-value commit (\`{kv: {writes, reads?}}\`, writes as for transaction_commit, reads \`{key, version}\` where version may be \`{step: n}\`, what step n wrote) or a transfer (\`{transfer: {transferId, fromAccount, toAccount, amount}}\`), with a \`compensation\`: for kv, "restore" (the default: its keys put back unless written since), "none" (last step only), or an explicit \`{kv}\` or \`{transfer}\`; a transfer step must name one (\`{transfer: {transferId}}\` reverses it). If a step fails for good, the steps applied are compensated newest first. Not atomic. Returns the saga (\`id\`, \`status\`, \`steps\`): follow with saga_status. Retry an unknown outcome with the same idempotency_key. \`ttl_seconds\` (60 to 604800, default 3600): when it stops and compensates; with a minted token, at most the token's remaining life.`,
+    description: `Runs up to ${MAX_SAGA_STEPS} steps in order, each a key-value commit (\`{kv: {writes, reads?}}\`, writes as for transaction_commit, reads \`{key, version}\` where version may be \`{step: n}\`, what step n wrote) or a transfer (\`{transfer: {transferId, fromAccount, toAccount, amount}}\`), with a \`compensation\`: for kv, "restore" (the default: its keys put back unless written since), "none" (last step only), or an explicit \`{kv}\` or \`{transfer}\`; a transfer step must name one (\`{transfer: {transferId}}\` reverses it). If a step fails for good, the steps applied are compensated newest first. Not atomic. Returns the saga (\`id\`, \`status\`, \`steps\`): follow with saga_status. Retry an unknown outcome with the same idempotency_key. \`ttl_seconds\` (${MIN_SAGA_TTL_SECONDS} to ${MAX_SAGA_TTL_SECONDS}, default ${DEFAULT_SAGA_TTL_SECONDS}): when it stops and compensates; with a minted token, at most the token's remaining life.`,
     inputSchema: object(
       {
         steps: {
@@ -1706,8 +1729,8 @@ const TOOLS: readonly Tool[] = [
         },
         ttl_seconds: {
           type: "integer",
-          minimum: 60,
-          maximum: 604_800,
+          minimum: MIN_SAGA_TTL_SECONDS,
+          maximum: MAX_SAGA_TTL_SECONDS,
           description: "How long the saga may run before it compensates.",
         },
         idempotency_key: IDEMPOTENCY_KEY,

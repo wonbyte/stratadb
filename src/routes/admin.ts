@@ -153,6 +153,7 @@ import {
   COORDINATOR_POOL_SIZE,
   coordinatorOfApproval,
   validateApprovalId,
+  type Coordinator,
   type TransferStatus,
 } from "../coordinator/coordinator";
 import { coordinatorStub } from "../cluster/residency";
@@ -167,8 +168,8 @@ import {
 } from "../coordinator/coordinator";
 import {
   validateSagaId,
-  SAGA_STATES,
   SAGA_STATE_PATTERN,
+  SAGA_STATES,
   sagaStateOf,
   type SagaView,
 } from "../coordinator/sagas";
@@ -668,17 +669,29 @@ async function deleteOAuthGrants(
 }
 
 /**
+ * Asks every pooled coordinator (where approvals, change sets and sagas
+ * are kept) at once, each call retried as idempotent reads are.
+ */
+function everyPoolCoordinator<T>(
+  env: Cloudflare.Env,
+  ask: (coordinator: DurableObjectStub<Coordinator>) => Promise<T>,
+): Promise<T[]> {
+  return Promise.all(
+    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, index) =>
+      withRetry(() => ask(coordinatorStub(env, `pool#${index}`))),
+    ),
+  );
+}
+
+/**
  * GET /admin/approvals: every transfer waiting for approval, from every
  * pooled coordinator (where approvals are kept), oldest first.
  */
 async function getApprovals(ctx: RequestContext): Promise<Response> {
-  const lists = await Promise.all(
-    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, index) =>
-      withRetry(
-        async (): Promise<TransferStatus[]> =>
-          await coordinatorStub(ctx.env, `pool#${index}`).listApprovals(),
-      ),
-    ),
+  const lists = await everyPoolCoordinator(
+    ctx.env,
+    async (coordinator): Promise<TransferStatus[]> =>
+      await coordinator.listApprovals(),
   );
   const approvals = lists
     .flat()
@@ -698,9 +711,6 @@ async function decideApprovalRoute(
   decision: "approve" | "reject",
 ): Promise<Response> {
   const coordinator = coordinatorOfApproval(ctx.env, approvalId);
-  if (coordinator === null) {
-    throw new DomainError("not_found", "no such approval");
-  }
   const result = unwrap(
     await coordinator.decideApproval(approvalId, decision, ctx.requestId),
   );
@@ -720,20 +730,13 @@ async function decideApprovalRoute(
  * applied), from every pooled coordinator, oldest first. Previews only.
  */
 async function getChangesets(ctx: RequestContext): Promise<Response> {
-  const lists = await Promise.all(
-    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, index) =>
-      withRetry(
-        async (): Promise<ChangesetView[]> =>
-          await coordinatorStub(ctx.env, `pool#${index}`).listChangesets(),
-      ),
-    ),
+  const lists = await everyPoolCoordinator(
+    ctx.env,
+    async (coordinator): Promise<ChangesetView[]> =>
+      await coordinator.listChangesets(),
   );
   const changesets = lists.flat().sort((a, b) => a.createdAt - b.createdAt);
   return jsonResponse(200, { changesets: changesets.map(adminAnswerOf) });
-}
-
-function changesetCoordinator(ctx: RequestContext, id: string) {
-  return coordinatorOfChangeset(ctx.env, id);
 }
 
 /** GET /admin/changesets/<id>: one, with its staged values. */
@@ -741,7 +744,7 @@ async function getChangeset(
   ctx: RequestContext,
   id: string,
 ): Promise<Response> {
-  const coordinator = changesetCoordinator(ctx, id);
+  const coordinator = coordinatorOfChangeset(ctx.env, id);
   const review = await withRetry(
     async (): Promise<ChangesetReview | null> =>
       await coordinator.changesetForReview(id),
@@ -769,7 +772,7 @@ async function decideChangesetRoute(
   decision: "approve" | "reject",
 ): Promise<Response> {
   const note = noteOf(await readJsonObject(ctx.request));
-  const coordinator = changesetCoordinator(ctx, id);
+  const coordinator = coordinatorOfChangeset(ctx.env, id);
   let proposer: string | null = null;
   let keys = 0;
   if (decision === "approve") {
@@ -857,13 +860,10 @@ async function getSagas(ctx: RequestContext): Promise<Response> {
     );
   }
   const state = sagaStateOf(raw);
-  const lists = await Promise.all(
-    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, index) =>
-      withRetry(
-        async (): Promise<SagaView[]> =>
-          await coordinatorStub(ctx.env, `pool#${index}`).listAllSagas(state),
-      ),
-    ),
+  const lists = await everyPoolCoordinator(
+    ctx.env,
+    async (coordinator): Promise<SagaView[]> =>
+      await coordinator.listAllSagas(state),
   );
   const sagas = lists
     .flat()

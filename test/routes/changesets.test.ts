@@ -451,6 +451,37 @@ describe("deciding", () => {
     expect(after.changesets.map((c) => c.id)).not.toContain(changeset.id);
   });
 
+  it.each([
+    ["in one slot", (tag: string) => [`{${tag}}:a`, `{${tag}}:b`], true],
+    ["across slots", (tag: string) => [`{${tag}-1}:a`, `{${tag}-2}:b`], false],
+  ] as const)(
+    "answers a deleted key's version as its commit's sequence, as POST /transactions/commit does (%s)",
+    async (_name, keysOf, oneSlot) => {
+      const [written, removed] = keysOf(unique("versions"));
+      const before = await put(removed!, "old");
+      const changeset = await staged({
+        writes: [
+          { key: written, value: "new" },
+          { key: removed, delete: true },
+        ],
+      });
+      expect((await decided(changeset.id, "approve")).changeset.status).toBe(
+        "applied",
+      );
+      const seen = await (await status(changeset.id)).json<Changeset>();
+      // A delete is a commit too: its slot's sequence, never null (null
+      // means decided, not confirmed), as client 0.5.0 reads it.
+      const deletedAt = seen.versions?.[removed!];
+      expect(deletedAt).toEqual(expect.any(Number));
+      expect(deletedAt!).toBeGreaterThan(before);
+      expect(seen.versions?.[written!]).toEqual(expect.any(Number));
+      if (oneSlot) {
+        expect(deletedAt).toBe(seen.versions?.[written!]);
+      }
+      expect(await valueOf(removed!)).toBeNull();
+    },
+  );
+
   it("conflicts when a key changed since it was staged, writing nothing", async () => {
     const tag = unique("cf");
     const [a, b] = [`{${tag}}:a`, `{${tag}}:b`];

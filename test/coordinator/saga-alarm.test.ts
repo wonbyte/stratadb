@@ -43,7 +43,6 @@ function submission(steps: readonly SagaStepPlan[]): SagaSubmission {
     ttlMs: 3_600_000,
     steps,
     credential: {
-      kind: "api-token",
       clientCreatedAt: null,
       tokenId: null,
       grantId: null,

@@ -147,11 +147,15 @@ describe("approval ids", () => {
     const transfer = await aTransfer();
     const approvalId = await pending(transfer);
     expect(validateApprovalId(approvalId)).toBe(approvalId);
-    expect(coordinatorOfApproval(env, approvalId)?.id.toString()).toBe(
+    expect(coordinatorOfApproval(env, approvalId).id.toString()).toBe(
       coordinator(transfer.transferId).id.toString(),
     );
     expect(approvalId).not.toContain(transfer.transferId);
-    expect(coordinatorOfApproval(env, "apr_64_" + "0".repeat(24))).toBeNull();
+    // An id past the pool names none: not_found, as for a change set or a
+    // saga.
+    expect(() =>
+      coordinatorOfApproval(env, "apr_64_" + "0".repeat(24)),
+    ).toThrow("no such approval");
     expect(() => validateApprovalId("apr_1_xyz")).toThrow();
     await decide(transfer, approvalId, "reject");
   });

@@ -19,6 +19,7 @@
  *  key or account, so cardinality stays bounded.
  */
 
+import { randomHex } from "./ids";
 import { errorFields, log } from "./log";
 
 /** Identifiers that tie one request's log lines together. */
@@ -37,12 +38,6 @@ const TRACEPARENT_PATTERN = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
 /** An all-zero trace id or parent id is invalid by the specification. */
 const INVALID_TRACE_ID = "0".repeat(32);
 const INVALID_PARENT_ID = "0".repeat(16);
-
-function randomHex(bytes: number): string {
-  return [...crypto.getRandomValues(new Uint8Array(bytes))]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
 
 /**
  * Continues the caller's trace when the request carries a valid
@@ -70,6 +65,66 @@ export function traceOf(request: Request): Trace {
 export function traceparentOf(trace: Trace): string {
   // "01": sampled. Every request is logged, so every trace is recorded.
   return `00-${trace.traceId}-${trace.spanId}-01`;
+}
+
+/**
+ * The segments the /admin routes match by name (routes/admin.ts,
+ * routes/backup.ts): every other segment of an /admin path is a name or
+ * an id (a shard, a client, a grant, a placement) or a key prefix
+ * (`/admin/schemas/<prefix>`, `/admin/push/<prefix>`,
+ * `/admin/search/<prefix>`).
+ */
+const ADMIN_ROUTE_WORDS: ReadonlySet<string> = new Set([
+  "abandon",
+  "activity",
+  "admin",
+  "approvals",
+  "approve",
+  "audit",
+  "backup",
+  "cancel",
+  "changesets",
+  "clients",
+  "cluster-restore",
+  "config",
+  "console",
+  "grants",
+  "migrate",
+  "oauth",
+  "oidc",
+  "orphan-sweep",
+  "placements",
+  "promote",
+  "push",
+  "rebalance",
+  "reject",
+  "restore",
+  "restore-keys",
+  "resume",
+  "retry",
+  "sagas",
+  "schemas",
+  "search",
+  "shard-map",
+  "shards",
+  "snapshot",
+  "suspend",
+]);
+
+/**
+ * An /admin path's route, for the audit log of operator actions: the
+ * segments the admin routes match by name, and `*` for each other one,
+ * so that no key prefix, name or id reaches the logs (THREAT-MODEL.md
+ * G1): `/admin/schemas/<prefix>` is logged as `/admin/schemas/` and a
+ * star, a client's suspend with a star for its name.
+ */
+export function adminRouteNameOf(pathname: string): string {
+  return pathname
+    .split("/")
+    .map((segment) =>
+      segment === "" || ADMIN_ROUTE_WORDS.has(segment) ? segment : "*",
+    )
+    .join("/");
 }
 
 /**

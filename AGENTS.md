@@ -89,7 +89,12 @@ A request's path:
 - `src/routes/`: `data.ts` (`handleData`: the data routing, and
   `refuseWritesWhenReadOnly`), `kv.ts`, `batch.ts`, `transactions.ts`,
   `ledger.ts`, `undo.ts` (`POST /kv-undo`), `leases.ts`, `queues.ts`,
-  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `sagas.ts`
+  `tokens.ts` (`/tokens`, minted tokens), `whoami.ts`, `activity.ts`
+  (`GET /me/activity`), `changesets.ts` (`/changesets`; the field diff a
+  reviewer reads from `src/core/json-diff.ts`), `schemas.ts`
+  (`GET /schemas`; the key schemas are kept and enforced in
+  `src/worker/schemas.ts`, over `src/core/json-schema.ts` and
+  `src/core/safe-regex.ts`), `sagas.ts`
   (`/sagas`: a plan checked, its budget reserved, handed to a
   coordinator), `search.ts` (`POST /search`; a search no index covers is refused from
   `src/worker/search-coverage.ts`), `branches.ts` (`/branches`, and
@@ -103,7 +108,8 @@ A request's path:
   routed before the token check after the rate limit; its page is
   `console-page.ts`, generated from `operator-console/`); `oauth.ts` (the OAuth endpoints for MCP
   clients, opt-in by `oauthEnabled`, the one routed before the token
-  check besides /health; records in `src/worker/oauth.ts`); `admin.ts`,
+  check besides /health; records in `src/worker/oauth.ts`, kept in the
+  client's Budget object by `src/budget/oauth-records.ts`); `admin.ts`,
   `backup.ts` (`/admin`, admin token only). Helpers:
   `src/worker/http.ts` (`dispatch`, bounded body reads, `errorResponse`),
   `src/core/validation.ts` (path and body validators), `src/worker/scope.ts`
@@ -113,16 +119,21 @@ A request's path:
   `dry-runs-write-nothing`).
 - `src/cluster/`: `router.ts` (shard map cache, `callOwner` /
   `callSharedOwner`: Shard RPC with retries, `src/core/retry.ts`),
-  `residency.ts` (every Durable Object stub, in the jurisdiction),
+  `residency.ts` (every Durable Object stub, in the jurisdiction;
+  the `JURISDICTION` setting read in `src/core/jurisdiction.ts`),
   `shard-map.ts`. `src/kv/read-cache.ts` (Cache API);
-  `src/kv/large-values.ts` (R2 objects of large values).
+  `src/kv/large-values.ts` (R2 objects of large values;
+  `src/core/bucket-owner.ts` checks the bucket is this deployment's).
+  `src/env.d.ts` types what `cf workers types` cannot infer.
 
 Inside the Durable Objects:
 
 - Shard (`src/shard/shard.ts`, the class bound, with the alarm; it
-  extends, one area per file, `promotion-rpcs.ts`, `backup-rpcs.ts`,
-  `placement-rpcs.ts`, `slot-rpcs.ts`, `data-rpcs.ts` and `base.ts`
-  (storage, write path, alarm scheduling), so the RPC surface stays one;
+  extends, one area per file and in this order, `feed-rpcs.ts`,
+  `coordination-rpcs.ts` (leases and queues), `promotion-rpcs.ts`,
+  `backup-rpcs.ts`, `placement-rpcs.ts`, `slot-rpcs.ts`,
+  `branch-rpcs.ts`, `data-rpcs.ts` and `base.ts` (storage, write path,
+  alarm scheduling), so the RPC surface stays one;
   `schema.ts` (its migrations), `promotion.ts`, `slot-data.ts`,
   `slot-moves.ts`, `placement-carve.ts` beside it: promotion, slot copies
   and moves, a tenant placement's carve of a slot): `src/kv/kv.ts` (MVCC key-value), `src/kv/txn.ts` (multi-slot
@@ -130,7 +141,7 @@ Inside the Durable Objects:
   with fencing tokens, work queues; `src/kv/keyed.ts` their shared slot
   counter and idempotency records), `src/kv/branches.ts` (an agent's
   copy-on-write branches of a prefix; their RPCs in
-  `src/shard/branch-rpcs.ts`), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
+  `branch-rpcs.ts`), `src/ledger/ledger.ts` and `src/ledger/holds.ts`
   (ledger, transfer legs), `src/slots/ownership.ts` (slot ownership) and
   `src/slots/partition.ts` (key to slot), `src/backup/changelog.ts` and
   `src/backup/backup.ts` (change log, R2 backups, restore),
@@ -143,14 +154,18 @@ Inside the Durable Objects:
 - Coordinators: `src/coordinator/coordinator.ts` (transfers' two-phase
   commit, transfers waiting for approval, and the Durable Object class) and
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
-  inside it), `src/coordinator/changesets.ts` (change sets, and the
-  client's gate for the coordinator's own writes) and
+  inside it), `src/coordinator/changesets.ts` (change sets),
   `src/coordinator/sagas.ts` (sagas: steps run to completion or
   compensated, driven by the alarm; whether the credential that started
-  one still stands in `src/core/credentials.ts`).
+  one still stands in `src/core/credentials.ts`) and
+  `src/coordinator/gate.ts` (the client's gate for both engines' own
+  writes). Their pooled ids (`<prefix>_<pool>_<hex>`) are made and read in
+  `src/core/ids.ts`; their limits, which the MCP tools' schemas state, in
+  `src/core/limits.ts`.
 - Directory (`src/directory/directory.ts`, the class bound; it extends,
   one area per file, `suspensions.ts` (client suspensions, handed to
-  every shard), `feeds.ts`, `placements.ts` (tenant placements and
+  every shard; its tables in `suspensions-store.ts`), `feeds.ts` (its
+  tables in `feeds-store.ts`), `placements.ts` (tenant placements and
   their migrations), `promotions.ts` (promotion), `moves.ts`
   (rebalancing, slot moves) and `store.ts` (tables, the map, KV publish,
   shard calls), so the RPC surface stays one): the orphan sweep
@@ -158,7 +173,8 @@ Inside the Durable Objects:
 - Budget (`src/budget/budget.ts`): a client's write and spend counters,
   one object per client (and per minted token with a budget), reserved
   from `src/worker/budget.ts` before a request is routed; and its gate
-  (`src/budget/gate.ts`: suspension, tickets, activity log), whose
+  (`src/budget/gate.ts`: suspension, tickets, activity log; passed on the
+  request path in `src/worker/gate.ts`), whose
   suspensions every shard also checks on each write
   (`src/shard/suspensions.ts`, `writeAs` in `src/shard/base.ts`).
 - Operator flows (`src/operator/`): `cluster-restore.ts`,

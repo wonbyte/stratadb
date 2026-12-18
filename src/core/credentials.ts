@@ -30,8 +30,6 @@ export const CHILD_RECORD_PREFIX = "token:";
  * no record), and a minted token's id or an OAuth grant's id.
  */
 export interface RecordedCredential {
-  /** The kind of credential (worker/clients.ts `CredentialKind`). */
-  readonly kind: string;
   /** The client record's `createdAt`; null for a client with no record. */
   readonly clientCreatedAt: number | null;
   /** A minted token's id; null for any other credential. */

@@ -66,6 +66,7 @@ import {
   type SuspendOutcome,
 } from "../budget/gate";
 import type { SuspensionFanout } from "../directory/suspensions";
+import { SUSPENDED_MESSAGE } from "../shard/suspensions";
 import {
   DomainError,
   isMissingMethod,
@@ -217,7 +218,7 @@ export function suspendedError(ctx?: RequestContext): DomainError {
     "client_suspended",
     keyed
       ? "an operator suspended this client: this request did nothing, but an earlier attempt with the same Idempotency-Key may already have landed; nothing more will be done until an operator resumes it or the suspension ends (GET /whoami says when)"
-      : "an operator suspended this client: nothing was done, and nothing will be until an operator resumes it or the suspension ends (GET /whoami says when)",
+      : SUSPENDED_MESSAGE,
   );
 }
 
@@ -381,11 +382,6 @@ export function outcomeOfResponse(response: Response): Promise<WriteOutcome> {
 
 /** Activity entries this isolate could not deliver (the cached path). */
 let droppedEntries = 0;
-
-/** For tests: how many entries this isolate dropped. */
-export function droppedEntryCount(): number {
-  return droppedEntries;
-}
 
 /**
  * Records a write's outcome in its client's log, after the response:

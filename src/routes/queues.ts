@@ -19,7 +19,7 @@
  * hours, and a claim retried under its key answers the items it claimed.
  */
 
-import { requireKeys, storedIdempotencyKey } from "../worker/scope";
+import { optionalIdempotencyKey, requireKeys } from "../worker/scope";
 import { DomainError } from "../core/errors";
 import {
   dispatch,
@@ -33,7 +33,6 @@ import {
   MAX_VALUE_BYTES,
   validateKey,
 } from "../core/validation";
-import { AUTO_KEY_PREFIX, validateClientIdempotencyKey } from "../kv/kv";
 import {
   DEFAULT_MAX_ATTEMPTS,
   DEFAULT_VISIBILITY_MS,
@@ -41,7 +40,7 @@ import {
   type ClaimedItem,
   type DeadItem,
 } from "../kv/queues";
-import { IDEMPOTENCY_KEY_HEADER, REPLAYED_HEADER } from "./ledger";
+import { REPLAYED_HEADER } from "./ledger";
 
 /**
  * Largest enqueue body: a value of MAX_VALUE_BYTES as JSON, each byte
@@ -54,20 +53,6 @@ const DEFAULT_DEAD_PAGE = 50;
 
 function invalid(reason: string): DomainError {
   return new DomainError("invalid_request", reason);
-}
-
-/**
- * The idempotency key of a lease or queue write: the client's (scoped to
- * it, as for key-value writes: scope.ts), or one made for this request, so
- * that the router's own retries replay rather than act twice.
- */
-export async function keyedWriteKey(ctx: RequestContext): Promise<string> {
-  const supplied = ctx.request.headers.get(IDEMPOTENCY_KEY_HEADER);
-  if (supplied === null) {
-    return `${AUTO_KEY_PREFIX}${crypto.randomUUID()}`;
-  }
-  validateClientIdempotencyKey(supplied);
-  return storedIdempotencyKey(ctx, supplied);
 }
 
 function optionalInteger(
@@ -137,7 +122,7 @@ async function postEnqueue(
   ctx: RequestContext,
   queue: string,
 ): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request, MAX_ENQUEUE_BODY_BYTES);
   if (!Object.hasOwn(body, "value")) {
     throw invalid("value is required: any JSON value");
@@ -167,7 +152,7 @@ async function postClaim(
   ctx: RequestContext,
   queue: string,
 ): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const max = optionalInteger(body, "max", 1);
   const visibilityMs = optionalInteger(
@@ -186,7 +171,7 @@ async function postAck(
   queue: string,
   id: number,
 ): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const claimToken = requiredInteger(body, "claimToken");
   const outcome = await callOwner(ctx.env, [queue], (shard) =>
@@ -204,7 +189,7 @@ async function postReleaseItem(
   queue: string,
   id: number,
 ): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const claimToken = requiredInteger(body, "claimToken");
   const delayMs = optionalInteger(body, "delayMs", 0);
@@ -223,7 +208,7 @@ async function postExtend(
   queue: string,
   id: number,
 ): Promise<Response> {
-  const idempotencyKey = await keyedWriteKey(ctx);
+  const idempotencyKey = await optionalIdempotencyKey(ctx);
   const body = await readJsonObject(ctx.request);
   const claimToken = requiredInteger(body, "claimToken");
   const visibilityMs = requiredInteger(body, "visibilityTimeoutMs");

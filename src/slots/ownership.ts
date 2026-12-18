@@ -301,21 +301,6 @@ export function slotRestrictions(
   return findSlot(sql, slot)?.restrictions?.slice() ?? [];
 }
 
-/** Lists every restriction this shard keeps, ordered by slot and prefix. */
-export function listRestrictions(sql: SqlStorage): SlotRestriction[] {
-  return sql
-    .exec<{ slot: number; prefix: string; kind: string; state: string }>(
-      "SELECT slot, prefix, kind, state FROM slot_prefixes ORDER BY slot, prefix",
-    )
-    .toArray()
-    .flatMap((row) =>
-      parseRestrictions(
-        row.slot,
-        JSON.stringify([[row.prefix, row.kind, row.state]]),
-      ),
-    );
-}
-
 /** Sets (or replaces) one restriction of a slot. */
 export function writeRestriction(
   sql: SqlStorage,

@@ -16,6 +16,7 @@ import {
   MAX_BRANCH_KEYS,
   MAX_BRANCHES_PER_CLIENT,
   EXPIRES_AT_SQL,
+  nextBranchExpiry,
   PROPOSING_GRACE_MS,
   sweepBranches,
 } from "../../src/kv/branches";
@@ -262,6 +263,109 @@ function proposeThrough(
     },
   );
 }
+
+describe("making a branch", () => {
+  it("answers the same branch to a request sent again with its Idempotency-Key", async () => {
+    const prefix = `{${unique("again")}}:`;
+    const key = unique("make");
+    const make = (body: object, idempotencyKey?: string) =>
+      as(
+        null,
+        "POST",
+        "/branches",
+        body,
+        idempotencyKey === undefined
+          ? {}
+          : { "idempotency-key": idempotencyKey },
+      );
+    const first = await make({ prefix }, key);
+    expect(first.status, await first.clone().text()).toBe(201);
+    const made = await first.json<Branch>();
+    // The connection dropped; the client sends it again: the same branch.
+    const again = await make({ prefix }, key);
+    expect(again.status, await again.clone().text()).toBe(200);
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    expect((await again.json<Branch>()).id).toBe(made.id);
+    // Asked again with the time to live given explicitly as the default
+    // it was made with: the same request.
+    const explicit = await make({ prefix, ttlSeconds: 24 * 60 * 60 }, key);
+    expect(explicit.status, await explicit.clone().text()).toBe(200);
+    // Without a key, each request makes a branch of its own.
+    const one = await make({ prefix });
+    const two = await make({ prefix });
+    expect(one.status).toBe(201);
+    expect(two.status).toBe(201);
+    expect((await one.json<Branch>()).id).not.toBe(
+      (await two.json<Branch>()).id,
+    );
+    // A malformed or reserved key is refused.
+    expect((await errorOf(await make({ prefix }, "auto:x"))).error).toBe(
+      "invalid_request",
+    );
+  });
+});
+
+describe("an Idempotency-Key used again", () => {
+  function make(body: object, idempotencyKey: string): Promise<Response> {
+    return as(null, "POST", "/branches", body, {
+      "idempotency-key": idempotencyKey,
+    });
+  }
+
+  it("on another request (another prefix of the shard, or ttlSeconds) is refused, making nothing", async () => {
+    const tag = unique("fp");
+    const key = unique("make");
+    const first = await make({ prefix: `{${tag}}:a:` }, key);
+    expect(first.status, await first.clone().text()).toBe(201);
+    const made = await first.json<Branch>();
+    for (const body of [
+      { prefix: `{${tag}}:b:` },
+      { prefix: `{${tag}}:a:`, ttlSeconds: 600 },
+    ]) {
+      // semguard: -typescript/no-await-in-loop -- one request after another, each refused
+      const refused = await make(body, key);
+      expect(refused.status, JSON.stringify(body)).toBe(409);
+      // semguard: -typescript/no-await-in-loop -- as above
+      expect((await errorOf(refused)).error).toBe("idempotency_conflict");
+    }
+    // The first request's branch is still the one its key answers.
+    const again = await make({ prefix: `{${tag}}:a:` }, key);
+    expect(again.status).toBe(200);
+    expect((await again.json<Branch>()).id).toBe(made.id);
+  });
+
+  it("after its branch was discarded is refused, never taken for a new branch", async () => {
+    const prefix = `{${unique("gone")}}:`;
+    const key = unique("make");
+    const first = await make({ prefix }, key);
+    expect(first.status, await first.clone().text()).toBe(201);
+    const made = await first.json<Branch>();
+    const discarded = await as(
+      null,
+      "DELETE",
+      `/branches/${made.id}?prefix=${encodeURIComponent(prefix)}`,
+    );
+    expect(discarded.status, await discarded.clone().text()).toBeLessThan(300);
+    await discarded.body?.cancel();
+    const reused = await make({ prefix }, key);
+    expect(reused.status).toBe(409);
+    const body = await errorOf(reused);
+    expect(body.error).toBe("idempotency_conflict");
+    expect(body.reason).toContain("is gone");
+    // Nothing answers under the old id: no new branch took it.
+    const old = await as(
+      null,
+      "GET",
+      `/branches/${made.id}?prefix=${encodeURIComponent(prefix)}`,
+    );
+    expect(old.status).toBe(404);
+    await old.body?.cancel();
+    // A new key makes a branch with an id of its own.
+    const fresh = await make({ prefix }, unique("make"));
+    expect(fresh.status).toBe(201);
+    expect((await fresh.json<Branch>()).id).not.toBe(made.id);
+  });
+});
 
 describe("reading and writing a branch", () => {
   it("reads its own writes, falls through to the base, and writes nothing there", async () => {
@@ -1011,6 +1115,17 @@ describe("who may use a branch", () => {
     const prefix = `{${tag}}:`;
     const agent = await createClient({ keys: [prefix] });
     const branch = await makeBranch(prefix, agent.token);
+    const keyed = await as(
+      agent.token,
+      "POST",
+      "/branches",
+      { prefix },
+      {
+        "idempotency-key": "susp-make",
+      },
+    );
+    expect(keyed.status, await keyed.clone().text()).toBe(201);
+    const keyedId = (await keyed.json<Branch>()).id;
     const first = await branchPut(branch.id, `${prefix}k`, "v", agent.token, {
       "idempotency-key": "susp-1",
     });
@@ -1043,6 +1158,19 @@ describe("who may use a branch", () => {
     });
     expect(again.status, await again.clone().text()).toBe(200);
     expect(again.headers.get("idempotent-replayed")).toBe("true");
+    // So does a branch made with an Idempotency-Key, asked again.
+    rememberFreeForTests(agent.name);
+    const remade = await as(
+      agent.token,
+      "POST",
+      "/branches",
+      { prefix },
+      {
+        "idempotency-key": "susp-make",
+      },
+    );
+    expect(remade.status, await remade.clone().text()).toBe(200);
+    expect((await remade.json<Branch>()).id).toBe(keyedId);
     // Nothing of it: the branch still holds its one key, open.
     const held = await runInDurableObject(
       shardStub(initialOwner(prefix)),
@@ -1156,6 +1284,45 @@ describe("limits and cleanup", () => {
     expect((await errorOf(await branchGet(branch.id, key))).error).toBe(
       "branch_not_found",
     );
+  });
+
+  it("drops an Idempotency-Key's record from the alarm's sweep once its time is up, armed for it", async () => {
+    const prefix = `{${unique("req")}}:`;
+    const shard = shardStub(initialOwner(prefix));
+    const made = await as(
+      null,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 60 },
+      {
+        "idempotency-key": unique("make"),
+      },
+    );
+    expect(made.status, await made.clone().text()).toBe(201);
+    const branch = await made.json<Branch>();
+    const swept = await runInDurableObject(shard, (_instance, state) => {
+      const sql = state.storage.sql;
+      const records = (): number[] =>
+        sql
+          .exec<{ at: number }>(
+            "SELECT expires_at AS at FROM kv_branch_requests WHERE branch = ?",
+            branch.id,
+          )
+          .toArray()
+          .map((row) => row.at);
+      // The branch's time is up: it goes, its key's record stays.
+      sweepBranches(sql, branch.expiresAt + PROPOSING_GRACE_MS + 1, 1_000);
+      const [kept] = records();
+      // Nothing else due on the shard but such records: the alarm is
+      // still armed for them, at the latest by this one.
+      const armedFor = nextBranchExpiry(sql);
+      sweepBranches(sql, (kept ?? 0) + 1, 1_000);
+      return { kept, armedFor, left: records().length };
+    });
+    expect(swept.kept).toBeGreaterThan(branch.expiresAt);
+    expect(swept.armedFor).not.toBeNull();
+    expect(swept.armedFor!).toBeLessThanOrEqual(swept.kept!);
+    expect(swept.left).toBe(0);
   });
 
   it("costs a shard without a branch due one statement of its alarm", async () => {
