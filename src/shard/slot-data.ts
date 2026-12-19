@@ -976,7 +976,7 @@ export function importSlotPage(
     applyDelta(sql, slot, page.changes);
   }
   if (page.branches !== undefined) {
-    importBranches(sql, slot, page.branches);
+    importBranches(sql, slot, page.branches, Date.now());
   }
   for (const row of page.kv) {
     sql.exec(

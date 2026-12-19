@@ -254,7 +254,7 @@ function diffOf(
       now.version === null ? undefined : now,
       warnings,
     );
-    return entry.baseVersion === now.version
+    return entry.baseVersion === now.version && entry.baseWritten !== true
       ? shown
       : {
           ...shown,
@@ -461,14 +461,16 @@ async function plan(
 ): Promise<Proposal> {
   const changed = contents.entries.flatMap((entry, index) => {
     const now = (contents.base[index] as KvItem).version;
-    return entry.baseVersion === now
+    // Absent now, but created (and deleted) on the base since the branch
+    // read it absent: changed all the same (kv/branches.ts baseWritten).
+    return entry.baseVersion === now && entry.baseWritten !== true
       ? []
       : [{ key: entry.key, branched: entry.baseVersion, now }];
   });
   if (changed.length > 0) {
     throw new DomainError(
       "transaction_conflict",
-      "keys the branch wrote have changed on the base since: read each on the base, write it on the branch with If-Match set to that version, then propose again",
+      "keys the branch wrote have changed on the base since: read each on the base, write it on the branch with If-Match set to that version (for a key the base does not have, delete it on the branch, then write it with If-None-Match: *), then propose again",
       { changed },
     );
   }
@@ -505,10 +507,11 @@ async function plan(
     value: entry.value,
     ttlMs: entry.ttlMs,
     version: entry.baseVersion,
-    // Held absent by the freeze (kv/branches.ts holdProposed): the commit
-    // requires it never written since.
-    ...(entry.baseVersion === null && snapshot !== undefined
-      ? { since: snapshot }
+    // Held absent since the branch read it so (kv/branches.ts
+    // writeBranch), or, for a row from before that, since the freeze
+    // (holdProposed): the commit requires it never written since.
+    ...(entry.baseVersion === null && (entry.baseSeq ?? snapshot) !== undefined
+      ? { since: entry.baseSeq ?? snapshot }
       : {}),
   }));
   const diff = diffOf(

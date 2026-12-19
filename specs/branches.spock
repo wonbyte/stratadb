@@ -13,7 +13,11 @@
 // branch wrote, each key conditioned on that version. The approval
 // applies it as one commit only if every key is still at that version:
 // otherwise the change set is `conflicted` and nothing is written.
-// Anyone else may write the base at any time; the branch may be
+// A key the branch read absent is recorded by the slot sequence of that
+// read (kv_branch_keys.base_seq), not by "absent": a key created and
+// deleted again on the base since is absent again, but not the base the
+// branch saw, and both the proposal and the commit refuse it.
+// Anyone else may write or delete the base at any time; the branch may be
 // discarded or expire while it is open, and a promotion or a restore
 // may drop it at any time but once it is proposed (a slot move carries
 // it). A change set staged after the branch was dropped is still
@@ -68,6 +72,10 @@ const ANSWER_ORPHAN: Bool;
 // Whether a discard of a branch being proposed reserves the proposal's
 // key at its coordinator (else it only checks that nothing is staged).
 const RESERVED: Bool;
+// Whether a key the branch read absent is taken as unchanged while the
+// base is absent again (the ABA this rules out), instead of by the
+// sequence it was read at.
+const ABSENT_BY_VALUE: Bool;
 
 type Ver = 0..=MAX_VER;
 
@@ -90,12 +98,18 @@ type Outcome =
     | Rejected
 
 struct State {
+    // The slot sequence of the key's latest base write or delete.
     base_ver: Ver,
+    // Whether the base has the key (else it was deleted, or never made).
+    base_present: Bool,
     // Who wrote the base's current value.
     base_by: Writer,
     life: Life,
-    // The base version the branch's write of the key was made over.
+    // The base version the branch's write of the key was made over (for
+    // a key absent then, the sequence it was read absent at).
     branched_over: Option<Ver>,
+    // Whether the base was absent when `branched_over` was recorded.
+    over_absent: Bool,
     // The base version the agent wrote over, or rebased on: what it saw.
     seen: Option<Ver>,
     // Writes the branch acknowledged.
@@ -123,9 +137,11 @@ impl State {
     action init() -> State {
         State {
             base_ver: 0,
+            base_present: true,
             base_by: Initial,
             life: Open,
             branched_over: None,
+            over_absent: false,
             seen: None,
             writes: 0,
             frozen: None,
@@ -147,6 +163,19 @@ impl State {
         Self {
             ..self,
             base_ver: self.base_ver + 1,
+            base_present: true,
+            base_by: Other,
+        }
+    }
+
+    // Anyone else deletes the key on the base: a tombstone, a write too.
+    action other_delete(self) -> State {
+        require self.base_ver < MAX_VER;
+        require self.base_present;
+        Self {
+            ..self,
+            base_ver: self.base_ver + 1,
+            base_present: false,
             base_by: Other,
         }
     }
@@ -187,10 +216,11 @@ impl State {
         require self.life == Open || (!FROZEN && self.life == Proposing);
         require self.writes < MAX_WRITES;
         let first = self.branched_over == None;
+        let record = first || RESET_ON_REWRITE;
         let written = Self {
             ..self,
-            branched_over:
-                if first || RESET_ON_REWRITE { Some(self.base_ver) } else { self.branched_over },
+            branched_over: if record { Some(self.base_ver) } else { self.branched_over },
+            over_absent: if record { !self.base_present } else { self.over_absent },
             seen: if first { Some(self.base_ver) } else { self.seen },
             writes: self.writes + 1,
         };
@@ -198,6 +228,7 @@ impl State {
             Self {
                 ..written,
                 base_ver: self.base_ver + 1,
+                base_present: true,
                 base_by: Branched,
             }
         } else {
@@ -205,8 +236,9 @@ impl State {
         }
     }
 
-    // A write with If-Match naming the base's version now: the agent read
-    // the base, and rebases the key on it.
+    // A write with If-Match naming the base's version now (or, for a key
+    // the base does not have, a delete on the branch and a write under
+    // If-None-Match): the agent read the base, and rebases the key on it.
     action rebase(self) -> State {
         require self.life == Open;
         require self.writes < MAX_WRITES;
@@ -214,6 +246,7 @@ impl State {
         Self {
             ..self,
             branched_over: Some(self.base_ver),
+            over_absent: !self.base_present,
             seen: Some(self.base_ver),
             writes: self.writes + 1,
         }
@@ -238,7 +271,7 @@ impl State {
         require self.life == Proposing || self.life == Gone;
         require self.outcome == NoChangeset;
         require let Some((_, over)) = self.frozen;
-        require over != self.base_ver;
+        require !self.unchanged(over);
         Self {
             ..self,
             life: if self.life == Proposing { Open } else { Gone },
@@ -253,7 +286,7 @@ impl State {
         require self.life == Proposing || self.life == Gone;
         require self.outcome == NoChangeset;
         require let Some((held, over)) = self.frozen;
-        require over == self.base_ver;
+        require self.unchanged(over);
         // The coordinator refuses a key held for a discard.
         require !self.reserved;
         Self {
@@ -283,11 +316,12 @@ impl State {
         // Only stage makes the outcome Pending, and it sets `staged` too,
         // so `spock lint` reports the `None` arm as never taken.
         require let Some((required, _)) = self.staged;
-        if !CONDITIONED || required == self.base_ver {
+        if !CONDITIONED || self.unchanged(required) {
             if self.base_ver < MAX_VER {
                 Self {
                     ..self,
                     base_ver: self.base_ver + 1,
+                    base_present: true,
                     base_by: Branched,
                     outcome: Applied,
                     stale_merge: self.stale_merge || required != self.base_ver,
@@ -312,9 +346,19 @@ impl State {
         }
     }
 
+    // Whether the base is still what the branch recorded, `over`: at that
+    // sequence (both at the proposal, kv/branches.ts baseWritten, and at
+    // the commit, kv.ts writtenSince); in the bug, also any time the base
+    // is absent again after the branch read it absent. The model's one
+    // key is the branch's, so `over_absent` is that key's.
+    fn unchanged(self, over: Ver) -> Bool {
+        over == self.base_ver || (ABSENT_BY_VALUE && self.over_absent && !self.base_present)
+    }
+
     action next(self) -> State {
         any {
             self.other_write(),
+            self.other_delete(),
             self.drop(),
             self.discard_proposing(),
             self.branch_write(),
@@ -359,7 +403,7 @@ impl State {
 }
 
 model fixed {
-    const MAX_VER = 3;
+    const MAX_VER = 4;
     const MAX_WRITES = 3;
     const WRITE_THROUGH = false;
     const CONDITIONED = true;
@@ -367,6 +411,7 @@ model fixed {
     const RESET_ON_REWRITE = false;
     const ANSWER_ORPHAN = true;
     const RESERVED = true;
+    const ABSENT_BY_VALUE = false;
     init = State::init;
     next = State::next;
     invariants = [
@@ -428,4 +473,14 @@ model unreserved {
     ..fixed;
     const RESERVED = false;
     expect = invariant(State::honest_discard);
+}
+
+// A key the branch read absent taken as unchanged whenever the base is
+// absent again: created and deleted on the base between the branch's
+// write and the approval, the approval writes over a base the branch
+// never saw.
+model absent_by_value {
+    ..fixed;
+    const ABSENT_BY_VALUE = true;
+    expect = invariant(State::no_stale_merge);
 }

@@ -892,6 +892,12 @@ is ever seen outside it.
   in, read the key on the base and write it on the branch with
   `If-Match` set to the base's version (`"<n>"`): the write is made only
   if the base is at that version now, and the key is **rebased** on it.
+  A key the base did not have is recorded by when the branch read it
+  absent: if the base creates it and deletes it again before the
+  approval, the key is absent again but has changed all the same, and
+  the proposal answers 409 `transaction_conflict` (its `changed` entry
+  has `"now": null`). To rebase such a key onto the base as it is now,
+  delete it on the branch, then write it with `If-None-Match: *`.
 - **Limits.** A branch holds at most 16 keys (what one change set
   holds). A client has at most 8 branches open or being proposed per
   shard, and 64 in all, proposed ones included, until each is

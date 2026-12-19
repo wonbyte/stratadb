@@ -811,6 +811,70 @@ describe("proposing a branch", () => {
     expect(await baseValue(key)).toBeNull();
   });
 
+  it("refuses a proposal over a base key created and deleted again since the branch wrote it, until a rebase", async () => {
+    const prefix = `{${unique("preaba")}}:`;
+    const key = `${prefix}k`;
+    const branch = await makeBranch(prefix);
+    // Branched over an absent key; then the base makes and drops it,
+    // before the proposal: absent again, but not the base it saw.
+    await branchPutOk(branch.id, key, "mine");
+    await basePut(key, "theirs");
+    const removed = await call(kvPath(key), { method: "DELETE" });
+    expect(removed.status).toBeLessThan(300);
+    await removed.body?.cancel();
+    const refused = await propose(branch);
+    expect(refused.status).toBe(409);
+    const body = await refused.json<
+      ErrorBody & { changed: { key: string; now: number | null }[] }
+    >();
+    expect(body.error).toBe("transaction_conflict");
+    expect(body.changed).toEqual([{ key, branched: null, now: null }]);
+    const diff = await call(
+      `/branches/${branch.id}?prefix=${encodeURIComponent(prefix)}`,
+    );
+    expect(
+      (await diff.json<{ diff: { baseChanged?: boolean }[] }>()).diff[0],
+    ).toMatchObject({ baseChanged: true, now: null });
+    // Writing it again keeps what the branch first saw; deleting it on
+    // the branch and writing it under If-None-Match rebases it onto the
+    // base as it is now.
+    await branchPutOk(branch.id, key, "mine, again");
+    expect((await errorOf(await propose(branch))).error).toBe(
+      "transaction_conflict",
+    );
+    const dropped = await as(null, "DELETE", onBranch(branch.id, kvPath(key)));
+    expect(dropped.status, await dropped.clone().text()).toBeLessThan(300);
+    await dropped.body?.cancel();
+    const rebased = await branchPut(branch.id, key, "mine, rebased", null, {
+      "if-none-match": "*",
+    });
+    expect(rebased.status, await rebased.clone().text()).toBe(201);
+    const proposal = await propose(branch);
+    expect(proposal.status, await proposal.clone().text()).toBe(201);
+    const { id } = await proposal.json<{ id: string }>();
+    expect((await approve(id)).status).toBe("applied");
+    expect(await baseValue(key)).toBe("mine, rebased");
+  });
+
+  it("keeps a key it read absent held, so garbage collection cannot hide a write since", async () => {
+    const prefix = `{${unique("held")}}:`;
+    const key = `${prefix}k`;
+    const branch = await makeBranch(prefix);
+    await branchPutOk(branch.id, key, "mine");
+    const holds = await runInDurableObject(
+      shardStub(initialOwner(key)),
+      (_instance, state) =>
+        state.storage.sql
+          .exec<{
+            since: number;
+            until: number;
+          }>("SELECT since, until FROM kv_absent_holds WHERE key = ?", key)
+          .toArray(),
+    );
+    expect(holds).toHaveLength(1);
+    expect(holds[0]?.until).toBeGreaterThanOrEqual(branch.expiresAt);
+  });
+
   it("refuses an empty proposal and opens the branch again", async () => {
     const prefix = `{${unique("empty")}}:`;
     const branch = await makeBranch(prefix);
@@ -1403,6 +1467,15 @@ describe("branches and slots", () => {
       "write-1",
     );
     expect(written.ok).toBe(true);
+    // A key the branch read absent, held from that read on.
+    const fresh = `${prefix}fresh`;
+    const created = await source.branchWrite(
+      id,
+      "default",
+      { key: fresh, value: "n", ttlMs: null, condition: { kind: "any" } },
+      "write-2",
+    );
+    expect(created.ok).toBe(true);
     const pages = await moveSlot(source, target, slotOf(key), 2);
     expect(pages.some((page) => (page.branches?.length ?? 0) > 0)).toBe(true);
     const left = await runInDurableObject(source, (_instance, state) =>
@@ -1427,7 +1500,20 @@ describe("branches and slots", () => {
     const frozen = await target.freezeBranch(id, "default", prefix, "move-p");
     expect(frozen.ok).toBe(true);
     const contents = frozen.ok ? frozen.value : null;
-    expect(contents?.entries[0]?.baseVersion).toBe(contents?.base[0]?.version);
+    const byKey = new Map(contents?.entries.map((e) => [e.key, e]));
+    expect(byKey.get(key)?.baseVersion).toBe(base.ok ? base.value.version : 0);
+    // The absent key's sequence came along, and the target holds it again
+    // (holds are each shard's own, and the source's went with the slot).
+    const seq = byKey.get(fresh)?.baseSeq;
+    expect(seq).toBeTypeOf("number");
+    const held = await runInDurableObject(target, (_instance, state) =>
+      state.storage.sql
+        .exec<{
+          since: number;
+        }>("SELECT since FROM kv_absent_holds WHERE key = ?", fresh)
+        .toArray(),
+    );
+    expect(held).toEqual([{ since: seq }]);
     // The source, which no longer owns the slot, sends the caller on.
     const here = await source.branchRead(id, "default", [key]);
     expect(here.ok ? null : here.error.code).toBe("stale_map");

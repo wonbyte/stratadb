@@ -10,6 +10,21 @@ changes.
 
 ### Unreleased
 
+- **Fixed: a branch's proposal could write over a base key created and
+  deleted again since the branch wrote it.** A branch recorded a key the
+  base did not have as just "absent", and only from the proposal on was
+  the key required never written. A key the base created and deleted in
+  between read as absent again, and the approval wrote the branch's value
+  over a base the agent had never seen. The branch now records the slot
+  sequence it read the key absent at, holds the key from then on (garbage
+  collection keeps what the check needs, and a slot move holds it again on
+  the target), and the proposal answers `transaction_conflict` with
+  `"now": null` for such a key. Deleting it on the branch and writing it
+  under `If-None-Match: *` rebases it onto the base as it is now. Shard
+  migration 39 adds the column; a row written before it is checked from
+  the proposal on, as before. Modelled in `specs/branches.spock`
+  (`absent_by_value`); semguard `branch-keys-record-base-seq` checks that
+  every row inserted names the column.
 - **Fixed: a transfer id used again could move money past a spend
   budget.** A budget counted a transfer once per transfer id and day. The
   ledger remembers an id per account, so the same id between two other

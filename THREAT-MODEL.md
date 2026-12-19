@@ -1335,14 +1335,21 @@ and the docs site do not ship in the Worker.
     search index or the push, and reads on a branch are never cached, with ETags of their own form
     (`"b<n>"`), which the base refuses. The first branch write of a key records the base version it was made
     over, and writing the key again keeps it: only a write whose `If-Match` names the base's version now
-    moves it (a rebase). A proposal requires every key to be still at that version (refused with
+    moves it (a rebase). A key the base did not have is recorded by the slot sequence it was read absent
+    at, and held from then on (`kv_absent_holds`, so garbage collection keeps every version written since;
+    a slot move holds it again on the target): a key created and deleted again on the base since is absent
+    again, but not the base the branch saw, and is refused like a new version (`baseWritten`), until the
+    agent deletes it on the branch and writes it again under `If-None-Match: *`, which rebases it onto
+    absent (checked by semguard `branch-keys-record-base-seq`: every row inserted names `base_seq`). A
+    proposal requires every key to be still at that version (refused with
     `transaction_conflict` and `changed` otherwise), and the change set's approval checks the same versions
     again, so a base write made after the branch first wrote a key, and not rebased on, is never
     overwritten. The base is read live, never as a snapshot: no branch outlives the five minutes of version
-    history. Enforced: `src/kv/branches.ts` `writeBranch`, `src/routes/branches.ts` `plan`; modelled in
-    `specs/branches.spock` (`leak`, `stale_merge`, `reset_on_rewrite`); tested by
+    history but through the holds above. Enforced: `src/kv/branches.ts` `writeBranch`, `src/routes/branches.ts` `plan`; modelled in
+    `specs/branches.spock` (`leak`, `stale_merge`, `reset_on_rewrite`, `absent_by_value`); tested by
     test/routes/branches.test.ts (a base write before the proposal, between two branch writes, and before
-    the approval; ETags; the linearizability checker over base and branch writes racing) and by the
+    the approval; a base key created and deleted again before the proposal, its hold, and both across a
+    slot move; ETags; the linearizability checker over base and branch writes racing) and by the
     simulation (test/sim/run.ts `branchFlow`: no read of the base returns a branch's value before its change
     set is approved).
   - I67 A proposal stages exactly what the branch held, and its change set is never lost track of: the
