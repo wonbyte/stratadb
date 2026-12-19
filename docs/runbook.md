@@ -1588,6 +1588,16 @@ steps, each repeated by the Directory until it succeeds: fence the source
 source's rows. The source's slots answer 503 from the fence to the commit,
 normally well under a second; clients retry.
 
+The fence is refused on a slot holding a multi-slot transaction's part
+that is still being decided, and every source must be fenced before any
+copy serves. If that has not happened within 60 seconds (a transaction
+whose coordinator cannot be reached, a source out of reach), the
+Directory abandons the promotion: every source serves its slots again,
+and the request answers 409 `promotion_refused` saying the sources could
+not all be fenced. Nothing is lost; send the promotion again once the
+transaction is decided or the source answers (`GET /admin/audit` shows the
+cluster as it is).
+
 What to know before promoting:
 
 - **Everything the source took in after the restore point is gone** from

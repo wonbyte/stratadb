@@ -1,0 +1,30 @@
+% A promotion goes on to activating only while it is not being abandoned.
+%
+% A promotion still fencing at its deadline is abandoned
+% (src/directory/promotions.ts abandonFencing): the row is marked
+% `abandoning`, and every source is unfenced and serves its slots again.
+% If the fencing step went on to activating all the same (a run that had
+% read the row before the mark, its fences answering after), the copies
+% would be asked to take over slots their sources serve again: two
+% writers of a slot (THREAT-MODEL.md, I18). So SQL text in src/ that sets
+% the promotion's state to 'activating' must name `abandoning = 0` in the
+% same statement, the compare-and-set that loses to the mark (an
+% assignment, after SET or a comma; `state = 'activating'` in a WHERE
+% clause is a test, not a move). Modelled in
+% specs/promotion.spock (`fence_deadline`). The rule reads literal text
+% only. CONTRIBUTING.md, "Security rules".
+
+sql_text(E, Text, File, Line) :-
+  ts:expr(E, _, Kind, Text, File, Line),
+  matchesRegex(Kind, "^(string|template)$"),
+  startsWith(File, "src/").
+
+activates(Text, File, Line) :-
+  sql_text(_, Text, File, Line),
+  matchesRegex(Text, "(?is)\bupdate\s+(?:main\.)?[\x22\x60\[]?promotion\b.*(?:\bset\s+|,\s*)state\s*=\s*'activating'").
+
+found(File, Line, "promotion set to activating without abandoning = 0") :-
+  activates(Text, File, Line),
+  !matchesRegex(Text, "(?is)\bwhere\b.*\babandoning\s*=\s*0\b").
+
+found(File, Line, What)

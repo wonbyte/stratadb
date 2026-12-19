@@ -10,6 +10,19 @@ changes.
 
 ### Unreleased
 
+- **Fixed: a promotion whose sources could not all be fenced retried for
+  ever.** A fence is refused on a slot holding a multi-slot transaction's
+  part being decided, and a source may be out of reach; the Directory
+  retried with no end, and in a cluster promotion the sources fenced first
+  stayed unavailable all that time. A promotion still fencing after 60
+  seconds is now abandoned: every source serves its slots again and the
+  request answers 409 `promotion_refused`; send it again once the cause is
+  gone. Directory migration 14 records when fencing began (a promotion
+  stored before it gets its deadline from when this code first steps it).
+  Modelled in `specs/promotion.spock` (`fence_deadline`,
+  `no_fence_deadline`); semguard `promotion-activates-unmarked` checks that
+  the move to activating loses to the mark.
+
 - **Fixed: a branch's proposal could write over a base key created and
   deleted again since the branch wrote it.** A branch recorded a key the
   base did not have as just "absent", and only from the proposal on was

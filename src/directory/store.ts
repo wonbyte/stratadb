@@ -137,6 +137,11 @@ export interface Promotion {
   readonly sequences: Readonly<Record<number, number>> | null;
   /** Being abandoned: no copy may take over in it any more. */
   readonly abandoning: boolean;
+  /**
+   * When it began fencing (ms), for its deadline; null for a row stored
+   * by code from before the column.
+   */
+  readonly fencingSince: number | null;
 }
 
 /**
@@ -351,6 +356,17 @@ const DIRECTORY_MIGRATIONS: readonly Migration[] = [
     name: "client suspensions handed to shards",
     statements: SUSPENSIONS_MIGRATION_STATEMENTS,
   },
+  {
+    version: 14,
+    name: "when a promotion began fencing",
+    statements: [
+      // Milliseconds since the epoch, for the fencing deadline
+      // (PROMOTION_FENCE_DEADLINE_MS); null in a row from before it, whose
+      // deadline counts from when this code first steps it. Code from
+      // before it never names the column.
+      "ALTER TABLE promotion ADD COLUMN fencing_since INTEGER",
+    ],
+  },
 ];
 
 type MapRow = {
@@ -526,9 +542,10 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
         copies: string | null;
         sources: string | null;
         abandoning: number;
+        fencing_since: number | null;
       }>(
         `SELECT promotion_id, copy, source, slots, version, state, sequences,
-                copies, sources, abandoning
+                copies, sources, abandoning, fencing_since
          FROM promotion`,
       )
       .toArray()[0];
@@ -557,6 +574,7 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
           ? null
           : (JSON.parse(row.sequences) as Record<number, number>),
       abandoning: row.abandoning === 1,
+      fencingSince: row.fencing_since,
     };
   }
 

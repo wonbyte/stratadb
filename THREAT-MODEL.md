@@ -521,9 +521,15 @@ and the docs site do not ship in the Worker.
     and a copy takes over only for the promotion in progress for it, only as the restore it was planned from,
     and never once it has been told the promotion is abandoned; if one took over while the promotion was
     being abandoned, the Directory has the others forget the abandonment (`reopenPromotion`) and carries
-    on, and a late retry of that abandonment's end (it carries the abandonment's round) is ignored. Enforced: `src/shard/promotion.ts`,
+    on, and a late retry of that abandonment's end (it carries the abandonment's round) is ignored. A
+    promotion whose sources are not all fenced within `PROMOTION_FENCE_DEADLINE_MS` (a slot holding a
+    multi-slot transaction's part being decided, a source out of reach) is abandoned: the row is marked, the
+    fencing step moves on to activating only while it is not (checked by semguard
+    `promotion-activates-unmarked`), and every source is unfenced before the row is deleted, so the sources
+    fenced first do not stay unavailable for ever (modelled in `fence_deadline` and `no_fence_deadline`;
+    test/shard/promotion.test.ts). Enforced: `src/shard/promotion.ts`,
     `Shard.fenceForPromotion`, `unfenceAfterPromotion`, `purgeAfterPromotion`, `endPromotion`, `reopenPromotion`, `promoteCopy`,
-    `src/directory/promotions.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`); modelled in
+    `src/directory/promotions.ts` (`advancePromotion`, `checkCopies`, `abandonPromotion`, `abandonFencing`); modelled in
     `specs/promotion.spock`; checked by
     semguard `clock-orders-nothing` (no version from `Date.now()`). A copy is promoted only while the state it
     holds is younger than the retention window, counted from when its source replaced it
