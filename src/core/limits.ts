@@ -19,3 +19,10 @@ export const DEFAULT_SAGA_TTL_SECONDS = 60 * 60;
 /** The shortest and longest a saga may run before it is compensated. */
 export const MIN_SAGA_TTL_SECONDS = 60;
 export const MAX_SAGA_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+/**
+ * The most transfers waiting for approval, or change sets waiting for
+ * review, one coordinator lists, and an operator's listing of them all
+ * answers: the oldest.
+ */
+export const PENDING_LIST_LIMIT = 100;

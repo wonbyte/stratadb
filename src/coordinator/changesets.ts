@@ -40,6 +40,7 @@
  * CHANGESET_RETENTION_MS after it.
  */
 
+import { PENDING_LIST_LIMIT } from "../core/limits";
 import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
 import { admitAtGate, finishAtGate, type GateFacts } from "./gate";
 import {
@@ -607,7 +608,8 @@ export class ChangesetEngine {
     return this.sql
       .exec<ChangesetRow>(
         `SELECT * FROM changesets WHERE state IN ('pending', 'approved')
-         ORDER BY created_at`,
+         ORDER BY created_at LIMIT ?`,
+        PENDING_LIST_LIMIT,
       )
       .toArray()
       .map(viewOf);

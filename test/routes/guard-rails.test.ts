@@ -12,6 +12,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { env } from "cloudflare:workers";
+import { DEFAULT_CONFIG } from "../../src/core/config";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import worker from "../../src/index";
 import { budgetFor, type Budget } from "../../src/budget/budget";
@@ -150,6 +151,42 @@ interface Decision {
 
 describe("approvals", () => {
   const POLICY = { approval: { transferOverMinor: 100 } };
+
+  it("refuses an approval in maintenance mode, moving nothing; a rejection still goes", async () => {
+    const agent = await createClient(POLICY);
+    const { from, to } = await accounts();
+    const proposed = await transferAs(agent.token, unique("ro"), from, to, 500);
+    expect(proposed.status).toBe(202);
+    const pending = await proposed.json<Pending>();
+    const set = await callJson("PUT", "/admin/config", {
+      ...DEFAULT_CONFIG,
+      readOnly: true,
+    });
+    expect(set.status).toBe(200);
+    await set.body?.cancel();
+    try {
+      const refused = await call(
+        `/admin/approvals/${pending.approvalId}/approve`,
+        { method: "POST" },
+      );
+      expect(refused.status).toBe(503);
+      expect((await refused.json<ErrorBody>()).error).toBe("read_only");
+      expect(await balanceOf(from)).toBe(1_000);
+      expect(await balanceOf(to)).toBe(0);
+      const rejected = await call(
+        `/admin/approvals/${pending.approvalId}/reject`,
+        { method: "POST" },
+      );
+      expect(rejected.status).toBe(200);
+      expect(await rejected.json<Decision>()).toMatchObject({
+        decided: true,
+      });
+    } finally {
+      const back = await callJson("PUT", "/admin/config", DEFAULT_CONFIG);
+      await back.body?.cancel();
+    }
+    expect(await balanceOf(from)).toBe(1_000);
+  });
 
   it("holds a large transfer for approval, and commits it once approved", async () => {
     const agent = await createClient(POLICY);

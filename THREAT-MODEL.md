@@ -764,7 +764,8 @@ and the docs site do not ship in the Worker.
     `specs/approval.spock` (one decision; money moves at most once and only on an approval given in time;
     a refused transfer moves nothing and holds nothing once settled; the bugs of an approve that ignores
     the expiry and of decisions without the compare-and-set); checked by semguard
-    `approvals-decided-by-operators` and `admin-token-routes`, and by
+    `approvals-decided-by-operators`, `admin-token-routes` and `admin-decisions-refuse-read-only` (an
+    approval is refused in maintenance mode; a rejection still goes), and by
     test/coordinator/approvals.test.ts (races of approve, reject and expiry) and
     test/routes/guard-rails.test.ts.
   - I33 A minted token is never more powerful than the token that minted it, and never mints. Its scope is
@@ -1078,8 +1079,8 @@ and the docs site do not ship in the Worker.
     `src/routes/admin.ts` `decideChangesetRoute`; modelled in `specs/changeset.spock` (one decision; an
     approve after the expiry and decisions without the compare-and-set as bugs) and, step by step against
     a suspension, a rejection and a write to a staged key, in `specs/changeset-approval.spock`; checked by
-    semguard `approvals-decided-by-operators`, `admin-token-routes`, `data-routes-call-allowed-rpcs`, and by
-    test/routes/changesets.test.ts and test/coordinator/changesets.test.ts (racing decisions).
+    semguard `approvals-decided-by-operators`, `admin-token-routes`, `data-routes-call-allowed-rpcs`,
+    `admin-decisions-refuse-read-only`, and by test/routes/changesets.test.ts and test/coordinator/changesets.test.ts (racing decisions).
   - I51 An approved change set's writes are applied at most once, all or none, and only if every key is
     still at the version its diff showed (absent where it was absent, and never written since: a key created
     and deleted again counts as changed): ONE commit (on one shard, or a
@@ -1552,7 +1553,9 @@ and the docs site do not ship in the Worker.
     each transfer and compensating transfer reserves its amount at submission, the unused given back once (a compensation still `compensating`, whose
     outcome is not known, stays counted).
     A key under a `requireChangesets` prefix is refused (`changeset_required`), for steps and
-    compensations alike: a saga has no reviewer, so it is no way around one. A transfer the client's
+    compensations alike: a saga has no reviewer, so it is no way around one. An operator's retry or
+    cancel is refused in maintenance mode too, an abandon is not (semguard
+    `admin-decisions-refuse-read-only`). A transfer the client's
     policy holds waits for its approval (polled by a read, no ticket). Before every send the alarm checks
     maintenance mode and the client's gate: either makes the saga wait, without counting an attempt.
     Before every forward step the credential that started it must still stand (the client record of its

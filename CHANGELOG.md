@@ -25,6 +25,21 @@ changes.
   the proposal on, as before. Modelled in `specs/branches.spock`
   (`absent_by_value`); semguard `branch-keys-record-base-seq` checks that
   every row inserted names the column.
+- **Fixed: an operator could approve a transfer in maintenance mode.**
+  `POST /admin/approvals/<id>` with `approve` committed the transfer while
+  every other write answered `read_only`. It is now refused the same way
+  (a rejection still goes), as are a change set's approval and a saga's
+  retry or cancel; semguard `admin-decisions-refuse-read-only` checks
+  each such call.
+- **Fixed: a repeated promotion purge pushed a second marker with
+  `maxSeq: 0`.** The push marker is now recorded only while the shard
+  still holds the slot. A consumer should keep the highest `maxSeq` seen
+  for a slot.
+- **Changed: `GET /admin/approvals` and `GET /admin/changesets` list at
+  most 100 pending entries**, oldest first, instead of reading them all.
+- **Changed: the search index's lag count reads at most 20,000 change
+  records in one pass**, so a far-behind index reports a lower bound
+  instead of scanning its whole backlog per prefix.
 - **Fixed: a transfer id used again could move money past a spend
   budget.** A budget counted a transfer once per transfer id and day. The
   ledger remembers an id per account, so the same id between two other

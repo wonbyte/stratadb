@@ -46,6 +46,41 @@ async function valueOf(key: string): Promise<string | null> {
   return response.text();
 }
 
+describe("listing change sets", () => {
+  it("answers the oldest 100 of a coordinator, and of the operator's listing", async () => {
+    const { id } = await stage([{ key: `{${unique("many")}}:k`, value: "v" }]);
+    const stub = coordinatorOfChangeset(env, id);
+    // 150 more waiting on the same coordinator, copies of the first.
+    await runInDurableObject(stub, (_instance: Coordinator, state) => {
+      const sql = state.storage.sql;
+      const columns = sql
+        .exec<{ name: string }>(
+          "SELECT name FROM pragma_table_info('changesets')",
+        )
+        .toArray()
+        .map((row) => row.name);
+      const others = columns.filter(
+        (name) => name !== "id" && name !== "idempotency_key",
+      );
+      for (let index = 0; index < 150; index++) {
+        sql.exec(
+          `INSERT INTO changesets (id, idempotency_key, ${others.join(", ")})
+           SELECT ?, ?, ${others.join(", ")} FROM changesets WHERE id = ?`,
+          `${id}x${index}`,
+          `copy-${index}`,
+          id,
+        );
+      }
+    });
+    const listed = await stub.listChangesets();
+    expect(listed).toHaveLength(100);
+    const answer = await call("/admin/changesets");
+    expect(answer.status).toBe(200);
+    const { changesets } = await answer.json<{ changesets: unknown[] }>();
+    expect(changesets.length).toBeLessThanOrEqual(100);
+  });
+});
+
 describe("change set decisions", () => {
   it("take effect exactly once when they race", async () => {
     for (let round = 0; round < 5; round++) {

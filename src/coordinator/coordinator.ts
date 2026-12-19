@@ -77,6 +77,7 @@
  *  condition on the same decision, so it cannot race with it.
  */
 
+import { PENDING_LIST_LIMIT } from "../core/limits";
 import {
   newPooledId,
   pooledIdPattern,
@@ -1987,14 +1988,15 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     };
   }
 
-  /** The approvals waiting here, oldest first. Read-only. */
+  /** The approvals waiting here, oldest first, 100 at most. Read-only. */
   listApprovals(): TransferStatus[] {
     this.ensureSchema();
     return this.sql
       .exec<{ transfer_id: string }>(
         `SELECT transfer_id FROM txns
          WHERE approval_state = 'pending' AND state = 'preparing'
-         ORDER BY approval_requested_at`,
+         ORDER BY approval_requested_at LIMIT ?`,
+        PENDING_LIST_LIMIT,
       )
       .toArray()
       .map((row) => statusOf(this.require(row.transfer_id)));
