@@ -667,10 +667,13 @@ impl Steps {
 
     // Writes the row: with SERIAL only if it is still the run's (the
     // updates name the promotion); before, only by the state it was in.
-    // With SERIAL a run acts only on the row as it is (may_act), so here
-    // and where a run's row or a deletion finds the row changed or gone,
-    // `spock lint` reports the arms as never taken: they are reached only
-    // without SERIAL (`stale_run`, which stops at its violation first).
+    // With SERIAL a run acts only on the row as it is (may_act), so every
+    // arm for a row changed or gone since the run read it is reached only
+    // without SERIAL, and `stale_run` stops at its violation before it
+    // gets there: `spock lint` reports them as never taken in every model.
+    // They are this function's arm for no row and its arm for a row
+    // changed, `mark`'s run dropped for a row changed, and `advance`'s
+    // deletion of a row changed or gone.
     fn write_row(self, run: Run, next: Option<Row>) -> Option<Row> {
         match self.row {
             None => None,
@@ -736,6 +739,7 @@ impl Steps {
             runs:
                 self.runs.update(
                     r,
+                    // The `else` arm: a row changed (see write_row).
                     if self.row == Some(run.row) {
                         Some(Run { row: marked, sent: false })
                     } else {
@@ -917,7 +921,8 @@ impl Steps {
             }),
             PPurge => None,
         };
-        // Deletions name the promotion, before the fixes too.
+        // Deletions name the promotion, before the fixes too. A row changed
+        // or gone is reached only without SERIAL (see write_row).
         let row2 = if next == None {
             match self.row {
                 Some(cur) => if cur.id == row.id { None } else { Some(cur) },
