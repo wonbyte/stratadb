@@ -69,18 +69,23 @@ interface Env {
   readonly STRATADB_TOKEN: string;
 }
 
-/** A key as stratadb has it now: its value and version, or absent. */
+/**
+ * A key as stratadb has it now: its value and version, or, for a key
+ * that is absent (`value` null), the slot sequence it was read absent at
+ * (the 404's `x-stratadb-snapshot`), which is at or after its delete.
+ */
 async function readNow(
   env: Env,
   key: string,
-): Promise<{ value: string | null; seq: number } | null> {
+): Promise<{ value: string | null; seq: number }> {
   const response = await fetch(
     `${env.STRATADB_URL}/kv/${encodeURIComponent(key)}`,
     { headers: { authorization: `Bearer ${env.STRATADB_TOKEN}` } },
   );
   if (response.status === 404) {
     await response.body?.cancel();
-    return null;
+    const snapshot = Number(response.headers.get("x-stratadb-snapshot"));
+    return { value: null, seq: Number.isFinite(snapshot) ? snapshot : 0 };
   }
   if (!response.ok) {
     await response.body?.cancel();
@@ -97,8 +102,12 @@ async function applyChange(
 ): Promise<void> {
   let value: string | null =
     change.op === "del" ? null : (change.value ?? null);
+  let deleted = change.op === "del";
   if (change.large === true) {
-    value = (await readNow(env, change.key))?.value ?? null;
+    // The value is not in the message: read as it is now. Deleted since
+    // (its own change follows): kept as deleted, not as a null value.
+    value = (await readNow(env, change.key)).value;
+    deleted = value === null;
   }
   await env.DB.prepare(
     `INSERT INTO items (key, slot, seq, high, value, deleted)
@@ -109,13 +118,7 @@ async function applyChange(
            value = excluded.value, deleted = excluded.deleted
        WHERE excluded.seq > items.high`,
   )
-    .bind(
-      change.key,
-      change.slot,
-      change.seq,
-      value,
-      change.op === "del" ? 1 : 0,
-    )
+    .bind(change.key, change.slot, change.seq, value, deleted ? 1 : 0)
     .run();
 }
 
@@ -139,11 +142,13 @@ async function rereadSlot(
       `UPDATE items SET seq = ?2, high = MAX(high, ?2), value = ?3, deleted = ?4
        WHERE key = ?1 AND (?5 OR ?2 > high)`,
     )
+      // A key deleted during the gap: the sequence it was read absent
+      // at is newer than what is held, so the delete is applied.
       .bind(
         key,
-        now?.seq ?? 0,
-        now?.value ?? null,
-        now === null ? 1 : 0,
+        now.seq,
+        now.value,
+        now.value === null ? 1 : 0,
         replace ? 1 : 0,
       )
       .run();

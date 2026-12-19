@@ -784,14 +784,17 @@ and the docs site do not ship in the Worker.
     request but a read: leases, queues and `/kv-undo` included, and MCP tool calls, since they reach
     `handleData`; a dry run writes nothing and is not counted) and each transfer's amount
     is reserved in the client's Budget object (and a minted token's own, when it has one) after the
-    request is authenticated and before any shard, coordinator, cache or R2 call; over the limit, the
+    request is authenticated and before any shard, coordinator, cache or R2 call that could change
+    anything (one read comes first for a transfer or a saga with one: the debited account's kind, which
+    decides whether this token may debit it at all); over the limit, the
     request is refused (429 `budget_exceeded`, nothing done). If the Budget object cannot be reached, a
     budgeted client's request is refused (503 `unavailable`); a client without a budget never reserves
     there (it reaches its object only for its cached suspension answer and, after the response, its
     activity entry: S13).
     A reservation is given back only when the request is known to have done nothing (a 4xx, a transfer
     refused for a definite reason); an unknown outcome stays counted. A transfer is counted once per
-    transfer id and window, so retries are not counted twice. Budget windows are fixed UTC hours and days
+    transfer (its id, accounts and amount: the same id between other accounts is another transfer, and
+    counted as one) and window, so retries are not counted twice. Budget windows are fixed UTC hours and days
     and the clock only decides which window a reservation falls in. Enforced: `src/worker/budget.ts`,
     `src/routes/data.ts` (`handleData`, `gatedWrite`), `src/routes/ledger.ts` `postTransfer`,
     `src/budget/budget.ts`; tested by test/budget/budget.test.ts and test/routes/guard-rails.test.ts.

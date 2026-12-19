@@ -56,6 +56,7 @@ import { recoveryDueAt } from "../core/retry";
 import { callEachSlotPart, callOwner } from "../cluster/router";
 import type { FieldDiff } from "../core/json-diff";
 import { MAX_TXN_WRITES, type KvRead, type KvWrite } from "../kv/kv";
+import { isContention } from "../kv/txn";
 import { slotOf } from "../slots/partition";
 import {
   commitAs,
@@ -97,6 +98,8 @@ export const CHANGESET_RETENTION_MS = 24 * 60 * 60 * 1_000;
 /** How soon the alarm takes over an approved commit left unfinished. */
 const APPLY_RECOVERY_DELAY_MS = 5_000;
 const MAX_APPLY_RECOVERY_DELAY_MS = 60_000;
+/** How long a change set being applied is not due for the alarm. */
+const APPLY_LEASE_MS = 30_000;
 
 /** A change set id: the pool object's index, then 24 random hex digits. */
 export const CHANGESET_ID_PATTERN = pooledIdPattern("cs");
@@ -682,7 +685,22 @@ export class ChangesetEngine {
     facts: GateFacts | null = null,
   ): Promise<void> {
     const row = this.row(id);
-    if (row === null || row.state !== "approved" || this.applying.has(id)) {
+    if (row === null || row.state !== "approved") {
+      return;
+    }
+    if (this.applying.has(id)) {
+      // Being applied by another call, which settles it or sets when it
+      // is due again. Until then it is not due: left due in the past, the
+      // alarm would fire, find it running and fire again, in a loop, for
+      // as long as that apply takes.
+      const now = Date.now();
+      this.sql.exec(
+        `UPDATE changesets SET due_at = ?
+         WHERE id = ? AND state = 'approved' AND due_at < ?`,
+        now + APPLY_LEASE_MS,
+        id,
+        now + APPLY_LEASE_MS,
+      );
       return;
     }
     this.applying.add(id);
@@ -764,7 +782,13 @@ export class ChangesetEngine {
         });
         return;
       }
-      if (error instanceof DomainError && DEFINITE_FAILURES.has(error.code)) {
+      if (
+        error instanceof DomainError &&
+        DEFINITE_FAILURES.has(error.code) &&
+        // Another transaction held a key while committing: no key
+        // changed, so it is not conflicted; tried again below.
+        !isContention({ code: error.code, reason: error.message })
+      ) {
         outcome = { status: 409, error: error.code };
         await this.conflicted(
           row,

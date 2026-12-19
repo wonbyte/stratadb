@@ -21,7 +21,11 @@ import {
   nextAttempt,
   type ProposeOutcome,
 } from "../coordinator/coordinator";
-import { releaseBudget, reserveBudget } from "../worker/budget";
+import {
+  releaseBudget,
+  reserveBudget,
+  transferBudgetRef,
+} from "../worker/budget";
 import { isDryRun } from "../worker/dry-run";
 import {
   DomainError,
@@ -277,7 +281,7 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
     ctx,
     "transfer",
     transfer.amount,
-    transfer.transferId,
+    await transferBudgetRef(transfer),
   );
   let response: Response;
   try {

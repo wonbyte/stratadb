@@ -418,7 +418,8 @@ window resets. What counts:
 - A write counts when it is let through. One refused with a 4xx did
   nothing and is given back; one that succeeded, or whose outcome is
   unknown (a 5xx), stays counted.
-- A transfer counts its amount once per transfer id and day: a retry of
+- A transfer counts its amount once per transfer (its id, accounts and
+  amount) and day: a retry of
   it is not counted again. A transfer refused for a definite reason
   (`insufficient_funds`, `account_not_found`, `forbidden`,
   `idempotency_conflict`, ...) is given back, and so is a replay of one

@@ -1,9 +1,11 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
+import { CLIENT_KEY_RETENTION_MS } from "../../src/kv/kv";
 import {
   COORDINATOR_POOL_SIZE,
   coordinatorFor,
+  KV_TXN_RETENTION_MS,
   coordinatorName,
   MAX_PREPARE_RECOVERY_ATTEMPTS,
   type Coordinator,
@@ -187,6 +189,16 @@ async function expectQuiescentAndBalanced(): Promise<void> {
 async function pendingHolds(): Promise<number> {
   return (await auditAll()).reduce((sum, audit) => sum + audit.pendingHolds, 0);
 }
+
+describe("a multi-slot commit's record", () => {
+  it("outlives the shards' records of its parts, by more than clocks differ", () => {
+    // Purged first, a retry at the boundary would begin again while one
+    // shard still remembered its part and another had forgotten.
+    expect(
+      KV_TXN_RETENTION_MS - CLIENT_KEY_RETENTION_MS,
+    ).toBeGreaterThanOrEqual(60_000);
+  });
+});
 
 describe("cross-shard transfer", () => {
   it("commits, leaving an entry in each account and no holds", async () => {

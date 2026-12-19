@@ -466,6 +466,58 @@ describe("budgets", () => {
     });
   });
 
+  it("counts a transfer id used again between other accounts, or for another amount", async () => {
+    const agent = await createClient({ budget: { transferMinorPerDay: 300 } });
+    const { from, to } = await accounts();
+    // Two accounts of one shard: a transfer between them runs there, and
+    // that shard has not seen the id.
+    const other = {
+      from: uniqueOnShard("from", "shard-2"),
+      to: uniqueOnShard("to", "shard-2"),
+    };
+    const bank = uniqueOnShard("bank", "shard-2");
+    await (
+      await callJson("PUT", `/ledger/accounts/${bank}`, { kind: "system" })
+    ).body?.cancel();
+    for (const user of [other.from, other.to]) {
+      await (
+        await callJson("PUT", `/ledger/accounts/${user}`, {})
+      ).body?.cancel();
+    }
+    const funded = await callJson(
+      "POST",
+      "/ledger/transfers",
+      { fromAccount: bank, toAccount: other.from, amount: 1_000 },
+      { "idempotency-key": unique("fund") },
+    );
+    expect(funded.status).toBe(201);
+    await funded.body?.cancel();
+    const id = unique("reused");
+    const small = await transferAs(agent.token, id, from, to, 1);
+    expect(small.status).toBe(201);
+    await small.body?.cancel();
+    // The ledger remembers an id per account: between two other accounts
+    // it is a new transfer, which must not ride on the first one's count.
+    const large = await transferAs(agent.token, id, other.from, other.to, 400);
+    expect(large.status).toBe(429);
+    await large.body?.cancel();
+    expect(await balanceOf(other.to)).toBe(0);
+    const fits = await transferAs(agent.token, id, other.from, other.to, 299);
+    expect(fits.status).toBe(201);
+    await fits.body?.cancel();
+    // The same id and accounts for another amount moves nothing (the
+    // ledger refuses it), and is given back.
+    const changed = await transferAs(agent.token, id, from, to, 2);
+    expect(changed.status).toBeGreaterThanOrEqual(400);
+    await changed.body?.cancel();
+    const who = await (
+      await as(agent.token, "GET", "/whoami")
+    ).json<{
+      budget: { client: { transfer: { used: number } } };
+    }>();
+    expect(who.budget.client.transfer.used).toBe(300);
+  });
+
   it("gives back a transfer that moved nothing", async () => {
     const agent = await createClient({ budget: { transferMinorPerDay: 300 } });
     const { from, to } = await accounts(100);

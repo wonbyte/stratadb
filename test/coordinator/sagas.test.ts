@@ -467,6 +467,49 @@ describe("a step in doubt for too long, or refused on a resend", () => {
   });
 });
 
+describe("a step refused for another transaction's lock", () => {
+  it("is planned again later, not failed and compensated", async () => {
+    const tag = unique("contended");
+    const [first, a, b] = [`{${tag}}:first`, `{${tag}-a}:k`, `{${tag}-b}:k`];
+    const id = await withEngine(
+      env,
+      async (engine) => {
+        const started = engine.submit(
+          submission([
+            kvStep([{ key: first, value: "applied" }]),
+            kvStep([
+              { key: a, value: "v" },
+              { key: b, value: "v" },
+            ]),
+          ]),
+          "test",
+        );
+        await engine.drive(started.id, "test");
+        return started.id;
+      },
+      // As kv-commits answers a part refused for a lock (kv/txn.ts).
+      () =>
+        Promise.resolve({
+          ok: false,
+          error: {
+            code: "transaction_conflict",
+            reason:
+              "contended: key k is held by a transaction being committed; retry shortly",
+          },
+        }),
+    );
+    // Review: the step failed on it and the first step was compensated,
+    // though no key had changed.
+    const waiting = await view(id);
+    expect(waiting).toMatchObject({ state: "running", stuckReason: null });
+    expect(waiting.steps.map((step) => step.state)).toEqual([
+      "done",
+      "pending",
+    ]);
+    expect((await read(first))?.value).toBe("applied");
+  });
+});
+
 describe("a step held before it was ever sent", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -491,7 +534,12 @@ describe("a step held before it was ever sent", () => {
     try {
       id = await withEngine(env, async (engine) => {
         const started = engine.submit(
-          submission([kvStep([{ key, value: "v" }])]),
+          // A deadline past the wait below: a saga past its own is
+          // stopped, held or not.
+          {
+            ...submission([kvStep([{ key, value: "v" }])]),
+            ttlMs: 3 * 24 * 60 * 60 * 1_000,
+          },
           "test",
         );
         await engine.drive(started.id, "test");
@@ -515,6 +563,90 @@ describe("a step held before it was ever sent", () => {
       stuckReason: null,
     });
     expect((await read(key))?.value).toBe("v");
+  });
+
+  it("counts a value's time to live from when it leaves, not from the hold", async () => {
+    const key = `{${unique("held")}}:k`;
+    const ttlMs = 60 * 60 * 1_000;
+    await readOnly(true);
+    let id: string;
+    try {
+      id = await withEngine(env, async (engine) => {
+        const started = engine.submit(
+          {
+            ...submission([
+              {
+                action: {
+                  kind: "kv",
+                  reads: [],
+                  writes: [{ key, value: "v", ttlMs }],
+                },
+                compensation: { kind: "restore" },
+              },
+            ]),
+            ttlMs: 3 * 24 * 60 * 60 * 1_000,
+          },
+          "test",
+        );
+        await engine.drive(started.id, "test");
+        return started.id;
+      });
+    } finally {
+      await readOnly(false);
+    }
+    // Held for two hours, longer than the value was to live.
+    const later = runtimeNow() + 2 * ttlMs;
+    vi.spyOn(Date, "now").mockImplementation(() => later);
+    await withEngine(env, (engine) => engine.drive(id, "recovery"));
+    expect((await view(id)).state).toBe("completed");
+    // Review: it was written already expired, its time counted from the
+    // hold's start.
+    expect((await read(key))?.value).toBe("v");
+    vi.restoreAllMocks();
+  });
+
+  it("is not sent after a cancel, though marked running", async () => {
+    const tag = unique("held");
+    const [first, key] = [`{${tag}}:first`, `{${tag}}:k`];
+    const id = await withEngine(env, async (engine) => {
+      const started = engine.submit(
+        submission([
+          kvStep([{ key: first, value: "applied" }]),
+          kvStep([{ key, value: "v" }]),
+        ]),
+        "test",
+      );
+      // The first step applies; maintenance mode then holds the second,
+      // stored and marked running, before it leaves.
+      const config = await import("../../src/core/config");
+      const load = vi.spyOn(config, "loadConfig");
+      let calls = 0;
+      load.mockImplementation(() =>
+        Promise.resolve({ ...DEFAULT_CONFIG, readOnly: ++calls > 1 }),
+      );
+      await engine.drive(started.id, "test");
+      load.mockRestore();
+      return started.id;
+    });
+    const waiting = await view(id);
+    expect(waiting).toMatchObject({ state: "running", waiting: "read_only" });
+    expect(waiting.steps.map((step) => step.state)).toEqual([
+      "done",
+      "running",
+    ]);
+    // Cancelled while held: the hold lifting must not send it.
+    await withEngine(env, async (engine) => {
+      expect(engine.cancel(id, null, "agent")).toBe(true);
+      await engine.drive(id, "recovery");
+    });
+    const ended = await view(id);
+    expect(ended).toMatchObject({ state: "compensated", cancel: "agent" });
+    expect(ended.steps.map((step) => step.state)).toEqual([
+      "compensated",
+      "skipped",
+    ]);
+    expect(await read(key)).toBeNull();
+    expect(await read(first)).toBeNull();
   });
 
   it("plans again on a conflict at its first send after a wait", async () => {

@@ -12,6 +12,7 @@
  * refused, 503 `unavailable`, before it is routed (THREAT-MODEL.md, I34).
  */
 
+import { sha256Hex } from "../core/digest";
 import { DomainError, RetryLaterError } from "../core/errors";
 import { errorFields, log } from "../core/log";
 import { withRetry } from "../core/retry";
@@ -109,6 +110,29 @@ export async function reserveTokenBudget(
     kind,
     amount,
   );
+}
+
+/**
+ * The `ref` a transfer's reservation is counted under: its id with what
+ * it moves. The ledger remembers a transfer id per account, so the same
+ * id between other accounts, or for another amount, is another transfer:
+ * under the id alone it would ride, uncounted, on the first one's count.
+ */
+export async function transferBudgetRef(transfer: {
+  readonly transferId: string;
+  readonly fromAccount: string;
+  readonly toAccount: string;
+  readonly amount: number;
+}): Promise<string> {
+  const digest = await sha256Hex(
+    JSON.stringify([
+      transfer.transferId,
+      transfer.fromAccount,
+      transfer.toAccount,
+      transfer.amount,
+    ]),
+  );
+  return `t:${digest}`;
 }
 
 async function reserveIn(
