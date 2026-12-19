@@ -186,6 +186,25 @@ describe("safe patterns", () => {
       }
     }
   });
+
+  it("looks a character up in a large class without scanning it", async () => {
+    // 248 separate characters, out of order and with repeats, in a
+    // negated class copied into every state of a counted repeat.
+    const members = Array.from({ length: 248 }, (_, index) =>
+      String.fromCodePoint(0x4e00 + ((index * 37) % 248) * 2),
+    );
+    const source = `[^${members.join("")}${members[0]}]{0,250}$`;
+    const safe = compilePattern(source);
+    const reference = new RegExp(source, "u");
+    for (const sample of ["plain", members[5] ?? "", `ok${members[200]}`, ""]) {
+      expect(safe.test(sample), sample).toBe(reference.test(sample));
+    }
+    // The largest value the work budget admits for a pattern this size.
+    const elapsed = await stopwatch();
+    safe.test("a".repeat(39_000));
+    // Review: over four seconds when each step scanned the class.
+    expect(await elapsed()).toBeLessThan(1_500);
+  });
 });
 
 describe("the stopwatch", () => {

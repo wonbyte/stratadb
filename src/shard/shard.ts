@@ -77,7 +77,7 @@ import { errorFields, errorNameFields, log } from "../core/log";
 import { recordExport } from "../core/observability";
 import { withRetry } from "../core/retry";
 import { directoryStub, holdIfStranded, shardStub } from "../cluster/residency";
-import { slotsByShard } from "../cluster/shard-map";
+import { allShards } from "../cluster/shard-map";
 import { ShardFeeds } from "./feed-rpcs";
 
 /** Log segments one alarm run uploads before yielding to a fresh run. */
@@ -327,8 +327,10 @@ export class Shard extends ShardFeeds {
         return;
       }
       const self = this.shardName();
+      // Placements' shards too: a version carved to one may still refer
+      // to the object (as the orphan sweep asks them, allShards).
       const shardsToCheck = new Set<string>([
-        ...slotsByShard(beforeStatus.map).keys(),
+        ...allShards(beforeStatus.map),
         ...beforeHeirs,
       ]);
       shardsToCheck.delete(self);

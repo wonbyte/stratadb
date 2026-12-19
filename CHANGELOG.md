@@ -53,6 +53,11 @@ changes.
 - `examples/queue-consumer` applies a delete it learns of through a `gap`
   (it compared against sequence 0 and kept the old value), and stores a
   large value deleted since its change as deleted.
+- A shard asks the shards of tenant placements too before it deletes a
+  trashed large value's object, as the orphan sweep does.
+- A key schema's `pattern` looks a character up in a class by halving,
+  not by scanning it: a class of hundreds of separate characters under a
+  counted repeat cost seconds per value, far past the pattern work budget.
 - **MCP tool calls are logged under the agent's trace.** The `mcp tool
 call` and `mcp resource read` log lines carry `traceId`, the trace id of
   the `/mcp` request's W3C `traceparent` (or the request's own), as its

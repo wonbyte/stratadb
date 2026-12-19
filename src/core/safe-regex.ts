@@ -41,7 +41,7 @@ const MAX_REPEAT = 256;
 /** A set of characters: ranges of code points, and the class escapes. */
 interface CharSet {
   readonly negated: boolean;
-  /** Inclusive code point ranges. */
+  /** Inclusive code point ranges, sorted and disjoint (mergeRanges). */
   readonly ranges: readonly (readonly [number, number])[];
   /** Class escapes in it: d, D, w, W, s, S. */
   readonly classes: readonly string[];
@@ -113,9 +113,57 @@ function inClass(name: string, code: number): boolean {
   }
 }
 
+/**
+ * A class's ranges sorted and merged, so that a character is looked up
+ * in them by halving (inSet): a class of many separate characters, copied
+ * into every state of a counted repeat, would otherwise cost its length
+ * at every step, far past what the work budget counts (states).
+ */
+function mergeRanges(
+  ranges: readonly (readonly [number, number])[],
+): [number, number][] {
+  const sorted = ranges
+    .map(([low, high]): [number, number] => [low, high])
+    .sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const [low, high] of sorted) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && low <= last[1] + 1) {
+      last[1] = Math.max(last[1], high);
+    } else {
+      merged.push([low, high]);
+    }
+  }
+  return merged;
+}
+
+/** Whether `code` is in one of `ranges`, which mergeRanges ordered. */
+function inRanges(
+  ranges: readonly (readonly [number, number])[],
+  code: number,
+): boolean {
+  let from = 0;
+  let to = ranges.length - 1;
+  while (from <= to) {
+    const middle = (from + to) >> 1;
+    const range = ranges[middle];
+    if (range === undefined) {
+      return false;
+    }
+    if (code < range[0]) {
+      to = middle - 1;
+    } else if (code > range[1]) {
+      from = middle + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
 function inSet(set: CharSet, code: number): boolean {
   const found =
-    set.ranges.some(([low, high]) => code >= low && code <= high) ||
+    inRanges(set.ranges, code) ||
     set.classes.some((name) => inClass(name, code));
   return found !== set.negated;
 }
@@ -357,7 +405,11 @@ class Parser {
       }
       if (code === 0x5d /* ] */) {
         this.index++;
-        return { negated, ranges, classes };
+        return {
+          negated,
+          ranges: mergeRanges(ranges),
+          classes: [...new Set(classes)],
+        };
       }
       const low = this.classAtom();
       if (
