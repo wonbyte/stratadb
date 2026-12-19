@@ -145,6 +145,11 @@ const SNIPPET_WORDS = 16;
 export const SEARCH_MAX_LAG_RECORDS = 200_000;
 /** The most records of a search's own lag counted (`lagRecords`). */
 export const SEARCH_LAG_COUNT_MAX = 10_000;
+/**
+ * The most unread change records one search reads, on each shard, to
+ * count its own lag: one pass, whatever the number of its prefixes.
+ */
+export const SEARCH_LAG_SCAN_RECORDS = 20_000;
 
 /** Slot states whose data a shard holds: indexed. */
 const HELD_STATES: ReadonlySet<string> = new Set([
@@ -1134,35 +1139,38 @@ export function searchProgressIn(
   prefixes: readonly string[],
 ): ScopedProgress {
   const { indexedLsn } = readSearchState(sql);
+  // One pass over the next SEARCH_LAG_SCAN_RECORDS records the index has
+  // not read, however many prefixes the scope names: a search's cost does
+  // not grow with the index's lag times its prefixes. Past them, the
+  // count is a lower bound (docs/api.md, "Search").
+  const unread = sql
+    .exec<{ key: string | null }>(
+      `SELECT json_extract(row, '$[0]') AS key FROM changelog
+       WHERE lsn > ? AND lsn <= ? AND tbl = 'kv_versions'`,
+      indexedLsn,
+      indexedLsn + SEARCH_LAG_SCAN_RECORDS,
+    )
+    .toArray();
+  const bounds = prefixes.map((prefix) => ({
+    prefix,
+    upper: prefixUpperBound(prefix),
+  }));
   let lagRecords = 0;
+  for (const { key } of unread) {
+    if (
+      typeof key === "string" &&
+      bounds.some(
+        ({ prefix, upper }) =>
+          compareKeys(key, prefix) >= 0 &&
+          (upper === null || compareKeys(key, upper) < 0),
+      )
+    ) {
+      lagRecords += 1;
+    }
+  }
   let vectorQueue = 0;
   for (const prefix of prefixes) {
     const upper = prefixUpperBound(prefix);
-    lagRecords += (
-      upper === null
-        ? sql.exec<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM (
-               SELECT 1 FROM changelog
-               WHERE lsn > ? AND tbl = 'kv_versions'
-                 AND json_extract(row, '$[0]') >= ?
-               LIMIT ?)`,
-            indexedLsn,
-            prefix,
-            SEARCH_LAG_COUNT_MAX,
-          )
-        : sql.exec<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM (
-               SELECT 1 FROM changelog
-               WHERE lsn > ? AND tbl = 'kv_versions'
-                 AND json_extract(row, '$[0]') >= ?
-                 AND json_extract(row, '$[0]') < ?
-               LIMIT ?)`,
-            indexedLsn,
-            prefix,
-            upper,
-            SEARCH_LAG_COUNT_MAX,
-          )
-    ).one().n;
     vectorQueue += (
       upper === null
         ? sql.exec<{ n: number }>(

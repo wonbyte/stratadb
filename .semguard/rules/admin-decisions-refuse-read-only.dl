@@ -1,0 +1,38 @@
+% An operator's decision that writes is refused in maintenance mode.
+%
+% In read-only mode every write answers `read_only` (docs/api.md,
+% "Runtime configuration"), the operator's decisions on an agent's
+% behalf too: an approval commits a transfer's legs (THREAT-MODEL.md,
+% I32) or a change set's writes (I50), and a saga's retry or cancel
+% writes as its client (I70). The data routes refuse in
+% `refuseWritesWhenReadOnly`; these decisions come in under /admin, past
+% it, and an approval of transfers once went through in maintenance
+% mode. So in src/routes/, a function that calls one of the coordinator
+% decisions that can write (`decideApproval`, `decideChangeset`,
+% `cancelSagaAsOperator`, `resolveSaga`), itself or in a closure written
+% in it, must call `refuseWhenReadOnly` (src/routes/admin.ts), which
+% throws `read_only` while the runtime config says so. A decision that
+% writes nothing (a reject, an abandon) passes the call by a condition
+% around it, which this rule does not read: a reviewer checks the
+% condition. CONTRIBUTING.md, "Security rules".
+
+decision("decideApproval").
+decision("decideChangeset").
+decision("cancelSagaAsOperator").
+decision("resolveSaga").
+
+% F encloses W: W is F, or a function written inside it.
+encloses(F, F) :- ts:function(F, _, _, _, _).
+encloses(F, G) :- encloses(F, P), ts:function(G, P, _, _, _).
+
+refuses(F) :- ts:expr(_, F, call, "refuseWhenReadOnly", _, _).
+
+guarded(W) :- encloses(F, W), refuses(F).
+
+found(File, Line, "a decision that writes without refuseWhenReadOnly") :-
+  ts:expr(_, W, call, Name, File, Line),
+  decision(Name),
+  startsWith(File, "src/routes/"),
+  !guarded(W).
+
+found(File, Line, What)

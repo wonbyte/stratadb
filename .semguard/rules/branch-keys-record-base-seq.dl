@@ -1,0 +1,32 @@
+% Every row written into kv_branch_keys names its base_seq.
+%
+% A branch key read absent is recorded by the slot sequence of that read
+% (kv_branch_keys.base_seq), and its proposal and commit require it never
+% written since, not merely absent again: a key created and deleted on
+% the base meanwhile is absent again, but not the base the branch saw
+% (THREAT-MODEL.md, I66). A statement that inserts a row without the
+% column leaves it null, which reads as a row from before migration 39:
+% the key is then checked only from the freeze on, and the race comes
+% back unseen. So SQL text in src/ that inserts into kv_branch_keys
+% (INSERT INTO, INSERT OR ... INTO, REPLACE INTO, the table name quoted or
+% `main.`-qualified) must name base_seq in its column list. An upsert's
+% DO UPDATE SET is part of the same text: one that names base_seq in its
+% column list but leaves it out of the update is beyond this rule, and
+% test/routes/branches.test.ts covers it. The rule reads literal text
+% only, as branch-tables-confined does. CONTRIBUTING.md, "Security
+% rules".
+
+sql_text(E, Text, File, Line) :-
+  ts:expr(E, _, Kind, Text, File, Line),
+  matchesRegex(Kind, "^(string|template)$"),
+  startsWith(File, "src/").
+
+inserts_branch_keys(E, Text, File, Line) :-
+  sql_text(E, Text, File, Line),
+  matchesRegex(Text, "(?is)\b(insert\s+(or\s+\w+\s+)?into|replace\s+into)\s+(?:main\.)?[\x22\x60\[]?kv_branch_keys\b").
+
+found(File, Line, "kv_branch_keys row inserted without its base_seq") :-
+  inserts_branch_keys(_, Text, File, Line),
+  !matchesRegex(Text, "(?is)\bbase_seq\b").
+
+found(File, Line, What)

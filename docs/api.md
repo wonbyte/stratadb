@@ -892,6 +892,12 @@ is ever seen outside it.
   in, read the key on the base and write it on the branch with
   `If-Match` set to the base's version (`"<n>"`): the write is made only
   if the base is at that version now, and the key is **rebased** on it.
+  A key the base did not have is recorded by when the branch read it
+  absent: if the base creates it and deletes it again before the
+  approval, the key is absent again but has changed all the same, and
+  the proposal answers 409 `transaction_conflict` (its `changed` entry
+  has `"now": null`). To rebase such a key onto the base as it is now,
+  delete it on the branch, then write it with `If-None-Match: *`.
 - **Limits.** A branch holds at most 16 keys (what one change set
   holds). A client has at most 8 branches open or being proposed per
   shard, and 64 in all, proposed ones included, until each is
@@ -1356,7 +1362,9 @@ The index follows the data from each shard's alarm, about a second
 behind; more while an operator has just indexed a prefix and the shards
 are reading it whole, or after a promotion, which rebuilds it. `index`
 says how far behind it is for the keys you searched: their change records
-not read yet (`lagRecords`, counted up to 10,000 per prefix and shard),
+not read yet (`lagRecords`, up to 10,000 per shard, counted among the
+next 20,000 records the shard's index has not read, so a lower bound when
+it is further behind),
 indexed prefixes overlapping them being rebuilt (`rebuilding`) and their
 keys waiting for their vector (`vectorQueue`). A key written a moment ago may not be
 found yet; one deleted a moment ago is never returned.
@@ -1466,7 +1474,9 @@ shard pushed of it after `restoredLsn` are undone. All of them have a
 consumer ignores from then on any change of the slot whose `seq` is at
 most `maxSeq` (an undone version may still be delivered, late or again),
 replaces what it holds for the slot's keys with what it reads now,
-whatever their `seq`, and goes on applying changes by `seq`. A key the consumer never
+whatever their `seq`, and goes on applying changes by `seq`. A slot
+promoted more than once over its life gets one message each time: keep
+the highest `maxSeq` seen for the slot, never a lower one. A key the consumer never
 saw can be found again only by a listing, so keys that a consumer must
 not miss are best grouped under hash tags.
 [`examples/queue-consumer`](../examples/queue-consumer/README.md)

@@ -55,6 +55,7 @@ import {
 } from "../kv/txn";
 import type { Migration } from "../core/migrations";
 import {
+  BRANCH_BASE_SEQ_MIGRATION_STATEMENTS,
   BRANCH_REQUESTS_MIGRATION_STATEMENTS,
   BRANCHES_MIGRATION_STATEMENTS,
 } from "../kv/branches";
@@ -368,5 +369,14 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // (kv/kv.ts writtenSince). A rollback leaves the rows to this
     // release's next hold, or to their slot's purge.
     statements: ABSENT_HOLDS_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 39,
+    name: "the sequence a branch read a key absent at",
+    // Expand only: a nullable column of kv_branch_keys, which code from
+    // before neither reads nor writes (its statements name their
+    // columns); a row it writes has none, and this release then holds the
+    // key from the freeze, as before (kv/branches.ts).
+    statements: BRANCH_BASE_SEQ_MIGRATION_STATEMENTS,
   },
 ];

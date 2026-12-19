@@ -5,7 +5,7 @@
  * the guards that keep a placed key on one shard, and a rebalance that
  * carries a slot's carves along.
  */
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Directory } from "../../src/directory/directory";
@@ -25,6 +25,7 @@ import {
   type ShardMap,
 } from "../../src/cluster/shard-map";
 import { SLOT_COUNT, slotOf } from "../../src/slots/partition";
+import { MAX_VALUE_BYTES } from "../../src/core/validation";
 import type { Shard } from "../../src/shard/shard";
 import {
   directory,
@@ -443,6 +444,44 @@ describe("a placed prefix", () => {
     await finishRebalance();
     return placementStatus(made.id);
   }
+
+  it("keeps a placed large value's object when another shard's trash names it", async () => {
+    const placed = await placeAll();
+    const key = `${PREFIX}large`;
+    await put(key, "L".repeat(MAX_VALUE_BYTES * 2));
+    const shard = placementShardName(placed.id, 1, 0);
+    const blob = await runInDurableObject(
+      shardStub(shard),
+      (_instance: Shard, state) =>
+        state.storage.sql
+          .exec<{
+            blob: string;
+          }>(
+            "SELECT blob FROM kv_versions WHERE key = ? AND blob IS NOT NULL",
+            key,
+          )
+          .one().blob,
+    );
+    // A slot's owner whose trash names the same object (as after a carve
+    // of a version that referred to it): its sweep must ask the
+    // placement's shard too, which still refers to it.
+    const owner = ownerOfSlot(await authoritativeMap(), 0);
+    const trash = shardStub(owner);
+    await runInDurableObject(trash, async (instance: Shard, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO blob_trash (blob, delete_after) VALUES (?, 0)",
+        blob,
+      );
+      instance["blobRetryAt"] = 0;
+      await state.storage.setAlarm(runtimeNow());
+    });
+    await runDurableObjectAlarm(trash);
+    const left = await runInDurableObject(trash, (_instance: Shard, state) =>
+      state.storage.sql.exec("SELECT 1 FROM blob_trash").toArray(),
+    );
+    expect(left).toEqual([]);
+    expect(await read(key)).toBe("L".repeat(MAX_VALUE_BYTES * 2));
+  }, 120_000);
 
   it("routes a write sent with a stale map to its placement's shard", async () => {
     await put(`${PREFIX}stale`, "before");

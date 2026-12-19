@@ -61,6 +61,7 @@ import {
   prefixUpperBound,
   readKeys,
   scanKeys,
+  writtenSince,
   type KvItem,
   type ReadOptions,
 } from "./kv";
@@ -160,6 +161,20 @@ export const BRANCH_REQUESTS_MIGRATION_STATEMENTS: Migration["statements"] = [
   "CREATE INDEX kv_branch_requests_by_expiry ON kv_branch_requests (expires_at)",
 ];
 
+/**
+ * Shard migration 39: the slot sequence a branch's first write of a key
+ * read the base absent at (or its last rebase onto absent), so that the
+ * proposal requires the key never written since, not merely absent again
+ * (an ABA: created and deleted on the base meanwhile). The key is held
+ * from then on (kv.ts holdAbsent), so garbage collection keeps what
+ * writtenSince needs. Expand only: a nullable column, which code from
+ * before neither reads nor writes; a row it writes has none, and its
+ * proposal then requires the key absent since the freeze, as before.
+ */
+export const BRANCH_BASE_SEQ_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE kv_branch_keys ADD COLUMN base_seq INTEGER",
+];
+
 /** Expired request records a keyed branch request deletes, at most. */
 const REQUEST_GC_BATCH = 16;
 
@@ -210,6 +225,18 @@ export interface BranchEntry {
    * null: absent then. What the proposal requires.
    */
   readonly baseVersion: number | null;
+  /**
+   * For a key absent then: the slot sequence it was read absent at, held
+   * from then on. The proposal requires it never written since. Absent:
+   * a row written before migration 39, or by an older shard.
+   */
+  readonly baseSeq?: number;
+  /**
+   * The key is absent on the base now but was written there after
+   * `baseSeq` (created and deleted again, or garbage collection passed
+   * it): the base changed under the branch, as a new version would.
+   */
+  readonly baseWritten?: true;
   /** The branch's own version of it. */
   readonly version: number;
 }
@@ -285,6 +312,7 @@ type EntryRow = {
   value: string | null;
   ttl_ms: number | null;
   base_version: number | null;
+  base_seq: number | null;
   version: number;
   outcome: BranchWriteOutcome["outcome"];
   idempotency_key: string;
@@ -383,6 +411,15 @@ function expiresAt(row: BranchRow): number {
   return row.state === "proposing"
     ? row.expires_at + PROPOSING_GRACE_MS
     : row.expires_at;
+}
+
+/**
+ * Until when a key the branch read absent is held (kv.ts holdAbsent):
+ * the branch's end, a proposal's grace included. The freeze holds it
+ * longer, for as long as its change set may wait (holdProposed).
+ */
+function holdUntil(row: BranchRow): number {
+  return row.expires_at + PROPOSING_GRACE_MS;
 }
 
 /** The same, in SQL, over kv_branches' columns. */
@@ -561,7 +598,7 @@ function entryRows(
     keys === null
       ? sql
           .exec<EntryRow>(
-            `SELECT key, value, ttl_ms, base_version, version, outcome,
+            `SELECT key, value, ttl_ms, base_version, base_seq, version, outcome,
                     idempotency_key, fingerprint
              FROM kv_branch_keys WHERE branch = ? ORDER BY key`,
             id,
@@ -570,7 +607,7 @@ function entryRows(
       : keys.flatMap((key) =>
           sql
             .exec<EntryRow>(
-              `SELECT key, value, ttl_ms, base_version, version, outcome,
+              `SELECT key, value, ttl_ms, base_version, base_seq, version, outcome,
                       idempotency_key, fingerprint
                FROM kv_branch_keys WHERE branch = ? AND key = ?`,
               id,
@@ -725,7 +762,8 @@ export function writeBranch(
     };
   }
   requireOpen(row);
-  const [base] = readKeys(sql, [write.key], null, options).items as [KvItem];
+  const read = readKeys(sql, [write.key], null, options);
+  const [base] = read.items as [KvItem];
   // What the branch reads of the key: its own write, else the base now.
   const exists =
     mine === undefined ? base.version !== null : mine.value !== null;
@@ -749,10 +787,24 @@ export function writeBranch(
   // of the key was made over, kept by later writes, so that a base write
   // in between is never overwritten without being seen; a write
   // conditioned on the base's version now rebases the key onto it.
+  //
+  // A key read absent is required never written since that read, not
+  // merely absent again (an ABA: created and deleted on the base in
+  // between): its sequence is kept with it, and the key held from then
+  // on, so that garbage collection keeps what writtenSince needs. A
+  // write conditioned absent (If-None-Match: *) that finds the base
+  // absent too rebases the key onto the base as it is now.
+  const rebase =
+    condition.kind === "version" ||
+    (condition.kind === "absent" && base.version === null);
   const baseVersion =
-    mine === undefined || condition.kind === "version"
-      ? base.version
-      : mine.base_version;
+    mine === undefined || rebase ? base.version : mine.base_version;
+  const baseSeq =
+    baseVersion !== null
+      ? null
+      : mine === undefined || rebase
+        ? read.snapshot
+        : mine.base_seq;
   if (mine === undefined && keyCount(sql, id) >= MAX_BRANCH_KEYS) {
     throw new DomainError(
       "branch_full",
@@ -769,14 +821,25 @@ export function writeBranch(
         ? "updated"
         : "created";
   sql.exec("UPDATE kv_branches SET seq = ? WHERE id = ?", version, id);
+  if (baseSeq !== null && baseSeq !== mine?.base_seq) {
+    holdAbsent(
+      sql,
+      row.slot,
+      [write.key],
+      baseSeq,
+      holdUntil(row),
+      options.now,
+    );
+  }
   sql.exec(
     `INSERT INTO kv_branch_keys
-       (branch, key, value, ttl_ms, base_version, version, outcome,
+       (branch, key, value, ttl_ms, base_version, base_seq, version, outcome,
         idempotency_key, fingerprint)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (branch, key) DO UPDATE SET
        value = excluded.value, ttl_ms = excluded.ttl_ms,
-       base_version = excluded.base_version, version = excluded.version,
+       base_version = excluded.base_version, base_seq = excluded.base_seq,
+       version = excluded.version,
        outcome = excluded.outcome, idempotency_key = excluded.idempotency_key,
        fingerprint = excluded.fingerprint`,
     id,
@@ -784,6 +847,7 @@ export function writeBranch(
     write.value,
     write.ttlMs,
     baseVersion,
+    baseSeq,
     version,
     outcome,
     idempotencyKey,
@@ -798,24 +862,35 @@ function contentsOf(
   row: BranchRow,
   options: ReadOptions,
 ): BranchContents {
-  const entries = [...entryRows(sql, row.id, null).values()].map(
-    (entry): BranchEntry => ({
+  const rows = [...entryRows(sql, row.id, null).values()];
+  if (rows.length === 0) {
+    return { branch: viewOf(sql, row), entries: [], base: [] };
+  }
+  const read = readKeys(
+    sql,
+    rows.map((entry) => entry.key),
+    null,
+    options,
+  );
+  const entries = rows.map((entry, index): BranchEntry => {
+    const seq = entry.base_version === null ? entry.base_seq : null;
+    // A delete of a key the base does not have changes nothing (the
+    // proposal leaves it out), whatever happened to the key meanwhile.
+    const written =
+      seq !== null &&
+      entry.value !== null &&
+      read.items[index]?.version === null &&
+      writtenSince(sql, entry.key, seq, options.now);
+    return {
       key: entry.key,
       value: entry.value,
       ttlMs: entry.ttl_ms,
       baseVersion: entry.base_version,
+      ...(seq === null ? {} : { baseSeq: seq }),
+      ...(written ? { baseWritten: true as const } : {}),
       version: entry.version,
-    }),
-  );
-  if (entries.length === 0) {
-    return { branch: viewOf(sql, row), entries, base: [] };
-  }
-  const read = readKeys(
-    sql,
-    entries.map((entry) => entry.key),
-    null,
-    options,
-  );
+    };
+  });
   return {
     branch: viewOf(sql, row),
     entries,
@@ -835,23 +910,24 @@ function holdProposed(
   contents: BranchContents,
   now: number,
 ): void {
-  const absent = contents.entries
-    .filter((entry, index) => {
-      const base = contents.base[index];
-      return entry.baseVersion === null && base?.version === null;
-    })
-    .map((entry) => entry.key);
-  const [first] = absent;
-  if (first !== undefined && contents.snapshot !== undefined) {
-    holdAbsent(
-      sql,
-      slotOf(first),
-      absent,
-      contents.snapshot,
-      now + MAX_ABSENT_HOLD_MS,
-      now,
-    );
+  const snapshot = contents.snapshot;
+  if (snapshot === undefined) {
+    return;
   }
+  contents.entries.forEach((entry, index) => {
+    if (entry.baseVersion === null && contents.base[index]?.version === null) {
+      // From the sequence its first write read it absent at (held since,
+      // writeBranch), else, for a row from before that, the freeze's.
+      holdAbsent(
+        sql,
+        slotOf(entry.key),
+        [entry.key],
+        entry.baseSeq ?? snapshot,
+        now + MAX_ABSENT_HOLD_MS,
+        now,
+      );
+    }
+  });
 }
 
 /**
@@ -1151,6 +1227,8 @@ export interface BranchRecord {
     readonly value: string | null;
     readonly ttlMs: number | null;
     readonly baseVersion: number | null;
+    /** BranchEntry.baseSeq; absent from an older shard. */
+    readonly baseSeq?: number;
     readonly version: number;
     readonly outcome: string;
     readonly idempotencyKey: string;
@@ -1220,6 +1298,7 @@ export function exportBranches(
       value: entry.value,
       ttlMs: entry.ttl_ms,
       baseVersion: entry.base_version,
+      ...(entry.base_seq === null ? {} : { baseSeq: entry.base_seq }),
       version: entry.version,
       outcome: entry.outcome,
       idempotencyKey: entry.idempotency_key,
@@ -1253,6 +1332,7 @@ export function importBranches(
   sql: SqlStorage,
   slot: number,
   branches: readonly BranchRecord[],
+  now: number,
 ): void {
   for (const branch of branches) {
     sql.exec("DELETE FROM kv_branch_keys WHERE branch = ?", branch.id);
@@ -1275,19 +1355,37 @@ export function importBranches(
     for (const entry of branch.keys) {
       sql.exec(
         `INSERT INTO kv_branch_keys
-           (branch, key, value, ttl_ms, base_version, version, outcome,
-            idempotency_key, fingerprint)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (branch, key, value, ttl_ms, base_version, base_seq, version,
+            outcome, idempotency_key, fingerprint)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         branch.id,
         entry.key,
         entry.value,
         entry.ttlMs,
         entry.baseVersion,
+        entry.baseSeq ?? null,
         entry.version,
         entry.outcome,
         entry.idempotencyKey,
         entry.fingerprint,
       );
+    }
+    // Holds are each shard's own (kv.ts holdAbsent), and the source's
+    // went with the slot: hold again what this branch read absent. The
+    // slot's versions came with it, from the same sequence on.
+    for (const entry of branch.keys) {
+      if (entry.baseVersion === null && entry.baseSeq !== undefined) {
+        holdAbsent(
+          sql,
+          slot,
+          [entry.key],
+          entry.baseSeq,
+          branch.state === "proposing"
+            ? now + MAX_ABSENT_HOLD_MS
+            : branch.expiresAt + PROPOSING_GRACE_MS,
+          now,
+        );
+      }
     }
   }
 }

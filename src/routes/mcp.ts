@@ -1647,7 +1647,7 @@ const TOOLS: readonly Tool[] = [
     name: "branch_diff",
     title: "See what a branch changes",
     description:
-      "The branch's `status` (open, proposing, proposed) and its `diff`: per key it wrote, its `change` (created, updated, deleted or none), the live `version` its write was made over, and previews of the live value and the branch's. `baseChanged: true` means the live key changed since the branch first wrote it: read it without `branch`, write it on the branch again with `if_base_version` set to its live version, then propose.",
+      "The branch's `status` (open, proposing, proposed) and its `diff`: per key it wrote, its `change` (created, updated, deleted or none), the live `version` its write was made over, and previews of the live value and the branch's. `baseChanged: true` means the live key changed since the branch first wrote it: read it without `branch`, write it on the branch again with `if_base_version` set to its live version (a key the live store does not have, `now: null`: delete it on the branch, then write it with `if_absent`), then propose.",
     inputSchema: object({ id: BRANCH_ID, prefix: BRANCH_PREFIX }, [
       "id",
       "prefix",
@@ -1663,7 +1663,7 @@ const TOOLS: readonly Tool[] = [
     name: "branch_propose",
     title: "Propose a branch for review",
     description:
-      'Turns what the branch wrote into a change set for an operator to approve (as changeset_propose would stage it), each key required to be still at the live version the branch\'s write was made over. Returns the change set (`id`, `status: "pending"`, `diff`): follow it with changeset_status. The branch then takes no more writes. `transaction_conflict` (with `changed`) means live keys moved since the branch first wrote them (rebase each with kv_put `if_base_version`); nothing was staged and the branch is open again.',
+      'Turns what the branch wrote into a change set for an operator to approve (as changeset_propose would stage it), each key required to be still at the live version the branch\'s write was made over. Returns the change set (`id`, `status: "pending"`, `diff`): follow it with changeset_status. The branch then takes no more writes. `transaction_conflict` (with `changed`) means live keys moved since the branch first wrote them (rebase each with kv_put `if_base_version`, or, for one the live store does not have, kv_delete then kv_put `if_absent` on the branch); nothing was staged and the branch is open again.',
     inputSchema: object(
       {
         id: BRANCH_ID,

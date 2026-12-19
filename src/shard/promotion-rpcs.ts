@@ -214,7 +214,18 @@ export abstract class ShardPromotion extends ShardBackup {
       this.write(() => {
         const first =
           promotionId !== undefined && !hasEnded(this.sql, promotionId);
-        if (promotionId !== undefined && superseded !== undefined) {
+        // Whether the slot's key-value rows are still here. A purge sent
+        // again (a retry whose first attempt landed, a Directory that
+        // resumed its purge after a restart) finds them gone, and the
+        // slot's sequence read as 0: its push marker was recorded the
+        // first time, and another would tell consumers maxSeq 0, below
+        // versions the promotion discarded. A slot that never had a
+        // key-value write here has no versions to supersede. (The export's
+        // marker carries no sequence: one sent again repeats the same.)
+        const held =
+          this.sql.exec("SELECT 1 FROM kv_slots WHERE slot = ?", slot).toArray()
+            .length > 0;
+        if (promotionId !== undefined && superseded !== undefined && held) {
           // The change push's marker, one per slot (push.ts): the slot's
           // last commit sequence here bounds the versions the promotion
           // discarded, which the copy's own versions are all above (I20).

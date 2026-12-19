@@ -79,6 +79,7 @@
  *                            (routes/console.ts, src/index.ts); not here
  */
 
+import { PENDING_LIST_LIMIT } from "../core/limits";
 import { restoreKeys } from "../operator/restore-keys";
 import { auditCluster } from "../operator/audit";
 import {
@@ -684,8 +685,9 @@ function everyPoolCoordinator<T>(
 }
 
 /**
- * GET /admin/approvals: every transfer waiting for approval, from every
- * pooled coordinator (where approvals are kept), oldest first.
+ * GET /admin/approvals: the transfers waiting for approval, from every
+ * pooled coordinator (where approvals are kept), oldest first, 100 at
+ * most (each coordinator answers its oldest 100).
  */
 async function getApprovals(ctx: RequestContext): Promise<Response> {
   const lists = await everyPoolCoordinator(
@@ -695,21 +697,49 @@ async function getApprovals(ctx: RequestContext): Promise<Response> {
   );
   const approvals = lists
     .flat()
-    .sort((a, b) => (a.requestedAt ?? 0) - (b.requestedAt ?? 0));
+    .sort((a, b) => (a.requestedAt ?? 0) - (b.requestedAt ?? 0))
+    .slice(0, PENDING_LIST_LIMIT);
   return jsonResponse(200, { approvals });
+}
+
+/**
+ * Refuses an operator decision that writes while the service is in
+ * read-only mode for maintenance (docs/api.md: every write answers
+ * `read_only` then): an approval commits a transfer's legs or a change
+ * set's writes, a saga's retry or cancel writes as its client. A
+ * decision that writes nothing (a reject, a saga's abandon) is not
+ * refused. Every admin route that calls a coordinator decision that can
+ * write calls this first (semguard `admin-decisions-refuse-read-only`).
+ * @throws DomainError `read_only`.
+ */
+async function refuseWhenReadOnly(
+  ctx: RequestContext,
+  later: string,
+): Promise<void> {
+  if ((await loadConfig(ctx.env)).readOnly) {
+    throw new DomainError(
+      "read_only",
+      `the service is in read-only mode for maintenance; ${later} later`,
+    );
+  }
 }
 
 /**
  * POST /admin/approvals/<id>/approve or /reject: the operator's decision.
  * Admin token only (route, src/index.ts): no data token reaches it
- * (THREAT-MODEL.md, I32). Sent once, not retried: a repeat is harmless
- * (it answers `decided: false`), but the first answer says who decided.
+ * (THREAT-MODEL.md, I32). An approval commits the transfer, so it is
+ * refused in maintenance mode; a rejection is not. Sent once, not
+ * retried: a repeat is harmless (it answers `decided: false`), but the
+ * first answer says who decided.
  */
 async function decideApprovalRoute(
   ctx: RequestContext,
   approvalId: string,
   decision: "approve" | "reject",
 ): Promise<Response> {
+  if (decision === "approve") {
+    await refuseWhenReadOnly(ctx, "approve the transfer");
+  }
   const coordinator = coordinatorOfApproval(ctx.env, approvalId);
   const result = unwrap(
     await coordinator.decideApproval(approvalId, decision, ctx.requestId),
@@ -726,8 +756,9 @@ async function decideApprovalRoute(
 }
 
 /**
- * GET /admin/changesets: every change set waiting for review (or being
- * applied), from every pooled coordinator, oldest first. Previews only.
+ * GET /admin/changesets: the change sets waiting for review (or being
+ * applied), from every pooled coordinator, oldest first, 100 at most
+ * (each coordinator answers its oldest 100). Previews only.
  */
 async function getChangesets(ctx: RequestContext): Promise<Response> {
   const lists = await everyPoolCoordinator(
@@ -735,7 +766,10 @@ async function getChangesets(ctx: RequestContext): Promise<Response> {
     async (coordinator): Promise<ChangesetView[]> =>
       await coordinator.listChangesets(),
   );
-  const changesets = lists.flat().sort((a, b) => a.createdAt - b.createdAt);
+  const changesets = lists
+    .flat()
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .slice(0, PENDING_LIST_LIMIT);
   return jsonResponse(200, { changesets: changesets.map(adminAnswerOf) });
 }
 
@@ -776,12 +810,7 @@ async function decideChangesetRoute(
   let proposer: string | null = null;
   let keys = 0;
   if (decision === "approve") {
-    if ((await loadConfig(ctx.env)).readOnly) {
-      throw new DomainError(
-        "read_only",
-        "the service is in read-only mode for maintenance; approve the change set later",
-      );
-    }
+    await refuseWhenReadOnly(ctx, "approve the change set");
     const review = await withRetry(
       async (): Promise<ChangesetReview | null> =>
         await coordinator.changesetForReview(id),
@@ -908,11 +937,8 @@ async function sagaActionRoute(
   action: "cancel" | "retry" | "abandon",
 ): Promise<Response> {
   const note = noteOf(await readJsonObject(ctx.request));
-  if (action !== "abandon" && (await loadConfig(ctx.env)).readOnly) {
-    throw new DomainError(
-      "read_only",
-      "the service is in read-only mode for maintenance; act on the saga later",
-    );
+  if (action !== "abandon") {
+    await refuseWhenReadOnly(ctx, "act on the saga");
   }
   const coordinator = coordinatorOfSaga(ctx.env, id);
   if (action === "cancel") {

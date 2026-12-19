@@ -537,6 +537,21 @@ describe("change push across a promotion", () => {
     }
     expect(marker.maxSeq).toBeGreaterThanOrEqual(discarded?.seq ?? Infinity);
     expect(copyQueue.changes()[0]?.seq).toBeGreaterThan(marker.maxSeq);
+    // A purge sent again (a retry, a Directory resuming its purge) finds
+    // the slot gone and pushes no second marker, which would say maxSeq 0.
+    unwrap(
+      await source.purgeAfterPromotion(slot, marker.promotion, {
+        copy: COPY,
+        restoredLsn: currentLsn,
+        everySlot: false,
+      }),
+    );
+    await runFeeds(source);
+    expect(
+      sourceQueue.messages.filter(
+        (message) => message.type === "superseded" && message.slot === slot,
+      ),
+    ).toHaveLength(1);
     // A consumer that reads the slot again on `superseded` (replacing
     // what it had) and applies changes by seq has the data's state.
     const applied = consume([...sourceQueue.messages]);

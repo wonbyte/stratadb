@@ -528,6 +528,11 @@ curl -s "$URL/changesets/cs_7_..." -H "authorization: Bearer $TOKEN"
   on the branch with `If-Match` set to that live version (`"7"`, MCP
   `if_base_version`), which **rebases** it, and propose again. The
   branch takes writes again after a proposal refused this way.
+- A key the base did not have counts as changed if the base created it
+  and deleted it again since, though it is absent again: its `changed`
+  entry has `"now": null`. Delete it on the branch, then write it with
+  `If-None-Match: *` (MCP `if_absent`), which rebases it onto the base
+  as it is now.
 - Once proposed, the branch takes no writes (409 `branch_closed`) and
   holds only the change set's id. While a proposal is being made, and
   after one whose answer was lost (503, a dropped connection) or an

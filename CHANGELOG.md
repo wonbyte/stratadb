@@ -10,6 +10,36 @@ changes.
 
 ### Unreleased
 
+- **Fixed: a branch's proposal could write over a base key created and
+  deleted again since the branch wrote it.** A branch recorded a key the
+  base did not have as just "absent", and only from the proposal on was
+  the key required never written. A key the base created and deleted in
+  between read as absent again, and the approval wrote the branch's value
+  over a base the agent had never seen. The branch now records the slot
+  sequence it read the key absent at, holds the key from then on (garbage
+  collection keeps what the check needs, and a slot move holds it again on
+  the target), and the proposal answers `transaction_conflict` with
+  `"now": null` for such a key. Deleting it on the branch and writing it
+  under `If-None-Match: *` rebases it onto the base as it is now. Shard
+  migration 39 adds the column; a row written before it is checked from
+  the proposal on, as before. Modelled in `specs/branches.spock`
+  (`absent_by_value`); semguard `branch-keys-record-base-seq` checks that
+  every row inserted names the column.
+- **Fixed: an operator could approve a transfer in maintenance mode.**
+  `POST /admin/approvals/<id>` with `approve` committed the transfer while
+  every other write answered `read_only`. It is now refused the same way
+  (a rejection still goes), as are a change set's approval and a saga's
+  retry or cancel; semguard `admin-decisions-refuse-read-only` checks
+  each such call.
+- **Fixed: a repeated promotion purge pushed a second marker with
+  `maxSeq: 0`.** The push marker is now recorded only while the shard
+  still holds the slot. A consumer should keep the highest `maxSeq` seen
+  for a slot.
+- **Changed: `GET /admin/approvals` and `GET /admin/changesets` list at
+  most 100 pending entries**, oldest first, instead of reading them all.
+- **Changed: the search index's lag count reads at most 20,000 change
+  records in one pass**, so a far-behind index reports a lower bound
+  instead of scanning its whole backlog per prefix.
 - **Fixed: a transfer id used again could move money past a spend
   budget.** A budget counted a transfer once per transfer id and day. The
   ledger remembers an id per account, so the same id between two other

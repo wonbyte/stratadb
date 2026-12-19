@@ -8,7 +8,10 @@ import { NO_FEEDS, type FeedsConfig } from "../../src/backup/feeds";
 import {
   extractText,
   ftsQuery,
+  readSearchState,
   rebuildSearchIndex,
+  SEARCH_LAG_SCAN_RECORDS,
+  searchProgressIn,
 } from "../../src/backup/search-index";
 import { unwrap } from "../../src/core/errors";
 import type { Shard } from "../../src/shard/shard";
@@ -550,6 +553,46 @@ describe("search index", () => {
       rebuilding: 0,
       vectorQueue: 0,
     });
+  });
+
+  it("counts its own lag once per record, in one bounded pass over the unread log", async () => {
+    const shard = await freshShard();
+    const root = unique("lag");
+    const one = `${root}/one/`;
+    const two = `${root}/two/`;
+    const theirs = `${root}/theirs/`;
+    unwrap(
+      await shard.applyFeeds(
+        searchFeeds({ prefix: one }, { prefix: two }, { prefix: theirs }),
+      ),
+    );
+    await index(shard);
+    for (let i = 0; i < 3; i++) {
+      unwrap(await put(shard, `${one}${i}`, "x"));
+    }
+    for (let i = 0; i < 2; i++) {
+      unwrap(await put(shard, `${two}${i}`, "x"));
+    }
+    for (let i = 0; i < 4; i++) {
+      unwrap(await put(shard, `${theirs}${i}`, "x"));
+    }
+    const progress = (prefixes: string[]) =>
+      runInDurableObject(shard, (_instance: Shard, state) =>
+        searchProgressIn(state.storage.sql, prefixes),
+      );
+    // Overlapping prefixes count a record once; others' writes not at all.
+    expect((await progress([one, two, `${one}0`])).lagRecords).toBe(5);
+    expect((await progress([`${root}/`])).lagRecords).toBe(9);
+    // Records past the scan's window are not read: the count is then a
+    // lower bound, and the cost does not grow with the lag.
+    await runInDurableObject(shard, (_instance: Shard, state) => {
+      const { indexedLsn } = readSearchState(state.storage.sql);
+      state.storage.sql.exec(
+        "UPDATE search_state SET indexed_lsn = ?",
+        indexedLsn - SEARCH_LAG_SCAN_RECORDS,
+      );
+    });
+    expect((await progress([one, two])).lagRecords).toBe(0);
   });
 
   it("gives a snippet only from the version it indexed", async () => {
