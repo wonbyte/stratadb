@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Directory } from "../../src/directory/directory";
 import { isMissingMethod } from "../../src/core/errors";
 import type { Promotion } from "../../src/directory/store";
+import { PROMOTION_FENCE_DEADLINE_MS } from "../../src/directory/promotions";
 import {
   coordinatorFor,
   type Coordinator,
@@ -1089,5 +1090,111 @@ describe("a promotion step during a rolling deploy", () => {
       );
     expect(isMissingMethod(error)).toBe(true);
     expect(isMissingMethod(new Error("network connection lost"))).toBe(false);
+  });
+});
+
+/**
+ * One Directory step, refused by the source's fence: run inside the
+ * Directory, so that the refusal is caught there and does not cross RPC.
+ */
+async function stepRefused(): Promise<void> {
+  await runInDurableObject(directory(), async (instance: Directory) => {
+    await expect(instance.stepMoves()).rejects.toThrow("being decided");
+  });
+}
+
+describe("a promotion whose sources cannot all be fenced", () => {
+  // A multi-slot transaction's part being decided on a slot refuses the
+  // fence (requireNoParts); without a deadline the promotion retried for
+  // ever, and in a cluster promotion the sources already fenced stayed
+  // unavailable meanwhile.
+  it("is abandoned at its deadline, the source serving again", async () => {
+    await restoreBeforeSecondRound();
+    const slot = slotOf(KEY);
+    const part = unique("stuck-txn");
+    await runInDurableObject(shardStub(SOURCE), async (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at)
+         VALUES (?, ?, 1, 'stuck', ?)`,
+        part,
+        slot,
+        Number.MAX_SAFE_INTEGER,
+      );
+    });
+    const refused = await promote(COPY);
+    expect(refused.status).toBe(503);
+    await refused.body?.cancel();
+    const planned = (await status()).promotion;
+    expect(planned?.state).toBe("fencing");
+
+    // Before the deadline the step only tries again.
+    await stepRefused();
+    expect((await status()).promotion?.id).toBe(planned?.id);
+
+    await runInDurableObject(directory(), async (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE promotion SET fencing_since = ?",
+        runtimeNow() - PROMOTION_FENCE_DEADLINE_MS - 1,
+      );
+    });
+    const timedOut = await promote(COPY);
+    expect(timedOut.status).toBe(409);
+    const body = await timedOut.json<ErrorBody>();
+    expect(body.error).toBe("promotion_refused");
+    expect(body.reason).toContain("could not all be fenced");
+    expect((await status()).promotion).toBeNull();
+    // The source serves its slots again, with what it took in after the
+    // restore point; a fence of the abandoned promotion arriving late is
+    // refused there.
+    expect((await getKey(KEY)).value).toBe(`${KEY}-again`);
+    const late = await shardStub(SOURCE).fenceForPromotion(
+      planned?.slots ?? [],
+      planned?.version ?? 0,
+      [COPY],
+      planned?.id,
+    );
+    expect(late.ok).toBe(false);
+    expect((await getKey(KEY)).status).toBe(200);
+
+    // Once the transaction is decided, the promotion may be sent again.
+    await runInDurableObject(shardStub(SOURCE), async (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM kv_parts WHERE txn_id = ?", part);
+    });
+    const again = await promote(COPY);
+    expect(again.status, await again.clone().text()).toBe(200);
+    await again.body?.cancel();
+    expect((await getKey(KEY)).value).toBe(`${KEY}-first`);
+  });
+
+  it("gives a promotion stored without a start its deadline from now", async () => {
+    await restoreBeforeSecondRound();
+    await runInDurableObject(shardStub(SOURCE), async (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at)
+         VALUES (?, ?, 1, 'stuck', ?)`,
+        unique("stuck-txn"),
+        slotOf(KEY),
+        Number.MAX_SAFE_INTEGER,
+      );
+    });
+    const refused = await promote(COPY);
+    expect(refused.status).toBe(503);
+    await refused.body?.cancel();
+    await runInDurableObject(directory(), async (_instance, state) => {
+      state.storage.sql.exec("UPDATE promotion SET fencing_since = NULL");
+    });
+    const before = runtimeNow();
+    await stepRefused();
+    const since = await runInDurableObject(
+      directory(),
+      async (_instance, state) =>
+        state.storage.sql
+          .exec<{ fencing_since: number | null }>(
+            "SELECT fencing_since FROM promotion",
+          )
+          .toArray()[0]?.fencing_since,
+    );
+    expect(since).toBeGreaterThanOrEqual(before);
+    expect((await status()).promotion?.state).toBe("fencing");
   });
 });

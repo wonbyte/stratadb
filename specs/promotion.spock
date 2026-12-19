@@ -85,6 +85,19 @@
 // restore the missing copy again exactly as planned (`rerestore`). What
 // must hold then (`carried_on`, three copies): a promotion a copy took
 // over in still ends committed once the missing copy is back.
+//
+// A source may refuse its fence for good (STUCK, shard 0): a slot holding
+// a multi-slot transaction's part being decided is never fenced
+// (requireNoParts), and a source may be out of reach. The fix
+// (FENCE_DEADLINE, PROMOTION_FENCE_DEADLINE_MS in
+// src/directory/promotions.ts) abandons a promotion still fencing at its
+// deadline (`time_out`, at any moment of fencing here): the row is marked,
+// so the fencing step can no longer go on to activating, and every source
+// is unfenced; no copy was asked to take over yet, so none is told. A
+// fence still in flight then finds the promotion over there (IDS). What
+// must hold then (`fence_deadline`): every promotion still ends, and with
+// late fences and crashed runs (`steps`) every slot settles with its
+// owner. Without it (`no_fence_deadline`) the promotion fences for ever.
 
 const MAX: Int;
 
@@ -119,6 +132,8 @@ const REOPEN: Bool;
 const ROUNDS: Bool;
 const STALE_ENDS: Bool;
 const LATE_REOPENS: Bool;
+const STUCK: Bool;
+const FENCE_DEADLINE: Bool;
 
 type Shard =
     | Old
@@ -635,7 +650,11 @@ impl Steps {
 
     fn calls(self, row: Row) -> Set<Call> {
         match row.phase {
-            PFence => ({Fence(k, row.id) for k: K}),
+            PFence => if row.abandoning {
+                {Unfence(k, row.id) for k: K}
+            } else {
+                {Fence(k, row.id) for k: K}
+            },
             PActivate => if self.abandons(row) {
                 {Unfence(k, row.id) for k: K}
             } else {
@@ -738,7 +757,8 @@ impl Steps {
     action end_copy(self, r: RunId, k: K) -> Steps {
         require MARK_FIRST;
         require let Some(run) = self.runs[r];
-        require run.row.abandoning && !run.sent && self.may_act(run);
+        require run.row.phase == PActivate && run.row.abandoning;
+        require !run.sent && self.may_act(run);
         let c = self.cp[k];
         require c.took != Some(run.row.id) && !self.has_ended(k, run.row.id);
         Self {
@@ -810,7 +830,21 @@ impl Steps {
         match row.phase {
             PFence => run.sent
             && all k: K {
-                self.old[k].st != SOwned
+                // Abandoning: each unfence has answered, which (IDS) it
+                // does once the promotion is over there; a fence still in
+                // flight may leave the shard owning its slot before that.
+                if row.abandoning {
+                    self.old[k].st == SOwned
+                    && (
+                        if IDS {
+                            row.id in self.old[k].ended
+                        } else {
+                            !(Unfence(k, row.id) in self.net)
+                        }
+                    )
+                } else {
+                    self.old[k].st != SOwned
+                }
             },
             PActivate => if self.abandons(row) {
                 run.sent
@@ -861,10 +895,14 @@ impl Steps {
         let row = run.row;
         require self.ready(run);
         let next = match row.phase {
-            PFence => Some(Row {
-                ..row,
-                phase: PActivate,
-            }),
+            PFence => if row.abandoning {
+                None
+            } else {
+                Some(Row {
+                    ..row,
+                    phase: PActivate,
+                })
+            },
             PActivate => if self.abandons(row) {
                 None
             } else {
@@ -897,8 +935,36 @@ impl Steps {
         }
     }
 
+    // FENCE_DEADLINE: the promotion is still fencing at its deadline: the
+    // run marks the row and stops; the next run unfences every source.
+    action time_out(self, r: RunId) -> Steps {
+        require FENCE_DEADLINE;
+        require let Some(run) = self.runs[r];
+        require run.row.phase == PFence && !run.row.abandoning;
+        require self.may_act(run);
+        Self {
+            ..self,
+            row:
+                self.write_row(
+                    run,
+                    Some(Row {
+                        ..run.row,
+                        abandoning: true,
+                    })
+                ),
+            runs: self.runs.update(r, None),
+        }
+    }
+
+    action time_out_any(self) -> Steps {
+        any r: RunId {
+            self.time_out(r)
+        }
+    }
+
     action dir(self) -> Steps {
         any r: RunId {
+            self.time_out(r),
             self.start(r),
             self.retire(r),
             self.send(r),
@@ -927,7 +993,12 @@ impl Steps {
         match c {
             Fence(k, id) => {
                 let o = s.old[k];
-                let st = if s.ended_at(k, id) || o.st != SOwned { o.st } else { SReleased };
+                // STUCK: shard 0 refuses every fence (a part being decided).
+                let st = if s.ended_at(k, id) || o.st != SOwned || (STUCK && k == 0) {
+                    o.st
+                } else {
+                    SReleased
+                };
                 Self {
                     ..s,
                     old:
@@ -1205,6 +1276,8 @@ model fixed {
     const ROUNDS = true;
     const STALE_ENDS = false;
     const LATE_REOPENS = true;
+    const STUCK = false;
+    const FENCE_DEADLINE = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -1312,6 +1385,27 @@ model steps_end {
         weakly_fair(fn(s: Steps) { s.shards() }),
         weakly_fair(fn(s: Steps) { s.operator() }),
     ];
+}
+
+// A cluster promotion one of whose sources refuses its fence for good: the
+// deadline abandons it, every source serves again, and it ends.
+model fence_deadline {
+    ..steps_end;
+    const STUCK = true;
+    fairness = [
+        weakly_fair(fn(s: Steps) { s.dir() }),
+        weakly_fair(fn(s: Steps) { s.shards() }),
+        weakly_fair(fn(s: Steps) { s.operator() }),
+        strongly_fair(fn(s: Steps) { s.time_out_any() }),
+    ];
+}
+
+// Before the fix: the promotion fences for ever, and the source that was
+// fenced stays unavailable all that time.
+model no_fence_deadline {
+    ..fence_deadline;
+    const FENCE_DEADLINE = false;
+    expect = property(Steps::ends);
 }
 
 // Two copies, every call late or repeated, crashed runs: a promotion

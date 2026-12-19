@@ -110,6 +110,7 @@ src/directory/orphan-sweep.ts:6 r2-writers
 src/directory/orphan-sweep.ts:6 r2-writers-typed
 src/directory/orphan-sweep.ts:9 r2-writers
 src/directory/orphan-sweep.ts:9 r2-writers-typed
+src/directory/promotions.ts:16 promotion-activates-unmarked
 src/dynamic.ts:15 no-dynamic-code
 src/dynamic.ts:19 no-dynamic-code
 src/dynamic.ts:22 no-dynamic-code

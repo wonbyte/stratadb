@@ -2621,7 +2621,10 @@ status shows `restoredReplacedAt` (that time, or the time of the restore
 when it was null): promotion is refused with 409 `promotion_refused` once
 it is 30 days old or more, since the R2 objects of large values the copy
 may refer to are then about to be deleted, and for a copy restored by a
-version from before the field (null).
+version from before the field (null). A promotion whose sources cannot all
+be fenced within 60 seconds (a multi-slot transaction being decided on a
+slot, a source out of reach) is abandoned, its sources serving again, and
+answers 409 `promotion_refused`; it may be sent again.
 
 Things to know:
 

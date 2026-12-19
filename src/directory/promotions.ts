@@ -68,7 +68,19 @@ const PURGE_CONCURRENCY = 8;
 /** Cap on in-memory terminal promotion outcomes retained for concurrent callers. */
 const MAX_RECORDED_PROMOTION_OUTCOMES = 64;
 
-type PromotionOutcome = "committed" | "abandoned" | "in_progress";
+type PromotionOutcome =
+  "committed" | "abandoned" | "fence_timed_out" | "in_progress";
+
+/**
+ * How long a promotion may take to fence its sources, in milliseconds,
+ * before the Directory abandons it and the sources serve again. A fence
+ * is refused while a slot holds a multi-slot transaction's part being
+ * decided (requireNoParts), and a source may be out of reach: without a
+ * deadline the sources already fenced would stay unavailable until every
+ * other one gave way, perhaps for good. Normally fencing takes well under
+ * a second; the operator sends a promotion that timed out again.
+ */
+export const PROMOTION_FENCE_DEADLINE_MS = 60_000;
 
 /**
  * What a source tells its export stream when it gives up its slots in a
@@ -156,7 +168,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
    */
   private readonly promotionOutcomes = new Map<
     string,
-    "committed" | "abandoned"
+    "committed" | "abandoned" | "fence_timed_out"
   >();
 
   /**
@@ -208,7 +220,9 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
    *   purging     source.purgeAfterPromotion, slot by slot  -> (row deleted)
    *
    * Refused while slots are moving, and rebalancing is refused while this
-   * runs. The plan is persisted before any shard is called and every step
+   * runs. A promotion whose sources are not all fenced within
+   * PROMOTION_FENCE_DEADLINE_MS is abandoned (abandonFencing): the
+   * sources serve again, and it may be sent again. The plan is persisted before any shard is called and every step
    * is idempotent, so a failed step is repeated by the alarm, and calling
    * this again for the same copy resumes it. The source's slots are
    * unavailable from the fence until the new map is committed, normally
@@ -373,6 +387,15 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
           code: "unavailable",
           reason:
             "the promotion is under way but a step failed (logged); the Directory keeps trying, and sending the request again resumes it",
+        },
+      };
+    }
+    if (outcome === "fence_timed_out") {
+      return {
+        ok: false,
+        error: {
+          code: "promotion_refused",
+          reason: `the sources could not all be fenced within ${PROMOTION_FENCE_DEADLINE_MS / 1000} s (a multi-slot transaction being decided on one, or a source out of reach); the promotion was abandoned and ${promotion.source} serves its slots again: send it again`,
         },
       };
     }
@@ -542,12 +565,13 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       state: "fencing",
       sequences: null,
       abandoning: false,
+      fencingSince: Date.now(),
     };
     this.sql.exec(
       `INSERT INTO promotion
          (id, promotion_id, copy, source, slots, version, state, copies,
-          sources)
-       VALUES (1, ?, ?, ?, ?, ?, 'fencing', ?, ?)`,
+          sources, fencing_since)
+       VALUES (1, ?, ?, ?, ?, ?, 'fencing', ?, ?, ?)`,
       promotion.id,
       promotion.copy,
       promotion.source,
@@ -555,6 +579,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       version,
       JSON.stringify(copies),
       JSON.stringify(sources),
+      promotion.fencingSince,
     );
     log("info", "promotion planned", {
       promotionId: promotion.id,
@@ -639,7 +664,7 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
 
   private recordPromotionOutcome(
     promotionId: string,
-    outcome: "committed" | "abandoned",
+    outcome: "committed" | "abandoned" | "fence_timed_out",
   ): void {
     this.promotionOutcomes.set(promotionId, outcome);
     if (this.promotionOutcomes.size > MAX_RECORDED_PROMOTION_OUTCOMES) {
@@ -662,6 +687,9 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
     }
     switch (promotion.state) {
       case "fencing": {
+        if (promotion.abandoning || this.fenceTimedOut(promotion)) {
+          return await this.abandonFencing(promotion);
+        }
         // Every source, before any copy serves. Each fence is idempotent,
         // so a step that stops part way is simply repeated. The fence
         // names the promotion: a source that saw it abandoned refuses it.
@@ -685,9 +713,10 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
             sequences[key] = Math.max(sequences[key] ?? 0, seq);
           }
         }
+        // Not once it is being abandoned: its sources may serve again.
         this.sql.exec(
           `UPDATE promotion SET state = 'activating', sequences = ?
-           WHERE state = 'fencing' AND promotion_id = ?`,
+           WHERE state = 'fencing' AND promotion_id = ? AND abandoning = 0`,
           JSON.stringify(sequences),
           promotion.id,
         );
@@ -1012,6 +1041,78 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
       sourceShard: promotion.source,
     });
     return "abandoned";
+  }
+
+  /**
+   * Whether the promotion has been fencing past its deadline. A row from
+   * code before the deadline has no start: it is given one now.
+   */
+  private fenceTimedOut(promotion: Promotion): boolean {
+    const now = Date.now();
+    if (promotion.fencingSince === null) {
+      this.sql.exec(
+        `UPDATE promotion SET fencing_since = ?
+         WHERE promotion_id = ? AND fencing_since IS NULL`,
+        now,
+        promotion.id,
+      );
+      return false;
+    }
+    return now - promotion.fencingSince >= PROMOTION_FENCE_DEADLINE_MS;
+  }
+
+  /**
+   * Abandons a promotion still fencing (its deadline passed): every source
+   * serves its slots again, and the row is deleted. No copy was asked to
+   * take over yet (only the activating step asks), and the mark keeps the
+   * fencing step from going on to it, so the copies need not be told.
+   * Each unfence records the promotion as ended on its source, so a fence
+   * still in flight finds it over there and does nothing. Every source is
+   * asked even if one cannot be reached, so the ones that can serve again
+   * at once; the alarm repeats the step for the rest.
+   */
+  private async abandonFencing(
+    promotion: Promotion,
+  ): Promise<"fence_timed_out" | "in_progress"> {
+    this.sql.exec(
+      `UPDATE promotion SET abandoning = 1
+       WHERE promotion_id = ? AND state = 'fencing'`,
+      promotion.id,
+    );
+    const copies = promotion.copies.map((part) => part.shard);
+    let failure: unknown = null;
+    for (const source of promotion.sources) {
+      try {
+        // semguard: -typescript/no-await-in-loop -- abandoning: sources are unfenced one at a time, each tried even when an earlier one cannot be reached
+        await this.callShard(source.shard, (shard) =>
+          shard.unfenceAfterPromotion(
+            source.slots,
+            promotion.version,
+            copies,
+            promotion.id,
+          ),
+        );
+      } catch (error) {
+        failure ??= error;
+      }
+      if (!this.isCurrent(promotion, "fencing")) {
+        return "in_progress";
+      }
+    }
+    if (failure !== null) {
+      throw failure;
+    }
+    this.sql.exec(
+      "DELETE FROM promotion WHERE promotion_id = ? AND state = 'fencing'",
+      promotion.id,
+    );
+    this.recordPromotionOutcome(promotion.id, "fence_timed_out");
+    log("warn", "promotion abandoned: its sources were not fenced in time", {
+      promotionId: promotion.id,
+      copy: promotion.copy,
+      sourceShard: promotion.source,
+    });
+    return "fence_timed_out";
   }
 
   /**
