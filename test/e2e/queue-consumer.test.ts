@@ -94,7 +94,6 @@ async function withConsumer(
             ],
           } as unknown as MessageBatch<never>,
           consumerEnv as never,
-          {} as ExecutionContext,
         );
         return answer;
       };
