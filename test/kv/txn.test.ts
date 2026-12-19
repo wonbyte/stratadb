@@ -12,7 +12,7 @@ import {
   collectGarbage,
   readKeys,
 } from "../../src/kv/kv";
-import { commitKvPart, prepareKvPart } from "../../src/kv/txn";
+import { commitKvPart, isContention, prepareKvPart } from "../../src/kv/txn";
 import { slotOf } from "../../src/slots/partition";
 import type { Shard } from "../../src/shard/shard";
 import { directory, resetCluster, shardStub } from "../support/cluster";
@@ -191,9 +191,16 @@ describe("multi-slot key-value transactions", () => {
       ],
     });
     expect(overlapping.status).toBe(409);
-    expect((await overlapping.json<ErrorBody>()).error).toBe(
-      "transaction_conflict",
+    const refusal = await overlapping.json<ErrorBody>();
+    expect(refusal.error).toBe("transaction_conflict");
+    // Marked as a lock's refusal, not a changed version: a change set or
+    // a saga step tries it again instead of ending on it.
+    expect(isContention({ code: refusal.error, reason: refusal.reason })).toBe(
+      true,
     );
+    expect(
+      isContention({ code: "transaction_conflict", reason: "key k changed" }),
+    ).toBe(false);
 
     // The slot cannot freeze for a move meanwhile.
     const freeze = await shardStub(initialOwner(a)).beginSlotExport(

@@ -84,6 +84,7 @@ import { clientByName, DEFAULT_CLIENT, needsApproval } from "../worker/clients";
 import {
   releaseBudget,
   reserveBudget,
+  transferBudgetRef,
   type HeldBudget,
 } from "../worker/budget";
 import { isDryRun } from "../worker/dry-run";
@@ -514,7 +515,7 @@ function planOf(steps: readonly SagaStepPlan[]): Record<string, unknown>[] {
 /**
  * Reserves the saga's budget: one write per key-value step beyond the
  * request's own, and every transfer's amount (its compensation's too),
- * each counted once per transfer id. What it reserved, to give back if
+ * each counted once per transfer (its id, accounts and amount). What it reserved, to give back if
  * the saga is not started.
  */
 async function reserveSagaBudget(
@@ -546,7 +547,8 @@ async function reserveSagaBudget(
         ctx,
         "transfer",
         transfer.amount,
-        transfer.transferId,
+        // semguard: -typescript/no-await-in-loop -- a digest, for the reservation after it
+        await transferBudgetRef(transfer),
       );
       held.push(...counted);
       reservations.push(

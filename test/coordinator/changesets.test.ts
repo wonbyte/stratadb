@@ -21,6 +21,8 @@ import { slotOf } from "../../src/slots/partition";
 import { shardStub } from "../support/cluster";
 import { call, callJson, initialOwner, unique } from "../support/helpers";
 import { runtimeNow } from "../support/clock";
+import type { Result } from "../../src/core/errors";
+import type { KvTxnOutcome } from "../../src/coordinator/kv-commits";
 
 async function stage(
   writes: object[],
@@ -106,6 +108,96 @@ describe("change set decisions", () => {
       )
     ).json<{ changes: { key: string }[] }>();
     expect(feed.changes).toHaveLength(1);
+  });
+
+  it("stays approved, to be tried again, when another transaction held a key", async () => {
+    const tag = unique("contended");
+    const [a, b] = [`{${tag}-a}:k`, `{${tag}-b}:k`];
+    const { id } = await stage([
+      { key: a, value: "v" },
+      { key: b, value: "v" },
+    ]);
+    const stub = coordinatorOfChangeset(env, id);
+    await runInDurableObject(stub, async (instance: Coordinator, state) => {
+      const engine = new ChangesetEngine(
+        state.storage,
+        env,
+        () => instance["poolIndex"](),
+        // As kv-commits answers a part refused for a lock (kv/txn.ts).
+        () =>
+          Promise.resolve({
+            ok: false,
+            error: {
+              code: "transaction_conflict",
+              reason:
+                "contended: key k is held by a transaction being committed; retry shortly",
+            },
+          }),
+        () => Promise.resolve(null),
+      );
+      expect(engine.decide(id, "approve", null)).toBe(true);
+      await engine.apply(id, "test");
+    });
+    // Review: it ended conflicted, for good, though no key had changed.
+    expect((await stub.changesetStatus(id, "default"))?.state).toBe("approved");
+    // The alarm's run, the lock gone: applied.
+    await runInDurableObject(stub, (instance: Coordinator) =>
+      instance["changesets"].apply(id, "alarm"),
+    );
+    expect((await stub.changesetStatus(id, "default"))?.state).toBe("applied");
+    expect(await valueOf(a)).toBe("v");
+    expect(await valueOf(b)).toBe("v");
+  });
+
+  it("is not due for the alarm while its commit is running", async () => {
+    const tag = unique("lease");
+    const { id } = await stage([
+      { key: `{${tag}-a}:k`, value: "v" },
+      { key: `{${tag}-b}:k`, value: "v" },
+    ]);
+    const stub = coordinatorOfChangeset(env, id);
+    await runInDurableObject(stub, async (instance: Coordinator, state) => {
+      let entered: () => void = () => undefined;
+      const running = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let answer: (result: Result<KvTxnOutcome>) => void = () => undefined;
+      const engine = new ChangesetEngine(
+        state.storage,
+        env,
+        () => instance["poolIndex"](),
+        () => {
+          entered();
+          return new Promise<Result<KvTxnOutcome>>((resolve) => {
+            answer = resolve;
+          });
+        },
+        () => Promise.resolve(null),
+      );
+      expect(engine.decide(id, "approve", null)).toBe(true);
+      const first = engine.apply(id, "test");
+      await running;
+      // The commit outlives the delay the approval set for the alarm.
+      const sql = state.storage.sql;
+      sql.exec(
+        "UPDATE changesets SET due_at = ? WHERE id = ?",
+        runtimeNow() - 1,
+        id,
+      );
+      // The alarm's run finds it being applied: it must not stay due in
+      // the past, or the alarm fires again at once, in a loop.
+      await engine.apply(id, "alarm");
+      const due = sql
+        .exec<{ due_at: number }>(
+          "SELECT due_at FROM changesets WHERE id = ?",
+          id,
+        )
+        .one().due_at;
+      expect(due).toBeGreaterThan(runtimeNow());
+      answer({ ok: false, error: { code: "unavailable", reason: "test" } });
+      await first;
+    });
+    expect((await stub.changesetStatus(id, "default"))?.state).toBe("approved");
   });
 
   it("ends applied, with the failure, when a commit across slots was decided but its parts' records are gone", async () => {

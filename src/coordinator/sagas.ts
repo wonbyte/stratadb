@@ -85,6 +85,7 @@ import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
 import { recoveryDueAt, withRetry } from "../core/retry";
 import { isObject } from "../core/validation";
+import { isContention } from "../kv/txn";
 import {
   callEachSlotPart,
   callSharedOwner,
@@ -92,6 +93,7 @@ import {
 } from "../cluster/router";
 import { budgetStub } from "../cluster/residency";
 import {
+  ABSENT_HOLD_GRACE_MS,
   CLIENT_KEY_RETENTION_MS,
   type KvItem,
   type KvRead,
@@ -130,6 +132,14 @@ export const MAX_SAGA_ATTEMPTS = 8;
  * restore moved between its read and its commit, before it fails.
  */
 export const MAX_CONFLICT_RETRIES = 3;
+
+/**
+ * The most a restore step's stored request may take (its writes and the
+ * values it overwrites, as JSON): with the step's plan (the request body,
+ * 256 KiB at most) and its compensation (the same values again) the row
+ * stays under the 2 MB a SQLite row may hold.
+ */
+export const MAX_STEP_RECORD_BYTES = 640 * 1024;
 
 /** The spacing of retries after a failure. */
 const RETRY_BASE_MS = 2_000;
@@ -528,11 +538,24 @@ type Sent =
       readonly kind: "transfer";
       readonly transfer: TransferRequest;
       readonly approvalTtlMs: number | null;
+      /**
+       * When it first left for the transfer engine: stored just before,
+       * null until then (held at the gate or by maintenance mode, it was
+       * never sent). Absent in a record of an earlier release, which is
+       * taken as sent.
+       */
+      readonly leftAt?: number | null;
     };
 
 /** What an applied step left. */
 interface StepResult {
   readonly versions?: Readonly<Record<string, number | null>>;
+  /**
+   * For each key the step deleted: its slot's sequence at that commit. A
+   * derived compensation puts the key back only if nothing wrote it
+   * after (KvRead.since), not merely if it is absent again.
+   */
+  readonly deletedAt?: Readonly<Record<string, number>>;
   readonly transferId?: string;
 }
 
@@ -541,6 +564,8 @@ type Outcome =
   | { readonly kind: "applied"; readonly result: StepResult }
   | { readonly kind: "failed"; readonly failure: Failure }
   | { readonly kind: "replan"; readonly failure: Failure }
+  /** Refused for another transaction's lock: nothing applied, try later. */
+  | { readonly kind: "contended"; readonly failure: Failure }
   | {
       readonly kind: "wait";
       readonly why: SagaWait;
@@ -1037,11 +1062,17 @@ export class SagaEngine {
       return "continue";
     }
     const stopping = row.cancel !== null || row.expires_at <= now;
-    if (stopping && current.state !== "running") {
-      this.beginCompensation(row, null, row.cancel ?? "expired");
+    // Stored and marked running, but held before it left (maintenance
+    // mode, the client suspended at its gate): not started, so not in
+    // doubt. A cancel, the deadline or a lapsed credential stops it here
+    // rather than send it for the first time once the hold lifts.
+    const held = current.state === "running" && neverLeft(current.sent);
+    const unsent = held ? current.idx : null;
+    if (stopping && (current.state !== "running" || held)) {
+      this.beginCompensation(row, null, row.cancel ?? "expired", unsent);
       return "continue";
     }
-    if (current.state === "pending") {
+    if (current.state === "pending" || held) {
       const lapse = await this.lapse(row, false);
       if (lapse !== null) {
         this.beginCompensation(
@@ -1052,6 +1083,7 @@ export class SagaEngine {
             reason: `the credential that started the saga no longer stands (${lapse})`,
           },
           "credential",
+          unsent,
         );
         return "continue";
       }
@@ -1059,6 +1091,9 @@ export class SagaEngine {
     const outcome = await this.forward(row, current, steps, requestId);
     switch (outcome.kind) {
       case "applied":
+        if (current.compensation.kind === "restore") {
+          await this.holdDeleted(row, outcome.result);
+        }
         this.storage.transactionSync(() => {
           this.sql.exec(
             `UPDATE saga_steps SET state = 'done', result = ?, error = NULL
@@ -1093,6 +1128,16 @@ export class SagaEngine {
       case "failed":
         this.failStep(row, current, outcome.failure);
         return "continue";
+      case "contended":
+        // Nothing landed: planned again, later, on what is there then.
+        this.sql.exec(
+          `UPDATE saga_steps SET state = 'pending', sent = NULL
+           WHERE saga_id = ? AND idx = ? AND state = 'running'`,
+          row.id,
+          current.idx,
+        );
+        this.retryLater(row, current.idx, outcome.failure, "error");
+        return "wait";
       case "wait":
         this.waitFor(row.id, outcome.why);
         return "wait";
@@ -1132,15 +1177,26 @@ export class SagaEngine {
   /**
    * From forward to compensating, once no step is in doubt: the steps
    * not run are skipped, and the newest applied one is compensated next.
+   * `unsent` is the step stored but never sent (advance), which is not
+   * run either: back to pending first, its request dropped.
    */
   private beginCompensation(
     row: SagaRow,
     failure: SagaView["failure"],
     cancel: SagaCancel | null,
+    unsent: number | null = null,
   ): void {
-    this.storage.transactionSync(() =>
-      this.toCompensating(row, failure, cancel),
-    );
+    this.storage.transactionSync(() => {
+      if (unsent !== null) {
+        this.sql.exec(
+          `UPDATE saga_steps SET state = 'pending', sent = NULL
+           WHERE saga_id = ? AND idx = ? AND state = 'running'`,
+          row.id,
+          unsent,
+        );
+      }
+      this.toCompensating(row, failure, cancel);
+    });
   }
 
   /** beginCompensation's writes, inside the caller's transaction. */
@@ -1215,6 +1271,26 @@ export class SagaEngine {
         return { kind: "wait", why: "approval" };
       }
     }
+    if (
+      step.state === "running" &&
+      sent.kind === "kv" &&
+      sent.sentAt === null &&
+      step.action.kind === "kv"
+    ) {
+      // Held since it was planned, and leaving only now: a value's time
+      // to live counts from now, not from when the hold began.
+      const now = Date.now();
+      const ttls = step.action.writes.map((write) => write.ttlMs);
+      sent = {
+        ...sent,
+        writes: sent.writes.map((write, index) => {
+          const ttlMs = ttls[index] ?? null;
+          return write.value === null || ttlMs === null
+            ? write
+            : { ...write, expiresAt: now + ttlMs };
+        }),
+      };
+    }
     const outcome = await this.issue(
       row,
       sent,
@@ -1242,6 +1318,7 @@ export class SagaEngine {
         kind: "transfer",
         transfer: action.transfer,
         approvalTtlMs: action.approvalTtlMs,
+        leftAt: null,
       };
     }
     let conditions: KvRead[];
@@ -1300,7 +1377,7 @@ export class SagaEngine {
           },
     );
     const reads = [...conditions, ...implicit];
-    return {
+    const planned: Sent = {
       kind: "kv",
       txnId: `@@saga:${row.id}:${step.idx}.${step.attempt + 1}`,
       fingerprint: await sha256Hex(JSON.stringify(["saga", reads, writes])),
@@ -1320,6 +1397,24 @@ export class SagaEngine {
           })
         : null,
     };
+    // Kept in the step's row, and once more as its compensation's writes:
+    // a row holds 2 MB at most, and a write past it would be retried
+    // until the saga's deadline, neither failed nor stuck.
+    if (
+      restore &&
+      new TextEncoder().encode(JSON.stringify(planned)).byteLength >
+        MAX_STEP_RECORD_BYTES
+    ) {
+      return {
+        kind: "failed",
+        failure: {
+          code: "payload_too_large",
+          reason:
+            "the values this step overwrites are too large to keep for putting them back: write fewer keys in the step, or give it a compensation of its own",
+        },
+      };
+    }
+    return planned;
   }
 
   // Compensation.
@@ -1441,6 +1536,7 @@ export class SagaEngine {
         return "wait";
       case "failed":
       case "replan":
+      case "contended":
         // Refused for good: nothing landed, so it is planned again next
         // time, under a new key, and is not in doubt.
         this.sql.exec(
@@ -1472,6 +1568,7 @@ export class SagaEngine {
         kind: "transfer",
         transfer: compensation.transfer,
         approvalTtlMs: compensation.approvalTtlMs,
+        leftAt: null,
       };
     }
     const now = Date.now();
@@ -1496,10 +1593,16 @@ export class SagaEngine {
       // "restore": each key back as it was, if no one wrote it since.
       const prior = step.sent?.kind === "kv" ? (step.sent.prior ?? []) : [];
       const versions = step.result?.versions ?? {};
-      reads = prior.map((one) => ({
-        key: one.key,
-        version: versions[one.key] ?? null,
-      }));
+      const deletedAt = step.result?.deletedAt ?? {};
+      reads = prior.map((one) => {
+        const version = versions[one.key] ?? null;
+        const since = deletedAt[one.key];
+        // A key the step deleted: absent still, and never written since
+        // (a write deleted again, or expired, is someone's write too).
+        return version === null && since !== undefined
+          ? { key: one.key, version, since }
+          : { key: one.key, version };
+      });
       writes = prior.map((one) =>
         one.value === null || (one.expiresAt !== null && one.expiresAt <= now)
           ? { key: one.key, value: null }
@@ -1565,9 +1668,14 @@ export class SagaEngine {
         // `client_suspended`, which may come after a replay) leaves it in
         // doubt, and a later send is a resend.
         const leaving =
-          sent.sentAt === null ? this.markSent(row, sent, route, index) : sent;
+          sent.sentAt === null
+            ? this.markSent(row, { ...sent, sentAt: Date.now() }, route, index)
+            : sent;
         outcome = await this.sendKv(row, leaving, requestId);
       } else {
+        if (sent.leftAt === null) {
+          this.markSent(row, { ...sent, leftAt: Date.now() }, route, index);
+        }
         outcome = await this.sendTransfer(row, sent, requestId);
       }
       return outcome;
@@ -1587,14 +1695,13 @@ export class SagaEngine {
     }
   }
 
-  /** Stores when a key-value request first leaves, before it does. */
-  private markSent(
+  /** Stores a request as leaving (when it first does), before it does. */
+  private markSent<Leaving extends Sent>(
     row: SagaRow,
-    sent: Extract<Sent, { kind: "kv" }>,
+    leaving: Leaving,
     route: "/sagas/step" | "/sagas/compensate",
     index: number,
-  ): Extract<Sent, { kind: "kv" }> {
-    const leaving = { ...sent, sentAt: Date.now() };
+  ): Leaving {
     this.sql.exec(
       `UPDATE saga_steps SET ${route === "/sagas/step" ? "sent" : "comp_sent"} = ?
        WHERE saga_id = ? AND idx = ?`,
@@ -1618,7 +1725,15 @@ export class SagaEngine {
         // below. In doubt, for an operator; never applied as if confirmed.
         return { kind: "in_doubt", failure: committed.incomplete };
       }
-      return { kind: "applied", result: { versions: committed.versions } };
+      return {
+        kind: "applied",
+        result: {
+          versions: committed.versions,
+          ...(Object.keys(committed.deletedAt).length === 0
+            ? {}
+            : { deletedAt: committed.deletedAt }),
+        },
+      };
     } catch (error) {
       if (!(error instanceof DomainError)) {
         throw error;
@@ -1626,6 +1741,9 @@ export class SagaEngine {
       const failure = failureOf(error);
       if (error.code === "client_suspended") {
         return { kind: "wait", why: "client_suspended" };
+      }
+      if (isContention(failure)) {
+        return { kind: "contended", failure };
       }
       if (
         error.code === "transaction_conflict" ||
@@ -1658,7 +1776,7 @@ export class SagaEngine {
     client: string,
     sent: Extract<Sent, { kind: "kv" }>,
     requestId: string,
-  ): Promise<CommittedAs> {
+  ): Promise<CommittedAs & { deletedAt: Record<string, number> }> {
     const { txnId, fingerprint, reads, writes } = sent;
     const committed = await commitAs(
       this.env,
@@ -1666,12 +1784,42 @@ export class SagaEngine {
       { txnId, fingerprint, reads, writes, by: client },
       requestId,
     );
+    const deletedAt: Record<string, number> = {};
     for (const write of writes) {
       if (write.value === null) {
+        const sequence = committed.versions[write.key];
+        if (typeof sequence === "number") {
+          deletedAt[write.key] = sequence;
+        }
         committed.versions[write.key] = null;
       }
     }
-    return committed;
+    return { ...committed, deletedAt };
+  }
+
+  /**
+   * Holds the keys a restore step deleted (kv.ts holdAbsent) while the
+   * saga may still compensate it, so that garbage collection keeps what
+   * is written to them after and the compensation's "never written
+   * since" can be answered. Best effort: with no hold the check refuses
+   * once the slot's floor has passed the delete (kv.ts writtenSince),
+   * and the saga is stuck rather than undo a write it cannot rule out.
+   */
+  private async holdDeleted(row: SagaRow, result: StepResult): Promise<void> {
+    const keys = Object.keys(result.deletedAt ?? {});
+    if (keys.length === 0) {
+      return;
+    }
+    try {
+      await callEachSlotPart(this.env, keys, (shard, group) =>
+        shard.readKeysHeld(group, row.expires_at + ABSENT_HOLD_GRACE_MS),
+      );
+    } catch (error) {
+      log("warn", "saga could not hold its deleted keys", {
+        sagaRef: logRef(row.id),
+        ...errorFields(error),
+      });
+    }
   }
 
   private async sendTransfer(
@@ -2084,6 +2232,18 @@ function wasSent(sent: Sent | null): boolean {
   return sent !== null && (sent.kind !== "kv" || sent.sentAt !== null);
 }
 
+/**
+ * Whether a stored request never left this object: held by maintenance
+ * mode or at the client's gate before its first send. Nothing of it can
+ * have been applied.
+ */
+function neverLeft(sent: Sent | null): boolean {
+  if (sent === null) {
+    return false;
+  }
+  return sent.kind === "kv" ? sent.sentAt === null : sent.leftAt === null;
+}
+
 /** Whether a key-value request in doubt is past being sent again. */
 function tooLateToResend(sent: Sent, now: number): boolean {
   return (
@@ -2100,6 +2260,11 @@ function tooLateToResend(sent: Sent, now: number): boolean {
  * which would skip compensating it, nor `replan`.
  */
 function doubtOnResend(sent: Sent, outcome: Outcome): Outcome {
+  if (outcome.kind === "contended") {
+    // This send wrote nothing, but it says nothing of an earlier one:
+    // the same request again, later.
+    return { kind: "unknown", failure: outcome.failure };
+  }
   if (
     sent.kind === "kv" &&
     (outcome.kind === "failed" || outcome.kind === "replan") &&

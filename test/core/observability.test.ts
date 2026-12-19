@@ -9,6 +9,7 @@ import {
 import worker from "../../src/index";
 import apiDoc from "../../docs/api.md?raw";
 import {
+  methodNameOf,
   routeNameOf,
   traceOf,
   traceparentOf,
@@ -60,6 +61,16 @@ function callAs(
     createExecutionContext(),
   );
 }
+
+describe("methodNameOf", () => {
+  it("records the methods HTTP names, and any other text as OTHER", () => {
+    expect(methodNameOf("GET")).toBe("GET");
+    expect(methodNameOf("DELETE")).toBe("DELETE");
+    // A caller's own token, before authentication: never a dimension.
+    expect(methodNameOf("X-" + "a".repeat(200))).toBe("OTHER");
+    expect(methodNameOf("get")).toBe("OTHER");
+  });
+});
 
 describe("routeNameOf", () => {
   it.each([

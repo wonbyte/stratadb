@@ -24,6 +24,7 @@ import {
 import { errorFields, log } from "./core/log";
 import {
   recordRequest,
+  methodNameOf,
   routeNameOf,
   traceOf,
   TRACEPARENT_HEADER,
@@ -118,8 +119,9 @@ function health(ctx: RequestContext): Response {
  * `oauthEnabled` is on: the OAuth endpoints for the MCP server
  * (routes/oauth.ts, exactly the paths `isOAuthPath` lists), where a client
  * registers and gets a token, so it has none yet. They are rate limited
- * per address first, and reach no data route, Durable Object or /admin
- * (THREAT-MODEL.md, S12, I40). With it off they are routed like any path.
+ * per address first, and reach no data route, shard, coordinator or
+ * /admin: only the Budget object that keeps a client's OAuth records,
+ * after the residency check (THREAT-MODEL.md, S12, I40). With it off they are routed like any path.
  *
  * And while the deployment's `ADMIN_CONSOLE` variable is "on": GET
  * /admin/console, the operator console's static page (routes/console.ts),
@@ -151,6 +153,9 @@ async function route(ctx: RequestContext): Promise<Response> {
       // authentication, before anything else.
       await enforceRateLimit(ctx.request, ctx.env, config, ctx.requestId, null);
     }
+    // They keep codes and grants in a client's Budget object: none is
+    // reached, or created, outside the jurisdiction the data is in.
+    await requireResidency(ctx.env);
     return handleOAuth(ctx);
   }
   // From an address already over its limit for failed authentications, a
@@ -171,6 +176,12 @@ async function route(ctx: RequestContext): Promise<Response> {
           );
         }
       : undefined;
+  if (config.oauthEnabled) {
+    // An OAuth access token is looked up in its client's Budget object:
+    // not before the jurisdiction is known to be the data's (as below,
+    // for everything else).
+    await requireResidency(ctx.env);
+  }
   let caller: Awaited<ReturnType<typeof requireBearerToken>>;
   try {
     caller = await requireBearerToken(
@@ -329,7 +340,7 @@ export default {
 
     const metric = {
       route: routeNameOf(ctx.url.pathname),
-      method: request.method,
+      method: methodNameOf(request.method),
       status: response.status,
       durationMs: Date.now() - startedAt,
       cache: response.headers.get("x-stratadb-cache") ?? "",

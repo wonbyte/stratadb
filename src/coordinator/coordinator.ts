@@ -107,6 +107,7 @@ import {
   type KvTxnRequest,
 } from "./kv-commits";
 import type { KvPartRef } from "../kv/txn";
+import { CLIENT_KEY_RETENTION_MS } from "../kv/kv";
 import { runMigrations, type Migration } from "../core/migrations";
 import {
   ChangesetEngine,
@@ -359,6 +360,15 @@ export const MAX_PREPARE_RECOVERY_ATTEMPTS = 8;
  * comment); the window is for operators.
  */
 export const TXN_RETENTION_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * How long a finished multi-slot key-value commit's record is kept: past
+ * the shards' own records of its parts (CLIENT_KEY_RETENTION_MS, on their
+ * clocks), by more than two clocks differ. A retry while any part's record
+ * still stands is then answered from this record, never begun again with
+ * some parts remembered and others forgotten.
+ */
+export const KV_TXN_RETENTION_MS = CLIENT_KEY_RETENTION_MS + 5 * 60 * 1_000;
 
 /** How many coordinator objects share the transfers. */
 export const COORDINATOR_POOL_SIZE = 64;
@@ -776,7 +786,7 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
         recoveryDelayMs: RECOVERY_DELAY_MS,
         maxRecoveryDelayMs: MAX_RECOVERY_DELAY_MS,
         maxPrepareRecoveryAttempts: MAX_PREPARE_RECOVERY_ATTEMPTS,
-        retentionMs: TXN_RETENTION_MS,
+        retentionMs: KV_TXN_RETENTION_MS,
         nextAttempt,
       },
       () => this.armAlarm(),

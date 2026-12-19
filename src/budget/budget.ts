@@ -28,7 +28,8 @@
  * refused request (any 4xx), or a transfer refused for a definite reason
  * (insufficient funds, an unknown account...). An unknown outcome (a 5xx,
  * a timeout, an approval left pending) keeps it: it may have been done. A
- * transfer is counted once per transfer id and window (`ref`), so that a
+ * transfer is counted once per transfer (its id, accounts and amount)
+ * and window (`ref`, worker/budget.ts transferBudgetRef), so that a
  * retry of it is not counted again.
  */
 
@@ -155,6 +156,15 @@ const MIGRATIONS: readonly Migration[] = [
     name: "suspension hand-over to the shards",
     statements: SUSPENSION_PUSH_STATEMENTS,
   },
+  {
+    // Expand only: a column with a default, which the code before it
+    // neither names nor needs.
+    version: 4,
+    name: "a counted ref another request relies on",
+    statements: [
+      "ALTER TABLE counted ADD COLUMN shared INTEGER NOT NULL DEFAULT 0",
+    ],
+  },
 ];
 
 /** How long before a hand-over the Directory did not take is tried again. */
@@ -235,6 +245,15 @@ export class Budget extends DurableObject<Cloudflare.Env> {
         )
         .toArray().length > 0;
     if (seen) {
+      // This request relies on that count and holds nothing itself: from
+      // here the request that counted it may not give it back (release),
+      // or this one's transfer would move with nothing counted.
+      this.sql.exec(
+        "UPDATE counted SET shared = 1 WHERE kind = ? AND window_start = ? AND ref = ?",
+        request.kind,
+        window.start,
+        request.ref,
+      );
       return {
         granted: true,
         counted: false,
@@ -682,8 +701,9 @@ export class Budget extends DurableObject<Cloudflare.Env> {
   /**
    * Gives back what one reservation counted, in the window it was counted
    * in (a window since ended is left alone: it is over). With a `ref`,
-   * gives back what that ref counted, once (idempotent); without one, not
-   * idempotent: call it once.
+   * gives back what that ref counted, once (idempotent), unless another
+   * reservation of the ref was granted on that count meanwhile; without
+   * one, not idempotent: call it once.
    */
   release(release: {
     readonly kind: BudgetKind;
@@ -696,14 +716,16 @@ export class Budget extends DurableObject<Cloudflare.Env> {
       let amount = release.amount;
       if (release.ref !== undefined) {
         const row = this.sql
-          .exec<{ amount: number }>(
-            "SELECT amount FROM counted WHERE kind = ? AND window_start = ? AND ref = ?",
+          .exec<{ amount: number; shared: number }>(
+            "SELECT amount, shared FROM counted WHERE kind = ? AND window_start = ? AND ref = ?",
             release.kind,
             release.windowStart,
             release.ref,
           )
           .toArray()[0];
-        if (row === undefined) {
+        // Relied on by another request of the same ref (reserveNow): it
+        // stays counted, which errs on the side of the budget.
+        if (row === undefined || row.shared !== 0) {
           return;
         }
         amount = row.amount;

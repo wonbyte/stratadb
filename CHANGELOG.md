@@ -10,6 +10,54 @@ changes.
 
 ### Unreleased
 
+- **Fixed: a transfer id used again could move money past a spend
+  budget.** A budget counted a transfer once per transfer id and day. The
+  ledger remembers an id per account, so the same id between two other
+  accounts is a new transfer, and it was granted on the first one's count,
+  whatever its amount. A transfer is now counted by its id, accounts and
+  amount together. And a count that a second request of the same transfer
+  was granted on is no longer given back when the first is refused or
+  answered as a replay, so two concurrent requests cannot move money with
+  nothing counted (Budget migration 4, a column with a default).
+- **Fixed: the OAuth endpoints reached Budget objects before the
+  residency check.** With `oauthEnabled` on and the configured
+  jurisdiction differing from the recorded one, `/oauth/token` and an
+  OAuth access token on any route created and read a client's Budget
+  object in the configured jurisdiction while every other request was
+  refused. Both are now refused first (503 `misconfigured`).
+- **Fixed: sagas.**
+  - A step held before it was ever sent (maintenance mode, or its client
+    suspended) was sent once the hold lifted even after a cancel, the
+    deadline or the credential's revocation. It is now skipped, and the
+    saga compensates what it applied. A value's `ttlMs` in a held step
+    counts from when the step leaves.
+  - A derived compensation put back a key the step had deleted if the key
+    was absent again, though someone had written and deleted it since. It
+    now also requires the key never written since the step's delete (as
+    change sets do), and the saga is stuck for an operator otherwise.
+  - A step refused only because another transaction held one of its keys
+    while committing was failed and the saga compensated. It is planned
+    again later.
+  - A step with a derived compensation whose overwritten values would not
+    fit in its record is refused (`payload_too_large`) instead of retried
+    until the saga's deadline.
+- **Fixed: change sets.** An approved change set refused only for another
+  transaction's lock ended `conflicted` though no key had changed; it now
+  stays approved and is applied by the alarm. And the coordinator's alarm
+  no longer fires in a loop while an apply outlives its recovery delay.
+- A multi-slot commit's coordinator record is kept five minutes longer
+  than the shards' records of its parts, so a retry at the 24-hour
+  boundary cannot begin again with only some parts remembered.
+- The request metric and log line record the method as one of HTTP's
+  names, or `OTHER`.
+- `examples/queue-consumer` applies a delete it learns of through a `gap`
+  (it compared against sequence 0 and kept the old value), and stores a
+  large value deleted since its change as deleted.
+- A shard asks the shards of tenant placements too before it deletes a
+  trashed large value's object, as the orphan sweep does.
+- A key schema's `pattern` looks a character up in a class by halving,
+  not by scanning it: a class of hundreds of separate characters under a
+  counted repeat cost seconds per value, far past the pattern work budget.
 - **MCP tool calls are logged under the agent's trace.** The `mcp tool
 call` and `mcp resource read` log lines carry `traceId`, the trace id of
   the `/mcp` request's W3C `traceparent` (or the request's own), as its

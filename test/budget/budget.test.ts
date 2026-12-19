@@ -86,12 +86,6 @@ describe("budget windows", () => {
       });
     const first = await ask(T);
     expect(first).toMatchObject({ granted: true, counted: true, used: 60 });
-    // A retry is granted, not counted.
-    expect(await ask(T + 1)).toMatchObject({
-      granted: true,
-      counted: false,
-      used: 60,
-    });
     await stub.release({
       kind: "transfer",
       windowStart: first.windowStart,
@@ -107,6 +101,38 @@ describe("budget windows", () => {
     expect((await stub.usage(["transfer"], T))[0]?.used).toBe(0);
     // The same id the next day is counted in that day.
     expect(await ask(T + DAY)).toMatchObject({ counted: true, used: 60 });
+  });
+
+  it("keeps a count another request of the same transfer was granted on", async () => {
+    const stub = budget();
+    const ask = () =>
+      stub.reserve({
+        kind: "transfer",
+        limit: 100,
+        amount: 60,
+        ref: "t1",
+        now: T,
+      });
+    const first = await ask();
+    expect(first).toMatchObject({ granted: true, counted: true, used: 60 });
+    // A retry, or a concurrent request of the same transfer: granted on
+    // the first one's count, holding nothing itself.
+    expect(await ask()).toMatchObject({
+      granted: true,
+      counted: false,
+      used: 60,
+    });
+    // The first gives its reservation back (it was refused, or answered
+    // as a replay of the second's commit): the second's transfer may
+    // have moved on that count, so it stays.
+    await stub.release({
+      kind: "transfer",
+      windowStart: first.windowStart,
+      amount: 60,
+      ref: "t1",
+    });
+    expect((await stub.usage(["transfer"], T))[0]?.used).toBe(60);
+    expect(await ask()).toMatchObject({ granted: true, counted: false });
   });
 
   it("never lets racing reservations take more than the limit", async () => {

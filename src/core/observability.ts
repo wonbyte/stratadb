@@ -127,6 +127,25 @@ export function adminRouteNameOf(pathname: string): string {
     .join("/");
 }
 
+const METHODS: ReadonlySet<string> = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "DELETE",
+  "PATCH",
+  "OPTIONS",
+]);
+
+/**
+ * The request's method as a metric and log dimension: one of the methods
+ * HTTP names, or "OTHER". A method is the caller's text, before
+ * authentication; like the route, only a fixed set of names is recorded.
+ */
+export function methodNameOf(method: string): string {
+  return METHODS.has(method) ? method : "OTHER";
+}
+
 /**
  * Maps a request path to one of a fixed set of route names, for metrics
  * and logs. Keys, account ids and shard names never appear in the result:

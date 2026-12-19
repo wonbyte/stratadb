@@ -19,8 +19,9 @@
  * registers and gets its token here, so it has none yet. Each request is
  * still rate limited first, per address (`route`, src/index.ts; semguard
  * `authenticated-routes`), and none of them reaches a data route, a
- * Durable Object or /admin: they read and write OAuth records in KV
- * (src/worker/oauth.ts), and check a typed data token with the same code
+ * shard, a coordinator or /admin: they read and write OAuth records in
+ * KV and in the client's Budget object (src/worker/oauth.ts), after the
+ * residency check (`route`), and check a typed data token with the same code
  * as a bearer token (`requireConsentToken`, src/worker/auth.ts).
  *
  * The consent page is one of the two HTML pages this Worker serves (the

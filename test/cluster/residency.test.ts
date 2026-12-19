@@ -19,6 +19,11 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DomainError } from "../../src/core/errors";
 import worker from "../../src/index";
+import {
+  clearConfigCache,
+  CONFIG_KV_KEY,
+  DEFAULT_CONFIG,
+} from "../../src/core/config";
 import { JURISDICTIONS, parseJurisdiction } from "../../src/core/jurisdiction";
 import {
   clearResidencyCache,
@@ -453,6 +458,57 @@ describe("an invalid jurisdiction", () => {
     expect(await errorOf(refused)).toBe("misconfigured");
     expect(asked).toEqual({ SHARD: [], DIRECTORY: [], COORDINATOR: [] });
     expect(await env.CONFIG.get(RESIDENCY_KV_KEY)).toBeNull();
+  });
+});
+
+describe("the OAuth endpoints, which keep records in Budget objects", () => {
+  afterEach(async () => {
+    await env.CONFIG.delete(CONFIG_KV_KEY);
+    clearConfigCache();
+  });
+
+  it("are refused, and reach no object, outside the data's jurisdiction", async () => {
+    await env.CONFIG.put(
+      CONFIG_KV_KEY,
+      JSON.stringify({ ...DEFAULT_CONFIG, oauthEnabled: true }),
+    );
+    clearConfigCache();
+    const { env: bad } = envIn("mars");
+    const budgets: string[] = [];
+    const watched = {
+      ...bad,
+      BUDGET: new Proxy(env.BUDGET, {
+        get(target, property) {
+          budgets.push(String(property));
+          const value: unknown = Reflect.get(target, property);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    };
+    // Anonymous, with a refresh token that names a client: it would be
+    // looked up in that client's Budget object.
+    const token = await send(
+      watched,
+      "/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: `grant_type=refresh_token&refresh_token=sdbr_default_${"a".repeat(43)}`,
+      },
+      null,
+    );
+    expect(token.status).toBe(503);
+    await token.body?.cancel();
+    // An OAuth access token as a bearer token: looked up there too.
+    const mcp = await send(
+      watched,
+      "/mcp",
+      { method: "POST", body: "{}" },
+      `sdbo_default_${"a".repeat(43)}`,
+    );
+    expect(mcp.status).toBe(503);
+    expect(await errorOf(mcp)).toBe("misconfigured");
+    expect(budgets).toEqual([]);
   });
 });
 

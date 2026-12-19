@@ -358,6 +358,108 @@ describe("a saga that fails", () => {
     expect(await balanceOf(shop)).toBe(0);
   });
 
+  it("does not put back a key it deleted that someone wrote and deleted again", async () => {
+    const policy = { approval: { transferOverMinor: 100 } };
+    const agent = await createClient(policy);
+    const { user } = await funded(1_000);
+    const shop = await account("shop", "shard-2");
+    const tag = unique("aba");
+    const [touched, quiet] = [`{${tag}}:touched`, `{${tag}}:quiet`];
+    await put(touched, "original");
+    await put(quiet, "original");
+    const transferId = unique("big");
+    const saga = await started(
+      {
+        steps: [
+          { kv: { writes: [{ key: quiet, delete: true }] } },
+          { kv: { writes: [{ key: touched, delete: true }] } },
+          {
+            transfer: {
+              transferId,
+              fromAccount: user,
+              toAccount: shop,
+              amount: 500,
+            },
+            compensation: { transfer: { transferId: unique("refund") } },
+          },
+        ],
+      },
+      { token: agent.token },
+    );
+    expect(saga).toMatchObject({ status: "running", waiting: "approval" });
+    expect(await valueOf(touched)).toBeNull();
+
+    // Someone else's write, and their delete of it: the key is absent
+    // again, as the saga left it, but it is not the saga's to restore.
+    await put(touched, "theirs");
+    const deleted = await call(kvPath(touched), { method: "DELETE" });
+    expect(deleted.status).toBeLessThan(300);
+    await deleted.body?.cancel();
+
+    const transfer = await (
+      await call(`/ledger/transfers/${transferId}`)
+    ).json<{ approvalId: string }>();
+    const rejected = await call(
+      `/admin/approvals/${transfer.approvalId}/reject`,
+      { method: "POST" },
+    );
+    expect(rejected.status).toBe(200);
+    await rejected.body?.cancel();
+    let after = await recover(saga.id);
+    for (
+      let tries = 0;
+      after.status === "compensating" && tries < 12;
+      tries++
+    ) {
+      after = await recover(saga.id);
+    }
+    // Stuck on the key written since, for an operator; not undone.
+    expect(after.status).toBe("stuck");
+    expect(await valueOf(touched)).toBeNull();
+    expect(after.steps[1]?.state).toBe("compensating");
+  });
+
+  it("refuses a step whose overwritten values are too large to keep", async () => {
+    const agent = await createClient({});
+    const tag = unique("large");
+    const keys = Array.from({ length: 12 }, (_, index) => `{${tag}}:${index}`);
+    for (const key of keys) {
+      await put(key, "x".repeat(60_000));
+    }
+    const saga = await started(
+      {
+        steps: [{ kv: { writes: keys.map((key) => ({ key, value: "new" })) } }],
+      },
+      { token: agent.token },
+    );
+    expect(saga.status).toBe("compensated");
+    expect(saga.failure).toMatchObject({ step: 0, code: "payload_too_large" });
+    expect(await valueOf(keys[0] as string)).toHaveLength(60_000);
+  });
+
+  it("puts back a key it deleted when no one wrote it since", async () => {
+    const agent = await createClient({});
+    const tag = unique("restore");
+    const key = `{${tag}}:k`;
+    await put(key, "original");
+    const saga = await started(
+      {
+        steps: [
+          { kv: { writes: [{ key, delete: true }] } },
+          {
+            kv: {
+              reads: [{ key: `{${tag}}:none`, version: 7 }],
+              writes: [{ key: `{${tag}}:none`, value: "x" }],
+            },
+          },
+        ],
+      },
+      { token: agent.token },
+    );
+    expect(saga.status).toBe("compensated");
+    expect(await valueOf(key)).toBe("original");
+  });
+
   it("stops on a cancel, and compensates what it applied", async () => {
     const policy = { approval: { transferOverMinor: 100 } };
     const agent = await createClient(policy);

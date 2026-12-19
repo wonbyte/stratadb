@@ -50,6 +50,26 @@ import { slotOf } from "../slots/partition";
 import { requireOwned, requireOwnedSlot } from "../slots/ownership";
 
 /** The part of a multi-slot transaction that falls in one slot. */
+/** How the reason of a part refused for another transaction's lock starts. */
+const CONTENDED = "contended: ";
+
+/**
+ * Whether a commit was refused only because another transaction held one
+ * of its keys while committing (prepareKvPart), not because a version it
+ * read has changed: nothing was applied, and the same commit may pass a
+ * moment later. A client is answered `transaction_conflict` either way,
+ * and reads again; a change set or a saga step, which cannot, tries again.
+ */
+export function isContention(failure: {
+  readonly code: string;
+  readonly reason: string;
+}): boolean {
+  return (
+    failure.code === "transaction_conflict" &&
+    failure.reason.startsWith(CONTENDED)
+  );
+}
+
 export interface KvPart {
   /** The transaction's id: the client's Idempotency-Key. */
   readonly txnId: string;
@@ -395,8 +415,13 @@ export function prepareKvPart(
   } catch (error) {
     if (error instanceof DomainError && error.code === "key_locked") {
       // Two transactions overlap: refuse this one rather than wait, so
-      // that two coordinators can never wait on each other.
-      throw new DomainError("transaction_conflict", error.message);
+      // that two coordinators can never wait on each other. Marked, so
+      // that the coordinator's own engines can tell it from a version
+      // that changed (isContention).
+      throw new DomainError(
+        "transaction_conflict",
+        `${CONTENDED}${error.message}`,
+      );
     }
     throw error;
   }
