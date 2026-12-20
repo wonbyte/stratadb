@@ -111,6 +111,13 @@ import type { KvPartRef } from "../kv/txn";
 import { CLIENT_KEY_RETENTION_MS } from "../kv/kv";
 import { runMigrations, type Migration } from "../core/migrations";
 import {
+  drive,
+  isTerminal,
+  runPhase,
+  type TwoPhaseEngine,
+  type TwoPhaseState,
+} from "./two-phase";
+import {
   ChangesetEngine,
   CHANGESETS_MIGRATION,
   DISCARDS_MIGRATION,
@@ -142,8 +149,7 @@ import { callOwner } from "../cluster/router";
 import { validateAmount, validateId } from "../core/validation";
 
 /** The stages of a transaction. See the module comment. */
-export type TxnState =
-  "preparing" | "committing" | "committed" | "aborting" | "aborted";
+export type TxnState = TwoPhaseState;
 
 /** Where an approval stands. */
 export type ApprovalState = "pending" | "approved" | "rejected" | "expired";
@@ -705,10 +711,6 @@ function parseIds(json: string): string[] {
     : [];
 }
 
-function isTerminal(state: TxnState): boolean {
-  return state === "committed" || state === "aborted";
-}
-
 function sameTransfer(a: TransferRequest, b: TransferRequest): boolean {
   return (
     a.transferId === b.transferId &&
@@ -780,6 +782,10 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    // Synchronous, so the schema is current before the first request runs
+    // (and brings an object of the earlier scheme up to date): once per
+    // instance, not on every RPC.
+    runMigrations(ctx.storage, COORDINATOR_MIGRATIONS);
     this.kv = new KvTxnEngine(
       ctx.storage,
       env,
@@ -819,7 +825,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     submission: SagaSubmission,
     requestId: string,
   ): Promise<Result<{ saga: SagaView; replayed: boolean }>> {
-    this.ensureSchema();
     const recorded = capture(() => this.sagas.submit(submission, requestId));
     if (!recorded.ok) {
       return recorded;
@@ -844,7 +849,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * arming it) is woken by its agent's next look.
    */
   async sagaStatus(id: string, client: string): Promise<SagaView | null> {
-    this.ensureSchema();
     const saga = this.sagas.view(id, client);
     if (
       saga !== null &&
@@ -857,7 +861,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
   /** `client`'s sagas here, newest first; with `state`, only those. */
   listSagas(client: string, state: SagaState | null): SagaView[] {
-    this.ensureSchema();
     return this.sagas.list(client, state);
   }
 
@@ -879,13 +882,11 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * with `state`, only those.
    */
   listAllSagas(state: SagaState | null): SagaView[] {
-    this.ensureSchema();
     return this.sagas.list(null, state);
   }
 
   /** Any saga (operators). */
   sagaForReview(id: string): SagaView | null {
-    this.ensureSchema();
     return this.sagas.view(id, null);
   }
 
@@ -908,7 +909,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     note: string | null,
     requestId: string,
   ): Promise<Result<{ changed: boolean; saga: SagaView }>> {
-    this.ensureSchema();
     const changed = capture(() => this.sagas.resolve(id, action, note));
     if (!changed.ok) {
       return changed;
@@ -933,7 +933,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     client: string | null,
     requestId: string,
   ): Promise<Result<{ cancelled: boolean; saga: SagaView }>> {
-    this.ensureSchema();
     const cancelled = capture(() =>
       this.sagas.cancel(id, client, client === null ? "operator" : "agent"),
     );
@@ -1006,7 +1005,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   async proposeChangeset(
     proposal: ChangesetProposal,
   ): Promise<Result<{ changeset: ChangesetView; replayed: boolean }>> {
-    this.ensureSchema();
     const result = this.changesets.propose(proposal);
     await this.armAlarm();
     return result;
@@ -1023,7 +1021,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     client: string,
     branch?: string,
   ): boolean {
-    this.ensureSchema();
     return this.changesets.reserveDiscard(
       idempotencyKey,
       client,
@@ -1034,19 +1031,16 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
   /** One change set of `client`'s; null for none (or another client's). */
   changesetStatus(id: string, client: string): ChangesetView | null {
-    this.ensureSchema();
     return this.changesets.view(id, client);
   }
 
   /** One change set with its staged values, for an operator. Read-only. */
   changesetForReview(id: string): ChangesetReview | null {
-    this.ensureSchema();
     return this.changesets.review(id);
   }
 
   /** The change sets waiting here (pending or being applied). Read-only. */
   listChangesets(): ChangesetView[] {
-    this.ensureSchema();
     return this.changesets.list();
   }
 
@@ -1064,7 +1058,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     note: string | null = null,
     facts: GateFacts | null = null,
   ): Promise<Result<{ decided: boolean; changeset: ChangesetView }>> {
-    this.ensureSchema();
     const decided = capture(() => this.changesets.decide(id, decision, note));
     if (!decided.ok) {
       return decided;
@@ -1089,7 +1082,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     request: KvTxnRequest,
     requestId: string,
   ): Promise<Result<KvTxnOutcome>> {
-    this.ensureSchema();
     return this.kv.run(request, requestId);
   }
 
@@ -1105,31 +1097,26 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     readonly sequences: Readonly<Record<number, number>>;
     readonly note: string | null;
   } | null {
-    this.ensureSchema();
     return this.kv.committedNote(txnId, fingerprint);
   }
 
   /** Answers a shard about a prepared transaction part. Read-only. */
   resolveKv(ref: KvPartRef): Decision | "unknown" {
-    this.ensureSchema();
     return this.kv.resolve(ref);
   }
 
   /** The stored state of a key-value transaction. For tests. */
   kvStatus(txnId: string): { state: string; attempt: number } | null {
-    this.ensureSchema();
     return this.kv.status(txnId);
   }
 
   /** One phase of a key-value transaction. For tests. */
   async advanceKv(txnId: string): Promise<string> {
-    this.ensureSchema();
     return this.kv.advance(txnId);
   }
 
   /** Records a key-value transaction without running it. For tests. */
   beginKv(request: KvTxnRequest, requestId: string): string {
-    this.ensureSchema();
     return this.ctx.storage.transactionSync(
       () => this.kv.begin(request, requestId).state,
     );
@@ -1342,7 +1329,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     by: string | null = null,
     approval?: ApprovalRequest,
   ): TxnRecord {
-    this.ensureSchema();
     validateId(request.transferId, "transferId");
     validateId(request.fromAccount, "fromAccount");
     validateId(request.toAccount, "toAccount");
@@ -1412,26 +1398,48 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       finishMs: number;
     },
   ): Promise<TxnState> {
-    const record = this.require(transferId);
-    const startedAt = Date.now();
-    switch (record.state) {
-      case "preparing":
+    return (
+      await runPhase(
+        this.phasesOf(transferId, phases),
+        this.require(transferId),
+      )
+    ).state;
+  }
+
+  /**
+   * The transfer's part of the shared driver (two-phase.ts). With
+   * `phases`, each phase's time is added to it.
+   */
+  private phasesOf(
+    transferId: string,
+    phases?: { prepareMs: number; finishMs: number },
+  ): TwoPhaseEngine<TxnRecord> {
+    return {
+      read: () => this.require(transferId),
+      prepare: async (record) => {
+        const startedAt = Date.now();
         await this.prepare(record);
         if (phases !== undefined) phases.prepareMs += Date.now() - startedAt;
-        break;
-      case "committing":
-        await this.finish(record, "committed");
+      },
+      finish: async (record, terminal) => {
+        const startedAt = Date.now();
+        await this.finish(record, terminal);
         if (phases !== undefined) phases.finishMs += Date.now() - startedAt;
-        break;
-      case "aborting":
-        await this.finish(record, "aborted");
-        if (phases !== undefined) phases.finishMs += Date.now() - startedAt;
-        break;
-      case "committed":
-      case "aborted":
-        break;
-    }
-    return this.require(transferId).state;
+      },
+      // Held and waiting: only an operator's decision, or the expiry,
+      // moves it on (decideApproval, recover).
+      held: awaitingApproval,
+      ended: () => {
+        // Finished: due again only for deletion. The alarm, set for the
+        // recovery check, moves itself on to that when it fires.
+        this.sql.exec(
+          `UPDATE txns SET due_at = COALESCE(purge_at, ?)
+           WHERE transfer_id = ? AND state IN ('committed', 'aborted')`,
+          Date.now() + TXN_RETENTION_MS,
+          transferId,
+        );
+      },
+    };
   }
 
   /**
@@ -1451,7 +1459,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
       this.alarmAt = held;
       return;
     }
-    this.ensureSchema();
     const now = Date.now();
     const due = this.sql
       .exec<{ transfer_id: string }>(
@@ -1544,46 +1551,16 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   // The protocol
 
   /**
-   * Advances until the transaction is over; arms the retention alarm.
-   *
-   * With `attempt`, stops as soon as the stored transaction is no longer
-   * that attempt (a newer request reused the aborted id) and returns the
-   * newer record, so the caller can tell its own attempt was superseded.
+   * Advances until the transaction is over; arms the retention alarm. With
+   * `attempt`, returns the newer record as soon as a newer attempt took
+   * this id (two-phase.ts drive).
    */
   private async drive(
     transferId: string,
     attempt?: number,
     phases?: { prepareMs: number; finishMs: number },
   ): Promise<TxnRecord> {
-    for (;;) {
-      const current = this.require(transferId);
-      if (attempt !== undefined && current.attempt !== attempt) {
-        return current;
-      }
-      if (awaitingApproval(current)) {
-        // Held and waiting: only an operator's decision, or the expiry,
-        // moves it on (decideApproval, recover).
-        return current;
-      }
-      // semguard: -typescript/no-await-in-loop -- two-phase commit steps run in order: each advance reads the state the previous one stored
-      const state = await this.advance(transferId, phases);
-      const now = this.require(transferId);
-      if (attempt !== undefined && now.attempt !== attempt) {
-        return now;
-      }
-      if (isTerminal(state)) {
-        break;
-      }
-    }
-    // Finished: due again only for deletion. The alarm, set for the
-    // recovery check, moves itself on to that when it fires.
-    this.sql.exec(
-      `UPDATE txns SET due_at = COALESCE(purge_at, ?)
-       WHERE transfer_id = ? AND state IN ('committed', 'aborted')`,
-      Date.now() + TXN_RETENTION_MS,
-      transferId,
-    );
-    return this.require(transferId);
+    return await drive(this.phasesOf(transferId, phases), attempt);
   }
 
   /**
@@ -1927,7 +1904,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
     decision: "approve" | "reject",
     requestId: string,
   ): Promise<Result<{ decided: boolean; transfer: TransferStatus }>> {
-    this.ensureSchema();
     const found = this.findApproval(approvalId);
     if (found === null) {
       return {
@@ -1990,7 +1966,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
   /** The approvals waiting here, oldest first, 100 at most. Read-only. */
   listApprovals(): TransferStatus[] {
-    this.ensureSchema();
     return this.sql
       .exec<{ transfer_id: string }>(
         `SELECT transfer_id FROM txns
@@ -2159,14 +2134,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
 
   // Storage
 
-  /**
-   * Creates the schema if it is missing, and brings an object of the
-   * earlier scheme up to date. One cheap query when up to date.
-   */
-  private ensureSchema(): void {
-    runMigrations(this.ctx.storage, COORDINATOR_MIGRATIONS);
-  }
-
   /** Sets when the alarm must next look at one unfinished transaction. */
   private setDue(transferId: string, attempt: number, dueAt: number): void {
     this.sql.exec(
@@ -2223,7 +2190,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
    * with the writes before it.
    */
   private async armAlarm(): Promise<void> {
-    this.ensureSchema();
     const transfers = this.sql
       .exec<{ next: number | null }>("SELECT MIN(due_at) AS next FROM txns")
       .one().next;
@@ -2255,7 +2221,6 @@ export class Coordinator extends DurableObject<Cloudflare.Env> {
   }
 
   private readRow(transferId: string): TxnRow | null {
-    this.ensureSchema();
     return (
       this.sql
         .exec<TxnRow>(

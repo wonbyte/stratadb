@@ -212,7 +212,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
    * again (idempotent); without one, each call counts.
    */
   reserve(request: Reserve): Reservation {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     const now = request.now ?? Date.now();
     return this.ctx.storage.transactionSync(() =>
       this.reserveNow(request, now),
@@ -310,10 +310,24 @@ export class Budget extends DurableObject<Cloudflare.Env> {
         )
         .toArray().length > 0;
     if (stored) {
-      runMigrations(this.ctx.storage, MIGRATIONS);
+      this.migrate();
       this.reconcile(client);
     }
     return stored;
+  }
+
+  /** Whether this instance brought the schema up to date already. */
+  private migrated = false;
+
+  /**
+   * Brings the schema up to date, once per instance: a migration is
+   * applied by the instance that runs it, so a later call has nothing to
+   * check (each check is two statements on every request).
+   */
+  private migrate(): void {
+    if (this.migrated) return;
+    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrated = true;
   }
 
   /** Whether this instance compared the suspension with the last handed. */
@@ -364,7 +378,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     /** The client's name, for `reconcile` (a release before it sends none). */
     readonly client?: string;
   }): Admission {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     this.reconcile(request.client ?? null);
     const now = request.now ?? Date.now();
     return this.ctx.storage.transactionSync((): Admission => {
@@ -409,7 +423,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     outcome: { readonly status: number; readonly error: string | null },
     now?: number,
   ): boolean {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     const at = now ?? Date.now();
     return this.ctx.storage.transactionSync(() =>
       finishTicket(this.sql, ticket, outcome, at),
@@ -429,7 +443,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     };
     readonly now?: number;
   }): void {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     const now = entry.now ?? Date.now();
     this.ctx.storage.transactionSync(() =>
       recordEntry(this.sql, entry.facts, entry.at, entry.outcome, now),
@@ -449,7 +463,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     drainMs: number = DRAIN_WAIT_MS,
     client: string | null = null,
   ): Promise<DrainOutcome> {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     const { since, until, scope, version } = this.ctx.storage.transactionSync(
       () => {
         const set = setSuspended(this.sql, terms, Date.now());
@@ -600,7 +614,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
 
   /** Stores an authorization code the client's token approved. */
   oauthSaveCode(code: CodeToSave): void {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     this.ctx.storage.transactionSync(() => {
       pruneOAuth(this.sql, Date.now());
       saveStoredCode(this.sql, code);
@@ -616,7 +630,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     readonly grantId: string;
     readonly tokens: TokensToIssue;
   }): OAuthStep {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     const now = Date.now();
     return this.ctx.storage.transactionSync(() => {
       pruneOAuth(this.sql, now);
@@ -630,7 +644,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     readonly oauthClientId: string;
     readonly tokens: TokensToIssue;
   }): OAuthStep {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     const now = Date.now();
     return this.ctx.storage.transactionSync(() => {
       pruneOAuth(this.sql, now);
@@ -645,7 +659,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     readonly record: string;
     readonly tokens: TokensToIssue;
   }): void {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     this.ctx.storage.transactionSync(() => {
       pruneOAuth(this.sql, Date.now());
       insertGrant(
@@ -674,7 +688,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
 
   /** RFC 7009: revokes the grant of a token issued to that client. */
   oauthRevokeToken(hash: string, oauthClientId: string): boolean {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     return this.ctx.storage.transactionSync(() =>
       revokeByToken(this.sql, hash, oauthClientId),
     );
@@ -711,7 +725,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
     readonly amount: number;
     readonly ref?: string;
   }): void {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     this.ctx.storage.transactionSync(() => {
       let amount = release.amount;
       if (release.ref !== undefined) {
@@ -747,7 +761,7 @@ export class Budget extends DurableObject<Cloudflare.Env> {
 
   /** Where each kind's current window stands. Read-only. */
   usage(kinds: readonly BudgetKind[], at?: number): Usage[] {
-    runMigrations(this.ctx.storage, MIGRATIONS);
+    this.migrate();
     const now = at ?? Date.now();
     return kinds.map((kind) => {
       const window = windowOf(kind, now);

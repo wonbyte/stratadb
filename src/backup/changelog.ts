@@ -405,12 +405,6 @@ export const CHANGELOG_MIGRATION_STATEMENTS: Migration["statements"] = [
 ];
 
 /**
- * Drops and recreates the change-log triggers of one table, for a migration
- * that has just added a column to it: the triggers list columns
- * explicitly, so without this the new column would be missing from every
- * logged row image, and from every backup.
- */
-/**
  * The triggers of a logged table, for the migration that creates it. A
  * shipped migration passes the columns the table had THEN, frozen, so a
  * later column added to LOGGED_TABLES cannot change what it creates.
@@ -422,6 +416,12 @@ export function triggerStatements(
   return triggersFor({ ...specOf(table), columns });
 }
 
+/**
+ * Drops and recreates the change-log triggers of one table, for a migration
+ * that has just added a column to it: the triggers list columns
+ * explicitly, so without this the new column would be missing from every
+ * logged row image, and from every backup.
+ */
 export function retriggerStatements(
   table: string,
   columns: readonly string[] = specOf(table).columns,
@@ -662,6 +662,18 @@ export function truncateLog(sql: SqlStorage): void {
 export function markShipped(sql: SqlStorage, lsn: number): void {
   sql.exec("UPDATE backup_state SET shipped_lsn = MAX(shipped_lsn, ?)", lsn);
   truncateLog(sql);
+}
+
+/** Whether any record is waiting to be shipped: one index step. */
+export function hasUnshipped(sql: SqlStorage): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM changelog
+         WHERE lsn > (SELECT shipped_lsn FROM backup_state) LIMIT 1`,
+      )
+      .toArray().length > 0
+  );
 }
 
 /** How many records are waiting to be shipped. */

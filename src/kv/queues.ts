@@ -91,6 +91,36 @@ export const QUEUE_ITEMS_MIGRATION_STATEMENTS: Migration["statements"] = [
   "CREATE INDEX queue_items_by_slot ON queue_items (slot, queue, id)",
 ];
 
+/**
+ * Shard migration 40: a queue's live items, and its claimed ones by when
+ * their claim lapses, so that a claim (CLAIMABLE_SQL, MARK_LAPSED_DEAD_SQL)
+ * reads neither the dead items nor every claimed one.
+ */
+export const QUEUE_CLAIM_INDEX_MIGRATION_STATEMENTS: Migration["statements"] = [
+  `CREATE INDEX IF NOT EXISTS queue_items_live
+       ON queue_items (queue, id) WHERE dead = 0`,
+  `CREATE INDEX IF NOT EXISTS queue_items_claimed_by_lapse
+       ON queue_items (queue, visible_at)
+       WHERE dead = 0 AND claim_token IS NOT NULL`,
+];
+
+/**
+ * Marks dead the items whose last claim lapsed with no attempt left.
+ * Parameters: queue, now.
+ */
+export const MARK_LAPSED_DEAD_SQL = `UPDATE queue_items SET dead = 1, claim_token = NULL
+  WHERE queue = ? AND dead = 0 AND claim_token IS NOT NULL
+    AND visible_at <= ? AND attempts >= max_attempts`;
+
+/**
+ * The oldest items a claim may take. Parameters: queue, now, limit.
+ */
+export const CLAIMABLE_SQL = `SELECT id, value, attempts, max_attempts, visible_at, claim_token,
+       dead, enqueued_at
+  FROM queue_items
+  WHERE queue = ? AND dead = 0 AND visible_at <= ?
+  ORDER BY id LIMIT ?`;
+
 /** An item as a claim hands it out. */
 export interface ClaimedItem {
   readonly id: number;
@@ -327,24 +357,9 @@ export function claimItems(
         enqueuedAt: row.enqueued_at,
       }));
   }
-  sql.exec(
-    `UPDATE queue_items SET dead = 1, claim_token = NULL
-     WHERE queue = ? AND dead = 0 AND claim_token IS NOT NULL
-       AND visible_at <= ? AND attempts >= max_attempts`,
-    item.queue,
-    now,
-  );
+  sql.exec(MARK_LAPSED_DEAD_SQL, item.queue, now);
   const rows = sql
-    .exec<ItemRow>(
-      `SELECT id, value, attempts, max_attempts, visible_at, claim_token,
-              dead, enqueued_at
-       FROM queue_items
-       WHERE queue = ? AND dead = 0 AND visible_at <= ?
-       ORDER BY id LIMIT ?`,
-      item.queue,
-      now,
-      item.max,
-    )
+    .exec<ItemRow>(CLAIMABLE_SQL, item.queue, now, item.max)
     .toArray();
   if (rows.length === 0) {
     return [];

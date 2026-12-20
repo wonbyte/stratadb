@@ -720,18 +720,18 @@ type Mark = Omit<LogMark, "endLsn">;
 /** Most log records `findLogMarks` reads. */
 const MAX_MARK_RECORDS = 100_000;
 
-/**
- * Lists the ledger rows and multi-slot transaction parts the log of
- * `sourceShard` wrote after `afterLsn`, up to the first record stamped
- * after `untilAt` (or the end of the log, a gap, or a read limit). Each
- * key appears once, with the earliest transaction that wrote it.
- */
 /** Result of scanning log marks, including whether the read limit was hit. */
 export interface LogMarksResult {
   readonly marks: readonly LogMark[];
   readonly truncated: boolean;
 }
 
+/**
+ * Lists the ledger rows and multi-slot transaction parts the log of
+ * `sourceShard` wrote after `afterLsn`, up to the first record stamped
+ * after `untilAt` (or the end of the log, a gap, or a read limit). Each
+ * key appears once, with the earliest transaction that wrote it.
+ */
 export async function findLogMarks(
   bucket: R2Bucket,
   sourceShard: string,

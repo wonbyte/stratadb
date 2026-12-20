@@ -28,3 +28,16 @@ export declare function coordinatorOfSaga(
   sagaForReview(id: string): Promise<string | null>;
   resolveSaga(id: string, action: string, requestId: string): Promise<string>;
 };
+
+// Examples for migrations-at-start.dl: a constructor migrates; a method
+// that may run inside a transaction does not.
+declare function runMigrations(storage: object, migrations: object[]): number;
+
+export class MigratingCoordinator {
+  constructor(private readonly storage: object) {
+    runMigrations(storage, []);
+  }
+  badEnsureSchema(): void {
+    runMigrations(this.storage, []);
+  }
+}

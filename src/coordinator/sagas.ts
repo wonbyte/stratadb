@@ -95,6 +95,7 @@ import { budgetStub } from "../cluster/residency";
 import {
   ABSENT_HOLD_GRACE_MS,
   CLIENT_KEY_RETENTION_MS,
+  keysOf,
   type KvItem,
   type KvRead,
   type KvWrite,
@@ -621,13 +622,8 @@ function failureOf(error: unknown): Failure {
 }
 
 /** The keys a key-value action touches, written first, each once. */
-function keysOf(action: KvAction): string[] {
-  return [
-    ...new Set([
-      ...action.writes.map((write) => write.key),
-      ...action.reads.map((read) => read.key),
-    ]),
-  ];
+function actionKeys(action: KvAction): string[] {
+  return [...new Set(keysOf(action))];
 }
 
 /**
@@ -1328,7 +1324,7 @@ export class SagaEngine {
       return { kind: "failed", failure: failureOf(error) };
     }
     const restore = step.compensation.kind === "restore";
-    const items = await this.readItems(keysOf(action));
+    const items = await this.readItems(actionKeys(action));
     for (const read of conditions) {
       const now = items.get(read.key)?.version ?? null;
       if (now !== read.version) {
@@ -2322,7 +2318,7 @@ function stepView(step: Step): SagaStepView {
     kind: action.kind,
     state: step.state,
     ...(action.kind === "kv"
-      ? { keys: keysOf(action) }
+      ? { keys: actionKeys(action) }
       : { transfer: action.transfer }),
     ...(step.result?.versions === undefined
       ? {}
@@ -2335,7 +2331,7 @@ function stepView(step: Step): SagaStepView {
         }
       : {}),
     ...(compensation.kind === "kv"
-      ? { compensationKeys: keysOf(compensation) }
+      ? { compensationKeys: actionKeys(compensation) }
       : compensation.kind === "restore" && action.kind === "kv"
         ? { compensationKeys: action.writes.map((write) => write.key) }
         : {}),

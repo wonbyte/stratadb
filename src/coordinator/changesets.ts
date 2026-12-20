@@ -56,7 +56,7 @@ import type { Migration } from "../core/migrations";
 import { recoveryDueAt } from "../core/retry";
 import { callEachSlotPart, callOwner } from "../cluster/router";
 import type { FieldDiff } from "../core/json-diff";
-import { MAX_TXN_WRITES, type KvRead, type KvWrite } from "../kv/kv";
+import { keysOf, MAX_TXN_WRITES, type KvRead, type KvWrite } from "../kv/kv";
 import { isContention } from "../kv/txn";
 import { slotOf } from "../slots/partition";
 import {
@@ -921,10 +921,7 @@ export class ChangesetEngine {
       // key that refuses the commit should it still arrive (sent before
       // this object was reset, on its way to a shard the suspension has
       // not reached; THREAT-MODEL I64).
-      const together = [
-        ...writes.map((write) => write.key),
-        ...reads.map((read) => read.key),
-      ];
+      const together = keysOf({ writes, reads });
       try {
         decided = await callOwner(
           this.env,
@@ -1132,7 +1129,6 @@ export class ChangesetEngine {
     return rowsWritten > 0;
   }
 
-  /** An approved change set to its outcome. */
   /** Ends a change set applied, and logs it: at warn when unconfirmed. */
   private applied(id: string, committed: Committed, requestId: string): void {
     this.finish(id, "applied", { ...committed });

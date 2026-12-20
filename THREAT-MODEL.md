@@ -1773,3 +1773,12 @@ trusted-types 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff
   location (docs/deploying.md, "Data residency": chosen before the first deploy); a change within KV's
   propagation window, or while the first version still serves before any request, can create data in
   both (models `change_in_window`, `change_in_rollout`).
+- G11 A Durable Object costs nothing while idle, and its schema is current before it serves. A shard's
+  alarm is set only for work that is due: every write arms it (to ship the records the write logged), so
+  the alarm writes only under a test of whether anything is due, and an idle shard's alarm stays unset
+  once its log has shipped (an unguarded sweep once woke every shard each second, for ever). Each object
+  migrates when it starts, never from inside a transaction a refused request rolls back with the
+  migration in it. Enforced: `src/shard/shard.ts` `alarm`, the constructors of `ShardBase`, `Coordinator`
+  and `DirectoryStore`, `src/budget/budget.ts` `migrate`; modelled in `specs/shard-alarm.spock`
+  (`sweeps_always`); checked by semguard `alarm-writes-when-due` and `migrations-at-start`, and by
+  test/shard/shard.test.ts ("leaves no alarm set").

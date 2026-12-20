@@ -10,6 +10,34 @@ changes.
 
 ### Unreleased
 
+- **Fixed: an idle shard woke itself every second, for ever.** Its alarm
+  swept lost-leg tombstones in a write on every run, and every write arms
+  the alarm again, so a shard with nothing to do still ran its alarm once
+  a second. The sweep now runs only when a tombstone is due, and an idle
+  shard's alarm stays unset once its log has shipped. Modelled in
+  `specs/shard-alarm.spock` (`sweeps_always`); semguard
+  `alarm-writes-when-due` checks that the alarm writes only under a test
+  of whether anything is due, and `migrations-at-start` that objects
+  migrate only when they start (a coordinator checking its schema inside
+  a transaction could have lost the migration to a rollback).
+
+- **Faster: the write path, queues, listings and coordinators.** Every
+  key-value write collected its slot's expired values with a query that
+  read every version of the slot; shard migration 40 adds the index it
+  needs (`kv_versions_by_slot_expiry`), and indexes for a queue's live and
+  claimed items (`queue_items_live`, `queue_items_claimed_by_lapse`), so a
+  claim reads neither dead items nor every claimed one. A listing of keys
+  without values no longer reads the values. A single-key write reads its
+  current version once (it read it twice), and an idempotency key not
+  seen before costs one statement (it cost two). Coordinators migrate
+  their schema once, on start, instead of checking it on every call, and
+  so does a client's Budget object. The two two-phase commits (transfers,
+  multi-slot key-value commits) share one driver
+  (`src/coordinator/two-phase.ts`), which reads the record once per phase
+  (it read it three or four times). A token is hashed once per request,
+  and the deployment's own secrets once per isolate. A search across
+  shards checks which answers cover which slots in linear time.
+
 - **Fixed: a promotion whose sources could not all be fenced retried for
   ever.** A fence is refused on a slot holding a multi-slot transaction's
   part being decided, and a source may be out of reach; the Directory

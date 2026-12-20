@@ -40,10 +40,17 @@ import {
   type Failure,
   type Result,
 } from "../core/errors";
-import type { KvRead, KvWrite } from "../kv/kv";
+import { keysOf, type KvRead, type KvWrite } from "../kv/kv";
 import { splitBySlot, type KvPartRef, type KvPrepareOutcome } from "../kv/txn";
 import { errorFields, log, logRef } from "../core/log";
 import type { Migration } from "../core/migrations";
+import {
+  drive,
+  isTerminal,
+  runPhase,
+  type TwoPhaseEngine,
+  type TwoPhaseState,
+} from "./two-phase";
 import { recoveryDueAt } from "../core/retry";
 import { callOwner } from "../cluster/router";
 import { slotOf } from "../slots/partition";
@@ -132,10 +139,7 @@ export async function commitAs(
   commit: CommitAsRequest,
   requestId: string,
 ): Promise<CommittedAs> {
-  const keys = [
-    ...commit.writes.map((write) => write.key),
-    ...commit.reads.map((read) => read.key),
-  ];
+  const keys = keysOf(commit);
   const [first] = keys;
   if (first === undefined || commit.writes.length === 0) {
     throw new DomainError("invalid_request", "a commit writes nothing");
@@ -184,8 +188,7 @@ export async function commitAs(
   };
 }
 
-export type KvTxnState =
-  "preparing" | "committing" | "committed" | "aborting" | "aborted";
+export type KvTxnState = TwoPhaseState;
 
 interface KvTxnRecord {
   readonly txnId: string;
@@ -317,10 +320,6 @@ export interface KvEngineConfig {
   readonly maxPrepareRecoveryAttempts: number;
   readonly retentionMs: number;
   readonly nextAttempt: (previous: number) => number;
-}
-
-function isTerminal(state: KvTxnState): boolean {
-  return state === "committed" || state === "aborted";
 }
 
 function toRecord(row: Row): KvTxnRecord {
@@ -627,22 +626,24 @@ export class KvTxnEngine {
 
   /** Performs one phase; returns the state afterwards. Repeatable. */
   async advance(txnId: string): Promise<KvTxnState> {
-    const record = this.require(txnId);
-    switch (record.state) {
-      case "preparing":
-        await this.prepare(record);
-        break;
-      case "committing":
-        await this.finish(record, "committed");
-        break;
-      case "aborting":
-        await this.finish(record, "aborted");
-        break;
-      case "committed":
-      case "aborted":
-        break;
-    }
-    return this.require(txnId).state;
+    return (await runPhase(this.phasesOf(txnId), this.require(txnId))).state;
+  }
+
+  /** The transaction's part of the shared driver (two-phase.ts). */
+  private phasesOf(txnId: string): TwoPhaseEngine<KvTxnRecord> {
+    return {
+      read: () => this.require(txnId),
+      prepare: (record) => this.prepare(record),
+      finish: (record, terminal) => this.finish(record, terminal),
+      ended: () => {
+        this.sql.exec(
+          `UPDATE kv_txns SET due_at = COALESCE(purge_at, ?)
+           WHERE txn_id = ? AND state IN ('committed', 'aborted')`,
+          Date.now() + this.config.retentionMs,
+          txnId,
+        );
+      },
+    };
   }
 
   /** Transactions the alarm must look at now. */
@@ -734,28 +735,7 @@ export class KvTxnEngine {
   }
 
   private async drive(txnId: string, attempt?: number): Promise<KvTxnRecord> {
-    for (;;) {
-      const current = this.require(txnId);
-      if (attempt !== undefined && current.attempt !== attempt) {
-        return current;
-      }
-      // semguard: -typescript/no-await-in-loop -- multi-slot commit steps run in order: each advance reads the state the previous one stored
-      const state = await this.advance(txnId);
-      const now = this.require(txnId);
-      if (attempt !== undefined && now.attempt !== attempt) {
-        return now;
-      }
-      if (isTerminal(state)) {
-        break;
-      }
-    }
-    this.sql.exec(
-      `UPDATE kv_txns SET due_at = COALESCE(purge_at, ?)
-       WHERE txn_id = ? AND state IN ('committed', 'aborted')`,
-      Date.now() + this.config.retentionMs,
-      txnId,
-    );
-    return this.require(txnId);
+    return await drive(this.phasesOf(txnId), attempt);
   }
 
   private refOf(record: KvTxnRecord, part: KvTxnPart): KvPartRef {
@@ -838,10 +818,7 @@ export class KvTxnEngine {
             record.requestId,
           ),
         {
-          together: [
-            ...part.writes.map((write) => write.key),
-            ...part.reads.map((read) => read.key),
-          ],
+          together: keysOf(part),
         },
       );
       return { yes: true, outcome };

@@ -19,6 +19,7 @@ import {
   digestTables,
   LOGGED_TABLES,
   readBackupState,
+  hasUnshipped,
   unshippedCount,
   type BackupState,
   type TableDigest,
@@ -192,7 +193,7 @@ export abstract class ShardBackup extends ShardPlacement {
     await this.withShippingLock(async () => {
       while (
         readBackupState(this.sql).shippedLsn < targetLsn &&
-        unshippedCount(this.sql) > 0
+        hasUnshipped(this.sql)
       ) {
         // semguard: -typescript/no-await-in-loop -- the log is shipped one segment at a time, in LSN order, up to the target
         const shipped = await shipLog(bucket, this.shardName(), this.sql, 1);

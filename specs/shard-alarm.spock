@@ -1,0 +1,122 @@
+// A shard's alarm comes to rest once its work is done (src/shard/shard.ts
+// alarm, src/shard/base.ts write and scheduleAlarm).
+//
+// Every write of a shard runs through `write`, which arms the alarm (so
+// that the change records it logged are shipped). The alarm clears its
+// note of itself, runs its parts (among them the sweep of lost-leg
+// tombstones, a write), ships the log, and is set again only for work
+// still due. If a part of the alarm writes on every run, whether or not
+// anything is due, that write arms the alarm again: an idle shard wakes
+// itself every second, for ever (the bug fixed with the sweep's guard).
+//
+// What must hold (`comes_to_rest`): once the clients stop writing, the
+// alarm is eventually left unset.
+//
+// The sweeps:
+//   WhenDue  the code: the sweep runs only when a tombstone is due
+//            (nextLostLegExpiry).
+//   Always   the code before: every run swept, in a write
+//            (`sweeps_always`).
+//
+// Abstracted away: the other parts of the alarm (each runs, or sets the
+// alarm, only for work it has: in-doubt holds, expired keys, branches,
+// the export and the feeds), the delays (a tombstone is due as soon as
+// it exists; shipping takes one run), shipping failures, and the
+// contents of records.
+
+const WRITES: Int;
+
+type Sweep =
+    | WhenDue
+    | Always
+
+const SWEEP: Sweep;
+
+struct State {
+    // Client writes made, and whether one left a lost-leg tombstone.
+    writes: Int,
+    tombstones: Bool,
+    // Change records not yet shipped, and whether the alarm is set.
+    unshipped: Bool,
+    armed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State { writes: 0, tombstones: false, unshipped: false, armed: false }
+    }
+
+    // A client's write (with or without a lost leg): it logs a record
+    // and arms the alarm.
+    action client_write(self, leg: Bool) -> State {
+        require self.writes < WRITES;
+        Self {
+            writes: self.writes + 1,
+            tombstones: self.tombstones || leg,
+            unshipped: true,
+            armed: true,
+        }
+    }
+
+    // One run of the alarm: the sweep, shipping, then the alarm set again
+    // only for what is still due (scheduleAlarm).
+    action fire(self) -> State {
+        require self.armed;
+        let sweeps = match SWEEP {
+            WhenDue => self.tombstones,
+            Always => true,
+        };
+        // A sweep is a write, which arms the alarm (base.ts armShipping)
+        // whether or not it deleted anything. What it logged is shipped in
+        // the same run, as is everything logged before: nothing is left
+        // for scheduleAlarm to set the alarm for.
+        Self {
+            writes: self.writes,
+            tombstones: if sweeps { false } else { self.tombstones },
+            unshipped: false,
+            armed: sweeps,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.fire(),
+            any leg: Bool {
+                self.client_write(leg)
+            },
+        }
+    }
+
+    // ---- What must hold -----------------------------------------------------
+
+    fn writing_done(self) -> Bool {
+        self.writes == WRITES
+    }
+
+    fn at_rest(self) -> Bool {
+        !self.armed && !self.unshipped && !self.tombstones
+    }
+
+    fn comes_to_rest() -> Temporal {
+        leads_to(State::writing_done, State::at_rest)
+    }
+}
+
+// Two writes, with or without lost legs, the alarm firing whenever set.
+model fixed {
+    const WRITES = 2;
+    const SWEEP = WhenDue;
+    init = State::init;
+    next = State::next;
+    properties = [State::comes_to_rest];
+    fairness = [weakly_fair(fn(st: State) { st.fire() })];
+    deadlock = false;
+}
+
+// The code before the guard: each run's sweep arms the alarm again, and
+// it never rests.
+model sweeps_always {
+    ..fixed;
+    const SWEEP = Always;
+    expect = property(State::comes_to_rest);
+}

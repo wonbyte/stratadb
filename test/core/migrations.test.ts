@@ -115,11 +115,19 @@ describe("runMigrations", () => {
 
 describe("coordinator migration 7", () => {
   it("rebuilds kv_committed without a rowid, keeping its rows", async () => {
-    // An object that never ran a migration: the table as migration 6
-    // made it (its first statement alters kv_txns, made by migration 4).
+    // The table as migration 6 made it (its first statement alters kv_txns, made by migration 4).
     const stub = env.COORDINATOR.getByName(unique("migration-7"));
     await runInDurableObject(stub, (_instance: Coordinator, state) => {
       const sql = state.storage.sql;
+      // The coordinator migrated on construction: back to before it.
+      for (const { name } of sql
+        .exec<{ name: string }>(
+          `SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'`,
+        )
+        .toArray()) {
+        sql.exec(`DROP TABLE "${name}"`);
+      }
       sql.exec("CREATE TABLE kv_txns (txn_id TEXT PRIMARY KEY)");
       for (const statement of KV_COMMITTED_MIGRATION) sql.exec(statement);
       sql.exec(

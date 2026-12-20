@@ -87,7 +87,12 @@ import {
   DEFAULT_CLIENT,
   type ClientPolicy,
 } from "./clients";
-import { clientRequestIdOf, STATUS_BY_CODE, type RequestContext } from "./http";
+import {
+  clientRequestIdOf,
+  errorCodeOf,
+  STATUS_BY_CODE,
+  type RequestContext,
+} from "./http";
 import type { HeldBudget } from "./budget";
 
 /** How long an isolate trusts its client's last suspension answer. */
@@ -356,13 +361,20 @@ export function outcomeOfError(error: unknown): WriteOutcome {
 }
 
 /**
- * The outcome of a route that answered: its status and, for an error, the
- * code its body names (read from a copy, after the response is sent).
+ * The outcome of a route that answered: its status and, for an error, its
+ * code, as errorResponse noted it, or else as its body names it (read
+ * from a copy, after the response is sent).
  */
 export function outcomeOfResponse(response: Response): Promise<WriteOutcome> {
   const status = response.status;
   if (status < 400) {
     return Promise.resolve({ status, error: null });
+  }
+  // Most errors were built here by errorResponse, which notes their code:
+  // no copy of the body to parse.
+  const noted = errorCodeOf(response);
+  if (noted !== "") {
+    return Promise.resolve({ status, error: noted });
   }
   const copy = response.clone();
   return (async () => {

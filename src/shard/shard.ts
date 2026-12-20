@@ -64,7 +64,7 @@ import {
   type ExportBatchReport,
   type ExportSink,
 } from "../backup/export";
-import { dueHolds, sweepLostLegs } from "../ledger/holds";
+import { dueHolds, nextLostLegExpiry, sweepLostLegs } from "../ledger/holds";
 import { collectGarbage, slotsWithExpiredKeys } from "../kv/kv";
 import { dueParts } from "../kv/txn";
 import {
@@ -193,9 +193,14 @@ export class Shard extends ShardFeeds {
       log("error", "in-doubt resolution failed", errorFields(error));
     }
     try {
-      this.write(() =>
-        sweepLostLegs(this.sql, Date.now(), LOST_LEG_SWEEP_BATCH),
-      );
+      // Only when one is due: a write arms the alarm again (base.ts), so
+      // an unconditional sweep would wake an idle shard every second.
+      const lostLegDue = nextLostLegExpiry(this.sql);
+      if (lostLegDue !== null && lostLegDue <= Date.now()) {
+        this.write(() =>
+          sweepLostLegs(this.sql, Date.now(), LOST_LEG_SWEEP_BATCH),
+        );
+      }
     } catch (error) {
       log("error", "lost-leg sweep failed", errorFields(error));
     }

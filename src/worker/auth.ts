@@ -64,6 +64,46 @@ async function secretsMatch(
   return crypto.subtle.timingSafeEqual(presentedHash, expectedHash);
 }
 
+/**
+ * The digests of the deployment's own secrets, per environment object, so
+ * that a request hashes only the token it presents. Only finished digests
+ * are kept, never the promise of one (see `tokensChecked`). Whether a
+ * digest was known takes the same time whatever token was presented.
+ */
+const secretDigests = new WeakMap<object, Map<string, ArrayBuffer>>();
+
+async function digestOfSecret(
+  env: Cloudflare.Env,
+  secret: string,
+): Promise<ArrayBuffer> {
+  let digests = secretDigests.get(env);
+  if (digests === undefined) {
+    digests = new Map();
+    secretDigests.set(env, digests);
+  }
+  const known = digests.get(secret);
+  if (known !== undefined) return known;
+  const digest = await sha256(secret);
+  digests.set(secret, digest);
+  return digest;
+}
+
+/**
+ * `secretsMatch` for a presented token, hashed once by the caller, and
+ * one of the deployment's secrets.
+ */
+async function matchesSecret(
+  env: Cloudflare.Env,
+  presentedHash: Promise<ArrayBuffer>,
+  expected: string,
+): Promise<boolean> {
+  const [presented, secret] = await Promise.all([
+    presentedHash,
+    digestOfSecret(env, expected),
+  ]);
+  return crypto.subtle.timingSafeEqual(presented, secret);
+}
+
 /** Which secret a route is protected by. */
 export type TokenScope = "api" | "admin";
 
@@ -301,12 +341,16 @@ async function authenticate(
     delegatedAllowed && presented !== undefined && looksLikeJwt(presented);
   const delegated =
     oauth && presented !== undefined && looksLikeOAuthToken(presented);
+  // The presented token is hashed once, for both of the secrets.
+  const presentedHash = presented === undefined ? undefined : sha256(presented);
   const [current, upcoming, client, child] =
-    presented === undefined
+    presented === undefined || presentedHash === undefined
       ? [false, false, null, null]
       : await Promise.all([
-          secretsMatch(presented, expected),
-          next ? secretsMatch(presented, next) : Promise.resolve(false),
+          matchesSecret(env, presentedHash, expected),
+          next
+            ? matchesSecret(env, presentedHash, next)
+            : Promise.resolve(false),
           scope === "api"
             ? oidc
               ? clientOfOidcToken(env, presented, requestId, beforeLookup)

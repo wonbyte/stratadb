@@ -71,7 +71,7 @@ import {
   type SagaWrite,
   type TransferAction,
 } from "../coordinator/sagas";
-import { MAX_TXN_READS, MAX_TXN_WRITES } from "../kv/kv";
+import { keysOf, MAX_TXN_READS, MAX_TXN_WRITES } from "../kv/kv";
 import type { TransferRequest } from "../ledger/ledger";
 import {
   isObject,
@@ -446,12 +446,7 @@ function actionsOf(steps: readonly SagaStepPlan[]): SagaAction[] {
 
 /** A key-value action's keys (written, then read). */
 function kvKeys(action: SagaAction): string[] {
-  return action.kind === "kv"
-    ? [
-        ...action.writes.map((write) => write.key),
-        ...action.reads.map((read) => read.key),
-      ]
-    : [];
+  return action.kind === "kv" ? keysOf(action) : [];
 }
 
 /**
