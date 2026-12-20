@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a transfer's budget given back after the
+  server's own retry.** A transfer (or a saga's start) whose first send
+  committed and lost its answer was retried inside the Worker, answered
+  replayed, and its reservation given back as if an earlier request had
+  counted it: the money moved uncounted. A replay now gives the
+  reservation back only when the call that answered it was sent once.
+  A test also no longer leaves to chance which shard a missing account
+  of "gives back a transfer that moved nothing" lands on.
 - **Fixed (security audit): minted tokens of an earlier client of the
   same name were listed and counted.** `GET /tokens` and the 100-token
   cap counted every live token under the name, so a client deleted and

@@ -26,6 +26,7 @@ import {
 import { clearClientCache, clientOfToken } from "../../src/worker/clients";
 import { DomainError } from "../../src/core/errors";
 import { clearSuspensionCache } from "../../src/worker/gate";
+import { losingFirstAnswer } from "../support/chaos";
 import { auditAll } from "../support/cluster";
 import {
   call,
@@ -509,6 +510,43 @@ describe("budgets", () => {
     });
   });
 
+  it("keeps the count of a transfer whose own first send committed and lost its answer", async () => {
+    const agent = await createClient({ budget: { transferMinorPerDay: 300 } });
+    const { from, to } = await accounts();
+    // The coordinator's first run commits, then its answer is lost: the
+    // Worker's retry finds the transfer done and answers it replayed.
+    const lossy = losingFirstAnswer(env.COORDINATOR, "run");
+    const request = new Request("https://stratadb.test/ledger/transfers", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${agent.token}`,
+        "content-type": "application/json",
+        "idempotency-key": unique("lost"),
+      },
+      body: JSON.stringify({ fromAccount: from, toAccount: to, amount: 200 }),
+    }) as Parameters<typeof worker.fetch>[0];
+    const context = createExecutionContext();
+    const response = await worker.fetch(
+      request,
+      { ...env, COORDINATOR: lossy.namespace },
+      context,
+    );
+    await waitOnExecutionContext(context);
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    await response.body?.cancel();
+    expect(lossy.calls()).toBe(2);
+    expect(await balanceOf(to)).toBe(200);
+    const who = await (
+      await as(agent.token, "GET", "/whoami")
+    ).json<{
+      budget: { client: { transfer: { used: number } } };
+    }>();
+    expect(who.budget.client.transfer.used).toBe(200);
+    const over = await transferAs(agent.token, unique("over"), from, to, 101);
+    expect(over.status).toBe(429);
+    await over.body?.cancel();
+  });
+
   it("counts a transfer id used again between other accounts, or for another amount", async () => {
     const agent = await createClient({ budget: { transferMinorPerDay: 300 } });
     const { from, to } = await accounts();
@@ -571,7 +609,8 @@ describe("budgets", () => {
       agent.token,
       unique("missing"),
       from,
-      unique("nobody"),
+      // On another shard than `from`: the coordinator's path, every time.
+      uniqueOnShard("nobody", "shard-1"),
       250,
     );
     expect(missing.status).toBe(422);

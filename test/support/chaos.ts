@@ -187,3 +187,42 @@ export async function withClientRetries(
   }
   return null;
 }
+
+/**
+ * A namespace whose stubs' first call of `method` does its work, then
+ * loses its answer (a retryable error), as a reset object would: the
+ * caller's own retry then finds the work done. `calls` counts every call
+ * of `method`.
+ */
+export function losingFirstAnswer<N extends DurableObjectNamespace>(
+  namespace: N,
+  method: string,
+): { readonly namespace: N; readonly calls: () => number } {
+  let calls = 0;
+  const lossy = new Proxy(namespace, {
+    get(target, property) {
+      if (property !== "getByName") {
+        return Reflect.get(target, property) as unknown;
+      }
+      return (name: string) =>
+        new Proxy(target.getByName(name), {
+          get(stub, name) {
+            if (name !== method) {
+              return Reflect.get(stub, name) as unknown;
+            }
+            return async (...args: unknown[]): Promise<unknown> => {
+              calls += 1;
+              const result = await (
+                stub as unknown as Record<string, RpcMethod>
+              )[method]?.(...args);
+              if (calls === 1) {
+                throw transientError("injected: answer lost");
+              }
+              return result;
+            };
+          },
+        });
+    },
+  });
+  return { namespace: lossy, calls: () => calls };
+}

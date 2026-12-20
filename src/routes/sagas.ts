@@ -624,11 +624,17 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
   );
   const { held, reservations } = await reserveSagaBudget(ctx, parsed.steps);
   let outcome: { saga: SagaView; replayed: boolean };
+  // A replay answered to a second send may be of this request's own first
+  // send, which started the saga and lost its answer: its count stands.
+  let retried = false;
   try {
     outcome = unwrap(
       await withRetry(
-        async (): Promise<Result<{ saga: SagaView; replayed: boolean }>> =>
-          await sagaCoordinatorFor(ctx.env, ctx.client).startSaga(
+        async (
+          attempt,
+        ): Promise<Result<{ saga: SagaView; replayed: boolean }>> => {
+          retried = attempt > 1;
+          return await sagaCoordinatorFor(ctx.env, ctx.client).startSaga(
             {
               client: ctx.client,
               idempotencyKey,
@@ -645,7 +651,8 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
               reservations,
             },
             ctx.requestId,
-          ),
+          );
+        },
       ),
     );
   } catch (error) {
@@ -654,7 +661,7 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
     }
     throw error;
   }
-  if (outcome.replayed) {
+  if (outcome.replayed && !retried) {
     // Counted when it was started, if in this window.
     await releaseBudget(ctx, held);
   }

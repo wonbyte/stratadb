@@ -423,7 +423,9 @@ window resets. What counts:
   it is not counted again. A transfer refused for a definite reason
   (`insufficient_funds`, `account_not_found`, `forbidden`,
   `idempotency_conflict`, ...) is given back, and so is a replay of one
-  moved on an earlier day. A transfer waiting for approval counts, and a
+  moved on an earlier day (not a replay the server's own retry of this
+  request met, after its first send moved the money and lost the
+  answer: that stays counted, and so does a saga's start). A transfer waiting for approval counts, and a
   rejected or expired one is not given back: be conservative with what
   may have been asked.
 - The counters live in a Durable Object per client, the one that also
