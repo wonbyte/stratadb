@@ -69,7 +69,7 @@
 
 import { MAX_SAGA_STEPS } from "../core/limits";
 import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
-import { loadConfig } from "../core/config";
+import { loadConfig, storedConfig } from "../core/config";
 import {
   DomainError,
   type ErrorCode,
@@ -612,6 +612,17 @@ function isEnded(state: SagaState): boolean {
 }
 
 /** A step held back because its credential's records could not be read. */
+/**
+ * A saga started through an OAuth grant while OAuth is turned off: its
+ * next step waits, as the grant's requests are refused, until OAuth is
+ * on again (the grant still stands) or the saga's deadline compensates.
+ */
+const OAUTH_OFF: Failure = {
+  code: "unavailable",
+  reason:
+    "the saga was started through an OAuth grant and OAuth is turned off; tried again later",
+};
+
 const CREDENTIAL_UNCHECKED: Failure = {
   code: "unavailable",
   reason:
@@ -1077,8 +1088,13 @@ export class SagaEngine {
     }
     if (current.state === "pending" || held) {
       const lapse = await this.lapse(row, false);
-      if (lapse === "unknown") {
-        this.retryLater(row, current.idx, CREDENTIAL_UNCHECKED, "error");
+      if (lapse === "unknown" || lapse === "oauth_off") {
+        this.retryLater(
+          row,
+          current.idx,
+          lapse === "unknown" ? CREDENTIAL_UNCHECKED : OAUTH_OFF,
+          "error",
+        );
         return "wait";
       }
       if (lapse !== null) {
@@ -1939,9 +1955,19 @@ export class SagaEngine {
   private async lapse(
     row: SagaRow,
     clientOnly: boolean,
-  ): Promise<CredentialLapse | "unknown"> {
+  ): Promise<CredentialLapse | "unknown" | "oauth_off"> {
     const credential = JSON.parse(row.credential) as RecordedCredential;
     try {
+      // An OAuth grant's requests are refused while OAuth is off, so its
+      // saga takes no step either. Read as stored, never the fallback a
+      // KV outage gives, which would read as off.
+      if (
+        !clientOnly &&
+        credential.grantId !== null &&
+        !(await storedConfig(this.env)).oauthEnabled
+      ) {
+        return "oauth_off";
+      }
       return await credentialLapse(
         this.env,
         row.client,

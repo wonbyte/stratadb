@@ -1169,7 +1169,10 @@ could at once (most sagas end within the request):
   started the saga must still stand: if the client was deleted, the
   minted token revoked (or expired), or the OAuth grant revoked, the
   saga is cancelled (`cancel: "credential"`) and compensates; its
-  compensations need only the client. If the client is suspended, the
+  compensations need only the client. A saga started through an OAuth
+  grant takes no step while `oauthEnabled` is off (the step's error is
+  `unavailable`, tried again later), and goes on once it is on again, or
+  compensates at its deadline. If the client is suspended, the
   saga **pauses** (`waiting: "client_suspended"`), forward or
   compensating, and goes on once the client is resumed.
 - **Budgets.** At submission the request counts one write against a
@@ -2331,9 +2334,11 @@ which is where an MCP client starts.
   token's positive answer that long, never a refusal). [Suspending](#suspending-a-client) the client
   refuses its OAuth callers' requests too (but `initialize` and
   `tools/list`), without revoking anything. Turning `oauthEnabled` off refuses
-  every OAuth token at once (within the configuration's 90 seconds). A
+  every OAuth token at once (within the configuration's 90 seconds), and
+  revokes nothing: turned on again, every grant not revoked works again,
+  so to end a grant for good revoke it. A
   grant made with `API_TOKEN` (client `default`) is revoked only from
-  `/admin` or by turning OAuth off; rotating `API_TOKEN` does not revoke it,
+  `/admin`; rotating `API_TOKEN` does not revoke it,
   so the rotation ([deploying](deploying.md#tokens)) ends with
   `DELETE /admin/oauth/grants/default`.
 - **Tokens from before 0.next.** Codes and tokens issued before the

@@ -823,7 +823,9 @@ and the docs site do not ship in the Worker.
   redirect URI, PKCE challenge, state, resource), the consent form (a data token, narrowing), token requests
   (code, verifier, refresh token), the `Authorization` header of `/mcp`
 - off by default: served only while the runtime configuration's `oauthEnabled` is on (an operator action,
-  P5); with it off these paths are routed like any other (401, then 404) and no OAuth token is accepted.
+  P5); with it off these paths are routed like any other (401, then 404), no OAuth token is accepted and a
+  saga started through a grant takes no step. Turning it off revokes nothing: on again, every grant not
+  revoked works again, so a grant is ended for good only by revoking it.
 - threats considered:
   - Phishing the consent: an attacker registers a client named like a trusted one and sends a person the
     authorization link. The page names the application as it registered itself and the host it will send

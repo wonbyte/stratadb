@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a saga through OAuth while OAuth is off.** A
+  saga started through an OAuth grant went on taking steps after the
+  operator turned `oauthEnabled` off; it now waits (its step's error is
+  `unavailable`) until OAuth is on again, or compensates at its deadline.
+  The docs no longer call the switch a revocation: it refuses OAuth tokens
+  while off and revokes nothing.
 - **Changed (security audit): a Workers OIDC token may not mint tokens.**
   `POST /tokens` with one answers 403 `forbidden`: a minted token would
   outlive it, and the issuer or key it was trusted by, by up to a day.

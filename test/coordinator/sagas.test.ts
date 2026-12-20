@@ -847,7 +847,24 @@ describe("a deadline, a large value, retention and a deleted client", () => {
 });
 
 describe("the credential that started it", () => {
+  /** OAuth turned on or off, as an operator does. */
+  async function oauth(on: boolean): Promise<void> {
+    const response = await call("/admin/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...DEFAULT_CONFIG, oauthEnabled: on }),
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    clearConfigCache();
+  }
+
+  afterEach(async () => {
+    await oauth(false);
+  });
+
   it("compensates, never runs on, once the OAuth grant made with API_TOKEN is revoked", async () => {
+    await oauth(true);
     const key = `{${unique("grant")}}:k`;
     const id = await withEngine(env, async (engine) => {
       const base = submission([kvStep([{ key, value: "v" }])]);
@@ -866,6 +883,33 @@ describe("the credential that started it", () => {
     const ended = await view(id);
     expect(ended).toMatchObject({ state: "compensated", cancel: "credential" });
     expect(ended.failure?.reason).toContain("grant_revoked");
+    expect(await read(key)).toBeNull();
+  });
+
+  it("takes no step through an OAuth grant while OAuth is off, and goes on once it is on", async () => {
+    const key = `{${unique("off")}}:k`;
+    const grantId = unique("grant-id");
+    const id = await withEngine(env, async (engine) => {
+      const base = submission([kvStep([{ key, value: "v" }])]);
+      const started = engine.submit(
+        { ...base, credential: { ...base.credential, grantId } },
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const held = await view(id);
+    expect(held.state).toBe("running");
+    expect(held.steps[0]?.error?.reason).toContain("OAuth is turned off");
+    expect(await read(key)).toBeNull();
+    // On again: the grant is checked, and this one (never made) does not
+    // stand, so the saga compensates rather than run on.
+    await oauth(true);
+    await withEngine(env, (engine) => engine.drive(id, "recovery"));
+    expect(await view(id)).toMatchObject({
+      state: "compensated",
+      cancel: "credential",
+    });
     expect(await read(key)).toBeNull();
   });
 
