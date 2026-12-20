@@ -760,7 +760,9 @@ const LIVE: readonly Scenario[] = [
           retry: async (decision, error) =>
             error.retryAfter !== null &&
             decision.waitSeconds === error.retryAfter &&
-            error.retryAfter > 1
+            // At least a second: a write refused in the window's last
+            // second is told 1 (CI met it at 18:59:59 UTC).
+            error.retryAfter >= 1
               ? "backed_off"
               : "escalated",
         },
