@@ -20,6 +20,7 @@ import type { Account } from "../../src/ledger/ledger";
 import {
   clearChildCache,
   clientOfChildToken,
+  listChildren,
   mintChild,
 } from "../../src/worker/delegation";
 import { clearClientCache, clientOfToken } from "../../src/worker/clients";
@@ -933,6 +934,41 @@ describe("tokens for sub-agents", () => {
         { ttlSeconds: 600 },
       ),
     ).rejects.toThrow(DomainError);
+  });
+
+  it("neither lists nor counts a token an earlier record of the name minted", async () => {
+    const parent = await createClient(DELEGATING, { keys: ["team/"] });
+    const caller = await clientOfToken(env, parent.token);
+    expect(caller).not.toBeNull();
+    if (caller === null) {
+      return;
+    }
+    // Left behind by a client deleted under this name, its revocation
+    // unfinished: not this record's.
+    const stale = await mintChild(
+      env,
+      {
+        name: parent.name,
+        scope: caller.scope,
+        policy: caller.policy,
+        createdAt: caller.createdAt - 1,
+      },
+      { ttlSeconds: 600 },
+    );
+    const listed = await as(parent.token, "GET", "/tokens");
+    expect(listed.status).toBe(200);
+    const { tokens } = await listed.json<{
+      tokens: { id: string; parentCreatedAt?: number }[];
+    }>();
+    expect(tokens.map((token) => token.id)).not.toContain(stale.id);
+    expect(
+      (await listChildren(env, parent.name, caller.createdAt)).map(
+        (child) => child.id,
+      ),
+    ).not.toContain(stale.id);
+    const all = await listChildren(env, parent.name);
+    expect(all.map((child) => child.id)).toContain(stale.id);
+    expect(all.every((child) => !("parentCreatedAt" in child))).toBe(true);
   });
 
   it("refuses a scope or budget wider than its own", async () => {

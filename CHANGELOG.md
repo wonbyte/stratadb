@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): minted tokens of an earlier client of the
+  same name were listed and counted.** `GET /tokens` and the 100-token
+  cap counted every live token under the name, so a client deleted and
+  made again saw (and was capped by) tokens the old record minted, which
+  no longer work. A minted token's KV metadata now keeps the parent
+  record's creation time, and both filter on it; tokens minted before
+  this are listed as before until they expire.
 - **Fixed (security audit): a branch outlived its client.** Branches,
   their `Idempotency-Key` records and the per-client branch cap were
   keyed by the client's name alone, so a client deleted and made again

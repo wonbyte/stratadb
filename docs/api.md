@@ -453,7 +453,7 @@ own:
   minter is read-only. Anything wider is refused, 403 `forbidden`.
 - `budget`: each figure at most the minter's. The minted token's writes
   and transfers count against its own budget and its client's.
-- `ttlSeconds`: 60 to 86,400 (default 3,600). At its expiry it answers 401. A client may hold 100 live minted tokens.
+- `ttlSeconds`: 60 to 86,400 (default 3,600). At its expiry it answers 401. A client may hold 100 live minted tokens. A client deleted and made again under its name starts again: the old record's tokens no longer work, and are neither listed nor counted.
 - A minted token authenticates as its client (`client` in `/whoami` is
   the client's name, with `delegatedFrom` and `expiresAt`): the client's
   rate limit, metrics, idempotency keys and approvals. Its id appears in

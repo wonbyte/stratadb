@@ -94,6 +94,14 @@ export interface ChildInfo {
   readonly budget: BudgetPolicy | null;
 }
 
+/**
+ * A child's KV metadata: what its parent lists, and the parent record's
+ * creation time (absent on tokens minted before it was kept there).
+ */
+interface ChildMetadata extends ChildInfo {
+  readonly parentCreatedAt?: number;
+}
+
 interface ChildRecord extends ChildInfo {
   readonly hash: string;
   /** The parent's creation time: a parent created again revokes it. */
@@ -338,7 +346,7 @@ export async function mintChild(
       "this client has no record to mint under",
     );
   }
-  const live = await listChildren(env, parent.name);
+  const live = await listChildren(env, parent.name, parentCreatedAt);
   if (live.length >= MAX_CHILDREN) {
     throw new DomainError(
       "forbidden",
@@ -375,7 +383,7 @@ export async function mintChild(
     // KV deletes it a minute after it stops working; until then the
     // expiry check refuses it.
     expiration: Math.ceil(info.expiresAt / 1_000) + 60,
-    metadata: info,
+    metadata: { ...info, parentCreatedAt } satisfies ChildMetadata,
   });
   return { ...info, token, delegatedFrom: parent.name };
 }
@@ -421,17 +429,17 @@ async function mintRelease(
   }
 }
 
-/** The live child tokens of `parent`, oldest first. Never a secret. */
-export async function listChildren(
+/** The live children's metadata under `parent`'s name, oldest first. */
+async function liveMetadata(
   env: Cloudflare.Env,
   parent: string,
-): Promise<ChildInfo[]> {
-  const children: ChildInfo[] = [];
+): Promise<ChildMetadata[]> {
+  const children: ChildMetadata[] = [];
   const now = Date.now();
   let cursor: string | undefined;
   do {
     // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page
-    const page = await env.CONFIG.list<ChildInfo>({
+    const page = await env.CONFIG.list<ChildMetadata>({
       prefix: `${KV_PREFIX}${parent}:`,
       ...(cursor === undefined ? {} : { cursor }),
     });
@@ -446,27 +454,69 @@ export async function listChildren(
   return children.sort((a, b) => a.createdAt - b.createdAt);
 }
 
+/** What a parent is shown of a child: never `parentCreatedAt`. */
+function infoOf(child: ChildMetadata): ChildInfo {
+  return {
+    id: child.id,
+    label: child.label,
+    createdAt: child.createdAt,
+    expiresAt: child.expiresAt,
+    scope: child.scope,
+    budget: child.budget,
+  };
+}
+
+/**
+ * The live child tokens of `parent`, oldest first. Never a secret. Given
+ * the parent record's creation time, a token an earlier client of the
+ * same name minted is not listed (nor counted against MAX_CHILDREN); one
+ * minted before the metadata kept that time is, as before.
+ */
+export async function listChildren(
+  env: Cloudflare.Env,
+  parent: string,
+  parentCreatedAt: number | null = null,
+): Promise<ChildInfo[]> {
+  return (await liveMetadata(env, parent))
+    .filter(
+      (child) =>
+        parentCreatedAt === null ||
+        child.parentCreatedAt === undefined ||
+        child.parentCreatedAt === parentCreatedAt,
+    )
+    .map(infoOf);
+}
+
 /**
  * The live child tokens minted under the client record created at
  * `parentCreatedAt`: a token an earlier client of the same name minted
  * (left behind if its revocation did not finish) is not this one's, and
- * does not work for it either (`clientOfChildToken`). Reads each record:
- * at most MAX_CHILDREN KV reads. For the operator's view of a client.
+ * does not work for it either (`clientOfChildToken`). Reads the record
+ * of a child whose metadata does not say: at most MAX_CHILDREN KV reads.
+ * For the operator's view of a client.
  */
 export async function childrenOfRecord(
   env: Cloudflare.Env,
   parent: string,
   parentCreatedAt: number,
 ): Promise<ChildInfo[]> {
-  const children = await listChildren(env, parent);
+  const children = await liveMetadata(env, parent);
   const records = await Promise.all(
     children.map((child) =>
-      env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), { type: "json" }),
+      child.parentCreatedAt === undefined
+        ? env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), {
+            type: "json",
+          })
+        : null,
     ),
   );
-  return children.filter(
-    (_, index) => records[index]?.parentCreatedAt === parentCreatedAt,
-  );
+  return children
+    .filter(
+      (child, index) =>
+        (child.parentCreatedAt ?? records[index]?.parentCreatedAt) ===
+        parentCreatedAt,
+    )
+    .map(infoOf);
 }
 
 /** Revokes one child token. Idempotent. */
