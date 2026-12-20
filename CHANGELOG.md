@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a change set outlived its proposer's
+  credential.** An approved change set is now applied only if the
+  credential that proposed it still stands, as a saga's step is: a
+  revoked or expired minted token, a revoked OAuth grant, a client
+  deleted or created again, or a rotated `API_TOKEN` value ends it
+  `conflicted` (`failure.code` `forbidden`), nothing written. Kept in a
+  new nullable column (coordinator migration 14); change sets staged
+  before it are applied as before.
 - **Fixed (security audit): a saga outlived an `API_TOKEN` rotation.** A
   saga started with `API_TOKEN` now keeps a 64-bit fingerprint of the
   value presented, and compensates at its next step once neither

@@ -1102,7 +1102,9 @@ and the docs site do not ship in the Worker.
     and deleted again counts as changed): ONE commit (on one shard, or a
     multi-slot commit of the coordinator, I8), with a read condition per key, under the idempotency key
     `@@changeset:<id>` that no client can send (`idempotency-keys-client-scoped`). Otherwise the change set
-    ends `conflicted` and nothing is written. An unknown outcome leaves it `approved` for the alarm, which
+    ends `conflicted` and nothing is written; so does one whose proposer's credential no longer stands
+    when it is applied (`credentialLapse`, as for a saga's step, I75; kept since coordinator migration 14,
+    none for one staged before). An unknown outcome leaves it `approved` for the alarm, which
     repeats the same commit (replayed if it was applied). A commit across slots that the coordinator
     answers `transaction_not_prepared` (decided, but the record of some part gone: purged, or lost to a restored copy rolled back before its prepare) is not sent again: the
     change set ends `applied` with that `failure` and a null version for each key of a part whose record is gone (some parts or all), for the operator to check those keys; a resume that finds the stand-in record of a release while the client was suspended (I64) ends it `conflicted` with `client_suspended`. The writes are attributed to the proposing

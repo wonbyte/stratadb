@@ -448,7 +448,7 @@ export const SETTLED_FINGERPRINT_PREFIX = "settled:";
  * write), so that the commit, should it still arrive (sent before, still
  * on its way), is refused `idempotency_conflict` and writes nothing. For
  * a change set whose proposer is suspended (coordinator/changesets.ts
- * settleSuspended, THREAT-MODEL.md I64). Asked again, it answers the
+ * settleRefused, THREAT-MODEL.md I64). Asked again, it answers the
  * same. The stand-in is an idempotency record like any: logged, moved
  * with its slot, kept CLIENT_KEY_RETENTION_MS.
  */

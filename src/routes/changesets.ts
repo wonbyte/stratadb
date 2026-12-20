@@ -260,6 +260,12 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
         await coordinatorFor(ctx.env, idempotencyKey).proposeChangeset({
           proposedFrom: "direct",
           client: ctx.client,
+          credential: {
+            clientCreatedAt: ctx.clientCreatedAt ?? null,
+            tokenId: ctx.delegation?.id ?? null,
+            grantId: ctx.grantId ?? null,
+            secretFingerprint: ctx.secretFingerprint ?? null,
+          },
           idempotencyKey,
           fingerprint,
           ttlMs: proposal.ttlSeconds * MILLISECONDS_PER_SECOND,

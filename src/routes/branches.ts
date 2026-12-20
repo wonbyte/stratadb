@@ -553,6 +553,12 @@ async function submit(
         await coordinatorFor(ctx.env, proposalKey).proposeChangeset({
           proposedFrom: `branch:${id}`,
           client: ctx.client,
+          credential: {
+            clientCreatedAt: ctx.clientCreatedAt ?? null,
+            tokenId: ctx.delegation?.id ?? null,
+            grantId: ctx.grantId ?? null,
+            secretFingerprint: ctx.secretFingerprint ?? null,
+          },
           idempotencyKey: proposalKey,
           fingerprint: proposal.fingerprint,
           ttlMs: proposal.ttlSeconds * MILLISECONDS_PER_SECOND,

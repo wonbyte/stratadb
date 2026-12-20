@@ -42,7 +42,18 @@
 
 import { PENDING_LIST_LIMIT } from "../core/limits";
 import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
-import { admitAtGate, finishAtGate, type GateFacts } from "./gate";
+import {
+  admitAtGate,
+  finishAtGate,
+  liveGrantIds,
+  type GateFacts,
+} from "./gate";
+import {
+  credentialLapse,
+  parseRecordedCredential,
+  type CredentialLapse,
+  type RecordedCredential,
+} from "../core/credentials";
 import {
   capture,
   DomainError,
@@ -184,6 +195,14 @@ export interface ChangesetProposal {
    */
   readonly proposedFrom?: string;
   readonly client: string;
+  /**
+   * The proposer's credential, checked again before an approved change
+   * set is applied (`credentialLapse`): a client deleted or created again,
+   * a minted token revoked or expired, an OAuth grant revoked or an
+   * `API_TOKEN` value rotated away since gets nothing applied. Absent from
+   * an older Worker: stored as none, and not checked, as before.
+   */
+  readonly credential?: RecordedCredential;
   /** The client-scoped Idempotency-Key (scope.ts storedIdempotencyKey). */
   readonly idempotencyKey: string;
   readonly fingerprint: string;
@@ -276,6 +295,16 @@ export const DISCARDS_MIGRATION: Migration["statements"] = [
    ON changeset_discards (expires_at)`,
 ];
 
+/**
+ * The coordinator migration that keeps the proposer's credential (version
+ * 14; ChangesetProposal.credential): a nullable column, which code from
+ * before never names; a row it stages has none, and is applied unchecked,
+ * as before (expand-then-contract).
+ */
+export const CREDENTIAL_MIGRATION: Migration["statements"] = [
+  "ALTER TABLE changesets ADD COLUMN credential TEXT",
+];
+
 /** The coordinator migration that adds change sets (version 10). */
 export const CHANGESETS_MIGRATION: Migration["statements"] = [
   `CREATE TABLE changesets (
@@ -322,6 +351,8 @@ type ChangesetRow = {
   result: string | null;
   attempts: number;
   note: string | null;
+  /** JSON of a RecordedCredential; null when staged by an older Worker. */
+  credential?: string | null;
 };
 
 type WriteRow = {
@@ -356,7 +387,7 @@ interface Committed {
  * A commit refused for its own key: under `@@changeset:<id>`, which no
  * client can send and which carries one fingerprint, the only record that
  * refuses it is the stand-in a release while the client was suspended
- * left on its shard (settleSuspended; kv.ts settleCommitKey). The change
+ * left on its shard (settleRefused; kv.ts settleCommitKey). The change
  * set then ends as that release meant: `client_suspended`.
  */
 function settledOrAs(
@@ -486,8 +517,9 @@ export class ChangesetEngine {
         const expiresAt = now + proposal.ttlMs;
         this.sql.exec(
           `INSERT INTO changesets (id, client, idempotency_key, fingerprint,
-             state, created_at, expires_at, diff, due_at, proposed_from)
-           VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+             state, created_at, expires_at, diff, due_at, proposed_from,
+             credential)
+           VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
           id,
           proposal.client,
           proposal.idempotencyKey,
@@ -497,6 +529,9 @@ export class ChangesetEngine {
           JSON.stringify(proposal.diff),
           expiresAt,
           proposal.proposedFrom ?? null,
+          proposal.credential === undefined
+            ? null
+            : JSON.stringify(proposal.credential),
         );
         proposal.writes.forEach((write, index) => {
           this.sql.exec(
@@ -674,7 +709,7 @@ export class ChangesetEngine {
    * are one admission, which `suspend` waits for, and a suspension that
    * comes after an operator's check is not missed. A proposer suspended
    * by then gets nothing applied that was not decided already
-   * (`settleSuspended`). Applied or a definite refusal ends it; an
+   * (`settleRefused`), nor one whose credential no longer stands. Applied or a definite refusal ends it; an
    * unknown outcome (the gate or a shard not reached) leaves it approved,
    * due again after a backoff (the alarm repeats it): it fails closed.
    * One run at a time per change set in this object. Never throws.
@@ -745,9 +780,34 @@ export class ChangesetEngine {
       error: "unavailable",
     };
     try {
+      const lapse = await this.lapse(row);
+      if (lapse !== null) {
+        await this.settleRefused(
+          row,
+          txnId,
+          reads,
+          kvWrites,
+          requestId,
+          new DomainError(
+            "forbidden",
+            `the credential that proposed this change set no longer stands (${lapse}), so its writes were not applied; nothing was written`,
+          ),
+        );
+        return;
+      }
       const gate = await this.admit(row, requestId, facts, writes.length);
       if (gate === "suspended") {
-        await this.settleSuspended(row, txnId, reads, kvWrites, requestId);
+        await this.settleRefused(
+          row,
+          txnId,
+          reads,
+          kvWrites,
+          requestId,
+          new DomainError(
+            "client_suspended",
+            "the client that proposed this change set is suspended, so its writes were not applied; nothing was written",
+          ),
+        );
         return;
       }
       ticket = gate;
@@ -892,17 +952,35 @@ export class ChangesetEngine {
    * (terminal: resuming the client does not bring it back; the agent
    * proposes again). An unknown outcome throws, and the alarm tries again.
    */
-  private async settleSuspended(
+  /**
+   * Whether the proposer's credential still stands (`credentialLapse`),
+   * or why not. A change set staged by an older Worker has none to check.
+   * @throws when its records cannot be read: the apply is then not run,
+   *   and is tried again after a backoff, as an unknown outcome is.
+   */
+  private async lapse(row: ChangesetRow): Promise<CredentialLapse> {
+    if (row.credential === undefined || row.credential === null) {
+      return null;
+    }
+    const credential = parseRecordedCredential(row.credential);
+    return await credentialLapse(
+      this.env,
+      row.client,
+      credential,
+      Date.now(),
+      false,
+      () => liveGrantIds(this.env, row.client),
+    );
+  }
+
+  private async settleRefused(
     row: ChangesetRow,
     txnId: string,
     reads: readonly KvRead[],
     writes: readonly KvWrite[],
     requestId: string,
+    refusal: DomainError,
   ): Promise<void> {
-    const refusal = new DomainError(
-      "client_suspended",
-      "the client that proposed this change set is suspended, so its writes were not applied; nothing was written",
-    );
     const slots = new Set(writes.map((write) => slotOf(write.key)));
     const [first] = writes;
     if (first === undefined) {

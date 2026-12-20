@@ -4,10 +4,10 @@
 % path's kind: `path.startsWith(ADMIN_PREFIX) ? "admin" : "api"`, and hands
 % a request to the admin routes only under `if (path.startsWith(
 % ADMIN_PREFIX))`, the same test, so what reaches them was checked against
-% `ADMIN_TOKEN` (THREAT-MODEL.md, I2, I11, W3). In src/worker/auth.ts the
+% `ADMIN_TOKEN` (THREAT-MODEL.md, I2, I11, W3). In src/core/secrets.ts the
 % secrets are read in one place each: `ADMIN_TOKEN` and its `_NEXT` only
 % in the branch of `scope === "admin"`, `API_TOKEN` and its `_NEXT` only
-% in the other, and a per-client token (`clientOfToken`) or a Workers OIDC
+% in the other; in src/worker/auth.ts a per-client token (`clientOfToken`) or a Workers OIDC
 % token (`clientOfOidcToken`) is looked up only for `scope === "api"`; no
 % other module reads a token secret. The data
 % route modules (src/routes/kv.ts, routes/batch.ts,
@@ -99,15 +99,15 @@ found(File, Line, Name) :-
   ts:expr(_, _, member, Name, File, Line),
   secret(Name),
   startsWith(File, "src/"),
-  File != "src/worker/auth.ts".
+  File != "src/core/secrets.ts".
 found(File, Line, Name) :-
   ts:expr(E, _, member, Name, File, Line),
-  File = "src/worker/auth.ts",
+  File = "src/core/secrets.ts",
   matchesRegex(Name, "^ADMIN_TOKEN(_NEXT)?$"),
   !under(E, "admin").
 found(File, Line, Name) :-
   ts:expr(E, _, member, Name, File, Line),
-  File = "src/worker/auth.ts",
+  File = "src/core/secrets.ts",
   matchesRegex(Name, "^API_TOKEN(_NEXT)?$"),
   !under(E, "api").
 found(File, Line, Name) :-

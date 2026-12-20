@@ -503,6 +503,32 @@ describe("deciding", () => {
     expect(await valueOf(b)).toBeNull();
   });
 
+  it("applies nothing once the credential that proposed it no longer stands", async () => {
+    const parent = await createClient({ delegation: true });
+    const minted = await as(parent.token, "POST", "/tokens", {
+      ttlSeconds: 600,
+    });
+    expect(minted.status, await minted.clone().text()).toBe(201);
+    const child = await minted.json<{ id: string; token: string }>();
+    const key = `{${unique("lapse")}}:k`;
+    const changeset = await staged(
+      { writes: [{ key, value: "v" }] },
+      { token: child.token },
+    );
+    const revoked = await as(parent.token, "DELETE", `/tokens/${child.id}`);
+    expect(revoked.status).toBeLessThan(300);
+    await revoked.body?.cancel();
+    const decision = await decided(changeset.id, "approve");
+    expect(decision.changeset).toMatchObject({
+      state: "conflicted",
+      failure: {
+        code: "forbidden",
+        reason: expect.stringContaining("token_revoked"),
+      },
+    });
+    expect(await valueOf(key)).toBeNull();
+  });
+
   it("conflicts when a staged-absent key was created meanwhile, across slots too", async () => {
     const one = `{${unique("x1")}}:k`;
     const two = `{${unique("x2")}}:k`;

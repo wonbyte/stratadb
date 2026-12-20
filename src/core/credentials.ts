@@ -17,6 +17,7 @@
  */
 
 import { sha256Hex } from "./digest";
+import { secretFor } from "./secrets";
 import { isObject } from "./validation";
 
 /** The CONFIG key prefix of a client's record (worker/clients.ts). */
@@ -43,6 +44,26 @@ export interface RecordedCredential {
    * record made before it was kept (which stands).
    */
   readonly secretFingerprint?: string | null;
+}
+
+/**
+ * A recorded credential read back from storage. A field of the wrong type
+ * reads as none (null), as in a record made before it was kept.
+ * @throws SyntaxError when the text is not JSON.
+ */
+export function parseRecordedCredential(text: string): RecordedCredential {
+  const value: unknown = JSON.parse(text);
+  const record = isObject(value) ? value : {};
+  const numberOr = (field: unknown): number | null =>
+    typeof field === "number" ? field : null;
+  const stringOr = (field: unknown): string | null =>
+    typeof field === "string" ? field : null;
+  return {
+    clientCreatedAt: numberOr(record["clientCreatedAt"]),
+    tokenId: stringOr(record["tokenId"]),
+    grantId: stringOr(record["grantId"]),
+    secretFingerprint: stringOr(record["secretFingerprint"]),
+  };
 }
 
 /**
@@ -104,8 +125,9 @@ export async function credentialLapse(
   }
   const fingerprint = credential.secretFingerprint ?? null;
   if (fingerprint !== null) {
+    const { value, next } = secretFor(env, "api");
     const standing = await Promise.all(
-      [env.API_TOKEN, env.API_TOKEN_NEXT]
+      [value, next]
         .filter(
           (secret): secret is string =>
             typeof secret === "string" && secret !== "",

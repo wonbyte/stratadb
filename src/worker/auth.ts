@@ -32,6 +32,9 @@ import {
 } from "./clients";
 import { clientOfChildToken } from "./delegation";
 import { secretFingerprint } from "../core/credentials";
+import { secretFor, type TokenScope } from "../core/secrets";
+
+export type { TokenScope } from "../core/secrets";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { clientOfOidcToken, looksLikeJwt } from "./oidc";
@@ -103,32 +106,6 @@ async function matchesSecret(
     digestOfSecret(env, expected),
   ]);
   return crypto.subtle.timingSafeEqual(presented, secret);
-}
-
-/** Which secret a route is protected by. */
-export type TokenScope = "api" | "admin";
-
-/**
- * The secret each scope requires. Data routes and operator routes use
- * different tokens, so that a client application, which only ever needs to
- * read and write data, holds no credential that can rebalance the cluster,
- * change the runtime configuration or restore shards.
- */
-function secretFor(
-  env: Cloudflare.Env,
-  scope: TokenScope,
-): {
-  name: "ADMIN_TOKEN" | "API_TOKEN";
-  value: string | undefined;
-  next: string | undefined;
-} {
-  return scope === "admin"
-    ? {
-        name: "ADMIN_TOKEN",
-        value: env.ADMIN_TOKEN,
-        next: env.ADMIN_TOKEN_NEXT,
-      }
-    : { name: "API_TOKEN", value: env.API_TOKEN, next: env.API_TOKEN_NEXT };
 }
 
 /**

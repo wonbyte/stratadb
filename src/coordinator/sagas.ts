@@ -78,13 +78,13 @@ import {
 } from "../core/errors";
 import {
   credentialLapse,
+  parseRecordedCredential,
   type CredentialLapse,
   type RecordedCredential,
 } from "../core/credentials";
 import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
-import { recoveryDueAt, withRetry } from "../core/retry";
-import { isObject } from "../core/validation";
+import { recoveryDueAt } from "../core/retry";
 import { isContention } from "../kv/txn";
 import {
   callEachSlotPart,
@@ -101,7 +101,12 @@ import {
   type KvWrite,
 } from "../kv/kv";
 import type { TransferOutcome, TransferRequest } from "../ledger/ledger";
-import { admitAtGate, finishAtGate, type GateFacts } from "./gate";
+import {
+  admitAtGate,
+  finishAtGate,
+  liveGrantIds,
+  type GateFacts,
+} from "./gate";
 import {
   commitAs,
   type CommittedAs,
@@ -1956,7 +1961,7 @@ export class SagaEngine {
     row: SagaRow,
     clientOnly: boolean,
   ): Promise<CredentialLapse | "unknown" | "oauth_off"> {
-    const credential = JSON.parse(row.credential) as RecordedCredential;
+    const credential = parseRecordedCredential(row.credential);
     try {
       // An OAuth grant's requests are refused while OAuth is off, so its
       // saga takes no step either. Read as stored, never the fallback a
@@ -1974,17 +1979,7 @@ export class SagaEngine {
         credential,
         Date.now(),
         clientOnly,
-        async () => {
-          const grants = await withRetry(() =>
-            budgetStub(this.env, row.client).oauthGrants(),
-          );
-          return grants.flatMap((grant) => {
-            const parsed: unknown = JSON.parse(grant.record);
-            return isObject(parsed) && typeof parsed["id"] === "string"
-              ? [parsed["id"]]
-              : [];
-          });
-        },
+        () => liveGrantIds(this.env, row.client),
       );
     } catch (error) {
       log("warn", "saga credential not checked", {

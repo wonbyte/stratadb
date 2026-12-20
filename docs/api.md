@@ -754,8 +754,12 @@ how long the change set waits for a decision: 60 to 604,800, default
   another shard since, or the commit came more than a day after the
   change set's expiry), and the shard has collected older versions since
   the staging, the change set conflicts too: it is not applied on a
-  guess. Stage the change set again if you still want the writes. The
-  writes are
+  guess. Stage the change set again if you still want the writes. Nor is
+  it applied once the credential that proposed it no longer stands (the
+  client deleted or created again, the minted token revoked or expired,
+  the OAuth grant revoked, the `API_TOKEN` value rotated away): it ends
+  `conflicted` with `failure` `forbidden`, naming the cause, and nothing
+  is written. The writes are
   recorded as the proposing client's (`by` in the
   [change feed](#key-value)), and each time-to-live is counted from the
   commit.
