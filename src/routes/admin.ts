@@ -453,6 +453,12 @@ async function getClients(ctx: RequestContext): Promise<Response> {
 /** The token is in this response only; it is not stored and not logged. */
 async function postClient(ctx: RequestContext): Promise<Response> {
   const body = await readJsonObject(ctx.request, MAX_CREATE_CLIENT_BODY_BYTES);
+  // A client created under the name of a deleted one starts free: the
+  // deleted one's suspension, kept past its deletion, is cleared first,
+  // so a failure here creates nothing (and shows no token it would lose).
+  if (typeof body["name"] === "string") {
+    await clearSuspension(ctx.env, validateName(body["name"]));
+  }
   const created = await createClient(
     ctx.env,
     body["name"],
@@ -539,16 +545,16 @@ async function deleteClientRoute(
   // next request and by every other within GRANT_CACHE_MS (I48), not
   // once the client record's deletion has propagated.
   const grants: number = await revokeGrants(ctx.env, name, null);
-  // And its suspension: a client created again under the name starts
-  // free (its activity log is kept, as the operator's record).
-  const wasSuspended: boolean = (await clearSuspension(ctx.env, name)).was;
+  // Its suspension stays: other isolates accept its token for up to two
+  // minutes more (N4), and a suspended client deleted to stop it must
+  // stay stopped meanwhile (found by the security audit). A client
+  // created again under the name starts free (postClient).
   const client: string = name;
   log("info", "api client revoked", {
     requestId: ctx.requestId,
     client,
     childTokens,
     grants,
-    wasSuspended,
   });
   return new Response(null, { status: 204 });
 }

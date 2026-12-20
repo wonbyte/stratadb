@@ -363,7 +363,12 @@ export function liveGrants(sql: SqlStorage, now: number): StoredGrant[] {
     .map((row) => ({ record: row.record, lastUsedAt: row.last_used_at }));
 }
 
-/** Deletes one grant, or all. @returns how many. */
+/**
+ * Deletes one grant, or all, with every code not yet redeemed: a code is
+ * a grant to be, and revoking them all must leave none to redeem later.
+ * A redeemed code stays until it expires, so that its replay is still
+ * seen. @returns how many grants.
+ */
 export function revokeGrants(sql: SqlStorage, grantId: string | null): number {
   if (grantId !== null) {
     return deleteGrant(sql, grantId) ? 1 : 0;
@@ -371,6 +376,7 @@ export function revokeGrants(sql: SqlStorage, grantId: string | null): number {
   const all = sql
     .exec<{ grant_id: string }>("SELECT grant_id FROM oauth_grants")
     .toArray();
+  sql.exec("DELETE FROM oauth_codes WHERE redeemed_grant IS NULL");
   sql.exec("DELETE FROM oauth_tokens");
   sql.exec("DELETE FROM oauth_grants");
   return all.length;

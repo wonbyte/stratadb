@@ -17,7 +17,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import worker from "../../src/index";
 import { budgetFor, type Budget } from "../../src/budget/budget";
 import type { Account } from "../../src/ledger/ledger";
-import { clearChildCache } from "../../src/worker/delegation";
+import {
+  clearChildCache,
+  clientOfChildToken,
+} from "../../src/worker/delegation";
 import { clearClientCache } from "../../src/worker/clients";
 import { clearSuspensionCache } from "../../src/worker/gate";
 import { auditAll } from "../support/cluster";
@@ -862,6 +865,36 @@ describe("tokens for sub-agents", () => {
     await after.body?.cancel();
     const again = await as(parent.token, "DELETE", `/tokens/${minted.id}`);
     expect(again.status).toBe(204);
+  });
+
+  it("keeps a live minted token's record however many made-up ones are sent", async () => {
+    const parent = await createClient(DELEGATING, { keys: ["team/"] });
+    const minted = await (
+      await mint(parent.token, { ttlSeconds: 600, scope: { keys: ["team/"] } })
+    ).json<Minted>();
+    clearChildCache();
+    expect(await clientOfChildToken(env, minted.token)).not.toBeNull();
+    const secret = "A".repeat(43);
+    const fakes = Array.from(
+      { length: 1_001 },
+      (_, index) =>
+        `sdbt_${parent.name}_${index.toString(16).padStart(16, "0")}_${secret}`,
+    );
+    for (const fake of fakes) {
+      // semguard: -typescript/no-await-in-loop -- one miss after another, in order
+      expect(await clientOfChildToken(env, fake)).toBeNull();
+    }
+    let lookups = 0;
+    const counted = async () => {
+      lookups += 1;
+    };
+    expect(await clientOfChildToken(env, minted.token, counted)).not.toBeNull();
+    expect(lookups).toBe(0);
+    // A made-up one seen already is answered from memory too: no lookup.
+    expect(
+      await clientOfChildToken(env, fakes[1_000] ?? "", counted),
+    ).toBeNull();
+    expect(lookups).toBe(0);
   });
 
   it("refuses a scope or budget wider than its own", async () => {

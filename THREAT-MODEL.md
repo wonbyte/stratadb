@@ -642,7 +642,8 @@ and the docs site do not ship in the Worker.
 
 ### S9 Dry runs, attribution and undo
 
-- paths: `src/worker/dry-run.ts`, `src/shard/base.ts` (`rehearse`), `src/shard/data-rpcs.ts` (`dryRun*`),
+- paths: `src/worker/dry-run.ts`, `src/shard/base.ts`, `src/shard/data-rpcs.ts`, `src/routes/data.ts`, `src/routes/undo.ts`, `src/routes/kv.ts`, `src/worker/clients.ts`
+- where: `src/worker/dry-run.ts`, `src/shard/base.ts` (`rehearse`), `src/shard/data-rpcs.ts` (`dryRun*`),
   `src/routes/data.ts` (`refuseWritesWhenReadOnly`), `src/routes/undo.ts`, `src/routes/kv.ts`
   (`listChanges`), `src/worker/clients.ts` (`validateClientName`), the write paths of S2 to S4
 - reached by: P2, P3
@@ -708,7 +709,8 @@ and the docs site do not ship in the Worker.
 
 ### S10 Leases and work queues
 
-- paths: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`,
+- paths: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`, `src/shard/coordination-rpcs.ts`, `src/shard/data-rpcs.ts`
+- where: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`,
   `src/shard/coordination-rpcs.ts`, the fence check in `src/shard/data-rpcs.ts`
 - reached by: P2, P3 (agents coordinating through one deployment, possibly through `/mcp`)
 - input: a lease or queue name (a key), holder, time to live, fencing token, the fence header
@@ -746,7 +748,8 @@ and the docs site do not ship in the Worker.
 
 ### S11 Guard rails for agents: approvals, budgets, minted tokens
 
-- paths: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
+- paths: `src/worker/clients.ts`, `src/coordinator/coordinator.ts`, `src/routes/ledger.ts`, `src/routes/admin.ts`, `src/budget/budget.ts`, `src/worker/budget.ts`, `src/routes/data.ts`, `src/worker/delegation.ts`, `src/routes/tokens.ts`, `src/worker/auth.ts`
+- where: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
   `decideApproval`, `listApprovals`, `transferStatus`), `src/routes/ledger.ts` (`postTransfer`,
   `getTransfer`), `src/routes/admin.ts` (`/admin/approvals`), `src/budget/budget.ts` (the Budget object),
   `src/worker/budget.ts`, `src/routes/data.ts` (`gatedWrite`), `src/worker/delegation.ts`,
@@ -809,7 +812,8 @@ and the docs site do not ship in the Worker.
 
 ### S12 OAuth for MCP clients
 
-- paths: `src/routes/oauth.ts`, `src/worker/oauth.ts`, `src/worker/auth.ts` (`requireConsentToken`,
+- paths: `src/routes/oauth.ts`, `src/worker/oauth.ts`, `src/worker/auth.ts`, `src/index.ts`, `src/routes/admin.ts`
+- where: `src/routes/oauth.ts`, `src/worker/oauth.ts`, `src/worker/auth.ts` (`requireConsentToken`,
   `clientOfOAuthToken`'s call), `src/index.ts` `route`, `src/routes/admin.ts` (`/admin/oauth/grants`)
 - reached by: P1 (the metadata, registration, the consent page, the token and revocation endpoints); P2, P3 by
   typing their token on the consent page; P8 an MCP client (a hosted agent such as a claude.ai connector)
@@ -911,7 +915,8 @@ and the docs site do not ship in the Worker.
 
 ### S13 Kill switch and activity log
 
-- paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`gateAdmit`, `gateFinish`,
+- paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts`, `src/directory/suspensions.ts`, `src/shard/suspensions.ts`, `src/shard/base.ts`, `src/routes/data.ts`, `src/routes/admin.ts`, `src/coordinator/changesets.ts`, `src/routes/activity.ts`, `src/routes/whoami.ts`, `src/routes/mcp.ts`
+- where: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`gateAdmit`, `gateFinish`,
   `gateRecord`, `gateSuspend`, `gateLift`, `gateSuspension`, `gateActivity`, the hand-over's alarm),
   `src/directory/suspensions.ts` (`setClientSuspension`, `syncSuspensions`), `src/shard/suspensions.ts`
   and `src/shard/base.ts` `writeAs` (the shard's check), `src/routes/data.ts`
@@ -962,7 +967,8 @@ and the docs site do not ship in the Worker.
 "all"`). The one exception is letting go: releasing a lease, acking or releasing a claimed queue item,
     revoking a minted token (`isCleanup`). A change set its client proposed is refused approval while it
     is suspended, and is not applied while it is (I64). A suspension with an end (`until`) stops nothing once it has passed, in the object and
-    in the isolate alike (the clock decides only whether it stands); deleting the client ends it; only an
+    in the isolate alike (the clock decides only whether it stands); deleting the client keeps it, while
+    other isolates may still accept the deleted token, and creating a client of that name again ends it; only an
     existing client can be suspended; `GET /whoami` stays open and shows `suspended`, never the reason.
     Only the admin token suspends or resumes (I2). Enforced: `src/worker/gate.ts`, `src/routes/data.ts`
     `handleData`, `src/budget/budget.ts` `gateAdmit`, `gateSuspend`; modelled in `specs/kill-switch.spock`
@@ -1044,7 +1050,8 @@ and the docs site do not ship in the Worker.
 
 ### S14 Change sets and key schemas
 
-- paths: `src/routes/changesets.ts` (`POST /changesets`, `GET /changesets/<id>`),
+- paths: `src/routes/changesets.ts`, `src/coordinator/changesets.ts`, `src/coordinator/coordinator.ts`, `src/routes/admin.ts`, `src/worker/scope.ts`, `src/worker/clients.ts`, `src/worker/schemas.ts`, `src/core/json-schema.ts`, `src/core/safe-regex.ts`, `src/core/json-diff.ts`, `src/routes/schemas.ts`, `src/routes/kv.ts`, `src/routes/transactions.ts`, `src/routes/undo.ts`
+- where: `src/routes/changesets.ts` (`POST /changesets`, `GET /changesets/<id>`),
   `src/coordinator/changesets.ts` (`ChangesetEngine`), `src/coordinator/coordinator.ts` (`proposeChangeset`,
   `changesetStatus`, `changesetForReview`, `listChangesets`, `decideChangeset`, the alarm),
   `src/routes/admin.ts` (`/admin/changesets`, `/admin/schemas`), `src/worker/scope.ts`
@@ -1142,7 +1149,8 @@ and the docs site do not ship in the Worker.
 
 ### S15 Search and change push
 
-- paths: `src/routes/search.ts` (`POST /search`), `src/worker/scope.ts` (`requireSearchScope`),
+- paths: `src/routes/search.ts`, `src/worker/scope.ts`, `src/routes/mcp.ts`, `src/routes/backup.ts`, `src/directory/feeds.ts`, `src/directory/feeds-store.ts`, `src/backup/feeds.ts`, `src/backup/search-index.ts`, `src/backup/push.ts`, `src/backup/feed-bindings.ts`, `src/shard/feed-rpcs.ts`, `src/shard/promotion-rpcs.ts`, `src/shard/slot-rpcs.ts`, `src/backup/changelog.ts`
+- where: `src/routes/search.ts` (`POST /search`), `src/worker/scope.ts` (`requireSearchScope`),
   `src/routes/mcp.ts` (`search`), `src/routes/backup.ts` (`/admin/search`, `/admin/push`: `handleFeedAdmin`),
   `src/directory/feeds.ts`, `src/directory/feeds-store.ts`, `src/backup/feeds.ts`, `src/backup/search-index.ts`,
   `src/backup/push.ts`, `src/backup/feed-bindings.ts`, `src/shard/feed-rpcs.ts` (`applyFeeds`, `searchText`,
@@ -1231,7 +1239,8 @@ and the docs site do not ship in the Worker.
 
 ### S16 Tenant placement
 
-- paths: `src/routes/admin.ts` (`/admin/placements`), `src/directory/placements.ts`, `src/directory/store.ts`
+- paths: `src/routes/admin.ts`, `src/directory/placements.ts`, `src/directory/store.ts`, `src/cluster/shard-map.ts`, `src/cluster/router.ts`, `src/slots/ownership.ts`, `src/shard/placement-carve.ts`, `src/shard/placement-rpcs.ts`, `src/shard/slot-data.ts`, `src/shard/feed-rpcs.ts`
+- where: `src/routes/admin.ts` (`/admin/placements`), `src/directory/placements.ts`, `src/directory/store.ts`
   (`placement_moves`, the map's `placements`), `src/cluster/shard-map.ts` (`ownerOfKey`,
   `validatePlacementPrefix`), `src/cluster/router.ts` (`callOwner`, `groupByOwner`, `callEveryShard`),
   `src/slots/ownership.ts` (`requireOwned`, the `slot_prefixes` restrictions), `src/shard/placement-carve.ts`,
@@ -1294,7 +1303,8 @@ and the docs site do not ship in the Worker.
 
 ### S17 Branches
 
-- paths: `src/routes/branches.ts` (`/branches`, and the key-value requests under `/branches/<id>/`),
+- paths: `src/routes/branches.ts`, `src/routes/data.ts`, `src/kv/branches.ts`, `src/shard/branch-rpcs.ts`, `src/shard/slot-data.ts`, `src/shard/promotion-rpcs.ts`, `src/shard/shard.ts`, `src/worker/dry-run.ts`, `src/routes/mcp.ts`
+- where: `src/routes/branches.ts` (`/branches`, and the key-value requests under `/branches/<id>/`),
   `src/routes/data.ts` (`routeData`: the header of an earlier design refused first), `src/kv/branches.ts`
   (`kv_branches`, `kv_branch_keys`), `src/shard/branch-rpcs.ts`, `src/shard/slot-data.ts` (the frozen pass's
   branch pages, `importSlotPage`, `purgeSlot`, `purgeRange`), `src/shard/promotion-rpcs.ts`
@@ -1411,7 +1421,8 @@ and the docs site do not ship in the Worker.
 
 ### S18 Server version, features and error guidance
 
-- paths: `src/core/version.ts`, `src/index.ts` (`health`), `src/routes/whoami.ts`, `src/routes/mcp.ts`
+- paths: `src/core/version.ts`, `src/index.ts`, `src/routes/whoami.ts`, `src/routes/mcp.ts`, `src/worker/http.ts`, `client/src/index.ts`
+- where: `src/core/version.ts`, `src/index.ts` (`health`), `src/routes/whoami.ts`, `src/routes/mcp.ts`
   (`serverInfo`), `src/worker/http.ts` (`ERROR_GUIDANCE`), `client/src/index.ts` (`server()`, `unsupported`)
 - reached by: P1 (`/health`), every data credential (`/whoami`, the MCP tool `whoami`), P4 (the client)
 - input: none from the request: both answers are constants of the code
@@ -1453,7 +1464,8 @@ and the docs site do not ship in the Worker.
 
 ### S19 Sagas
 
-- paths: `src/routes/sagas.ts` (`/sagas`, `/sagas/<id>`, `/sagas/<id>/cancel`), `src/routes/admin.ts`
+- paths: `src/routes/sagas.ts`, `src/routes/admin.ts`, `src/coordinator/sagas.ts`, `src/coordinator/coordinator.ts`, `src/core/credentials.ts`, `src/routes/mcp.ts`
+- where: `src/routes/sagas.ts` (`/sagas`, `/sagas/<id>`, `/sagas/<id>/cancel`), `src/routes/admin.ts`
   (`/admin/sagas`), `src/coordinator/sagas.ts` (`sagas`, `saga_steps`), `src/coordinator/coordinator.ts`
   (the saga RPCs, the alarm), `src/core/credentials.ts`, `src/routes/mcp.ts` (`saga_*`)
 - reached by: P2, P3 (an application or an AI agent handing over a plan); P5 cancels, retries and
@@ -1478,6 +1490,9 @@ and the docs site do not ship in the Worker.
     checked at submission, and refusing them would leave the half-done state the revocation's owner
     least wants. A suspension **pauses** instead, compensations included: the kill switch stops every
     write of the client, and an operator who resumes it, or deletes it, decides what happens next (I75).
+    The check covers every credential, `API_TOKEN`'s OAuth grants included, and fails closed: when the
+    records cannot be read, the step waits and is tried again rather than start on a credential that may
+    have been revoked.
   - A step in doubt for longer than its idempotency record lives (a day): a saga paused by a suspension
     or maintenance mode, or retried by an operator days later, would send a key-value step again after
     the shard forgot it, and apply it a second time over a newer write, or, conditioned, have it refused
@@ -1587,7 +1602,8 @@ and the docs site do not ship in the Worker.
 
 ### S20 Operator console
 
-- paths: `src/routes/console.ts`, `src/routes/console-page.ts` (generated), `operator-console/` (`page.html`,
+- paths: `src/routes/console.ts`, `src/routes/console-page.ts`, `operator-console/`, `scripts/build-console.mjs`, `src/index.ts`, `src/routes/admin.ts`, `src/worker/budget.ts`
+- where: `src/routes/console.ts`, `src/routes/console-page.ts` (generated), `operator-console/` (`page.html`,
   `console.css`, `console.js`), `scripts/build-console.mjs`, `src/index.ts` `route`, `src/routes/admin.ts`
   (`GET /admin/clients/<name>`), `src/worker/budget.ts` `budgetView`
 - reached by: P1 (the static page, while `ADMIN_CONSOLE` is "on"); P5 (every request the page makes, with

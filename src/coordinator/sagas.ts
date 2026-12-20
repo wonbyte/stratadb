@@ -611,6 +611,13 @@ function isEnded(state: SagaState): boolean {
   );
 }
 
+/** A step held back because its credential's records could not be read. */
+const CREDENTIAL_UNCHECKED: Failure = {
+  code: "unavailable",
+  reason:
+    "the credential that started the saga could not be checked; tried again later",
+};
+
 function failureOf(error: unknown): Failure {
   if (error instanceof DomainError) {
     return { code: error.code, reason: error.message };
@@ -1070,6 +1077,10 @@ export class SagaEngine {
     }
     if (current.state === "pending" || held) {
       const lapse = await this.lapse(row, false);
+      if (lapse === "unknown") {
+        this.retryLater(row, current.idx, CREDENTIAL_UNCHECKED, "error");
+        return "wait";
+      }
       if (lapse !== null) {
         this.beginCompensation(
           row,
@@ -1456,6 +1467,10 @@ export class SagaEngine {
       return "wait";
     }
     const lapse = await this.lapse(row, true);
+    if (lapse === "unknown") {
+      this.retryLater(row, position, CREDENTIAL_UNCHECKED, "comp_error");
+      return "wait";
+    }
     if (lapse !== null) {
       this.stick(
         row,
@@ -1917,14 +1932,14 @@ export class SagaEngine {
 
   /**
    * Whether the saga's credential (or, for a compensation, its client)
-   * still stands. An unreadable record is treated as standing: the step's
-   * write still passes the client's gate and every shard's suspension
-   * check, and the next step reads it again.
+   * still stands. "unknown" when its records cannot be read: the step is
+   * not started on a credential that may have been revoked (I75), and is
+   * tried again after a backoff, which reads them again.
    */
   private async lapse(
     row: SagaRow,
     clientOnly: boolean,
-  ): Promise<CredentialLapse> {
+  ): Promise<CredentialLapse | "unknown"> {
     const credential = JSON.parse(row.credential) as RecordedCredential;
     try {
       return await credentialLapse(
@@ -1950,7 +1965,7 @@ export class SagaEngine {
         sagaRef: logRef(row.id),
         ...errorFields(error),
       });
-      return null;
+      return "unknown";
     }
   }
 

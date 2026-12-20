@@ -30,6 +30,7 @@
  *    reach every location (KV, clients.ts).
  */
 
+import { budgetFor, budgetName } from "../budget/budget";
 import { randomHex } from "../core/ids";
 import { CHILD_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
@@ -38,6 +39,8 @@ import { isObject } from "../core/validation";
 import {
   clientByName,
   LEDGER_ACCESS,
+  KNOWN_CLIENT_WINDOW_MS,
+  remember,
   validateBudget,
   validateScope,
   type BudgetPolicy,
@@ -97,10 +100,19 @@ interface ChildRecord extends ChildInfo {
   readonly parentCreatedAt: number;
 }
 
+/** Per-isolate copies of child records that exist. */
 const cache = new Map<
   string,
-  { readonly record: ChildRecord | null; readonly until: number }
+  { readonly record: ChildRecord; readonly until: number }
 >();
+/**
+ * Per-isolate memory of child keys that have no record, kept apart (as
+ * clients.ts keeps its misses), so that made-up tokens, which anyone can
+ * send, never push live tokens' records out.
+ */
+const misses = new Map<string, { readonly until: number }>();
+/** Most child keys one Worker remembers as having no record. */
+const MAX_CACHED_MISSES = 100;
 
 function base64url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes))
@@ -326,6 +338,22 @@ export async function mintChild(
     scope: childScope,
     budget: childBudget,
   };
+  // The list above is eventually consistent: two mints at once can both
+  // read 99. The client's Budget object counts them in one place, so the
+  // limit holds (the list still counts tokens minted before it did).
+  const counter = budgetFor(env, budgetName(parent.name));
+  const placed = await counter.mintPlace({
+    id,
+    expiresAt: info.expiresAt,
+    max: MAX_CHILDREN,
+    now: createdAt,
+  });
+  if (!placed) {
+    throw new DomainError(
+      "forbidden",
+      `this client holds ${MAX_CHILDREN} live minted tokens, the most it may; revoke some first`,
+    );
+  }
   const child: ChildRecord = {
     ...info,
     hash: await sha256Hex(token),
@@ -397,6 +425,7 @@ export async function revokeChild(
   validateChildId(id);
   await env.CONFIG.delete(keyOf(parent, id));
   cache.delete(keyOf(parent, id));
+  await budgetFor(env, budgetName(parent)).mintRelease(id);
 }
 
 /**
@@ -414,6 +443,7 @@ export async function revokeChildren(
       cache.delete(keyOf(parent, child.id));
     }),
   );
+  await budgetFor(env, budgetName(parent)).mintRelease(null);
   return children.length;
 }
 
@@ -427,19 +457,30 @@ async function readChild(
   if (cached !== undefined && cached.until > now) {
     return cached.record;
   }
-  await beforeLookup?.();
+  const missed = misses.get(key);
+  if (missed !== undefined && missed.until > now) {
+    return null;
+  }
+  // A token seen live recently in this isolate is read again without the
+  // failed-auth throttle, as a known client is (clients.ts readRecord):
+  // guessers sharing its address cannot lock it out.
+  const known =
+    cached !== undefined && now - cached.until < KNOWN_CLIENT_WINDOW_MS;
+  if (!known) {
+    await beforeLookup?.();
+  }
   const record = await env.CONFIG.get<ChildRecord>(key, {
     type: "json",
     cacheTtl: KV_CACHE_TTL_SECONDS,
   });
-  cache.delete(key);
-  if (cache.size >= MAX_CACHED) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) {
-      cache.delete(oldest);
-    }
+  const until = Date.now() + CACHE_TTL_MS;
+  if (record === null) {
+    cache.delete(key);
+    remember(misses, MAX_CACHED_MISSES, key, { until });
+  } else {
+    misses.delete(key);
+    remember(cache, MAX_CACHED, key, { record, until });
   }
-  cache.set(key, { record, until: Date.now() + CACHE_TTL_MS });
   return record;
 }
 
@@ -501,4 +542,5 @@ export async function clientOfChildToken(
 /** For tests: forget cached records. */
 export function clearChildCache(): void {
   cache.clear();
+  misses.clear();
 }

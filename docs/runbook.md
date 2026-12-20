@@ -500,6 +500,10 @@ the new value as `API_TOKEN_NEXT` (or `ADMIN_TOKEN_NEXT`) with
 are accepted; move every client to it; then set it as `API_TOKEN` with
 `npx wrangler secret put API_TOKEN --name stratadb` and remove the `_NEXT`
 secret with `npx wrangler secret delete API_TOKEN_NEXT --name stratadb`.
+With OAuth on, then revoke the grants made with the old `API_TOKEN`
+(`DELETE /admin/oauth/grants/default`): rotating it does not, and a
+hosted MCP client connected with a leaked value keeps its access until
+they are revoked.
 These stay Wrangler commands because `wrangler secret put` prompts for
 the value; `cf workers secrets update` takes it on the command line,
 where shell history keeps it. Wrangler does not read

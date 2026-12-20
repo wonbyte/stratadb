@@ -577,8 +577,10 @@ lifting did not reach (`shards.pending`) refuses the client's writes
 until it is handed over again, within about 10 seconds of being
 reachable. Both take the
 name of a client that exists (404 `not_found` otherwise, and nothing is
-stored for the name; not `default` or `admin`). Deleting the client ends
-its suspension: a client created again under the name starts free.
+stored for the name; not `default` or `admin`). Deleting the client
+keeps its suspension, so that its token, which other Workers may accept
+for up to two minutes more, stays refused; a client created again under
+the name starts free.
 `API_TOKEN` (`default`) cannot be suspended: rotate it instead.
 
 What the gate costs a write: nothing for `API_TOKEN`; for a client
@@ -2329,7 +2331,9 @@ which is where an MCP client starts.
   `tools/list`), without revoking anything. Turning `oauthEnabled` off refuses
   every OAuth token at once (within the configuration's 90 seconds). A
   grant made with `API_TOKEN` (client `default`) is revoked only from
-  `/admin` or by turning OAuth off; rotating `API_TOKEN` does not revoke it.
+  `/admin` or by turning OAuth off; rotating `API_TOKEN` does not revoke it,
+  so the rotation ([deploying](deploying.md#tokens)) ends with
+  `DELETE /admin/oauth/grants/default`.
 - **Tokens from before 0.next.** Codes and tokens issued before the
   records moved into the Durable Objects (without the client's name in
   them) stay valid until they expire, checked in Workers KV as before (so

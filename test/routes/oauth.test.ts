@@ -894,6 +894,28 @@ describe("OAuth revocation", () => {
     expect((await empty.json<{ grants: unknown[] }>()).grants).toEqual([]);
   });
 
+  it("leaves no code to redeem once the operator revokes every grant of a client", async () => {
+    const client = await scopedClient({ keys: [`{${unique("rc")}}:`] });
+    await exchange(await authorized(client.token));
+    const pending = await authorized(client.token);
+    const revoked = await call(`/admin/oauth/grants/${client.name}`, {
+      method: "DELETE",
+    });
+    expect(await revoked.json()).toEqual({ revoked: 1 });
+    const late = await token({
+      grant_type: "authorization_code",
+      code: pending.code,
+      client_id: pending.clientId,
+      redirect_uri: REDIRECT,
+      code_verifier: pending.pkce.verifier,
+      resource: RESOURCE,
+    });
+    expect(late.status).toBe(400);
+    expect(await oauthError(late)).toBe("invalid_grant");
+    const empty = await call(`/admin/oauth/grants?client=${client.name}`);
+    expect((await empty.json<{ grants: unknown[] }>()).grants).toEqual([]);
+  });
+
   it("lists every client's grants page by page, reading only clients that hold one", async () => {
     const holders = [
       await scopedClient({ keys: [`{${unique("p1")}}:`] }),

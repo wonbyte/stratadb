@@ -846,6 +846,73 @@ describe("a deadline, a large value, retention and a deleted client", () => {
   });
 });
 
+describe("the credential that started it", () => {
+  it("compensates, never runs on, once the OAuth grant made with API_TOKEN is revoked", async () => {
+    const key = `{${unique("grant")}}:k`;
+    const id = await withEngine(env, async (engine) => {
+      const base = submission([kvStep([{ key, value: "v" }])]);
+      // "default" has no client record; its grant is not among the
+      // client's live grants (none were made in this test).
+      const started = engine.submit(
+        {
+          ...base,
+          credential: { ...base.credential, grantId: unique("grant-id") },
+        },
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const ended = await view(id);
+    expect(ended).toMatchObject({ state: "compensated", cancel: "credential" });
+    expect(ended.failure?.reason).toContain("grant_revoked");
+    expect(await read(key)).toBeNull();
+  });
+
+  it("does not start a step while its records cannot be read, and runs it once they can", async () => {
+    const key = `{${unique("unread")}}:k`;
+    const client = unique("agent").toLowerCase();
+    const createdAt = 2_000;
+    await env.CONFIG.put(
+      `${CLIENT_RECORD_PREFIX}${client}`,
+      JSON.stringify({ createdAt }),
+    );
+    const config = new Proxy(env.CONFIG, {
+      get(target, property) {
+        if (property === "get") {
+          return (name: string) =>
+            name.startsWith(CLIENT_RECORD_PREFIX)
+              ? Promise.reject(new Error("KV unavailable"))
+              : target.get(name, { type: "json" });
+        }
+        const value: unknown = Reflect.get(target, property);
+        return value;
+      },
+    });
+    const unreadable = { ...env, CONFIG: config };
+    const id = await withEngine(unreadable, async (engine) => {
+      const base = submission([kvStep([{ key, value: "v" }])]);
+      const started = engine.submit(
+        {
+          ...base,
+          client,
+          credential: { ...base.credential, clientCreatedAt: createdAt },
+        },
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const held = await view(id);
+    expect(held.state).toBe("running");
+    expect(held.steps[0]?.error?.code).toBe("unavailable");
+    expect(await read(key)).toBeNull();
+    await withEngine(env, (engine) => engine.drive(id, "recovery"));
+    expect((await view(id)).state).toBe("completed");
+    expect((await read(key))?.value).toBe("v");
+  });
+});
+
 describe("under random faults", () => {
   it("ends every saga completed or compensated, the keys to match", async () => {
     const random = seeded(20_261_218);

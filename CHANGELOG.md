@@ -10,6 +10,43 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a revoked credential's leftovers.** A saga
+  started through an OAuth grant made with `API_TOKEN` ran on after the
+  grant was revoked (its client has no record, and the check stopped
+  there); it now compensates, as for any other revoked grant. A saga step
+  no longer starts when its credential's records cannot be read: it waits
+  and is tried again. Revoking every grant of a client also deletes its
+  authorization codes not yet redeemed, which could still be exchanged for
+  a new grant (one missing, too, from the operator's listing of every
+  client's grants). The rotation of `API_TOKEN` in docs/deploying.md and the
+  runbook now ends with revoking its OAuth grants, which rotating it does
+  not do.
+
+- **Changed (security audit): deleting a suspended client keeps it
+  suspended.** Deleting a client lifted its suspension at once, while
+  other Workers still accepted its token for up to two minutes, so an
+  agent suspended and then deleted could read and write again in that
+  window. The suspension now stays; creating a client of that name again
+  clears it, so a new client still starts free.
+
+- **Fixed (security audit): minted tokens.** At most 100 live minted
+  tokens per client is now counted in the client's Budget object (Budget
+  migration 5, a new table) rather than read from an eventually consistent
+  KV list, so two mints at once cannot both take the last place. Looking a
+  minted token up keeps made-up tokens apart from live ones, so a flood of
+  them cannot push live records out of memory, and skips the failed-auth
+  throttle for a token seen live recently, as for client tokens.
+
+- **Fixed (security audit): the failed-auth throttle behind Pseudo
+  IPv4.** With the zone's Pseudo IPv4 setting overwriting
+  `cf-connecting-ip`, the throttle keyed on the made-up IPv4 address, one
+  per IPv6 address, so a caller could rotate through its /48. It now reads
+  `cf-connecting-ipv6` first.
+
+- **Threat model:** its `paths:` lines name files only, as the
+  security-audit skill reads them; the functions and routes they named
+  are on a `where:` line.
+
 - **Fixed: an idle shard woke itself every second, for ever.** Its alarm
   swept lost-leg tombstones in a write on every run, and every write arms
   the alarm again, so a shard with nothing to do still ran its alarm once

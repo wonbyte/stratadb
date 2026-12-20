@@ -49,7 +49,9 @@ export type CredentialLapse =
  * client's live grants (`grants`, read only for an OAuth credential).
  * Reads Workers KV (cached at the edge for 60 seconds, as every
  * authentication's read is), so a revocation is seen within about two
- * minutes, as it is by the Worker. "default" (API_TOKEN) always stands.
+ * minutes, as it is by the Worker. "default" (API_TOKEN) has no record to
+ * check, so it stands unless it came through an OAuth grant since revoked:
+ * a grant made with API_TOKEN is checked like any other.
  * @throws when KV or the grants cannot be read (the caller tries later).
  */
 export async function credentialLapse(
@@ -60,15 +62,17 @@ export async function credentialLapse(
   clientOnly: boolean,
   grants: () => Promise<readonly string[]>,
 ): Promise<CredentialLapse> {
-  if (credential.clientCreatedAt === null) {
-    return null;
-  }
-  const record = await env.CONFIG.get<unknown>(
-    `${CLIENT_RECORD_PREFIX}${client}`,
-    { type: "json", cacheTtl: 60 },
-  );
-  if (!isObject(record) || record["createdAt"] !== credential.clientCreatedAt) {
-    return "client_deleted";
+  if (credential.clientCreatedAt !== null) {
+    const record = await env.CONFIG.get<unknown>(
+      `${CLIENT_RECORD_PREFIX}${client}`,
+      { type: "json", cacheTtl: 60 },
+    );
+    if (
+      !isObject(record) ||
+      record["createdAt"] !== credential.clientCreatedAt
+    ) {
+      return "client_deleted";
+    }
   }
   if (clientOnly) {
     return null;
