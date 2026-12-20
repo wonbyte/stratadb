@@ -1958,7 +1958,8 @@ and promotions: it is the slot's next commit sequence, the counter key
 versions come from. `renew` moves the expiry to `ttlMs` from now and
 `release` ends the lease; both answer 409 `lease_lost` unless the token
 still holds it (an expired lease is lost; `release` of an expired lease
-still named by its token succeeds). `GET` answers `{ "name", "held",
+still named by its token succeeds). Only the client that acquired a
+lease may release it (403 `forbidden` otherwise). `GET` answers `{ "name", "held",
 "holder", "token", "expiresAt" }`, the last three null when free.
 
 Every POST takes an optional `Idempotency-Key`: a retry answers the same
@@ -2033,8 +2034,10 @@ claim's timeout (answering `{ "claimExpiresAt" }`). Each answers 409
 `claim_lost` unless the item is claimed with that token and its timeout
 has not passed: a worker whose claim lapsed, and whose item another
 worker then claimed under a new token, can no longer ack, release or
-extend it. An item is therefore acked at most once; it is delivered at
-least once, so make the work idempotent.
+extend it. Only the client that claimed it may (403 `forbidden` for
+another client's token: tokens are sequence numbers, not secrets). An
+item is therefore acked at most once; it is delivered at least once, so
+make the work idempotent.
 
 An item claimed `maxAttempts` times and not acked (its last claim lapsed,
 or it was released) is **dead**: never claimed again. `GET .../dead`

@@ -153,7 +153,15 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
   },
   {
     name: "leases",
-    columns: ["name", "slot", "holder", "token", "expires_at", "acquired_at"],
+    columns: [
+      "name",
+      "slot",
+      "holder",
+      "token",
+      "expires_at",
+      "acquired_at",
+      "acquired_by",
+    ],
     primaryKey: ["name"],
   },
   {
@@ -169,6 +177,7 @@ export const LOGGED_TABLES: readonly TableSpec[] = [
       "claim_token",
       "dead",
       "enqueued_at",
+      "claimed_by",
     ],
     primaryKey: ["queue", "id"],
   },

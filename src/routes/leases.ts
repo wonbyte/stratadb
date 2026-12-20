@@ -158,7 +158,11 @@ async function postRelease(
   const body = await readJsonObject(ctx.request);
   const token = integerField(body, "token");
   const outcome = await callOwner(ctx.env, [name], (shard) =>
-    shard.releaseLease({ name, fencingToken: token }, idempotencyKey),
+    shard.releaseLease(
+      { name, fencingToken: token },
+      idempotencyKey,
+      ctx.client,
+    ),
   );
   return jsonResponse(
     200,

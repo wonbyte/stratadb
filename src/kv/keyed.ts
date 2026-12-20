@@ -133,3 +133,20 @@ export function isRecorded(
       .toArray().length > 0
   );
 }
+
+/**
+ * Whether `stored` (an `acquired_by` or `claimed_by` column) names another
+ * client than `by` for the grant of `token`: a stored owner of another
+ * token is one older code left, and binds nothing.
+ */
+export function ownedByAnother(
+  stored: string | null,
+  token: number,
+  by: string | null,
+): boolean {
+  if (by === null || stored === null) {
+    return false;
+  }
+  const prefix = `${token}:`;
+  return stored.startsWith(prefix) && stored !== `${prefix}${by}`;
+}

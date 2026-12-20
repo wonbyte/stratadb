@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a claim or lease let go by another client.**
+  Claim and fencing tokens are a slot's sequence numbers, and a suspended
+  client may still ack, release and release leases, so a suspended client
+  that guessed another's token could let go of its work. An ack, release
+  or extension now needs the client that claimed the item, and a lease's
+  release the client that acquired it (403 `forbidden` otherwise). Kept
+  in new nullable columns (shard migration 41); claims and leases made
+  before it are let go by their token alone, as before.
 - **Fixed (security audit): two small robustness gaps.** A Worker
   isolate kept the promise of an imported OIDC key, so one import that
   never finished (its request cancelled) could hold every later OIDC

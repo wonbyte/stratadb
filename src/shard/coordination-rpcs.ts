@@ -78,7 +78,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       lease.ttlMs,
     ]);
     return capture(() =>
-      this.writeAs(by, () => acquireLease(this.sql, lease, op, Date.now())),
+      this.writeAs(by, () => acquireLease(this.sql, lease, op, Date.now(), by)),
     );
   }
 
@@ -106,13 +106,16 @@ export abstract class ShardCoordination extends ShardPromotion {
   async releaseLease(
     lease: { readonly name: string; readonly fencingToken: number },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<Result<{ readonly replayed: boolean }>> {
     const op = await keyed(idempotencyKey, "lease.release", [
       lease.name,
       lease.fencingToken,
     ]);
     return capture(() =>
-      this.write(() => releaseLease(this.sql, lease, op, Date.now())),
+      // Not writeAs: a suspended client may still let go of its own lease;
+      // `by` makes sure it is its own.
+      this.write(() => releaseLease(this.sql, lease, op, Date.now(), by)),
     );
   }
 
@@ -156,7 +159,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       item.max,
     ]);
     return capture(() =>
-      this.writeAs(by, () => claimItems(this.sql, item, op, Date.now())),
+      this.writeAs(by, () => claimItems(this.sql, item, op, Date.now(), by)),
     );
   }
 
@@ -168,6 +171,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       readonly claimToken: number;
     },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<Result<{ readonly replayed: boolean }>> {
     const op = await keyed(idempotencyKey, "queue.ack", [
       item.queue,
@@ -175,7 +179,9 @@ export abstract class ShardCoordination extends ShardPromotion {
       item.claimToken,
     ]);
     return capture(() =>
-      this.write(() => ackItem(this.sql, item, op, Date.now())),
+      // Not writeAs: a suspended client may still let go of its own claim;
+      // `by` makes sure it is its own.
+      this.write(() => ackItem(this.sql, item, op, Date.now(), by)),
     );
   }
 
@@ -188,6 +194,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       readonly delayMs: number;
     },
     idempotencyKey: string,
+    by: string | null = null,
   ): Promise<
     Result<{
       readonly dead: boolean;
@@ -202,7 +209,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       item.delayMs,
     ]);
     return capture(() =>
-      this.write(() => releaseItem(this.sql, item, op, Date.now())),
+      this.write(() => releaseItem(this.sql, item, op, Date.now(), by)),
     );
   }
 
@@ -226,7 +233,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       item.visibilityMs,
     ]);
     return capture(() =>
-      this.writeAs(by, () => extendClaim(this.sql, item, op, Date.now())),
+      this.writeAs(by, () => extendClaim(this.sql, item, op, Date.now(), by)),
     );
   }
 

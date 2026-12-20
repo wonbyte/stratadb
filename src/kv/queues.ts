@@ -38,7 +38,13 @@ import { validateKey, validateValue } from "../core/validation";
 import { requireOwned } from "../slots/ownership";
 import { slotOf } from "../slots/partition";
 import { collectGarbage } from "./kv";
-import { findKeyed, nextSeq, recordKeyed, type KeyedOp } from "./keyed";
+import {
+  findKeyed,
+  nextSeq,
+  ownedByAnother,
+  recordKeyed,
+  type KeyedOp,
+} from "./keyed";
 
 /** Most items one queue holds, dead ones included. */
 export const MAX_QUEUE_ITEMS = 10_000;
@@ -89,6 +95,16 @@ export const QUEUE_ITEMS_MIGRATION_STATEMENTS: Migration["statements"] = [
      PRIMARY KEY (queue, id)
    )`,
   "CREATE INDEX queue_items_by_slot ON queue_items (slot, queue, id)",
+];
+
+/**
+ * Shard migration 41: who claimed an item, as `<token>:<client>`, so an
+ * ack, release or extension names the client that claimed it. Nullable: a
+ * row from before, or one claimed again by code from before (whose token
+ * no longer matches the stored one), binds nothing, as before.
+ */
+export const QUEUE_CLAIMED_BY_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE queue_items ADD COLUMN claimed_by TEXT",
 ];
 
 /**
@@ -170,6 +186,8 @@ type ItemRow = {
   claim_token: number | null;
   dead: number;
   enqueued_at: number;
+  /** `<token>:<client>` since shard migration 41; null before. */
+  claimed_by?: string | null;
 };
 
 function invalid(reason: string): DomainError {
@@ -208,7 +226,7 @@ function readItem(sql: SqlStorage, queue: string, id: number): ItemRow | null {
     sql
       .exec<ItemRow>(
         `SELECT id, value, attempts, max_attempts, visible_at, claim_token,
-                dead, enqueued_at
+                dead, enqueued_at, claimed_by
          FROM queue_items WHERE queue = ? AND id = ?`,
         queue,
         id,
@@ -224,13 +242,20 @@ function claimLost(): DomainError {
   );
 }
 
-/** The item, still claimed with `token`, its timeout not passed. */
+/**
+ * The item, still claimed with `token`, its timeout not passed, and by
+ * `by` when the claim recorded who made it (found by the security audit:
+ * tokens are a slot's sequence numbers, and a suspended client may still
+ * ack and release, so another client's are refused).
+ * @throws DomainError `claim_lost`, or `forbidden` for another client.
+ */
 function claimedWith(
   sql: SqlStorage,
   queue: string,
   id: number,
   claimToken: number,
   now: number,
+  by: string | null,
 ): ItemRow {
   requireId(id, "id");
   requireId(claimToken, "claimToken");
@@ -242,6 +267,12 @@ function claimedWith(
     row.visible_at <= now
   ) {
     throw claimLost();
+  }
+  if (ownedByAnother(row.claimed_by ?? null, claimToken, by)) {
+    throw new DomainError(
+      "forbidden",
+      "another client claimed this item: only the client that claimed it may ack, release or extend it",
+    );
   }
   return row;
 }
@@ -324,6 +355,7 @@ export function claimItems(
   },
   op: KeyedOp,
   now: number,
+  by: string | null = null,
 ): ClaimedItem[] {
   const slot = ownedQueue(sql, item.queue);
   wholeMs(
@@ -371,10 +403,12 @@ export function claimItems(
   return rows.map((row) => {
     sql.exec(
       `UPDATE queue_items
-       SET attempts = attempts + 1, visible_at = ?, claim_token = ?
+       SET attempts = attempts + 1, visible_at = ?, claim_token = ?,
+           claimed_by = ?
        WHERE queue = ? AND id = ?`,
       claimExpiresAt,
       claimToken,
+      by === null ? null : `${claimToken}:${by}`,
       item.queue,
       row.id,
     );
@@ -406,12 +440,13 @@ export function ackItem(
   },
   op: KeyedOp,
   now: number,
+  by: string | null = null,
 ): { readonly replayed: boolean } {
   const slot = ownedQueue(sql, item.queue);
   if (findKeyed(sql, slot, op, now) !== null) {
     return { replayed: true };
   }
-  claimedWith(sql, item.queue, item.id, item.claimToken, now);
+  claimedWith(sql, item.queue, item.id, item.claimToken, now, by);
   sql.exec(
     "DELETE FROM queue_items WHERE queue = ? AND id = ?",
     item.queue,
@@ -439,6 +474,7 @@ export function releaseItem(
   },
   op: KeyedOp,
   now: number,
+  by: string | null = null,
 ): {
   readonly dead: boolean;
   readonly visibleAt: number | null;
@@ -456,7 +492,7 @@ export function releaseItem(
       replayed: true,
     };
   }
-  const row = claimedWith(sql, item.queue, item.id, item.claimToken, now);
+  const row = claimedWith(sql, item.queue, item.id, item.claimToken, now, by);
   const dead = row.attempts >= row.max_attempts;
   const visibleAt = now + item.delayMs;
   sql.exec(
@@ -489,6 +525,7 @@ export function extendClaim(
   },
   op: KeyedOp,
   now: number,
+  by: string | null = null,
 ): { readonly claimExpiresAt: number; readonly replayed: boolean } {
   const slot = ownedQueue(sql, item.queue);
   wholeMs(
@@ -498,7 +535,7 @@ export function extendClaim(
     "visibilityTimeoutMs",
   );
   const replay = findKeyed(sql, slot, op, now);
-  const row = claimedWith(sql, item.queue, item.id, item.claimToken, now);
+  const row = claimedWith(sql, item.queue, item.id, item.claimToken, now, by);
   if (replay !== null) {
     return { claimExpiresAt: row.visible_at, replayed: true };
   }

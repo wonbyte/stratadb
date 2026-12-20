@@ -738,7 +738,11 @@ and the docs site do not ship in the Worker.
     claim token (the slot's sequence again), and an ack, release or extension with a claim that lapsed is
     refused with `claim_lost`, even after the item was handed out again; an item is never lost: a lapsed
     claim makes it visible again, and one claimed `maxAttempts` times without an ack is kept as dead until
-    an operator of the queue requeues or deletes it. Items are handed out in the order of their ids (the
+    an operator of the queue requeues or deletes it. An ack, release or extension is refused (`forbidden`)
+    for any client but the one that claimed the item, and a lease's release for any but the one that
+    acquired it (kept since shard migration 41 as `<token>:<client>`; one written by older code binds
+    nothing): tokens are sequence numbers, and a suspended client may still let go of its own claims and
+    leases, so not of another's. Items are handed out in the order of their ids (the
     sequence), never of a clock. A queue lives in one slot, so it moves, is backed up and restored with
     it; a queue holds at most 10,000 items (`queue_full`). An enqueue under the client's idempotency key
     happens at most once while its record lasts (24 hours). Enforced: `src/kv/queues.ts`

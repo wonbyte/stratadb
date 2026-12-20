@@ -34,8 +34,13 @@ import {
   LOST_LEGS_MIGRATION_STATEMENTS,
 } from "../ledger/holds";
 import { LEDGER_MIGRATION_STATEMENTS } from "../ledger/ledger";
-import { LEASES_COLUMNS, LEASES_MIGRATION_STATEMENTS } from "../kv/leases";
 import {
+  LEASE_ACQUIRED_BY_MIGRATION_STATEMENTS,
+  LEASES_COLUMNS,
+  LEASES_MIGRATION_STATEMENTS,
+} from "../kv/leases";
+import {
+  QUEUE_CLAIMED_BY_MIGRATION_STATEMENTS,
   QUEUE_ITEMS_COLUMNS,
   QUEUE_ITEMS_MIGRATION_STATEMENTS,
   QUEUE_CLAIM_INDEX_MIGRATION_STATEMENTS,
@@ -389,6 +394,24 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     statements: [
       ...KV_SLOT_EXPIRY_INDEX_MIGRATION_STATEMENTS,
       ...QUEUE_CLAIM_INDEX_MIGRATION_STATEMENTS,
+    ],
+  },
+  {
+    version: 41,
+    name: "who acquired a lease and who claimed a queue item",
+    // Expand only: a nullable column of each, which code from before
+    // neither reads nor writes (its statements name their columns), with
+    // the change-log triggers made again to log it. A row that code
+    // writes keeps an owner of an older token, which binds nothing
+    // (kv/keyed.ts ownedByAnother), so a rollback runs as before.
+    statements: [
+      ...LEASE_ACQUIRED_BY_MIGRATION_STATEMENTS,
+      ...retriggerStatements("leases", [...LEASES_COLUMNS, "acquired_by"]),
+      ...QUEUE_CLAIMED_BY_MIGRATION_STATEMENTS,
+      ...retriggerStatements("queue_items", [
+        ...QUEUE_ITEMS_COLUMNS,
+        "claimed_by",
+      ]),
     ],
   },
 ];
