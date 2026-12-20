@@ -131,6 +131,9 @@ describe("Workers OIDC tokens", () => {
   const orphanWorker = "worker:cccc3333";
   /** Bound to a read-only client. */
   const readerWorker = "worker:eeee5555";
+  /** Bound to a client whose policy allows minting tokens. */
+  const delegatingWorker = "worker:ffff6666";
+  let delegatingClient: string;
   let readerClient: string;
   let client: string;
   let scopedClient: string;
@@ -145,6 +148,12 @@ describe("Workers OIDC tokens", () => {
     scopedClient = clientName("oidcscoped");
     goneClient = clientName("gone");
     readerClient = clientName("oidcreader");
+    delegatingClient = clientName("oidcdeleg");
+    const delegated = await callJson("POST", "/admin/clients", {
+      name: delegatingClient,
+      policy: { delegation: true },
+    });
+    expect(await status(delegated)).toBe(201);
     for (const [name, scope] of [
       [client, undefined],
       [scopedClient, { keys: ["scoped/"] }],
@@ -164,6 +173,7 @@ describe("Workers OIDC tokens", () => {
         { subject: scopedWorker, client: scopedClient },
         { subject: orphanWorker, client: goneClient },
         { subject: readerWorker, client: readerClient },
+        { subject: delegatingWorker, client: delegatingClient },
       ],
     });
     expect(await status(put)).toBe(200);
@@ -210,6 +220,23 @@ describe("Workers OIDC tokens", () => {
       auth: "oidc",
       scope: { keys: ["scoped/"], ledger: "none", readOnly: false },
     });
+  });
+
+  it("lists its client's minted tokens but mints none", async () => {
+    const token = await sign(pinned, claimsFor(delegatingWorker));
+    const listed = await withBearer("/tokens", token);
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual({ tokens: [] });
+    const minted = await callAnonymous("/tokens", {
+      method: "POST",
+      body: JSON.stringify({ ttlSeconds: 600 }),
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+    });
+    expect(minted.status).toBe(403);
+    expect(await minted.json()).toMatchObject({ error: "forbidden" });
   });
 
   it("keeps a read-only client's Worker to reads", async () => {

@@ -10,6 +10,10 @@ changes.
 
 ### Unreleased
 
+- **Changed (security audit): a Workers OIDC token may not mint tokens.**
+  `POST /tokens` with one answers 403 `forbidden`: a minted token would
+  outlive it, and the issuer or key it was trusted by, by up to a day.
+  It still lists and revokes its client's minted tokens.
 - **Fixed (security audit): credentials bound to the record presented.**
   A minted token, a saga and an OAuth consent were bound to the client
   record read again by name after authentication, so a request that

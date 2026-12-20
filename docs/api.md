@@ -459,8 +459,10 @@ own:
   rate limit, metrics, idempotency keys and approvals. Its id appears in
   the request log as `tokenId`.
 - It cannot mint, list or revoke tokens (403): no chains. Nor can
-  `API_TOKEN`, which has no policy; a Workers OIDC token can when the
-  client it is bound to allows delegation.
+  `API_TOKEN`, which has no policy. A Workers OIDC token may list and
+  revoke its client's minted tokens when the client allows delegation, but
+  not mint one (403): a child would outlive the OIDC token, and the issuer
+  or key it was trusted by, by up to a day.
 - Revoking (`DELETE /tokens/<id>`), deleting the client, or creating the
   client again revokes it; like a client token, a revocation takes up to
   about two minutes to reach every location.

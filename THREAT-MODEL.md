@@ -787,7 +787,8 @@ and the docs site do not ship in the Worker.
     name with the client record's creation time: deleting the client (which also deletes its minted
     tokens' records), creating it again, revoking the token or its expiry (at most 24 hours) ends it, each
     within the KV and cache propagation a client token's revocation has. `API_TOKEN` has no policy and
-    cannot mint; an OIDC token can only when the client it is bound to allows delegation. Enforced:
+    cannot mint; an OIDC token cannot mint either (`requireMintingCredential`), since a child would outlive
+    it and the issuer or key it was trusted by, and lists or revokes only when its client allows delegation. Enforced:
     `src/worker/delegation.ts` (`narrowScope`, `scopeWithin`, `budgetWithin`, `clientOfChildToken`),
     `src/worker/auth.ts`; tested by test/worker/delegation.test.ts and test/routes/guard-rails.test.ts.
   - I34 A client's budget fails closed and is checked before its request is routed. Each write (every

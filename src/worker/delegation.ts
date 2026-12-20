@@ -256,6 +256,21 @@ export function requireDelegation(
 }
 
 /**
+ * Refuses a mint by a Workers OIDC token: it lives minutes and ends when
+ * the operator drops its issuer or key, and a child would outlive both by
+ * up to a day. It may still list and revoke its client's tokens.
+ * @throws DomainError `forbidden`.
+ */
+export function requireMintingCredential(auth: CredentialKind | null): void {
+  if (auth === "oidc") {
+    throw new DomainError(
+      "forbidden",
+      "a Workers OIDC token may not mint tokens; mint with the client's own token",
+    );
+  }
+}
+
+/**
  * Mints a child token of `parent` and returns it with its record. The
  * token is not stored and cannot be shown again.
  * @throws DomainError `invalid_request`, `forbidden` (a scope or budget
