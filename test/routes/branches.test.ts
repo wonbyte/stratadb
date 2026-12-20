@@ -1159,6 +1159,58 @@ describe("who may use a branch", () => {
     ).toBe("v");
   });
 
+  it("is not the branch of a client deleted and made again under its name", async () => {
+    const tag = unique("re");
+    const first = await createClient({ keys: [`{${tag}}:`] });
+    const key = `{${tag}}:k`;
+    const made = await as(
+      first.token,
+      "POST",
+      "/branches",
+      { prefix: `{${tag}}:`, ttlSeconds: 600 },
+      { "idempotency-key": "make-once" },
+    );
+    expect(made.status, await made.clone().text()).toBe(201);
+    const branch = await made.json<Branch>();
+    expect((await branchPut(branch.id, key, "old", first.token)).status).toBe(
+      201,
+    );
+    const deleted = await call(`/admin/clients/${first.name}`, {
+      method: "DELETE",
+    });
+    expect(deleted.status, await deleted.clone().text()).toBeLessThan(300);
+    clearClientCache();
+    const again = await callJson("POST", "/admin/clients", {
+      name: first.name,
+      scope: { keys: [`{${tag}}:`] },
+    });
+    expect(again.status, await again.clone().text()).toBe(201);
+    const second = (await again.json<{ token: string }>()).token;
+    // The old record's branch reads, writes and diffs as no branch.
+    expect((await errorOf(await branchGet(branch.id, key, second))).error).toBe(
+      "branch_not_found",
+    );
+    expect(
+      (await errorOf(await branchPut(branch.id, key, "new", second))).error,
+    ).toBe("branch_not_found");
+    const diff = await as(
+      second,
+      "GET",
+      `/branches/${branch.id}?prefix=${encodeURIComponent(`{${tag}}:`)}`,
+    );
+    expect((await errorOf(diff)).error).toBe("branch_not_found");
+    // The same Idempotency-Key makes a branch of its own, not the old one.
+    const replay = await as(
+      second,
+      "POST",
+      "/branches",
+      { prefix: `{${tag}}:`, ttlSeconds: 600 },
+      { "idempotency-key": "make-once" },
+    );
+    expect(replay.status, await replay.clone().text()).toBe(201);
+    expect((await replay.json<Branch>()).id).not.toBe(branch.id);
+  });
+
   it("is refused to a read-only client, and to a suspended one", async () => {
     const tag = unique("ro");
     const reader = await createClient({ keys: [`{${tag}}:`], readOnly: true });

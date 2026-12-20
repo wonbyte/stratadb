@@ -12,6 +12,7 @@ import {
   GRANT_CACHE_MS,
   type Grant,
   clearGrantCache,
+  clientOfOAuthToken,
   pkceChallenge,
   randomSecret,
 } from "../../src/worker/oauth";
@@ -890,6 +891,48 @@ describe("OAuth revocation", () => {
     });
     expect(await revoked.json()).toEqual({ revoked: 1 });
     expect((await whoamiOver(tokens.access_token)).status).toBe(401);
+    const empty = await call(`/admin/oauth/grants?client=${client.name}`);
+    expect((await empty.json<{ grants: unknown[] }>()).grants).toEqual([]);
+  });
+
+  it("answers a token whose grant it found standing without the failed-auth throttle", async () => {
+    const client = await scopedClient({ keys: [`{${unique("th")}}:`] });
+    const tokens = await exchange(await authorized(client.token));
+    clearGrantCache();
+    let lookups = 0;
+    const counted = async (): Promise<void> => {
+      lookups += 1;
+    };
+    expect(
+      await clientOfOAuthToken(env, tokens.access_token, RESOURCE, counted),
+    ).not.toBeNull();
+    expect(lookups).toBe(1);
+    // Found standing just now: no lookup, so no throttle that guessers
+    // sharing its address could have filled.
+    expect(
+      await clientOfOAuthToken(env, tokens.access_token, RESOURCE, counted),
+    ).toMatchObject({ name: client.name });
+    expect(lookups).toBe(1);
+  });
+
+  it("leaves no code to redeem once the operator revokes every grant of a client", async () => {
+    const client = await scopedClient({ keys: [`{${unique("rc")}}:`] });
+    await exchange(await authorized(client.token));
+    const pending = await authorized(client.token);
+    const revoked = await call(`/admin/oauth/grants/${client.name}`, {
+      method: "DELETE",
+    });
+    expect(await revoked.json()).toEqual({ revoked: 1 });
+    const late = await token({
+      grant_type: "authorization_code",
+      code: pending.code,
+      client_id: pending.clientId,
+      redirect_uri: REDIRECT,
+      code_verifier: pending.pkce.verifier,
+      resource: RESOURCE,
+    });
+    expect(late.status).toBe(400);
+    expect(await oauthError(late)).toBe("invalid_grant");
     const empty = await call(`/admin/oauth/grants?client=${client.name}`);
     expect((await empty.json<{ grants: unknown[] }>()).grants).toEqual([]);
   });

@@ -633,14 +633,29 @@ describe("suspending a client", () => {
     await resume(agent.name);
   });
 
-  it("clears with the client: deleted then created again, a name starts free; unknown names are 404", async () => {
+  it("outlives the client's deletion, while its token may still be accepted; created again, a name starts free; unknown names are 404", async () => {
     const agent = await createClient();
+    const record = await env.CONFIG.get(`client:${agent.name}`);
     await suspend(agent.name);
     const deleted = await call(`/admin/clients/${agent.name}`, {
       method: "DELETE",
     });
     expect(deleted.status).toBe(204);
     await deleted.body?.cancel();
+    // Another isolate still holds the record for up to two minutes (N4):
+    // modelled by putting it back, so the deleted token authenticates.
+    await env.CONFIG.put(`client:${agent.name}`, record ?? "");
+    clearClientCache();
+    clearSuspensionCache();
+    const stale = await as(
+      agent.token,
+      "PUT",
+      `/kv/${unique("ks/stale")}`,
+      "v",
+    );
+    expect(stale.status).toBe(403);
+    await stale.body?.cancel();
+    await env.CONFIG.delete(`client:${agent.name}`);
     clearClientCache();
     const again = await callJson("POST", "/admin/clients", {
       name: agent.name,

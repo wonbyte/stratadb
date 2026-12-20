@@ -744,8 +744,9 @@ export async function resumeClient(
 
 /**
  * Clears a client's suspension, whether or not a client of that name
- * exists (deleting a client clears it, so one created again under the
- * name starts free, on the shards too). Creates nothing in an object that
+ * exists (creating a client clears it, so one created again under the
+ * name of a deleted one starts free, on the shards too; deleting one
+ * keeps it, while its token may still be accepted). Creates nothing in an object that
  * holds nothing.
  */
 export async function clearSuspension(

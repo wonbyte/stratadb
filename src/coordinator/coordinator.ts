@@ -123,6 +123,7 @@ import {
   DISCARDS_MIGRATION,
   PROPOSED_FROM_MIGRATION,
   WRITE_SINCE_MIGRATION,
+  CREDENTIAL_MIGRATION,
   CHANGESET_ID_PATTERN,
   type ChangesetProposal,
   type ChangesetReview,
@@ -580,6 +581,14 @@ const COORDINATOR_MIGRATIONS: readonly Migration[] = [
     // code from before never names it, and commits on the versions alone,
     // as it did (expand-then-contract).
     statements: WRITE_SINCE_MIGRATION,
+  },
+  {
+    version: 14,
+    name: "the credential that proposed a change set",
+    // A nullable column only (coordinator/changesets.ts CREDENTIAL_MIGRATION):
+    // code from before never names it, and applies as it did, unchecked
+    // (expand-then-contract).
+    statements: CREDENTIAL_MIGRATION,
   },
 ];
 

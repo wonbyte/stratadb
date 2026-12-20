@@ -401,6 +401,78 @@ describe("queues, time injected", () => {
     ).toMatchObject({ total: 0 });
   });
 
+  it("lets only the client that claimed an item ack, release or extend it", async () => {
+    const shard = await freshShard();
+    const queue = unique("{queue}:owned");
+    await valueIn(shard, (sql) =>
+      enqueueItem(
+        sql,
+        { queue, value: '"x"', delayMs: 0, maxAttempts: 5 },
+        op(),
+        T,
+      ),
+    );
+    const [claimed] = await valueIn(shard, (sql) =>
+      claimItems(
+        sql,
+        { queue, visibilityMs: 10_000, max: 1 },
+        op(),
+        T,
+        "worker-a",
+      ),
+    );
+    const held = present(claimed, "claim");
+    const item = { queue, id: held.id, claimToken: held.claimToken };
+    // Another client holding the (guessable) token is refused each way.
+    expect(
+      await codeIn(shard, (sql) => ackItem(sql, item, op(), T + 1, "worker-b")),
+    ).toBe("forbidden");
+    expect(
+      await codeIn(shard, (sql) =>
+        releaseItem(sql, { ...item, delayMs: 0 }, op(), T + 1, "worker-b"),
+      ),
+    ).toBe("forbidden");
+    expect(
+      await codeIn(shard, (sql) =>
+        extendClaim(
+          sql,
+          { ...item, visibilityMs: 1_000 },
+          op(),
+          T + 1,
+          "worker-b",
+        ),
+      ),
+    ).toBe("forbidden");
+    expect(
+      await codeIn(shard, (sql) => ackItem(sql, item, op(), T + 1, "worker-a")),
+    ).toBe("ok");
+  });
+
+  it("lets only the client that acquired a lease release it", async () => {
+    const shard = await freshShard();
+    const name = unique("{lease}:owned");
+    const grant = await valueIn(shard, (sql) =>
+      acquireLease(
+        sql,
+        { name, holder: "h", ttlMs: 10_000 },
+        op(),
+        T,
+        "agent-a",
+      ),
+    );
+    const lease = { name, fencingToken: grant.token };
+    expect(
+      await codeIn(shard, (sql) =>
+        releaseLease(sql, lease, op(), T + 1, "agent-b"),
+      ),
+    ).toBe("forbidden");
+    expect(
+      await codeIn(shard, (sql) =>
+        releaseLease(sql, lease, op(), T + 1, "agent-a"),
+      ),
+    ).toBe("ok");
+  });
+
   it("dead-letters an item claimed maxAttempts times, and requeues it", async () => {
     const shard = await freshShard();
     const queue = unique("{queue}:jobs");

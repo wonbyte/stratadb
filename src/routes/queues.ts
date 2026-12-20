@@ -175,7 +175,7 @@ async function postAck(
   const body = await readJsonObject(ctx.request);
   const claimToken = requiredInteger(body, "claimToken");
   const outcome = await callOwner(ctx.env, [queue], (shard) =>
-    shard.ackItem({ queue, id, claimToken }, idempotencyKey),
+    shard.ackItem({ queue, id, claimToken }, idempotencyKey, ctx.client),
   );
   return jsonResponse(
     200,
@@ -194,7 +194,11 @@ async function postReleaseItem(
   const claimToken = requiredInteger(body, "claimToken");
   const delayMs = optionalInteger(body, "delayMs", 0);
   const outcome = await callOwner(ctx.env, [queue], (shard) =>
-    shard.releaseItem({ queue, id, claimToken, delayMs }, idempotencyKey),
+    shard.releaseItem(
+      { queue, id, claimToken, delayMs },
+      idempotencyKey,
+      ctx.client,
+    ),
   );
   return jsonResponse(
     200,

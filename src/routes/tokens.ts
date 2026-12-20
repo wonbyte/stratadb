@@ -18,6 +18,7 @@ import {
   MAX_MINT_BODY_BYTES,
   mintChild,
   requireDelegation,
+  requireMintingCredential,
   revokeChild,
   validateChildId,
 } from "../worker/delegation";
@@ -31,10 +32,16 @@ import {
 /** The token is in this response only; it is not stored and not logged. */
 async function postToken(ctx: RequestContext): Promise<Response> {
   requireDelegation(ctx.delegation, ctx.policy, ctx.auth);
+  requireMintingCredential(ctx.auth);
   const body = await readJsonObject(ctx.request, MAX_MINT_BODY_BYTES);
   const minted = await mintChild(
     ctx.env,
-    { name: ctx.client, scope: ctx.scope, policy: ctx.policy },
+    {
+      name: ctx.client,
+      scope: ctx.scope,
+      policy: ctx.policy,
+      createdAt: ctx.clientCreatedAt ?? null,
+    },
     body,
   );
   const tokenId: string = minted.id;
@@ -49,7 +56,13 @@ async function postToken(ctx: RequestContext): Promise<Response> {
 
 async function getTokens(ctx: RequestContext): Promise<Response> {
   requireDelegation(ctx.delegation, ctx.policy, ctx.auth);
-  return jsonResponse(200, { tokens: await listChildren(ctx.env, ctx.client) });
+  return jsonResponse(200, {
+    tokens: await listChildren(
+      ctx.env,
+      ctx.client,
+      ctx.clientCreatedAt ?? null,
+    ),
+  });
 }
 
 async function deleteToken(ctx: RequestContext, id: string): Promise<Response> {

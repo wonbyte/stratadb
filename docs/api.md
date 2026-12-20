@@ -423,7 +423,9 @@ window resets. What counts:
   it is not counted again. A transfer refused for a definite reason
   (`insufficient_funds`, `account_not_found`, `forbidden`,
   `idempotency_conflict`, ...) is given back, and so is a replay of one
-  moved on an earlier day. A transfer waiting for approval counts, and a
+  moved on an earlier day (not a replay the server's own retry of this
+  request met, after its first send moved the money and lost the
+  answer: that stays counted, and so does a saga's start). A transfer waiting for approval counts, and a
   rejected or expired one is not given back: be conservative with what
   may have been asked.
 - The counters live in a Durable Object per client, the one that also
@@ -453,14 +455,16 @@ own:
   minter is read-only. Anything wider is refused, 403 `forbidden`.
 - `budget`: each figure at most the minter's. The minted token's writes
   and transfers count against its own budget and its client's.
-- `ttlSeconds`: 60 to 86,400 (default 3,600). At its expiry it answers 401. A client may hold 100 live minted tokens.
+- `ttlSeconds`: 60 to 86,400 (default 3,600). At its expiry it answers 401. A client may hold 100 live minted tokens. A client deleted and made again under its name starts again: the old record's tokens no longer work, and are neither listed nor counted.
 - A minted token authenticates as its client (`client` in `/whoami` is
   the client's name, with `delegatedFrom` and `expiresAt`): the client's
   rate limit, metrics, idempotency keys and approvals. Its id appears in
   the request log as `tokenId`.
 - It cannot mint, list or revoke tokens (403): no chains. Nor can
-  `API_TOKEN`, which has no policy; a Workers OIDC token can when the
-  client it is bound to allows delegation.
+  `API_TOKEN`, which has no policy. A Workers OIDC token may list and
+  revoke its client's minted tokens when the client allows delegation, but
+  not mint one (403): a child would outlive the OIDC token, and the issuer
+  or key it was trusted by, by up to a day.
 - Revoking (`DELETE /tokens/<id>`), deleting the client, or creating the
   client again revokes it; like a client token, a revocation takes up to
   about two minutes to reach every location.
@@ -577,8 +581,10 @@ lifting did not reach (`shards.pending`) refuses the client's writes
 until it is handed over again, within about 10 seconds of being
 reachable. Both take the
 name of a client that exists (404 `not_found` otherwise, and nothing is
-stored for the name; not `default` or `admin`). Deleting the client ends
-its suspension: a client created again under the name starts free.
+stored for the name; not `default` or `admin`). Deleting the client
+keeps its suspension, so that its token, which other Workers may accept
+for up to two minutes more, stays refused; a client created again under
+the name starts free.
 `API_TOKEN` (`default`) cannot be suspended: rotate it instead.
 
 What the gate costs a write: nothing for `API_TOKEN`; for a client
@@ -750,8 +756,12 @@ how long the change set waits for a decision: 60 to 604,800, default
   another shard since, or the commit came more than a day after the
   change set's expiry), and the shard has collected older versions since
   the staging, the change set conflicts too: it is not applied on a
-  guess. Stage the change set again if you still want the writes. The
-  writes are
+  guess. Stage the change set again if you still want the writes. Nor is
+  it applied once the credential that proposed it no longer stands (the
+  client deleted or created again, the minted token revoked or expired,
+  the OAuth grant revoked, the `API_TOKEN` value rotated away): it ends
+  `conflicted` with `failure` `forbidden`, naming the cause, and nothing
+  is written. The writes are
   recorded as the proposing client's (`by` in the
   [change feed](#key-value)), and each time-to-live is counted from the
   commit.
@@ -855,6 +865,8 @@ is ever seen outside it.
   The key is kept on the prefix's shard, so a prefix of another hash tag
   is not compared with it, and after the slot moved (rare) the same
   request makes a new branch. Without a key, each request makes a branch.
+  A branch is its client's: a client deleted and made again under the
+  same name does not see the old one's branches or replay its keys.
   Every request on the branch itself (its diff, discard and proposal)
   names its `prefix` again (the query parameter above), so that the
   Worker checks it against the token's scope and routes it before any
@@ -1163,9 +1175,13 @@ could at once (most sagas end within the request):
   themselves.
 - **Revoked and suspended.** Before each step starts, the credential that
   started the saga must still stand: if the client was deleted, the
-  minted token revoked (or expired), or the OAuth grant revoked, the
-  saga is cancelled (`cancel: "credential"`) and compensates; its
-  compensations need only the client. If the client is suspended, the
+  minted token revoked (or expired), the OAuth grant revoked, or the
+  `API_TOKEN` value that started it retired by a rotation, the saga is
+  cancelled (`cancel: "credential"`) and compensates; its
+  compensations need only the client. A saga started through an OAuth
+  grant takes no step while `oauthEnabled` is off (the step's error is
+  `unavailable`, tried again later), and goes on once it is on again, or
+  compensates at its deadline. If the client is suspended, the
   saga **pauses** (`waiting: "client_suspended"`), forward or
   compensating, and goes on once the client is resumed.
 - **Budgets.** At submission the request counts one write against a
@@ -1946,7 +1962,8 @@ and promotions: it is the slot's next commit sequence, the counter key
 versions come from. `renew` moves the expiry to `ttlMs` from now and
 `release` ends the lease; both answer 409 `lease_lost` unless the token
 still holds it (an expired lease is lost; `release` of an expired lease
-still named by its token succeeds). `GET` answers `{ "name", "held",
+still named by its token succeeds). Only the client that acquired a
+lease may release it (403 `forbidden` otherwise). `GET` answers `{ "name", "held",
 "holder", "token", "expiresAt" }`, the last three null when free.
 
 Every POST takes an optional `Idempotency-Key`: a retry answers the same
@@ -2021,8 +2038,10 @@ claim's timeout (answering `{ "claimExpiresAt" }`). Each answers 409
 `claim_lost` unless the item is claimed with that token and its timeout
 has not passed: a worker whose claim lapsed, and whose item another
 worker then claimed under a new token, can no longer ack, release or
-extend it. An item is therefore acked at most once; it is delivered at
-least once, so make the work idempotent.
+extend it. Only the client that claimed it may (403 `forbidden` for
+another client's token: tokens are sequence numbers, not secrets). An
+item is therefore acked at most once; it is delivered at least once, so
+make the work idempotent.
 
 An item claimed `maxAttempts` times and not acked (its last claim lapsed,
 or it was released) is **dead**: never claimed again. `GET .../dead`
@@ -2327,9 +2346,13 @@ which is where an MCP client starts.
   token's positive answer that long, never a refusal). [Suspending](#suspending-a-client) the client
   refuses its OAuth callers' requests too (but `initialize` and
   `tools/list`), without revoking anything. Turning `oauthEnabled` off refuses
-  every OAuth token at once (within the configuration's 90 seconds). A
+  every OAuth token at once (within the configuration's 90 seconds), and
+  revokes nothing: turned on again, every grant not revoked works again,
+  so to end a grant for good revoke it. A
   grant made with `API_TOKEN` (client `default`) is revoked only from
-  `/admin` or by turning OAuth off; rotating `API_TOKEN` does not revoke it.
+  `/admin`; rotating `API_TOKEN` does not revoke it,
+  so the rotation ([deploying](deploying.md#tokens)) ends with
+  `DELETE /admin/oauth/grants/default`.
 - **Tokens from before 0.next.** Codes and tokens issued before the
   records moved into the Durable Objects (without the client's name in
   them) stay valid until they expire, checked in Workers KV as before (so

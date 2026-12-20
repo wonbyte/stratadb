@@ -10,6 +10,112 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a transfer's budget given back after the
+  server's own retry.** A transfer (or a saga's start) whose first send
+  committed and lost its answer was retried inside the Worker, answered
+  replayed, and its reservation given back as if an earlier request had
+  counted it: the money moved uncounted. A replay now gives the
+  reservation back only when the call that answered it was sent once.
+  A test also no longer leaves to chance which shard a missing account
+  of "gives back a transfer that moved nothing" lands on.
+- **Fixed (security audit): minted tokens of an earlier client of the
+  same name were listed and counted.** `GET /tokens` and the 100-token
+  cap counted every live token under the name, so a client deleted and
+  made again saw (and was capped by) tokens the old record minted, which
+  no longer work. A minted token's KV metadata now keeps the parent
+  record's creation time, and both filter on it; tokens minted before
+  this are listed as before until they expire.
+- **Fixed (security audit): a branch outlived its client.** Branches,
+  their `Idempotency-Key` records and the per-client branch cap were
+  keyed by the client's name alone, so a client deleted and made again
+  under that name could read, write and propose the old client's
+  branches. They are now bound to the client record's creation time
+  too (shard migration 42); branches made before it keep the name
+  alone.
+- **Fixed (security audit): a claim or lease let go by another client.**
+  Claim and fencing tokens are a slot's sequence numbers, and a suspended
+  client may still ack, release and release leases, so a suspended client
+  that guessed another's token could let go of its work. An ack, release
+  or extension now needs the client that claimed the item, and a lease's
+  release the client that acquired it (403 `forbidden` otherwise). Kept
+  in new nullable columns (shard migration 41); claims and leases made
+  before it are let go by their token alone, as before.
+- **Fixed (security audit): two small robustness gaps.** A Worker
+  isolate kept the promise of an imported OIDC key, so one import that
+  never finished (its request cancelled) could hold every later OIDC
+  request on that key; it now keeps only the imported key. An MCP tool
+  call whose idempotency key or id holds a line break, NUL or a
+  character past U+00FF is refused as `invalid_request` before a header
+  is built, instead of failing in `new Headers`, whose error could quote
+  the value into the log.
+- **Fixed (security audit): a change set outlived its proposer's
+  credential.** An approved change set is now applied only if the
+  credential that proposed it still stands, as a saga's step is: a
+  revoked or expired minted token, a revoked OAuth grant, a client
+  deleted or created again, or a rotated `API_TOKEN` value ends it
+  `conflicted` (`failure.code` `forbidden`), nothing written. Kept in a
+  new nullable column (coordinator migration 14); change sets staged
+  before it are applied as before.
+- **Fixed (security audit): a saga outlived an `API_TOKEN` rotation.** A
+  saga started with `API_TOKEN` now keeps a 64-bit fingerprint of the
+  value presented, and compensates at its next step once neither
+  `API_TOKEN` nor `API_TOKEN_NEXT` has it. Sagas started before this
+  release keep no fingerprint and run on as before.
+- **Fixed (security audit): a saga through OAuth while OAuth is off.** A
+  saga started through an OAuth grant went on taking steps after the
+  operator turned `oauthEnabled` off; it now waits (its step's error is
+  `unavailable`) until OAuth is on again, or compensates at its deadline.
+  The docs no longer call the switch a revocation: it refuses OAuth tokens
+  while off and revokes nothing.
+- **Changed (security audit): a Workers OIDC token may not mint tokens.**
+  `POST /tokens` with one answers 403 `forbidden`: a minted token would
+  outlive it, and the issuer or key it was trusted by, by up to a day.
+  It still lists and revokes its client's minted tokens.
+- **Fixed (security audit): credentials bound to the record presented.**
+  A minted token, a saga and an OAuth consent were bound to the client
+  record read again by name after authentication, so a request that
+  authenticated just before its client was deleted and created again
+  bound them to the new client. They now take the creation time of the
+  record the token matched. A token whose OAuth grant the Worker found
+  standing a moment ago is answered without the failed-auth throttle, as
+  a known client token is.
+- **Fixed (security audit): a revoked credential's leftovers.** A saga
+  started through an OAuth grant made with `API_TOKEN` ran on after the
+  grant was revoked (its client has no record, and the check stopped
+  there); it now compensates, as for any other revoked grant. A saga step
+  no longer starts when its credential's records cannot be read: it waits
+  and is tried again. Revoking every grant of a client also deletes its
+  authorization codes not yet redeemed, which could still be exchanged for
+  a new grant (one missing, too, from the operator's listing of every
+  client's grants). The rotation of `API_TOKEN` in docs/deploying.md and the
+  runbook now ends with revoking its OAuth grants, which rotating it does
+  not do.
+
+- **Changed (security audit): deleting a suspended client keeps it
+  suspended.** Deleting a client lifted its suspension at once, while
+  other Workers still accepted its token for up to two minutes, so an
+  agent suspended and then deleted could read and write again in that
+  window. The suspension now stays; creating a client of that name again
+  clears it, so a new client still starts free.
+
+- **Fixed (security audit): minted tokens.** At most 100 live minted
+  tokens per client is now counted in the client's Budget object (Budget
+  migration 5, a new table) rather than read from an eventually consistent
+  KV list, so two mints at once cannot both take the last place. Looking a
+  minted token up keeps made-up tokens apart from live ones, so a flood of
+  them cannot push live records out of memory, and skips the failed-auth
+  throttle for a token seen live recently, as for client tokens.
+
+- **Fixed (security audit): the failed-auth throttle behind Pseudo
+  IPv4.** With the zone's Pseudo IPv4 setting overwriting
+  `cf-connecting-ip`, the throttle keyed on the made-up IPv4 address, one
+  per IPv6 address, so a caller could rotate through its /48. It now reads
+  `cf-connecting-ipv6` first.
+
+- **Threat model:** its `paths:` lines name files only, as the
+  security-audit skill reads them; the functions and routes they named
+  are on a `where:` line.
+
 - **Fixed: an idle shard woke itself every second, for ever.** Its alarm
   swept lost-leg tombstones in a write on every run, and every write arms
   the alarm again, so a shard with nothing to do still ran its alarm once

@@ -17,9 +17,20 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import worker from "../../src/index";
 import { budgetFor, type Budget } from "../../src/budget/budget";
 import type { Account } from "../../src/ledger/ledger";
-import { clearChildCache } from "../../src/worker/delegation";
-import { clearClientCache } from "../../src/worker/clients";
+import {
+  clearChildCache,
+  clientOfChildToken,
+  listChildren,
+  mintChild,
+} from "../../src/worker/delegation";
+import { clearClientCache, clientOfToken } from "../../src/worker/clients";
+import { DomainError } from "../../src/core/errors";
 import { clearSuspensionCache } from "../../src/worker/gate";
+import {
+  fetchThrough,
+  losingFirstCoordinatorAnswer,
+  newChaosStats,
+} from "../support/chaos";
 import { auditAll } from "../support/cluster";
 import {
   call,
@@ -503,6 +514,40 @@ describe("budgets", () => {
     });
   });
 
+  it("keeps the count of a transfer whose own first send committed and lost its answer", async () => {
+    const agent = await createClient({ budget: { transferMinorPerDay: 300 } });
+    const { from, to } = await accounts();
+    // The coordinator's first run commits, then its answer is lost: the
+    // Worker's retry finds the transfer done and answers it replayed.
+    const stats = newChaosStats();
+    const response = await fetchThrough(
+      losingFirstCoordinatorAnswer(stats),
+      agent.token,
+      "/ledger/transfers",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": unique("lost"),
+        },
+        body: JSON.stringify({ fromAccount: from, toAccount: to, amount: 200 }),
+      },
+    );
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    await response.body?.cancel();
+    expect([stats.calls, stats.droppedResponses]).toEqual([2, 1]);
+    expect(await balanceOf(to)).toBe(200);
+    const who = await (
+      await as(agent.token, "GET", "/whoami")
+    ).json<{
+      budget: { client: { transfer: { used: number } } };
+    }>();
+    expect(who.budget.client.transfer.used).toBe(200);
+    const over = await transferAs(agent.token, unique("over"), from, to, 101);
+    expect(over.status).toBe(429);
+    await over.body?.cancel();
+  });
+
   it("counts a transfer id used again between other accounts, or for another amount", async () => {
     const agent = await createClient({ budget: { transferMinorPerDay: 300 } });
     const { from, to } = await accounts();
@@ -565,7 +610,8 @@ describe("budgets", () => {
       agent.token,
       unique("missing"),
       from,
-      unique("nobody"),
+      // On another shard than `from`: the coordinator's path, every time.
+      uniqueOnShard("nobody", "shard-1"),
       250,
     );
     expect(missing.status).toBe(422);
@@ -862,6 +908,107 @@ describe("tokens for sub-agents", () => {
     await after.body?.cancel();
     const again = await as(parent.token, "DELETE", `/tokens/${minted.id}`);
     expect(again.status).toBe(204);
+  });
+
+  it("keeps a live minted token's record however many made-up ones are sent", async () => {
+    const parent = await createClient(DELEGATING, { keys: ["team/"] });
+    const minted = await (
+      await mint(parent.token, { ttlSeconds: 600, scope: { keys: ["team/"] } })
+    ).json<Minted>();
+    clearChildCache();
+    expect(await clientOfChildToken(env, minted.token)).not.toBeNull();
+    const secret = "A".repeat(43);
+    const fakes = Array.from(
+      { length: 1_001 },
+      (_, index) =>
+        `sdbt_${parent.name}_${index.toString(16).padStart(16, "0")}_${secret}`,
+    );
+    for (const fake of fakes) {
+      // semguard: -typescript/no-await-in-loop -- one miss after another, in order
+      expect(await clientOfChildToken(env, fake)).toBeNull();
+    }
+    let lookups = 0;
+    const counted = async () => {
+      lookups += 1;
+    };
+    expect(await clientOfChildToken(env, minted.token, counted)).not.toBeNull();
+    expect(lookups).toBe(0);
+    // A made-up one seen already is answered from memory too: no lookup.
+    expect(
+      await clientOfChildToken(env, fakes[1_000] ?? "", counted),
+    ).toBeNull();
+    expect(lookups).toBe(0);
+  });
+
+  it("binds a minted token to the record the request authenticated with", async () => {
+    const parent = await createClient(DELEGATING, { keys: ["team/"] });
+    const caller = await clientOfToken(env, parent.token);
+    expect(caller).not.toBeNull();
+    if (caller === null) {
+      return;
+    }
+    // A request that authenticated with a record since deleted and
+    // created again under the same name: the child must be bound to the
+    // record it presented, so it works under neither.
+    const minted = await mintChild(
+      env,
+      {
+        name: parent.name,
+        scope: caller.scope,
+        policy: caller.policy,
+        createdAt: caller.createdAt - 1,
+      },
+      { ttlSeconds: 600 },
+    );
+    clearChildCache();
+    expect(await clientOfChildToken(env, minted.token)).toBeNull();
+    await expect(
+      mintChild(
+        env,
+        {
+          name: parent.name,
+          scope: caller.scope,
+          policy: caller.policy,
+          createdAt: null,
+        },
+        { ttlSeconds: 600 },
+      ),
+    ).rejects.toThrow(DomainError);
+  });
+
+  it("neither lists nor counts a token an earlier record of the name minted", async () => {
+    const parent = await createClient(DELEGATING, { keys: ["team/"] });
+    const caller = await clientOfToken(env, parent.token);
+    expect(caller).not.toBeNull();
+    if (caller === null) {
+      return;
+    }
+    // Left behind by a client deleted under this name, its revocation
+    // unfinished: not this record's.
+    const stale = await mintChild(
+      env,
+      {
+        name: parent.name,
+        scope: caller.scope,
+        policy: caller.policy,
+        createdAt: caller.createdAt - 1,
+      },
+      { ttlSeconds: 600 },
+    );
+    const listed = await as(parent.token, "GET", "/tokens");
+    expect(listed.status).toBe(200);
+    const { tokens } = await listed.json<{
+      tokens: { id: string; parentCreatedAt?: number }[];
+    }>();
+    expect(tokens.map((token) => token.id)).not.toContain(stale.id);
+    expect(
+      (await listChildren(env, parent.name, caller.createdAt)).map(
+        (child) => child.id,
+      ),
+    ).not.toContain(stale.id);
+    const all = await listChildren(env, parent.name);
+    expect(all.map((child) => child.id)).toContain(stale.id);
+    expect(all.every((child) => !("parentCreatedAt" in child))).toBe(true);
   });
 
   it("refuses a scope or budget wider than its own", async () => {

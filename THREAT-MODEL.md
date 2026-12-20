@@ -642,7 +642,8 @@ and the docs site do not ship in the Worker.
 
 ### S9 Dry runs, attribution and undo
 
-- paths: `src/worker/dry-run.ts`, `src/shard/base.ts` (`rehearse`), `src/shard/data-rpcs.ts` (`dryRun*`),
+- paths: `src/worker/dry-run.ts`, `src/shard/base.ts`, `src/shard/data-rpcs.ts`, `src/routes/data.ts`, `src/routes/undo.ts`, `src/routes/kv.ts`, `src/worker/clients.ts`
+- where: `src/worker/dry-run.ts`, `src/shard/base.ts` (`rehearse`), `src/shard/data-rpcs.ts` (`dryRun*`),
   `src/routes/data.ts` (`refuseWritesWhenReadOnly`), `src/routes/undo.ts`, `src/routes/kv.ts`
   (`listChanges`), `src/worker/clients.ts` (`validateClientName`), the write paths of S2 to S4
 - reached by: P2, P3
@@ -708,7 +709,8 @@ and the docs site do not ship in the Worker.
 
 ### S10 Leases and work queues
 
-- paths: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`,
+- paths: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`, `src/shard/coordination-rpcs.ts`, `src/shard/data-rpcs.ts`
+- where: `src/routes/leases.ts`, `src/routes/queues.ts`, `src/kv/leases.ts`, `src/kv/queues.ts`, `src/kv/keyed.ts`,
   `src/shard/coordination-rpcs.ts`, the fence check in `src/shard/data-rpcs.ts`
 - reached by: P2, P3 (agents coordinating through one deployment, possibly through `/mcp`)
 - input: a lease or queue name (a key), holder, time to live, fencing token, the fence header
@@ -736,7 +738,11 @@ and the docs site do not ship in the Worker.
     claim token (the slot's sequence again), and an ack, release or extension with a claim that lapsed is
     refused with `claim_lost`, even after the item was handed out again; an item is never lost: a lapsed
     claim makes it visible again, and one claimed `maxAttempts` times without an ack is kept as dead until
-    an operator of the queue requeues or deletes it. Items are handed out in the order of their ids (the
+    an operator of the queue requeues or deletes it. An ack, release or extension is refused (`forbidden`)
+    for any client but the one that claimed the item, and a lease's release for any but the one that
+    acquired it (kept since shard migration 41 as `<token>:<client>`; one written by older code binds
+    nothing): tokens are sequence numbers, and a suspended client may still let go of its own claims and
+    leases, so not of another's. Items are handed out in the order of their ids (the
     sequence), never of a clock. A queue lives in one slot, so it moves, is backed up and restored with
     it; a queue holds at most 10,000 items (`queue_full`). An enqueue under the client's idempotency key
     happens at most once while its record lasts (24 hours). Enforced: `src/kv/queues.ts`
@@ -746,7 +752,8 @@ and the docs site do not ship in the Worker.
 
 ### S11 Guard rails for agents: approvals, budgets, minted tokens
 
-- paths: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
+- paths: `src/worker/clients.ts`, `src/coordinator/coordinator.ts`, `src/routes/ledger.ts`, `src/routes/admin.ts`, `src/budget/budget.ts`, `src/worker/budget.ts`, `src/routes/data.ts`, `src/worker/delegation.ts`, `src/routes/tokens.ts`, `src/worker/auth.ts`
+- where: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
   `decideApproval`, `listApprovals`, `transferStatus`), `src/routes/ledger.ts` (`postTransfer`,
   `getTransfer`), `src/routes/admin.ts` (`/admin/approvals`), `src/budget/budget.ts` (the Budget object),
   `src/worker/budget.ts`, `src/routes/data.ts` (`gatedWrite`), `src/worker/delegation.ts`,
@@ -784,7 +791,8 @@ and the docs site do not ship in the Worker.
     name with the client record's creation time: deleting the client (which also deletes its minted
     tokens' records), creating it again, revoking the token or its expiry (at most 24 hours) ends it, each
     within the KV and cache propagation a client token's revocation has. `API_TOKEN` has no policy and
-    cannot mint; an OIDC token can only when the client it is bound to allows delegation. Enforced:
+    cannot mint; an OIDC token cannot mint either (`requireMintingCredential`), since a child would outlive
+    it and the issuer or key it was trusted by, and lists or revokes only when its client allows delegation. Enforced:
     `src/worker/delegation.ts` (`narrowScope`, `scopeWithin`, `budgetWithin`, `clientOfChildToken`),
     `src/worker/auth.ts`; tested by test/worker/delegation.test.ts and test/routes/guard-rails.test.ts.
   - I34 A client's budget fails closed and is checked before its request is routed. Each write (every
@@ -809,7 +817,8 @@ and the docs site do not ship in the Worker.
 
 ### S12 OAuth for MCP clients
 
-- paths: `src/routes/oauth.ts`, `src/worker/oauth.ts`, `src/worker/auth.ts` (`requireConsentToken`,
+- paths: `src/routes/oauth.ts`, `src/worker/oauth.ts`, `src/worker/auth.ts`, `src/index.ts`, `src/routes/admin.ts`
+- where: `src/routes/oauth.ts`, `src/worker/oauth.ts`, `src/worker/auth.ts` (`requireConsentToken`,
   `clientOfOAuthToken`'s call), `src/index.ts` `route`, `src/routes/admin.ts` (`/admin/oauth/grants`)
 - reached by: P1 (the metadata, registration, the consent page, the token and revocation endpoints); P2, P3 by
   typing their token on the consent page; P8 an MCP client (a hosted agent such as a claude.ai connector)
@@ -818,7 +827,9 @@ and the docs site do not ship in the Worker.
   redirect URI, PKCE challenge, state, resource), the consent form (a data token, narrowing), token requests
   (code, verifier, refresh token), the `Authorization` header of `/mcp`
 - off by default: served only while the runtime configuration's `oauthEnabled` is on (an operator action,
-  P5); with it off these paths are routed like any other (401, then 404) and no OAuth token is accepted.
+  P5); with it off these paths are routed like any other (401, then 404), no OAuth token is accepted and a
+  saga started through a grant takes no step. Turning it off revokes nothing: on again, every grant not
+  revoked works again, so a grant is ended for good only by revoking it.
 - threats considered:
   - Phishing the consent: an attacker registers a client named like a trusted one and sends a person the
     authorization link. The page names the application as it registered itself and the host it will send
@@ -911,7 +922,8 @@ and the docs site do not ship in the Worker.
 
 ### S13 Kill switch and activity log
 
-- paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`gateAdmit`, `gateFinish`,
+- paths: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts`, `src/directory/suspensions.ts`, `src/shard/suspensions.ts`, `src/shard/base.ts`, `src/routes/data.ts`, `src/routes/admin.ts`, `src/coordinator/changesets.ts`, `src/routes/activity.ts`, `src/routes/whoami.ts`, `src/routes/mcp.ts`
+- where: `src/worker/gate.ts`, `src/budget/gate.ts`, `src/budget/budget.ts` (`gateAdmit`, `gateFinish`,
   `gateRecord`, `gateSuspend`, `gateLift`, `gateSuspension`, `gateActivity`, the hand-over's alarm),
   `src/directory/suspensions.ts` (`setClientSuspension`, `syncSuspensions`), `src/shard/suspensions.ts`
   and `src/shard/base.ts` `writeAs` (the shard's check), `src/routes/data.ts`
@@ -962,7 +974,8 @@ and the docs site do not ship in the Worker.
 "all"`). The one exception is letting go: releasing a lease, acking or releasing a claimed queue item,
     revoking a minted token (`isCleanup`). A change set its client proposed is refused approval while it
     is suspended, and is not applied while it is (I64). A suspension with an end (`until`) stops nothing once it has passed, in the object and
-    in the isolate alike (the clock decides only whether it stands); deleting the client ends it; only an
+    in the isolate alike (the clock decides only whether it stands); deleting the client keeps it, while
+    other isolates may still accept the deleted token, and creating a client of that name again ends it; only an
     existing client can be suspended; `GET /whoami` stays open and shows `suspended`, never the reason.
     Only the admin token suspends or resumes (I2). Enforced: `src/worker/gate.ts`, `src/routes/data.ts`
     `handleData`, `src/budget/budget.ts` `gateAdmit`, `gateSuspend`; modelled in `specs/kill-switch.spock`
@@ -1044,7 +1057,8 @@ and the docs site do not ship in the Worker.
 
 ### S14 Change sets and key schemas
 
-- paths: `src/routes/changesets.ts` (`POST /changesets`, `GET /changesets/<id>`),
+- paths: `src/routes/changesets.ts`, `src/coordinator/changesets.ts`, `src/coordinator/coordinator.ts`, `src/routes/admin.ts`, `src/worker/scope.ts`, `src/worker/clients.ts`, `src/worker/schemas.ts`, `src/core/json-schema.ts`, `src/core/safe-regex.ts`, `src/core/json-diff.ts`, `src/routes/schemas.ts`, `src/routes/kv.ts`, `src/routes/transactions.ts`, `src/routes/undo.ts`
+- where: `src/routes/changesets.ts` (`POST /changesets`, `GET /changesets/<id>`),
   `src/coordinator/changesets.ts` (`ChangesetEngine`), `src/coordinator/coordinator.ts` (`proposeChangeset`,
   `changesetStatus`, `changesetForReview`, `listChangesets`, `decideChangeset`, the alarm),
   `src/routes/admin.ts` (`/admin/changesets`, `/admin/schemas`), `src/worker/scope.ts`
@@ -1092,7 +1106,9 @@ and the docs site do not ship in the Worker.
     and deleted again counts as changed): ONE commit (on one shard, or a
     multi-slot commit of the coordinator, I8), with a read condition per key, under the idempotency key
     `@@changeset:<id>` that no client can send (`idempotency-keys-client-scoped`). Otherwise the change set
-    ends `conflicted` and nothing is written. An unknown outcome leaves it `approved` for the alarm, which
+    ends `conflicted` and nothing is written; so does one whose proposer's credential no longer stands
+    when it is applied (`credentialLapse`, as for a saga's step, I75; kept since coordinator migration 14,
+    none for one staged before). An unknown outcome leaves it `approved` for the alarm, which
     repeats the same commit (replayed if it was applied). A commit across slots that the coordinator
     answers `transaction_not_prepared` (decided, but the record of some part gone: purged, or lost to a restored copy rolled back before its prepare) is not sent again: the
     change set ends `applied` with that `failure` and a null version for each key of a part whose record is gone (some parts or all), for the operator to check those keys; a resume that finds the stand-in record of a release while the client was suspended (I64) ends it `conflicted` with `client_suspended`. The writes are attributed to the proposing
@@ -1142,7 +1158,8 @@ and the docs site do not ship in the Worker.
 
 ### S15 Search and change push
 
-- paths: `src/routes/search.ts` (`POST /search`), `src/worker/scope.ts` (`requireSearchScope`),
+- paths: `src/routes/search.ts`, `src/worker/scope.ts`, `src/routes/mcp.ts`, `src/routes/backup.ts`, `src/directory/feeds.ts`, `src/directory/feeds-store.ts`, `src/backup/feeds.ts`, `src/backup/search-index.ts`, `src/backup/push.ts`, `src/backup/feed-bindings.ts`, `src/shard/feed-rpcs.ts`, `src/shard/promotion-rpcs.ts`, `src/shard/slot-rpcs.ts`, `src/backup/changelog.ts`
+- where: `src/routes/search.ts` (`POST /search`), `src/worker/scope.ts` (`requireSearchScope`),
   `src/routes/mcp.ts` (`search`), `src/routes/backup.ts` (`/admin/search`, `/admin/push`: `handleFeedAdmin`),
   `src/directory/feeds.ts`, `src/directory/feeds-store.ts`, `src/backup/feeds.ts`, `src/backup/search-index.ts`,
   `src/backup/push.ts`, `src/backup/feed-bindings.ts`, `src/shard/feed-rpcs.ts` (`applyFeeds`, `searchText`,
@@ -1231,7 +1248,8 @@ and the docs site do not ship in the Worker.
 
 ### S16 Tenant placement
 
-- paths: `src/routes/admin.ts` (`/admin/placements`), `src/directory/placements.ts`, `src/directory/store.ts`
+- paths: `src/routes/admin.ts`, `src/directory/placements.ts`, `src/directory/store.ts`, `src/cluster/shard-map.ts`, `src/cluster/router.ts`, `src/slots/ownership.ts`, `src/shard/placement-carve.ts`, `src/shard/placement-rpcs.ts`, `src/shard/slot-data.ts`, `src/shard/feed-rpcs.ts`
+- where: `src/routes/admin.ts` (`/admin/placements`), `src/directory/placements.ts`, `src/directory/store.ts`
   (`placement_moves`, the map's `placements`), `src/cluster/shard-map.ts` (`ownerOfKey`,
   `validatePlacementPrefix`), `src/cluster/router.ts` (`callOwner`, `groupByOwner`, `callEveryShard`),
   `src/slots/ownership.ts` (`requireOwned`, the `slot_prefixes` restrictions), `src/shard/placement-carve.ts`,
@@ -1294,7 +1312,8 @@ and the docs site do not ship in the Worker.
 
 ### S17 Branches
 
-- paths: `src/routes/branches.ts` (`/branches`, and the key-value requests under `/branches/<id>/`),
+- paths: `src/routes/branches.ts`, `src/routes/data.ts`, `src/kv/branches.ts`, `src/shard/branch-rpcs.ts`, `src/shard/slot-data.ts`, `src/shard/promotion-rpcs.ts`, `src/shard/shard.ts`, `src/worker/dry-run.ts`, `src/routes/mcp.ts`
+- where: `src/routes/branches.ts` (`/branches`, and the key-value requests under `/branches/<id>/`),
   `src/routes/data.ts` (`routeData`: the header of an earlier design refused first), `src/kv/branches.ts`
   (`kv_branches`, `kv_branch_keys`), `src/shard/branch-rpcs.ts`, `src/shard/slot-data.ts` (the frozen pass's
   branch pages, `importSlotPage`, `purgeSlot`, `purgeRange`), `src/shard/promotion-rpcs.ts`
@@ -1330,10 +1349,14 @@ and the docs site do not ship in the Worker.
     any shard is called (I5, I7); the shard holding it answers only the client that made it (and that
     client's minted tokens and OAuth grants, which act as the client, each still within its own scope); for
     any other client, an expired branch or a prefix that is not the branch's, it answers
-    `branch_not_found`, as for a branch that does not exist. A proposal checks the keys it stages against
-    the proposing token's scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
+    `branch_not_found`, as for a branch that does not exist. A client deleted and made again under the same
+    name is another client: a branch, an `Idempotency-Key` record and the branch cap are bound to the
+    client record's creation time as well as its name (shard migration 42; rows from before it carry
+    none and keep the name alone). A proposal checks the keys it stages against the proposing token's
+    scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
     `requireBranch`; checked by semguard `scoped-data-routes` and `data-routes-call-allowed-rpcs`; tested by
-    test/routes/branches.test.ts ("stays in the token's scope and with its client").
+    test/routes/branches.test.ts ("stays in the token's scope and with its client", "is not the branch of
+    a client deleted and made again under its name").
   - I66 What a branch writes reaches the base only through a change set an operator approves (I50, I51). A
     branch write changes only `kv_branches` and `kv_branch_keys` rows, which only `src/kv/branches.ts` writes,
     and which writes no other table (checked by semguard `branch-tables-confined`, which also sees quoted and
@@ -1411,7 +1434,8 @@ and the docs site do not ship in the Worker.
 
 ### S18 Server version, features and error guidance
 
-- paths: `src/core/version.ts`, `src/index.ts` (`health`), `src/routes/whoami.ts`, `src/routes/mcp.ts`
+- paths: `src/core/version.ts`, `src/index.ts`, `src/routes/whoami.ts`, `src/routes/mcp.ts`, `src/worker/http.ts`, `client/src/index.ts`
+- where: `src/core/version.ts`, `src/index.ts` (`health`), `src/routes/whoami.ts`, `src/routes/mcp.ts`
   (`serverInfo`), `src/worker/http.ts` (`ERROR_GUIDANCE`), `client/src/index.ts` (`server()`, `unsupported`)
 - reached by: P1 (`/health`), every data credential (`/whoami`, the MCP tool `whoami`), P4 (the client)
 - input: none from the request: both answers are constants of the code
@@ -1453,7 +1477,8 @@ and the docs site do not ship in the Worker.
 
 ### S19 Sagas
 
-- paths: `src/routes/sagas.ts` (`/sagas`, `/sagas/<id>`, `/sagas/<id>/cancel`), `src/routes/admin.ts`
+- paths: `src/routes/sagas.ts`, `src/routes/admin.ts`, `src/coordinator/sagas.ts`, `src/coordinator/coordinator.ts`, `src/core/credentials.ts`, `src/routes/mcp.ts`
+- where: `src/routes/sagas.ts` (`/sagas`, `/sagas/<id>`, `/sagas/<id>/cancel`), `src/routes/admin.ts`
   (`/admin/sagas`), `src/coordinator/sagas.ts` (`sagas`, `saga_steps`), `src/coordinator/coordinator.ts`
   (the saga RPCs, the alarm), `src/core/credentials.ts`, `src/routes/mcp.ts` (`saga_*`)
 - reached by: P2, P3 (an application or an AI agent handing over a plan); P5 cancels, retries and
@@ -1478,6 +1503,9 @@ and the docs site do not ship in the Worker.
     checked at submission, and refusing them would leave the half-done state the revocation's owner
     least wants. A suspension **pauses** instead, compensations included: the kill switch stops every
     write of the client, and an operator who resumes it, or deletes it, decides what happens next (I75).
+    The check covers every credential, `API_TOKEN`'s OAuth grants included, and fails closed: when the
+    records cannot be read, the step waits and is tried again rather than start on a credential that may
+    have been revoked.
   - A step in doubt for longer than its idempotency record lives (a day): a saga paused by a suspension
     or maintenance mode, or retried by an operator days later, would send a key-value step again after
     the shard forgot it, and apply it a second time over a newer write, or, conditioned, have it refused
@@ -1565,7 +1593,9 @@ and the docs site do not ship in the Worker.
     policy holds waits for its approval (polled by a read, no ticket). Before every send the alarm checks
     maintenance mode and the client's gate: either makes the saga wait, without counting an attempt.
     Before every forward step the credential that started it must still stand (the client record of its
-    creation, the minted token unrevoked and unexpired, the OAuth grant), or the saga compensates; a
+    creation, the minted token unrevoked and unexpired, the OAuth grant, for `API_TOKEN` a value still set:
+    a 64-bit fingerprint of the one presented is kept, `secretFingerprint`), or the saga compensates. While
+    `oauthEnabled` is off a saga started through a grant takes no step. A
     saga started with a minted token may not run past the token's expiry (400 at submission). A Workers
     OIDC binding is not checked (accepted above).
     Bounds: 16 steps, a body of 256 KiB, 16 sagas not yet ended per client (`rate_limited`), an ended
@@ -1587,7 +1617,8 @@ and the docs site do not ship in the Worker.
 
 ### S20 Operator console
 
-- paths: `src/routes/console.ts`, `src/routes/console-page.ts` (generated), `operator-console/` (`page.html`,
+- paths: `src/routes/console.ts`, `src/routes/console-page.ts`, `operator-console/`, `scripts/build-console.mjs`, `src/index.ts`, `src/routes/admin.ts`, `src/worker/budget.ts`
+- where: `src/routes/console.ts`, `src/routes/console-page.ts` (generated), `operator-console/` (`page.html`,
   `console.css`, `console.js`), `scripts/build-console.mjs`, `src/index.ts` `route`, `src/routes/admin.ts`
   (`GET /admin/clients/<name>`), `src/worker/budget.ts` `budgetView`
 - reached by: P1 (the static page, while `ADMIN_CONSOLE` is "on"); P5 (every request the page makes, with

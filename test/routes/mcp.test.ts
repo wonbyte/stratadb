@@ -486,6 +486,20 @@ describe("MCP tools", () => {
     expect(reserved["error"]).toBe("invalid_request");
   });
 
+  it("refuses an idempotency key no header can carry, quoting nothing", async () => {
+    const key = `{${unique("hv")}}:k`;
+    for (const bad of ["line\nbreak", "nul\u0000", "far\u2028"]) {
+      // semguard: -typescript/no-await-in-loop -- one refusal after another
+      const refused = await failed("kv_put", {
+        key,
+        value: "v",
+        idempotency_key: bad,
+      });
+      expect(refused["error"]).toBe("invalid_request");
+      expect(String(refused["reason"])).not.toContain(bad);
+    }
+  });
+
   it("reads and commits transactions", async () => {
     const tag = unique("x");
     const a = `{${tag}}:a`;

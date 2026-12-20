@@ -31,6 +31,10 @@ import {
   type Delegation,
 } from "./clients";
 import { clientOfChildToken } from "./delegation";
+import { secretFingerprint } from "../core/credentials";
+import { secretFor, type TokenScope } from "../core/secrets";
+
+export type { TokenScope } from "../core/secrets";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { clientOfOidcToken, looksLikeJwt } from "./oidc";
@@ -102,32 +106,6 @@ async function matchesSecret(
     digestOfSecret(env, expected),
   ]);
   return crypto.subtle.timingSafeEqual(presented, secret);
-}
-
-/** Which secret a route is protected by. */
-export type TokenScope = "api" | "admin";
-
-/**
- * The secret each scope requires. Data routes and operator routes use
- * different tokens, so that a client application, which only ever needs to
- * read and write data, holds no credential that can rebalance the cluster,
- * change the runtime configuration or restore shards.
- */
-function secretFor(
-  env: Cloudflare.Env,
-  scope: TokenScope,
-): {
-  name: "ADMIN_TOKEN" | "API_TOKEN";
-  value: string | undefined;
-  next: string | undefined;
-} {
-  return scope === "admin"
-    ? {
-        name: "ADMIN_TOKEN",
-        value: env.ADMIN_TOKEN,
-        next: env.ADMIN_TOKEN_NEXT,
-      }
-    : { name: "API_TOKEN", value: env.API_TOKEN, next: env.API_TOKEN_NEXT };
 }
 
 /**
@@ -277,6 +255,21 @@ export interface Caller {
   readonly delegation: Delegation | null;
   /** An OAuth access token's grant id; null for any other credential. */
   readonly grantId: string | null;
+  /**
+   * The creation time of the client record the credential was checked
+   * against; null for the shared tokens (and an OAuth grant of
+   * API_TOKEN). What a credential derived from this one (an OAuth grant,
+   * a minted token, a saga) is bound to: never a record read again by
+   * name, which may be a client created again since (found by the
+   * security audit).
+   */
+  readonly clientCreatedAt: number | null;
+  /**
+   * For `API_TOKEN` (or its `_NEXT`), the fingerprint of the value
+   * presented (`secretFingerprint`, src/core/credentials.ts): a saga it
+   * starts stops once a rotation retires that value. Null for any other.
+   */
+  readonly secretFingerprint: string | null;
 }
 
 async function authenticate(
@@ -372,6 +365,11 @@ async function authenticate(
       policy: NO_POLICY,
       delegation: null,
       grantId: null,
+      clientCreatedAt: null,
+      secretFingerprint:
+        scope === "api" && presented !== undefined
+          ? await secretFingerprint(presented)
+          : null,
     };
   }
   if (client !== null) {
@@ -382,6 +380,8 @@ async function authenticate(
       policy: client.policy,
       delegation: null,
       grantId: "grantId" in client ? (client.grantId as string) : null,
+      clientCreatedAt: client.createdAt,
+      secretFingerprint: null,
     };
   }
   if (child !== null) {
@@ -392,6 +392,8 @@ async function authenticate(
       policy: child.policy,
       delegation: child.delegation,
       grantId: null,
+      clientCreatedAt: child.createdAt,
+      secretFingerprint: null,
     };
   }
   throw new DomainError(

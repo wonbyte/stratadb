@@ -16,6 +16,8 @@
  * scope is still the one checked when the request was made".
  */
 
+import { sha256Hex } from "./digest";
+import { secretFor } from "./secrets";
 import { isObject } from "./validation";
 
 /** The CONFIG key prefix of a client's record (worker/clients.ts). */
@@ -36,11 +38,55 @@ export interface RecordedCredential {
   readonly tokenId: string | null;
   /** An OAuth grant's id; null for any other credential. */
   readonly grantId: string | null;
+  /**
+   * For `API_TOKEN` (or its `_NEXT`), the {@link secretFingerprint} of the
+   * value presented; null or absent for any other credential, and in a
+   * record made before it was kept (which stands).
+   */
+  readonly secretFingerprint?: string | null;
+}
+
+/**
+ * A recorded credential read back from storage. A field of the wrong type
+ * reads as none (null), as in a record made before it was kept.
+ * @throws SyntaxError when the text is not JSON.
+ */
+export function parseRecordedCredential(text: string): RecordedCredential {
+  const value: unknown = JSON.parse(text);
+  const record = isObject(value) ? value : {};
+  const numberOr = (field: unknown): number | null =>
+    typeof field === "number" ? field : null;
+  const stringOr = (field: unknown): string | null =>
+    typeof field === "string" ? field : null;
+  return {
+    clientCreatedAt: numberOr(record["clientCreatedAt"]),
+    tokenId: stringOr(record["tokenId"]),
+    grantId: stringOr(record["grantId"]),
+    secretFingerprint: stringOr(record["secretFingerprint"]),
+  };
+}
+
+/**
+ * A short fingerprint of a shared secret, kept with what a request
+ * started so that it can be checked again after a rotation: the first 64
+ * bits of a SHA-256 under a label of its own. A 256-bit secret cannot be
+ * recovered from it, and it is compared only with the fingerprints of
+ * the secrets set now.
+ */
+export async function secretFingerprint(secret: string): Promise<string> {
+  return (await sha256Hex(`stratadb secret fingerprint:${secret}`)).slice(
+    0,
+    16,
+  );
 }
 
 /** Why a recorded credential no longer stands, or null when it does. */
 export type CredentialLapse =
-  "client_deleted" | "token_revoked" | "grant_revoked" | null;
+  | "client_deleted"
+  | "token_revoked"
+  | "grant_revoked"
+  | "secret_rotated"
+  | null;
 
 /**
  * Whether `client`'s credential still stands: its client record is the
@@ -49,7 +95,9 @@ export type CredentialLapse =
  * client's live grants (`grants`, read only for an OAuth credential).
  * Reads Workers KV (cached at the edge for 60 seconds, as every
  * authentication's read is), so a revocation is seen within about two
- * minutes, as it is by the Worker. "default" (API_TOKEN) always stands.
+ * minutes, as it is by the Worker. "default" (API_TOKEN) has no record to
+ * check, so it stands unless it came through an OAuth grant since revoked:
+ * a grant made with API_TOKEN is checked like any other.
  * @throws when KV or the grants cannot be read (the caller tries later).
  */
 export async function credentialLapse(
@@ -60,18 +108,35 @@ export async function credentialLapse(
   clientOnly: boolean,
   grants: () => Promise<readonly string[]>,
 ): Promise<CredentialLapse> {
-  if (credential.clientCreatedAt === null) {
-    return null;
-  }
-  const record = await env.CONFIG.get<unknown>(
-    `${CLIENT_RECORD_PREFIX}${client}`,
-    { type: "json", cacheTtl: 60 },
-  );
-  if (!isObject(record) || record["createdAt"] !== credential.clientCreatedAt) {
-    return "client_deleted";
+  if (credential.clientCreatedAt !== null) {
+    const record = await env.CONFIG.get<unknown>(
+      `${CLIENT_RECORD_PREFIX}${client}`,
+      { type: "json", cacheTtl: 60 },
+    );
+    if (
+      !isObject(record) ||
+      record["createdAt"] !== credential.clientCreatedAt
+    ) {
+      return "client_deleted";
+    }
   }
   if (clientOnly) {
     return null;
+  }
+  const fingerprint = credential.secretFingerprint ?? null;
+  if (fingerprint !== null) {
+    const { value, next } = secretFor(env, "api");
+    const standing = await Promise.all(
+      [value, next]
+        .filter(
+          (secret): secret is string =>
+            typeof secret === "string" && secret !== "",
+        )
+        .map(secretFingerprint),
+    );
+    if (!standing.includes(fingerprint)) {
+      return "secret_rotated";
+    }
   }
   if (credential.tokenId !== null) {
     const child = await env.CONFIG.get<unknown>(

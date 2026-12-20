@@ -312,22 +312,34 @@ describe("GET /admin/clients/<name>: minted tokens", () => {
     };
     const kept = await mint();
     const leftover = await mint();
-    // As if an earlier client of the name had minted it and its
-    // revocation had not finished.
-    const key = `token:${name}:${leftover}`;
-    const stored = await env.CONFIG.getWithMetadata<
-      { parentCreatedAt: number },
-      unknown
-    >(key, "json");
-    expect(stored.value).not.toBeNull();
-    await env.CONFIG.put(
-      key,
-      JSON.stringify({
-        ...stored.value,
-        parentCreatedAt: (stored.value?.parentCreatedAt ?? 0) - 1,
-      }),
-      { metadata: stored.metadata },
-    );
+    const legacy = await mint();
+    // As if an earlier client of the name had minted them and their
+    // revocation had not finished: one minted since the metadata kept
+    // the parent's creation time, one minted before (its record read).
+    for (const [id, inMetadata] of [
+      [leftover, true],
+      [legacy, false],
+    ] as const) {
+      const key = `token:${name}:${id}`;
+      // semguard: -typescript/no-await-in-loop -- two tokens, one after the other
+      const stored = await env.CONFIG.getWithMetadata<
+        { parentCreatedAt: number },
+        { parentCreatedAt?: number }
+      >(key, "json");
+      expect(stored.value).not.toBeNull();
+      const earlier = (stored.value?.parentCreatedAt ?? 0) - 1;
+      const { parentCreatedAt: _, ...metadata } = stored.metadata ?? {};
+      // semguard: -typescript/no-await-in-loop -- two tokens, one after the other
+      await env.CONFIG.put(
+        key,
+        JSON.stringify({ ...stored.value, parentCreatedAt: earlier }),
+        {
+          metadata: inMetadata
+            ? { ...metadata, parentCreatedAt: earlier }
+            : metadata,
+        },
+      );
+    }
     const response = await call(`/admin/clients/${name}`);
     const body = (await response.json()) as { tokens: { id: string }[] };
     expect(body.tokens.map((one) => one.id)).toEqual([kept]);

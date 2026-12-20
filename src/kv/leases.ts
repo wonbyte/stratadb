@@ -38,6 +38,7 @@ import {
   findKeyed,
   isRecorded,
   nextSeq,
+  ownedByAnother,
   recordKeyed,
   type KeyedOp,
 } from "./keyed";
@@ -78,6 +79,17 @@ export const LEASES_MIGRATION_STATEMENTS: Migration["statements"] = [
   "CREATE INDEX leases_by_slot ON leases (slot, expires_at)",
 ];
 
+/**
+ * Shard migration 41: who acquired a lease, as `<token>:<client>`, so a
+ * release names the client that acquired it. Nullable: a row from before,
+ * or one acquired again by code from before (whose token no longer
+ * matches the stored one), has no known acquirer and is released by its
+ * token alone, as before.
+ */
+export const LEASE_ACQUIRED_BY_MIGRATION_STATEMENTS: Migration["statements"] = [
+  "ALTER TABLE leases ADD COLUMN acquired_by TEXT",
+];
+
 /** A lease as a reader sees it. */
 export interface LeaseState {
   readonly name: string;
@@ -111,6 +123,8 @@ type LeaseRow = {
   holder: string;
   fencing_token: number;
   expires_at: number;
+  /** `<token>:<client>` since shard migration 41; null before. */
+  acquired_by: string | null;
 };
 
 /**
@@ -152,7 +166,7 @@ function readLease(sql: SqlStorage, name: string): LeaseRow | null {
   return (
     sql
       .exec<LeaseRow>(
-        "SELECT holder, token AS fencing_token, expires_at FROM leases WHERE name = ?",
+        "SELECT holder, token AS fencing_token, expires_at, acquired_by FROM leases WHERE name = ?",
         name,
       )
       .toArray()[0] ?? null
@@ -217,6 +231,7 @@ export function acquireLease(
   },
   op: KeyedOp,
   now: number,
+  by: string | null = null,
 ): LeaseGrant {
   validateLease(lease);
   const { name, holder } = lease;
@@ -245,18 +260,21 @@ export function acquireLease(
   const issued = nextSeq(sql, slot);
   const expiresAt = now + lease.ttlMs;
   sql.exec(
-    `INSERT INTO leases (name, slot, holder, token, expires_at, acquired_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO leases (name, slot, holder, token, expires_at, acquired_at,
+       acquired_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (name) DO UPDATE
        SET holder = excluded.holder, token = excluded.token,
            expires_at = excluded.expires_at,
-           acquired_at = excluded.acquired_at`,
+           acquired_at = excluded.acquired_at,
+           acquired_by = excluded.acquired_by`,
     name,
     slot,
     holder,
     issued,
     expiresAt,
     now,
+    by === null ? null : `${issued}:${by}`,
   );
   recordKeyed(sql, slot, op, issued, now);
   sweepLeases(sql, slot, now);
@@ -318,15 +336,20 @@ export function renewLease(
 /**
  * Ends a lease held with `token`. A retry under the same idempotency key
  * answers success again. Must run inside `transactionSync`.
+ * Only the client that acquired it releases it (`by`; found by the
+ * security audit: tokens are a slot's sequence numbers, and a suspended
+ * client may still release, so another client's release is refused).
  * @returns whether this answered a retry of an earlier release.
  * @throws DomainError `lease_lost` unless the token holds the lease (an
- *   expired lease still named by its token is released all the same).
+ *   expired lease still named by its token is released all the same),
+ *   `forbidden` when another client acquired it.
  */
 export function releaseLease(
   sql: SqlStorage,
   lease: { readonly name: string; readonly fencingToken: number },
   op: KeyedOp,
   now: number,
+  by: string | null = null,
 ): { readonly replayed: boolean } {
   validateLease(lease);
   const { name, fencingToken } = lease;
@@ -338,6 +361,12 @@ export function releaseLease(
   const row = readLease(sql, name);
   if (row === null || row.fencing_token !== fencingToken) {
     throw lost();
+  }
+  if (ownedByAnother(row.acquired_by ?? null, fencingToken, by)) {
+    throw new DomainError(
+      "forbidden",
+      "another client acquired this lease: only the client that acquired it may release it",
+    );
   }
   sql.exec("DELETE FROM leases WHERE name = ?", name);
   recordKeyed(sql, slot, op, fencingToken, now);

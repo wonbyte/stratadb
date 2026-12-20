@@ -9,7 +9,8 @@
  * (the client its token belongs to). One that fails authentication is
  * limited per address (`cf-connecting-ip`, set by Cloudflare on every
  * request from the internet and not forgeable by a client; an IPv6
- * address by its /48, `addressKey`), so guessing
+ * address by its /48, `addressKey`, read from `cf-connecting-ipv6` when
+ * the zone's Pseudo IPv4 setting put it there), so guessing
  * tokens is throttled; once an address is over its limit, a client token
  * it sends is counted before its record is looked up, so further guesses
  * cost no lookups (`recentlyThrottled`). Authenticated traffic is not keyed on the address
@@ -40,6 +41,21 @@ import { errorNameFields, log } from "../core/log";
 
 /** Header carrying the client address, set by Cloudflare's edge. */
 const CLIENT_ADDRESS_HEADER = "cf-connecting-ip";
+/**
+ * The client's IPv6 address, which the edge sets when the zone's Pseudo
+ * IPv4 setting overwrites `cf-connecting-ip` with an address made from it
+ * (in 240.0.0.0/4). Read first: the pseudo address names one IPv6
+ * address, so keying on it would let a caller rotate through its /48.
+ */
+const CLIENT_IPV6_HEADER = "cf-connecting-ipv6";
+
+/** The address a request is limited under: `addressKey` of the client's. */
+function clientKeyOf(request: Request): string | null {
+  return addressKey(
+    request.headers.get(CLIENT_IPV6_HEADER) ??
+      request.headers.get(CLIENT_ADDRESS_HEADER),
+  );
+}
 
 /**
  * Addresses this isolate recently refused for failed authentications, and
@@ -96,7 +112,7 @@ export function addressKey(address: string | null): string | null {
  * within the last limiter period, in this isolate.
  */
 export function recentlyThrottled(request: Request): boolean {
-  const client = addressKey(request.headers.get(CLIENT_ADDRESS_HEADER));
+  const client = clientKeyOf(request);
   if (client === null) {
     return false;
   }
@@ -153,7 +169,7 @@ export async function enforceRateLimit(
   if (!config.rateLimitEnabled) {
     return;
   }
-  const client = addressKey(request.headers.get(CLIENT_ADDRESS_HEADER));
+  const client = clientKeyOf(request);
   const caller = callerOf(request) || "untagged";
   let allowed: boolean;
   try {

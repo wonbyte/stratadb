@@ -242,8 +242,14 @@ let cached: {
  * a change does not cache what it read, which may be the old settings.
  */
 let generation = 0;
-/** Imported keys, by their JWK's coordinates. */
-const importedKeys = new Map<string, Promise<CryptoKey>>();
+/**
+ * Imported keys, by their JWK's coordinates. Only a key, never the
+ * promise of one: a promise left behind by a request that has ended can
+ * never settle, and every later request would wait on it (found by the
+ * security audit). Until one import finishes, each request imports for
+ * itself.
+ */
+const importedKeys = new Map<string, CryptoKey>();
 
 /** The stored settings, or null when OIDC tokens are not set up. */
 export async function loadOidcSettings(
@@ -316,16 +322,16 @@ export async function deleteOidcSettings(env: Cloudflare.Env): Promise<void> {
   cached = null;
 }
 
-function keyFor(key: PinnedKey): Promise<CryptoKey> {
+async function keyFor(key: PinnedKey): Promise<CryptoKey> {
   const id = `${key.x}.${key.y}`;
-  let imported = importedKeys.get(id);
-  if (imported === undefined) {
-    imported = importKey(key);
-    // Bounded by what was ever pinned in this isolate's life; a failed
-    // import is not kept.
-    imported.catch(() => importedKeys.delete(id));
-    importedKeys.set(id, imported);
+  const known = importedKeys.get(id);
+  if (known !== undefined) {
+    return known;
   }
+  // Bounded by what was ever pinned in this isolate's life; a failed
+  // import is not kept.
+  const imported = await importKey(key);
+  importedKeys.set(id, imported);
   return imported;
 }
 
@@ -421,6 +427,7 @@ export async function clientOfOidcToken(
   readonly name: string;
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
+  readonly createdAt: number;
 } | null> {
   const parts = JWT_PATTERN.exec(presented);
   if (parts === null) {
@@ -476,5 +483,10 @@ export async function clientOfOidcToken(
   if (client === null || client.createdAt !== binding.createdAt) {
     return null;
   }
-  return { name: client.name, scope: client.scope, policy: client.policy };
+  return {
+    name: client.name,
+    scope: client.scope,
+    policy: client.policy,
+    createdAt: client.createdAt,
+  };
 }

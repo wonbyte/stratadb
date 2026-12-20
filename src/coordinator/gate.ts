@@ -9,6 +9,7 @@
 import { errorFields, log } from "../core/log";
 import { withRetry } from "../core/retry";
 import { budgetStub } from "../cluster/residency";
+import { isObject } from "../core/validation";
 
 /**
  * What a proposer's activity entry records of an apply: the fields of
@@ -74,4 +75,23 @@ export async function finishAtGate(
     // The ticket lapses into an unknown outcome (src/budget/gate.ts).
     log("warn", "activity entry not recorded", errorFields(error));
   }
+}
+
+/**
+ * The ids of `client`'s live OAuth grants, from its Budget object: what
+ * `credentialLapse` (src/core/credentials.ts) checks a recorded grant
+ * against, for a saga's step and a change set's apply alike.
+ * @throws when the Budget object cannot be reached.
+ */
+export async function liveGrantIds(
+  env: Cloudflare.Env,
+  client: string,
+): Promise<readonly string[]> {
+  const grants = await withRetry(() => budgetStub(env, client).oauthGrants());
+  return grants.flatMap((grant) => {
+    const parsed: unknown = JSON.parse(grant.record);
+    return isObject(parsed) && typeof parsed["id"] === "string"
+      ? [parsed["id"]]
+      : [];
+  });
 }

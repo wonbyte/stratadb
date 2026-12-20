@@ -55,6 +55,17 @@ export interface RequestContext {
    * activity entries name. Absent or null for any other caller.
    */
   grantId?: string | null;
+  /**
+   * The creation time of the client record the request's credential was
+   * checked against (auth.ts `Caller`); absent or null for the shared
+   * tokens and before authentication.
+   */
+  clientCreatedAt?: number | null;
+  /**
+   * The fingerprint of the `API_TOKEN` value presented (auth.ts `Caller`);
+   * absent or null for any other credential.
+   */
+  secretFingerprint?: string | null;
 }
 
 /** A function that answers one route. */

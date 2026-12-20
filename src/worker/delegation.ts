@@ -30,14 +30,17 @@
  *    reach every location (KV, clients.ts).
  */
 
+import { budgetFor, budgetName } from "../budget/budget";
 import { randomHex } from "../core/ids";
 import { CHILD_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
-import { DomainError } from "../core/errors";
+import { DomainError, isMissingMethod } from "../core/errors";
 import { isObject } from "../core/validation";
 import {
   clientByName,
   LEDGER_ACCESS,
+  KNOWN_CLIENT_WINDOW_MS,
+  remember,
   validateBudget,
   validateScope,
   type BudgetPolicy,
@@ -91,16 +94,33 @@ export interface ChildInfo {
   readonly budget: BudgetPolicy | null;
 }
 
+/**
+ * A child's KV metadata: what its parent lists, and the parent record's
+ * creation time (absent on tokens minted before it was kept there).
+ */
+interface ChildMetadata extends ChildInfo {
+  readonly parentCreatedAt?: number;
+}
+
 interface ChildRecord extends ChildInfo {
   readonly hash: string;
   /** The parent's creation time: a parent created again revokes it. */
   readonly parentCreatedAt: number;
 }
 
+/** Per-isolate copies of child records that exist. */
 const cache = new Map<
   string,
-  { readonly record: ChildRecord | null; readonly until: number }
+  { readonly record: ChildRecord; readonly until: number }
 >();
+/**
+ * Per-isolate memory of child keys that have no record, kept apart (as
+ * clients.ts keeps its misses), so that made-up tokens, which anyone can
+ * send, never push live tokens' records out.
+ */
+const misses = new Map<string, { readonly until: number }>();
+/** Most child keys one Worker remembers as having no record. */
+const MAX_CACHED_MISSES = 100;
 
 function base64url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes))
@@ -244,6 +264,21 @@ export function requireDelegation(
 }
 
 /**
+ * Refuses a mint by a Workers OIDC token: it lives minutes and ends when
+ * the operator drops its issuer or key, and a child would outlive both by
+ * up to a day. It may still list and revoke its client's tokens.
+ * @throws DomainError `forbidden`.
+ */
+export function requireMintingCredential(auth: CredentialKind | null): void {
+  if (auth === "oidc") {
+    throw new DomainError(
+      "forbidden",
+      "a Workers OIDC token may not mint tokens; mint with the client's own token",
+    );
+  }
+}
+
+/**
  * Mints a child token of `parent` and returns it with its record. The
  * token is not stored and cannot be shown again.
  * @throws DomainError `invalid_request`, `forbidden` (a scope or budget
@@ -255,6 +290,8 @@ export async function mintChild(
     readonly name: string;
     readonly scope: ClientScope;
     readonly policy: ClientPolicy;
+    /** The authenticating client record's creation time, null for none. */
+    readonly createdAt: number | null;
   },
   body: Record<string, unknown>,
 ): Promise<
@@ -299,16 +336,17 @@ export async function mintChild(
       `a minted token's budget must be within this token's: ${over}`,
     );
   }
-  // The parent's record, for its creation time: a child is bound to the
-  // client it was minted under, not to its name.
-  const record = await clientByName(env, parent.name);
-  if (record === null) {
+  // The creation time of the record the request authenticated with, not
+  // one read again by name: a child is bound to the client it was minted
+  // under, and a client deleted and created again since is another.
+  const parentCreatedAt = parent.createdAt;
+  if (parentCreatedAt === null) {
     throw new DomainError(
       "forbidden",
       "this client has no record to mint under",
     );
   }
-  const live = await listChildren(env, parent.name);
+  const live = await listChildren(env, parent.name, parentCreatedAt);
   if (live.length >= MAX_CHILDREN) {
     throw new DomainError(
       "forbidden",
@@ -326,31 +364,82 @@ export async function mintChild(
     scope: childScope,
     budget: childBudget,
   };
+  // The list above is eventually consistent: two mints at once can both
+  // read 99. The client's Budget object counts them in one place, so the
+  // limit holds (the list still counts tokens minted before it did).
+  const placed = await mintPlace(env, parent.name, id, info.expiresAt);
+  if (!placed) {
+    throw new DomainError(
+      "forbidden",
+      `this client holds ${MAX_CHILDREN} live minted tokens, the most it may; revoke some first`,
+    );
+  }
   const child: ChildRecord = {
     ...info,
     hash: await sha256Hex(token),
-    parentCreatedAt: record.createdAt,
+    parentCreatedAt,
   };
   await env.CONFIG.put(keyOf(parent.name, id), JSON.stringify(child), {
     // KV deletes it a minute after it stops working; until then the
     // expiry check refuses it.
     expiration: Math.ceil(info.expiresAt / 1_000) + 60,
-    metadata: info,
+    metadata: { ...info, parentCreatedAt } satisfies ChildMetadata,
   });
   return { ...info, token, delegatedFrom: parent.name };
 }
 
-/** The live child tokens of `parent`, oldest first. Never a secret. */
-export async function listChildren(
+/**
+ * A place among the parent's MAX_CHILDREN, taken in its Budget object.
+ * An object of the release before it, during a deploy, has no such
+ * method: the KV list's count (checked before) stands alone then.
+ */
+async function mintPlace(
   env: Cloudflare.Env,
   parent: string,
-): Promise<ChildInfo[]> {
-  const children: ChildInfo[] = [];
+  id: string,
+  expiresAt: number,
+): Promise<boolean> {
+  try {
+    return await budgetFor(env, budgetName(parent)).mintPlace({
+      id,
+      expiresAt,
+      max: MAX_CHILDREN,
+      now: Date.now(),
+    });
+  } catch (error) {
+    if (isMissingMethod(error)) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+/** Gives back a place (`mintPlace`), or all; nothing to do on an old object. */
+async function mintRelease(
+  env: Cloudflare.Env,
+  parent: string,
+  id: string | null,
+): Promise<void> {
+  try {
+    await budgetFor(env, budgetName(parent)).mintRelease(id);
+  } catch (error) {
+    if (!isMissingMethod(error)) {
+      throw error;
+    }
+  }
+}
+
+/** The live children's metadata under `parent`'s name, oldest first. */
+async function liveMetadata(
+  env: Cloudflare.Env,
+  parent: string,
+): Promise<ChildMetadata[]> {
+  const children: ChildMetadata[] = [];
   const now = Date.now();
   let cursor: string | undefined;
   do {
     // semguard: -typescript/no-await-in-loop -- each page's cursor comes from the previous page
-    const page = await env.CONFIG.list<ChildInfo>({
+    const page = await env.CONFIG.list<ChildMetadata>({
       prefix: `${KV_PREFIX}${parent}:`,
       ...(cursor === undefined ? {} : { cursor }),
     });
@@ -365,27 +454,69 @@ export async function listChildren(
   return children.sort((a, b) => a.createdAt - b.createdAt);
 }
 
+/** What a parent is shown of a child: never `parentCreatedAt`. */
+function infoOf(child: ChildMetadata): ChildInfo {
+  return {
+    id: child.id,
+    label: child.label,
+    createdAt: child.createdAt,
+    expiresAt: child.expiresAt,
+    scope: child.scope,
+    budget: child.budget,
+  };
+}
+
+/**
+ * The live child tokens of `parent`, oldest first. Never a secret. Given
+ * the parent record's creation time, a token an earlier client of the
+ * same name minted is not listed (nor counted against MAX_CHILDREN); one
+ * minted before the metadata kept that time is, as before.
+ */
+export async function listChildren(
+  env: Cloudflare.Env,
+  parent: string,
+  parentCreatedAt: number | null = null,
+): Promise<ChildInfo[]> {
+  return (await liveMetadata(env, parent))
+    .filter(
+      (child) =>
+        parentCreatedAt === null ||
+        child.parentCreatedAt === undefined ||
+        child.parentCreatedAt === parentCreatedAt,
+    )
+    .map(infoOf);
+}
+
 /**
  * The live child tokens minted under the client record created at
  * `parentCreatedAt`: a token an earlier client of the same name minted
  * (left behind if its revocation did not finish) is not this one's, and
- * does not work for it either (`clientOfChildToken`). Reads each record:
- * at most MAX_CHILDREN KV reads. For the operator's view of a client.
+ * does not work for it either (`clientOfChildToken`). Reads the record
+ * of a child whose metadata does not say: at most MAX_CHILDREN KV reads.
+ * For the operator's view of a client.
  */
 export async function childrenOfRecord(
   env: Cloudflare.Env,
   parent: string,
   parentCreatedAt: number,
 ): Promise<ChildInfo[]> {
-  const children = await listChildren(env, parent);
+  const children = await liveMetadata(env, parent);
   const records = await Promise.all(
     children.map((child) =>
-      env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), { type: "json" }),
+      child.parentCreatedAt === undefined
+        ? env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), {
+            type: "json",
+          })
+        : null,
     ),
   );
-  return children.filter(
-    (_, index) => records[index]?.parentCreatedAt === parentCreatedAt,
-  );
+  return children
+    .filter(
+      (child, index) =>
+        (child.parentCreatedAt ?? records[index]?.parentCreatedAt) ===
+        parentCreatedAt,
+    )
+    .map(infoOf);
 }
 
 /** Revokes one child token. Idempotent. */
@@ -397,6 +528,7 @@ export async function revokeChild(
   validateChildId(id);
   await env.CONFIG.delete(keyOf(parent, id));
   cache.delete(keyOf(parent, id));
+  await mintRelease(env, parent, id);
 }
 
 /**
@@ -414,6 +546,7 @@ export async function revokeChildren(
       cache.delete(keyOf(parent, child.id));
     }),
   );
+  await mintRelease(env, parent, null);
   return children.length;
 }
 
@@ -427,19 +560,30 @@ async function readChild(
   if (cached !== undefined && cached.until > now) {
     return cached.record;
   }
-  await beforeLookup?.();
+  const missed = misses.get(key);
+  if (missed !== undefined && missed.until > now) {
+    return null;
+  }
+  // A token seen live recently in this isolate is read again without the
+  // failed-auth throttle, as a known client is (clients.ts readRecord):
+  // guessers sharing its address cannot lock it out.
+  const known =
+    cached !== undefined && now - cached.until < KNOWN_CLIENT_WINDOW_MS;
+  if (!known) {
+    await beforeLookup?.();
+  }
   const record = await env.CONFIG.get<ChildRecord>(key, {
     type: "json",
     cacheTtl: KV_CACHE_TTL_SECONDS,
   });
-  cache.delete(key);
-  if (cache.size >= MAX_CACHED) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) {
-      cache.delete(oldest);
-    }
+  const until = Date.now() + CACHE_TTL_MS;
+  if (record === null) {
+    cache.delete(key);
+    remember(misses, MAX_CACHED_MISSES, key, { until });
+  } else {
+    misses.delete(key);
+    remember(cache, MAX_CACHED, key, { record, until });
   }
-  cache.set(key, { record, until: Date.now() + CACHE_TTL_MS });
   return record;
 }
 
@@ -459,6 +603,7 @@ export async function clientOfChildToken(
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
   readonly delegation: Delegation;
+  readonly createdAt: number;
 } | null> {
   const match = CHILD_TOKEN_PATTERN.exec(presented);
   if (match === null) {
@@ -489,6 +634,7 @@ export async function clientOfChildToken(
     scope: record.scope,
     // The parent's approvals bind the child; it delegates nothing.
     policy: { ...parent.policy, delegation: false },
+    createdAt: parent.createdAt,
     delegation: {
       id: record.id,
       label: record.label,
@@ -501,4 +647,5 @@ export async function clientOfChildToken(
 /** For tests: forget cached records. */
 export function clearChildCache(): void {
   cache.clear();
+  misses.clear();
 }

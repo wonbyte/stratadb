@@ -163,3 +163,37 @@ describe("budget windows", () => {
     expect((await stub.usage(["write"], T + HOUR))[0]?.used).toBe(1);
   });
 });
+
+describe("minted tokens' places", () => {
+  it("grant at most `max` at once, however many mints race for the last", async () => {
+    const stub = budget();
+    const asked = Array.from({ length: 10 }, (_, index) =>
+      stub.mintPlace({
+        id: `t${index}`,
+        expiresAt: T + HOUR,
+        max: 3,
+        now: T,
+      }),
+    );
+    const granted = (await Promise.all(asked)).filter(Boolean);
+    expect(granted).toHaveLength(3);
+  });
+
+  it("grant an id again, drop expired ones, and free a place on release", async () => {
+    const stub = budget();
+    const place = (id: string, now = T, expiresAt = T + HOUR) =>
+      stub.mintPlace({ id, expiresAt, max: 2, now });
+    expect(await place("a")).toBe(true);
+    expect(await place("b", T, T + 10)).toBe(true);
+    expect(await place("a")).toBe(true);
+    expect(await place("c")).toBe(false);
+    // "b" has expired by T + 10: its place is free.
+    expect(await place("c", T + 10)).toBe(true);
+    expect(await place("d", T + 10)).toBe(false);
+    await stub.mintRelease("a");
+    expect(await place("d", T + 10)).toBe(true);
+    await stub.mintRelease(null);
+    expect(await place("e", T + 10)).toBe(true);
+    expect(await place("f", T + 10)).toBe(true);
+  });
+});

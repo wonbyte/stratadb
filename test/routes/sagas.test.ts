@@ -21,6 +21,11 @@ import {
 import { clearClientCache } from "../../src/worker/clients";
 import { clearSuspensionCache } from "../../src/worker/gate";
 import {
+  fetchThrough,
+  losingFirstCoordinatorAnswer,
+  newChaosStats,
+} from "../support/chaos";
+import {
   call,
   callAnonymous,
   callJson,
@@ -613,6 +618,51 @@ describe("a saga that fails", () => {
     expect(await statusOf(saga.id, agent.token)).toMatchObject({
       status: "abandoned",
     });
+  });
+});
+
+describe("a saga's budget", () => {
+  it("stays counted when its own first start committed and lost its answer", async () => {
+    const agent = await createClient({
+      budget: { transferMinorPerDay: 300 },
+    });
+    const { user } = await funded(1_000);
+    const shop = await account("shop", "shard-2");
+    const stats = newChaosStats();
+    const response = await fetchThrough(
+      losingFirstCoordinatorAnswer(stats),
+      agent.token,
+      "/sagas",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": unique("lost"),
+        },
+        body: JSON.stringify({
+          steps: [
+            {
+              transfer: {
+                transferId: unique("pay"),
+                fromAccount: user,
+                toAccount: shop,
+                amount: 200,
+              },
+              compensation: "none",
+            },
+          ],
+        }),
+      },
+    );
+    expect(response.status, await response.clone().text()).toBeLessThan(300);
+    await response.body?.cancel();
+    expect([stats.calls, stats.droppedResponses]).toEqual([2, 1]);
+    const who = await (
+      await as(agent.token, "GET", "/whoami")
+    ).json<{
+      budget: { client: { transfer: { used: number } } };
+    }>();
+    expect(who.budget.client.transfer.used).toBe(200);
   });
 });
 

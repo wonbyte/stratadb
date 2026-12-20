@@ -162,6 +162,15 @@ async function parseTransferRequest(
 }
 
 /**
+ * Whether the RPC that answered a transfer was sent more than once. A
+ * replay it answers may then be of this request's own first send, which
+ * committed and lost its answer: not an earlier request's, counted then.
+ */
+interface Sends {
+  retried: boolean;
+}
+
+/**
  * The fast path: when both accounts live on one shard, the transfer is a
  * single local transaction there. Returns null when that is not possible
  * and the coordinator must run it:
@@ -173,14 +182,23 @@ async function parseTransferRequest(
 async function transferOnOneShard(
   ctx: RequestContext,
   transfer: TransferRequest,
+  sends: Sends,
 ): Promise<TransferOutcome | null> {
+  let sent = 0;
   try {
     const outcome = await callSharedOwner(
       ctx.env,
       [transfer.fromAccount, transfer.toAccount],
-      (shard) => shard.transfer(transfer, ctx.requestId, ctx.client),
+      (shard) => {
+        sent += 1;
+        return shard.transfer(transfer, ctx.requestId, ctx.client);
+      },
     );
-    return outcome === NOT_COLOCATED ? null : outcome;
+    if (outcome === NOT_COLOCATED) {
+      return null;
+    }
+    sends.retried = sent > 1;
+    return outcome;
   } catch (error) {
     if (error instanceof DomainError && error.code === "transfer_in_progress") {
       return null;
@@ -197,17 +215,20 @@ async function transferOnOneShard(
 async function transferAcrossShards(
   ctx: RequestContext,
   transfer: TransferRequest,
+  sends: Sends,
 ): Promise<TransferOutcome> {
   return unwrap(
     await withRetry(
       // Awaiting inside an async function with a declared return type
       // collapses the union of promise types the RPC stub produces.
-      async (): Promise<Result<TransferOutcome>> =>
-        await coordinatorFor(ctx.env, transfer.transferId).run(
+      async (attempt): Promise<Result<TransferOutcome>> => {
+        sends.retried = attempt > 1;
+        return await coordinatorFor(ctx.env, transfer.transferId).run(
           transfer,
           ctx.requestId,
           ctx.client,
-        ),
+        );
+      },
     ),
   );
 }
@@ -283,17 +304,19 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
     transfer.amount,
     await transferBudgetRef(transfer),
   );
+  const sends: Sends = { retried: false };
   let response: Response;
   try {
-    response = await executeTransfer(ctx, transfer);
+    response = await executeTransfer(ctx, transfer, sends);
   } catch (error) {
     if (error instanceof DomainError && NOTHING_MOVED.has(error.code)) {
       await releaseBudget(ctx, held);
     }
     throw error;
   }
-  if (response.headers.get(REPLAYED_HEADER) === "true") {
-    // Moved by an earlier request: counted then, if in this window.
+  if (response.headers.get(REPLAYED_HEADER) === "true" && !sends.retried) {
+    // Moved by an earlier request: counted then, if in this window. A
+    // replay after a send of this request's own was lost keeps its count.
     await releaseBudget(ctx, held);
   }
   return response;
@@ -303,6 +326,7 @@ async function postTransfer(ctx: RequestContext): Promise<Response> {
 async function executeTransfer(
   ctx: RequestContext,
   transfer: TransferRequest,
+  sends: Sends,
 ): Promise<Response> {
   const approval = needsApproval(
     ctx.policy,
@@ -311,14 +335,14 @@ async function executeTransfer(
   );
   if (approval !== null) {
     const outcome = unwrap(
-      await withRetry(
-        async (): Promise<Result<ProposeOutcome>> =>
-          await coordinatorFor(ctx.env, transfer.transferId).propose(
-            transfer,
-            ctx.requestId,
-            { client: ctx.client, ttlMs: approval.ttlSeconds * 1_000 },
-          ),
-      ),
+      await withRetry(async (attempt): Promise<Result<ProposeOutcome>> => {
+        sends.retried = attempt > 1;
+        return await coordinatorFor(ctx.env, transfer.transferId).propose(
+          transfer,
+          ctx.requestId,
+          { client: ctx.client, ttlMs: approval.ttlSeconds * 1_000 },
+        );
+      }),
     );
     if (outcome.status === "pending_approval") {
       return jsonResponse(202, outcome);
@@ -328,8 +352,8 @@ async function executeTransfer(
       : jsonResponse(201, outcome.transfer);
   }
   const startedAt = Date.now();
-  const local = await transferOnOneShard(ctx, transfer);
-  const outcome = local ?? (await transferAcrossShards(ctx, transfer));
+  const local = await transferOnOneShard(ctx, transfer, sends);
+  const outcome = local ?? (await transferAcrossShards(ctx, transfer, sends));
   // Where the transfer ran says whether two accounts share a shard, and
   // the coordinator's timings describe the cluster: only the deployment's
   // own API_TOKEN (the load test, an operator) is told.

@@ -69,7 +69,7 @@
 
 import { MAX_SAGA_STEPS } from "../core/limits";
 import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
-import { loadConfig } from "../core/config";
+import { loadConfig, storedConfig } from "../core/config";
 import {
   DomainError,
   type ErrorCode,
@@ -78,13 +78,13 @@ import {
 } from "../core/errors";
 import {
   credentialLapse,
+  parseRecordedCredential,
   type CredentialLapse,
   type RecordedCredential,
 } from "../core/credentials";
 import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
-import { recoveryDueAt, withRetry } from "../core/retry";
-import { isObject } from "../core/validation";
+import { recoveryDueAt } from "../core/retry";
 import { isContention } from "../kv/txn";
 import {
   callEachSlotPart,
@@ -101,7 +101,12 @@ import {
   type KvWrite,
 } from "../kv/kv";
 import type { TransferOutcome, TransferRequest } from "../ledger/ledger";
-import { admitAtGate, finishAtGate, type GateFacts } from "./gate";
+import {
+  admitAtGate,
+  finishAtGate,
+  liveGrantIds,
+  type GateFacts,
+} from "./gate";
 import {
   commitAs,
   type CommittedAs,
@@ -611,6 +616,24 @@ function isEnded(state: SagaState): boolean {
   );
 }
 
+/** A step held back because its credential's records could not be read. */
+/**
+ * A saga started through an OAuth grant while OAuth is turned off: its
+ * next step waits, as the grant's requests are refused, until OAuth is
+ * on again (the grant still stands) or the saga's deadline compensates.
+ */
+const OAUTH_OFF: Failure = {
+  code: "unavailable",
+  reason:
+    "the saga was started through an OAuth grant and OAuth is turned off; tried again later",
+};
+
+const CREDENTIAL_UNCHECKED: Failure = {
+  code: "unavailable",
+  reason:
+    "the credential that started the saga could not be checked; tried again later",
+};
+
 function failureOf(error: unknown): Failure {
   if (error instanceof DomainError) {
     return { code: error.code, reason: error.message };
@@ -1070,6 +1093,15 @@ export class SagaEngine {
     }
     if (current.state === "pending" || held) {
       const lapse = await this.lapse(row, false);
+      if (lapse === "unknown" || lapse === "oauth_off") {
+        this.retryLater(
+          row,
+          current.idx,
+          lapse === "unknown" ? CREDENTIAL_UNCHECKED : OAUTH_OFF,
+          "error",
+        );
+        return "wait";
+      }
       if (lapse !== null) {
         this.beginCompensation(
           row,
@@ -1456,6 +1488,10 @@ export class SagaEngine {
       return "wait";
     }
     const lapse = await this.lapse(row, true);
+    if (lapse === "unknown") {
+      this.retryLater(row, position, CREDENTIAL_UNCHECKED, "comp_error");
+      return "wait";
+    }
     if (lapse !== null) {
       this.stick(
         row,
@@ -1917,40 +1953,40 @@ export class SagaEngine {
 
   /**
    * Whether the saga's credential (or, for a compensation, its client)
-   * still stands. An unreadable record is treated as standing: the step's
-   * write still passes the client's gate and every shard's suspension
-   * check, and the next step reads it again.
+   * still stands. "unknown" when its records cannot be read: the step is
+   * not started on a credential that may have been revoked (I75), and is
+   * tried again after a backoff, which reads them again.
    */
   private async lapse(
     row: SagaRow,
     clientOnly: boolean,
-  ): Promise<CredentialLapse> {
-    const credential = JSON.parse(row.credential) as RecordedCredential;
+  ): Promise<CredentialLapse | "unknown" | "oauth_off"> {
+    const credential = parseRecordedCredential(row.credential);
     try {
+      // An OAuth grant's requests are refused while OAuth is off, so its
+      // saga takes no step either. Read as stored, never the fallback a
+      // KV outage gives, which would read as off.
+      if (
+        !clientOnly &&
+        credential.grantId !== null &&
+        !(await storedConfig(this.env)).oauthEnabled
+      ) {
+        return "oauth_off";
+      }
       return await credentialLapse(
         this.env,
         row.client,
         credential,
         Date.now(),
         clientOnly,
-        async () => {
-          const grants = await withRetry(() =>
-            budgetStub(this.env, row.client).oauthGrants(),
-          );
-          return grants.flatMap((grant) => {
-            const parsed: unknown = JSON.parse(grant.record);
-            return isObject(parsed) && typeof parsed["id"] === "string"
-              ? [parsed["id"]]
-              : [];
-          });
-        },
+        () => liveGrantIds(this.env, row.client),
       );
     } catch (error) {
       log("warn", "saga credential not checked", {
         sagaRef: logRef(row.id),
         ...errorFields(error),
       });
-      return null;
+      return "unknown";
     }
   }
 

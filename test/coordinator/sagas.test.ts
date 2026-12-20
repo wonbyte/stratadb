@@ -13,7 +13,10 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { coordinatorStub } from "../../src/cluster/residency";
 import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
-import { CLIENT_RECORD_PREFIX } from "../../src/core/credentials";
+import {
+  CLIENT_RECORD_PREFIX,
+  secretFingerprint,
+} from "../../src/core/credentials";
 import {
   MAX_OPEN_SAGAS_PER_CLIENT,
   SAGA_RESEND_LIMIT_MS,
@@ -843,6 +846,152 @@ describe("a deadline, a large value, retention and a deleted client", () => {
     // Neither put back nor run on: the applied write stands for an operator.
     expect((await read(a))?.value).toBe("one");
     expect(await read(b)).toBeNull();
+  });
+});
+
+describe("the credential that started it", () => {
+  /** OAuth turned on or off, as an operator does. */
+  async function oauth(on: boolean): Promise<void> {
+    const response = await call("/admin/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...DEFAULT_CONFIG, oauthEnabled: on }),
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    clearConfigCache();
+  }
+
+  afterEach(async () => {
+    await oauth(false);
+  });
+
+  it("compensates, never runs on, once the OAuth grant made with API_TOKEN is revoked", async () => {
+    await oauth(true);
+    const key = `{${unique("grant")}}:k`;
+    const id = await withEngine(env, async (engine) => {
+      const base = submission([kvStep([{ key, value: "v" }])]);
+      // "default" has no client record; its grant is not among the
+      // client's live grants (none were made in this test).
+      const started = engine.submit(
+        {
+          ...base,
+          credential: { ...base.credential, grantId: unique("grant-id") },
+        },
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const ended = await view(id);
+    expect(ended).toMatchObject({ state: "compensated", cancel: "credential" });
+    expect(ended.failure?.reason).toContain("grant_revoked");
+    expect(await read(key)).toBeNull();
+  });
+
+  it("stops once a rotation retires the API_TOKEN value that started it", async () => {
+    const [kept, retired] = [`{${unique("kept")}}:k`, `{${unique("gone")}}:k`];
+    const current = await secretFingerprint(env.API_TOKEN);
+    const old = await secretFingerprint("a value set before the rotation");
+    const ids = await withEngine(env, async (engine) => {
+      const started = [];
+      for (const [key, fingerprint] of [
+        [kept, current],
+        [retired, old],
+      ] as const) {
+        const base = submission([kvStep([{ key, value: "v" }])]);
+        const one = engine.submit(
+          {
+            ...base,
+            credential: { ...base.credential, secretFingerprint: fingerprint },
+          },
+          "test",
+        );
+        // semguard: -typescript/no-await-in-loop -- one saga after another
+        await engine.drive(one.id, "test");
+        started.push(one.id);
+      }
+      return started;
+    });
+    expect((await view(ids[0] ?? "")).state).toBe("completed");
+    expect((await read(kept))?.value).toBe("v");
+    const stopped = await view(ids[1] ?? "");
+    expect(stopped).toMatchObject({
+      state: "compensated",
+      cancel: "credential",
+    });
+    expect(stopped.failure?.reason).toContain("secret_rotated");
+    expect(await read(retired)).toBeNull();
+  });
+
+  it("takes no step through an OAuth grant while OAuth is off, and goes on once it is on", async () => {
+    const key = `{${unique("off")}}:k`;
+    const grantId = unique("grant-id");
+    const id = await withEngine(env, async (engine) => {
+      const base = submission([kvStep([{ key, value: "v" }])]);
+      const started = engine.submit(
+        { ...base, credential: { ...base.credential, grantId } },
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const held = await view(id);
+    expect(held.state).toBe("running");
+    expect(held.steps[0]?.error?.reason).toContain("OAuth is turned off");
+    expect(await read(key)).toBeNull();
+    // On again: the grant is checked, and this one (never made) does not
+    // stand, so the saga compensates rather than run on.
+    await oauth(true);
+    await withEngine(env, (engine) => engine.drive(id, "recovery"));
+    expect(await view(id)).toMatchObject({
+      state: "compensated",
+      cancel: "credential",
+    });
+    expect(await read(key)).toBeNull();
+  });
+
+  it("does not start a step while its records cannot be read, and runs it once they can", async () => {
+    const key = `{${unique("unread")}}:k`;
+    const client = unique("agent").toLowerCase();
+    const createdAt = 2_000;
+    await env.CONFIG.put(
+      `${CLIENT_RECORD_PREFIX}${client}`,
+      JSON.stringify({ createdAt }),
+    );
+    const config = new Proxy(env.CONFIG, {
+      get(target, property) {
+        if (property === "get") {
+          return (name: string) =>
+            name.startsWith(CLIENT_RECORD_PREFIX)
+              ? Promise.reject(new Error("KV unavailable"))
+              : target.get(name, { type: "json" });
+        }
+        const value: unknown = Reflect.get(target, property);
+        return value;
+      },
+    });
+    const unreadable = { ...env, CONFIG: config };
+    const id = await withEngine(unreadable, async (engine) => {
+      const base = submission([kvStep([{ key, value: "v" }])]);
+      const started = engine.submit(
+        {
+          ...base,
+          client,
+          credential: { ...base.credential, clientCreatedAt: createdAt },
+        },
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    const held = await view(id);
+    expect(held.state).toBe("running");
+    expect(held.steps[0]?.error?.code).toBe("unavailable");
+    expect(await read(key)).toBeNull();
+    await withEngine(env, (engine) => engine.drive(id, "recovery"));
+    expect((await view(id)).state).toBe("completed");
+    expect((await read(key))?.value).toBe("v");
   });
 });
 

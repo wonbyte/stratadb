@@ -73,7 +73,7 @@ const CACHE_TTL_MS = 30_000;
  * How long a previously verified client name is recognized after its record
  * expires so IP-level failed-auth throttling only gates unknown client names.
  */
-const KNOWN_CLIENT_WINDOW_MS = 10 * 60_000;
+export const KNOWN_CLIENT_WINDOW_MS = 10 * 60_000;
 /** Bounded concurrency when fetching client records in listClients(). */
 const LIST_CONCURRENCY = 16;
 /** Workers KV edge cache for client records, in seconds (its minimum). */
@@ -548,7 +548,7 @@ const cache = new Map<
 const misses = new Map<string, { readonly until: number }>();
 
 /** Adds an entry, making way by dropping the oldest when full. */
-function remember<T>(
+export function remember<T>(
   entries: Map<string, T>,
   max: number,
   name: string,
@@ -614,6 +614,8 @@ export async function clientOfToken(
   readonly name: string;
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
+  /** The record's creation time: the one whose hash matched the token. */
+  readonly createdAt: number;
 } | null> {
   const match = TOKEN_PATTERN.exec(presented);
   // A malformed token names no client, so no record is looked up for it:
@@ -640,6 +642,7 @@ export async function clientOfToken(
         name,
         scope: storedScope(record.scope),
         policy: storedPolicy(record.policy),
+        createdAt: record.createdAt,
       }
     : null;
 }

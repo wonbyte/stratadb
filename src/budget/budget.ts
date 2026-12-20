@@ -165,6 +165,17 @@ const MIGRATIONS: readonly Migration[] = [
       "ALTER TABLE counted ADD COLUMN shared INTEGER NOT NULL DEFAULT 0",
     ],
   },
+  {
+    // Expand only: a table the code before it never reads.
+    version: 5,
+    name: "the client's minted tokens, counted",
+    statements: [
+      `CREATE TABLE minted (
+         id TEXT PRIMARY KEY,
+         expires_at INTEGER NOT NULL
+       ) WITHOUT ROWID`,
+    ],
+  },
 ];
 
 /** How long before a hand-over the Directory did not take is tried again. */
@@ -757,6 +768,58 @@ export class Budget extends DurableObject<Cloudflare.Env> {
         release.windowStart,
       );
     });
+  }
+
+  // Minted tokens (src/worker/delegation.ts).
+
+  /**
+   * Counts one more live minted token, `id`, if the client holds fewer
+   * than `max` (expired ones are dropped first). Synchronous, so two
+   * mints at once never both take the last place, which the Worker's
+   * read of the KV list (eventually consistent) cannot ensure. An id
+   * counted already is granted again: idempotent.
+   */
+  mintPlace(request: {
+    readonly id: string;
+    readonly expiresAt: number;
+    readonly max: number;
+    readonly now: number;
+  }): boolean {
+    this.migrate();
+    return this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM minted WHERE expires_at <= ?", request.now);
+      if (
+        this.sql.exec("SELECT 1 FROM minted WHERE id = ?", request.id).toArray()
+          .length > 0
+      ) {
+        return true;
+      }
+      const held =
+        this.sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM minted")
+          .toArray()[0]?.n ?? 0;
+      if (held >= request.max) {
+        return false;
+      }
+      this.sql.exec(
+        "INSERT INTO minted (id, expires_at) VALUES (?, ?)",
+        request.id,
+        request.expiresAt,
+      );
+      return true;
+    });
+  }
+
+  /** Gives back the place of one minted token, or of all (`id` null). */
+  mintRelease(id: string | null): void {
+    if (!this.ready()) {
+      return;
+    }
+    if (id === null) {
+      this.sql.exec("DELETE FROM minted");
+    } else {
+      this.sql.exec("DELETE FROM minted WHERE id = ?", id);
+    }
   }
 
   /** Where each kind's current window stands. Read-only. */

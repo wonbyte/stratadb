@@ -23,25 +23,12 @@ export function goodLength(mine: Uint8Array, stored: Uint8Array) {
 }
 
 // Examples for .semguard/rules/admin-token-routes.dl (the reads of
-// env.API_TOKEN above are caught by it too: outside a scope's branch).
-declare const secrets: {
-  API_TOKEN: string;
-  API_TOKEN_NEXT: string;
-  ADMIN_TOKEN: string;
-  ADMIN_TOKEN_NEXT: string;
-};
+// env.API_TOKEN above are caught by it too: outside src/core/secrets.ts;
+// the secrets' own examples are in core/secrets.ts).
 declare function clientOfToken(token: string): string | null;
 declare function clientOfOidcToken(token: string): string | null;
-export function goodSecretFor(scope: "api" | "admin") {
-  return scope === "admin"
-    ? { value: secrets.ADMIN_TOKEN, next: secrets.ADMIN_TOKEN_NEXT }
-    : { value: secrets.API_TOKEN, next: secrets.API_TOKEN_NEXT };
-}
 export function goodClient(scope: "api" | "admin", presented: string) {
   return scope === "api" ? clientOfToken(presented) : null;
-}
-export function badSwapped(scope: "api" | "admin") {
-  return scope === "admin" ? secrets.API_TOKEN : secrets.ADMIN_TOKEN;
 }
 export function badClient(presented: string) {
   return clientOfToken(presented);
@@ -51,15 +38,6 @@ export function goodOidcClient(scope: "api" | "admin", presented: string) {
 }
 export function badOidcClient(presented: string) {
   return clientOfOidcToken(presented);
-}
-
-// Examples for .semguard/rules/secrets-only-in-secretFor.dl: every read of
-// a token secret above is outside `secretFor` (caught); the ones in
-// `secretFor` below are not.
-export function secretFor(scope: "api" | "admin") {
-  return scope === "admin"
-    ? { value: secrets.ADMIN_TOKEN, next: secrets.ADMIN_TOKEN_NEXT }
-    : { value: secrets.API_TOKEN, next: secrets.API_TOKEN_NEXT };
 }
 
 // Ways around a member read, caught: destructuring, a literal index and a
