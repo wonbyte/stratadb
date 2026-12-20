@@ -2146,6 +2146,9 @@ function toolResult(
   };
 }
 
+/** What `new Headers` refuses in a value: CR, LF, NUL, or past U+00FF. */
+const UNSENDABLE_HEADER_VALUE = /[\r\n\0]|[^\u0000-\u00ff]/u;
+
 /**
  * Answers one data route request made for the caller (a tool call's, or a
  * resource read's) in-process, with the caller's client and scope; null
@@ -2156,6 +2159,21 @@ async function callData(
   call: InnerCall,
   inner: InnerRoute,
 ): Promise<Response | null> {
+  if (
+    Object.values(call.headers ?? {}).some((value) =>
+      UNSENDABLE_HEADER_VALUE.test(value),
+    )
+  ) {
+    // Refused here, not left to `new Headers`, whose error could quote
+    // the value into the log (found by the security audit).
+    return toErrorResponse(
+      new DomainError(
+        "invalid_request",
+        "an idempotency key or id holds a character no header can carry (a line break, NUL or one past U+00FF)",
+      ),
+      ctx.requestId,
+    );
+  }
   const request = innerRequest(ctx, call);
   if (request === null) {
     return null;

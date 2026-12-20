@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   claimsHold,
+  clientOfOidcToken,
   CLOCK_SKEW_SECONDS,
   deleteOidcSettings,
   loadOidcSettings,
@@ -123,6 +124,8 @@ function clientName(prefix: string): string {
 describe("Workers OIDC tokens", () => {
   let pinned: SigningKey;
   let unpinned: SigningKey;
+  /** Pinned, and used by one test only, so that it is not yet imported. */
+  let fresh: SigningKey;
   /** Bound to an unscoped client. */
   const worker = "worker:aaaa1111";
   /** Bound to a client scoped to keys under "scoped/". */
@@ -144,6 +147,7 @@ describe("Workers OIDC tokens", () => {
   beforeAll(async () => {
     pinned = await signingKey("key-1");
     unpinned = await signingKey("key-2");
+    fresh = await signingKey("key-3");
     client = clientName("oidc");
     scopedClient = clientName("oidcscoped");
     goneClient = clientName("gone");
@@ -167,7 +171,10 @@ describe("Workers OIDC tokens", () => {
     const put = await callJson("PUT", "/admin/oidc", {
       issuer: ISSUER,
       audience: AUDIENCE,
-      keys: [{ ...pinned.jwk, alg: "ES256", use: "sig" }],
+      keys: [
+        { ...pinned.jwk, alg: "ES256", use: "sig" },
+        { ...fresh.jwk, alg: "ES256", use: "sig" },
+      ],
       subjects: [
         { subject: worker, client },
         { subject: scopedWorker, client: scopedClient },
@@ -237,6 +244,25 @@ describe("Workers OIDC tokens", () => {
     });
     expect(minted.status).toBe(403);
     expect(await minted.json()).toMatchObject({ error: "forbidden" });
+  });
+
+  it("does not hold a request on another's import of the key that never finished", async () => {
+    const token = await sign(fresh, claimsFor(worker));
+    const real = crypto.subtle.importKey.bind(crypto.subtle);
+    const spy = vi
+      .spyOn(crypto.subtle, "importKey")
+      // The first request's import never settles, as one a request that
+      // has ended left behind.
+      .mockImplementationOnce(() => new Promise<CryptoKey>(() => {}));
+    try {
+      void clientOfOidcToken(env, token, unique("stalled"));
+      spy.mockImplementation(real);
+      expect(await clientOfOidcToken(env, token, unique("next"))).toMatchObject(
+        { name: client },
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("keeps a read-only client's Worker to reads", async () => {

@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): two small robustness gaps.** A Worker
+  isolate kept the promise of an imported OIDC key, so one import that
+  never finished (its request cancelled) could hold every later OIDC
+  request on that key; it now keeps only the imported key. An MCP tool
+  call whose idempotency key or id holds a line break, NUL or a
+  character past U+00FF is refused as `invalid_request` before a header
+  is built, instead of failing in `new Headers`, whose error could quote
+  the value into the log.
 - **Fixed (security audit): a change set outlived its proposer's
   credential.** An approved change set is now applied only if the
   credential that proposed it still stands, as a saga's step is: a
