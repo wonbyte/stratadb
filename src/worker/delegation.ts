@@ -34,7 +34,7 @@ import { budgetFor, budgetName } from "../budget/budget";
 import { randomHex } from "../core/ids";
 import { CHILD_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
-import { DomainError } from "../core/errors";
+import { DomainError, isMissingMethod } from "../core/errors";
 import { isObject } from "../core/validation";
 import {
   clientByName,
@@ -341,13 +341,7 @@ export async function mintChild(
   // The list above is eventually consistent: two mints at once can both
   // read 99. The client's Budget object counts them in one place, so the
   // limit holds (the list still counts tokens minted before it did).
-  const counter = budgetFor(env, budgetName(parent.name));
-  const placed = await counter.mintPlace({
-    id,
-    expiresAt: info.expiresAt,
-    max: MAX_CHILDREN,
-    now: createdAt,
-  });
+  const placed = await mintPlace(env, parent.name, id, info.expiresAt);
   if (!placed) {
     throw new DomainError(
       "forbidden",
@@ -366,6 +360,47 @@ export async function mintChild(
     metadata: info,
   });
   return { ...info, token, delegatedFrom: parent.name };
+}
+
+/**
+ * A place among the parent's MAX_CHILDREN, taken in its Budget object.
+ * An object of the release before it, during a deploy, has no such
+ * method: the KV list's count (checked before) stands alone then.
+ */
+async function mintPlace(
+  env: Cloudflare.Env,
+  parent: string,
+  id: string,
+  expiresAt: number,
+): Promise<boolean> {
+  try {
+    return await budgetFor(env, budgetName(parent)).mintPlace({
+      id,
+      expiresAt,
+      max: MAX_CHILDREN,
+      now: Date.now(),
+    });
+  } catch (error) {
+    if (isMissingMethod(error)) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+/** Gives back a place (`mintPlace`), or all; nothing to do on an old object. */
+async function mintRelease(
+  env: Cloudflare.Env,
+  parent: string,
+  id: string | null,
+): Promise<void> {
+  try {
+    await budgetFor(env, budgetName(parent)).mintRelease(id);
+  } catch (error) {
+    if (!isMissingMethod(error)) {
+      throw error;
+    }
+  }
 }
 
 /** The live child tokens of `parent`, oldest first. Never a secret. */
@@ -425,7 +460,7 @@ export async function revokeChild(
   validateChildId(id);
   await env.CONFIG.delete(keyOf(parent, id));
   cache.delete(keyOf(parent, id));
-  await budgetFor(env, budgetName(parent)).mintRelease(id);
+  await mintRelease(env, parent, id);
 }
 
 /**
@@ -443,7 +478,7 @@ export async function revokeChildren(
       cache.delete(keyOf(parent, child.id));
     }),
   );
-  await budgetFor(env, budgetName(parent)).mintRelease(null);
+  await mintRelease(env, parent, null);
   return children.length;
 }
 
