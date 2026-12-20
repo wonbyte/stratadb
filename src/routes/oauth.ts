@@ -66,7 +66,6 @@ import {
   type Registration,
   type TokenSet,
 } from "../worker/oauth";
-import { clientByName } from "../worker/clients";
 import { digestsEqual, sha256Hex } from "../core/digest";
 
 const PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource";
@@ -561,10 +560,9 @@ async function authorizeDecision(ctx: RequestContext): Promise<Response> {
     }
     throw error;
   }
-  const createdAt =
-    caller.auth === "api-token"
-      ? null
-      : await clientCreatedAt(ctx, caller.client);
+  // The record whose hash matched the typed token, never one read again
+  // by name, which may be a client created again since.
+  const createdAt = caller.clientCreatedAt;
   const code = await saveCode(ctx.env, {
     clientId: pending.clientId,
     redirectUri: pending.redirectUri,
@@ -581,15 +579,6 @@ async function authorizeDecision(ctx: RequestContext): Promise<Response> {
   const client: string = caller.client;
   log("info", "oauth consent given", { requestId: ctx.requestId, client });
   return redirectBack(ctx, pending.redirectUri, { code, state: pending.state });
-}
-
-/** The creation time of the client a consent token belongs to. */
-async function clientCreatedAt(
-  ctx: RequestContext,
-  client: string,
-): Promise<number | null> {
-  const record = await clientByName(ctx.env, client);
-  return record?.createdAt ?? null;
 }
 
 // Token and revocation endpoints

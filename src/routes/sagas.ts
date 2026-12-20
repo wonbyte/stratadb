@@ -80,7 +80,7 @@ import {
   validateKey,
   validateValue,
 } from "../core/validation";
-import { clientByName, DEFAULT_CLIENT, needsApproval } from "../worker/clients";
+import { DEFAULT_CLIENT, needsApproval } from "../worker/clients";
 import {
   releaseBudget,
   reserveBudget,
@@ -613,11 +613,10 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
       warnings,
     );
   }
-  const client =
-    ctx.client === DEFAULT_CLIENT
-      ? null
-      : await clientByName(ctx.env, ctx.client);
-  if (ctx.client !== DEFAULT_CLIENT && client === null) {
+  // The record the request authenticated with: a saga is bound to that
+  // client, not to one created again under its name since.
+  const clientCreatedAt = ctx.clientCreatedAt ?? null;
+  if (ctx.client !== DEFAULT_CLIENT && clientCreatedAt === null) {
     throw new DomainError("forbidden", "this client no longer exists");
   }
   const fingerprint = await sha256Hex(
@@ -637,7 +636,7 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
               ttlMs: parsed.ttlSeconds * MILLISECONDS_PER_SECOND,
               steps: parsed.steps,
               credential: {
-                clientCreatedAt: client?.createdAt ?? null,
+                clientCreatedAt,
                 tokenId: ctx.delegation?.id ?? null,
                 grantId: ctx.grantId ?? null,
               },

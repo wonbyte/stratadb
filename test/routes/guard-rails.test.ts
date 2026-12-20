@@ -20,8 +20,10 @@ import type { Account } from "../../src/ledger/ledger";
 import {
   clearChildCache,
   clientOfChildToken,
+  mintChild,
 } from "../../src/worker/delegation";
-import { clearClientCache } from "../../src/worker/clients";
+import { clearClientCache, clientOfToken } from "../../src/worker/clients";
+import { DomainError } from "../../src/core/errors";
 import { clearSuspensionCache } from "../../src/worker/gate";
 import { auditAll } from "../support/cluster";
 import {
@@ -895,6 +897,42 @@ describe("tokens for sub-agents", () => {
       await clientOfChildToken(env, fakes[1_000] ?? "", counted),
     ).toBeNull();
     expect(lookups).toBe(0);
+  });
+
+  it("binds a minted token to the record the request authenticated with", async () => {
+    const parent = await createClient(DELEGATING, { keys: ["team/"] });
+    const caller = await clientOfToken(env, parent.token);
+    expect(caller).not.toBeNull();
+    if (caller === null) {
+      return;
+    }
+    // A request that authenticated with a record since deleted and
+    // created again under the same name: the child must be bound to the
+    // record it presented, so it works under neither.
+    const minted = await mintChild(
+      env,
+      {
+        name: parent.name,
+        scope: caller.scope,
+        policy: caller.policy,
+        createdAt: caller.createdAt - 1,
+      },
+      { ttlSeconds: 600 },
+    );
+    clearChildCache();
+    expect(await clientOfChildToken(env, minted.token)).toBeNull();
+    await expect(
+      mintChild(
+        env,
+        {
+          name: parent.name,
+          scope: caller.scope,
+          policy: caller.policy,
+          createdAt: null,
+        },
+        { ttlSeconds: 600 },
+      ),
+    ).rejects.toThrow(DomainError);
   });
 
   it("refuses a scope or budget wider than its own", async () => {

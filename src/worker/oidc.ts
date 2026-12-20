@@ -421,6 +421,7 @@ export async function clientOfOidcToken(
   readonly name: string;
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
+  readonly createdAt: number;
 } | null> {
   const parts = JWT_PATTERN.exec(presented);
   if (parts === null) {
@@ -476,5 +477,10 @@ export async function clientOfOidcToken(
   if (client === null || client.createdAt !== binding.createdAt) {
     return null;
   }
-  return { name: client.name, scope: client.scope, policy: client.policy };
+  return {
+    name: client.name,
+    scope: client.scope,
+    policy: client.policy,
+    createdAt: client.createdAt,
+  };
 }

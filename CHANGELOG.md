@@ -10,6 +10,14 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): credentials bound to the record presented.**
+  A minted token, a saga and an OAuth consent were bound to the client
+  record read again by name after authentication, so a request that
+  authenticated just before its client was deleted and created again
+  bound them to the new client. They now take the creation time of the
+  record the token matched. A token whose OAuth grant the Worker found
+  standing a moment ago is answered without the failed-auth throttle, as
+  a known client token is.
 - **Fixed (security audit): a revoked credential's leftovers.** A saga
   started through an OAuth grant made with `API_TOKEN` ran on after the
   grant was revoked (its client has no record, and the check stopped

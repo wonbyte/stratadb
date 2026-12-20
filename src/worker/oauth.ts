@@ -930,6 +930,8 @@ export interface OAuthCaller {
   readonly policy: ClientPolicy;
   /** Its grant's id (not a secret), for the activity log. */
   readonly grantId: string;
+  /** The authorizing client's record's creation time; null for API_TOKEN. */
+  readonly createdAt: number | null;
 }
 
 /**
@@ -955,10 +957,13 @@ export async function clientOfOAuthToken(
   if (url.pathname !== OAUTH_RESOURCE_PATH) {
     return null;
   }
-  await beforeLookup?.();
+  // The failed-auth throttle only before a lookup: a token whose grant
+  // this isolate found standing just now is answered without one, as a
+  // known client's is (clients.ts readRecord), so guessers sharing its
+  // address cannot lock it out (found by the security audit).
   const grant = LEGACY_ACCESS_TOKEN_PATTERN.test(presented)
-    ? await legacyGrantOfAccess(env, presented)
-    : await grantOfAccess(env, presented);
+    ? (await beforeLookup?.(), await legacyGrantOfAccess(env, presented))
+    : await grantOfAccess(env, presented, beforeLookup);
   if (
     grant === null ||
     grant.resource !== `${url.origin}${OAUTH_RESOURCE_PATH}`
@@ -975,6 +980,7 @@ export async function clientOfOAuthToken(
     scope: grant.scope,
     policy,
     grantId: grant.id,
+    createdAt: grant.clientCreatedAt,
   };
 }
 
@@ -1003,9 +1009,11 @@ export function clearGrantCache(): void {
 async function grantOfAccess(
   env: Cloudflare.Env,
   presented: string,
+  beforeLookup: (() => Promise<void>) | undefined,
 ): Promise<Grant | null> {
   const client = clientNamed(ACCESS_TOKEN_PATTERN, presented);
   if (client === null) {
+    await beforeLookup?.();
     return null;
   }
   const hash = await sha256Hex(presented);
@@ -1013,6 +1021,7 @@ async function grantOfAccess(
   if (known !== undefined && known.fresh > Date.now()) {
     return known.grant;
   }
+  await beforeLookup?.();
   if (!(await clientExists(env, client))) {
     return null;
   }

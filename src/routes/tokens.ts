@@ -34,7 +34,12 @@ async function postToken(ctx: RequestContext): Promise<Response> {
   const body = await readJsonObject(ctx.request, MAX_MINT_BODY_BYTES);
   const minted = await mintChild(
     ctx.env,
-    { name: ctx.client, scope: ctx.scope, policy: ctx.policy },
+    {
+      name: ctx.client,
+      scope: ctx.scope,
+      policy: ctx.policy,
+      createdAt: ctx.clientCreatedAt ?? null,
+    },
     body,
   );
   const tokenId: string = minted.id;

@@ -614,6 +614,8 @@ export async function clientOfToken(
   readonly name: string;
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
+  /** The record's creation time: the one whose hash matched the token. */
+  readonly createdAt: number;
 } | null> {
   const match = TOKEN_PATTERN.exec(presented);
   // A malformed token names no client, so no record is looked up for it:
@@ -640,6 +642,7 @@ export async function clientOfToken(
         name,
         scope: storedScope(record.scope),
         policy: storedPolicy(record.policy),
+        createdAt: record.createdAt,
       }
     : null;
 }

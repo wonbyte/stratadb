@@ -12,6 +12,7 @@ import {
   GRANT_CACHE_MS,
   type Grant,
   clearGrantCache,
+  clientOfOAuthToken,
   pkceChallenge,
   randomSecret,
 } from "../../src/worker/oauth";
@@ -892,6 +893,26 @@ describe("OAuth revocation", () => {
     expect((await whoamiOver(tokens.access_token)).status).toBe(401);
     const empty = await call(`/admin/oauth/grants?client=${client.name}`);
     expect((await empty.json<{ grants: unknown[] }>()).grants).toEqual([]);
+  });
+
+  it("answers a token whose grant it found standing without the failed-auth throttle", async () => {
+    const client = await scopedClient({ keys: [`{${unique("th")}}:`] });
+    const tokens = await exchange(await authorized(client.token));
+    clearGrantCache();
+    let lookups = 0;
+    const counted = async (): Promise<void> => {
+      lookups += 1;
+    };
+    expect(
+      await clientOfOAuthToken(env, tokens.access_token, RESOURCE, counted),
+    ).not.toBeNull();
+    expect(lookups).toBe(1);
+    // Found standing just now: no lookup, so no throttle that guessers
+    // sharing its address could have filled.
+    expect(
+      await clientOfOAuthToken(env, tokens.access_token, RESOURCE, counted),
+    ).toMatchObject({ name: client.name });
+    expect(lookups).toBe(1);
   });
 
   it("leaves no code to redeem once the operator revokes every grant of a client", async () => {

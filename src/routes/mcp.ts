@@ -2175,6 +2175,7 @@ async function callData(
     policy: ctx.policy,
     delegation: ctx.delegation,
     grantId: ctx.grantId ?? null,
+    clientCreatedAt: ctx.clientCreatedAt ?? null,
   });
 }
 

@@ -267,6 +267,8 @@ export async function mintChild(
     readonly name: string;
     readonly scope: ClientScope;
     readonly policy: ClientPolicy;
+    /** The authenticating client record's creation time, null for none. */
+    readonly createdAt: number | null;
   },
   body: Record<string, unknown>,
 ): Promise<
@@ -311,10 +313,11 @@ export async function mintChild(
       `a minted token's budget must be within this token's: ${over}`,
     );
   }
-  // The parent's record, for its creation time: a child is bound to the
-  // client it was minted under, not to its name.
-  const record = await clientByName(env, parent.name);
-  if (record === null) {
+  // The creation time of the record the request authenticated with, not
+  // one read again by name: a child is bound to the client it was minted
+  // under, and a client deleted and created again since is another.
+  const parentCreatedAt = parent.createdAt;
+  if (parentCreatedAt === null) {
     throw new DomainError(
       "forbidden",
       "this client has no record to mint under",
@@ -351,7 +354,7 @@ export async function mintChild(
   const child: ChildRecord = {
     ...info,
     hash: await sha256Hex(token),
-    parentCreatedAt: record.createdAt,
+    parentCreatedAt,
   };
   await env.CONFIG.put(keyOf(parent.name, id), JSON.stringify(child), {
     // KV deletes it a minute after it stops working; until then the
@@ -535,6 +538,7 @@ export async function clientOfChildToken(
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
   readonly delegation: Delegation;
+  readonly createdAt: number;
 } | null> {
   const match = CHILD_TOKEN_PATTERN.exec(presented);
   if (match === null) {
@@ -565,6 +569,7 @@ export async function clientOfChildToken(
     scope: record.scope,
     // The parent's approvals bind the child; it delegates nothing.
     policy: { ...parent.policy, delegation: false },
+    createdAt: parent.createdAt,
     delegation: {
       id: record.id,
       label: record.label,

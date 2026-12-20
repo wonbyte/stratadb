@@ -277,6 +277,15 @@ export interface Caller {
   readonly delegation: Delegation | null;
   /** An OAuth access token's grant id; null for any other credential. */
   readonly grantId: string | null;
+  /**
+   * The creation time of the client record the credential was checked
+   * against; null for the shared tokens (and an OAuth grant of
+   * API_TOKEN). What a credential derived from this one (an OAuth grant,
+   * a minted token, a saga) is bound to: never a record read again by
+   * name, which may be a client created again since (found by the
+   * security audit).
+   */
+  readonly clientCreatedAt: number | null;
 }
 
 async function authenticate(
@@ -372,6 +381,7 @@ async function authenticate(
       policy: NO_POLICY,
       delegation: null,
       grantId: null,
+      clientCreatedAt: null,
     };
   }
   if (client !== null) {
@@ -382,6 +392,7 @@ async function authenticate(
       policy: client.policy,
       delegation: null,
       grantId: "grantId" in client ? (client.grantId as string) : null,
+      clientCreatedAt: client.createdAt,
     };
   }
   if (child !== null) {
@@ -392,6 +403,7 @@ async function authenticate(
       policy: child.policy,
       delegation: child.delegation,
       grantId: null,
+      clientCreatedAt: child.createdAt,
     };
   }
   throw new DomainError(
