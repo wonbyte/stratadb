@@ -1,4 +1,8 @@
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import {
+  evictDurableObject,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import { CLIENT_KEY_RETENTION_MS } from "../../src/kv/kv";
@@ -749,15 +753,15 @@ describe("a run whose attempt is superseded", () => {
       async (instance: Coordinator) => {
         // As soon as the first attempt has aborted, a second request reuses
         // the id (it may run while the first run is still awaiting).
-        const advance = instance.advance.bind(instance);
+        // The phase that ends it (two-phase.ts runPhase calls finish).
+        const finish = instance["finish"].bind(instance);
         let reused = false;
-        instance.advance = async (...args) => {
-          const state = await advance(...args);
-          if (state === "aborted" && !reused) {
+        instance["finish"] = async (record, terminal) => {
+          await finish(record, terminal);
+          if (terminal === "aborted" && !reused) {
             reused = true;
             instance.begin(other, REQUEST_ID);
           }
-          return state;
         };
         return instance.run(doomed, REQUEST_ID);
       },
@@ -1084,6 +1088,16 @@ describe("pooled coordinators", () => {
     const legacy = env.COORDINATOR.getByName(transfer.transferId);
     await runInDurableObject(legacy, async (_instance: Coordinator, state) => {
       const sql = state.storage.sql;
+      // This release migrated it on construction: back to before it, then
+      // the earlier scheme's tables.
+      for (const { name } of sql
+        .exec<{ name: string }>(
+          `SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'`,
+        )
+        .toArray()) {
+        sql.exec(`DROP TABLE "${name}"`);
+      }
       sql.exec(
         `CREATE TABLE schema_version (
            version INTEGER PRIMARY KEY, name TEXT NOT NULL,
@@ -1116,6 +1130,8 @@ describe("pooled coordinators", () => {
       // Its recovery alarm, as the earlier scheme always left armed.
       await state.storage.setAlarm(runtimeNow() + 5_000);
     });
+    // The deploy: the next request starts this release on that storage.
+    await evictDurableObject(legacy);
     await prepareLeg(debit);
     await prepareLeg(credit);
 

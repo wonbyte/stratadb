@@ -21,6 +21,8 @@ import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, type RuntimeConfig } from "../../src/core/config";
+import { coordinatorStub } from "../../src/cluster/residency";
+import { COORDINATOR_POOL_SIZE } from "../../src/coordinator/coordinator";
 import { pkceChallenge } from "../../src/worker/oauth";
 import { SMALL_VALUE_CHARS } from "../../src/kv/read-cache";
 import { allShardNames, shardStub } from "../support/cluster";
@@ -68,17 +70,17 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
   "PUT /kv (default)": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
-    "sql Shard": 19,
+    "sql Shard": 17,
   },
   "PUT /kv (update)": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
-    "sql Shard": 19,
+    "sql Shard": 17,
   },
   "DELETE /kv (default)": {
     "objects Shard": 1,
     "rpc Shard.deleteValue": 1,
-    "sql Shard": 17,
+    "sql Shard": 15,
   },
   // On a branch (routes/branches.ts): one RPC, the branch's rows and
   // the base's merged on the shard; never the read cache.
@@ -115,7 +117,7 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
   "POST /transactions/commit (one slot)": {
     "objects Shard": 1,
     "rpc Shard.commitKeys": 1,
-    "sql Shard": 22,
+    "sql Shard": 21,
   },
   "POST /transactions/commit (two shards)": {
     "objects Coordinator": 1,
@@ -123,11 +125,9 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Coordinator.runKv": 1,
     "rpc Shard.commitKvPart": 2,
     "rpc Shard.prepareKvPart": 2,
-    // A fresh coordinator per commit: its migrations count (11, a
-    // discarded branch proposal's keys, added 3 statements; 12, where a
-    // change set was proposed from, 2; 13, where a change set's absent
-    // keys were read, 2).
-    "sql Coordinator": 71,
+    // On a running coordinator: every pool object started before (its
+    // migrations run once, on construction).
+    "sql Coordinator": 20,
     "sql Shard": 82,
   },
   "POST /ledger/transfers (two shards)": {
@@ -136,9 +136,8 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Coordinator.run": 1,
     "rpc Shard.commitTransfer": 2,
     "rpc Shard.prepareTransfer": 2,
-    // A fresh coordinator per transfer: its migrations count (11 added 3,
-    // 12 added 2, 13 added 2).
-    "sql Coordinator": 98,
+    // On a running coordinator, as a commit across shards.
+    "sql Coordinator": 21,
     "sql Shard": 56,
   },
   "POST /ledger/transfers (one shard)": {
@@ -177,7 +176,7 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
   "PUT /kv (search on for the prefix)": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
-    "sql Shard": 19,
+    "sql Shard": 17,
   },
   "POST /search (search on)": {
     "objects Shard": 4,
@@ -199,25 +198,25 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
   "POST /mcp kv_put (API_TOKEN)": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
-    "sql Shard": 19,
+    "sql Shard": 17,
   },
   "POST /mcp kv_put (OAuth caller)": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
-    "sql Shard": 19,
+    "sql Shard": 17,
   },
   "PUT /kv by API_TOKEN": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
-    "sql Shard": 19,
+    "sql Shard": 17,
   },
   "PUT /kv by a client without a budget": {
     "objects Budget": 1,
     "objects Shard": 1,
     "rpc Budget.gateRecord": 1,
     "rpc Shard.putValue": 1,
-    "sql Budget": 5,
-    "sql Shard": 19,
+    "sql Budget": 3,
+    "sql Shard": 17,
   },
   "PUT /kv by a client with a write budget": {
     "objects Budget": 1,
@@ -225,8 +224,8 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Budget.gateAdmit": 1,
     "rpc Budget.gateFinish": 1,
     "rpc Shard.putValue": 1,
-    "sql Budget": 16,
-    "sql Shard": 19,
+    "sql Budget": 12,
+    "sql Shard": 17,
   },
   "PUT /kv by a client on the exact path": {
     "objects Budget": 1,
@@ -234,8 +233,8 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Budget.gateAdmit": 1,
     "rpc Budget.gateFinish": 1,
     "rpc Shard.putValue": 1,
-    "sql Budget": 12,
-    "sql Shard": 19,
+    "sql Budget": 8,
+    "sql Shard": 17,
   },
   "PUT /kv by a minted token": {
     "objects Budget": 1,
@@ -243,13 +242,13 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Budget.gateAdmit": 1,
     "rpc Budget.gateFinish": 1,
     "rpc Shard.putValue": 1,
-    "sql Budget": 16,
-    "sql Shard": 19,
+    "sql Budget": 12,
+    "sql Shard": 17,
   },
   "PUT /kv (a key schema on the prefix)": {
     "objects Shard": 1,
     "rpc Shard.putValue": 1,
-    "sql Shard": 19,
+    "sql Shard": 17,
   },
 };
 
@@ -425,6 +424,13 @@ beforeAll(async () => {
   for (const name of allShardNames()) {
     await shardStub(name).auditLedger();
   }
+  // And every pool coordinator: a measured transfer or commit hashes to
+  // one the warm-up did not, which would count its migrations.
+  await Promise.all(
+    Array.from({ length: COORDINATOR_POOL_SIZE }, (_, pool) =>
+      coordinatorStub(env, `pool#${pool}`).status("cost-warm-up"),
+    ),
+  );
 });
 
 afterAll(() => {

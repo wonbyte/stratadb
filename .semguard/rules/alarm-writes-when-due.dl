@@ -1,0 +1,44 @@
+% A shard's alarm writes only for work that is due.
+%
+% Every write of a shard goes through `write` (src/shard/base.ts), which
+% arms the alarm so the change records it logged get shipped. A write the
+% alarm makes on every run, whether or not anything is due, arms it again
+% each time: an idle shard then wakes itself every second, for ever (the
+% lost-leg sweep did, until it was guarded by nextLostLegExpiry). So in
+% src/shard/, a call of `this.write` in a class's `alarm` method, or in a
+% function written inside it, sits under an `if` or a `for` (a loop over
+% due work), the test of whether anything is due. The rule reads that a
+% condition is there, not what it tests: a reviewer checks it. Modelled
+% in specs/shard-alarm.spock (`sweeps_always`). CONTRIBUTING.md,
+% "Security rules".
+
+alarm(F) :-
+  ts:function(F, _, "method", File, _),
+  startsWith(File, "src/shard/"),
+  matchesRegex(F, "#[A-Za-z]+\.alarm$").
+
+in_alarm(F) :- alarm(F).
+in_alarm(G) :- in_alarm(F), ts:function(G, F, _, _, _).
+
+write_call(E, File, Line) :-
+  ts:expr(E, F, call, "write", File, Line),
+  ts:method_call(F, "write", File, Line),
+  in_alarm(F).
+
+above(E, N) :- write_call(E, _, _), ts:expr_node(E, M), ts:parent(M, N).
+above(E, N) :- above(E, M), ts:parent(M, N).
+
+guard("if").
+guard("for").
+
+guarded(E) :-
+  above(E, N),
+  ts:statement_node(S, N),
+  ts:statement(S, _, Kind, _, _),
+  guard(Kind).
+
+found(File, Line, "a write in the alarm that runs whether or not anything is due") :-
+  write_call(E, File, Line),
+  !guarded(E).
+
+found(File, Line, What)

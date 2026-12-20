@@ -64,6 +64,7 @@ import {
   type KvRead,
   type KvSnapshot,
   type KvWrite,
+  keysOf,
 } from "../kv/kv";
 import {
   abortKvPart,
@@ -689,7 +690,7 @@ export abstract class ShardData extends ShardBase {
     if (fence !== undefined) {
       requireFence(
         this.sql,
-        commonSlot(commitKeysOf(commit)),
+        commonSlot(keysOf(commit)),
         fence,
         commit.idempotencyKey,
         now,
@@ -1280,14 +1281,6 @@ export abstract class ShardData extends ShardBase {
       now,
     );
   }
-}
-
-/** Every key a commit reads or writes. */
-function commitKeysOf(commit: KvCommit): string[] {
-  return [
-    ...commit.writes.map((write) => write.key),
-    ...commit.reads.map((read) => read.key),
-  ];
 }
 
 /**

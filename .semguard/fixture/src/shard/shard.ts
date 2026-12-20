@@ -161,3 +161,31 @@ export class Shard {
 }
 
 declare function describe(error: unknown): object;
+
+// Examples for alarm-writes-when-due.dl: the alarm of BadAlarmShard
+// writes on every run, GoodAlarmShard's only when something is due.
+declare function sweep(): number;
+declare function due(): boolean;
+
+export class BadAlarmShard {
+  write<T>(apply: () => T): T {
+    return apply();
+  }
+  async alarm(): Promise<void> {
+    this.write(() => sweep());
+  }
+}
+
+export class GoodAlarmShard {
+  write<T>(apply: () => T): T {
+    return apply();
+  }
+  async alarm(): Promise<void> {
+    if (due()) {
+      this.write(() => sweep());
+    }
+    for (const _ of [1]) {
+      this.write(() => sweep());
+    }
+  }
+}

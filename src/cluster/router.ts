@@ -117,7 +117,6 @@ function remember(map: ShardMap): ShardMap {
   return cached.map;
 }
 
-/** Returns the best map available without asking the Directory if possible. */
 /**
  * Reads the hint, treating a failure like a missing hint. The hint only
  * saves a Directory call; a KV error must never fail the request it was
@@ -651,6 +650,36 @@ function ownerOfUnit(map: ShardMap, unit: ReadUnit): string {
   return ownerOfSlot(map, unit.slot);
 }
 
+/** An answer's served slots and restrictions, by slot: built once each. */
+interface AnswerIndex {
+  readonly served: ReadonlySet<number>;
+  readonly restrictionsBySlot: ReadonlyMap<number, readonly SlotRestriction[]>;
+}
+
+const answerIndexes = new WeakMap<ServedSlots, AnswerIndex>();
+
+/**
+ * The lookups `covers` makes of one answer, which it makes for every unit
+ * (as many as there are slots): a set and a map, rather than a scan of
+ * the answer's lists each time.
+ */
+function indexOfAnswer(answer: ServedSlots): AnswerIndex {
+  const known = answerIndexes.get(answer);
+  if (known !== undefined) return known;
+  const restrictionsBySlot = new Map<number, SlotRestriction[]>();
+  for (const restriction of answer.restrictions ?? []) {
+    const list = restrictionsBySlot.get(restriction.slot);
+    if (list === undefined) {
+      restrictionsBySlot.set(restriction.slot, [restriction]);
+    } else {
+      list.push(restriction);
+    }
+  }
+  const index = { served: new Set(answer.servedSlots), restrictionsBySlot };
+  answerIndexes.set(answer, index);
+  return index;
+}
+
 /**
  * Whether an answer covers a unit, by what the shard says of itself (not
  * by the map, which may be stale): it serves the slot, and either holds
@@ -667,12 +696,11 @@ function covers(
   map: ShardMap,
   prefixes: readonly string[] | null,
 ): boolean {
-  if (!answer.servedSlots.includes(unit.slot)) {
+  const { served, restrictionsBySlot } = indexOfAnswer(answer);
+  if (!served.has(unit.slot)) {
     return false;
   }
-  const restrictions = (answer.restrictions ?? []).filter(
-    (restriction) => restriction.slot === unit.slot,
-  );
+  const restrictions = restrictionsBySlot.get(unit.slot) ?? [];
   const only = restrictions.find((restriction) => restriction.kind === "only");
   if (unit.placement === null) {
     return (

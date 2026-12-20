@@ -10,7 +10,7 @@ import {
   currentLsn,
   markTransactionEnd,
   readBackupState,
-  unshippedCount,
+  hasUnshipped,
 } from "../backup/changelog";
 import { hasExportPending, readExportState } from "../backup/export";
 import { nextHoldCheck, nextLostLegExpiry } from "../ledger/holds";
@@ -296,7 +296,7 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
       ...(partCheck === null
         ? []
         : [Math.max(partCheck, now + IN_DOUBT_RETRY_DELAY_MS)]),
-      ...(unshippedCount(this.sql) > 0 ? [now + LOG_SHIP_DELAY_MS] : []),
+      ...(hasUnshipped(this.sql) ? [now + LOG_SHIP_DELAY_MS] : []),
       ...(readExportState(this.sql).active && hasExportPending(this.sql)
         ? [
             Math.max(

@@ -598,6 +598,19 @@ export const KV_CHANGES_INDEX_MIGRATION_STATEMENTS: Migration["statements"] = [
 ];
 
 /**
+ * Shard migration 40: the current versions of a slot with a time-to-live,
+ * by expiry, for the collection every write runs (collectGarbage). Without
+ * it that query reads every version of the slot, or every expiring
+ * version of the shard.
+ */
+export const KV_SLOT_EXPIRY_INDEX_MIGRATION_STATEMENTS: Migration["statements"] =
+  [
+    `CREATE INDEX IF NOT EXISTS kv_versions_by_slot_expiry
+       ON kv_versions (slot, expires_at)
+       WHERE expires_at IS NOT NULL AND superseded_seq IS NULL`,
+  ];
+
+/**
  * Whether this shard still needs the R2 object `id`: a version it keeps
  * refers to it (current, superseded or past its time-to-live, in any slot
  * it holds rows for), or it waits out its grace period in the trash.
@@ -701,7 +714,11 @@ function versionAt(
   );
 }
 
-/** Whether a stored version is a live value at time `now`. */
+/**
+ * Whether a stored version is a live value at time `now`. A tombstone, or
+ * a value past its expiry, reads as "absent": no value and no version.
+ * Expiry follows the wall clock, as a time-to-live must.
+ */
 function isLive(row: VersionRow | null, now: number): row is VersionRow {
   return (
     row !== null &&
@@ -739,10 +756,6 @@ export function liveBefore(
   return isLive(versionAt(sql, key, seq - 1), now);
 }
 
-/**
- * A tombstone, or a value past its expiry, reads as "absent": no value and
- * no version. Expiry follows the wall clock, as a time-to-live must.
- */
 /** A key's latest item in its slot, with no ownership or lock checks. */
 export function latestItem(sql: SqlStorage, key: string, now: number): KvItem {
   return itemAt(sql, key, readSlotMeta(sql, slotOf(key)).seq, now);
@@ -1013,15 +1026,23 @@ export function scanKeys(
   // One row per key: the newest version at or below the snapshot. Concrete
   // bounds let SQLite use kv_versions_by_slot (slot, key, seq) directly.
   // No await happens while the cursor is open, so stopping early is safe.
+  // A listing of keys alone reads no values: '' stands for a live one, so
+  // a tombstone still reads as one (itemOf).
+  const withValues = scan.withValues ? 1 : 0;
   const cursor =
     from !== null
       ? upper !== null
         ? sql.exec<VersionRow & { key: string }>(
-            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+            `SELECT key, seq,
+               CASE WHEN ? THEN value WHEN value IS NULL THEN NULL ELSE '' END
+                 AS value,
+               expires_at, blob
+             FROM kv_versions AS v
              WHERE slot = ? AND key > ? AND key < ? AND seq <= ?
                AND seq = (SELECT MAX(seq) FROM kv_versions
                           WHERE key = v.key AND seq <= ?)
              ORDER BY key`,
+            withValues,
             slot,
             from,
             upper,
@@ -1029,11 +1050,16 @@ export function scanKeys(
             at,
           )
         : sql.exec<VersionRow & { key: string }>(
-            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+            `SELECT key, seq,
+               CASE WHEN ? THEN value WHEN value IS NULL THEN NULL ELSE '' END
+                 AS value,
+               expires_at, blob
+             FROM kv_versions AS v
              WHERE slot = ? AND key > ? AND seq <= ?
                AND seq = (SELECT MAX(seq) FROM kv_versions
                           WHERE key = v.key AND seq <= ?)
              ORDER BY key`,
+            withValues,
             slot,
             from,
             at,
@@ -1041,11 +1067,16 @@ export function scanKeys(
           )
       : upper !== null
         ? sql.exec<VersionRow & { key: string }>(
-            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+            `SELECT key, seq,
+               CASE WHEN ? THEN value WHEN value IS NULL THEN NULL ELSE '' END
+                 AS value,
+               expires_at, blob
+             FROM kv_versions AS v
              WHERE slot = ? AND key >= ? AND key < ? AND seq <= ?
                AND seq = (SELECT MAX(seq) FROM kv_versions
                           WHERE key = v.key AND seq <= ?)
              ORDER BY key`,
+            withValues,
             slot,
             scan.prefix,
             upper,
@@ -1053,11 +1084,16 @@ export function scanKeys(
             at,
           )
         : sql.exec<VersionRow & { key: string }>(
-            `SELECT key, seq, value, expires_at, blob FROM kv_versions AS v
+            `SELECT key, seq,
+               CASE WHEN ? THEN value WHEN value IS NULL THEN NULL ELSE '' END
+                 AS value,
+               expires_at, blob
+             FROM kv_versions AS v
              WHERE slot = ? AND key >= ? AND seq <= ?
                AND seq = (SELECT MAX(seq) FROM kv_versions
                           WHERE key = v.key AND seq <= ?)
              ORDER BY key`,
+            withValues,
             slot,
             scan.prefix,
             at,
@@ -1093,6 +1129,17 @@ export function scanKeys(
     items,
     next: more ? lastExamined : null,
   };
+}
+
+/** Every key a commit (or a part of one) writes, then every key it reads. */
+export function keysOf(commit: {
+  readonly writes: readonly { readonly key: string }[];
+  readonly reads: readonly { readonly key: string }[];
+}): string[] {
+  return [
+    ...commit.writes.map((write) => write.key),
+    ...commit.reads.map((read) => read.key),
+  ];
 }
 
 export function validateCommit(commit: KvCommit): void {
@@ -1175,15 +1222,25 @@ function findReplay(
   commit: KvCommit,
   now: number,
 ): KvCommitOutcome | null {
-  dropExpiredRecord(sql, slot, commit.idempotencyKey, now);
   const row = sql
-    .exec<{ fingerprint: string; seq: number; existed: number | null }>(
-      "SELECT fingerprint, seq, existed FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+    .exec<{
+      fingerprint: string;
+      seq: number;
+      existed: number | null;
+      expires_at: number;
+    }>(
+      "SELECT fingerprint, seq, existed, expires_at FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
       slot,
       commit.idempotencyKey,
     )
     .toArray()[0];
   if (row === undefined) {
+    return null;
+  }
+  if (row.expires_at < now) {
+    // Past its retention: as if never recorded, and out of the way of the
+    // record this commit inserts. One statement for a new key, not two.
+    dropExpiredRecord(sql, slot, commit.idempotencyKey, now);
     return null;
   }
   if (row.fingerprint !== commit.fingerprint) {
@@ -1242,8 +1299,10 @@ export function writeVersion(
   seq: number,
   now: number,
   by: string | null,
+  // The key's current version, when the caller has read it already.
+  known?: VersionRow | null,
 ): void {
-  const current = versionAt(sql, write.key, seq);
+  const current = known === undefined ? versionAt(sql, write.key, seq) : known;
   if (write.value === null && !isLive(current, now)) {
     // Deleting a key that does not exist (or has expired): nothing to
     // record. An expired version stays current and reads as absent.
@@ -1345,14 +1404,7 @@ export function collectGarbage(
   if (expired.length < GC_BATCH_ROWS) {
     const ttlExpired = sql
       .exec<GcRow>(
-        `SELECT key, seq, superseded_seq, blob FROM kv_versions
-         WHERE slot = ? AND superseded_seq IS NULL AND expires_at IS NOT NULL
-           AND expires_at < ? AND written_at < ?
-           AND NOT EXISTS (
-             SELECT 1 FROM kv_absent_holds h
-             WHERE h.key = kv_versions.key AND h.since < kv_versions.seq
-               AND h.until > ?)
-         LIMIT ?`,
+        TTL_EXPIRED_SQL,
         slot,
         cutoff,
         cutoff,
@@ -1396,6 +1448,21 @@ export function collectGarbage(
     GC_BATCH_ROWS,
   );
 }
+
+/**
+ * A slot's current versions past their time-to-live, which collectGarbage
+ * runs on every write: by kv_versions_by_slot_expiry (migration 40), so
+ * it reads only the slot's expired versions. Parameters: slot, now (the
+ * cutoff twice), now, limit.
+ */
+export const TTL_EXPIRED_SQL = `SELECT key, seq, superseded_seq, blob FROM kv_versions
+  WHERE slot = ? AND superseded_seq IS NULL AND expires_at IS NOT NULL
+    AND expires_at < ? AND written_at < ?
+    AND NOT EXISTS (
+      SELECT 1 FROM kv_absent_holds h
+      WHERE h.key = kv_versions.key AND h.since < kv_versions.seq
+        AND h.until > ?)
+  LIMIT ?`;
 
 /**
  * Schedules the R2 object of a large value for deletion, once no restore
@@ -1559,10 +1626,7 @@ export function commitKeys(
   now: number,
 ): KvCommitOutcome {
   validateCommit(commit);
-  const committed = [
-    ...commit.writes.map((write) => write.key),
-    ...commit.reads.map((read) => read.key),
-  ];
+  const committed = keysOf(commit);
   const slot = commonSlot(committed);
   requireOwned(sql, slot, committed);
 
@@ -1598,14 +1662,15 @@ export function commitKeys(
   validateReads(sql, commit.reads, meta.seq, onMismatch, now);
 
   const single = commit.writes.length === 1 ? commit.writes[0] : undefined;
-  const existedBefore =
-    single === undefined
-      ? null
-      : itemAt(sql, single.key, meta.seq, now).version !== null;
+  // A single write's current version, read once: what it reports it
+  // found, and what it supersedes.
+  const before =
+    single === undefined ? undefined : versionAt(sql, single.key, meta.seq);
+  const existedBefore = before === undefined ? null : isLive(before, now);
   const seq = meta.seq + 1;
   writeSlotMeta(sql, slot, { ...meta, seq });
   for (const write of commit.writes) {
-    writeVersion(sql, slot, write, seq, now, commit.by ?? null);
+    writeVersion(sql, slot, write, seq, now, commit.by ?? null, before);
   }
   const retention = commit.idempotencyKey.startsWith(AUTO_KEY_PREFIX)
     ? AUTO_KEY_RETENTION_MS

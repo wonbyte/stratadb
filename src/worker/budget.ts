@@ -64,11 +64,6 @@ function countersOf(
   return counters;
 }
 
-/** Whether this caller has a budget for `kind` at all. */
-export function hasBudget(ctx: RequestContext, kind: BudgetKind): boolean {
-  return countersOf(ctx, kind).length > 0;
-}
-
 /**
  * Reserves `amount` of `kind` in every budget that counts it. A transfer
  * names its id (`ref`): its reservation is idempotent, so a retry of the

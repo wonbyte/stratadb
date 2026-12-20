@@ -1,0 +1,27 @@
+% A Durable Object brings its schema up to date when it starts.
+%
+% `runMigrations` (src/core/migrations.ts) applies each migration in its
+% own transaction. Called from inside another transaction, a migration
+% is undone with it when that transaction rolls back (a refused request):
+% an object that then remembers it migrated (to skip the check on later
+% calls) runs on with no tables. The Coordinator once checked its schema
+% from inside its transactions on every call. So in src/, runMigrations
+% is called only from a constructor, from the Budget's `migrate` (which
+% every call of it opens, outside any transaction, so that a client that
+% never wrote has no storage), or from the shard's `discardCopy`, which
+% recreates the empty schema after deleteAll. Another place is a new
+% exception, for a reviewer. CONTRIBUTING.md, "Security rules".
+
+sanctioned(F) :-
+  ts:function(F, _, _, _, _),
+  matchesRegex(F, "#[A-Za-z]+\.constructor$").
+sanctioned("src/budget/budget.ts#Budget.migrate").
+sanctioned("src/shard/backup-rpcs.ts#ShardBackup.discardCopy").
+
+found(File, Line, "runMigrations outside a constructor or a sanctioned migrate") :-
+  ts:expr(_, F, call, "runMigrations", File, Line),
+  startsWith(File, "src/"),
+  File != "src/core/migrations.ts",
+  !sanctioned(F).
+
+found(File, Line, What)

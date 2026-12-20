@@ -59,6 +59,7 @@ import {
   type RequestContext,
 } from "../worker/http";
 import {
+  isObject,
   MAX_BATCH_KEYS,
   MAX_ID_BYTES,
   MAX_KEY_BYTES,
@@ -545,10 +546,6 @@ function replayed(response: Response): boolean {
 async function jsonBody(response: Response): Promise<Record<string, unknown>> {
   const parsed: unknown = await response.json();
   return isObject(parsed) ? parsed : { result: parsed };
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Bytes as base64, a slice at a time. */

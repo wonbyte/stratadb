@@ -43,6 +43,7 @@ import {
   type KvCommit,
   type KvRead,
   type KvWrite,
+  keysOf,
 } from "../kv/kv";
 import type { KvTxnOutcome, KvTxnPart } from "../coordinator/kv-commits";
 import { slotOf } from "../slots/partition";
@@ -289,10 +290,7 @@ export async function runCommit(
   fence?: Fence,
 ): Promise<CommitResult> {
   const commit: KvCommit = { ...unstamped, by: ctx.client };
-  const keys = [
-    ...commit.writes.map((write) => write.key),
-    ...commit.reads.map((read) => read.key),
-  ];
+  const keys = keysOf(commit);
   // One commit sequence per part of a slot: keys a tenant placement's
   // prefix splits within one slot cannot commit together (checked again
   // by each map a call routes with, and by the coordinator's).
@@ -349,10 +347,7 @@ async function postCommit(ctx: RequestContext): Promise<Response> {
   const dryRun = isDryRun(ctx.request);
   const commit = await parseCommit(ctx);
   validateCommit(commit);
-  const keys = [
-    ...commit.writes.map((write) => write.key),
-    ...commit.reads.map((read) => read.key),
-  ];
+  const keys = keysOf(commit);
   keys.forEach(validateKey);
   requireKeys(ctx, keys);
   requireDirectWrites(
@@ -420,10 +415,7 @@ async function runMultiSlotCommit(
     const peers = split.map((part) => part.slot);
     const votes = await Promise.all(
       split.map((part) => {
-        const [routingKey] = [
-          ...part.writes.map((write) => write.key),
-          ...part.reads.map((read) => read.key),
-        ];
+        const [routingKey] = keysOf(part);
         if (routingKey === undefined) {
           throw invalid("a part has no keys");
         }
@@ -503,10 +495,7 @@ async function partLabels(
   const map = await routingMap(env);
   const labels = new Map<number, string>();
   for (const part of parts) {
-    const [key] = [
-      ...part.writes.map((write) => write.key),
-      ...part.reads.map((read) => read.key),
-    ];
+    const [key] = keysOf(part);
     if (key !== undefined) {
       labels.set(part.slot, slotPartOf(map, key));
     }

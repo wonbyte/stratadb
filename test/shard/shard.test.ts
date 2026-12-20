@@ -1,6 +1,12 @@
-import { evictDurableObject } from "cloudflare:test";
+import {
+  evictDurableObject,
+  runDurableObjectAlarm,
+  runInDurableObject,
+} from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { MAX_KEY_BYTES, MAX_VALUE_BYTES } from "../../src/core/validation";
+import { TTL_EXPIRED_SQL } from "../../src/kv/kv";
+import { CLAIMABLE_SQL, MARK_LAPSED_DEAD_SQL } from "../../src/kv/queues";
 import { del, freshShard, get, put } from "../support/helpers";
 
 describe("Shard key-value RPC", () => {
@@ -107,5 +113,66 @@ describe("Shard key-value RPC", () => {
     expect(created).toHaveLength(1);
     const final = await get(shard, "contended");
     expect(final.ok && values.includes(final.value ?? "")).toBe(true);
+  });
+});
+
+describe("Shard alarm", () => {
+  it("leaves no alarm set once an idle shard has shipped its writes", async () => {
+    const shard = await freshShard();
+    await put(shard, "idle", "one");
+    // Shipping takes a run or two; an idle shard then stops waking. Before
+    // the fix, every run swept lost legs in a write, which armed it again.
+    let alarm: number | null = null;
+    for (let run = 0; run < 5; run += 1) {
+      // semguard: -typescript/no-await-in-loop -- each run depends on the one before
+      await runDurableObjectAlarm(shard);
+      alarm = await runInDurableObject(shard, (_instance, state) =>
+        state.storage.getAlarm(),
+      );
+      if (alarm === null) break;
+    }
+    expect(alarm).toBeNull();
+  });
+});
+
+describe("Shard query plans", () => {
+  it("finds a slot's expired versions by the slot's expiry index", async () => {
+    const shard = await freshShard();
+    const plan = await runInDurableObject(shard, (_instance, state) =>
+      state.storage.sql
+        .exec<{ detail: string }>(
+          `EXPLAIN QUERY PLAN ${TTL_EXPIRED_SQL}`,
+          0,
+          1,
+          1,
+          1,
+          10,
+        )
+        .toArray()
+        .map((row) => row.detail)
+        .join("\n"),
+    );
+    expect(plan).toContain("kv_versions_by_slot_expiry");
+  });
+
+  it("claims from a queue by its live and claimed indexes", async () => {
+    const shard = await freshShard();
+    const plans = await runInDurableObject(shard, (_instance, state) =>
+      [
+        [MARK_LAPSED_DEAD_SQL, "q", 1],
+        [CLAIMABLE_SQL, "q", 1, 10],
+      ].map(([text, ...params]) =>
+        state.storage.sql
+          .exec<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${String(text)}`,
+            ...params,
+          )
+          .toArray()
+          .map((row) => row.detail)
+          .join("\n"),
+      ),
+    );
+    expect(plans[0]).toContain("queue_items_claimed_by_lapse");
+    expect(plans[1]).toContain("queue_items_live");
   });
 });

@@ -49,7 +49,6 @@ import type { Migration } from "../core/migrations";
 import { slotOf } from "../slots/partition";
 import { requireOwned, requireOwnedSlot } from "../slots/ownership";
 
-/** The part of a multi-slot transaction that falls in one slot. */
 /** How the reason of a part refused for another transaction's lock starts. */
 const CONTENDED = "contended: ";
 

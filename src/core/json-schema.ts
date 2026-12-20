@@ -30,6 +30,7 @@
  */
 
 import { DomainError } from "./errors";
+import { isObject } from "./validation";
 import { compilePattern, type SafePattern } from "./safe-regex";
 
 /** Most levels of nested schemas. */
@@ -122,10 +123,6 @@ export interface Violation {
 /** Escapes one reference token of a JSON Pointer. */
 export function pointerToken(token: string): string {
   return token.replaceAll("~", "~0").replaceAll("/", "~1");
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function invalidSchema(at: string, reason: string): DomainError {

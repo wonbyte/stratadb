@@ -38,6 +38,7 @@ import { LEASES_COLUMNS, LEASES_MIGRATION_STATEMENTS } from "../kv/leases";
 import {
   QUEUE_ITEMS_COLUMNS,
   QUEUE_ITEMS_MIGRATION_STATEMENTS,
+  QUEUE_CLAIM_INDEX_MIGRATION_STATEMENTS,
 } from "../kv/queues";
 import {
   BLOB_ID_MIGRATION_STATEMENTS,
@@ -48,6 +49,7 @@ import {
   KV_COMMIT_NOTES_MIGRATION_STATEMENTS,
   ABSENT_HOLDS_MIGRATION_STATEMENTS,
   KV_V15_MIGRATION_STATEMENTS,
+  KV_SLOT_EXPIRY_INDEX_MIGRATION_STATEMENTS,
 } from "../kv/kv";
 import {
   KV_TXN_MIGRATION_STATEMENTS,
@@ -378,5 +380,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // columns); a row it writes has none, and this release then holds the
     // key from the freeze, as before (kv/branches.ts).
     statements: BRANCH_BASE_SEQ_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 40,
+    name: "indexes for a write's expiry and a queue's claims",
+    // Expand only: indexes, which code from before does not name; a
+    // rollback keeps them, and SQLite keeps them current.
+    statements: [
+      ...KV_SLOT_EXPIRY_INDEX_MIGRATION_STATEMENTS,
+      ...QUEUE_CLAIM_INDEX_MIGRATION_STATEMENTS,
+    ],
   },
 ];
