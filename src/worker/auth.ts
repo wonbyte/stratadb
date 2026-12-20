@@ -31,6 +31,7 @@ import {
   type Delegation,
 } from "./clients";
 import { clientOfChildToken } from "./delegation";
+import { secretFingerprint } from "../core/credentials";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { clientOfOidcToken, looksLikeJwt } from "./oidc";
@@ -286,6 +287,12 @@ export interface Caller {
    * security audit).
    */
   readonly clientCreatedAt: number | null;
+  /**
+   * For `API_TOKEN` (or its `_NEXT`), the fingerprint of the value
+   * presented (`secretFingerprint`, src/core/credentials.ts): a saga it
+   * starts stops once a rotation retires that value. Null for any other.
+   */
+  readonly secretFingerprint: string | null;
 }
 
 async function authenticate(
@@ -382,6 +389,10 @@ async function authenticate(
       delegation: null,
       grantId: null,
       clientCreatedAt: null,
+      secretFingerprint:
+        scope === "api" && presented !== undefined
+          ? await secretFingerprint(presented)
+          : null,
     };
   }
   if (client !== null) {
@@ -393,6 +404,7 @@ async function authenticate(
       delegation: null,
       grantId: "grantId" in client ? (client.grantId as string) : null,
       clientCreatedAt: client.createdAt,
+      secretFingerprint: null,
     };
   }
   if (child !== null) {
@@ -404,6 +416,7 @@ async function authenticate(
       delegation: child.delegation,
       grantId: null,
       clientCreatedAt: child.createdAt,
+      secretFingerprint: null,
     };
   }
   throw new DomainError(

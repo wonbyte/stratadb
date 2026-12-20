@@ -10,6 +10,11 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a saga outlived an `API_TOKEN` rotation.** A
+  saga started with `API_TOKEN` now keeps a 64-bit fingerprint of the
+  value presented, and compensates at its next step once neither
+  `API_TOKEN` nor `API_TOKEN_NEXT` has it. Sagas started before this
+  release keep no fingerprint and run on as before.
 - **Fixed (security audit): a saga through OAuth while OAuth is off.** A
   saga started through an OAuth grant went on taking steps after the
   operator turned `oauthEnabled` off; it now waits (its step's error is

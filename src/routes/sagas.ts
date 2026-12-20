@@ -639,6 +639,7 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
                 clientCreatedAt,
                 tokenId: ctx.delegation?.id ?? null,
                 grantId: ctx.grantId ?? null,
+                secretFingerprint: ctx.secretFingerprint ?? null,
               },
               facts: factsOf(ctx),
               reservations,

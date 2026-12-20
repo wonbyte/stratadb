@@ -1167,8 +1167,9 @@ could at once (most sagas end within the request):
   themselves.
 - **Revoked and suspended.** Before each step starts, the credential that
   started the saga must still stand: if the client was deleted, the
-  minted token revoked (or expired), or the OAuth grant revoked, the
-  saga is cancelled (`cancel: "credential"`) and compensates; its
+  minted token revoked (or expired), the OAuth grant revoked, or the
+  `API_TOKEN` value that started it retired by a rotation, the saga is
+  cancelled (`cancel: "credential"`) and compensates; its
   compensations need only the client. A saga started through an OAuth
   grant takes no step while `oauthEnabled` is off (the step's error is
   `unavailable`, tried again later), and goes on once it is on again, or

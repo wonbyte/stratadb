@@ -1583,7 +1583,9 @@ and the docs site do not ship in the Worker.
     policy holds waits for its approval (polled by a read, no ticket). Before every send the alarm checks
     maintenance mode and the client's gate: either makes the saga wait, without counting an attempt.
     Before every forward step the credential that started it must still stand (the client record of its
-    creation, the minted token unrevoked and unexpired, the OAuth grant), or the saga compensates; a
+    creation, the minted token unrevoked and unexpired, the OAuth grant, for `API_TOKEN` a value still set:
+    a 64-bit fingerprint of the one presented is kept, `secretFingerprint`), or the saga compensates. While
+    `oauthEnabled` is off a saga started through a grant takes no step. A
     saga started with a minted token may not run past the token's expiry (400 at submission). A Workers
     OIDC binding is not checked (accepted above).
     Bounds: 16 steps, a body of 256 KiB, 16 sagas not yet ended per client (`rate_limited`), an ended

@@ -676,7 +676,9 @@ leaves it in shell history):
    value; both are now accepted (`ADMIN_TOKEN_NEXT` for the admin token).
 2. Move every client to the new value.
 3. `npx wrangler secret put API_TOKEN --name stratadb` with the new value,
-   then `npx wrangler secret delete API_TOKEN_NEXT --name stratadb`.
+   then `npx wrangler secret delete API_TOKEN_NEXT --name stratadb`. A
+   [saga](api.md#sagas) started with the old value compensates at its
+   next step.
 4. If OAuth is on, revoke the grants made with the old `API_TOKEN`:
    rotating it does not ([OAuth for MCP](api.md#oauth-for-mcp)). A
    rotation because the old value leaked needs this step most:

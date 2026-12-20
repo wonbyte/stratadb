@@ -226,6 +226,7 @@ async function route(ctx: RequestContext): Promise<Response> {
   ctx.delegation = caller.delegation;
   ctx.grantId = caller.grantId;
   ctx.clientCreatedAt = caller.clientCreatedAt;
+  ctx.secretFingerprint = caller.secretFingerprint;
   if (edge) {
     // Per client, not per address: callers can share an address.
     await enforceRateLimit(

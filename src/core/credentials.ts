@@ -16,6 +16,7 @@
  * scope is still the one checked when the request was made".
  */
 
+import { sha256Hex } from "./digest";
 import { isObject } from "./validation";
 
 /** The CONFIG key prefix of a client's record (worker/clients.ts). */
@@ -36,11 +37,35 @@ export interface RecordedCredential {
   readonly tokenId: string | null;
   /** An OAuth grant's id; null for any other credential. */
   readonly grantId: string | null;
+  /**
+   * For `API_TOKEN` (or its `_NEXT`), the {@link secretFingerprint} of the
+   * value presented; null or absent for any other credential, and in a
+   * record made before it was kept (which stands).
+   */
+  readonly secretFingerprint?: string | null;
+}
+
+/**
+ * A short fingerprint of a shared secret, kept with what a request
+ * started so that it can be checked again after a rotation: the first 64
+ * bits of a SHA-256 under a label of its own. A 256-bit secret cannot be
+ * recovered from it, and it is compared only with the fingerprints of
+ * the secrets set now.
+ */
+export async function secretFingerprint(secret: string): Promise<string> {
+  return (await sha256Hex(`stratadb secret fingerprint:${secret}`)).slice(
+    0,
+    16,
+  );
 }
 
 /** Why a recorded credential no longer stands, or null when it does. */
 export type CredentialLapse =
-  "client_deleted" | "token_revoked" | "grant_revoked" | null;
+  | "client_deleted"
+  | "token_revoked"
+  | "grant_revoked"
+  | "secret_rotated"
+  | null;
 
 /**
  * Whether `client`'s credential still stands: its client record is the
@@ -76,6 +101,20 @@ export async function credentialLapse(
   }
   if (clientOnly) {
     return null;
+  }
+  const fingerprint = credential.secretFingerprint ?? null;
+  if (fingerprint !== null) {
+    const standing = await Promise.all(
+      [env.API_TOKEN, env.API_TOKEN_NEXT]
+        .filter(
+          (secret): secret is string =>
+            typeof secret === "string" && secret !== "",
+        )
+        .map(secretFingerprint),
+    );
+    if (!standing.includes(fingerprint)) {
+      return "secret_rotated";
+    }
   }
   if (credential.tokenId !== null) {
     const child = await env.CONFIG.get<unknown>(

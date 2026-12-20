@@ -13,7 +13,10 @@ import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { coordinatorStub } from "../../src/cluster/residency";
 import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
-import { CLIENT_RECORD_PREFIX } from "../../src/core/credentials";
+import {
+  CLIENT_RECORD_PREFIX,
+  secretFingerprint,
+} from "../../src/core/credentials";
 import {
   MAX_OPEN_SAGAS_PER_CLIENT,
   SAGA_RESEND_LIMIT_MS,
@@ -884,6 +887,41 @@ describe("the credential that started it", () => {
     expect(ended).toMatchObject({ state: "compensated", cancel: "credential" });
     expect(ended.failure?.reason).toContain("grant_revoked");
     expect(await read(key)).toBeNull();
+  });
+
+  it("stops once a rotation retires the API_TOKEN value that started it", async () => {
+    const [kept, retired] = [`{${unique("kept")}}:k`, `{${unique("gone")}}:k`];
+    const current = await secretFingerprint(env.API_TOKEN);
+    const old = await secretFingerprint("a value set before the rotation");
+    const ids = await withEngine(env, async (engine) => {
+      const started = [];
+      for (const [key, fingerprint] of [
+        [kept, current],
+        [retired, old],
+      ] as const) {
+        const base = submission([kvStep([{ key, value: "v" }])]);
+        const one = engine.submit(
+          {
+            ...base,
+            credential: { ...base.credential, secretFingerprint: fingerprint },
+          },
+          "test",
+        );
+        // semguard: -typescript/no-await-in-loop -- one saga after another
+        await engine.drive(one.id, "test");
+        started.push(one.id);
+      }
+      return started;
+    });
+    expect((await view(ids[0] ?? "")).state).toBe("completed");
+    expect((await read(kept))?.value).toBe("v");
+    const stopped = await view(ids[1] ?? "");
+    expect(stopped).toMatchObject({
+      state: "compensated",
+      cancel: "credential",
+    });
+    expect(stopped.failure?.reason).toContain("secret_rotated");
+    expect(await read(retired)).toBeNull();
   });
 
   it("takes no step through an OAuth grant while OAuth is off, and goes on once it is on", async () => {

@@ -61,6 +61,11 @@ export interface RequestContext {
    * tokens and before authentication.
    */
   clientCreatedAt?: number | null;
+  /**
+   * The fingerprint of the `API_TOKEN` value presented (auth.ts `Caller`);
+   * absent or null for any other credential.
+   */
+  secretFingerprint?: string | null;
 }
 
 /** A function that answers one route. */
