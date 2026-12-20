@@ -153,16 +153,49 @@ export function chaoticWorker(
     SHARD: chaoticNamespace(env.SHARD, rates, random, stats),
     COORDINATOR: chaoticNamespace(env.COORDINATOR, rates, random, stats),
   };
-  return (path, init) => {
-    const headers = new Headers(init?.headers);
-    headers.set("authorization", `Bearer ${env.API_TOKEN}`);
-    // The handler only uses standard Request features, not the Cloudflare
-    // properties its parameter type also describes for incoming requests.
-    const request = new Request(`https://stratadb.test${path}`, {
-      ...init,
-      headers,
-    }) as Parameters<typeof worker.fetch>[0];
-    return worker.fetch(request, chaosEnv, createExecutionContext());
+  return (path, init) => fetchThrough(chaosEnv, env.API_TOKEN, path, init);
+}
+
+/**
+ * Sends one request, as `token`, through the Worker's fetch handler with
+ * `testEnv` in place of the real environment.
+ */
+export function fetchThrough(
+  testEnv: Cloudflare.Env,
+  token: string,
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  headers.set("authorization", `Bearer ${token}`);
+  // The handler only uses standard Request features, not the Cloudflare
+  // properties its parameter type also describes for incoming requests.
+  const request = new Request(`https://stratadb.test${path}`, {
+    ...init,
+    headers,
+  }) as Parameters<typeof worker.fetch>[0];
+  return worker.fetch(request, testEnv, createExecutionContext());
+}
+
+/**
+ * An environment whose coordinators' first call does its work and then
+ * loses its answer (a retryable error), as a reset object would: the
+ * Worker's own retry then finds the work done. `stats` counts the calls.
+ */
+export function losingFirstCoordinatorAnswer(
+  stats: ChaosStats,
+): Cloudflare.Env {
+  const rates: ChaosRates = {
+    dropRequest: 0,
+    dropResponse: 1,
+    duplicate: 0,
+    overloaded: 0,
+  };
+  // A roll of 0 drops the first call's answer; 1 lets every later one by.
+  const random = (): number => (stats.calls === 1 ? 0 : 1);
+  return {
+    ...env,
+    COORDINATOR: chaoticNamespace(env.COORDINATOR, rates, random, stats),
   };
 }
 
@@ -186,43 +219,4 @@ export async function withClientRetries(
     await response.body?.cancel();
   }
   return null;
-}
-
-/**
- * A namespace whose stubs' first call of `method` does its work, then
- * loses its answer (a retryable error), as a reset object would: the
- * caller's own retry then finds the work done. `calls` counts every call
- * of `method`.
- */
-export function losingFirstAnswer<N extends DurableObjectNamespace>(
-  namespace: N,
-  method: string,
-): { readonly namespace: N; readonly calls: () => number } {
-  let calls = 0;
-  const lossy = new Proxy(namespace, {
-    get(target, property) {
-      if (property !== "getByName") {
-        return Reflect.get(target, property) as unknown;
-      }
-      return (name: string) =>
-        new Proxy(target.getByName(name), {
-          get(stub, name) {
-            if (name !== method) {
-              return Reflect.get(stub, name) as unknown;
-            }
-            return async (...args: unknown[]): Promise<unknown> => {
-              calls += 1;
-              const result = await (
-                stub as unknown as Record<string, RpcMethod>
-              )[method]?.(...args);
-              if (calls === 1) {
-                throw transientError("injected: answer lost");
-              }
-              return result;
-            };
-          },
-        });
-    },
-  });
-  return { namespace: lossy, calls: () => calls };
 }

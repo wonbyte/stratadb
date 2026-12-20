@@ -1423,9 +1423,7 @@ export function exportBranches(
       expiresAt: row.expires_at,
       proposalKey: row.proposal_key,
       changeset: row.changeset,
-      ...(row.client_created_at === null
-        ? {}
-        : { clientCreatedAt: row.client_created_at }),
+      clientCreatedAt: row.client_created_at,
       keys,
     });
     bytes += keys.reduce(

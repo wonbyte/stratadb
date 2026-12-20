@@ -8,15 +8,9 @@
  * for an operator, who retries or abandons it. specs/saga.spock models
  * the protocol; test/coordinator/sagas.test.ts the faults.
  */
-import {
-  createExecutionContext,
-  runDurableObjectAlarm,
-  runInDurableObject,
-  waitOnExecutionContext,
-} from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
-import worker from "../../src/index";
 import { coordinatorOfSaga } from "../../src/coordinator/coordinator";
 import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
 import {
@@ -26,7 +20,11 @@ import {
 } from "../../src/coordinator/sagas";
 import { clearClientCache } from "../../src/worker/clients";
 import { clearSuspensionCache } from "../../src/worker/gate";
-import { losingFirstAnswer } from "../support/chaos";
+import {
+  fetchThrough,
+  losingFirstCoordinatorAnswer,
+  newChaosStats,
+} from "../support/chaos";
 import {
   call,
   callAnonymous,
@@ -630,38 +628,35 @@ describe("a saga's budget", () => {
     });
     const { user } = await funded(1_000);
     const shop = await account("shop", "shard-2");
-    const lossy = losingFirstAnswer(env.COORDINATOR, "startSaga");
-    const request = new Request("https://stratadb.test/sagas", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${agent.token}`,
-        "content-type": "application/json",
-        "idempotency-key": unique("lost"),
-      },
-      body: JSON.stringify({
-        steps: [
-          {
-            transfer: {
-              transferId: unique("pay"),
-              fromAccount: user,
-              toAccount: shop,
-              amount: 200,
+    const stats = newChaosStats();
+    const response = await fetchThrough(
+      losingFirstCoordinatorAnswer(stats),
+      agent.token,
+      "/sagas",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": unique("lost"),
+        },
+        body: JSON.stringify({
+          steps: [
+            {
+              transfer: {
+                transferId: unique("pay"),
+                fromAccount: user,
+                toAccount: shop,
+                amount: 200,
+              },
+              compensation: "none",
             },
-            compensation: "none",
-          },
-        ],
-      }),
-    }) as Parameters<typeof worker.fetch>[0];
-    const context = createExecutionContext();
-    const response = await worker.fetch(
-      request,
-      { ...env, COORDINATOR: lossy.namespace },
-      context,
+          ],
+        }),
+      },
     );
-    await waitOnExecutionContext(context);
     expect(response.status, await response.clone().text()).toBeLessThan(300);
     await response.body?.cancel();
-    expect(lossy.calls()).toBe(2);
+    expect([stats.calls, stats.droppedResponses]).toEqual([2, 1]);
     const who = await (
       await as(agent.token, "GET", "/whoami")
     ).json<{
