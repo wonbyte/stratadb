@@ -1349,10 +1349,14 @@ and the docs site do not ship in the Worker.
     any shard is called (I5, I7); the shard holding it answers only the client that made it (and that
     client's minted tokens and OAuth grants, which act as the client, each still within its own scope); for
     any other client, an expired branch or a prefix that is not the branch's, it answers
-    `branch_not_found`, as for a branch that does not exist. A proposal checks the keys it stages against
-    the proposing token's scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
+    `branch_not_found`, as for a branch that does not exist. A client deleted and made again under the same
+    name is another client: a branch, an `Idempotency-Key` record and the branch cap are bound to the
+    client record's creation time as well as its name (shard migration 42; rows from before it carry
+    none and keep the name alone). A proposal checks the keys it stages against the proposing token's
+    scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
     `requireBranch`; checked by semguard `scoped-data-routes` and `data-routes-call-allowed-rpcs`; tested by
-    test/routes/branches.test.ts ("stays in the token's scope and with its client").
+    test/routes/branches.test.ts ("stays in the token's scope and with its client", "is not the branch of
+    a client deleted and made again under its name").
   - I66 What a branch writes reaches the base only through a change set an operator approves (I50, I51). A
     branch write changes only `kv_branches` and `kv_branch_keys` rows, which only `src/kv/branches.ts` writes,
     and which writes no other table (checked by semguard `branch-tables-confined`, which also sees quoted and

@@ -222,6 +222,7 @@ async function postBranch(ctx: RequestContext): Promise<Response> {
       client: ctx.client,
       prefix,
       ttlMs: ttl * MILLISECONDS_PER_SECOND,
+      clientCreatedAt: ctx.clientCreatedAt ?? null,
       ...(idempotencyKey === null
         ? {}
         : {
@@ -270,7 +271,7 @@ async function getBranch(ctx: RequestContext, id: string): Promise<Response> {
   const prefix = prefixParam(ctx);
   requirePrefix(ctx, prefix);
   const contents = await callOwner(ctx.env, [prefix], (shard) =>
-    shard.branchDiff(id, ctx.client, prefix),
+    shard.branchDiff(id, ctx.client, prefix, ctx.clientCreatedAt ?? null),
   );
   return jsonResponse(200, {
     ...branchJson(contents.branch),
@@ -288,7 +289,13 @@ async function deleteBranch(
   let discarded: boolean;
   try {
     discarded = await callOwner(ctx.env, [prefix], (shard) =>
-      shard.discardBranch(id, ctx.client, prefix),
+      shard.discardBranch(
+        id,
+        ctx.client,
+        prefix,
+        undefined,
+        ctx.clientCreatedAt ?? null,
+      ),
     );
   } catch (error) {
     if (!(error instanceof DomainError && error.code === "branch_closed")) {
@@ -316,7 +323,12 @@ async function discardUnstaged(
   closed: DomainError,
 ): Promise<boolean> {
   const key = await callOwner(ctx.env, [prefix], (shard) =>
-    shard.branchProposalKey(id, ctx.client, prefix),
+    shard.branchProposalKey(
+      id,
+      ctx.client,
+      prefix,
+      ctx.clientCreatedAt ?? null,
+    ),
   );
   if (key === null) {
     // Proposed (or no longer proposing): its refusal stands.
@@ -339,7 +351,13 @@ async function discardUnstaged(
     );
   }
   return callOwner(ctx.env, [prefix], (shard) =>
-    shard.discardBranch(id, ctx.client, prefix, key),
+    shard.discardBranch(
+      id,
+      ctx.client,
+      prefix,
+      key,
+      ctx.clientCreatedAt ?? null,
+    ),
   );
 }
 
@@ -372,7 +390,13 @@ async function proposeBranch(
     "ttlSeconds",
   );
   const contents = await callOwner(ctx.env, [prefix], (shard) =>
-    shard.freezeBranch(id, ctx.client, prefix, proposalKey),
+    shard.freezeBranch(
+      id,
+      ctx.client,
+      prefix,
+      proposalKey,
+      ctx.clientCreatedAt ?? null,
+    ),
   );
   const proposed = contents.branch.changeset;
   if (proposed !== null) {
@@ -389,7 +413,13 @@ async function proposeBranch(
     // did.
     if (error instanceof DomainError && error.code !== "unavailable") {
       await callOwner(ctx.env, [prefix], (shard) =>
-        shard.reopenBranch(id, ctx.client, prefix, proposalKey),
+        shard.reopenBranch(
+          id,
+          ctx.client,
+          prefix,
+          proposalKey,
+          ctx.clientCreatedAt ?? null,
+        ),
       );
     }
     throw error;
@@ -411,7 +441,13 @@ async function proposeBranch(
       error.code !== "idempotency_conflict"
     ) {
       await callOwner(ctx.env, [prefix], (shard) =>
-        shard.reopenBranch(id, ctx.client, prefix, proposalKey),
+        shard.reopenBranch(
+          id,
+          ctx.client,
+          prefix,
+          proposalKey,
+          ctx.clientCreatedAt ?? null,
+        ),
       );
     }
     throw error;
@@ -425,6 +461,7 @@ async function proposeBranch(
         prefix,
         proposalKey,
         changeset.id,
+        ctx.clientCreatedAt ?? null,
       ),
     );
   } catch (error) {
@@ -638,7 +675,7 @@ async function readOnBranch(
     throw invalid("a read on a branch is of now: it takes no snapshot");
   }
   const read = await callOwner(ctx.env, [key], (shard) =>
-    shard.branchRead(id, ctx.client, [key]),
+    shard.branchRead(id, ctx.client, [key], ctx.clientCreatedAt ?? null),
   );
   const item = read.items[0] as BranchItem;
   const branched = item.branched === true;
@@ -686,7 +723,13 @@ async function writeOnBranch(
     write = { key, value: text, ttlMs, condition };
   }
   const outcome = await callOwner(ctx.env, [key], (shard) =>
-    shard.branchWrite(id, ctx.client, write, idempotencyKey),
+    shard.branchWrite(
+      id,
+      ctx.client,
+      write,
+      idempotencyKey,
+      ctx.clientCreatedAt ?? null,
+    ),
   );
   return withSchemaWarnings(
     jsonResponse(
@@ -749,12 +792,17 @@ async function listOnBranch(
     validateKey(after);
   }
   const page = await callOwner(ctx.env, [prefix], (shard) =>
-    shard.branchScan(id, ctx.client, {
-      prefix,
-      after: after === "" ? null : after,
-      limit,
-      withValues: values,
-    }),
+    shard.branchScan(
+      id,
+      ctx.client,
+      {
+        prefix,
+        after: after === "" ? null : after,
+        limit,
+        withValues: values,
+      },
+      ctx.clientCreatedAt ?? null,
+    ),
   );
   return jsonResponse(200, {
     slot,
@@ -784,7 +832,7 @@ async function batchOnBranch(
   requireKeys(ctx, keys);
   const unique = [...new Set(keys)];
   const read = await callSharedOwner(ctx.env, unique, (shard) =>
-    shard.branchRead(id, ctx.client, unique),
+    shard.branchRead(id, ctx.client, unique, ctx.clientCreatedAt ?? null),
   );
   if (read === NOT_COLOCATED) {
     throw invalid(

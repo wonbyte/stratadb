@@ -863,6 +863,8 @@ is ever seen outside it.
   The key is kept on the prefix's shard, so a prefix of another hash tag
   is not compared with it, and after the slot moved (rare) the same
   request makes a new branch. Without a key, each request makes a branch.
+  A branch is its client's: a client deleted and made again under the
+  same name does not see the old one's branches or replay its keys.
   Every request on the branch itself (its diff, discard and proposal)
   names its `prefix` again (the query parameter above), so that the
   Worker checks it against the token's scope and routes it before any

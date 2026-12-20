@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- **Fixed (security audit): a branch outlived its client.** Branches,
+  their `Idempotency-Key` records and the per-client branch cap were
+  keyed by the client's name alone, so a client deleted and made again
+  under that name could read, write and propose the old client's
+  branches. They are now bound to the client record's creation time
+  too (shard migration 42); branches made before it keep the name
+  alone.
 - **Fixed (security audit): a claim or lease let go by another client.**
   Claim and fencing tokens are a slot's sequence numbers, and a suspended
   client may still ack, release and release leases, so a suspended client
