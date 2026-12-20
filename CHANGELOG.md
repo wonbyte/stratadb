@@ -2256,7 +2256,12 @@ structured logs, tracing and metrics. See the git history for details.
 
 ## Client
 
-### Unreleased
+### 0.6.0
+
+Branches, sagas, feature detection and trace context, matching the
+server's 0.2.0. Nothing is removed. It needs the same servers as 0.5.0
+(client/README.md, "Server compatibility"). Against an older server, a
+call to a feature that server lacks fails as `unsupported`.
 
 - **`traceContext`**: a hook, read once per call (its retries send the
   same), that returns the call's W3C `traceparent` and `x-request-id`, so
@@ -2288,7 +2293,7 @@ structured logs, tracing and metrics. See the git history for details.
   A dry run is never sent to a server known to lack dry runs.
   Branch calls, and `kv` calls with `branch`, need `branches`.
 - client/README.md, "Server compatibility": which server each client
-  release needs (0.5.0 and this one: `main` from 2026-12-17 on), checked
+  release needs (0.5.0 and 0.6.0: `main` from 2026-12-17 on), checked
   in CI against that server.
 
 - **Branches.** `branches.create(prefix, { ttlSeconds? })`,
