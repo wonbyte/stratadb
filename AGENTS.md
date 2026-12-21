@@ -35,7 +35,8 @@ scripts/spock.sh check specs/transfer.spock --model fixed   # one model
 scripts/spock.sh fmt specs                         # format the specs
 npm run compat             # this client against the oldest supported server
 node scripts/agent-eval.mjs  # the agent evaluation's scorecard, per error code
-scripts/semguard.sh check  # the security rules and their fixture
+scripts/semguard.sh check  # the security rules, the warning ratchet, the fixture
+scripts/semguard.sh baseline  # after fixing warnings: the ratchet asks for it
 SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
                            # rewrite .semguard/fixture/expected.txt after a rule change
 scripts/semguard.sh query '<datalog>'      # try a query
@@ -208,7 +209,7 @@ operator-console`), inlined by `scripts/build-console.mjs`;
   `specs/`: spock models of the protocols.
 - `.semguard/rules/*.dl`: one semguard rule per security invariant;
   `.semguard/fixture/`: a caught and an allowed example of each.
-- `scripts/`: `tool.sh`, `semguard.sh`, `semguard-fixture.mjs`,
+- `scripts/`: `tool.sh`, `semguard.sh`, `semguard-ratchet.mjs`, `semguard-fixture.mjs`,
   `spock.sh`, `build-docs.mjs` (used by the check); `rollback-check.mjs`
   and `compat-check.mjs` (another release beside this one, unpacked by
   `release-tree.mjs`); `agent-eval.mjs` (prints the agent evaluation's
