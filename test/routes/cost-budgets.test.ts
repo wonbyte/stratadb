@@ -460,18 +460,20 @@ function expectStatus(...statuses: number[]) {
 }
 
 /**
- * Measures one path: `make(0)` warms it, `make(1)` is counted. The clock
- * stands still from the warm-up to the end of the measurement.
+ * Measures one path: a first request warms it, a second is counted.
+ * `make` is called again for each, and again for a retake (support/cost.ts),
+ * so a request it builds with new keys needs a new idempotency key too. The
+ * clock stands still from the warm-up to the end of the measurement.
  */
 async function costOf(
   path: string,
-  make: (take: number) => Request,
+  make: () => Request,
   check: (response: Response) => Promise<void> = expectStatus(200, 201, 204),
 ): Promise<void> {
   const frozen = vi.spyOn(Date, "now").mockReturnValue(runtimeNow());
   try {
-    await measure(() => make(0), check);
-    const cost = await measure(() => make(1), check);
+    await measure(make, check);
+    const cost = await measure(make, check);
     measured.push([path, cost]);
     const budget = BUDGETS[path];
     expect
@@ -604,7 +606,7 @@ describe("key-value", () => {
   });
 
   it("POST /transactions/commit", async () => {
-    await costOf("POST /transactions/commit (one slot)", (take) =>
+    await costOf("POST /transactions/commit (one slot)", () =>
       request(
         "POST",
         "/transactions/commit",
@@ -616,10 +618,10 @@ describe("key-value", () => {
             { key: key("txn-b"), value: "b" },
           ],
         },
-        { "idempotency-key": `cost-txn-one-${take}-${serial}` },
+        { "idempotency-key": `cost-txn-one-${serial++}` },
       ),
     );
-    await costOf("POST /transactions/commit (two shards)", (take) =>
+    await costOf("POST /transactions/commit (two shards)", () =>
       request(
         "POST",
         "/transactions/commit",
@@ -631,7 +633,7 @@ describe("key-value", () => {
             { key: uniqueOnShard("cost-txn-y", "shard-1"), value: "y" },
           ],
         },
-        { "idempotency-key": `cost-txn-two-${take}-${serial}` },
+        { "idempotency-key": `cost-txn-two-${serial++}` },
       ),
     );
   });
