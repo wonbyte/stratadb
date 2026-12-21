@@ -61,7 +61,7 @@ async function fireCoordinatorAlarm(transferId: string): Promise<boolean> {
   const stub = coordinatorStub(transferId);
   await runInDurableObject(stub, (_instance: Coordinator, state) => {
     state.storage.sql.exec(
-      "UPDATE txns SET due_at = 0 WHERE transfer_id = ?",
+      "UPDATE txns SET due_at = 1 WHERE transfer_id = ?",
       transferId,
     );
   });
@@ -1189,7 +1189,7 @@ describe("coordinator record lifetime", () => {
 
     await runInDurableObject(coordinator, (_instance: Coordinator, state) => {
       state.storage.sql.exec(
-        "UPDATE txns SET purge_at = 0, due_at = 0 WHERE transfer_id = ?",
+        "UPDATE txns SET purge_at = 0, due_at = 1 WHERE transfer_id = ?",
         transfer.transferId,
       );
     });

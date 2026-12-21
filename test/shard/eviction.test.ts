@@ -286,7 +286,7 @@ describe("a multi-slot key-value transaction", () => {
 
     await runInDurableObject(coordinator, (_instance: Coordinator, state) => {
       state.storage.sql.exec(
-        "UPDATE kv_txns SET due_at = 0 WHERE txn_id = ?",
+        "UPDATE kv_txns SET due_at = 1 WHERE txn_id = ?",
         txnId,
       );
     });
