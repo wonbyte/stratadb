@@ -11,7 +11,9 @@
  *
  * Lifetime of an object
  *  - A write that fails (a failed condition, say) or turns out to be a
- *    replay deletes the object it uploaded at once.
+ *    replay of an earlier request's deletes the object it uploaded at
+ *    once, unless some send of it ended without an answer: that send may
+ *    have been applied, and its version then refers to the object.
  *  - When garbage collection drops the last version that refers to an
  *    object, the shard schedules its deletion for BLOB_GRACE_MS later,
  *    beyond the reach of backups, so a point-in-time restore still finds
@@ -104,6 +106,39 @@ export async function uploadBlob(
     httpMetadata: { contentType: binary ? BINARY_TYPE : TEXT_TYPE },
   });
   return described;
+}
+
+/**
+ * Copies a stored value's object to a new one of its own (references are
+ * one write's own), as a stream: a value can be 25 MiB, and a request can
+ * copy several. R2 checks the copy against the source's MD5, and refuses
+ * a body that ends short of its length. Returns the copy's reference, or
+ * null when the object is gone or is not of the size `blob` records.
+ */
+export async function copyBlob(
+  bucket: R2Bucket,
+  blob: string,
+): Promise<string | null> {
+  const source = await bucket.get(blobObjectKey(blob));
+  if (source === null) {
+    return null;
+  }
+  if (source.size !== blobSize(blob)) {
+    await source.body.cancel();
+    return null;
+  }
+  const copy = `${source.size}:${crypto.randomUUID()}`;
+  const md5 = source.checksums.md5;
+  await bucket.put(blobObjectKey(copy), source.body, {
+    httpMetadata: {
+      contentType:
+        source.httpMetadata?.contentType === BINARY_TYPE
+          ? BINARY_TYPE
+          : TEXT_TYPE,
+    },
+    ...(md5 === undefined ? {} : { md5 }),
+  });
+  return copy;
 }
 
 /** Deletes an uploaded object a write did not keep. Never throws. */
