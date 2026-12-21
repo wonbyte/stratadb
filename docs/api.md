@@ -761,7 +761,9 @@ how long the change set waits for a decision: 60 to 604,800, default
   client deleted or created again, the minted token revoked or expired,
   the OAuth grant revoked, the `API_TOKEN` value rotated away): it ends
   `conflicted` with `failure` `forbidden`, naming the cause, and nothing
-  is written. The writes are
+  is written. One an OAuth grant proposed is not applied while
+  `oauthEnabled` is off: it stays `approved` and is tried again later,
+  and once OAuth is on again its grant is checked as above. The writes are
   recorded as the proposing client's (`by` in the
   [change feed](#key-value)), and each time-to-live is counted from the
   commit.

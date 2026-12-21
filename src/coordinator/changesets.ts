@@ -44,16 +44,11 @@ import { PENDING_LIST_LIMIT } from "../core/limits";
 import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
 import {
   admitAtGate,
+  credentialStanding,
   finishAtGate,
-  liveGrantIds,
   type GateFacts,
 } from "./gate";
-import {
-  credentialLapse,
-  parseRecordedCredential,
-  type CredentialLapse,
-  type RecordedCredential,
-} from "../core/credentials";
+import type { CredentialLapse, RecordedCredential } from "../core/credentials";
 import {
   capture,
   DomainError,
@@ -953,24 +948,33 @@ export class ChangesetEngine {
    * proposes again). An unknown outcome throws, and the alarm tries again.
    */
   /**
-   * Whether the proposer's credential still stands (`credentialLapse`),
-   * or why not. A change set staged by an older Worker has none to check.
-   * @throws when its records cannot be read: the apply is then not run,
-   *   and is tried again after a backoff, as an unknown outcome is.
+   * Whether the proposer's credential still stands
+   * (`credentialStanding`, the check a saga's steps make too), or why not.
+   * A change set staged by an older Worker has none to check.
+   * @throws DomainError `unavailable` while its records cannot be read, or
+   *   while OAuth is off for one an OAuth grant proposed: the apply is
+   *   then not run, and is tried again after a backoff, as an unknown
+   *   outcome is.
    */
   private async lapse(row: ChangesetRow): Promise<CredentialLapse> {
     if (row.credential === undefined || row.credential === null) {
       return null;
     }
-    const credential = parseRecordedCredential(row.credential);
-    return await credentialLapse(
+    const standing = await credentialStanding(
       this.env,
       row.client,
-      credential,
-      Date.now(),
+      row.credential,
       false,
-      () => liveGrantIds(this.env, row.client),
     );
+    if (standing === "unknown" || standing === "oauth_off") {
+      throw new DomainError(
+        "unavailable",
+        standing === "unknown"
+          ? "the credential that proposed this change set could not be checked; the apply is tried again"
+          : "OAuth is off, and an OAuth grant proposed this change set; the apply waits until it is on again",
+      );
+    }
+    return standing;
   }
 
   private async settleRefused(

@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- **Fixed: an approved change set an OAuth grant proposed was applied
+  while OAuth was off.** A saga started through a grant takes no step
+  while `oauthEnabled` is off; a change set's apply checked that the grant
+  stands, not that OAuth is on, and so applied while it was off. Both now ask one
+  check, `credentialStanding` (`src/coordinator/gate.ts`): the change set
+  stays `approved` and is tried again later, as when its credential
+  cannot be read.
 - **A warning ratchet for semguard.** The packs' warnings failed
   nothing, so a new one (a cast, a nested closure) went unseen unless the
   count was compared by hand. `scripts/semguard.sh check` now fails on a

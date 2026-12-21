@@ -6,6 +6,12 @@
  * does on the Worker's exact path (src/worker/gate.ts).
  */
 
+import { storedConfig } from "../core/config";
+import {
+  credentialLapse,
+  parseRecordedCredential,
+  type CredentialLapse,
+} from "../core/credentials";
 import { errorFields, log } from "../core/log";
 import { withRetry } from "../core/retry";
 import { budgetStub } from "../cluster/residency";
@@ -94,4 +100,54 @@ export async function liveGrantIds(
       ? [parsed["id"]]
       : [];
   });
+}
+
+/**
+ * Where a recorded credential stands, for an engine about to act on it
+ * later (a saga's step, a change set's apply): null when it stands, why
+ * not when it lapsed (a deleted client, a revoked token or grant, a
+ * rotated secret), "oauth_off" while OAuth is off for a credential that
+ * came through an OAuth grant (the switch refuses, and revokes nothing:
+ * the act waits), and "unknown" when its records cannot be read (the act
+ * waits: it is never taken on a credential that may have been revoked).
+ * One check for both engines, so a lapse one of them sees the other sees
+ * too (THREAT-MODEL.md I51, I75).
+ */
+export type CredentialStanding = CredentialLapse | "oauth_off" | "unknown";
+
+/**
+ * The standing of `client`'s credential recorded as `recorded` (the JSON
+ * the engine stored). `clientOnly` checks only that the client record is
+ * the one it was: what a saga's compensation, which undoes, needs.
+ */
+export async function credentialStanding(
+  env: Cloudflare.Env,
+  client: string,
+  recorded: string,
+  clientOnly: boolean,
+): Promise<CredentialStanding> {
+  try {
+    const credential = parseRecordedCredential(recorded);
+    // An OAuth grant's requests are refused while OAuth is off, so
+    // nothing it started acts either. Read as stored, never the fallback
+    // a KV outage gives, which would read as off.
+    if (
+      !clientOnly &&
+      credential.grantId !== null &&
+      !(await storedConfig(env)).oauthEnabled
+    ) {
+      return "oauth_off";
+    }
+    return await credentialLapse(
+      env,
+      client,
+      credential,
+      Date.now(),
+      clientOnly,
+      () => liveGrantIds(env, client),
+    );
+  } catch (error) {
+    log("warn", "credential not checked", errorFields(error));
+    return "unknown";
+  }
 }
