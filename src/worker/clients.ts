@@ -76,7 +76,7 @@ const CACHE_TTL_MS = 30_000;
  */
 export const KNOWN_CLIENT_WINDOW_MS = 10 * 60_000;
 /** Bounded concurrency when fetching client records in listClients(). */
-const LIST_CONCURRENCY = 16;
+export const LIST_CONCURRENCY = 16;
 /** Workers KV edge cache for client records, in seconds (its minimum). */
 const KV_CACHE_TTL_SECONDS = 60;
 
@@ -731,6 +731,13 @@ export function validateClientName(name: unknown): string {
  */
 const MAX_METADATA_BYTES = 1024;
 
+/** Whether KV takes `metadata` on a key (also delegation.ts's records). */
+export function fitsMetadata(metadata: unknown): boolean {
+  return (
+    encoder.encode(JSON.stringify(metadata)).byteLength <= MAX_METADATA_BYTES
+  );
+}
+
 /** What a client record's key carries for listings. */
 interface ClientMetadata {
   readonly createdAt: number;
@@ -746,9 +753,7 @@ function metadataOf(
   policy: ClientPolicy,
 ): ClientMetadata {
   const full: ClientMetadata = { createdAt, scope, policy };
-  return encoder.encode(JSON.stringify(full)).byteLength <= MAX_METADATA_BYTES
-    ? full
-    : { createdAt };
+  return fitsMetadata(full) ? full : { createdAt };
 }
 
 /**
