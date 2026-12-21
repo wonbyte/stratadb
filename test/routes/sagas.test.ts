@@ -10,7 +10,7 @@
  */
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { coordinatorOfSaga } from "../../src/coordinator/coordinator";
 import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
 import {
@@ -26,6 +26,10 @@ import {
   newChaosStats,
 } from "../support/chaos";
 import {
+  START_EARLY_TIMEOUT_MS,
+  startEarlyInBudgetWindow,
+} from "../support/clock";
+import {
   call,
   callAnonymous,
   callJson,
@@ -33,6 +37,10 @@ import {
   uniqueOnShard,
   type ErrorBody,
 } from "../support/helpers";
+
+// Budgets count in fixed windows (an hour, a UTC day): a test that spends
+// one starts far enough from the window's end not to cross it.
+beforeEach(startEarlyInBudgetWindow, START_EARLY_TIMEOUT_MS);
 
 afterEach(() => {
   clearClientCache();

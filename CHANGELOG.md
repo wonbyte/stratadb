@@ -10,6 +10,12 @@ changes.
 
 ### Unreleased
 
+- **Budget tests no longer depend on the time of day.** The saga
+  budget tests and the agent evaluation's `budget_exceeded` scenario
+  spent a budget without the start-early wait the other budget tests use
+  (`startEarlyInBudgetWindow`), so one that ran across the end of an hour
+  or a UTC day could fail. They now wait, when needed, until the window
+  has room.
 - **Fixed (security audit): a transfer's budget given back after the
   server's own retry.** A transfer (or a saga's start) whose first send
   committed and lost its answer was retried inside the Worker, answered
