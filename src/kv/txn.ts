@@ -72,7 +72,7 @@ export function isContention(failure: {
 export interface KvPart {
   /** The transaction's id: the client's Idempotency-Key. */
   readonly txnId: string;
-  /** Which attempt of the transaction (see coordinator.ts). */
+  /** Which attempt of the transaction (see transfers.ts nextAttempt). */
   readonly attempt: number;
   readonly slot: number;
   readonly reads: readonly KvRead[];
@@ -277,7 +277,7 @@ function dropPart(sql: SqlStorage, txnId: string, slot: number): void {
  * How long after an attempt began its prepare is still taken, in
  * milliseconds: as long as a commit record lives (CLIENT_KEY_RETENTION_MS).
  * An attempt's number is the time it began, or a little later
- * (coordinator.ts nextAttempt), and an attempt prepares for minutes at
+ * (transfers.ts nextAttempt), and an attempt prepares for minutes at
  * most before it is decided or given up. A prepare arriving later is a
  * stale message of an attempt decided long ago: if that attempt committed
  * here and its commit record has expired since, preparing it again would

@@ -1,7 +1,8 @@
 // A saga: steps an agent declares, each with its compensation, that the
 // server runs in order and either completes or undoes newest first
-// (src/coordinator/sagas.ts: submit, drive, forward, compensateNext,
-// issue, stick and the alarm's recover; src/routes/sagas.ts).
+// (src/coordinator/sagas.ts: submit, drive, forward, compensateNext and
+// the alarm's recover; saga-sends.ts issue; saga-store.ts stick;
+// src/routes/sagas.ts).
 //
 // Each step's state is stored before anything is sent: `running` is
 // written, then the step's commit or transfer goes out under the step's

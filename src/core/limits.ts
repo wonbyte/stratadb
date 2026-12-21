@@ -1,6 +1,6 @@
 /**
  * Limits of change sets and sagas that the routes, the coordinator and
- * the MCP tool schemas (src/routes/mcp.ts) share. A leaf module: the MCP
+ * the MCP tool schemas (src/routes/mcp-tools.ts) share. A leaf module: the MCP
  * endpoint names no coordinator module (semguard
  * `mcp-reaches-data-routes-only`), and its tools' schemas must state the
  * numbers the coordinator enforces.

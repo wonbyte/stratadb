@@ -7,7 +7,7 @@
  * outcome by compare-and-set, an alarm for its expiry, and, once
  * approved, a commit that may span slots and must be finished even if
  * the operator's request goes away. The coordinators already do all
- * three for approvals and multi-slot commits (coordinator.ts,
+ * three for approvals and multi-slot commits (approvals.ts,
  * kv-commits.ts); a change set's commit runs in the same object, by the
  * same engine. The pool spreads change sets by their Idempotency-Key, and
  * a change set's id names its object, as an approval's does.

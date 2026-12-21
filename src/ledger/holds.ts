@@ -3,7 +3,7 @@
  * account ("leg") of a cross-shard transfer.
  *
  * A transfer between accounts on different shards cannot be one SQLite
- * transaction. Instead a Coordinator (coordinator.ts) asks each account's
+ * transaction. Instead a Coordinator (coordinator/transfers.ts) asks each account's
  * shard to PREPARE its leg, decides, and then tells both to COMMIT or ABORT.
  *
  *   prepare  check the leg can be applied and reserve it as a "hold".
@@ -60,7 +60,7 @@ export interface TransferLeg {
   /** Signed change in minor units: negative for the debit leg. */
   readonly amount: number;
   /**
-   * Which attempt of the transfer this leg belongs to (see coordinator.ts).
+   * Which attempt of the transfer this leg belongs to (see transfers.ts).
    * An aborted transfer id may be tried again, so one id can have several
    * attempts over time. A hold remembers its attempt, and abort and the
    * in-doubt inquiry only act on a hold of the attempt they are about;

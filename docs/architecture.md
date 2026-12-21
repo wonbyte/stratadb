@@ -1297,6 +1297,8 @@ The Worker's entry and the request path, in the order a request meets it:
 | `src/worker/dry-run.ts`       | The dry-run header, and which routes have a dry run                       |
 | `src/routes/data.ts`          | The data routes behind the guards (`handleData`), and the read-only gate  |
 | `src/routes/mcp.ts`           | `POST /mcp`: MCP server whose tools are in-process data-route requests    |
+| `src/routes/mcp-tools.ts`     | The MCP tools: each one's schemas, its data-route request, its answer     |
+| `src/routes/mcp-tool-kit.ts`  | What a tool is: types, shared argument schemas, the checker, helpers      |
 | `src/routes/mcp-resources.ts` | MCP resources, read through the data routes like tools                    |
 | `src/routes/mcp-prompts.ts`   | MCP prompts: text recipes that name the tools                             |
 | `src/routes/oauth.ts`         | OAuth endpoints and consent page for MCP clients (opt-in)                 |
@@ -1372,9 +1374,14 @@ The Durable Objects and what runs inside them:
 | `src/backup/search-index.ts`         | The FTS5 search index, its vectors queue, and the hits' check       |
 | `src/backup/push.ts`                 | The change push to a queue: messages, cursor, gaps, markers         |
 | `src/backup/feed-bindings.ts`        | The feeds' bindings (Workers AI, Vectorize, the queue)              |
-| `src/coordinator/coordinator.ts`     | Coordinator Durable Object: two-phase commit of transfers           |
+| `src/coordinator/coordinator.ts`     | Coordinator Durable Object: the class bound, its schema, the alarm  |
+| `src/coordinator/transfers.ts`       | Coordinator: two-phase commit of transfers, and its recovery        |
+| `src/coordinator/approvals.ts`       | Coordinator: transfers waiting for an operator's approval           |
 | `src/coordinator/kv-commits.ts`      | Two-phase commit of multi-slot key-value transactions               |
 | `src/coordinator/sagas.ts`           | Sagas: steps run to completion or compensated, by the alarm         |
+| `src/coordinator/saga-types.ts`      | Sagas: the plan, the states, the views and the limits               |
+| `src/coordinator/saga-store.ts`      | Sagas: their tables, rows and bookkeeping writes                    |
+| `src/coordinator/saga-sends.ts`      | Sagas: a step or compensation sent through the client's gate        |
 | `src/coordinator/changesets.ts`      | Change sets, and the client's gate for the coordinator's writes     |
 | `src/directory/directory.ts`         | Directory Durable Object: the alarm, the orphan sweep               |
 | `src/directory/store.ts`             | Directory base class: tables, the map, KV publish, shard calls      |

@@ -1,6 +1,6 @@
 /**
  * Coordination of multi-slot key-value transactions: the same two-phase
- * commit as transfers (coordinator.ts), over one part per slot instead of
+ * commit as transfers (transfers.ts), over one part per slot instead of
  * two legs. It runs inside the Coordinator objects of the same pool, with
  * its own table, and follows the same rules:
  *
@@ -203,7 +203,7 @@ interface KvTxnRecord {
   readonly attempt: number;
   /**
    * The first attempt this record knew (see TxnRecord.knownSince in
-   * coordinator.ts); 0 for a record from before it was kept.
+   * transfers.ts); 0 for a record from before it was kept.
    */
   readonly knownSince: number;
 }

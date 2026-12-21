@@ -103,8 +103,10 @@ A request's path:
   refuses the `X-Stratadb-Branch` header of an earlier design) (data); `mcp.ts`
   (`POST /mcp`, an MCP server whose tools are
   in-process requests to `handleData`: semguard
-  `mcp-reaches-data-routes-only`; its resources in `mcp-resources.ts`,
-  prompts in `mcp-prompts.ts`); `console.ts` (`GET /admin/console`, the
+  `mcp-reaches-data-routes-only`; the tools in `mcp-tools.ts`, over
+  `mcp-tool-kit.ts` (their types, argument schemas and the checker,
+  the helpers their requests are built with); its resources in
+  `mcp-resources.ts`, prompts in `mcp-prompts.ts`); `console.ts` (`GET /admin/console`, the
   operator console's static page, opt-in by the `ADMIN_CONSOLE` variable,
   routed before the token check after the rate limit; its page is
   `console-page.ts`, generated from `operator-console/`); `oauth.ts` (the OAuth endpoints for MCP
@@ -152,13 +154,20 @@ Inside the Durable Objects:
   `src/shard/feed-rpcs.ts`; settings in `src/backup/feeds.ts`, kept by the
   Directory in `src/directory/feeds.ts`; their bindings only in
   `src/backup/feed-bindings.ts`), `src/core/migrations.ts`, `src/core/digest.ts`.
-- Coordinators: `src/coordinator/coordinator.ts` (transfers' two-phase
-  commit, transfers waiting for approval, and the Durable Object class) and
+- Coordinators: `src/coordinator/coordinator.ts` (the class bound, with
+  the alarm and its schema; it extends, one area per file,
+  `approvals.ts` (transfers waiting for an operator's approval, the
+  pool object's index) and `transfers.ts` (transfers' two-phase commit
+  and its recovery), so the RPC surface stays one) and
   `src/coordinator/kv-commits.ts` (multi-slot key-value commits, run
   inside it), `src/coordinator/changesets.ts` (change sets),
   `src/coordinator/sagas.ts` (sagas: steps run to completion or
-  compensated, driven by the alarm; whether the credential that started
-  one still stands in `src/core/credentials.ts`) and
+  compensated, driven by the alarm; the engine `SagaEngine` extends
+  `saga-sends.ts` (a step sent through the client's gate) and
+  `saga-store.ts` (the tables, rows and bookkeeping); what a saga is,
+  its plan, states, views and limits, in `saga-types.ts`; whether the
+  credential that started one still stands in
+  `src/core/credentials.ts`) and
   `src/coordinator/gate.ts` (the client's gate for both engines' own
   writes). Their pooled ids (`<prefix>_<pool>_<hex>`) are made and read in
   `src/core/ids.ts`; their limits, which the MCP tools' schemas state, in
@@ -296,7 +305,7 @@ And in the code:
 - `Date.now()` never orders anything: versions and commits are ordered by
   sequence numbers; the clock is for expiry, throttling and durations.
   One named exception: a transfer attempt's number (`nextAttempt`,
-  `src/coordinator/coordinator.ts`) is `max(previous + 1, Date.now())`, so that it
+  `src/coordinator/transfers.ts`) is `max(previous + 1, Date.now())`, so that it
   never repeats even after the coordinator purged the record and lost
   the counter; it only has to be new, and the `+ 1` keeps it increasing
   (semguard `clock-orders-nothing`, which marks it).

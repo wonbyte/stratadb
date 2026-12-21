@@ -1,5 +1,5 @@
 // A transfer id run by both paths: the coordinator's two-phase commit
-// (src/coordinator/coordinator.ts, src/ledger/holds.ts prepareLeg, commitLegOrRecordLost)
+// (src/coordinator/transfers.ts, src/ledger/holds.ts prepareLeg, commitLegOrRecordLost)
 // while its accounts are on different shards, and the one-shard path
 // (src/ledger/ledger.ts applyTransfer) once a rebalance put them on one shard.
 //

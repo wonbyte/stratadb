@@ -413,7 +413,7 @@ and the docs site do not ship in the Worker.
 
 ### S4 Ledger
 
-- paths: `src/routes/ledger.ts`, `src/ledger/ledger.ts`, `src/coordinator/coordinator.ts`, `src/ledger/holds.ts`, `src/operator/audit.ts`
+- paths: `src/routes/ledger.ts`, `src/ledger/ledger.ts`, `src/coordinator/transfers.ts`, `src/ledger/holds.ts`, `src/operator/audit.ts`
 - reached by: P2 (by ledger level), P3
 - input: account id, kind, transfer from/to/amount/id
 - invariants:
@@ -455,7 +455,7 @@ and the docs site do not ship in the Worker.
     race to decide aborts its legs only while the record says its own attempt is aborting or aborted, and
     an abort message leaves a hold a promotion restored, or an abort gave back, to the in-doubt check
     (`adopted_from` equal to its attempt; `markRestoredHolds`). Enforced: `src/ledger/ledger.ts`,
-    `src/ledger/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator/coordinator.ts` (`resolve`, `prepare`),
+    `src/ledger/holds.ts` (`abortLeg`, `prepareLeg`), `src/coordinator/transfers.ts` (`resolve`, `prepare`),
     `Shard.decideForgotten`, `Shard.promoteCopy`; modelled in `specs/transfer.spock` (a rewound shard
     with three messages in flight and two attempts, `rewound_wide`; and with the id reused for other
     accounts, `rewound_other_accounts`) and `specs/transfer-paths.spock` (both
@@ -614,7 +614,7 @@ and the docs site do not ship in the Worker.
 
 ### S8 MCP endpoint
 
-- paths: `src/routes/mcp.ts`, `src/routes/mcp-resources.ts`, `src/routes/mcp-prompts.ts`, `src/routes/data.ts`
+- paths: `src/routes/mcp.ts`, `src/routes/mcp-tools.ts`, `src/routes/mcp-tool-kit.ts`, `src/routes/mcp-resources.ts`, `src/routes/mcp-prompts.ts`, `src/routes/data.ts`
 - reached by: P2, P3 (through an AI agent holding their token); P1 only as far as S1 lets it
 - input: one JSON-RPC message per `POST /mcp`: a tool's name and arguments
 - invariants:
@@ -634,9 +634,9 @@ and the docs site do not ship in the Worker.
     key prefixes; prompts (`src/routes/mcp-prompts.ts`) are text and call nothing; there are no
     subscriptions. Enforced: `src/index.ts` `route`, `src/routes/mcp.ts`
     (`answerMcp`, `innerRequest`, `dataRoute`), `src/routes/data.ts` `handleData`; checked by semguard
-    `mcp-reaches-data-routes-only` (mcp.ts names no module that reaches an object, R2 or the cache, and no
-    handler but `handleData`, which it calls only after the read-only gate; `handleData` is called nowhere
-    else but `route`, and routes neither `/admin` nor `/mcp`), `admin-token-routes` (neither module reaches an
+    `mcp-reaches-data-routes-only` (no MCP module names a module that reaches an object, R2 or the cache, or
+    a handler but `handleData`, which mcp.ts calls only after the read-only gate and the tools' files
+    (`mcp-tools.ts`, `mcp-tool-kit.ts`) never; `handleData` is called nowhere else but `route`, and routes neither `/admin` nor `/mcp`), `admin-token-routes` (neither module reaches an
     operator action), `authenticated-routes`, and by test/routes/mcp.test.ts.
 - sinks: the data routes (S2, S3, S4), through `handleData`.
 
@@ -680,7 +680,7 @@ and the docs site do not ship in the Worker.
     It is shown in the change feed (`by`), ledger entries (`by`) and accounts (`createdBy`). The feed's
     `?by=` filter is validated as a client name and only narrows a prefix the token may already read
     (I5): a scoped client sees other clients' names only on changes under its own prefixes. Enforced:
-    `src/routes/kv.ts`, `src/routes/transactions.ts`, `src/routes/ledger.ts`, `src/coordinator/coordinator.ts`,
+    `src/routes/kv.ts`, `src/routes/transactions.ts`, `src/routes/ledger.ts`, `src/coordinator/transfers.ts`,
     `src/shard/data-rpcs.ts`; checked by semguard `validated-query-params` (`by`) and by
     test/routes/attribution.test.ts and test/slots/attribution.test.ts.
   - I29 An undo never overwrites a later write and reaches only what the token may write. `POST /kv-undo`
@@ -752,8 +752,8 @@ and the docs site do not ship in the Worker.
 
 ### S11 Guard rails for agents: approvals, budgets, minted tokens
 
-- paths: `src/worker/clients.ts`, `src/coordinator/coordinator.ts`, `src/routes/ledger.ts`, `src/routes/admin.ts`, `src/budget/budget.ts`, `src/worker/budget.ts`, `src/routes/data.ts`, `src/worker/delegation.ts`, `src/routes/tokens.ts`, `src/worker/auth.ts`
-- where: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/coordinator.ts` (`propose`,
+- paths: `src/worker/clients.ts`, `src/coordinator/approvals.ts`, `src/routes/ledger.ts`, `src/routes/admin.ts`, `src/budget/budget.ts`, `src/worker/budget.ts`, `src/routes/data.ts`, `src/worker/delegation.ts`, `src/routes/tokens.ts`, `src/worker/auth.ts`
+- where: `src/worker/clients.ts` (a client's `policy`), `src/coordinator/approvals.ts` (`propose`,
   `decideApproval`, `listApprovals`, `transferStatus`), `src/routes/ledger.ts` (`postTransfer`,
   `getTransfer`), `src/routes/admin.ts` (`/admin/approvals`), `src/budget/budget.ts` (the Budget object),
   `src/worker/budget.ts`, `src/routes/data.ts` (`gatedWrite`), `src/worker/delegation.ts`,
@@ -930,7 +930,7 @@ and the docs site do not ship in the Worker.
   (`handleData`, `gatedWrite`), `src/routes/admin.ts` (change-set approval of a suspended proposer),
   `src/coordinator/changesets.ts` (the apply's ticket, the recovery alarm),
   `src/routes/activity.ts`, `src/routes/whoami.ts`, `src/routes/admin.ts`
-  (`/admin/clients/<name>/suspend|resume|activity`), `src/routes/mcp.ts` (`my_activity`)
+  (`/admin/clients/<name>/suspend|resume|activity`), `src/routes/mcp-tools.ts` (`my_activity`)
 - reached by: P5 (suspend, resume, read any client's log); P2, P3 and the tokens acting for them (minted
   tokens, OIDC, OAuth: P8) on every data request; their own log on `GET /me/activity`
 - input: a client name and optional terms (operator: a reason, a scope, an end); every data request of a
@@ -1161,7 +1161,7 @@ and the docs site do not ship in the Worker.
 
 - paths: `src/routes/search.ts`, `src/worker/scope.ts`, `src/routes/mcp.ts`, `src/routes/backup.ts`, `src/directory/feeds.ts`, `src/directory/feeds-store.ts`, `src/backup/feeds.ts`, `src/backup/search-index.ts`, `src/backup/push.ts`, `src/backup/feed-bindings.ts`, `src/shard/feed-rpcs.ts`, `src/shard/promotion-rpcs.ts`, `src/shard/slot-rpcs.ts`, `src/backup/changelog.ts`
 - where: `src/routes/search.ts` (`POST /search`), `src/worker/scope.ts` (`requireSearchScope`),
-  `src/routes/mcp.ts` (`search`), `src/routes/backup.ts` (`/admin/search`, `/admin/push`: `handleFeedAdmin`),
+  `src/routes/mcp-tools.ts` (`search`), `src/routes/backup.ts` (`/admin/search`, `/admin/push`: `handleFeedAdmin`),
   `src/directory/feeds.ts`, `src/directory/feeds-store.ts`, `src/backup/feeds.ts`, `src/backup/search-index.ts`,
   `src/backup/push.ts`, `src/backup/feed-bindings.ts`, `src/shard/feed-rpcs.ts` (`applyFeeds`, `searchText`,
   `searchCheck`, `feedStatus`, the alarm's `runFeeds`), `src/shard/promotion-rpcs.ts` (superseded markers),
@@ -1319,7 +1319,7 @@ and the docs site do not ship in the Worker.
   (`kv_branches`, `kv_branch_keys`), `src/shard/branch-rpcs.ts`, `src/shard/slot-data.ts` (the frozen pass's
   branch pages, `importSlotPage`, `purgeSlot`, `purgeRange`), `src/shard/promotion-rpcs.ts`
   (`purgeAfterPromotion`), `src/shard/shard.ts` (the alarm's sweep), `src/worker/dry-run.ts`,
-  `src/routes/mcp.ts` (`branch_*`, the `branch` argument)
+  `src/routes/mcp-tools.ts` (`branch_*`, the `branch` argument; `src/routes/mcp-tool-kit.ts` `onBranch`)
 - reached by: P2, P3 (an application or an AI agent trying writes out before proposing them); P5 decides the
   change set a branch becomes
 - input: a prefix and `ttlSeconds`; a branch id (`br_` and 24 hex digits); every key, value, condition and
@@ -1480,8 +1480,10 @@ and the docs site do not ship in the Worker.
 
 - paths: `src/routes/sagas.ts`, `src/routes/admin.ts`, `src/coordinator/sagas.ts`, `src/coordinator/coordinator.ts`, `src/core/credentials.ts`, `src/routes/mcp.ts`
 - where: `src/routes/sagas.ts` (`/sagas`, `/sagas/<id>`, `/sagas/<id>/cancel`), `src/routes/admin.ts`
-  (`/admin/sagas`), `src/coordinator/sagas.ts` (`sagas`, `saga_steps`), `src/coordinator/coordinator.ts`
-  (the saga RPCs, the alarm), `src/core/credentials.ts`, `src/routes/mcp.ts` (`saga_*`)
+  (`/admin/sagas`), `src/coordinator/sagas.ts` (the engine), `src/coordinator/saga-store.ts` (`sagas`,
+  `saga_steps`), `src/coordinator/saga-sends.ts`, `src/coordinator/saga-types.ts`,
+  `src/coordinator/coordinator.ts` (the saga RPCs, the alarm), `src/core/credentials.ts`,
+  `src/routes/mcp-tools.ts` (`saga_*`)
 - reached by: P2, P3 (an application or an AI agent handing over a plan); P5 cancels, retries and
   abandons them
 - input: up to 16 steps (each a commit's writes and conditions, or a transfer, and its compensation),
@@ -1536,7 +1538,7 @@ and the docs site do not ship in the Worker.
     across clients, so a narrower minted token learns nothing of it; the list keeps only those. A cancel,
     which writes the compensations, also needs ledger write when they move money; the coordinator
     refuses another client's id itself. Enforced: `src/routes/sagas.ts` `postSaga`, `requireSagaView`,
-    `ownSaga`, `requireSagaCancel`, `src/coordinator/sagas.ts` `view`, `cancel`; checked by semguard
+    `ownSaga`, `requireSagaCancel`, `src/coordinator/saga-store.ts` `view`, `src/coordinator/sagas.ts` `cancel`; checked by semguard
     `scoped-data-routes` (a saga's coordinator, `sagaCoordinatorFor` or `coordinatorOfSaga`, reached
     only after a scope check; the reads by id and the list, whose scope is the saga's own and known only
     once read, carry a reviewed exception and are checked before anything is answered),
@@ -1563,8 +1565,8 @@ and the docs site do not ship in the Worker.
     failed nor re-planned; an operator's retry then plans it again under a new key, which the runbook
     says to do only once the operator found it not applied. A transfer has no such limit: a ledger keeps
     its transfer ids. Only idempotent RPCs are retried (semguard `idempotent-retries`, which lists the
-    saga RPCs). Enforced: `src/coordinator/sagas.ts` `forward`, `plan`, `compensationOf`, `issue`,
-    `tooLateToResend`, `doubtOnResend`; a resend across slots the coordinator answers
+    saga RPCs). Enforced: `src/coordinator/sagas.ts` `forward`, `plan`, `compensationOf`,
+    `tooLateToResend`, `doubtOnResend`, `src/coordinator/saga-sends.ts` `issue`; a resend across slots the coordinator answers
     `transaction_not_prepared` (decided, but its parts' records gone) is in doubt too, never failed
     (`sendKv`); modelled in `specs/saga.spock` (`rerun_without_idempotency`,
     `compensated_before_outcome_known`, `resend_after_expiry`); tested by test/coordinator/sagas.test.ts
@@ -1579,7 +1581,7 @@ and the docs site do not ship in the Worker.
     stuck (`failing`), a step in doubt too long leaves it stuck (`in_doubt`), its step and error shown,
     the stuck ones listed first; an operator's retry sends the same stored request (or, in doubt, plans
     it again), and an abandon writes nothing. A saga past its deadline, or whose credential lapsed, is cancelled and compensates. Enforced:
-    `src/coordinator/sagas.ts` `drive`, `advance`, `retryLater`, `stick`, `resolve`; modelled in
+    `src/coordinator/sagas.ts` `drive`, `advance`, `resolve`, `src/coordinator/saga-store.ts` `retryLater`, `stick`; modelled in
     `specs/saga.spock` (`fixed`, `ends` under fair alarms; `compensation_skipped_on_crash`); tested by
     test/routes/sagas.test.ts ("is stuck when a compensation keeps failing, and an operator abandons it")
     and test/coordinator/saga-alarm.test.ts.
@@ -1602,7 +1604,7 @@ and the docs site do not ship in the Worker.
     OIDC binding is not checked (accepted above).
     Bounds: 16 steps, a body of 256 KiB, 16 sagas not yet ended per client (`rate_limited`), an ended
     saga deleted a day later. Enforced: `src/routes/sagas.ts` `reserveSagaBudget`, `requireSagaData`,
-    `src/coordinator/sagas.ts` `issue`, `lapse`, `submit`, `src/core/credentials.ts` `credentialLapse`;
+    `src/coordinator/sagas.ts` `lapse`, `submit`, `src/coordinator/saga-sends.ts` `issue`, `src/core/credentials.ts` `credentialLapse`;
     tested by test/routes/sagas.test.ts ("guard rails mid-saga": a suspension pauses, maintenance mode
     waits, a revoked minted token compensates; "refuses review prefixes, branches and malformed plans").
   - I76 Free when unused, and closed to releases without it: no other route reads or writes a saga; the

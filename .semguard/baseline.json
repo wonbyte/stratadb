@@ -32,20 +32,6 @@
     {
       "rule": "structure/large-types",
       "bindings": {
-        "N": 46,
-        "T": "src/coordinator/sagas.ts#SagaEngine"
-      }
-    },
-    {
-      "rule": "structure/large-types",
-      "bindings": {
-        "N": 61,
-        "T": "src/coordinator/coordinator.ts#Coordinator"
-      }
-    },
-    {
-      "rule": "structure/large-types",
-      "bindings": {
         "N": 100,
         "T": "test/sim/run.ts#Sim"
       }
@@ -53,7 +39,7 @@
     {
       "rule": "structure/long-files",
       "bindings": {},
-      "count": 5
+      "count": 2
     },
     {
       "rule": "structure/utils-dumping-ground",
@@ -65,7 +51,7 @@
       "rule": "structure/wide-modules",
       "bindings": {
         "M": "scripts",
-        "N": 19
+        "N": 20
       }
     },
     {
@@ -79,7 +65,7 @@
       "rule": "structure/wide-modules",
       "bindings": {
         "M": "src/routes",
-        "N": 24
+        "N": 26
       }
     },
     {
@@ -653,8 +639,64 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.issue~e26",
-        "T": "src/coordinator/sagas.ts#SagaEngine.issue~t13"
+        "E": "src/coordinator/saga-sends.ts#SagaSends.issue~e26",
+        "T": "src/coordinator/saga-sends.ts#SagaSends.issue~t13"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.steps~f0~e2",
+        "T": "src/coordinator/saga-store.ts#SagaStore.steps~f0~t0"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.steps~f0~e27",
+        "T": "src/coordinator/saga-store.ts#SagaStore.steps~f0~t2"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.steps~f0~e3",
+        "T": "src/coordinator/saga-store.ts#SagaStore.steps~f0~t1"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.steps~f0~e38",
+        "T": "src/coordinator/saga-store.ts#SagaStore.steps~f0~t3"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.steps~f0~e49",
+        "T": "src/coordinator/saga-store.ts#SagaStore.steps~f0~t4"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.steps~f0~e60",
+        "T": "src/coordinator/saga-store.ts#SagaStore.steps~f0~t5"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.steps~f0~e71",
+        "T": "src/coordinator/saga-store.ts#SagaStore.steps~f0~t6"
+      }
+    },
+    {
+      "rule": "typescript/no-as-cast",
+      "bindings": {
+        "E": "src/coordinator/saga-store.ts#SagaStore.viewOf~e28",
+        "T": "src/coordinator/saga-store.ts#SagaStore.viewOf~t2"
       }
     },
     {
@@ -662,62 +704,6 @@
       "bindings": {
         "E": "src/coordinator/sagas.ts#SagaEngine.releaseUnused~e26",
         "T": "src/coordinator/sagas.ts#SagaEngine.releaseUnused~t3"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.steps~f0~e2",
-        "T": "src/coordinator/sagas.ts#SagaEngine.steps~f0~t0"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.steps~f0~e27",
-        "T": "src/coordinator/sagas.ts#SagaEngine.steps~f0~t2"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.steps~f0~e3",
-        "T": "src/coordinator/sagas.ts#SagaEngine.steps~f0~t1"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.steps~f0~e38",
-        "T": "src/coordinator/sagas.ts#SagaEngine.steps~f0~t3"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.steps~f0~e49",
-        "T": "src/coordinator/sagas.ts#SagaEngine.steps~f0~t4"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.steps~f0~e60",
-        "T": "src/coordinator/sagas.ts#SagaEngine.steps~f0~t5"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.steps~f0~e71",
-        "T": "src/coordinator/sagas.ts#SagaEngine.steps~f0~t6"
-      }
-    },
-    {
-      "rule": "typescript/no-as-cast",
-      "bindings": {
-        "E": "src/coordinator/sagas.ts#SagaEngine.viewOf~e28",
-        "T": "src/coordinator/sagas.ts#SagaEngine.viewOf~t2"
       }
     },
     {

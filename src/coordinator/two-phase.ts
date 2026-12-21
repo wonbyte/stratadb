@@ -1,5 +1,5 @@
 /**
- * The driver both two-phase commits share: a transfer's (coordinator.ts)
+ * The driver both two-phase commits share: a transfer's (transfers.ts)
  * and a multi-slot key-value commit's (kv-commits.ts). Each engine keeps
  * its own record, tables and phases; this runs them in order. The models
  * of the protocol are specs/transfer.spock and specs/kv-txn.spock.

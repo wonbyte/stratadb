@@ -172,7 +172,7 @@ describe("dry runs write nothing", () => {
       valueOf(
         await shard.dryRunKvPart({
           txnId: autoKey(),
-          // An attempt is numbered by when it began (coordinator.ts).
+          // An attempt is numbered by when it began (transfers.ts nextAttempt).
           attempt: runtimeNow(),
           slot: slotOf(key),
           reads: [{ key, version }],

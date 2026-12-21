@@ -148,7 +148,7 @@ export const UNSCOPED_CLIENT: ClientScope = {
 export const MAX_SCOPE_PREFIXES = 20;
 
 /**
- * Transfers that wait for an operator's approval (coordinator.ts): those
+ * Transfers that wait for an operator's approval (approvals.ts): those
  * of more than `transferOverMinor` out of an account under `accounts`
  * (every account when null). They are held, not executed, until an
  * operator approves (`POST /admin/approvals/<id>/approve`), rejects, or

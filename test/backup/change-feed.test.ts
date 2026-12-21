@@ -427,7 +427,7 @@ describe("Shard.kvChanges", () => {
     const key = `${prefix}k`;
     const start = await head(shard, prefix);
     const txnId = unique("txn");
-    // An attempt number is at least the time it was made (coordinator.ts).
+    // An attempt number is at least the time it was made (transfers.ts).
     const attempt = runtimeNow();
     unwrap(
       await shard.prepareKvPart(

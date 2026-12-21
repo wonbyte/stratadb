@@ -89,7 +89,7 @@ export function coordinatorStub(
 /**
  * Whether `id` is the id of the coordinator object named `name`, in the
  * deployment's jurisdiction: for an instance the runtime started without
- * its name (coordinator.ts `poolIndex`).
+ * its name (approvals.ts `poolIndex`).
  */
 export function isCoordinatorNamed(
   env: Cloudflare.Env,

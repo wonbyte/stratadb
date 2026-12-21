@@ -119,7 +119,7 @@ found(File, Line, Name) :-
 % What a data route module must not reach.
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|leases|queues|data|mcp|mcp-resources|mcp-prompts|oauth|tokens|activity|whoami|changesets|schemas|undo|search)\.ts$").
+  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|leases|queues|data|mcp|mcp-tools|mcp-tool-kit|mcp-resources|mcp-prompts|oauth|tokens|activity|whoami|changesets|schemas|undo|search)\.ts$").
 operator_function(T) :-
   ref(_, T, _, _, _),
   matchesRegex(T, "^src/(routes/admin|routes/backup|operator/cluster-restore|operator/restore-keys|operator/audit|shard/promotion)\.ts#").
