@@ -36,7 +36,7 @@ CORS headers.
 
 Every `GET` route also answers `HEAD`, with the same status and headers
 and no body. `GET /health` answers
-`{ "status": "ok", "version": "<id>", "serverVersion": "0.2.0", "jurisdiction": null }`:
+`{ "status": "ok", "version": "<id>", "serverVersion": "0.2.1", "jurisdiction": null }`:
 the id of the Worker version that served it, or `null` where the runtime
 gives none (`npm run dev`, or a Worker without the version metadata
 binding), the server's release (`serverVersion`, from 0.2.0 on; the
@@ -187,7 +187,9 @@ A client can be limited with a **scope**:
   token. A client deleted and created again is a new client, even
   within the same millisecond: nothing the old one held (its minted
   tokens, OAuth grants, OIDC bindings, sagas, change sets and branches)
-  stands for it. Give an AI agent, or anything that only looks, a read-only
+  stands for it. The old one's change sets and sagas are another
+  client's: 404, not listed, and 409 `idempotency_conflict` under an
+  `Idempotency-Key` the old one staged or started them with. Give an AI agent, or anything that only looks, a read-only
   client: a token that leaks or is misused then writes nothing.
 
 Without a scope a client may use every key and every account, and has
@@ -267,7 +269,7 @@ learning from 403s:
   },
   "readOnly": false,
   "suspended": null,
-  "serverVersion": "0.2.0",
+  "serverVersion": "0.2.1",
   "features": ["activity", "approvals", "changes", "changesets", "..."]
 }
 ```
@@ -764,9 +766,11 @@ how long the change set waits for a decision: 60 to 604,800, default
   client deleted or created again, the minted token revoked or expired,
   the OAuth grant revoked, the `API_TOKEN` value rotated away): it ends
   `conflicted` with `failure` `forbidden`, naming the cause, and nothing
-  is written. One an OAuth grant proposed is not applied while
-  `oauthEnabled` is off: it stays `approved` and is tried again later,
-  and once OAuth is on again its grant is checked as above. The writes are
+  is written. One an OAuth grant proposed cannot be approved while
+  `oauthEnabled` is off (403 `forbidden`; it stays `pending`, and
+  rejecting it still works): turn OAuth on first. One approved just
+  before OAuth went off, whose commit is not in yet, ends `conflicted`
+  with `failure` `forbidden` too. The writes are
   recorded as the proposing client's (`by` in the
   [change feed](#key-value)), and each time-to-live is counted from the
   commit.
@@ -780,7 +784,11 @@ how long the change set waits for a decision: 60 to 604,800, default
     before it could be confirmed, or lost to a restored copy rolled back
     to before its prepare). The keys of those parts have a `null`
     version and may not have been written: read them to check. It is not
-    sent again.
+    sent again. Any change set ends the same way, every version `null`,
+    when its commit's outcome could not be learned for 23 hours after
+    the approval (a shard, say, that could not be reached): past that
+    the shard may have forgotten a commit it applied, and sending it
+    again could report as `conflicted` what was written.
   - `conflicted`: nothing written. `failure` is present when the cause
     was something other than a changed key.
   - `rejected` or `expired`: nothing written.

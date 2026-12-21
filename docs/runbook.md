@@ -438,6 +438,15 @@ last check.
   the new code may reach a shard still on the old one, which has no
   branch methods: the request fails (a 5xx, nothing written) and the
   agent retries.
+- **Rolling back past client ids** (to a release before 0.2.0) with
+  Workers OIDC settings stored: the newer release keeps each subject's
+  `clientId` in them, which the older one shows in `GET /admin/oidc`
+  and refuses in a `PUT` (400, `a subject binding takes only subject,
+client, createdAt`). Workers go on authenticating as before. To change
+  the settings while on the older code, remove `clientId` from each
+  subject of what the `GET` answered before the `PUT`. The binding is
+  then matched by its `createdAt`, as that release does, and still is
+  after the roll forward.
 - **Never rebalance during a deploy or a rollback**, and wait for one in
   progress (`GET /admin/shard-map` shows its moves) to finish first. A
   slot copied from a shard on older code to one on newer code is
@@ -1115,7 +1124,10 @@ curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
   commit was decided, but the record of those parts was gone (purged
   before the coordinator could confirm it, or lost to a restored copy
   rolled back to before its prepare). It is not sent again; read the
-  keys whose version is null to check what they hold.
+  keys whose version is null to check what they hold. Any change set
+  ends so, every version `null`, if its commit had no outcome 23 hours
+  after the approval: its shard may have applied it and forgotten that
+  since.
 
 - **Decisions are final.** `decided: false` means the change set was
   already decided or had expired. An approve at or after `expiresAt`
@@ -1128,6 +1140,10 @@ curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" \
   - An approval re-checks the values against the key schemas as they are
     now. A violation answers 422 `schema_violation` and the change set
     stays pending.
+  - One an OAuth grant proposed answers 403 `forbidden` while
+    `oauthEnabled` is off, and stays pending: turn OAuth on, or reject
+    it. If its grant or client is gone, the approval ends it
+    `conflicted` instead, OAuth on or off.
 - **Limits.** Each coordinator holds at most 64 pending change sets, so
   the pool holds 4,096. Past that, agents get 429 `rate_limited`, so do
   not let them pile up. One left alone expires after its `ttlSeconds`

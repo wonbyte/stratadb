@@ -8,6 +8,67 @@ changes.
 
 ## Server
 
+### Unreleased
+
+Fixes from two independent reviews of 0.2.0. Rolling back to 0.2.0 or
+to the release before client ids is safe (`npm run rollback`): no
+migration, and every new RPC argument and slot page field is optional.
+
+- **Fixed: an undo could delete the large value it had just restored.**
+  When the first send of an undo's commit applied and its answer was
+  lost, the resend answered `replayed` and the undo discarded its fresh
+  copies in R2, which the commit refers to: the key's bytes were gone.
+  Copies are now discarded only when no send of the commit had an
+  unknown outcome; the orphan sweep collects what is left over.
+- **Fixed: an undo read every large value into memory at once.** Up to
+  16 values of 25 MiB went over the isolate's limit. They are copied one
+  at a time and streamed, their size and MD5 checked as before.
+- **Fixed: a hold on an absent key could be lost, and a sound commit
+  refused.** A branch's proposal or a longer wait now extends a standing
+  hold after garbage collection raised the slot's floor; a branch's
+  holds go with its slot in a move or a placement's carve; and a saga
+  holds a key it deleted from the delete's own version. A hold that
+  could prove nothing is still never made. A stale hold is dropped with
+  its key range, so that it proves nothing if the keys come back.
+- **Fixed: a slot move forgot who held a lease or claimed a queue
+  item**, so another client could release or ack it by its token. Slot
+  pages carry both, and a test compares every tracked table's columns
+  with what the pages carry.
+- **Fixed: collection could bring an older value back** when a clock
+  stepped back between a write and the delete after it. A key's deletion
+  or expired value is now collected only once no older version is left.
+- **Fixed: `POST /tokens` failed (500) for a scope whose metadata passed
+  KV's 1,024 bytes**, and kept the token's place under the cap. Such a
+  scope is read from the token's record when listed, and a mint KV
+  refused gives its place back (one whose outcome is unknown keeps it).
+- **Fixed: a change set an OAuth grant proposed was held while OAuth was
+  off**, for ever if it stayed off, and once it was on again could end
+  `conflicted` although it was written. Approving one while OAuth is off
+  is now refused (403 `forbidden`; it stays `pending`), one approved
+  before is settled at once, and a deleted client or revoked grant is
+  seen first, OAuth on or off (for sagas too).
+- **Fixed: a change set with no outcome for a day could end `conflicted`
+  with its writes in**, its commit's record forgotten by the shard. 23
+  hours after the approval it is not sent again and ends `applied` with
+  the failure `transaction_not_prepared` and null versions, for the
+  operator to check the keys.
+- **Fixed: a client created again saw the earlier one's change sets and
+  sagas**, could cancel its sagas and was answered them for a reused
+  `Idempotency-Key`. They are another client's now: 404, not listed, and
+  409 `idempotency_conflict`.
+- The log line of a credential check that failed names its saga or
+  change set (`sagaRef`, `changesetRef`).
+- **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
+  while a denying rule is violated, and the check refuses a baseline that
+  accepts one. The warning ratchet compares counts per rule and file, so
+  an edit that only shifts code needs no new baseline and a new warning
+  can no longer take an old one's place unseen. `admin-token-routes`
+  covers every data route module, new ones by default;
+  `domain-errors-not-thrown-over-rpc` every file of the Directory; and
+  `client-identity-by-id` destructured creation times and SQL text.
+- The runbook says how to change the OIDC settings after a rollback past
+  0.2.0.
+
 ### 0.2.0 (2026-12-20)
 
 - **A client is told apart by a random id, not by its creation time.**

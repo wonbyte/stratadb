@@ -6165,7 +6165,7 @@
               "expired",
               "conflicted"
             ],
-            "description": "`pending`: waiting; `approved`: being applied; `applied`: written as one commit (with a `failure`, `transaction_not_prepared`: decided but not confirmed, read the keys whose version is null to check); `conflicted`: a key changed since it was staged, nothing written; `rejected`, `expired`: nothing written."
+            "description": "`pending`: waiting; `approved`: being applied; `applied`: written as one commit (with a `failure`, `transaction_not_prepared`: not confirmed, read the keys whose version is null to check); `conflicted`: a key changed since it was staged, nothing written; `rejected`, `expired`: nothing written."
           },
           "createdAt": {
             "type": "integer"
@@ -6184,7 +6184,7 @@
           },
           "versions": {
             "type": "object",
-            "description": "`applied`: each written key's new version; `null` for a key whose write was decided but not confirmed (see `failure`).",
+            "description": "`applied`: each written key's new version; `null` for a key whose write is not confirmed (see `failure`).",
             "additionalProperties": {
               "type": ["integer", "null"]
             }
@@ -6209,7 +6209,7 @@
           },
           "failure": {
             "type": "object",
-            "description": "`conflicted` for another reason than a changed key; or, on `applied`, `transaction_not_prepared`: the commit was decided but the record of some part is gone, so the keys whose version is null are not confirmed (read them to check).",
+            "description": "`conflicted` for another reason than a changed key; or, on `applied`, `transaction_not_prepared`: the commit was decided but the record of some part is gone, or its outcome could not be learned in time, so the keys whose version is null are not confirmed (read them to check).",
             "properties": {
               "code": {
                 "type": "string"
