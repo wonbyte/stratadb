@@ -1,9 +1,11 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import {
-  boundClientId,
+  bindingOf,
+  carriedBinding,
   clientIdOf,
   newClientId,
+  rowStandsFor,
   sameClient,
 } from "../../src/core/client-id";
 import {
@@ -16,6 +18,7 @@ import { clearChildCache } from "../../src/worker/delegation";
 import {
   asRecordBeforeIds,
   createdAgainInSameMillisecond,
+  createdAgainLater,
   OTHER_CLIENT_ID,
   storedRecord,
 } from "../support/client-records";
@@ -116,18 +119,65 @@ describe("a client's id", () => {
     );
     // Not one either form makes: as if there were none.
     expect(clientIdOf({ id: "c123", createdAt: 5 })).toBe("t5");
-    expect(boundClientId(undefined, 5)).toBe("t5");
-    expect(boundClientId(OTHER_CLIENT_ID, 5)).toBe(OTHER_CLIENT_ID);
-    expect(boundClientId("t5", 6)).toBe("t5");
-    expect(boundClientId(null, null)).toBeNull();
-    expect(boundClientId(undefined, "5")).toBeNull();
+    expect(bindingOf(OTHER_CLIENT_ID, 5)).toEqual({
+      id: OTHER_CLIENT_ID,
+      createdAt: 5,
+    });
+    expect(bindingOf("t5", 6)).toEqual({ id: "t5", createdAt: 6 });
+    expect(bindingOf("c123", "5")).toEqual({ id: null, createdAt: null });
   });
 
-  it("matches only the same id, never null", () => {
-    expect(sameClient("t5", "t5")).toBe(true);
-    expect(sameClient(OTHER_CLIENT_ID, "t5")).toBe(false);
-    expect(sameClient(null, null)).toBe(false);
-    expect(sameClient("t5", null)).toBe(false);
+  it("matches by id when the binding recorded one, else by creation time", () => {
+    const record = { id: OTHER_CLIENT_ID, createdAt: 5 };
+    // By id: the creation time does not matter.
+    expect(sameClient({ id: OTHER_CLIENT_ID, createdAt: 9 }, record)).toBe(
+      true,
+    );
+    expect(sameClient({ id: newClientId(), createdAt: 5 }, record)).toBe(false);
+    expect(sameClient({ id: "t5", createdAt: 5 }, record)).toBe(false);
+    expect(sameClient({ id: "t5", createdAt: 5 }, { createdAt: 5 })).toBe(true);
+    // No id recorded (before ids, or the release before during a
+    // rollback): by creation time, whether or not the record has an id.
+    expect(sameClient({ id: null, createdAt: 5 }, record)).toBe(true);
+    expect(sameClient({ id: null, createdAt: 5 }, { createdAt: 5 })).toBe(true);
+    expect(sameClient({ id: null, createdAt: 6 }, record)).toBe(false);
+    // Neither: no client.
+    expect(sameClient({ id: null, createdAt: null }, record)).toBe(false);
+    expect(sameClient({ id: null, createdAt: null }, { createdAt: null })).toBe(
+      false,
+    );
+  });
+
+  it("decides a row against a caller as the shard's SQL does", () => {
+    const row = { id: OTHER_CLIENT_ID, createdAt: 5 };
+    const none = { id: null, createdAt: null };
+    expect(rowStandsFor(none, { id: newClientId(), createdAt: 5 })).toBe(true);
+    expect(rowStandsFor(row, none)).toBe(true);
+    expect(rowStandsFor(row, { id: OTHER_CLIENT_ID, createdAt: 5 })).toBe(true);
+    expect(rowStandsFor(row, { id: newClientId(), createdAt: 5 })).toBe(false);
+    // A Worker from before ids sends a creation time alone.
+    expect(rowStandsFor(row, { id: null, createdAt: 5 })).toBe(true);
+    expect(rowStandsFor(row, { id: null, createdAt: 6 })).toBe(false);
+    // A row from before ids, or the release before.
+    expect(
+      rowStandsFor(
+        { id: null, createdAt: 5 },
+        { id: newClientId(), createdAt: 5 },
+      ),
+    ).toBe(true);
+    expect(
+      rowStandsFor(
+        { id: null, createdAt: 5 },
+        { id: newClientId(), createdAt: 6 },
+      ),
+    ).toBe(false);
+  });
+
+  it("takes a carried-back OIDC binding's id only from the binding GET showed", () => {
+    const stored = { id: OTHER_CLIENT_ID, createdAt: 5 };
+    expect(carriedBinding(5, stored)).toEqual(stored);
+    expect(carriedBinding(6, stored)).toEqual({ id: null, createdAt: 6 });
+    expect(carriedBinding(5, null)).toEqual({ id: null, createdAt: 5 });
   });
 
   it("is kept on the record, and shown by no answer", async () => {
@@ -220,7 +270,7 @@ describe("a client record from before ids", () => {
     await asMintedBeforeIds(client.name, minted.id);
     expect(await whoami(minted.token)).toBe(200);
     expect(await listed(client.token)).toContain(minted.id);
-    const again = await createdAgainInSameMillisecond(client.name);
+    const again = await createdAgainLater(client.name);
     clearChildCache();
     expect(await whoami(minted.token)).toBe(401);
     expect(await listed(again)).not.toContain(minted.id);
@@ -235,7 +285,44 @@ describe("a client record from before ids", () => {
     );
     expect(credential.clientId).toBeNull();
     expect(await lapse(client.name, credential)).toBeNull();
-    await createdAgainInSameMillisecond(client.name);
+    await createdAgainLater(client.name);
+    expect(await lapse(client.name, credential)).toBe("client_deleted");
+  });
+});
+
+describe("a binding the release before made during a rollback", () => {
+  // The client was created by this release (a random id); the release
+  // before, running for a while, bound to it by its creation time alone.
+  it("keeps a token it minted for a client with an id", async () => {
+    const client = await newClient({ delegation: true });
+    const record = await storedRecord(client.name);
+    expect(record.id).toMatch(/^c[0-9a-f]{32}$/);
+    const minted = await mint(client.token);
+    await asMintedBeforeIds(client.name, minted.id);
+    expect(await whoami(minted.token)).toBe(200);
+    expect(await listed(client.token)).toContain(minted.id);
+    const shown = await call(`/admin/clients/${client.name}`);
+    expect(await shown.text()).toContain(minted.id);
+    // Created again at another time, the token stops, as it always did.
+    await createdAgainLater(client.name);
+    clearChildCache();
+    expect(await whoami(minted.token)).toBe(401);
+  });
+
+  it("keeps a saga's or change set's credential it recorded", async () => {
+    const client = await newClient({ delegation: true });
+    const record = await storedRecord(client.name);
+    const minted = await mint(client.token);
+    await asMintedBeforeIds(client.name, minted.id);
+    const credential = parseRecordedCredential(
+      JSON.stringify({
+        clientCreatedAt: record.createdAt,
+        tokenId: minted.id,
+        grantId: null,
+      }),
+    );
+    expect(await lapse(client.name, credential)).toBeNull();
+    await createdAgainLater(client.name);
     expect(await lapse(client.name, credential)).toBe("client_deleted");
   });
 });

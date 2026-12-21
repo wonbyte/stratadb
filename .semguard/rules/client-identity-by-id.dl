@@ -1,25 +1,28 @@
-% A client is told from another of its name by its id, never by when it
-% was created.
+% A client is told from another of its name by its id wherever one was
+% recorded, and in one place only.
 %
 % A client deleted and created again under the same name is another
-% client (THREAT-MODEL.md, I85): what was bound to the first (a minted
+% client (THREAT-MODEL.md, I87): what was bound to the first (a minted
 % token, an OIDC binding, an OAuth grant, a saga's or a change set's
 % recorded credential, a branch) must not stand for the second. Two
 % versions can be created in the same millisecond, so their creation
 % times can be equal; their ids (src/core/client-id.ts: "c" and 128
-% random bits, or "t<createdAt>" for a record or binding from before
-% ids) never are. So in src/, a client's creation time is never compared
-% with `===`, `!==`, `==` or `!=` outside src/core/client-id.ts, whose
-% `sameClient` compares ids. A client's creation time is a name or member
-% called clientCreatedAt, parentCreatedAt or client_created_at; the
-% `createdAt` member of a client (a name or member called client, parent,
-% caller, binding or clientRecord, or what clientByName, clientOfToken or
-% another `clientOf...` lookup answers, directly, through `await`, or
-% through a local name bound to one); or a local name bound to one of
-% these. A compare is seen through `??`, `||`, `as`, `!` and `await`.
-% Comparing one with null or undefined (is one recorded at all) is fine.
-% Other things' own creation times (a branch's, a minted token's, a
-% grant's `createdAt`) are not a client's and are not caught.
+% random bits) never are. `sameClient` there compares by id when the
+% binding recorded one, and by creation time only when it did not (a
+% binding from before ids, or from the release before during a
+% rollback). A creation time compared anywhere else could skip the id.
+% So in src/, a client's creation time is never compared with `===`,
+% `!==`, `==` or `!=` outside src/core/client-id.ts. A client's creation
+% time is a name or member called clientCreatedAt, parentCreatedAt or
+% client_created_at; the `createdAt` member of a client (a name or member
+% called client, parent, caller, binding or clientRecord, or what
+% clientByName, clientOfToken or another `clientOf...` lookup answers,
+% directly, through `await`, or through a local name bound to one); or a
+% local name bound to one of these. A compare is seen through `??`, `||`,
+% `as`, `!` and `await`. Comparing one with null or undefined (is one
+% recorded at all) is fine. Other things' own creation times (a branch's,
+% a minted token's, a grant's `createdAt`) are not a client's and are not
+% caught.
 % CONTRIBUTING.md, "Security rules".
 
 client_time_name("clientCreatedAt").

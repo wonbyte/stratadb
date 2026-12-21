@@ -55,7 +55,7 @@
 
 import { budgetFor, budgetName, type Budget } from "../budget/budget";
 import type { OAuthRefusal, TokensToIssue } from "../budget/oauth-records";
-import { boundClientId, sameClient } from "../core/client-id";
+import { bindingOf, namesClient, sameClient } from "../core/client-id";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
 import { withRetry } from "../core/retry";
@@ -343,7 +343,7 @@ export interface Grant {
   /**
    * That client's id (src/core/client-id.ts); null for "default", which
    * has no record. Absent from a grant made before ids, which is bound by
-   * `clientCreatedAt` (the id derived from it).
+   * `clientCreatedAt`, as before ids.
    */
   readonly clientId?: string | null;
   /**
@@ -524,20 +524,31 @@ export interface TokenSet {
  * what an OAuth caller is held to (budgets, approvals): a grant stores
  * none, so the consent page cannot drop or loosen one. Delegation is
  * always off for an OAuth caller: an OAuth token mints no child token.
- * Null when it does not stand.
+ * With it, the record's id and creation time (null for "default"), which
+ * what the caller does binds itself to. Null when it does not stand.
  */
 async function standingPolicy(
   env: Cloudflare.Env,
   grant: Pick<Grant, "client" | "clientId" | "clientCreatedAt">,
   beforeLookup?: () => Promise<void>,
-): Promise<ClientPolicy | null> {
-  const bound = boundClientId(grant.clientId, grant.clientCreatedAt);
+): Promise<{
+  readonly policy: ClientPolicy;
+  readonly id: string | null;
+  readonly createdAt: number | null;
+} | null> {
+  const bound = bindingOf(grant.clientId, grant.clientCreatedAt);
   if (grant.client === DEFAULT_CLIENT) {
-    return bound === null ? NO_POLICY : null;
+    return namesClient(bound)
+      ? null
+      : { policy: NO_POLICY, id: null, createdAt: null };
   }
   const record = await clientByName(env, grant.client, beforeLookup);
-  return record !== null && sameClient(record.id, bound)
-    ? { ...record.policy, delegation: false }
+  return record !== null && sameClient(bound, record)
+    ? {
+        policy: { ...record.policy, delegation: false },
+        id: record.id,
+        createdAt: record.createdAt,
+      }
     : null;
 }
 
@@ -980,18 +991,18 @@ export async function clientOfOAuthToken(
   ) {
     return null;
   }
-  const policy = await standingPolicy(env, grant);
-  if (policy === null) {
+  const standing = await standingPolicy(env, grant);
+  if (standing === null) {
     return null;
   }
   return {
     name: grant.client,
     // semguard: -scope-prefixes-validated -- a stored grant's, narrowed and checked by narrowScope when it was granted
     scope: grant.scope,
-    policy,
+    policy: standing.policy,
     grantId: grant.id,
-    id: boundClientId(grant.clientId, grant.clientCreatedAt),
-    createdAt: grant.clientCreatedAt,
+    id: standing.id,
+    createdAt: standing.createdAt,
   };
 }
 

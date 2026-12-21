@@ -7,7 +7,7 @@
  * keyed by the proposal's.
  */
 
-import { boundClientId } from "../core/client-id";
+import { bindingOf } from "../core/client-id";
 import { sha256Hex } from "../core/digest";
 import { capture, type Result } from "../core/errors";
 import {
@@ -107,7 +107,7 @@ export abstract class ShardBranches extends ShardData {
         keys,
         this.branchReading(),
         MAX_BATCH_KEYS,
-        boundClientId(clientId, clientCreatedAt),
+        bindingOf(clientId, clientCreatedAt),
       ),
     );
   }
@@ -132,7 +132,7 @@ export abstract class ShardBranches extends ShardData {
         client,
         scan,
         this.branchReading(),
-        boundClientId(clientId, clientCreatedAt),
+        bindingOf(clientId, clientCreatedAt),
       ),
     );
   }
@@ -167,7 +167,7 @@ export abstract class ShardBranches extends ShardData {
             idempotencyKey,
             fingerprint,
             this.branchReading(),
-            boundClientId(clientId, clientCreatedAt),
+            bindingOf(clientId, clientCreatedAt),
           ),
         // A suspended client may still learn what an earlier write did.
         (outcome) => outcome.replayed,
@@ -190,7 +190,7 @@ export abstract class ShardBranches extends ShardData {
         client,
         prefix,
         this.branchReading(),
-        boundClientId(clientId, clientCreatedAt),
+        bindingOf(clientId, clientCreatedAt),
       ),
     );
   }
@@ -213,7 +213,7 @@ export abstract class ShardBranches extends ShardData {
           prefix,
           proposalKey,
           this.branchReading(),
-          boundClientId(clientId, clientCreatedAt),
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -236,7 +236,7 @@ export abstract class ShardBranches extends ShardData {
           client,
           prefix,
           proposalKey,
-          boundClientId(clientId, clientCreatedAt),
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -262,7 +262,7 @@ export abstract class ShardBranches extends ShardData {
           proposalKey,
           changeset,
           Date.now(),
-          boundClientId(clientId, clientCreatedAt),
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -290,7 +290,7 @@ export abstract class ShardBranches extends ShardData {
           prefix,
           Date.now(),
           unstaged,
-          boundClientId(clientId, clientCreatedAt),
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -311,7 +311,7 @@ export abstract class ShardBranches extends ShardData {
         client,
         prefix,
         Date.now(),
-        boundClientId(clientId, clientCreatedAt),
+        bindingOf(clientId, clientCreatedAt),
       ),
     );
   }

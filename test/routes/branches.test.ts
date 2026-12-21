@@ -32,6 +32,8 @@ import { shardStub } from "../support/cluster";
 import {
   asRecordBeforeIds,
   createdAgainInSameMillisecond,
+  createdAgainLater,
+  storedRecord,
 } from "../support/client-records";
 import {
   call,
@@ -1306,7 +1308,7 @@ describe("who may use a branch", () => {
     );
     expect(replayed.status, await replayed.clone().text()).toBe(200);
     expect((await replayed.json<Branch>()).id).toBe(branch.id);
-    const second = await createdAgainInSameMillisecond(first.name);
+    const second = await createdAgainLater(first.name);
     expect((await errorOf(await branchGet(branch.id, key, second))).error).toBe(
       "branch_not_found",
     );
@@ -1319,6 +1321,69 @@ describe("who may use a branch", () => {
     );
     expect(replay.status, await replay.clone().text()).toBe(201);
     expect((await replay.json<Branch>()).id).not.toBe(branch.id);
+  });
+
+  it("keeps a branch the release before made for a client with an id, and answers a Worker from before ids", async () => {
+    const tag = unique("roll");
+    const prefix = `{${tag}}:`;
+    const key = `${prefix}k`;
+    const first = await createClient({ keys: [prefix] });
+    const record = await storedRecord(first.name);
+    expect(record.id).toMatch(/^c[0-9a-f]{32}$/);
+    const made = await as(
+      first.token,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 600 },
+      { "idempotency-key": "make-roll" },
+    );
+    expect(made.status, await made.clone().text()).toBe(201);
+    const branch = await made.json<Branch>();
+    expect((await branchPut(branch.id, key, "v", first.token)).status).toBe(
+      201,
+    );
+    const shard = shardStub(initialOwner(key));
+    // A Worker from before ids names the client by its creation time
+    // alone: the shard compares by that, the row's id notwithstanding.
+    const old = await shard.branchRead(
+      branch.id,
+      first.name,
+      [key],
+      record.createdAt,
+    );
+    expect(old.ok).toBe(true);
+    const otherTime = await shard.branchRead(
+      branch.id,
+      first.name,
+      [key],
+      record.createdAt + 1,
+    );
+    expect(otherTime.ok).toBe(false);
+    // As the release before wrote the rows, during a rollback: the
+    // creation time, no id. This release's caller, with its id, still
+    // owns them.
+    await runInDurableObject(shard, (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE kv_branches SET client_id = NULL WHERE id = ?",
+        branch.id,
+      );
+      state.storage.sql.exec(
+        "UPDATE kv_branch_requests SET client_id = NULL WHERE branch = ?",
+        branch.id,
+      );
+    });
+    expect(await (await branchGet(branch.id, key, first.token)).text()).toBe(
+      "v",
+    );
+    const replayed = await as(
+      first.token,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 600 },
+      { "idempotency-key": "make-roll" },
+    );
+    expect(replayed.status, await replayed.clone().text()).toBe(200);
+    expect((await replayed.json<Branch>()).id).toBe(branch.id);
   });
 
   it("is refused to a read-only client, and to a suspended one", async () => {

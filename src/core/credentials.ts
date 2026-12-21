@@ -17,14 +17,15 @@
  * when the request was made".
  *
  * A credential records its client's id (`clientId`) and, for the release
- * before ids, its creation time (`clientCreatedAt`); one recorded before
- * ids has only the creation time, which reads as the id derived from it
- * (`boundClientId`). A later release can stop writing `clientCreatedAt`
- * (the contract step): nothing of this one reads it when `clientId` is
- * there.
+ * before ids, its creation time (`clientCreatedAt`). It is compared with
+ * the client by id when it recorded one, else by creation time, as before
+ * ids (`sameClient`): one recorded before ids, or by the release before
+ * during a rollback, stands as it did. A later release can stop writing
+ * `clientCreatedAt` (the contract step) once no credential without an id
+ * can be live.
  */
 
-import { boundClientId, clientIdOf, sameClient } from "./client-id";
+import { bindingOf, namesClient, sameClient } from "./client-id";
 import { sha256Hex } from "./digest";
 import { secretFor } from "./secrets";
 import { isObject } from "./validation";
@@ -126,8 +127,12 @@ export async function credentialLapse(
   clientOnly: boolean,
   grants: () => Promise<readonly string[]>,
 ): Promise<CredentialLapse> {
-  const bound = boundClientId(credential.clientId, credential.clientCreatedAt);
-  if (bound !== null) {
+  const bound = bindingOf(credential.clientId, credential.clientCreatedAt);
+  // The client record as it stands, once found to be the credential's;
+  // null for a credential of no record ("default").
+  let standing: { readonly id: unknown; readonly createdAt: number } | null =
+    null;
+  if (namesClient(bound)) {
     const record = await env.CONFIG.get<unknown>(
       `${CLIENT_RECORD_PREFIX}${client}`,
       { type: "json", cacheTtl: 60 },
@@ -136,10 +141,11 @@ export async function credentialLapse(
     if (
       !isObject(record) ||
       typeof createdAt !== "number" ||
-      !sameClient(clientIdOf({ id: record["id"], createdAt }), bound)
+      !sameClient(bound, { id: record["id"], createdAt })
     ) {
       return "client_deleted";
     }
+    standing = { id: record["id"], createdAt };
   }
   if (clientOnly) {
     return null;
@@ -168,9 +174,11 @@ export async function credentialLapse(
       !isObject(child) ||
       typeof child["expiresAt"] !== "number" ||
       child["expiresAt"] <= now ||
+      // Minted under the client as it stands (the credential's).
+      standing === null ||
       !sameClient(
-        boundClientId(child["parentClientId"], child["parentCreatedAt"]),
-        bound,
+        bindingOf(child["parentClientId"], child["parentCreatedAt"]),
+        standing,
       )
     ) {
       return "token_revoked";

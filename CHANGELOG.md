@@ -16,20 +16,23 @@ changes.
   the old one: its minted tokens, OIDC bindings, OAuth grants, the
   credential a saga or change set recorded, and its branches stood for
   the new one. Each new client record now has an id ("c" and 128 random
-  bits, `src/core/client-id.ts`); every binding records it, and is
-  compared by it alone. A record or binding from before has only a
-  creation time and reads as the id `t<createdAt>`, which no random id
-  equals, so old bindings of old clients stand as before. Branches keep
-  it in a nullable `client_id` column (shard migration 43, expand only).
+  bits, `src/core/client-id.ts`; a record from before reads as
+  `t<createdAt>`), and every binding records it beside the creation
+  time. The rule, in one place (`sameClient`): a binding is compared with
+  the client by its id when it recorded one, else by its creation time,
+  as before. So a binding made before this release, or by the release
+  before during a rollback, stands as it did, and a shard asked by a
+  Worker of the release before (no id sent) compares by creation time;
+  every binding this release makes is checked by id. Branches keep the
+  id in a nullable `client_id` column (shard migration 43, expand only).
   No answer changes: the id is never shown. A new semguard rule,
   `client-identity-by-id`, keeps a client's creation time from being
   compared anywhere else (THREAT-MODEL.md, I87). Expand-then-contract:
   the bindings still write the creation time (`parentCreatedAt`,
-  `clientCreatedAt`, `createdAt`, `client_created_at`) for the release
-  before; a later release can stop writing it (the contract step), as
-  nothing in this one reads it where an id is recorded. A binding the
-  release before makes during a rollback, to a client this release
-  created, records no id and stops standing once this release runs again.
+  `clientCreatedAt`, `createdAt`, `client_created_at`), which the release
+  before reads and this one reads for a binding with no id; a later
+  release can stop writing it (the contract step) once no binding
+  without an id can still be live.
 
 - **The MCP endpoint, the Coordinator and the saga engine split into
   smaller files, with no change in behaviour.** The MCP tools moved out

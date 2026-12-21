@@ -1007,9 +1007,12 @@ describe("tokens for sub-agents", () => {
     }>();
     expect(tokens.map((token) => token.id)).not.toContain(stale.id);
     expect(
-      (await listChildren(env, parent.name, caller.id)).map(
-        (child) => child.id,
-      ),
+      (
+        await listChildren(env, parent.name, {
+          id: caller.id,
+          createdAt: caller.createdAt,
+        })
+      ).map((child) => child.id),
     ).not.toContain(stale.id);
     const all = await listChildren(env, parent.name);
     expect(all.map((child) => child.id)).toContain(stale.id);

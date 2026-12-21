@@ -46,9 +46,11 @@
  */
 
 import {
-  BOUND_CLIENT_ID_SQL,
-  boundClientId,
-  sameClient,
+  bindingOf,
+  rowStandsFor,
+  SAME_CLIENT_SQL,
+  sameClientSqlParams,
+  type ClientBinding,
 } from "../core/client-id";
 import { DomainError } from "../core/errors";
 import type { Migration } from "../core/migrations";
@@ -203,34 +205,22 @@ export const BRANCH_CLIENT_CREATED_MIGRATION_STATEMENTS: Migration["statements"]
  * same millisecond is still another principal. Expand only: nullable
  * columns, which code from before neither reads nor writes; a row without
  * one (made before, or by the release before during a rollback) is bound
- * by its creation time, which reads as the id derived from it
- * (`boundClientId`), and a row with neither to the name alone, as before.
- * `client_created_at` is still written, for the release before; a later
- * release can stop (nothing here reads it when `client_id` is there).
+ * by its creation time, as before (client-id.ts `sameClient`), and a row
+ * with neither to the name alone. `client_created_at` is still written,
+ * for the release before.
  */
 export const BRANCH_CLIENT_ID_MIGRATION_STATEMENTS: Migration["statements"] = [
   "ALTER TABLE kv_branches ADD COLUMN client_id TEXT",
   "ALTER TABLE kv_branch_requests ADD COLUMN client_id TEXT",
 ];
 
-/**
- * The SQL condition that a row's client is the caller's (by id,
- * client-id.ts), or either is unknown; its parameter, the caller's id,
- * is given twice.
- */
-const SAME_CLIENT_SQL = `(${BOUND_CLIENT_ID_SQL} IS NULL OR ? IS NULL OR ${BOUND_CLIENT_ID_SQL} = ?)`;
-
-/** The id of the client a row was made for; null for none recorded. */
-function rowClientId(row: {
-  readonly client_id: string | null;
-  readonly client_created_at: number | null;
-}): string | null {
-  return boundClientId(row.client_id, row.client_created_at);
-}
+/** A caller that recorded nothing of a client: the name alone decides. */
+const NO_CALLER: ClientBinding = { id: null, createdAt: null };
 
 /**
- * Whether a row names another principal than `client` of id `caller`
- * (null: none known, the name alone decides).
+ * Whether a row names another principal than `client` as the caller
+ * recorded it (client-id.ts `rowStandsFor`, which SAME_CLIENT_SQL
+ * repeats in SQL).
  */
 function otherPrincipal(
   row: {
@@ -239,12 +229,11 @@ function otherPrincipal(
     readonly client_created_at: number | null;
   },
   client: string,
-  caller: string | null,
+  caller: ClientBinding,
 ): boolean {
-  const bound = rowClientId(row);
   return (
     row.client !== client ||
-    (bound !== null && caller !== null && !sameClient(bound, caller))
+    !rowStandsFor(bindingOf(row.client_id, row.client_created_at), caller)
   );
 }
 
@@ -464,7 +453,7 @@ function requireBranch(
   now: number,
   routedBy: string,
   prefix: string | null = null,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): BranchRow {
   const row = rowOf(sql, id);
   if (row === null) {
@@ -574,12 +563,11 @@ export function createBranch(
   },
   now: number,
 ): CreatedBranch {
-  // Both are written (the creation time for the release before ids);
-  // the caller is compared by id, or the one derived from the time sent
-  // by a Worker from before ids.
+  // Both are written (the creation time for the release before ids); a
+  // row is compared with the caller by id where both have one, else by
+  // creation time (a Worker from before ids sends none).
   const createdAt = branch.clientCreatedAt ?? null;
-  const recordedId = boundClientId(branch.clientId, null);
-  const caller = boundClientId(branch.clientId, createdAt);
+  const caller = bindingOf(branch.clientId, createdAt);
   validateBranchId(branch.id);
   const slot = prefixSlot(branch.prefix);
   requireOwned(sql, slot, [branch.prefix]);
@@ -602,8 +590,7 @@ export function createBranch(
             branch.client,
             keyed.key,
             now,
-            caller,
-            caller,
+            ...sameClientSqlParams(caller),
           )
           .toArray()[0] ?? null);
   if (asked !== null && asked.fingerprint !== keyed?.fingerprint) {
@@ -637,8 +624,7 @@ export function createBranch(
        WHERE client = ? AND ${EXPIRES_AT_SQL} > ? AND ${SAME_CLIENT_SQL}`,
       branch.client,
       now,
-      caller,
-      caller,
+      ...sameClientSqlParams(caller),
     )
     .toArray()[0] ?? { open: 0, live: 0 };
   if (counts.open >= MAX_BRANCHES_PER_CLIENT) {
@@ -665,7 +651,7 @@ export function createBranch(
     now,
     now + branch.ttlMs,
     createdAt,
-    recordedId,
+    caller.id,
   );
   if (keyed !== null) {
     dropExpiredRequests(sql, now, REQUEST_GC_BATCH);
@@ -682,7 +668,7 @@ export function createBranch(
       branch.id,
       now + branch.ttlMs + PROPOSING_GRACE_MS + CLIENT_KEY_RETENTION_MS,
       createdAt,
-      recordedId,
+      caller.id,
     );
   }
   return viewOf(sql, rowOf(sql, branch.id) as BranchRow);
@@ -737,7 +723,7 @@ export function readBranch(
   keys: readonly string[],
   options: ReadOptions,
   maxKeys?: number,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): { readonly snapshot: number; readonly items: readonly BranchItem[] } {
   const row = requireBranch(
     sql,
@@ -779,7 +765,7 @@ export function scanBranch(
     readonly withValues: boolean;
   },
   options: ReadOptions,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): BranchScanPage {
   const row = requireBranch(
     sql,
@@ -859,7 +845,7 @@ export function writeBranch(
   idempotencyKey: string,
   fingerprint: string,
   options: ReadOptions,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): BranchWriteOutcome {
   validateKey(write.key);
   const row = requireBranch(
@@ -1066,7 +1052,7 @@ export function branchContents(
   client: string,
   prefix: string,
   options: ReadOptions,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): BranchContents {
   const row = requireBranch(
     sql,
@@ -1095,7 +1081,7 @@ export function freezeBranch(
   prefix: string,
   proposalKey: string,
   options: ReadOptions,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): BranchContents {
   const row = requireBranch(
     sql,
@@ -1140,7 +1126,7 @@ export function reopenBranch(
   client: string,
   prefix: string,
   proposalKey: string,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): boolean {
   requireOwned(sql, prefixSlot(prefix), [prefix]);
   return (
@@ -1153,8 +1139,7 @@ export function reopenBranch(
         id,
         client,
         proposalKey,
-        caller,
-        caller,
+        ...sameClientSqlParams(caller),
       )
       .toArray().length > 0
   );
@@ -1173,7 +1158,7 @@ export function markProposed(
   proposalKey: string,
   changeset: string,
   now: number,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): BranchView {
   const row = requireBranch(sql, id, client, now, prefix, prefix, caller);
   if (row.proposal_key !== proposalKey || row.state === "open") {
@@ -1206,7 +1191,7 @@ export function discardBranch(
   prefix: string,
   now: number,
   unstaged?: string,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): boolean {
   const row = rowOf(sql, id);
   if (
@@ -1253,7 +1238,7 @@ export function proposingKey(
   client: string,
   prefix: string,
   now: number,
-  caller: string | null = null,
+  caller: ClientBinding = NO_CALLER,
 ): string | null {
   const row = rowOf(sql, id);
   if (
@@ -1509,7 +1494,7 @@ export function importBranches(
       branch.proposalKey,
       branch.changeset,
       branch.clientCreatedAt ?? null,
-      boundClientId(branch.clientId, null),
+      bindingOf(branch.clientId, null).id,
     );
     for (const entry of branch.keys) {
       sql.exec(

@@ -21,6 +21,7 @@ import { runtimeNow, startEarlyInBudgetWindow } from "../support/clock";
 import {
   asRecordBeforeIds,
   createdAgainInSameMillisecond,
+  createdAgainLater,
 } from "../support/client-records";
 
 /**
@@ -1482,7 +1483,7 @@ describe("an OAuth grant and its client's id", () => {
       }),
     );
     expect((await whoamiOver(access)).status).toBe(200);
-    await createdAgainInSameMillisecond(client.name);
+    await createdAgainLater(client.name);
     clearGrantCache();
     expect((await whoamiOver(access)).status).toBe(401);
   });

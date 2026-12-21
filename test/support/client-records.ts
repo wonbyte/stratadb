@@ -54,12 +54,26 @@ async function putRecord(
 export async function createdAgainInSameMillisecond(
   name: string,
 ): Promise<string> {
+  return createdAgain(name, 0);
+}
+
+/**
+ * Client `name` deleted and created again a millisecond later than it
+ * was: as {@link createdAgainInSameMillisecond}, but another creation
+ * time, which is what tells a binding from before ids (no id recorded)
+ * that its client is gone. Returns the new client's token.
+ */
+export async function createdAgainLater(name: string): Promise<string> {
+  return createdAgain(name, 1);
+}
+
+async function createdAgain(name: string, later: number): Promise<string> {
   const old = await storedRecord(name);
   await env.CONFIG.delete(`${CLIENT_RECORD_PREFIX}${name}`);
   clearClientCache();
   const created = await createClient(env, name, old.scope, old.policy);
   const fresh = await storedRecord(name);
-  await putRecord(name, { ...fresh, createdAt: old.createdAt });
+  await putRecord(name, { ...fresh, createdAt: old.createdAt + later });
   return created.token;
 }
 

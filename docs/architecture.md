@@ -823,15 +823,14 @@ state it needs already lives:
   again, and the client created again is another one: each client record
   has a random id ("c" and 128 bits), and everything bound to one version
   of a client (minted tokens, Workers OIDC bindings, OAuth grants, the
-  credential a saga or a change set records, branches) records the id of
-  the record its request authenticated with, and is compared with the
-  client by that id alone (semguard `client-identity-by-id`). Two versions
-  created in the same millisecond are still two clients. A record or a
-  binding from before ids has only a creation time and reads as the id
-  `t<createdAt>`, so old bindings of old clients stand as they did. The
-  bindings keep recording the creation time beside the id for the release
-  before (expand-then-contract); a later release can stop writing it. The
-  id is never answered.
+  credential a saga or a change set records, branches) records the id and
+  creation time of the record its request authenticated with. One
+  function compares them (`sameClient`; semguard `client-identity-by-id`):
+  by id when the binding recorded one, so two versions created in the same
+  millisecond are two clients, and else by creation time, as before ids,
+  so a binding made before this release or by the release before during
+  a rollback stands as it did. A branch's rows are compared the same way
+  in SQL (`SAME_CLIENT_SQL`). The id is never answered.
 
 ### Backup, restore and point-in-time recovery
 

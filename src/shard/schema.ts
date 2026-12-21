@@ -431,7 +431,7 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // Expand only: nullable columns of kv_branches and kv_branch_requests
     // (not shard data: no change-log triggers), which code from before
     // neither reads nor writes; a row it writes keeps the client's
-    // creation time, which reads as the id derived from it
+    // creation time, by which it is compared, as before
     // (kv/branches.ts, src/core/client-id.ts).
     statements: BRANCH_CLIENT_ID_MIGRATION_STATEMENTS,
   },

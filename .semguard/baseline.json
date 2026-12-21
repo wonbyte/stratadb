@@ -814,7 +814,7 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/kv/branches.ts#createBranch~e225",
+        "E": "src/kv/branches.ts#createBranch~e226",
         "T": "src/kv/branches.ts#createBranch~t22"
       }
     },
@@ -822,28 +822,28 @@
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#freezeBranch~e24",
-        "T": "src/kv/branches.ts#freezeBranch~t10"
+        "T": "src/kv/branches.ts#freezeBranch~t8"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#markProposed~e41",
-        "T": "src/kv/branches.ts#markProposed~t11"
+        "T": "src/kv/branches.ts#markProposed~t9"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#scanBranch~e113",
-        "T": "src/kv/branches.ts#scanBranch~t17"
+        "T": "src/kv/branches.ts#scanBranch~t15"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#writeBranch~e68",
-        "T": "src/kv/branches.ts#writeBranch~t11"
+        "T": "src/kv/branches.ts#writeBranch~t9"
       }
     },
     {
@@ -4315,7 +4315,7 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 5903
+        "N": 5906
       }
     },
     {
@@ -4369,13 +4369,13 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 9864
+        "N": 10187
       }
     },
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 9869
+        "N": 10192
       }
     },
     {

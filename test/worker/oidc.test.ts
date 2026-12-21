@@ -28,6 +28,7 @@ import { runtimeNow } from "../support/clock";
 import {
   asRecordBeforeIds,
   createdAgainInSameMillisecond,
+  createdAgainLater,
 } from "../support/client-records";
 
 /** An account id: 32 hex digits. */
@@ -687,7 +688,7 @@ describe("a Workers OIDC binding and its client's id", () => {
     });
     expect(await status(resaved)).toBe(200);
     expect(await status(await withBearer("/", token))).toBe(200);
-    await createdAgainInSameMillisecond(name);
+    await createdAgainLater(name);
     expect(
       await status(await withBearer("/", await sign(key, claimsFor(subject)))),
     ).toBe(401);

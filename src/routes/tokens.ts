@@ -58,7 +58,16 @@ async function postToken(ctx: RequestContext): Promise<Response> {
 async function getTokens(ctx: RequestContext): Promise<Response> {
   requireDelegation(ctx.delegation, ctx.policy, ctx.auth);
   return jsonResponse(200, {
-    tokens: await listChildren(ctx.env, ctx.client, ctx.clientId ?? null),
+    tokens: await listChildren(
+      ctx.env,
+      ctx.client,
+      ctx.clientId === null ||
+        ctx.clientId === undefined ||
+        ctx.clientCreatedAt === null ||
+        ctx.clientCreatedAt === undefined
+        ? null
+        : { id: ctx.clientId, createdAt: ctx.clientCreatedAt },
+    ),
   });
 }
 

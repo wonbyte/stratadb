@@ -511,7 +511,7 @@ async function getClientRoute(
   const [suspension, budget, children] = await Promise.all([
     suspensionOfProposer(ctx.env, client),
     budgetView(ctx.env, record.policy.budget, budgetName(client)),
-    childrenOfRecord(ctx.env, client, record.id),
+    childrenOfRecord(ctx.env, client, record),
   ]);
   const tokens = await Promise.all(
     children.map(async (child) => ({

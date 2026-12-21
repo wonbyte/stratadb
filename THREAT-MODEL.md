@@ -323,19 +323,21 @@ and the docs site do not ship in the Worker.
     created in the same millisecond: nothing bound to the first (a minted token, a Workers OIDC binding,
     an OAuth grant, a saga's or a change set's recorded credential, a branch and its `Idempotency-Key`
     records) stands for the second. Each client record has a random id (`createClient`: "c" and 128
-    bits from `crypto.getRandomValues`), every binding records the id of the record its request
-    authenticated with, and they are compared by id alone. A record or a binding from before ids
-    (written before this release, or by the release before during a rollback) has only a creation time,
-    and reads as the id `t<createdAt>`, which no random id equals: an old binding of an old client still
-    stands for it, and stops once the client is created again. The id is internal: no answer shows it.
-    Accepted: a binding the release before makes, during a rollback, to a client this release created
-    records no id, so it stops standing once this release runs again (it fails closed). Enforced:
-    `src/core/client-id.ts` (`clientIdOf`, `boundClientId`, `sameClient`), `src/worker/clients.ts`,
-    `src/worker/delegation.ts`, `src/worker/oidc.ts`, `src/worker/oauth.ts`, `src/core/credentials.ts`
-    `credentialLapse`, `src/kv/branches.ts` (shard migration 43); checked by semguard
-    `client-identity-by-id` (a client's creation time is never compared outside `src/core/client-id.ts`),
-    and by test/worker/client-identity.test.ts and the "same millisecond" tests of
-    test/routes/branches.test.ts, test/routes/oauth.test.ts, test/routes/changesets.test.ts,
+    bits from `crypto.getRandomValues`; a record made before ids reads as `t<createdAt>`), and every
+    binding records the id and the creation time of the record its request authenticated with. A
+    binding is compared with the client by its id when it recorded one, and else by its creation time,
+    as before ids: a binding made before this release, or by the release before during a rollback,
+    stands for its client as it did (whether or not that client's record has an id), and stops once the
+    client is created again at another time. A shard asked by a Worker of the release before, which
+    sends no id, compares by creation time too. This is never weaker than comparing creation times, and
+    every binding this release makes is checked by id. The id is internal: no answer shows it.
+    Enforced: `src/core/client-id.ts` (`clientIdOf`, `bindingOf`, `sameClient`, and `rowStandsFor` with
+    `SAME_CLIENT_SQL` for a branch's rows), `src/worker/clients.ts`, `src/worker/delegation.ts`,
+    `src/worker/oidc.ts`, `src/worker/oauth.ts`, `src/core/credentials.ts` `credentialLapse`,
+    `src/kv/branches.ts` (shard migration 43); checked by semguard `client-identity-by-id` (a client's
+    creation time is never compared outside `src/core/client-id.ts`), and by
+    test/worker/client-identity.test.ts and the "same millisecond", "before ids" and "release before"
+    tests of test/routes/branches.test.ts, test/routes/oauth.test.ts, test/routes/changesets.test.ts,
     test/worker/oidc.test.ts and test/coordinator/sagas.test.ts.
 - sinks: every handler.
 
@@ -1371,7 +1373,7 @@ and the docs site do not ship in the Worker.
     `branch_not_found`, as for a branch that does not exist. A client deleted and made again under the same
     name is another client (I87): a branch, an `Idempotency-Key` record and the branch cap are bound to
     the client record's id as well as its name (shard migration 43; a row from before it is bound by the
-    creation time migration 42 added, read as the id derived from it, and one from before that carries
+    creation time migration 42 added, as is one the release before writes, and one from before that carries
     neither and keeps the name alone). A proposal checks the keys it stages against the proposing token's
     scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
     `requireBranch`; checked by semguard `scoped-data-routes` and `data-routes-call-allowed-rpcs`; tested by

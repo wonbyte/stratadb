@@ -42,7 +42,12 @@ import {
   type ClientPolicy,
   type ClientScope,
 } from "./clients";
-import { boundClientId, sameClient } from "../core/client-id";
+import {
+  bindingOf,
+  carriedBinding,
+  sameClient,
+  type ClientBinding,
+} from "../core/client-id";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { isObject } from "../core/validation";
@@ -100,7 +105,7 @@ export interface SubjectBinding {
   readonly client: string;
   /**
    * Set by `saveOidcSettings`; absent in a binding saved before ids,
-   * which is bound by `createdAt` (the id derived from it). Never shown:
+   * which is bound by `createdAt`, as it was. Never shown:
    * GET /admin/oidc answers {@link publicOidcSettings}.
    */
   readonly clientId?: string;
@@ -332,7 +337,10 @@ export async function saveOidcSettings(
       // saying so (by leaving createdAt out).
       if (
         binding.createdAt !== undefined &&
-        !sameClient(carriedClientId(stored, binding), client.id)
+        !sameClient(
+          carriedBindingOf(stored, binding, binding.createdAt),
+          client,
+        )
       ) {
         throw invalid(
           `client ${binding.client} was created again after this binding was made: leave out its createdAt to bind the new client`,
@@ -354,23 +362,23 @@ export async function saveOidcSettings(
 }
 
 /**
- * The id of the client a binding carried over from GET was made for: the
- * stored binding's of that subject and client, when the creation time the
- * operator carried is that one's (GET shows the time, not the id), else
- * the id derived from the time carried (a binding saved before ids).
+ * What a binding carried over from GET names of its client: the stored
+ * binding of that subject and client, id and all, when the creation time
+ * the operator carried is the one GET showed of it (GET shows the time,
+ * not the id; client-id.ts `carriedBinding`), else the time alone.
  */
-function carriedClientId(
+function carriedBindingOf(
   stored: OidcSettings | null,
   binding: SubjectBinding,
-): string | null {
-  const carried = boundClientId(undefined, binding.createdAt);
+  createdAt: number,
+): ClientBinding {
   const before = stored?.subjects.find(
     (one) => one.subject === binding.subject && one.client === binding.client,
   );
-  return before !== undefined &&
-    sameClient(boundClientId(undefined, before.createdAt), carried)
-    ? boundClientId(before.clientId, before.createdAt)
-    : carried;
+  return carriedBinding(
+    createdAt,
+    before === undefined ? null : bindingOf(before.clientId, before.createdAt),
+  );
 }
 
 /** Turns OIDC tokens off. Idempotent. */
@@ -541,7 +549,7 @@ export async function clientOfOidcToken(
   const client = await clientByName(env, binding.client, beforeLookup);
   if (
     client === null ||
-    !sameClient(client.id, boundClientId(binding.clientId, binding.createdAt))
+    !sameClient(bindingOf(binding.clientId, binding.createdAt), client)
   ) {
     return null;
   }
