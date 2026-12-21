@@ -361,9 +361,46 @@ export type Replayed = Outcome | null;
  * Replays `calls` against this release's objects, in order, on the
  * storage as it is: the same arguments to the same objects (by id),
  * through the runtime's RPC. Each call is replayed once (most are
- * idempotent: a replay; the rest find their work done).
+ * idempotent: a replay; the rest find their work done). No alarm does
+ * anything meanwhile: one a call arms is due at once, and how far it got
+ * before the next call would differ between two replays of the same code.
  */
 export async function replayOutcomes(
+  calls: readonly RecordedCall[],
+): Promise<Replayed[]> {
+  const resume = pauseAlarms();
+  try {
+    return await replayInOrder(calls);
+  } finally {
+    resume();
+  }
+}
+
+/** Makes every class's alarm do nothing, until the answer is called. */
+function pauseAlarms(): () => void {
+  const paused = Object.values(CLASSES).map(({ prototype }) => ({
+    prototype,
+    own: Object.getOwnPropertyDescriptor(prototype, "alarm"),
+  }));
+  for (const { prototype } of paused) {
+    Object.defineProperty(prototype, "alarm", {
+      configurable: true,
+      writable: true,
+      value: () => Promise.resolve(),
+    });
+  }
+  return () => {
+    for (const { prototype, own } of paused) {
+      if (own === undefined) {
+        Reflect.deleteProperty(prototype, "alarm");
+      } else {
+        Object.defineProperty(prototype, "alarm", own);
+      }
+    }
+  };
+}
+
+async function replayInOrder(
   calls: readonly RecordedCall[],
 ): Promise<Replayed[]> {
   const mine = methodTable();

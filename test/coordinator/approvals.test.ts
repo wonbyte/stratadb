@@ -131,7 +131,7 @@ async function fireAlarm(transferId: string): Promise<void> {
   const stub = coordinator(transferId);
   await runInDurableObject(stub, (_instance: Coordinator, state) => {
     state.storage.sql.exec(
-      "UPDATE txns SET due_at = 0 WHERE transfer_id = ?",
+      "UPDATE txns SET due_at = 1 WHERE transfer_id = ?",
       transferId,
     );
   });

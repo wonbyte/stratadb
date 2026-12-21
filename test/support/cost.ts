@@ -24,7 +24,8 @@
  * - The request runs with its own `ExecutionContext`, and `measure` waits
  *   for its `waitUntil` work too: what a request leaves behind it costs.
  * - An alarm that runs during the measurement is not the request's: the
- *   measurement is taken again (up to three times).
+ *   measurement waits for the alarms already running, and is taken again
+ *   when another starts (up to three times).
  */
 import {
   createExecutionContext,
@@ -43,7 +44,9 @@ export type Cost = Record<string, number>;
 type Env = Cloudflare.Env;
 
 let active: Cost | null = null;
+/** Alarms started so far, and those still running. */
 let alarms = 0;
+const running = new Set<Promise<unknown>>();
 
 function count(name: string, by = 1): void {
   if (active !== null) {
@@ -122,7 +125,15 @@ function wrapRpcs(name: string, cls: { prototype: object }): void {
             count(`rpc ${name}.${method}`);
           }
         }
-        return original.apply(this, args);
+        const result = original.apply(this, args);
+        if (method === "alarm") {
+          const run: Promise<unknown> = Promise.resolve(result).then(
+            () => running.delete(run),
+            () => running.delete(run),
+          );
+          running.add(run);
+        }
+        return result;
       };
     }
   }
@@ -202,6 +213,10 @@ async function once(run: () => Promise<void>): Promise<{
   cost: Cost;
   alarmed: boolean;
 }> {
+  while (running.size > 0) {
+    // semguard: -typescript/no-await-in-loop -- until no alarm runs: one can start while another is waited for
+    await Promise.all(running);
+  }
   const cost: Cost = {};
   objects = new Map();
   const alarmsBefore = alarms;

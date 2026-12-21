@@ -198,7 +198,7 @@ describe("the alarm", () => {
       const driving = engine.drive(recorded.id, "t");
       // The alarm comes while the commit is out.
       state.storage.sql.exec(
-        "UPDATE sagas SET due_at = 0 WHERE id = ?",
+        "UPDATE sagas SET due_at = 1 WHERE id = ?",
         recorded.id,
       );
       const now = runtimeNow();

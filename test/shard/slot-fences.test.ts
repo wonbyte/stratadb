@@ -234,7 +234,14 @@ describe("aborting a move whose target is gone", () => {
 
     await cutOff(frozen.to);
     try {
-      await directory().abortMoves();
+      // Without its alarm, which would take some of the steps counted here.
+      await runInDurableObject(
+        directory(),
+        async (instance: Directory, state) => {
+          await instance.abortMoves();
+          await state.storage.deleteAlarm();
+        },
+      );
       for (let attempt = 0; attempt < ABORT_TARGET_MAX_FAILURES; attempt++) {
         // In the object, so that the failure does not cross RPC.
         const failure = await runInDurableObject(
