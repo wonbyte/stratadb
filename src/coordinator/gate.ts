@@ -12,7 +12,7 @@ import {
   parseRecordedCredential,
   type CredentialLapse,
 } from "../core/credentials";
-import { errorFields, log } from "../core/log";
+import { errorFields, log, logRef } from "../core/log";
 import { withRetry } from "../core/retry";
 import { budgetStub } from "../cluster/residency";
 import { isObject } from "../core/validation";
@@ -107,38 +107,40 @@ export async function liveGrantIds(
  * later (a saga's step, a change set's apply): null when it stands, why
  * not when it lapsed (a deleted client, a revoked token or grant, a
  * rotated secret), "oauth_off" while OAuth is off for a credential that
- * came through an OAuth grant (the switch refuses, and revokes nothing:
- * the act waits), and "unknown" when its records cannot be read (the act
- * waits: it is never taken on a credential that may have been revoked).
+ * came through an OAuth grant and has not lapsed (the switch refuses, and
+ * revokes nothing: a saga waits, a change set's apply is refused), and
+ * "unknown" when its records cannot be read (the act waits: it is never
+ * taken on a credential that may have been revoked).
  * One check for both engines, so a lapse one of them sees the other sees
  * too (THREAT-MODEL.md I51, I75).
  */
 export type CredentialStanding = CredentialLapse | "oauth_off" | "unknown";
 
+/** What a credential's check is made for. */
+export interface CheckedFor {
+  readonly kind: "saga" | "changeset";
+  readonly id: string;
+}
+
 /**
  * The standing of `client`'s credential recorded as `recorded` (the JSON
  * the engine stored). `clientOnly` checks only that the client record is
- * the one it was: what a saga's compensation, which undoes, needs.
+ * the one it was: what a saga's compensation, which undoes, needs. A
+ * lapse is looked for first: one is for good, OAuth being off is not, so
+ * what a revoked grant started ends as revoked, OAuth off or on.
+ * `about` is what the credential started, for the log of a check that
+ * failed.
  */
 export async function credentialStanding(
   env: Cloudflare.Env,
   client: string,
   recorded: string,
   clientOnly: boolean,
+  about: CheckedFor,
 ): Promise<CredentialStanding> {
   try {
     const credential = parseRecordedCredential(recorded);
-    // An OAuth grant's requests are refused while OAuth is off, so
-    // nothing it started acts either. Read as stored, never the fallback
-    // a KV outage gives, which would read as off.
-    if (
-      !clientOnly &&
-      credential.grantId !== null &&
-      !(await storedConfig(env)).oauthEnabled
-    ) {
-      return "oauth_off";
-    }
-    return await credentialLapse(
+    const lapse = await credentialLapse(
       env,
       client,
       credential,
@@ -146,8 +148,25 @@ export async function credentialStanding(
       clientOnly,
       () => liveGrantIds(env, client),
     );
+    if (lapse !== null || clientOnly || credential.grantId === null) {
+      return lapse;
+    }
+    // An OAuth grant's requests are refused while OAuth is off, so
+    // nothing it started acts either. Read as stored, never the fallback
+    // a KV outage gives, which would read as off.
+    return (await storedConfig(env)).oauthEnabled ? null : "oauth_off";
   } catch (error) {
-    log("warn", "credential not checked", errorFields(error));
+    if (about.kind === "saga") {
+      log("warn", "credential not checked", {
+        sagaRef: logRef(about.id),
+        ...errorFields(error),
+      });
+    } else {
+      log("warn", "credential not checked", {
+        changesetRef: logRef(about.id),
+        ...errorFields(error),
+      });
+    }
     return "unknown";
   }
 }

@@ -27,6 +27,7 @@
  * uses are protected; the rest stay private to their class.
  */
 
+import type { ClientBinding } from "../core/client-id";
 import { poolIndexOf } from "../core/ids";
 import { capture, DomainError, type Result } from "../core/errors";
 import type { TransferOutcome } from "../ledger/ledger";
@@ -434,13 +435,18 @@ export class Coordinator extends CoordinatorApprovals {
   }
 
   /**
-   * One saga of `client`'s; null for none (or another client's). An open
+   * One saga of `client`'s; null for none (or another client's, or, with
+   * `caller`, one an earlier client of the name started). An open
    * one has the alarm armed for it (a no-op when it is already), so that
    * a saga left with no alarm (an object evicted between recording it and
    * arming it) is woken by its agent's next look.
    */
-  async sagaStatus(id: string, client: string): Promise<SagaView | null> {
-    const saga = this.sagas.view(id, client);
+  async sagaStatus(
+    id: string,
+    client: string,
+    caller?: ClientBinding,
+  ): Promise<SagaView | null> {
+    const saga = this.sagas.view(id, client, caller);
     if (
       saga !== null &&
       (saga.state === "running" || saga.state === "compensating")
@@ -450,9 +456,16 @@ export class Coordinator extends CoordinatorApprovals {
     return saga;
   }
 
-  /** `client`'s sagas here, newest first; with `state`, only those. */
-  listSagas(client: string, state: SagaState | null): SagaView[] {
-    return this.sagas.list(client, state);
+  /**
+   * `client`'s sagas here (with `caller`, not those an earlier client of
+   * the name started), newest first; with `state`, only those.
+   */
+  listSagas(
+    client: string,
+    state: SagaState | null,
+    caller?: ClientBinding,
+  ): SagaView[] {
+    return this.sagas.list(client, state, caller);
   }
 
   /**
@@ -464,8 +477,9 @@ export class Coordinator extends CoordinatorApprovals {
     id: string,
     client: string,
     requestId: string,
+    caller?: ClientBinding,
   ): Promise<Result<{ cancelled: boolean; saga: SagaView }>> {
-    return this.cancelAs(id, client, requestId);
+    return this.cancelAs(id, client, requestId, caller);
   }
 
   /**
@@ -523,9 +537,15 @@ export class Coordinator extends CoordinatorApprovals {
     id: string,
     client: string | null,
     requestId: string,
+    caller?: ClientBinding,
   ): Promise<Result<{ cancelled: boolean; saga: SagaView }>> {
     const cancelled = capture(() =>
-      this.sagas.cancel(id, client, client === null ? "operator" : "agent"),
+      this.sagas.cancel(
+        id,
+        client,
+        client === null ? "operator" : "agent",
+        caller,
+      ),
     );
     if (!cancelled.ok) {
       return cancelled;
@@ -533,7 +553,7 @@ export class Coordinator extends CoordinatorApprovals {
     await this.armAlarm();
     await this.sagas.drive(id, requestId);
     await this.armAlarm();
-    const saga = this.sagas.view(id, client);
+    const saga = this.sagas.view(id, client, caller);
     if (saga === null) {
       return {
         ok: false,
@@ -611,18 +631,27 @@ export class Coordinator extends CoordinatorApprovals {
     idempotencyKey: string,
     client: string,
     branch?: string,
+    caller?: ClientBinding,
   ): boolean {
     return this.changesets.reserveDiscard(
       idempotencyKey,
       client,
       Date.now(),
       branch,
+      caller,
     );
   }
 
-  /** One change set of `client`'s; null for none (or another client's). */
-  changesetStatus(id: string, client: string): ChangesetView | null {
-    return this.changesets.view(id, client);
+  /**
+   * One change set of `client`'s; null for none (or another client's, or,
+   * with `caller`, one an earlier client of the name staged).
+   */
+  changesetStatus(
+    id: string,
+    client: string,
+    caller?: ClientBinding,
+  ): ChangesetView | null {
+    return this.changesets.view(id, client, caller);
   }
 
   /** One change set with its staged values, for an operator. Read-only. */
@@ -640,7 +669,9 @@ export class Coordinator extends CoordinatorApprovals {
    * reject): exactly one of approve, reject and expiry takes effect. An
    * approved change set's commit runs here before the answer, as far as
    * it can (the alarm finishes what it cannot). Idempotent: deciding one
-   * already decided answers where it stands, `decided: false`.
+   * already decided answers where it stands, `decided: false`. An approve
+   * of one an OAuth grant proposed while OAuth is off is refused
+   * (`forbidden`) and decides nothing.
    */
   async decideChangeset(
     id: string,
@@ -649,6 +680,12 @@ export class Coordinator extends CoordinatorApprovals {
     note: string | null = null,
     facts: GateFacts | null = null,
   ): Promise<Result<{ decided: boolean; changeset: ChangesetView }>> {
+    if (decision === "approve") {
+      const refusal = await this.changesets.approvalRefusal(id);
+      if (refusal !== null) {
+        return { ok: false, error: refusal };
+      }
+    }
     const decided = capture(() => this.changesets.decide(id, decision, note));
     if (!decided.ok) {
       return decided;

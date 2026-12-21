@@ -534,10 +534,8 @@ describe("POST /kv-undo", () => {
     let sends = 0;
     const response = await undoThrough(
       {
-        commitKeys: async (shard, ...args) => {
-          const answer = await shard.commitKeys(
-            ...(args as unknown as Parameters<Shard["commitKeys"]>),
-          );
+        commitKeys: async (shard, ...args: Parameters<Shard["commitKeys"]>) => {
+          const answer = await shard.commitKeys(...args);
           sends += 1;
           if (sends === 1) {
             throw lostAnswer();
@@ -560,7 +558,7 @@ describe("POST /kv-undo", () => {
     let sends = 0;
     const response = await undoThrough(
       {
-        commitKeys: async (shard, ...args) => {
+        commitKeys: async (shard, ...args: Parameters<Shard["commitKeys"]>) => {
           sends += 1;
           if (sends > 1) {
             return {
@@ -568,9 +566,7 @@ describe("POST /kv-undo", () => {
               error: { code: "transaction_conflict", reason: "changed" },
             };
           }
-          await shard.commitKeys(
-            ...(args as unknown as Parameters<Shard["commitKeys"]>),
-          );
+          await shard.commitKeys(...args);
           throw lostAnswer();
         },
       },

@@ -37,6 +37,8 @@ import { slotOf } from "../../src/slots/partition";
 import { runtimeNow } from "../support/clock";
 import type { Result } from "../../src/core/errors";
 import type { KvTxnOutcome } from "../../src/coordinator/kv-commits";
+import { liveGrant } from "../support/client-records";
+import { logRef } from "../../src/core/log";
 import { call, unique } from "../support/helpers";
 
 /** Fault rates a test changes as it goes. */
@@ -929,7 +931,7 @@ describe("the credential that started it", () => {
 
   it("takes no step through an OAuth grant while OAuth is off, and goes on once it is on", async () => {
     const key = `{${unique("off")}}:k`;
-    const grantId = unique("grant-id");
+    const grantId = await liveGrant("default");
     const id = await withEngine(env, async (engine) => {
       const base = submission([kvStep([{ key, value: "v" }])]);
       const started = engine.submit(
@@ -943,15 +945,62 @@ describe("the credential that started it", () => {
     expect(held.state).toBe("running");
     expect(held.steps[0]?.error?.reason).toContain("OAuth is turned off");
     expect(await read(key)).toBeNull();
-    // On again: the grant is checked, and this one (never made) does not
-    // stand, so the saga compensates rather than run on.
+    // On again: the grant still stands, and the saga goes on.
     await oauth(true);
     await withEngine(env, (engine) => engine.drive(id, "recovery"));
-    expect(await view(id)).toMatchObject({
-      state: "compensated",
-      cancel: "credential",
+    expect((await view(id)).state).toBe("completed");
+    expect((await read(key))?.value).toBe("v");
+  });
+
+  it("compensates at once, OAuth off or not, once its grant is revoked", async () => {
+    const key = `{${unique("off-gone")}}:k`;
+    const id = await withEngine(env, async (engine) => {
+      const base = submission([kvStep([{ key, value: "v" }])]);
+      const grantId = unique("never-made");
+      const started = engine.submit(
+        { ...base, credential: { ...base.credential, grantId } },
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
     });
-    expect(await read(key)).toBeNull();
+    const ended = await view(id);
+    expect(ended).toMatchObject({ state: "compensated", cancel: "credential" });
+    expect(ended.failure?.reason).toContain("grant_revoked");
+  });
+
+  it("names the saga in the log of a credential check that failed", async () => {
+    const warned = vi.spyOn(console, "warn").mockReturnValue(undefined);
+    try {
+      const id = await withEngine(
+        {
+          ...env,
+          BUDGET: new Proxy(env.BUDGET, {
+            get(): never {
+              throw new Error("unreachable");
+            },
+          }),
+        },
+        async (engine) => {
+          const base = submission([
+            kvStep([{ key: `{${unique("log")}}:k`, value: "v" }]),
+          ]);
+          const started = engine.submit(
+            { ...base, credential: { ...base.credential, grantId: "g" } },
+            "test",
+          );
+          await engine.drive(started.id, "test");
+          return started.id;
+        },
+      );
+      const lines = warned.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes("credential not checked"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(`"sagaRef":"${logRef(id)}"`);
+    } finally {
+      warned.mockRestore();
+    }
   });
 
   it("does not start a step while its records cannot be read, and runs it once they can", async () => {
@@ -1112,14 +1161,16 @@ describe("a delete a saga may have to undo", () => {
     const shards = new Proxy(env.SHARD, {
       get(target, property) {
         if (property !== "getByName") {
-          return Reflect.get(target, property) as unknown;
+          const value: unknown = Reflect.get(target, property);
+          return value;
         }
         return (name: string) => {
           const stub = target.getByName(name);
           return new Proxy(stub, {
             get(inner, method) {
               if (method !== "readKeysHeld") {
-                return Reflect.get(inner, method) as unknown;
+                const value: unknown = Reflect.get(inner, method);
+                return value;
               }
               return async (...args: Parameters<Shard["readKeysHeld"]>) => {
                 await put(other, "1");

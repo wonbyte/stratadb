@@ -6,7 +6,10 @@
 
 import { env } from "cloudflare:workers";
 import { CLIENT_RECORD_PREFIX } from "../../src/core/credentials";
+import { budgetStub } from "../../src/cluster/residency";
 import { clearClientCache, createClient } from "../../src/worker/clients";
+import { runtimeNow } from "./clock";
+import { unique } from "./helpers";
 
 /** A client record as KV holds it (src/worker/clients.ts ClientRecord). */
 export interface StoredClientRecord {
@@ -85,4 +88,25 @@ export async function asRecordBeforeIds(name: string): Promise<number> {
   const { id: _dropped, ...before } = await storedRecord(name);
   await putRecord(name, before);
   return before.createdAt;
+}
+
+/**
+ * A live OAuth grant of `client`'s, in its Budget object, as one its
+ * token approved. @returns its id, what a recorded credential names.
+ */
+export async function liveGrant(client: string): Promise<string> {
+  const id = unique("grant");
+  const later = runtimeNow() + 3_600_000;
+  await budgetStub(env, client).oauthImportGrant({
+    grantId: id,
+    oauthClientId: "oauth-client",
+    record: JSON.stringify({ id }),
+    tokens: {
+      accessHash: `${id}-access`,
+      refreshHash: `${id}-refresh`,
+      accessExpiresAt: later,
+      refreshExpiresAt: later,
+    },
+  });
+  return id;
 }

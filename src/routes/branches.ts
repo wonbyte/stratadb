@@ -40,6 +40,7 @@
  * on it (kv/branches.ts).
  */
 
+import { bindingOf } from "../core/client-id";
 import { sha256Hex } from "../core/digest";
 import { randomHex } from "../core/ids";
 import { DomainError, unwrap, type Result } from "../core/errors";
@@ -351,6 +352,7 @@ async function discardUnstaged(
         key,
         ctx.client,
         id,
+        bindingOf(ctx.clientId, ctx.clientCreatedAt),
       ),
   );
   if (!reserved) {
@@ -634,6 +636,7 @@ async function replayProposal(
       await coordinatorOfChangeset(ctx.env, changesetId).changesetStatus(
         changesetId,
         ctx.client,
+        bindingOf(ctx.clientId, ctx.clientCreatedAt),
       ),
   );
   if (changeset === null) {
