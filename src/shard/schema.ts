@@ -64,6 +64,7 @@ import type { Migration } from "../core/migrations";
 import {
   BRANCH_BASE_SEQ_MIGRATION_STATEMENTS,
   BRANCH_CLIENT_CREATED_MIGRATION_STATEMENTS,
+  BRANCH_CLIENT_ID_MIGRATION_STATEMENTS,
   BRANCH_REQUESTS_MIGRATION_STATEMENTS,
   BRANCHES_MIGRATION_STATEMENTS,
 } from "../kv/branches";
@@ -423,5 +424,15 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
     // neither reads nor writes; a row it writes is bound to the name
     // alone, as before (kv/branches.ts).
     statements: BRANCH_CLIENT_CREATED_MIGRATION_STATEMENTS,
+  },
+  {
+    version: 43,
+    name: "the id of the client a branch was made for",
+    // Expand only: nullable columns of kv_branches and kv_branch_requests
+    // (not shard data: no change-log triggers), which code from before
+    // neither reads nor writes; a row it writes keeps the client's
+    // creation time, which reads as the id derived from it
+    // (kv/branches.ts, src/core/client-id.ts).
+    statements: BRANCH_CLIENT_ID_MIGRATION_STATEMENTS,
   },
 ];

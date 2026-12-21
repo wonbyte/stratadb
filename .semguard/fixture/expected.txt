@@ -527,6 +527,10 @@ src/worker/auth.ts:51 admin-token-routes
 src/worker/auth.ts:51 data-routes-reach-objects-via-router
 src/worker/auth.ts:51 secrets-only-in-secretFor
 src/worker/auth.ts:7 constant-time-secret-compare
+src/worker/client-identity.ts:30 client-identity-by-id
+src/worker/client-identity.ts:31 client-identity-by-id
+src/worker/client-identity.ts:32 client-identity-by-id
+src/worker/client-identity.ts:33 client-identity-by-id
 test/clock-aliases.test.ts:13 tests-inject-time
 test/clock-aliases.test.ts:15 tests-inject-time
 test/clock-aliases.test.ts:17 tests-inject-time

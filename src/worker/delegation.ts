@@ -31,6 +31,7 @@
  */
 
 import { budgetFor, budgetName } from "../budget/budget";
+import { boundClientId, sameClient } from "../core/client-id";
 import { randomHex } from "../core/ids";
 import { CHILD_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
@@ -96,16 +97,32 @@ export interface ChildInfo {
 
 /**
  * A child's KV metadata: what its parent lists, and the parent record's
- * creation time (absent on tokens minted before it was kept there).
+ * id and creation time (absent on tokens minted before each was kept
+ * there).
  */
 interface ChildMetadata extends ChildInfo {
+  readonly parentClientId?: string;
   readonly parentCreatedAt?: number;
 }
 
 interface ChildRecord extends ChildInfo {
   readonly hash: string;
-  /** The parent's creation time: a parent created again revokes it. */
+  /**
+   * The parent's id (src/core/client-id.ts): a parent created again
+   * revokes it. Absent on a token minted before ids, which is bound by
+   * `parentCreatedAt` (the id derived from it).
+   */
+  readonly parentClientId?: string;
+  /** The parent's creation time, kept for the release before ids. */
   readonly parentCreatedAt: number;
+}
+
+/** The id of the client a child was minted under (client-id.ts). */
+function parentIdOf(child: {
+  readonly parentClientId?: unknown;
+  readonly parentCreatedAt?: unknown;
+}): string | null {
+  return boundClientId(child.parentClientId, child.parentCreatedAt);
 }
 
 /** Per-isolate copies of child records that exist. */
@@ -290,7 +307,9 @@ export async function mintChild(
     readonly name: string;
     readonly scope: ClientScope;
     readonly policy: ClientPolicy;
-    /** The authenticating client record's creation time, null for none. */
+    /** The authenticating client record's id, null for none. */
+    readonly id: string | null;
+    /** Its creation time, null for none. */
     readonly createdAt: number | null;
   },
   body: Record<string, unknown>,
@@ -336,17 +355,18 @@ export async function mintChild(
       `a minted token's budget must be within this token's: ${over}`,
     );
   }
-  // The creation time of the record the request authenticated with, not
-  // one read again by name: a child is bound to the client it was minted
-  // under, and a client deleted and created again since is another.
+  // The id of the record the request authenticated with, not one read
+  // again by name: a child is bound to the client it was minted under,
+  // and a client deleted and created again since is another.
+  const parentClientId = parent.id;
   const parentCreatedAt = parent.createdAt;
-  if (parentCreatedAt === null) {
+  if (parentClientId === null || parentCreatedAt === null) {
     throw new DomainError(
       "forbidden",
       "this client has no record to mint under",
     );
   }
-  const live = await listChildren(env, parent.name, parentCreatedAt);
+  const live = await listChildren(env, parent.name, parentClientId);
   if (live.length >= MAX_CHILDREN) {
     throw new DomainError(
       "forbidden",
@@ -377,13 +397,18 @@ export async function mintChild(
   const child: ChildRecord = {
     ...info,
     hash: await sha256Hex(token),
+    parentClientId,
     parentCreatedAt,
   };
   await env.CONFIG.put(keyOf(parent.name, id), JSON.stringify(child), {
     // KV deletes it a minute after it stops working; until then the
     // expiry check refuses it.
     expiration: Math.ceil(info.expiresAt / 1_000) + 60,
-    metadata: { ...info, parentCreatedAt } satisfies ChildMetadata,
+    metadata: {
+      ...info,
+      parentClientId,
+      parentCreatedAt,
+    } satisfies ChildMetadata,
   });
   return { ...info, token, delegatedFrom: parent.name };
 }
@@ -454,7 +479,7 @@ async function liveMetadata(
   return children.sort((a, b) => a.createdAt - b.createdAt);
 }
 
-/** What a parent is shown of a child: never `parentCreatedAt`. */
+/** What a parent is shown of a child: never its parent's id or time. */
 function infoOf(child: ChildMetadata): ChildInfo {
   return {
     id: child.id,
@@ -468,28 +493,31 @@ function infoOf(child: ChildMetadata): ChildInfo {
 
 /**
  * The live child tokens of `parent`, oldest first. Never a secret. Given
- * the parent record's creation time, a token an earlier client of the
- * same name minted is not listed (nor counted against MAX_CHILDREN); one
- * minted before the metadata kept that time is, as before.
+ * the parent record's id (client-id.ts), a token an earlier client of
+ * the same name minted is not listed (nor counted against MAX_CHILDREN);
+ * one minted before the metadata kept its parent's id or creation time
+ * is, as before.
  */
 export async function listChildren(
   env: Cloudflare.Env,
   parent: string,
-  parentCreatedAt: number | null = null,
+  parentClientId: string | null = null,
 ): Promise<ChildInfo[]> {
   return (await liveMetadata(env, parent))
-    .filter(
-      (child) =>
-        parentCreatedAt === null ||
-        child.parentCreatedAt === undefined ||
-        child.parentCreatedAt === parentCreatedAt,
-    )
+    .filter((child) => {
+      const bound = parentIdOf(child);
+      return (
+        parentClientId === null ||
+        bound === null ||
+        sameClient(bound, parentClientId)
+      );
+    })
     .map(infoOf);
 }
 
 /**
- * The live child tokens minted under the client record created at
- * `parentCreatedAt`: a token an earlier client of the same name minted
+ * The live child tokens minted under the client record of id
+ * `parentClientId` (client-id.ts): a token an earlier client of the same name minted
  * (left behind if its revocation did not finish) is not this one's, and
  * does not work for it either (`clientOfChildToken`). Reads the record
  * of a child whose metadata does not say: at most MAX_CHILDREN KV reads.
@@ -498,12 +526,12 @@ export async function listChildren(
 export async function childrenOfRecord(
   env: Cloudflare.Env,
   parent: string,
-  parentCreatedAt: number,
+  parentClientId: string,
 ): Promise<ChildInfo[]> {
   const children = await liveMetadata(env, parent);
   const records = await Promise.all(
     children.map((child) =>
-      child.parentCreatedAt === undefined
+      parentIdOf(child) === null
         ? env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), {
             type: "json",
           })
@@ -511,11 +539,11 @@ export async function childrenOfRecord(
     ),
   );
   return children
-    .filter(
-      (child, index) =>
-        (child.parentCreatedAt ?? records[index]?.parentCreatedAt) ===
-        parentCreatedAt,
-    )
+    .filter((child, index) => {
+      const record = records[index];
+      const bound = parentIdOf(child) ?? (record ? parentIdOf(record) : null);
+      return sameClient(bound, parentClientId);
+    })
     .map(infoOf);
 }
 
@@ -603,6 +631,7 @@ export async function clientOfChildToken(
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
   readonly delegation: Delegation;
+  readonly id: string;
   readonly createdAt: number;
 } | null> {
   const match = CHILD_TOKEN_PATTERN.exec(presented);
@@ -624,7 +653,7 @@ export async function clientOfChildToken(
   const parent = await clientByName(env, parentName, beforeLookup);
   if (
     parent === null ||
-    parent.createdAt !== record.parentCreatedAt ||
+    !sameClient(parent.id, parentIdOf(record)) ||
     scopeWithin(record.scope, parent.scope) !== null
   ) {
     return null;
@@ -634,6 +663,7 @@ export async function clientOfChildToken(
     scope: record.scope,
     // The parent's approvals bind the child; it delegates nothing.
     policy: { ...parent.policy, delegation: false },
+    id: parent.id,
     createdAt: parent.createdAt,
     delegation: {
       id: record.id,

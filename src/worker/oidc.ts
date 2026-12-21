@@ -42,6 +42,7 @@ import {
   type ClientPolicy,
   type ClientScope,
 } from "./clients";
+import { boundClientId, sameClient } from "../core/client-id";
 import { DomainError } from "../core/errors";
 import { log } from "../core/log";
 import { isObject } from "../core/validation";
@@ -88,15 +89,26 @@ export interface PinnedKey {
 }
 
 /**
- * A Worker's subject and the client it acts as. `createdAt` is the
- * client's, read when the binding was saved: a client deleted and created
- * again under the same name is another client, which the binding does not
- * name (until the operator saves it again).
+ * A Worker's subject and the client it acts as. `clientId` and
+ * `createdAt` are the client's (src/core/client-id.ts), read when the
+ * binding was saved: a client deleted and created again under the same
+ * name is another client, which the binding does not name (until the
+ * operator saves it again).
  */
 export interface SubjectBinding {
   readonly subject: string;
   readonly client: string;
-  /** Set by `saveOidcSettings`; a binding without it matches no client. */
+  /**
+   * Set by `saveOidcSettings`; absent in a binding saved before ids,
+   * which is bound by `createdAt` (the id derived from it). Never shown:
+   * GET /admin/oidc answers {@link publicOidcSettings}.
+   */
+  readonly clientId?: string;
+  /**
+   * Set by `saveOidcSettings` (kept for the release before ids, and as
+   * what the operator carries over); a binding with neither matches no
+   * client.
+   */
   readonly createdAt?: number;
 }
 
@@ -232,6 +244,25 @@ export async function validateOidcSettings(
   return { issuer, audience, keys: pinned, subjects: bound };
 }
 
+/**
+ * The settings as an operator is shown them: a binding's client id is
+ * internal (its `createdAt` says which client it was made for).
+ */
+export function publicOidcSettings(
+  settings: OidcSettings | null,
+): OidcSettings | null {
+  return settings === null
+    ? null
+    : {
+        ...settings,
+        subjects: settings.subjects.map((one): SubjectBinding => ({
+          subject: one.subject,
+          client: one.client,
+          ...(one.createdAt === undefined ? {} : { createdAt: one.createdAt }),
+        })),
+      };
+}
+
 /** Per-isolate copy of the settings (null: none are stored). */
 let cached: {
   readonly settings: OidcSettings | null;
@@ -282,6 +313,12 @@ export async function saveOidcSettings(
   env: Cloudflare.Env,
   validated: OidcSettings,
 ): Promise<OidcSettings> {
+  // Read only for a binding carried over (one that names a createdAt).
+  const stored = validated.subjects.some(
+    (binding) => binding.createdAt !== undefined,
+  )
+    ? await loadOidcSettings(env)
+    : null;
   const subjects = await Promise.all(
     validated.subjects.map(async (binding): Promise<SubjectBinding> => {
       const client = await clientByName(env, binding.client);
@@ -295,7 +332,7 @@ export async function saveOidcSettings(
       // saying so (by leaving createdAt out).
       if (
         binding.createdAt !== undefined &&
-        binding.createdAt !== client.createdAt
+        !sameClient(carriedClientId(stored, binding), client.id)
       ) {
         throw invalid(
           `client ${binding.client} was created again after this binding was made: leave out its createdAt to bind the new client`,
@@ -304,6 +341,7 @@ export async function saveOidcSettings(
       return {
         subject: binding.subject,
         client: binding.client,
+        clientId: client.id,
         createdAt: client.createdAt,
       };
     }),
@@ -313,6 +351,26 @@ export async function saveOidcSettings(
   generation += 1;
   cached = null;
   return settings;
+}
+
+/**
+ * The id of the client a binding carried over from GET was made for: the
+ * stored binding's of that subject and client, when the creation time the
+ * operator carried is that one's (GET shows the time, not the id), else
+ * the id derived from the time carried (a binding saved before ids).
+ */
+function carriedClientId(
+  stored: OidcSettings | null,
+  binding: SubjectBinding,
+): string | null {
+  const carried = boundClientId(undefined, binding.createdAt);
+  const before = stored?.subjects.find(
+    (one) => one.subject === binding.subject && one.client === binding.client,
+  );
+  return before !== undefined &&
+    sameClient(boundClientId(undefined, before.createdAt), carried)
+    ? boundClientId(before.clientId, before.createdAt)
+    : carried;
 }
 
 /** Turns OIDC tokens off. Idempotent. */
@@ -427,6 +485,7 @@ export async function clientOfOidcToken(
   readonly name: string;
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
+  readonly id: string;
   readonly createdAt: number;
 } | null> {
   const parts = JWT_PATTERN.exec(presented);
@@ -480,13 +539,17 @@ export async function clientOfOidcToken(
     return null;
   }
   const client = await clientByName(env, binding.client, beforeLookup);
-  if (client === null || client.createdAt !== binding.createdAt) {
+  if (
+    client === null ||
+    !sameClient(client.id, boundClientId(binding.clientId, binding.createdAt))
+  ) {
     return null;
   }
   return {
     name: client.name,
     scope: client.scope,
     policy: client.policy,
+    id: client.id,
     createdAt: client.createdAt,
   };
 }

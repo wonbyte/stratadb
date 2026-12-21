@@ -55,6 +55,7 @@
 
 import { budgetFor, budgetName, type Budget } from "../budget/budget";
 import type { OAuthRefusal, TokensToIssue } from "../budget/oauth-records";
+import { boundClientId, sameClient } from "../core/client-id";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
 import { withRetry } from "../core/retry";
@@ -339,7 +340,16 @@ export interface Grant {
   readonly id: string;
   /** The stratadb client whose token authorized it ("default": API_TOKEN). */
   readonly client: string;
-  /** That client's creation time; null for "default", which has no record. */
+  /**
+   * That client's id (src/core/client-id.ts); null for "default", which
+   * has no record. Absent from a grant made before ids, which is bound by
+   * `clientCreatedAt` (the id derived from it).
+   */
+  readonly clientId?: string | null;
+  /**
+   * That client's creation time; null for "default". Kept for the
+   * release before ids (expand-then-contract).
+   */
   readonly clientCreatedAt: number | null;
   /** The registered OAuth client it was issued to. */
   readonly oauthClientId: string;
@@ -518,15 +528,15 @@ export interface TokenSet {
  */
 async function standingPolicy(
   env: Cloudflare.Env,
-  client: string,
-  createdAt: number | null,
+  grant: Pick<Grant, "client" | "clientId" | "clientCreatedAt">,
   beforeLookup?: () => Promise<void>,
 ): Promise<ClientPolicy | null> {
-  if (client === DEFAULT_CLIENT) {
-    return createdAt === null ? NO_POLICY : null;
+  const bound = boundClientId(grant.clientId, grant.clientCreatedAt);
+  if (grant.client === DEFAULT_CLIENT) {
+    return bound === null ? NO_POLICY : null;
   }
-  const record = await clientByName(env, client, beforeLookup);
-  return record !== null && record.createdAt === createdAt
+  const record = await clientByName(env, grant.client, beforeLookup);
+  return record !== null && sameClient(record.id, bound)
     ? { ...record.policy, delegation: false }
     : null;
 }
@@ -643,9 +653,7 @@ async function checkIssued(
   grant: Grant,
   clientId: string,
 ): Promise<void> {
-  if (
-    (await standingPolicy(env, grant.client, grant.clientCreatedAt)) === null
-  ) {
+  if ((await standingPolicy(env, grant)) === null) {
     await revokeGrants(env, grant.client, grant.id);
     throw refusedGrant("the token that authorized this was revoked");
   }
@@ -930,7 +938,9 @@ export interface OAuthCaller {
   readonly policy: ClientPolicy;
   /** Its grant's id (not a secret), for the activity log. */
   readonly grantId: string;
-  /** The authorizing client's record's creation time; null for API_TOKEN. */
+  /** The authorizing client's record's id; null for API_TOKEN. */
+  readonly id: string | null;
+  /** That record's creation time; null for API_TOKEN. */
   readonly createdAt: number | null;
 }
 
@@ -970,7 +980,7 @@ export async function clientOfOAuthToken(
   ) {
     return null;
   }
-  const policy = await standingPolicy(env, grant.client, grant.clientCreatedAt);
+  const policy = await standingPolicy(env, grant);
   if (policy === null) {
     return null;
   }
@@ -980,6 +990,7 @@ export async function clientOfOAuthToken(
     scope: grant.scope,
     policy,
     grantId: grant.id,
+    id: boundClientId(grant.clientId, grant.clientCreatedAt),
     createdAt: grant.clientCreatedAt,
   };
 }

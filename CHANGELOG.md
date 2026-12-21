@@ -10,6 +10,27 @@ changes.
 
 ### Unreleased
 
+- **A client is told apart by a random id, not by its creation time.**
+  "The same client" was its name and its record's `createdAt`, so a
+  client deleted and created again in the same millisecond was taken for
+  the old one: its minted tokens, OIDC bindings, OAuth grants, the
+  credential a saga or change set recorded, and its branches stood for
+  the new one. Each new client record now has an id ("c" and 128 random
+  bits, `src/core/client-id.ts`); every binding records it, and is
+  compared by it alone. A record or binding from before has only a
+  creation time and reads as the id `t<createdAt>`, which no random id
+  equals, so old bindings of old clients stand as before. Branches keep
+  it in a nullable `client_id` column (shard migration 43, expand only).
+  No answer changes: the id is never shown. A new semguard rule,
+  `client-identity-by-id`, keeps a client's creation time from being
+  compared anywhere else (THREAT-MODEL.md, I87). Expand-then-contract:
+  the bindings still write the creation time (`parentCreatedAt`,
+  `clientCreatedAt`, `createdAt`, `client_created_at`) for the release
+  before; a later release can stop writing it (the contract step), as
+  nothing in this one reads it where an id is recorded. A binding the
+  release before makes during a rollback, to a client this release
+  created, records no id and stops standing once this release runs again.
+
 - **The MCP endpoint, the Coordinator and the saga engine split into
   smaller files, with no change in behaviour.** The MCP tools moved out
   of `src/routes/mcp.ts` into `mcp-tools.ts` and `mcp-tool-kit.ts`; the

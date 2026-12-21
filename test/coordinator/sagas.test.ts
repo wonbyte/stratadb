@@ -995,6 +995,55 @@ describe("the credential that started it", () => {
   });
 });
 
+describe("the client that started it", () => {
+  it("takes no step once its client is another of the same creation time, and runs for its own", async () => {
+    const createdAt = 3_000;
+    const ids = await withEngine(env, async (engine) => {
+      const started = [];
+      for (const [tag, recorded] of [
+        ["own", `c${"1".repeat(32)}`],
+        ["other", `c${"2".repeat(32)}`],
+      ] as const) {
+        const client = unique(`agent-${tag}`).toLowerCase();
+        // The client as it is now: id c111..., created at 3000.
+        // semguard: -typescript/no-await-in-loop -- one saga after another
+        await env.CONFIG.put(
+          `${CLIENT_RECORD_PREFIX}${client}`,
+          JSON.stringify({ id: `c${"1".repeat(32)}`, createdAt }),
+        );
+        const key = `{${unique(tag)}}:k`;
+        const base = submission([kvStep([{ key, value: "v" }])]);
+        const one = engine.submit(
+          {
+            ...base,
+            client,
+            credential: {
+              ...base.credential,
+              clientId: recorded,
+              clientCreatedAt: createdAt,
+            },
+          },
+          "test",
+        );
+        // semguard: -typescript/no-await-in-loop -- one saga after another
+        await engine.drive(one.id, "test");
+        started.push({ id: one.id, key });
+      }
+      return started;
+    });
+    const [own, other] = ids;
+    expect((await view(own?.id ?? "")).state).toBe("completed");
+    expect((await read(own?.key ?? ""))?.value).toBe("v");
+    const stopped = await view(other?.id ?? "");
+    expect(stopped).toMatchObject({
+      state: "compensated",
+      cancel: "credential",
+    });
+    expect(stopped.failure?.reason).toContain("client_deleted");
+    expect(await read(other?.key ?? "")).toBeNull();
+  });
+});
+
 describe("under random faults", () => {
   it("ends every saga completed or compensated, the keys to match", async () => {
     const random = seeded(20_261_218);

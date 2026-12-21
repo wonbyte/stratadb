@@ -285,8 +285,8 @@ and the docs site do not ship in the Worker.
     exact subject to: ES256 under a pinned key (stratadb fetches no keys, G3), the pinned issuer (never the
     `/federated` one) and audience, `iat` and `exp` present, at most an hour of lifetime and 60 seconds of
     skew; a Preview's or local development's subject never matches, and a deleted client revokes it for
-    good (a binding names the client's `createdAt`, so a client created again under the name is not
-    bound; a binding to a client that does not exist is refused).
+    good (a binding names the client's id and `createdAt`, so a client created again under the name is
+    not bound, I87; a binding to a client that does not exist is refused).
     Enforced: `src/worker/oidc.ts` `clientOfOidcToken`, called from `requireBearerToken` for `scope === "api"`
     only, and only `src/worker/oidc.ts` writes its settings (CONFIG `oidc`, `PUT /admin/oidc`); checked by
     semguard `admin-token-routes` (looked up only for the data scope; the settings writes are operator
@@ -319,6 +319,24 @@ and the docs site do not ship in the Worker.
     `header-reads-by-constant` and `log-fields-flat` (a flat `traceId` of a `Trace` or `RequestContext`),
     and by test/core/observability.test.ts ("trace id in the logs") and test/routes/mcp.test.ts ("MCP
     trace correlation").
+  - I87 A client deleted and created again under the same name is another client, even when both were
+    created in the same millisecond: nothing bound to the first (a minted token, a Workers OIDC binding,
+    an OAuth grant, a saga's or a change set's recorded credential, a branch and its `Idempotency-Key`
+    records) stands for the second. Each client record has a random id (`createClient`: "c" and 128
+    bits from `crypto.getRandomValues`), every binding records the id of the record its request
+    authenticated with, and they are compared by id alone. A record or a binding from before ids
+    (written before this release, or by the release before during a rollback) has only a creation time,
+    and reads as the id `t<createdAt>`, which no random id equals: an old binding of an old client still
+    stands for it, and stops once the client is created again. The id is internal: no answer shows it.
+    Accepted: a binding the release before makes, during a rollback, to a client this release created
+    records no id, so it stops standing once this release runs again (it fails closed). Enforced:
+    `src/core/client-id.ts` (`clientIdOf`, `boundClientId`, `sameClient`), `src/worker/clients.ts`,
+    `src/worker/delegation.ts`, `src/worker/oidc.ts`, `src/worker/oauth.ts`, `src/core/credentials.ts`
+    `credentialLapse`, `src/kv/branches.ts` (shard migration 43); checked by semguard
+    `client-identity-by-id` (a client's creation time is never compared outside `src/core/client-id.ts`),
+    and by test/worker/client-identity.test.ts and the "same millisecond" tests of
+    test/routes/branches.test.ts, test/routes/oauth.test.ts, test/routes/changesets.test.ts,
+    test/worker/oidc.test.ts and test/coordinator/sagas.test.ts.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes
@@ -788,7 +806,7 @@ and the docs site do not ship in the Worker.
     its client (its client's rate limit, idempotency keys, approvals), with its client's policy but
     `delegation` false: it cannot reach `/tokens` (no chains), and it cannot decide approvals (I32). It is
     stored only as a SHA-256 hash, compared in constant time (I3, I4), in Workers KV under its client's
-    name with the client record's creation time: deleting the client (which also deletes its minted
+    name with the client record's id (I87): deleting the client (which also deletes its minted
     tokens' records), creating it again, revoking the token or its expiry (at most 24 hours) ends it, each
     within the KV and cache propagation a client token's revocation has. `API_TOKEN` has no policy and
     cannot mint; an OIDC token cannot mint either (`requireMintingCredential`), since a child would outlive
@@ -886,8 +904,8 @@ and the docs site do not ship in the Worker.
     `constant-time-secret-compare`, `crypto-randomness`, `no-logged-secrets`.
   - I42 An OAuth access token opens only `POST /mcp` of the origin it was issued for, as the client whose
     token authorized it, while OAuth is on, its grant stands (not revoked, not reused), and that client
-    still exists with the creation time it had when it authorized (so deleting the client, or creating it
-    again, revokes every grant). It acts with that client's policy as it stands at each use (approvals,
+    still exists as the client it was when it authorized, by its id (so deleting the client, or creating
+    it again, revokes every grant, I87). It acts with that client's policy as it stands at each use (approvals,
     I32; budgets, I34: its tool calls reach `handleData`, so writes and transfers are counted and reads are
     not), never with delegation (I33), and its changes name that client (I28). It never opens a data route
     directly, `/tokens`, `/admin` (I2), or another deployment. Enforced: `src/worker/oauth.ts` `clientOfOAuthToken` (`standingPolicy`), `src/worker/delegation.ts`
@@ -1351,9 +1369,10 @@ and the docs site do not ship in the Worker.
     client's minted tokens and OAuth grants, which act as the client, each still within its own scope); for
     any other client, an expired branch or a prefix that is not the branch's, it answers
     `branch_not_found`, as for a branch that does not exist. A client deleted and made again under the same
-    name is another client: a branch, an `Idempotency-Key` record and the branch cap are bound to the
-    client record's creation time as well as its name (shard migration 42; rows from before it carry
-    none and keep the name alone). A proposal checks the keys it stages against the proposing token's
+    name is another client (I87): a branch, an `Idempotency-Key` record and the branch cap are bound to
+    the client record's id as well as its name (shard migration 43; a row from before it is bound by the
+    creation time migration 42 added, read as the id derived from it, and one from before that carries
+    neither and keeps the name alone). A proposal checks the keys it stages against the proposing token's
     scope again. Enforced: `src/routes/branches.ts`, `src/kv/branches.ts`
     `requireBranch`; checked by semguard `scoped-data-routes` and `data-routes-call-allowed-rpcs`; tested by
     test/routes/branches.test.ts ("stays in the token's scope and with its client", "is not the branch of
@@ -1596,7 +1615,7 @@ and the docs site do not ship in the Worker.
     policy holds waits for its approval (polled by a read, no ticket). Before every send the alarm checks
     maintenance mode and the client's gate: either makes the saga wait, without counting an attempt.
     Before every forward step the credential that started it must still stand (the client record of its
-    creation, the minted token unrevoked and unexpired, the OAuth grant, for `API_TOKEN` a value still set:
+    id, I87, the minted token unrevoked and unexpired, the OAuth grant, for `API_TOKEN` a value still set:
     a 64-bit fingerprint of the one presented is kept, `secretFingerprint`), or the saga compensates. While
     `oauthEnabled` is off a saga started through a grant takes no step (`credentialStanding`,
     `src/coordinator/gate.ts`, which a change set's apply uses too, I51). A

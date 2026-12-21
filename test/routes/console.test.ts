@@ -23,6 +23,7 @@ import {
 } from "../../src/routes/console-page";
 import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
 import { measure } from "../support/cost";
+import { OTHER_CLIENT_ID } from "../support/client-records";
 import { call, callAnonymous, unique } from "../support/helpers";
 import { startEarlyInWindow } from "../support/clock";
 
@@ -313,9 +314,10 @@ describe("GET /admin/clients/<name>: minted tokens", () => {
     const kept = await mint();
     const leftover = await mint();
     const legacy = await mint();
-    // As if an earlier client of the name had minted them and their
-    // revocation had not finished: one minted since the metadata kept
-    // the parent's creation time, one minted before (its record read).
+    // As if an earlier client of the name, created in the same
+    // millisecond, had minted them and their revocation had not finished:
+    // one minted since the metadata kept the parent's id, one minted
+    // before (its record read).
     for (const [id, inMetadata] of [
       [leftover, true],
       [legacy, false],
@@ -323,19 +325,26 @@ describe("GET /admin/clients/<name>: minted tokens", () => {
       const key = `token:${name}:${id}`;
       // semguard: -typescript/no-await-in-loop -- two tokens, one after the other
       const stored = await env.CONFIG.getWithMetadata<
-        { parentCreatedAt: number },
-        { parentCreatedAt?: number }
+        { parentCreatedAt: number; parentClientId: string },
+        { parentCreatedAt?: number; parentClientId?: string }
       >(key, "json");
       expect(stored.value).not.toBeNull();
-      const earlier = (stored.value?.parentCreatedAt ?? 0) - 1;
-      const { parentCreatedAt: _, ...metadata } = stored.metadata ?? {};
+      const {
+        parentCreatedAt: _time,
+        parentClientId: _id,
+        ...metadata
+      } = stored.metadata ?? {};
       // semguard: -typescript/no-await-in-loop -- two tokens, one after the other
       await env.CONFIG.put(
         key,
-        JSON.stringify({ ...stored.value, parentCreatedAt: earlier }),
+        JSON.stringify({ ...stored.value, parentClientId: OTHER_CLIENT_ID }),
         {
           metadata: inMetadata
-            ? { ...metadata, parentCreatedAt: earlier }
+            ? {
+                ...metadata,
+                parentCreatedAt: stored.value?.parentCreatedAt,
+                parentClientId: OTHER_CLIENT_ID,
+              }
             : metadata,
         },
       );

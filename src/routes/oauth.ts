@@ -562,14 +562,14 @@ async function authorizeDecision(ctx: RequestContext): Promise<Response> {
   }
   // The record whose hash matched the typed token, never one read again
   // by name, which may be a client created again since.
-  const createdAt = caller.clientCreatedAt;
   const code = await saveCode(ctx.env, {
     clientId: pending.clientId,
     redirectUri: pending.redirectUri,
     codeChallenge: pending.codeChallenge,
     grant: {
       client: caller.client,
-      clientCreatedAt: createdAt,
+      clientId: caller.clientId,
+      clientCreatedAt: caller.clientCreatedAt,
       oauthClientId: pending.clientId,
       oauthClientName: registration.clientName,
       scope,

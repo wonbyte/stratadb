@@ -225,6 +225,7 @@ async function route(ctx: RequestContext): Promise<Response> {
   ctx.policy = caller.policy;
   ctx.delegation = caller.delegation;
   ctx.grantId = caller.grantId;
+  ctx.clientId = caller.clientId;
   ctx.clientCreatedAt = caller.clientCreatedAt;
   ctx.secretFingerprint = caller.secretFingerprint;
   if (edge) {

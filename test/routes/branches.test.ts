@@ -30,6 +30,10 @@ import {
 import { clearSchemaCache } from "../../src/worker/schemas";
 import { shardStub } from "../support/cluster";
 import {
+  asRecordBeforeIds,
+  createdAgainInSameMillisecond,
+} from "../support/client-records";
+import {
   call,
   callAnonymous,
   callJson,
@@ -1206,6 +1210,112 @@ describe("who may use a branch", () => {
       "/branches",
       { prefix: `{${tag}}:`, ttlSeconds: 600 },
       { "idempotency-key": "make-once" },
+    );
+    expect(replay.status, await replay.clone().text()).toBe(201);
+    expect((await replay.json<Branch>()).id).not.toBe(branch.id);
+  });
+
+  it("is not the branch of a client made again in the same millisecond", async () => {
+    const tag = unique("same");
+    const prefix = `{${tag}}:`;
+    const key = `${prefix}k`;
+    const first = await createClient({ keys: [prefix] });
+    const made = await as(
+      first.token,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 600 },
+      { "idempotency-key": "make-same" },
+    );
+    expect(made.status, await made.clone().text()).toBe(201);
+    const branch = await made.json<Branch>();
+    expect((await branchPut(branch.id, key, "old", first.token)).status).toBe(
+      201,
+    );
+    // Another client, of the same creation time: only its id differs.
+    const second = await createdAgainInSameMillisecond(first.name);
+    expect((await errorOf(await branchGet(branch.id, key, second))).error).toBe(
+      "branch_not_found",
+    );
+    expect(
+      (await errorOf(await branchPut(branch.id, key, "new", second))).error,
+    ).toBe("branch_not_found");
+    const replay = await as(
+      second,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 600 },
+      { "idempotency-key": "make-same" },
+    );
+    expect(replay.status, await replay.clone().text()).toBe(201);
+    expect((await replay.json<Branch>()).id).not.toBe(branch.id);
+  });
+
+  it("keeps a branch made before client ids for its client, until it is made again", async () => {
+    const tag = unique("pre");
+    const prefix = `{${tag}}:`;
+    const key = `${prefix}k`;
+    const first = await createClient({ keys: [prefix] });
+    const createdAt = await asRecordBeforeIds(first.name);
+    const made = await as(
+      first.token,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 600 },
+      { "idempotency-key": "make-pre" },
+    );
+    expect(made.status, await made.clone().text()).toBe(201);
+    const branch = await made.json<Branch>();
+    expect((await branchPut(branch.id, key, "old", first.token)).status).toBe(
+      201,
+    );
+    // As a shard wrote the rows before migration 43: no client_id.
+    const rows = await runInDurableObject(
+      shardStub(initialOwner(key)),
+      (_instance, state) => {
+        const sql = state.storage.sql;
+        sql.exec(
+          "UPDATE kv_branches SET client_id = NULL WHERE id = ?",
+          branch.id,
+        );
+        sql.exec(
+          "UPDATE kv_branch_requests SET client_id = NULL WHERE branch = ?",
+          branch.id,
+        );
+        return sql
+          .exec<{
+            client_created_at: number | null;
+            client_id: string | null;
+          }>(
+            "SELECT client_created_at, client_id FROM kv_branches WHERE id = ?",
+            branch.id,
+          )
+          .toArray();
+      },
+    );
+    expect(rows).toEqual([{ client_created_at: createdAt, client_id: null }]);
+    expect(await (await branchGet(branch.id, key, first.token)).text()).toBe(
+      "old",
+    );
+    const replayed = await as(
+      first.token,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 600 },
+      { "idempotency-key": "make-pre" },
+    );
+    expect(replayed.status, await replayed.clone().text()).toBe(200);
+    expect((await replayed.json<Branch>()).id).toBe(branch.id);
+    const second = await createdAgainInSameMillisecond(first.name);
+    expect((await errorOf(await branchGet(branch.id, key, second))).error).toBe(
+      "branch_not_found",
+    );
+    const replay = await as(
+      second,
+      "POST",
+      "/branches",
+      { prefix, ttlSeconds: 600 },
+      { "idempotency-key": "make-pre" },
     );
     expect(replay.status, await replay.clone().text()).toBe(201);
     expect((await replay.json<Branch>()).id).not.toBe(branch.id);
