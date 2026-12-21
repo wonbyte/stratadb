@@ -17,6 +17,12 @@ changes.
   check, `credentialStanding` (`src/coordinator/gate.ts`): the change set
   stays `approved` and is tried again later, as when its credential
   cannot be read.
+- **Budget tests no longer depend on the time of day.** The saga
+  budget tests and the agent evaluation's `budget_exceeded` scenario
+  spent a budget without the start-early wait the other budget tests use
+  (`startEarlyInBudgetWindow`), so one that ran across the end of an hour
+  or a UTC day could fail. They now wait, when needed, until the window
+  has room.
 - **A warning ratchet for semguard.** The packs' warnings failed
   nothing, so a new one (a cast, a nested closure) went unseen unless the
   count was compared by hand. `scripts/semguard.sh check` now fails on a

@@ -43,6 +43,7 @@ import {
   type ErrorCode,
 } from "../../src/core/errors";
 import { slotOf } from "../../src/slots/partition";
+import { startEarlyInBudgetWindow } from "./clock";
 import { ERROR_GUIDANCE, toErrorResponse } from "../../src/worker/http";
 import { caller, type Fetch } from "../../scripts/agents-local.mjs";
 
@@ -738,6 +739,9 @@ const LIVE: readonly Scenario[] = [
     name: "a write past the client's write budget: wait until the window resets",
     maxSteps: 1,
     async play(c) {
+      // Both writes in one hour's window, and the refusal not in its last
+      // second, whenever the evaluation runs (CI met 18:59:59 UTC).
+      await startEarlyInBudgetWindow();
       const { token } = await c.client({
         policy: { budget: { writesPerHour: 1 } },
       });
