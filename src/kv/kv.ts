@@ -286,10 +286,11 @@ export const KV_COMMIT_NOTES_MIGRATION_STATEMENTS: Migration["statements"] = [
  * commit can tell "never written since" from "written and deleted again"
  * (writtenSince). Expand only: a new table, which code from before never
  * reads; under it a hold protects nothing, and the commit check, finding
- * the slot's floor above `since`, refuses rather than guess. Not logged,
- * not backed up and not moved with a slot (a hold is a fact about this
- * shard's own garbage collection): it is dropped with its slot
- * (slot-data.ts purgeSlot), and swept by a later hold once past `until`.
+ * the slot's floor above `since`, refuses rather than guess. Not logged
+ * and not backed up (a hold is a fact about this shard's own garbage
+ * collection): it is dropped with its slot or its range (slot-data.ts
+ * purgeSlot, purgeRange), and swept by a later hold once past `until`.
+ * Moved with a slot only for the keys of its branches (importAbsentHold).
  */
 export const ABSENT_HOLDS_MIGRATION_STATEMENTS: Migration["statements"] = [
   `CREATE TABLE kv_absent_holds (
@@ -319,10 +320,12 @@ export const MAX_ABSENT_HOLD_MS =
  * `since` (collectGarbage), which writtenSince needs. Repeating it, or
  * holding a key held already, keeps the earliest `since` and the latest
  * `until`; a hold already past its time kept nothing since it ended, so
- * it is replaced, not widened. Sweeps some of the slot's expired holds. Only for `since` at
- * or above the slot's floor: below it,
- * versions written since may be gone already, and the hold could prove
- * nothing (callers hold at the snapshot they just read).
+ * it is replaced, not widened. Sweeps some of the slot's expired holds.
+ *
+ * A new hold needs a `since` at or above the slot's floor: below it,
+ * versions written since may be gone already, and it could prove nothing.
+ * A standing one from `since` or before kept them all whatever the floor
+ * did, so it is extended there too.
  */
 export function holdAbsent(
   sql: SqlStorage,
@@ -332,9 +335,7 @@ export function holdAbsent(
   until: number,
   now: number,
 ): void {
-  if (since < readSlotMeta(sql, slot).snapshotFloor) {
-    return;
-  }
+  const provable = since >= readSlotMeta(sql, slot).snapshotFloor;
   // Holds past their time keep nothing (collectGarbage, writtenSince
   // compare `until`); the next hold sweeps some, so that writes pay
   // nothing for them.
@@ -347,19 +348,88 @@ export function holdAbsent(
     GC_BATCH_ROWS,
   );
   for (const key of keys) {
-    sql.exec(
-      `INSERT INTO kv_absent_holds (key, slot, since, until) VALUES (?, ?, ?, ?)
-       ON CONFLICT (key) DO UPDATE
-         SET slot = excluded.slot,
-             since = CASE WHEN until <= ? THEN excluded.since
-                          ELSE MIN(since, excluded.since) END,
-             until = MAX(until, excluded.until)`,
-      key,
-      slot,
-      since,
-      until,
-      now,
-    );
+    if (provable) {
+      putHold(sql, slot, key, since, until, now);
+    } else {
+      sql.exec(
+        `UPDATE kv_absent_holds SET until = MAX(until, ?)
+         WHERE key = ? AND since <= ? AND until > ?`,
+        until,
+        key,
+        since,
+        now,
+      );
+    }
+  }
+}
+
+/** Stores a hold that is known to keep every version since `since`. */
+function putHold(
+  sql: SqlStorage,
+  slot: number,
+  key: string,
+  since: number,
+  until: number,
+  now: number,
+): void {
+  sql.exec(
+    `INSERT INTO kv_absent_holds (key, slot, since, until) VALUES (?, ?, ?, ?)
+     ON CONFLICT (key) DO UPDATE
+       SET slot = excluded.slot,
+           since = CASE WHEN until <= ? THEN excluded.since
+                        ELSE MIN(since, excluded.since) END,
+           until = MAX(until, excluded.until)`,
+    key,
+    slot,
+    since,
+    until,
+    now,
+  );
+}
+
+/** A hold in transit with a slot (holdAbsent). */
+export interface AbsentHold {
+  readonly since: number;
+  readonly until: number;
+}
+
+/** The hold standing on `key` that keeps what was written after `since`. */
+export function standingHold(
+  sql: SqlStorage,
+  key: string,
+  since: number,
+  now: number,
+): AbsentHold | null {
+  return (
+    sql
+      .exec<{ since: number; until: number }>(
+        "SELECT since, until FROM kv_absent_holds WHERE key = ? AND since <= ? AND until > ?",
+        key,
+        since,
+        now,
+      )
+      .toArray()[0] ?? null
+  );
+}
+
+/**
+ * Takes over a hold that stood on a slot's source when it was frozen
+ * (branches.ts importBranches), whatever the slot's floor is: the source
+ * kept every version of the key written after `since`, and the move
+ * copied every version the source had, so the hold proves here what it
+ * proved there. Only from a move's or a carve's frozen pass, whose copy
+ * is whole by then and is not served, or collected, before it is.
+ */
+export function importAbsentHold(
+  sql: SqlStorage,
+  slot: number,
+  key: string,
+  hold: AbsentHold,
+  now: number,
+): void {
+  if (hold.until > now) {
+    const until = Math.min(hold.until, now + MAX_ABSENT_HOLD_MS);
+    putHold(sql, slot, key, hold.since, until, now);
   }
 }
 
@@ -384,15 +454,7 @@ export function writtenSince(
   if (latest !== null && latest > since) {
     return true;
   }
-  const held =
-    sql
-      .exec(
-        "SELECT 1 FROM kv_absent_holds WHERE key = ? AND since <= ? AND until > ?",
-        key,
-        since,
-        now,
-      )
-      .toArray().length > 0;
+  const held = standingHold(sql, key, since, now) !== null;
   return !held && readSlotMeta(sql, slotOf(key)).snapshotFloor > since;
 }
 
@@ -1367,69 +1429,84 @@ export function collectGarbage(
     superseded_seq: number | null;
     blob: string | null;
   };
+  let floor = 0;
+  let collected = 0;
+  const collect = (rows: readonly GcRow[]): void => {
+    collected += rows.length;
+    for (const row of rows) {
+      sql.exec(
+        "DELETE FROM kv_versions WHERE key = ? AND seq = ?",
+        row.key,
+        row.seq,
+      );
+      if (row.blob !== null) {
+        trashBlob(sql, row.blob, now);
+      }
+      // Snapshots before the superseding commit needed this version. A
+      // current one (a tombstone, a value past its time-to-live) was needed
+      // by the change feed from any cursor below its own commit (see
+      // readChanges): a key's only version, expired, has no predecessor
+      // whose collection raised the floor to it already.
+      floor = Math.max(floor, row.superseded_seq ?? row.seq);
+    }
+  };
   // Collect superseded versions first using kv_versions_by_superseded.
   // Current tombstones and expired values are only collected once no
-  // superseded versions past retention remain in the slot, so a batch can
-  // never delete a tombstone or expired version before a superseded version
-  // of the same key (which would resurrect the older value).
-  const expired = sql
-    .exec<GcRow>(
-      `SELECT key, seq, superseded_seq, blob FROM kv_versions
-       WHERE slot = ? AND superseded_at IS NOT NULL AND superseded_at < ?
-       ORDER BY superseded_at LIMIT ?`,
-      slot,
-      cutoff,
-      GC_BATCH_ROWS,
-    )
-    .toArray();
-  if (expired.length < GC_BATCH_ROWS) {
-    const tombstones = sql
+  // superseded versions past retention remain in the slot, and only when
+  // no older version of the same key is left at all: collecting one
+  // before an older version would bring the older value back. The times
+  // alone do not say so: a clock that stepped back (the object, or its
+  // slot, went to another machine) can stamp a delete before the
+  // version it replaced was superseded.
+  collect(
+    sql
       .exec<GcRow>(
         `SELECT key, seq, superseded_seq, blob FROM kv_versions
+       WHERE slot = ? AND superseded_at IS NOT NULL AND superseded_at < ?
+       ORDER BY superseded_at LIMIT ?`,
+        slot,
+        cutoff,
+        GC_BATCH_ROWS,
+      )
+      .toArray(),
+  );
+  if (collected < GC_BATCH_ROWS) {
+    collect(
+      sql
+        .exec<GcRow>(
+          `SELECT key, seq, superseded_seq, blob FROM kv_versions
          WHERE slot = ? AND superseded_seq IS NULL AND value IS NULL
            AND written_at < ?
            AND NOT EXISTS (
              SELECT 1 FROM kv_absent_holds h
              WHERE h.key = kv_versions.key AND h.since < kv_versions.seq
                AND h.until > ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM kv_versions older
+             WHERE older.key = kv_versions.key
+               AND older.seq < kv_versions.seq)
          ORDER BY written_at LIMIT ?`,
-        slot,
-        cutoff,
-        now,
-        GC_BATCH_ROWS - expired.length,
-      )
-      .toArray();
-    expired.push(...tombstones);
-  }
-  if (expired.length < GC_BATCH_ROWS) {
-    const ttlExpired = sql
-      .exec<GcRow>(
-        TTL_EXPIRED_SQL,
-        slot,
-        cutoff,
-        cutoff,
-        now,
-        GC_BATCH_ROWS - expired.length,
-      )
-      .toArray();
-    expired.push(...ttlExpired);
-  }
-  let floor = 0;
-  for (const row of expired) {
-    sql.exec(
-      "DELETE FROM kv_versions WHERE key = ? AND seq = ?",
-      row.key,
-      row.seq,
+          slot,
+          cutoff,
+          now,
+          GC_BATCH_ROWS - collected,
+        )
+        .toArray(),
     );
-    if (row.blob !== null) {
-      trashBlob(sql, row.blob, now);
-    }
-    // Snapshots before the superseding commit needed this version. A
-    // current one (a tombstone, a value past its time-to-live) was needed
-    // by the change feed from any cursor below its own commit (see
-    // readChanges): a key's only version, expired, has no predecessor
-    // whose collection raised the floor to it already.
-    floor = Math.max(floor, row.superseded_seq ?? row.seq);
+  }
+  if (collected < GC_BATCH_ROWS) {
+    collect(
+      sql
+        .exec<GcRow>(
+          TTL_EXPIRED_SQL,
+          slot,
+          cutoff,
+          cutoff,
+          now,
+          GC_BATCH_ROWS - collected,
+        )
+        .toArray(),
+    );
   }
   if (floor > 0) {
     sql.exec(
@@ -1462,6 +1539,9 @@ export const TTL_EXPIRED_SQL = `SELECT key, seq, superseded_seq, blob FROM kv_ve
       SELECT 1 FROM kv_absent_holds h
       WHERE h.key = kv_versions.key AND h.since < kv_versions.seq
         AND h.until > ?)
+    AND NOT EXISTS (
+      SELECT 1 FROM kv_versions older
+      WHERE older.key = kv_versions.key AND older.seq < kv_versions.seq)
   LIMIT ?`;
 
 /**

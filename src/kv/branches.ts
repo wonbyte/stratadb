@@ -61,6 +61,7 @@ import {
   compareKeys,
   CLIENT_KEY_RETENTION_MS,
   holdAbsent,
+  importAbsentHold,
   MAX_ABSENT_HOLD_MS,
   MAX_SCAN_LIMIT,
   MAX_TXN_WRITES,
@@ -68,7 +69,9 @@ import {
   prefixUpperBound,
   readKeys,
   scanKeys,
+  standingHold,
   writtenSince,
+  type AbsentHold,
   type KvItem,
   type ReadOptions,
 } from "./kv";
@@ -1369,6 +1372,11 @@ export interface BranchRecord {
     readonly baseVersion: number | null;
     /** BranchEntry.baseSeq; absent from an older shard. */
     readonly baseSeq?: number;
+    /**
+     * The hold that keeps what was written to the key since `baseSeq`
+     * (kv.ts holdAbsent). Absent when none stood, and from an older shard.
+     */
+    readonly hold?: AbsentHold;
     readonly version: number;
     readonly outcome: string;
     readonly idempotencyKey: string;
@@ -1410,6 +1418,7 @@ export function exportBranches(
   range: { readonly from: string; readonly to: string | null },
   afterId: string,
   maxBytes: number,
+  now: number,
 ): {
   readonly branches: readonly BranchRecord[];
   readonly next: string | null;
@@ -1433,17 +1442,24 @@ export function exportBranches(
     if (branches.length > 0 && bytes >= maxBytes) {
       return { branches, next: branches[branches.length - 1]?.id ?? null };
     }
-    const keys = [...entryRows(sql, row.id, null).values()].map((entry) => ({
-      key: entry.key,
-      value: entry.value,
-      ttlMs: entry.ttl_ms,
-      baseVersion: entry.base_version,
-      ...(entry.base_seq === null ? {} : { baseSeq: entry.base_seq }),
-      version: entry.version,
-      outcome: entry.outcome,
-      idempotencyKey: entry.idempotency_key,
-      fingerprint: entry.fingerprint,
-    }));
+    const keys = [...entryRows(sql, row.id, null).values()].map((entry) => {
+      const hold =
+        entry.base_seq === null
+          ? null
+          : standingHold(sql, entry.key, entry.base_seq, now);
+      return {
+        key: entry.key,
+        value: entry.value,
+        ttlMs: entry.ttl_ms,
+        baseVersion: entry.base_version,
+        ...(entry.base_seq === null ? {} : { baseSeq: entry.base_seq }),
+        ...(hold === null ? {} : { hold }),
+        version: entry.version,
+        outcome: entry.outcome,
+        idempotencyKey: entry.idempotency_key,
+        fingerprint: entry.fingerprint,
+      };
+    });
     branches.push({
       id: row.id,
       prefix: row.prefix,
@@ -1514,10 +1530,14 @@ export function importBranches(
         entry.fingerprint,
       );
     }
-    // Holds are each shard's own (kv.ts holdAbsent), and the source's
-    // went with the slot: hold again what this branch read absent. The
-    // slot's versions came with it, from the same sequence on.
+    // The source's holds of what this branch read absent stand here too
+    // (kv.ts importAbsentHold), and are held on for the branch. From an
+    // older source, which sends none, a key is held again when the slot's
+    // floor still allows it; else its proposal is refused, not guessed.
     for (const entry of branch.keys) {
+      if (entry.hold !== undefined) {
+        importAbsentHold(sql, slot, entry.key, entry.hold, now);
+      }
       if (entry.baseVersion === null && entry.baseSeq !== undefined) {
         holdAbsent(
           sql,

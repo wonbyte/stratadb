@@ -31,6 +31,9 @@ import {
   newChaosStats,
   type ChaosStats,
 } from "../support/chaos";
+import { collectGarbage, VERSION_RETENTION_MS } from "../../src/kv/kv";
+import type { Shard } from "../../src/shard/shard";
+import { slotOf } from "../../src/slots/partition";
 import { runtimeNow } from "../support/clock";
 import type { Result } from "../../src/core/errors";
 import type { KvTxnOutcome } from "../../src/coordinator/kv-commits";
@@ -1095,5 +1098,69 @@ describe("under random faults", () => {
       }
     }
     expect(stats.droppedResponses + stats.duplicates).toBeGreaterThan(0);
+  });
+});
+
+describe("a delete a saga may have to undo", () => {
+  it("is held from its own sequence, so a write between them does not lose it", async () => {
+    const tag = `{${unique("undel")}}`;
+    const [key, other, next] = [`${tag}:k`, `${tag}:other`, `${tag}:next`];
+    await put(key, "original");
+    await put(other, "0");
+    // Someone writes another key of the slot between the delete and the
+    // hold, and again after; its history is then collected.
+    const shards = new Proxy(env.SHARD, {
+      get(target, property) {
+        if (property !== "getByName") {
+          return Reflect.get(target, property) as unknown;
+        }
+        return (name: string) => {
+          const stub = target.getByName(name);
+          return new Proxy(stub, {
+            get(inner, method) {
+              if (method !== "readKeysHeld") {
+                return Reflect.get(inner, method) as unknown;
+              }
+              return async (...args: Parameters<Shard["readKeysHeld"]>) => {
+                await put(other, "1");
+                const held = await stub.readKeysHeld(...args);
+                await put(other, "2");
+                await runInDurableObject(stub, (_instance: Shard, state) =>
+                  state.storage.transactionSync(() =>
+                    collectGarbage(
+                      state.storage.sql,
+                      slotOf(tag),
+                      runtimeNow() + 2 * VERSION_RETENTION_MS,
+                    ),
+                  ),
+                );
+                return held;
+              };
+            },
+          });
+        };
+      },
+    });
+    const id = await withEngine({ ...env, SHARD: shards }, async (engine) => {
+      const started = engine.submit(
+        submission([
+          kvStep([{ key, value: null }]),
+          {
+            ...kvStep([{ key: next, value: "x" }]),
+            action: {
+              kind: "kv",
+              reads: [{ key: next, version: 7 }],
+              writes: [{ key: next, value: "x", ttlMs: null }],
+            },
+          },
+        ]),
+        "test",
+      );
+      await engine.drive(started.id, "test");
+      return started.id;
+    });
+    // The second step is refused, and the first one's delete undone.
+    expect((await view(id)).state).toBe("compensated");
+    expect((await read(key))?.value).toBe("original");
   });
 });

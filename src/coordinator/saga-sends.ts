@@ -278,18 +278,28 @@ export abstract class SagaSends extends SagaStore {
    * Holds the keys a restore step deleted (kv.ts holdAbsent) while the
    * saga may still compensate it, so that garbage collection keeps what
    * is written to them after and the compensation's "never written
-   * since" can be answered. Best effort: with no hold the check refuses
+   * since" can be answered: from each delete's own sequence, which is
+   * what the compensation asks about. Best effort: with no hold the check refuses
    * once the slot's floor has passed the delete (kv.ts writtenSince),
    * and the saga is stuck rather than undo a write it cannot rule out.
    */
   protected async holdDeleted(row: SagaRow, result: StepResult): Promise<void> {
-    const keys = Object.keys(result.deletedAt ?? {});
+    const deletedAt = result.deletedAt ?? {};
+    const keys = Object.keys(deletedAt);
     if (keys.length === 0) {
       return;
     }
     try {
       await callEachSlotPart(this.env, keys, (shard, group) =>
-        shard.readKeysHeld(group, row.expires_at + ABSENT_HOLD_GRACE_MS),
+        shard.readKeysHeld(
+          group,
+          row.expires_at + ABSENT_HOLD_GRACE_MS,
+          Object.fromEntries(
+            group.flatMap((key) =>
+              deletedAt[key] === undefined ? [] : [[key, deletedAt[key]]],
+            ),
+          ),
+        ),
       );
     } catch (error) {
       log("warn", "saga could not hold its deleted keys", {

@@ -144,6 +144,11 @@ export interface LeaseRecord {
   readonly token: number;
   readonly expiresAt: number;
   readonly acquiredAt: number;
+  /**
+   * Who acquired it, for its token (kv/keyed.ts ownedByAnother). Absent
+   * from older senders: no one known, which binds nothing.
+   */
+  readonly acquiredBy?: string | null;
 }
 
 /** A queue item in transit (see kv/queues.ts). */
@@ -157,6 +162,8 @@ export interface QueueItemRecord {
   readonly claimToken: number | null;
   readonly dead: number;
   readonly enqueuedAt: number;
+  /** Who claimed it, as LeaseRecord.acquiredBy. Absent from older senders. */
+  readonly claimedBy?: string | null;
 }
 
 /**
@@ -662,8 +669,10 @@ function exportLeases(
       token: number;
       expires_at: number;
       acquired_at: number;
+      acquired_by: string | null;
     }>(
-      `SELECT name, holder, token, expires_at, acquired_at FROM leases
+      `SELECT name, holder, token, expires_at, acquired_at, acquired_by
+       FROM leases
        WHERE slot = ? AND name > ? AND name >= ? AND (? IS NULL OR name < ?)
        ORDER BY name LIMIT ?`,
       slot,
@@ -680,6 +689,7 @@ function exportLeases(
       token: row.token,
       expiresAt: row.expires_at,
       acquiredAt: row.acquired_at,
+      acquiredBy: row.acquired_by,
     }));
   const last = leases.at(-1);
   const next: SlotCursor | null =
@@ -713,9 +723,10 @@ function exportQueueItems(
     claim_token: number | null;
     dead: number;
     enqueued_at: number;
+    claimed_by: string | null;
   }>(
     `SELECT queue, id, value, attempts, max_attempts, visible_at,
-            claim_token, dead, enqueued_at
+            claim_token, dead, enqueued_at, claimed_by
      FROM queue_items
      WHERE slot = ? AND (queue, id) > (?, ?)
        AND queue >= ? AND (? IS NULL OR queue < ?)
@@ -742,6 +753,7 @@ function exportQueueItems(
       claimToken: row.claim_token,
       dead: row.dead,
       enqueuedAt: row.enqueued_at,
+      claimedBy: row.claimed_by,
     });
     bytes += row.queue.length + row.value.length + 64;
   }
@@ -917,7 +929,14 @@ function exportBranchPage(
   afterId: string,
   range: KeyRange,
 ): SlotPage {
-  const page = exportBranches(sql, slot, range, afterId, EXPORT_PAGE_BYTES);
+  const page = exportBranches(
+    sql,
+    slot,
+    range,
+    afterId,
+    EXPORT_PAGE_BYTES,
+    Date.now(),
+  );
   return {
     ...EMPTY_PAGE,
     branches: page.branches,
@@ -1059,22 +1078,23 @@ export function importSlotPage(
   for (const row of page.leases ?? []) {
     sql.exec(
       `INSERT OR REPLACE INTO leases
-         (name, slot, holder, token, expires_at, acquired_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (name, slot, holder, token, expires_at, acquired_at, acquired_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       row.name,
       slot,
       row.holder,
       row.token,
       row.expiresAt,
       row.acquiredAt,
+      row.acquiredBy ?? null,
     );
   }
   for (const row of page.queueItems ?? []) {
     sql.exec(
       `INSERT OR REPLACE INTO queue_items
          (queue, id, slot, value, attempts, max_attempts, visible_at,
-          claim_token, dead, enqueued_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          claim_token, dead, enqueued_at, claimed_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       row.queue,
       row.id,
       slot,
@@ -1085,6 +1105,7 @@ export function importSlotPage(
       row.claimToken,
       row.dead,
       row.enqueuedAt,
+      row.claimedBy ?? null,
     );
   }
   for (const row of page.lostLegs ?? []) {
@@ -1134,8 +1155,8 @@ export function purgeSlot(sql: SqlStorage, slot: number): number {
 
 /**
  * Deletes the rows of the keys under a carve's range from a slot that
- * gave them up (placement-carve.ts): their versions, leases and queue
- * items, and its branches (kv/branches.ts), which the carve's frozen
+ * gave them up (placement-carve.ts): their versions, holds, leases and
+ * queue items, and its branches (kv/branches.ts), which the carve's frozen
  * pass copied. The slot's idempotency
  * records and ledger stay. Must run inside `transactionSync` with the
  * carve's release.
@@ -1147,6 +1168,15 @@ export function purgeRange(
 ): void {
   sql.exec(
     "DELETE FROM kv_versions WHERE slot = ? AND key >= ? AND (? IS NULL OR key < ?)",
+    slot,
+    range.from,
+    range.to,
+    range.to,
+  );
+  // As purgeSlot's: a key that comes back must not find a hold that kept
+  // nothing while it was away.
+  sql.exec(
+    "DELETE FROM kv_absent_holds WHERE slot = ? AND key >= ? AND (? IS NULL OR key < ?)",
     slot,
     range.from,
     range.to,
