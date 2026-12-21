@@ -1,5 +1,5 @@
 /**
- * The sagas' tables and the coordinator's alarm (src/coordinator/sagas.ts,
+ * The sagas' tables and the coordinator's alarm (src/coordinator/saga-store.ts,
  * src/coordinator/coordinator.ts `armAlarm`, `agentsDue`): an object that
  * never had a saga has no saga tables, whatever its alarm or an operator's
  * listing does; an object fresh after an eviction still wakes the sagas

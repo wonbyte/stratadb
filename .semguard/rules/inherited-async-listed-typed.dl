@@ -6,8 +6,8 @@
 % callback and not waited for lets the transaction commit without the
 % work it does; THREAT-MODEL.md, I8, I10, I17). This rule reads the
 % project's facts and keeps that list complete: a method of a class of
-% src/ that a class of another file extends (the Shard's and the
-% Directory's chains), whose declaration names the `Promise` type, and
+% src/ that a class of another file extends (the Shard's, the
+% Directory's, the Coordinator's and the saga engine's chains), whose declaration names the `Promise` type, and
 % that a method of a class descending from it, in another file, calls,
 % has its name in `inherited_async` below, which must be the same list
 % as no-await-in-transactionSync.dl's (scripts/semguard-fixture.mjs
@@ -32,6 +32,10 @@ inherited_async(runFeeds). inherited_async(syncFeeds). inherited_async(requireFe
 inherited_async(syncSuspensions). inherited_async(requireSuspensionsAt).
 inherited_async(prepareCopies).
 inherited_async(publishSearchPrefixes). inherited_async(armBranchExpiry).
+inherited_async(armAlarm). inherited_async(drive). inherited_async(recover).
+inherited_async(run). inherited_async(propose).
+inherited_async(issue). inherited_async(holdDeleted). inherited_async(stillAwaiting).
+inherited_async(readItems).
 
 % A class that extends a class of another file: the base is named on the
 % line the class is declared on.

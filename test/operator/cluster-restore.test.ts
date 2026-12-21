@@ -305,7 +305,7 @@ describe("cluster-wide consistent restore", () => {
     const left = uniqueOnShard("left", "shard-0");
     const right = uniqueOnShard("right", "shard-1");
     const txnId = "kv-ahead";
-    // An attempt's number is the time it began (coordinator.ts nextAttempt).
+    // An attempt's number is the time it began (transfers.ts nextAttempt).
     const attempt = runtimeNow();
     const part = (key: string, peers: number[]) => ({
       txnId,

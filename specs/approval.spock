@@ -1,5 +1,5 @@
 // A transfer that waits for an operator's approval
-// (src/coordinator/coordinator.ts: propose, holdForApproval,
+// (src/coordinator/approvals.ts: propose, holdForApproval,
 // decideApproval, refuseApproval and the recovery alarm's expiry).
 //
 // A client's policy can say that a large transfer needs an operator. Its

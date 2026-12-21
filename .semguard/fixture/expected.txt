@@ -96,6 +96,7 @@ src/cluster/router.ts:30 keys-compared-in-sqlite-order
 src/cluster/router.ts:31 keys-compared-in-sqlite-order
 src/cluster/router.ts:32 keys-compared-in-sqlite-order
 src/coordinator/coordinator.ts:41 migrations-at-start
+src/coordinator/transfers.ts:17 domain-errors-not-thrown-over-rpc
 src/core/errors.ts:27 errors-carry-no-internals
 src/core/errors.ts:29 errors-carry-no-internals
 src/core/errors.ts:34 errors-carry-no-internals
@@ -429,6 +430,9 @@ src/routes/ledger.ts:72 scoped-data-routes
 src/routes/ledger.ts:78 admin-token-routes
 src/routes/ledger.ts:91 transfer-id-scoped
 src/routes/ledger.ts:92 transfer-id-scoped
+src/routes/mcp-tools.ts:14 mcp-reaches-data-routes-only
+src/routes/mcp-tools.ts:17 mcp-reaches-data-routes-only
+src/routes/mcp-tools.ts:7 mcp-reaches-data-routes-only
 src/routes/mcp.ts:14 mcp-reaches-data-routes-only
 src/routes/mcp.ts:17 mcp-reaches-data-routes-only
 src/routes/mcp.ts:22 mcp-reaches-data-routes-only

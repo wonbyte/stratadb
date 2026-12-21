@@ -65,554 +65,89 @@
  * most, MAX_OPEN_SAGAS_PER_CLIENT sagas not yet ended per client (so per
  * pool object), and finished sagas deleted SAGA_RETENTION_MS after they
  * end. specs/saga.spock models it.
+ *
+ * The engine is one class chain, one file each: saga-store.ts
+ * (SagaStore: the tables, rows and bookkeeping writes), saga-sends.ts
+ * (SagaSends: sending a step or a compensation through the client's
+ * gate), and here SagaEngine: recording, driving, compensating,
+ * cancelling and resolving sagas. What a saga is (its plan, states,
+ * views and limits) is in saga-types.ts.
  */
 
 import { MAX_SAGA_STEPS } from "../core/limits";
-import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
-import { loadConfig } from "../core/config";
-import {
-  DomainError,
-  type ErrorCode,
-  type Failure,
-  type Result,
-} from "../core/errors";
-import type { RecordedCredential } from "../core/credentials";
+import { DomainError, type Failure } from "../core/errors";
 import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
-import { recoveryDueAt } from "../core/retry";
-import { isContention } from "../kv/txn";
-import {
-  callEachSlotPart,
-  callSharedOwner,
-  NOT_COLOCATED,
-} from "../cluster/router";
 import { budgetStub } from "../cluster/residency";
+import type { KvRead, KvWrite } from "../kv/kv";
+import { credentialStanding, type CredentialStanding } from "./gate";
 import {
-  ABSENT_HOLD_GRACE_MS,
-  CLIENT_KEY_RETENTION_MS,
-  keysOf,
-  type KvItem,
-  type KvRead,
-  type KvWrite,
-} from "../kv/kv";
-import type { TransferOutcome, TransferRequest } from "../ledger/ledger";
+  MAX_OPEN_SAGAS_PER_CLIENT,
+  SAGA_RETENTION_MS,
+  MAX_CONFLICT_RETRIES,
+  MAX_STEP_RECORD_BYTES,
+  SAGA_RESEND_LIMIT_MS,
+  type SagaRead,
+  type SagaReservation,
+  type SagaSubmission,
+  type SagaCancel,
+  type SagaView,
+} from "./saga-types";
 import {
-  admitAtGate,
-  credentialStanding,
-  finishAtGate,
-  type CredentialStanding,
-  type GateFacts,
-} from "./gate";
-import {
-  commitAs,
-  type CommittedAs,
-  type KvTxnOutcome,
-  type KvTxnRequest,
-} from "./kv-commits";
-
-/** Sagas of one client not yet ended (running, compensating, stuck). */
-export const MAX_OPEN_SAGAS_PER_CLIENT = 16;
+  RETRY_BASE_MS,
+  type SagaRow,
+  type Step,
+  type Sent,
+  type Outcome,
+  isOpen,
+  isEnded,
+  failureOf,
+  actionKeys,
+} from "./saga-store";
+import { SagaSends } from "./saga-sends";
 
 export {
   DEFAULT_SAGA_TTL_SECONDS,
+  MAX_CONFLICT_RETRIES,
+  MAX_OPEN_SAGAS_PER_CLIENT,
+  MAX_SAGA_ATTEMPTS,
   MAX_SAGA_STEPS,
   MAX_SAGA_TTL_SECONDS,
+  MAX_STEP_RECORD_BYTES,
   MIN_SAGA_TTL_SECONDS,
-} from "../core/limits";
+  SAGA_ID_PATTERN,
+  SAGA_LEASE_MS,
+  SAGA_RESEND_LIMIT_MS,
+  SAGA_RETENTION_MS,
+  SAGA_STATE_PATTERN,
+  SAGA_STATES,
+  SAGA_WAIT_MS,
+  sagaPoolKey,
+  sagaStateOf,
+  validateSagaId,
+  type KvAction,
+  type SagaAction,
+  type SagaCancel,
+  type SagaCompensation,
+  type SagaRead,
+  type SagaReservation,
+  type SagaState,
+  type SagaStepPlan,
+  type SagaStepState,
+  type SagaStepView,
+  type SagaStuckReason,
+  type SagaSubmission,
+  type SagaTransfers,
+  type SagaView,
+  type SagaWait,
+  type SagaWrite,
+  type TransferAction,
+  type VersionRef,
+} from "./saga-types";
 
-/** How long an ended saga's record is kept. */
-export const SAGA_RETENTION_MS = 24 * 60 * 60 * 1_000;
-
-/**
- * Failures of one step (an unknown outcome) or of one compensation (any)
- * before the saga is stuck for an operator.
- */
-export const MAX_SAGA_ATTEMPTS = 8;
-
-/**
- * Times a key-value step is planned again after one of the keys it would
- * restore moved between its read and its commit, before it fails.
- */
-export const MAX_CONFLICT_RETRIES = 3;
-
-/**
- * The most a restore step's stored request may take (its writes and the
- * values it overwrites, as JSON): with the step's plan (the request body,
- * 256 KiB at most) and its compensation (the same values again) the row
- * stays under the 2 MB a SQLite row may hold.
- */
-export const MAX_STEP_RECORD_BYTES = 640 * 1024;
-
-/** The spacing of retries after a failure. */
-const RETRY_BASE_MS = 2_000;
-const RETRY_MAX_MS = 5 * 60_000;
-/** How soon a saga waiting for a resume or an approval looks again. */
-export const SAGA_WAIT_MS = 60_000;
-/**
- * How long a run that drives a saga holds it: the alarm, due meanwhile,
- * finds it driven and looks again this much later, instead of firing
- * again at once.
- */
-export const SAGA_LEASE_MS = 30_000;
-
-/**
- * How long after a key-value request was first sent it may still be sent
- * again: an hour short of how long a shard keeps the record of its
- * idempotency key (CLIENT_KEY_RETENTION_MS, which multi-slot commits'
- * records outlast). A resend later than that could find the record gone
- * and apply the request a second time, so the saga is stuck instead
- * (`stuckReason: "in_doubt"`) and an operator decides. Based on the
- * retention itself, so code that purges at a day stays safe after a
- * rollback. Transfers have no such limit: a ledger keeps every transfer
- * id it applied.
- */
-export const SAGA_RESEND_LIMIT_MS = CLIENT_KEY_RETENTION_MS - 60 * 60 * 1_000;
 /** Most steps one run takes before it hands over to the alarm. */
 const MAX_ROUNDS = 4 * MAX_SAGA_STEPS + 8;
 
-/** A saga id: the pool object's index, then 24 random hex digits. */
-export const SAGA_ID_PATTERN = pooledIdPattern("sg");
-
-/**
- * A version a condition names: a version number, null for "absent", or
- * `{ step }`: the version that earlier step left on the key (read your
- * step).
- */
-export type VersionRef = number | null | { readonly step: number };
-
-/** A condition of a key-value step: the key is at that version. */
-export interface SagaRead {
-  readonly key: string;
-  readonly version: VersionRef;
-}
-
-/** A write of a key-value step; a null value deletes the key. */
-export interface SagaWrite {
-  readonly key: string;
-  readonly value: string | null;
-  /** Time-to-live from when the step is applied, in ms; null for none. */
-  readonly ttlMs: number | null;
-}
-
-/** A key-value commit: writes applied together, on conditions. */
-export interface KvAction {
-  readonly kind: "kv";
-  readonly reads: readonly SagaRead[];
-  readonly writes: readonly SagaWrite[];
-}
-
-/** A ledger transfer; one the client's policy holds for approval waits. */
-export interface TransferAction {
-  readonly kind: "transfer";
-  readonly transfer: TransferRequest;
-  /** How long its approval may wait (ms); null when it needs none. */
-  readonly approvalTtlMs: number | null;
-}
-
-export type SagaAction = KvAction | TransferAction;
-
-/**
- * A step's compensation: an action of its own, "restore" (a key-value
- * step's keys put back as they were), or "none" (the last step only:
- * once it is applied, the saga is complete).
- */
-export type SagaCompensation =
-  SagaAction | { readonly kind: "restore" } | { readonly kind: "none" };
-
-/** One step as submitted. */
-export interface SagaStepPlan {
-  readonly action: SagaAction;
-  readonly compensation: SagaCompensation;
-}
-
-/** A budget reservation made at submission, to give back if unused. */
-export interface SagaReservation {
-  /** The Budget object's name (budget.ts `budgetName`). */
-  readonly name: string;
-  readonly kind: "write" | "transfer";
-  readonly windowStart: number;
-  readonly amount: number;
-  readonly ref?: string;
-  /** The step it was made for, and for which of its two parts. */
-  readonly step: number;
-  readonly part: "action" | "compensation";
-}
-
-/** What the Worker hands a coordinator to run. */
-export interface SagaSubmission {
-  readonly client: string;
-  /** The client-scoped Idempotency-Key (scope.ts storedIdempotencyKey). */
-  readonly idempotencyKey: string;
-  readonly fingerprint: string;
-  readonly ttlMs: number;
-  readonly steps: readonly SagaStepPlan[];
-  readonly credential: RecordedCredential;
-  /** The submitting request's facts, for each step's activity entry. */
-  readonly facts: GateFacts;
-  readonly reservations: readonly SagaReservation[];
-}
-
-/** Every saga state, in the order a saga may pass through them. */
-export const SAGA_STATES = [
-  "running",
-  "compensating",
-  "completed",
-  "compensated",
-  "stuck",
-  "abandoned",
-] as const;
-
-/** Where a saga stands. */
-export type SagaState = (typeof SAGA_STATES)[number];
-
-/** A `status` query parameter that names a saga state (from SAGA_STATES). */
-export const SAGA_STATE_PATTERN = new RegExp(`^(${SAGA_STATES.join("|")})$`);
-
-/** The state a checked `status` parameter names (null for none). */
-export function sagaStateOf(raw: string | null): SagaState | null {
-  return SAGA_STATES.find((one) => one === raw) ?? null;
-}
-
-/** Where one step stands. */
-export type SagaStepState =
-  | "pending"
-  | "running"
-  | "done"
-  | "failed"
-  | "compensating"
-  | "compensated"
-  | "skipped";
-
-/**
- * Why a saga is stuck: `in_doubt`, a key-value step or compensation whose
- * outcome is not known and that may no longer be sent again (its
- * idempotency record may be gone, or a resend was refused on a version:
- * an earlier attempt may have landed); `failing`, a compensation (or a
- * step in doubt) that failed MAX_SAGA_ATTEMPTS times.
- */
-export type SagaStuckReason = "in_doubt" | "failing";
-
-/** Why a saga stopped going forward and compensates. */
-export type SagaCancel = "agent" | "operator" | "expired" | "credential";
-
-/**
- * What a saga waits for, polled every SAGA_WAIT_MS without counting an
- * attempt: an operator's approval, the client's resume, or the end of
- * the deployment's maintenance mode (runtime `readOnly`, which only the
- * Worker enforces on requests: the alarm checks it itself).
- */
-export type SagaWait = "approval" | "client_suspended" | "read_only";
-
-/** One step as the API shows it: keys and ids, never values. */
-export interface SagaStepView {
-  readonly index: number;
-  readonly kind: "kv" | "transfer";
-  readonly state: SagaStepState;
-  /** A key-value step's keys, written and read. */
-  readonly keys?: readonly string[];
-  /** A transfer step's transfer. */
-  readonly transfer?: TransferRequest;
-  /**
-   * Applied key-value step: each written key's new version. Null for a
-   * delete, or for a value written across slots whose part's record was
-   * gone (KvTxnOutcome.incomplete): decided, but not confirmed.
-   */
-  readonly versions?: Readonly<Record<string, number | null>>;
-  readonly compensation: "restore" | "kv" | "transfer" | "none";
-  /** A compensating transfer's id. */
-  readonly compensationTransferId?: string;
-  /**
-   * A key-value compensation's keys (a restore's are the step's), or a
-   * compensating transfer's.
-   */
-  readonly compensationKeys?: readonly string[];
-  readonly compensationTransfer?: TransferRequest;
-  /** Why the step failed, or failed the last time it was tried. */
-  readonly error?: Failure;
-  /** Why its compensation failed the last time it was tried. */
-  readonly compensationError?: Failure;
-}
-
-/** A saga as the API shows it. */
-export interface SagaView {
-  readonly id: string;
-  readonly client: string;
-  readonly state: SagaState;
-  /** Running: the step running; compensating: the step compensated. */
-  readonly position: number;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-  /** When it stops going forward and compensates. */
-  readonly expiresAt: number;
-  readonly finishedAt: number | null;
-  /** What it waits for: an operator's approval, or the client's resume. */
-  readonly waiting: SagaWait | null;
-  readonly cancel: SagaCancel | null;
-  /** Why it compensates: the step that failed (null for a cancel). */
-  readonly failure: {
-    readonly step: number | null;
-    readonly code: string;
-    readonly reason: string;
-  } | null;
-  /** Failures of the current step or compensation so far. */
-  readonly attempts: number;
-  /** Why it is stuck; null unless it is. */
-  readonly stuckReason: SagaStuckReason | null;
-  readonly steps: readonly SagaStepView[];
-  /** An operator's note (an abandon's); null for none. */
-  readonly note: string | null;
-}
-
-/** How a transfer step reaches its coordinator (this object, or another). */
-export interface SagaTransfers {
-  run(
-    request: TransferRequest,
-    requestId: string,
-    by: string,
-  ): Promise<Result<TransferOutcome>>;
-  propose(
-    request: TransferRequest,
-    requestId: string,
-    approval: { readonly client: string; readonly ttlMs: number },
-  ): Promise<Result<{ readonly status: string }>>;
-  status(transferId: string): Promise<{ readonly status: string } | null>;
-}
-
-/** The pool object a client's sagas live in, by name (coordinatorName). */
-export function sagaPoolKey(client: string): string {
-  return `@saga/${client}`;
-}
-
-/**
- * A saga id, as a path names it.
- * @throws DomainError `not_found` for one that cannot name a saga.
- */
-export function validateSagaId(id: string): string {
-  return validatePooledId(SAGA_ID_PATTERN, id, "saga");
-}
-
-/**
- * The sagas' tables, created by the first use of sagas in a pool object
- * (`SagaEngine.createTables`), not by a coordinator migration: a
- * coordinator that only runs transfers and commits, as most do, never
- * pays for them. New tables only: code from before ignores them, and a
- * saga recorded by this code waits, untouched, until it runs again
- * (expand-then-contract). `saga_steps` is created last, in the same
- * transaction, so its presence means all of them are there.
- */
-const SAGAS_SCHEMA: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS sagas (
-     id TEXT PRIMARY KEY,
-     seq INTEGER NOT NULL UNIQUE,
-     client TEXT NOT NULL,
-     idempotency_key TEXT NOT NULL,
-     fingerprint TEXT NOT NULL,
-     state TEXT NOT NULL CHECK (state IN ('running', 'compensating',
-       'completed', 'compensated', 'stuck', 'abandoned')),
-     phase TEXT NOT NULL CHECK (phase IN ('forward', 'compensating')),
-     position INTEGER NOT NULL,
-     step_count INTEGER NOT NULL,
-     credential TEXT NOT NULL,
-     facts TEXT NOT NULL,
-     reservations TEXT NOT NULL,
-     released INTEGER NOT NULL DEFAULT 0,
-     cancel TEXT,
-     failure TEXT,
-     waiting TEXT,
-     attempts INTEGER NOT NULL DEFAULT 0,
-     request_id TEXT NOT NULL,
-     created_at INTEGER NOT NULL,
-     updated_at INTEGER NOT NULL,
-     expires_at INTEGER NOT NULL,
-     finished_at INTEGER,
-     due_at INTEGER,
-     note TEXT,
-     stuck_reason TEXT CHECK (stuck_reason IN ('in_doubt', 'failing')),
-     UNIQUE (client, idempotency_key)
-   )`,
-  `CREATE INDEX IF NOT EXISTS sagas_by_due ON sagas (due_at) WHERE due_at IS NOT NULL`,
-  `CREATE INDEX IF NOT EXISTS sagas_by_client ON sagas (client, state, seq)`,
-  `CREATE INDEX IF NOT EXISTS sagas_by_state ON sagas (state, seq)`,
-  // One row per step. `sent` is the exact request of the step's current
-  // attempt, stored before it is sent; `comp_sent` its compensation's.
-  `CREATE TABLE IF NOT EXISTS saga_steps (
-     saga_id TEXT NOT NULL,
-     idx INTEGER NOT NULL,
-     action TEXT NOT NULL,
-     compensation TEXT NOT NULL,
-     state TEXT NOT NULL CHECK (state IN ('pending', 'running', 'done',
-       'failed', 'compensating', 'compensated', 'skipped')),
-     attempt INTEGER NOT NULL DEFAULT 0,
-     sent TEXT,
-     result TEXT,
-     error TEXT,
-     comp_sent TEXT,
-     comp_error TEXT,
-     comp_attempt INTEGER NOT NULL DEFAULT 0,
-     PRIMARY KEY (saga_id, idx)
-   ) WITHOUT ROWID`,
-];
-
-type SagaRow = {
-  id: string;
-  seq: number;
-  client: string;
-  idempotency_key: string;
-  fingerprint: string;
-  state: SagaState;
-  phase: "forward" | "compensating";
-  position: number;
-  step_count: number;
-  credential: string;
-  facts: string;
-  reservations: string;
-  released: number;
-  cancel: SagaCancel | null;
-  failure: string | null;
-  waiting: SagaWait | null;
-  attempts: number;
-  request_id: string;
-  created_at: number;
-  updated_at: number;
-  expires_at: number;
-  finished_at: number | null;
-  note: string | null;
-  stuck_reason: SagaStuckReason | null;
-};
-
-type StepRow = {
-  idx: number;
-  action: string;
-  compensation: string;
-  state: SagaStepState;
-  attempt: number;
-  sent: string | null;
-  result: string | null;
-  error: string | null;
-  comp_sent: string | null;
-  comp_error: string | null;
-  comp_attempt: number;
-};
-
-/** One step, parsed. */
-interface Step {
-  readonly idx: number;
-  readonly action: SagaAction;
-  readonly compensation: SagaCompensation;
-  readonly state: SagaStepState;
-  readonly attempt: number;
-  readonly sent: Sent | null;
-  readonly result: StepResult | null;
-  readonly error: Failure | null;
-  readonly compSent: Sent | null;
-  readonly compError: Failure | null;
-  readonly compAttempt: number;
-}
-
-/** A key's value before a step, kept to put it back. */
-interface PriorValue {
-  readonly key: string;
-  readonly value: string | null;
-  readonly expiresAt: number | null;
-}
-
-/** The exact request of a step or compensation, as sent. */
-type Sent =
-  | {
-      readonly kind: "kv";
-      readonly txnId: string;
-      readonly fingerprint: string;
-      readonly reads: readonly KvRead[];
-      readonly writes: readonly KvWrite[];
-      /** Whether conditions were added for the restore (a retry is safe). */
-      readonly implicit: boolean;
-      /** The values the step overwrites, for a derived compensation. */
-      readonly prior: readonly PriorValue[] | null;
-      /**
-       * When it first left for a shard (SAGA_RESEND_LIMIT_MS): stored just
-       * before the call, null until then. A request held before that (by
-       * maintenance mode, or a suspended client at the gate) was never
-       * sent: its first send is no resend, and its age counts from then.
-       */
-      readonly sentAt: number | null;
-    }
-  | {
-      readonly kind: "transfer";
-      readonly transfer: TransferRequest;
-      readonly approvalTtlMs: number | null;
-      /**
-       * When it first left for the transfer engine: stored just before,
-       * null until then (held at the gate or by maintenance mode, it was
-       * never sent). Absent in a record of an earlier release, which is
-       * taken as sent.
-       */
-      readonly leftAt?: number | null;
-    };
-
-/** What an applied step left. */
-interface StepResult {
-  readonly versions?: Readonly<Record<string, number | null>>;
-  /**
-   * For each key the step deleted: its slot's sequence at that commit. A
-   * derived compensation puts the key back only if nothing wrote it
-   * after (KvRead.since), not merely if it is absent again.
-   */
-  readonly deletedAt?: Readonly<Record<string, number>>;
-  readonly transferId?: string;
-}
-
-/** What one try of a step or a compensation came to. */
-type Outcome =
-  | { readonly kind: "applied"; readonly result: StepResult }
-  | { readonly kind: "failed"; readonly failure: Failure }
-  | { readonly kind: "replan"; readonly failure: Failure }
-  /** Refused for another transaction's lock: nothing applied, try later. */
-  | { readonly kind: "contended"; readonly failure: Failure }
-  | {
-      readonly kind: "wait";
-      readonly why: SagaWait;
-    }
-  | { readonly kind: "unknown"; readonly failure: Failure }
-  | { readonly kind: "in_doubt"; readonly failure: Failure };
-
-/**
- * Refusals after which a key-value commit certainly wrote nothing: those a
- * shard's commit or this object's kv-commits engine answers (the Worker's
- * own refusals, scope and schemas, are made before a saga is started).
- * Not `transaction_not_prepared`: kv-commits answers it for a transaction
- * it decided committed whose parts' records are gone, so the writes may
- * have landed (sendKv makes it in doubt).
- */
-const KV_DEFINITE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
-  "invalid_request",
-  "idempotency_conflict",
-  "keys_not_colocated",
-  "payload_too_large",
-  "lease_lost",
-]);
-
-/** Refusals after which a transfer certainly moved nothing. */
-const TRANSFER_DEFINITE: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
-  "invalid_request",
-  "account_not_found",
-  "insufficient_funds",
-  "balance_limit_exceeded",
-  "idempotency_conflict",
-  "approval_refused",
-  "transfer_not_prepared",
-]);
-
-function isOpen(state: SagaState): boolean {
-  return state === "running" || state === "compensating";
-}
-
-function isEnded(state: SagaState): boolean {
-  return (
-    state === "completed" || state === "compensated" || state === "abandoned"
-  );
-}
-
-/** A step held back because its credential's records could not be read. */
 /**
  * A saga started through an OAuth grant while OAuth is turned off: its
  * next step waits, as the grant's requests are refused, until OAuth is
@@ -624,103 +159,21 @@ const OAUTH_OFF: Failure = {
     "the saga was started through an OAuth grant and OAuth is turned off; tried again later",
 };
 
+/** A step held back because its credential's records could not be read. */
 const CREDENTIAL_UNCHECKED: Failure = {
   code: "unavailable",
   reason:
     "the credential that started the saga could not be checked; tried again later",
 };
 
-function failureOf(error: unknown): Failure {
-  if (error instanceof DomainError) {
-    return { code: error.code, reason: error.message };
-  }
-  return {
-    code: "unavailable",
-    reason: "a shard or coordinator could not be reached; tried again later",
-  };
-}
-
-/** The keys a key-value action touches, written first, each once. */
-function actionKeys(action: KvAction): string[] {
-  return [...new Set(keysOf(action))];
-}
-
 /**
  * The sagas of one coordinator object. Storage is synchronous; `drive`
  * calls the shards, other coordinators (transfers) and the client's
  * Budget object (its gate).
  */
-export class SagaEngine {
-  /**
-   * True once this instance has seen the sagas' tables: only `submit`
-   * creates them, so an object that never had a saga has none, and
-   * nothing here reads or creates them. Never cached false: one statement
-   * each time it is asked, which costs what the question costs anyway.
-   */
-  private present = false;
-
+export class SagaEngine extends SagaSends {
   /** The sagas a run of this instance drives now (an eviction ends them). */
   private readonly driving = new Set<string>();
-
-  constructor(
-    private readonly storage: DurableObjectStorage,
-    private readonly env: Cloudflare.Env,
-    private readonly poolIndex: () => number,
-    private readonly runKv: (
-      request: KvTxnRequest,
-      requestId: string,
-    ) => Promise<Result<KvTxnOutcome>>,
-    private readonly transfers: SagaTransfers,
-  ) {}
-
-  private get sql(): SqlStorage {
-    return this.storage.sql;
-  }
-
-  /**
-   * Whether the sagas' tables exist: one statement, until they do (an
-   * object with no saga looks each time it is asked, which only the alarm
-   * and the operators' listings do).
-   */
-  private tables(): boolean {
-    if (!this.present) {
-      this.present =
-        this.storage.sql
-          .exec(
-            `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'saga_steps'`,
-          )
-          .toArray().length > 0;
-    }
-    return this.present;
-  }
-
-  /**
-   * Whether this instance has seen the tables; before, armAlarm looks, in
-   * the statement it runs anyway, and says so with `learn`.
-   */
-  get known(): boolean {
-    return this.present;
-  }
-
-  /** armAlarm found the tables in sqlite_master. */
-  learn(): void {
-    this.present = true;
-  }
-
-  /** Creates the tables: the first saga of this object. */
-  private createTables(): void {
-    if (this.tables()) {
-      return;
-    }
-    const sql = this.storage.sql;
-    this.storage.transactionSync(() => {
-      for (const statement of SAGAS_SCHEMA) {
-        // semguard: -sql-text-from-constants -- each is one of SAGAS_SCHEMA's literal statements above
-        sql.exec(statement);
-      }
-    });
-    this.present = true;
-  }
 
   /**
    * Records a saga, or answers the one its Idempotency-Key recorded
@@ -807,41 +260,6 @@ export class SagaEngine {
       });
       return { id, replayed: false };
     });
-  }
-
-  /** One saga; with `client`, only that client's (null otherwise). */
-  view(id: string, client: string | null): SagaView | null {
-    const row = this.row(id);
-    if (row === null || (client !== null && row.client !== client)) {
-      return null;
-    }
-    return this.viewOf(row);
-  }
-
-  /**
-   * Sagas, newest first (by the order they were recorded), 100 at most:
-   * one client's, or with `client` null every one here, the stuck ones
-   * first; with `state`, only those.
-   */
-  list(client: string | null, state: SagaState | null): SagaView[] {
-    if (!this.tables()) {
-      return [];
-    }
-    return this.sql
-      .exec<SagaRow>(
-        `SELECT * FROM sagas
-         WHERE (? IS NULL OR client = ?) AND (? IS NULL OR state = ?)
-         ORDER BY CASE WHEN ? IS NULL AND state = 'stuck' THEN 0 ELSE 1 END,
-           seq DESC
-         LIMIT 100`,
-        client,
-        client,
-        state,
-        state,
-        client,
-      )
-      .toArray()
-      .map((row) => this.viewOf(row));
   }
 
   /**
@@ -939,31 +357,6 @@ export class SagaEngine {
     });
   }
 
-  /** The ids due for the alarm, at most `limit`. */
-  due(now: number, limit: number): string[] {
-    if (!this.tables()) {
-      return [];
-    }
-    return this.sql
-      .exec<{ id: string }>(
-        `SELECT id FROM sagas WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
-        now,
-        limit,
-      )
-      .toArray()
-      .map((row) => row.id);
-  }
-
-  /** When the alarm must next look at a saga; null for never. */
-  nextDue(): number | null {
-    if (!this.tables()) {
-      return null;
-    }
-    return this.sql
-      .exec<{ next: number | null }>("SELECT MIN(due_at) AS next FROM sagas")
-      .one().next;
-  }
-
   /**
    * The alarm's work on one due saga: drive an open one, give back the
    * unused budget of an ended one, delete one kept long enough. Never
@@ -1039,24 +432,6 @@ export class SagaEngine {
     if (ended !== null && isEnded(ended.state) && ended.released === 0) {
       await this.releaseUnused(ended);
     }
-  }
-
-  /**
-   * An open saga due no sooner than SAGA_LEASE_MS from now: the alarm
-   * leaves it to the run driving it, which sets its due time as it stops.
-   */
-  private lease(id: string, now: number): void {
-    if (!this.tables()) {
-      return;
-    }
-    this.sql.exec(
-      `UPDATE sagas SET due_at = ?
-       WHERE id = ? AND state IN ('running', 'compensating')
-         AND due_at IS NOT NULL AND due_at < ?`,
-      now + SAGA_LEASE_MS,
-      id,
-      now + SAGA_LEASE_MS,
-    );
   }
 
   // One step forward.
@@ -1652,299 +1027,6 @@ export class SagaEngine {
     };
   }
 
-  // Sending.
-
-  /**
-   * Sends one request through the client's gate: a ticket taken before,
-   * given back with the outcome (an entry of its activity log). Never
-   * throws: an unreachable gate or shard is an unknown outcome.
-   */
-  private async issue(
-    row: SagaRow,
-    sent: Sent,
-    route: "/sagas/step" | "/sagas/compensate",
-    requestId: string,
-    index: number,
-  ): Promise<Outcome> {
-    let ticket: number | null = null;
-    let outcome: Outcome = {
-      kind: "unknown",
-      failure: failureOf(null),
-    };
-    try {
-      if ((await loadConfig(this.env)).readOnly) {
-        outcome = { kind: "wait", why: "read_only" };
-        return outcome;
-      }
-      const admitted = await admitAtGate(
-        this.env,
-        row.client,
-        stepFacts(
-          JSON.parse(row.facts) as GateFacts,
-          route,
-          requestId,
-          sent.kind === "kv" ? sent.writes.length : null,
-        ),
-      );
-      if (admitted === "suspended") {
-        outcome = { kind: "wait", why: "client_suspended" };
-        return outcome;
-      }
-      ticket = admitted;
-      if (sent.kind === "kv") {
-        // Leaves now: from here an answer lost (or a shard's own
-        // `client_suspended`, which may come after a replay) leaves it in
-        // doubt, and a later send is a resend.
-        const leaving =
-          sent.sentAt === null
-            ? this.markSent(row, { ...sent, sentAt: Date.now() }, route, index)
-            : sent;
-        outcome = await this.sendKv(row, leaving, requestId);
-      } else {
-        if (sent.leftAt === null) {
-          this.markSent(row, { ...sent, leftAt: Date.now() }, route, index);
-        }
-        outcome = await this.sendTransfer(row, sent, requestId);
-      }
-      return outcome;
-    } catch (error) {
-      outcome = { kind: "unknown", failure: failureOf(error) };
-      log("warn", "saga step outcome unknown", {
-        requestId,
-        sagaRef: logRef(row.id),
-        step: index,
-        ...errorFields(error),
-      });
-      return outcome;
-    } finally {
-      if (ticket !== null) {
-        await finishAtGate(this.env, row.client, ticket, statusOf(outcome));
-      }
-    }
-  }
-
-  /** Stores a request as leaving (when it first does), before it does. */
-  private markSent<Leaving extends Sent>(
-    row: SagaRow,
-    leaving: Leaving,
-    route: "/sagas/step" | "/sagas/compensate",
-    index: number,
-  ): Leaving {
-    this.sql.exec(
-      `UPDATE saga_steps SET ${route === "/sagas/step" ? "sent" : "comp_sent"} = ?
-       WHERE saga_id = ? AND idx = ?`,
-      JSON.stringify(leaving),
-      row.id,
-      index,
-    );
-    return leaving;
-  }
-
-  private async sendKv(
-    row: SagaRow,
-    sent: Extract<Sent, { kind: "kv" }>,
-    requestId: string,
-  ): Promise<Outcome> {
-    try {
-      const committed = await this.commit(row.client, sent, requestId);
-      if (committed.incomplete !== undefined) {
-        // Decided committed, but some parts' records were gone: whether
-        // their writes landed is not known, as for transaction_not_prepared
-        // below. In doubt, for an operator; never applied as if confirmed.
-        return { kind: "in_doubt", failure: committed.incomplete };
-      }
-      return {
-        kind: "applied",
-        result: {
-          versions: committed.versions,
-          ...(Object.keys(committed.deletedAt).length === 0
-            ? {}
-            : { deletedAt: committed.deletedAt }),
-        },
-      };
-    } catch (error) {
-      if (!(error instanceof DomainError)) {
-        throw error;
-      }
-      const failure = failureOf(error);
-      if (error.code === "client_suspended") {
-        return { kind: "wait", why: "client_suspended" };
-      }
-      if (isContention(failure)) {
-        return { kind: "contended", failure };
-      }
-      if (
-        error.code === "transaction_conflict" ||
-        error.code === "precondition_failed"
-      ) {
-        return sent.implicit
-          ? { kind: "replan", failure }
-          : { kind: "failed", failure };
-      }
-      if (error.code === "transaction_not_prepared") {
-        // Decided committed, with no record of its parts left: the writes
-        // may have landed, and a resend can only answer the same. In
-        // doubt, for an operator: never failed, which would skip
-        // compensating it (review).
-        return { kind: "in_doubt", failure };
-      }
-      if (KV_DEFINITE.has(error.code)) {
-        return { kind: "failed", failure };
-      }
-      return { kind: "unknown", failure };
-    }
-  }
-
-  /**
-   * The commit, as the saga's client (commitAs): each written key's new
-   * version, null for a delete, which a later step's `{ step }` condition
-   * reads as absent; and `incomplete`, as commitAs answers it.
-   */
-  private async commit(
-    client: string,
-    sent: Extract<Sent, { kind: "kv" }>,
-    requestId: string,
-  ): Promise<CommittedAs & { deletedAt: Record<string, number> }> {
-    const { txnId, fingerprint, reads, writes } = sent;
-    const committed = await commitAs(
-      this.env,
-      this.runKv,
-      { txnId, fingerprint, reads, writes, by: client },
-      requestId,
-    );
-    const deletedAt: Record<string, number> = {};
-    for (const write of writes) {
-      if (write.value === null) {
-        const sequence = committed.versions[write.key];
-        if (typeof sequence === "number") {
-          deletedAt[write.key] = sequence;
-        }
-        committed.versions[write.key] = null;
-      }
-    }
-    return { ...committed, deletedAt };
-  }
-
-  /**
-   * Holds the keys a restore step deleted (kv.ts holdAbsent) while the
-   * saga may still compensate it, so that garbage collection keeps what
-   * is written to them after and the compensation's "never written
-   * since" can be answered. Best effort: with no hold the check refuses
-   * once the slot's floor has passed the delete (kv.ts writtenSince),
-   * and the saga is stuck rather than undo a write it cannot rule out.
-   */
-  private async holdDeleted(row: SagaRow, result: StepResult): Promise<void> {
-    const keys = Object.keys(result.deletedAt ?? {});
-    if (keys.length === 0) {
-      return;
-    }
-    try {
-      await callEachSlotPart(this.env, keys, (shard, group) =>
-        shard.readKeysHeld(group, row.expires_at + ABSENT_HOLD_GRACE_MS),
-      );
-    } catch (error) {
-      log("warn", "saga could not hold its deleted keys", {
-        sagaRef: logRef(row.id),
-        ...errorFields(error),
-      });
-    }
-  }
-
-  private async sendTransfer(
-    row: SagaRow,
-    sent: Extract<Sent, { kind: "transfer" }>,
-    requestId: string,
-  ): Promise<Outcome> {
-    const transfer = sent.transfer;
-    const done: Outcome = {
-      kind: "applied",
-      result: { transferId: transfer.transferId },
-    };
-    let result: Result<unknown>;
-    if (sent.approvalTtlMs !== null) {
-      const proposed = await this.transfers.propose(transfer, requestId, {
-        client: row.client,
-        ttlMs: sent.approvalTtlMs,
-      });
-      if (proposed.ok && proposed.value.status === "pending_approval") {
-        return { kind: "wait", why: "approval" };
-      }
-      result = proposed;
-    } else {
-      const local = await this.transferOnOneShard(
-        row.client,
-        transfer,
-        requestId,
-      );
-      result =
-        local === null
-          ? await this.transfers.run(transfer, requestId, row.client)
-          : { ok: true, value: local };
-    }
-    if (result.ok) {
-      return done;
-    }
-    return this.transferFailure(result.error, sent.approvalTtlMs !== null);
-  }
-
-  private transferFailure(failure: Failure, approval: boolean): Outcome {
-    if (failure.code === "client_suspended") {
-      return { kind: "wait", why: "client_suspended" };
-    }
-    if (failure.code === "transfer_in_progress" && approval) {
-      // Approved and being committed, or another attempt waits.
-      return { kind: "wait", why: "approval" };
-    }
-    if (TRANSFER_DEFINITE.has(failure.code)) {
-      return { kind: "failed", failure };
-    }
-    return { kind: "unknown", failure };
-  }
-
-  /**
-   * Both accounts on one shard: the transfer there, as the route runs it
-   * (routes/ledger.ts). Null when it must go through its coordinator.
-   */
-  private async transferOnOneShard(
-    client: string,
-    transfer: TransferRequest,
-    requestId: string,
-  ): Promise<TransferOutcome | null> {
-    try {
-      const outcome = await callSharedOwner(
-        this.env,
-        [transfer.fromAccount, transfer.toAccount],
-        (shard) => shard.transfer(transfer, requestId, client),
-      );
-      return outcome === NOT_COLOCATED ? null : outcome;
-    } catch (error) {
-      if (
-        error instanceof DomainError &&
-        error.code === "transfer_in_progress"
-      ) {
-        return null;
-      }
-      throw error;
-    }
-  }
-
-  /** Whether a proposed transfer still waits for an operator's decision. */
-  private async stillAwaiting(transferId: string): Promise<boolean> {
-    try {
-      const status = await this.transfers.status(transferId);
-      return (
-        status !== null &&
-        (status.status === "pending_approval" ||
-          status.status === "approved" ||
-          status.status === "preparing" ||
-          status.status === "committing")
-      );
-    } catch {
-      // Not known: send the proposal again, which answers where it stands.
-      return false;
-    }
-  }
-
   // Checks and bookkeeping.
 
   /**
@@ -1958,102 +1040,6 @@ export class SagaEngine {
     clientOnly: boolean,
   ): Promise<CredentialStanding> {
     return credentialStanding(this.env, row.client, row.credential, clientOnly);
-  }
-
-  private waitFor(id: string, why: SagaWait): void {
-    const now = Date.now();
-    this.sql.exec(
-      `UPDATE sagas SET waiting = ?, due_at = ?, updated_at = ?
-       WHERE id = ? AND state IN ('running', 'compensating')`,
-      why,
-      now + SAGA_WAIT_MS,
-      now,
-      id,
-    );
-  }
-
-  /**
-   * A try that failed: counted; due again after a backoff, or, at
-   * MAX_SAGA_ATTEMPTS, stuck.
-   */
-  private retryLater(
-    row: SagaRow,
-    index: number,
-    failure: Failure,
-    column: "error" | "comp_error",
-  ): void {
-    const attempts = row.attempts + 1;
-    this.storage.transactionSync(() => {
-      if (attempts >= MAX_SAGA_ATTEMPTS) {
-        this.stick(row, index, failure, column);
-        return;
-      }
-      this.sql.exec(
-        `UPDATE saga_steps SET ${column === "error" ? "error" : "comp_error"} = ?
-         WHERE saga_id = ? AND idx = ?`,
-        JSON.stringify(failure),
-        row.id,
-        index,
-      );
-      const now = Date.now();
-      this.sql.exec(
-        `UPDATE sagas SET attempts = ?, waiting = NULL, due_at = ?,
-           updated_at = ?
-         WHERE id = ? AND state IN ('running', 'compensating')`,
-        attempts,
-        recoveryDueAt(now, attempts, RETRY_BASE_MS, RETRY_MAX_MS),
-        now,
-        row.id,
-      );
-    });
-  }
-
-  /** Stuck: nothing more by itself, until an operator retries or abandons. */
-  private stick(
-    row: SagaRow,
-    index: number,
-    failure: Failure,
-    column: "error" | "comp_error",
-    reason: SagaStuckReason = "failing",
-  ): void {
-    const now = Date.now();
-    this.sql.exec(
-      `UPDATE saga_steps SET ${column === "error" ? "error" : "comp_error"} = ?
-       WHERE saga_id = ? AND idx = ?`,
-      JSON.stringify(failure),
-      row.id,
-      index,
-    );
-    this.sql.exec(
-      `UPDATE sagas SET state = 'stuck', attempts = ?, waiting = NULL,
-         due_at = NULL, updated_at = ?, stuck_reason = ?
-       WHERE id = ? AND state IN ('running', 'compensating')`,
-      MAX_SAGA_ATTEMPTS,
-      now,
-      reason,
-      row.id,
-    );
-    log("warn", "saga stuck", {
-      sagaRef: logRef(row.id),
-      step: index,
-      failure: failure.code,
-      inDoubt: reason === "in_doubt",
-    });
-  }
-
-  private end(id: string, from: SagaState, to: SagaState): void {
-    const now = Date.now();
-    this.sql.exec(
-      `UPDATE sagas SET state = ?, finished_at = ?, updated_at = ?,
-         waiting = NULL, due_at = ?
-       WHERE id = ? AND state = ?`,
-      to,
-      now,
-      now,
-      now,
-      id,
-      from,
-    );
   }
 
   /**
@@ -2104,86 +1090,6 @@ export class SagaEngine {
         }
       }),
     );
-  }
-
-  /** The keys' items now, one read per slot (per part of one). */
-  private async readItems(
-    keys: readonly string[],
-  ): Promise<Map<string, KvItem>> {
-    const views = await callEachSlotPart(this.env, keys, (shard, group) =>
-      shard.readKeys(group, null),
-    );
-    return new Map(
-      views.flatMap(({ value }) => value.items.map((item) => [item.key, item])),
-    );
-  }
-
-  private row(id: string): SagaRow | null {
-    if (!this.tables()) {
-      return null;
-    }
-    return (
-      this.sql
-        .exec<SagaRow>("SELECT * FROM sagas WHERE id = ?", id)
-        .toArray()[0] ?? null
-    );
-  }
-
-  private steps(id: string): Step[] {
-    return this.sql
-      .exec<StepRow>(
-        `SELECT idx, action, compensation, state, attempt, sent, result,
-                error, comp_sent, comp_error, comp_attempt
-         FROM saga_steps WHERE saga_id = ? ORDER BY idx`,
-        id,
-      )
-      .toArray()
-      .map((row) => ({
-        idx: row.idx,
-        action: JSON.parse(row.action) as SagaAction,
-        compensation: JSON.parse(row.compensation) as SagaCompensation,
-        state: row.state,
-        attempt: row.attempt,
-        sent: row.sent === null ? null : (JSON.parse(row.sent) as Sent),
-        result:
-          row.result === null ? null : (JSON.parse(row.result) as StepResult),
-        error: row.error === null ? null : (JSON.parse(row.error) as Failure),
-        compSent:
-          row.comp_sent === null ? null : (JSON.parse(row.comp_sent) as Sent),
-        compError:
-          row.comp_error === null
-            ? null
-            : (JSON.parse(row.comp_error) as Failure),
-        compAttempt: row.comp_attempt,
-      }));
-  }
-
-  private viewOf(row: SagaRow): SagaView {
-    return {
-      id: row.id,
-      client: row.client,
-      state: row.state,
-      position: row.position,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      expiresAt: row.expires_at,
-      finishedAt: row.finished_at,
-      waiting: row.waiting,
-      cancel: row.cancel,
-      failure:
-        row.failure === null
-          ? null
-          : (JSON.parse(row.failure) as SagaView["failure"]),
-      attempts: row.attempts,
-      stuckReason: row.state === "stuck" ? row.stuck_reason : null,
-      steps: this.steps(row.id).map(stepView),
-      note: row.note,
-    };
-  }
-
-  /** A new id naming this pool object. */
-  private newId(): string {
-    return newPooledId("sg", this.poolIndex());
   }
 }
 
@@ -2276,72 +1182,4 @@ function doubtOnResend(sent: Sent, outcome: Outcome): Outcome {
     return { kind: "in_doubt", failure: outcome.failure };
   }
   return outcome;
-}
-
-/** The activity facts of one step's send: the submission's, re-routed. */
-function stepFacts(
-  facts: GateFacts,
-  route: string,
-  requestId: string,
-  keys: number | null,
-): GateFacts {
-  return {
-    route,
-    method: "POST",
-    requestId,
-    clientRequestId: facts.clientRequestId,
-    idempotencyKeyRef: facts.idempotencyKeyRef,
-    auth: facts.auth,
-    tokenId: facts.tokenId,
-    grantId: facts.grantId,
-    keys,
-  };
-}
-
-function statusOf(outcome: Outcome): {
-  status: number;
-  error: string | null;
-} {
-  switch (outcome.kind) {
-    case "applied":
-      return { status: 200, error: null };
-    case "wait":
-      return outcome.why === "approval"
-        ? { status: 202, error: null }
-        : { status: 403, error: "client_suspended" };
-    case "unknown":
-      return { status: 503, error: outcome.failure.code };
-    default:
-      return { status: 409, error: outcome.failure.code };
-  }
-}
-
-function stepView(step: Step): SagaStepView {
-  const action = step.action;
-  const compensation = step.compensation;
-  return {
-    index: step.idx,
-    kind: action.kind,
-    state: step.state,
-    ...(action.kind === "kv"
-      ? { keys: actionKeys(action) }
-      : { transfer: action.transfer }),
-    ...(step.result?.versions === undefined
-      ? {}
-      : { versions: step.result.versions }),
-    compensation: compensation.kind,
-    ...(compensation.kind === "transfer"
-      ? {
-          compensationTransferId: compensation.transfer.transferId,
-          compensationTransfer: compensation.transfer,
-        }
-      : {}),
-    ...(compensation.kind === "kv"
-      ? { compensationKeys: actionKeys(compensation) }
-      : compensation.kind === "restore" && action.kind === "kv"
-        ? { compensationKeys: action.writes.map((write) => write.key) }
-        : {}),
-    ...(step.error === null ? {} : { error: step.error }),
-    ...(step.compError === null ? {} : { compensationError: step.compError }),
-  };
 }

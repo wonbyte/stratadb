@@ -22,9 +22,10 @@
 %
 % semguard reads a file's syntax one file at a time, so this rule cannot
 % see whether a method another file declares returns a promise: the
-% Shard and the Directory are class chains over several files
-% (src/shard/base.ts ... shard.ts, src/directory/store.ts ...
-% directory.ts). `inherited_async` names the promise-returning methods
+% Shard, the Directory, the Coordinator and its saga engine are class
+% chains over several files (src/shard/base.ts ... shard.ts,
+% src/directory/store.ts ... directory.ts, src/coordinator/transfers.ts
+% ... coordinator.ts, src/coordinator/saga-store.ts ... sagas.ts). `inherited_async` names the promise-returning methods
 % of a class that a class of another file extends and calls; the rule
 % inherited-async-listed-typed.dl, which reads the project's types,
 % fails when one is missing, and scripts/semguard-fixture.mjs when the
@@ -44,6 +45,10 @@ inherited_async(runFeeds). inherited_async(syncFeeds). inherited_async(requireFe
 inherited_async(syncSuspensions). inherited_async(requireSuspensionsAt).
 inherited_async(prepareCopies).
 inherited_async(publishSearchPrefixes). inherited_async(armBranchExpiry).
+inherited_async(armAlarm). inherited_async(drive). inherited_async(recover).
+inherited_async(run). inherited_async(propose).
+inherited_async(issue). inherited_async(holdDeleted). inherited_async(stillAwaiting).
+inherited_async(readItems).
 
 % Methods of `this` that run their argument in one transaction.
 tx_method(write). tx_method(rehearse).

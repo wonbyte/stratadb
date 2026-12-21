@@ -100,7 +100,7 @@ export interface Decision {
 
 /**
  * Routes a hint may name, and the MCP tool an agent on MCP uses for each
- * (the route's own tool: routes/mcp.ts maps each tool to its route).
+ * (the route's own tool: routes/mcp-tools.ts maps each tool to its route).
  */
 export const ROUTE_TOOLS: Readonly<Record<string, string>> = {
   "GET /whoami": "whoami",

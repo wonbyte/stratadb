@@ -1,6 +1,6 @@
 /**
  * Transfers that wait for an operator's approval, in the coordinator
- * (src/coordinator/coordinator.ts): of approve, reject and expiry exactly
+ * (src/coordinator/approvals.ts): of approve, reject and expiry exactly
  * one takes effect, the money moves at most once, and a refused transfer's
  * holds are released. specs/approval.spock models the same protocol.
  * The routes are in test/routes/guard-rails.test.ts.

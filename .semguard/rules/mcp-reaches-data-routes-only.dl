@@ -7,8 +7,11 @@
 % route's own, and MCP adds no path to a Durable Object (THREAT-MODEL.md,
 % I1, I5, I11, I26). Resource reads (src/routes/mcp-resources.ts) are made
 % the same way, as requests that src/routes/mcp.ts answers through
-% `handleData`. So src/routes/mcp.ts, src/routes/mcp-resources.ts and
-% src/routes/mcp-prompts.ts name no module that reaches a
+% `handleData`; the tools themselves are described in
+% src/routes/mcp-tools.ts, over src/routes/mcp-tool-kit.ts. So
+% src/routes/mcp.ts, src/routes/mcp-tools.ts, src/routes/mcp-tool-kit.ts,
+% src/routes/mcp-resources.ts and src/routes/mcp-prompts.ts name no
+% module that reaches a
 % Durable Object, R2 or the read cache itself (src/cluster, coordinator,
 % shard, directory, slots, backup, operator, kv/read-cache, kv/large-values)
 % and no route handler but `handleData`: not the /admin ones, and not a
@@ -17,11 +20,14 @@
 % function, so that read-only mode refuses a write tool as it refuses the
 % write itself (`route` lets /mcp through it for that reason).
 % `handleData` is called nowhere else but in src/index.ts (`route`, after
-% the guards: authenticated-routes), and src/routes/data.ts reaches
+% the guards: authenticated-routes) and those files (never in the tools'
+% two, which only describe requests), and src/routes/data.ts reaches
 % neither the /admin handlers nor the MCP endpoint, so a tool call can
 % reach neither. CONTRIBUTING.md, "Security rules".
 
 mcp_file("src/routes/mcp.ts").
+mcp_file("src/routes/mcp-tools.ts").
+mcp_file("src/routes/mcp-tool-kit.ts").
 mcp_file("src/routes/mcp-resources.ts").
 mcp_file("src/routes/mcp-prompts.ts").
 
@@ -41,7 +47,7 @@ found(File, Line, Target) :-
   matchesRegex(Target, "^src/routes/[a-z-]+\.ts#handle"),
   Target != "src/routes/data.ts#handleData".
 
-% `handleData` called in src/routes/mcp.ts.
+% `handleData` called in an MCP file.
 data_call(W, File, Line) :-
   ts:expr(C, W, call, _, File, Line),
   mcp_file(File),
@@ -59,18 +65,23 @@ found(File, Line, "handleData without refuseWritesWhenReadOnly") :-
   data_call(W, File, Line),
   !gated(W).
 
-% `handleData` anywhere but `route` and the MCP endpoint.
+% `handleData` anywhere but `route` and the MCP endpoint. The tools'
+% files only describe requests: they call it not at all.
+routing_mcp_file(File) :-
+  mcp_file(File),
+  File != "src/routes/mcp-tools.ts",
+  File != "src/routes/mcp-tool-kit.ts".
 found(File, Line, "handleData") :-
   ref(_, "src/routes/data.ts#handleData", "call", File, Line),
   startsWith(File, "src/"),
   File != "src/index.ts",
-  !mcp_file(File).
+  !routing_mcp_file(File).
 
 % The data routing reaches no /admin handler and not the MCP endpoint.
 found(File, Line, Target) :-
   ref(_, Target, Kind, File, Line),
   File = "src/routes/data.ts",
   matchesRegex(Kind, "^(call|value|use)$"),
-  matchesRegex(Target, "^src/routes/(admin|backup|mcp)\.ts#").
+  matchesRegex(Target, "^src/routes/(admin|backup|mcp|mcp-tools|mcp-tool-kit)\.ts#").
 
 found(File, Line, What)

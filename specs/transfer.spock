@@ -1,5 +1,5 @@
 // Cross-shard transfers: the two-phase commit of the ledger
-// (src/coordinator/coordinator.ts, the participant side in src/ledger/holds.ts, the in-doubt
+// (src/coordinator/transfers.ts, the participant side in src/ledger/holds.ts, the in-doubt
 // check in src/shard/data-rpcs.ts resolveHold).
 //
 // One transfer id, used by a client for one or more attempts. Every account
@@ -107,7 +107,7 @@ const REWIND: Bool;
 // settled from the other leg's ledger (decideForgotten): committed if the
 // other leg's entry pairs with it, else aborted. A hold of an earlier
 // attempt that is exactly a leg of the current attempt's transfer takes
-// the current attempt's decision (resolve in coordinator.ts).
+// the current attempt's decision (resolve in transfers.ts).
 const FORGOTTEN_LEDGER: Bool;
 const EARLIER_ATTEMPT: Bool;
 // The fixes for a committed id sent again after a purge (see the header):
@@ -580,7 +580,7 @@ impl State {
     // current attempt still preparing is counted. A yes for an attempt that
     // is not going ahead, while the record is not preparing, is a run that
     // lost the race to decide: it aborts the leg it prepared (prepare in
-    // coordinator.ts), with OWN_ABORTS only when the record says its own
+    // transfers.ts), with OWN_ABORTS only when the record says its own
     // attempt is aborting or aborted.
     fn reply(self, reply: Reply) -> State {
         match self.rec {
@@ -777,7 +777,7 @@ impl State {
                 Some(t) => t.reply(Acked(l, true, false)),
                 // transfer_not_prepared: after a rewind the coordinator
                 // records the leg as lost and finishes (finish in
-                // coordinator.ts). Unreachable otherwise.
+                // transfers.ts). Unreachable otherwise.
                 // With TOMBSTONES, a leg neither held nor applied leaves
                 // its tombstone (commitTransfer in data-rpcs.ts).
                 None => if self.rewound {
