@@ -10,7 +10,6 @@ changes.
 
 ### Unreleased
 
-<<<<<<< HEAD
 - **The MCP endpoint, the Coordinator and the saga engine split into
   smaller files, with no change in behaviour.** The MCP tools moved out
   of `src/routes/mcp.ts` into `mcp-tools.ts` and `mcp-tool-kit.ts`; the
@@ -20,8 +19,6 @@ changes.
   `saga-types.ts`). Every export, RPC, answer, log line, metric and table
   is as before, and the semguard rules that name these files cover the
   new ones.
-=======
->>>>>>> origin/main
 - **Fixed: an approved change set an OAuth grant proposed was applied
   while OAuth was off.** A saga started through a grant takes no step
   while `oauthEnabled` is off; a change set's apply checked that the grant
