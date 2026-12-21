@@ -25,7 +25,13 @@
  * can be live.
  */
 
-import { bindingOf, namesClient, sameClient } from "./client-id";
+import {
+  bindingOf,
+  namesClient,
+  rowStandsFor,
+  sameClient,
+  type ClientBinding,
+} from "./client-id";
 import { sha256Hex } from "./digest";
 import { secretFor } from "./secrets";
 import { isObject } from "./validation";
@@ -83,6 +89,26 @@ export function parseRecordedCredential(text: string): RecordedCredential {
     grantId: stringOr(record["grantId"]),
     secretFingerprint: stringOr(record["secretFingerprint"]),
   };
+}
+
+/**
+ * Whether what a credential recorded as `recorded` started (a change
+ * set, a saga) is the caller's: started by the client as it is now, not
+ * by one of the same name deleted since (`rowStandsFor`). For the rows of
+ * one client name: the name is the caller's to compare first. One with no
+ * credential recorded (from before they were), or a caller that says
+ * nothing of its client ("default", a Worker from before), is matched by
+ * the name alone.
+ */
+export function startedBy(
+  recorded: string | null | undefined,
+  caller: ClientBinding | undefined,
+): boolean {
+  if (typeof recorded !== "string" || caller === undefined) {
+    return true;
+  }
+  const { clientId, clientCreatedAt } = parseRecordedCredential(recorded);
+  return rowStandsFor(bindingOf(clientId, clientCreatedAt), caller);
 }
 
 /**

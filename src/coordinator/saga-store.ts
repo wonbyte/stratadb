@@ -7,6 +7,8 @@
  * SagaStore, then SagaSends (saga-sends.ts), then SagaEngine (sagas.ts).
  */
 
+import type { ClientBinding } from "../core/client-id";
+import { startedBy } from "../core/credentials";
 import { newPooledId } from "../core/ids";
 import { DomainError, type Failure, type Result } from "../core/errors";
 import { log, logRef } from "../core/log";
@@ -30,6 +32,9 @@ import {
   type SagaView,
   type SagaTransfers,
 } from "./saga-types";
+
+/** The most sagas one listing answers. */
+const SAGA_LIST_LIMIT = 100;
 
 /** The spacing of retries after a failure. */
 export const RETRY_BASE_MS = 2_000;
@@ -317,10 +322,21 @@ export abstract class SagaStore {
     this.present = true;
   }
 
-  /** One saga; with `client`, only that client's (null otherwise). */
-  view(id: string, client: string | null): SagaView | null {
+  /**
+   * One saga; with `client`, only that client's (null otherwise), and
+   * with `caller`, not one an earlier client of its name started.
+   */
+  view(
+    id: string,
+    client: string | null,
+    caller?: ClientBinding,
+  ): SagaView | null {
     const row = this.row(id);
-    if (row === null || (client !== null && row.client !== client)) {
+    if (
+      row === null ||
+      (client !== null && row.client !== client) ||
+      !startedBy(row.credential, caller)
+    ) {
       return null;
     }
     return this.viewOf(row);
@@ -328,28 +344,39 @@ export abstract class SagaStore {
 
   /**
    * Sagas, newest first (by the order they were recorded), 100 at most:
-   * one client's, or with `client` null every one here, the stuck ones
+   * one client's (with `caller`, not those an earlier client of its name
+   * started), or with `client` null every one here, the stuck ones
    * first; with `state`, only those.
    */
-  list(client: string | null, state: SagaState | null): SagaView[] {
+  list(
+    client: string | null,
+    state: SagaState | null,
+    caller?: ClientBinding,
+  ): SagaView[] {
     if (!this.tables()) {
       return [];
     }
-    return this.sql
-      .exec<SagaRow>(
-        `SELECT * FROM sagas
+    const listed: SagaView[] = [];
+    // Read one by one: the limit counts the caller's own.
+    for (const row of this.sql.exec<SagaRow>(
+      `SELECT * FROM sagas
          WHERE (? IS NULL OR client = ?) AND (? IS NULL OR state = ?)
          ORDER BY CASE WHEN ? IS NULL AND state = 'stuck' THEN 0 ELSE 1 END,
-           seq DESC
-         LIMIT 100`,
-        client,
-        client,
-        state,
-        state,
-        client,
-      )
-      .toArray()
-      .map((row) => this.viewOf(row));
+           seq DESC`,
+      client,
+      client,
+      state,
+      state,
+      client,
+    )) {
+      if (startedBy(row.credential, caller)) {
+        listed.push(this.viewOf(row));
+        if (listed.length === SAGA_LIST_LIMIT) {
+          break;
+        }
+      }
+    }
+    return listed;
   }
 
   /** The ids due for the alarm, at most `limit`. */

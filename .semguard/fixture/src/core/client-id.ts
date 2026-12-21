@@ -12,3 +12,6 @@ export function derivedSame(
 ): boolean {
   return binding.clientCreatedAt === record.createdAt;
 }
+
+// Allowed here, the column in SQL too.
+export const SAME = "client_created_at = ?";

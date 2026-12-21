@@ -20,6 +20,12 @@
  *   approved  the commit, repeated until it has an outcome:
  *     | committed                  -> applied    (terminal)
  *     | a key changed since staged -> conflicted (terminal)
+ *     | the proposer's credential lapsed, its client is suspended or
+ *     |   OAuth is off for the grant that proposed it: applied if the
+ *     |   commit is in already, else conflicted, nothing written
+ *     | no outcome while the commit's record is sure to be kept
+ *     |   (CHANGESET_RESEND_LIMIT_MS) -> applied, with a failure: not
+ *     |   confirmed, for an operator to check the keys
  *
  * Each decision is a compare-and-set on the state still `pending`, in one
  * synchronous storage transaction, so exactly one of approve, reject and
@@ -48,7 +54,13 @@ import {
   finishAtGate,
   type GateFacts,
 } from "./gate";
-import type { CredentialLapse, RecordedCredential } from "../core/credentials";
+import {
+  parseRecordedCredential,
+  startedBy,
+  type CredentialLapse,
+  type RecordedCredential,
+} from "../core/credentials";
+import { bindingOf, type ClientBinding } from "../core/client-id";
 import {
   capture,
   DomainError,
@@ -62,7 +74,13 @@ import type { Migration } from "../core/migrations";
 import { recoveryDueAt } from "../core/retry";
 import { callEachSlotPart, callOwner } from "../cluster/router";
 import type { FieldDiff } from "../core/json-diff";
-import { keysOf, MAX_TXN_WRITES, type KvRead, type KvWrite } from "../kv/kv";
+import {
+  CLIENT_KEY_RETENTION_MS,
+  keysOf,
+  MAX_TXN_WRITES,
+  type KvRead,
+  type KvWrite,
+} from "../kv/kv";
 import { isContention } from "../kv/txn";
 import { slotOf } from "../slots/partition";
 import {
@@ -101,6 +119,19 @@ export const MAX_PENDING_PER_OBJECT = 64;
 
 /** How long a decided change set's record is kept. */
 export const CHANGESET_RETENTION_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * How long after its approval a change set's commit is sent, or taken
+ * for not written when no record of it is found: an hour less than the
+ * shards keep that record (CLIENT_KEY_RETENTION_MS), as a saga's step is
+ * (saga-types.ts SAGA_RESEND_LIMIT_MS). Counted from the approval, which
+ * comes before the first send, so never too long. After it, a commit
+ * whose answer was lost could find neither its record nor its keys
+ * unchanged, changed by itself, and would end `conflicted` with its
+ * writes in.
+ */
+export const CHANGESET_RESEND_LIMIT_MS =
+  CLIENT_KEY_RETENTION_MS - 60 * 60 * 1_000;
 
 /** How soon the alarm takes over an approved commit left unfinished. */
 const APPLY_RECOVERY_DELAY_MS = 5_000;
@@ -227,8 +258,10 @@ export interface ChangesetView {
    * Conflicted for another reason than a changed key; or applied with
    * `transaction_not_prepared`: the commit across slots was decided, but
    * the record of some or every part is gone (expired, or a restored copy
-   * rolled back to before its prepare), so its keys' versions are null and
-   * their writes are not confirmed: read the keys to check.
+   * rolled back to before its prepare), or no outcome was learned while
+   * the commit's record was sure to be kept (CHANGESET_RESEND_LIMIT_MS).
+   * The keys' versions are then null and their writes are not confirmed:
+   * read the keys to check.
    */
   readonly failure?: { readonly code: string; readonly reason: string };
   /** The operator's note with the decision, for the agent; null for none. */
@@ -417,6 +450,15 @@ function isTerminal(state: ChangesetState): boolean {
   );
 }
 
+/** The client a proposal's credential names; undefined for none sent. */
+function callerOf(
+  credential: RecordedCredential | undefined,
+): ClientBinding | undefined {
+  return credential === undefined
+    ? undefined
+    : bindingOf(credential.clientId, credential.clientCreatedAt);
+}
+
 /** The idempotency key of a change set's commit. */
 export function changesetCommitKey(id: string): string {
   return `@@changeset:${id}`;
@@ -471,7 +513,9 @@ export class ChangesetEngine {
         if (existing !== null) {
           if (
             existing.fingerprint !== proposal.fingerprint ||
-            existing.client !== proposal.client
+            existing.client !== proposal.client ||
+            // An earlier client of the name staged it: not this one's.
+            !startedBy(existing.credential, callerOf(proposal.credential))
           ) {
             throw new DomainError(
               "idempotency_conflict",
@@ -555,7 +599,8 @@ export class ChangesetEngine {
    * held for DISCARD_HOLD_MS so that `propose` refuses it, and a
    * proposal still in flight can no longer stage. Repeating it answers
    * the same. Another client's change set under the key does not count:
-   * this client's proposal could never replay it. Nor, with `branch`,
+   * this client's proposal could never replay it; nor, with `caller`,
+   * does one an earlier client of the name staged. Nor, with `branch`,
    * does one proposed from elsewhere (POST /changesets, or another
    * branch, by where it was proposed from), which the client staged under a key it used
    * again: the branch's proposal could never replay that either. One of
@@ -566,6 +611,7 @@ export class ChangesetEngine {
     client: string,
     now: number,
     branch?: string,
+    caller?: ClientBinding,
   ): boolean {
     return this.storage.transactionSync(() => {
       this.sql.exec(
@@ -575,17 +621,18 @@ export class ChangesetEngine {
         now,
       );
       const staged = this.sql
-        .exec<{ proposed_from: string | null }>(
-          "SELECT proposed_from FROM changesets WHERE idempotency_key = ? AND client = ?",
+        .exec<{ proposed_from: string | null; credential: string | null }>(
+          "SELECT proposed_from, credential FROM changesets WHERE idempotency_key = ? AND client = ?",
           idempotencyKey,
           client,
         )
         .toArray()
         .some(
-          ({ proposed_from: from }) =>
-            branch === undefined ||
-            from === null ||
-            from === `branch:${branch}`,
+          ({ proposed_from: from, credential }) =>
+            startedBy(credential, caller) &&
+            (branch === undefined ||
+              from === null ||
+              from === `branch:${branch}`),
         );
       if (staged) {
         return false;
@@ -605,12 +652,20 @@ export class ChangesetEngine {
 
   /**
    * One change set; with `client`, only that client's (null otherwise,
-   * so an id of another client's reveals nothing).
+   * so an id of another client's reveals nothing), and with `caller`, not
+   * one an earlier client of its name staged.
    */
-
-  view(id: string, client: string | null): ChangesetView | null {
+  view(
+    id: string,
+    client: string | null,
+    caller?: ClientBinding,
+  ): ChangesetView | null {
     const row = this.row(id);
-    if (row === null || (client !== null && row.client !== client)) {
+    if (
+      row === null ||
+      (client !== null && row.client !== client) ||
+      !startedBy(row.credential, caller)
+    ) {
       return null;
     }
     return viewOf(row);
@@ -775,6 +830,18 @@ export class ChangesetEngine {
       error: "unavailable",
     };
     try {
+      if (
+        now >=
+        (row.decided_at ?? row.created_at) + CHANGESET_RESEND_LIMIT_MS
+      ) {
+        this.unconfirmed(
+          id,
+          writes,
+          "the commit's outcome was not learned while its record was sure to be kept; its writes may have been applied or not: read the keys to check",
+          requestId,
+        );
+        return;
+      }
       const lapse = await this.lapse(row);
       if (lapse !== null) {
         await this.settleRefused(
@@ -785,7 +852,9 @@ export class ChangesetEngine {
           requestId,
           new DomainError(
             "forbidden",
-            `the credential that proposed this change set no longer stands (${lapse}), so its writes were not applied; nothing was written`,
+            lapse === "oauth_off"
+              ? "OAuth is off, and an OAuth grant proposed this change set, so its writes were not applied; nothing was written"
+              : `the credential that proposed this change set no longer stands (${lapse}), so its writes were not applied; nothing was written`,
           ),
         );
         return;
@@ -827,16 +896,7 @@ export class ChangesetEngine {
         // an operator to check those keys, instead of tried again
         // without end (review).
         outcome = { status: 500, error: error.code };
-        this.finish(id, "applied", {
-          versions: Object.fromEntries(
-            writes.map((write) => [write.key, null]),
-          ),
-          failure: { code: error.code, reason: error.message },
-        });
-        log("warn", "change set applied without its parts' records", {
-          requestId,
-          changesetRef: logRef(id),
-        });
+        this.unconfirmed(id, writes, error.message, requestId);
         return;
       }
       if (
@@ -935,28 +995,19 @@ export class ChangesetEngine {
   }
 
   /**
-   * An approved change set whose proposer is suspended: nothing is applied
-   * that was not decided before. Across slots, a commit still preparing is
-   * decided abort and its locks released; one decided commit is finished,
-   * since a part of it may be in already (atomicity, I8), and the change
-   * set is applied. In one slot, a commit already in (its record, which
-   * the shard settles for good: kv.ts settleCommitKey) is applied;
-   * otherwise nothing is, ever (the shard refuses the commit from then
-   * on), and
-   * the change set ends conflicted with the failure `client_suspended`
-   * (terminal: resuming the client does not bring it back; the agent
-   * proposes again). An unknown outcome throws, and the alarm tries again.
-   */
-  /**
    * Whether the proposer's credential still stands
-   * (`credentialStanding`, the check a saga's steps make too), or why not.
+   * (`credentialStanding`, the check a saga's steps make too), or why not:
+   * lapsed for good, or an OAuth grant's while OAuth is off. Either way
+   * the apply is refused (`settleRefused`), never held: an approval is an
+   * operator's word when it is given, not for whenever OAuth comes back.
    * A change set staged by an older Worker has none to check.
-   * @throws DomainError `unavailable` while its records cannot be read, or
-   *   while OAuth is off for one an OAuth grant proposed: the apply is
-   *   then not run, and is tried again after a backoff, as an unknown
-   *   outcome is.
+   * @throws DomainError `unavailable` while its records cannot be read:
+   *   the apply is then not run, and is tried again after a backoff, as an
+   *   unknown outcome is.
    */
-  private async lapse(row: ChangesetRow): Promise<CredentialLapse> {
+  private async lapse(
+    row: ChangesetRow,
+  ): Promise<CredentialLapse | "oauth_off"> {
     if (row.credential === undefined || row.credential === null) {
       return null;
     }
@@ -965,18 +1016,66 @@ export class ChangesetEngine {
       row.client,
       row.credential,
       false,
+      { kind: "changeset", id: row.id },
     );
-    if (standing === "unknown" || standing === "oauth_off") {
+    if (standing === "unknown") {
       throw new DomainError(
         "unavailable",
-        standing === "unknown"
-          ? "the credential that proposed this change set could not be checked; the apply is tried again"
-          : "OAuth is off, and an OAuth grant proposed this change set; the apply waits until it is on again",
+        "the credential that proposed this change set could not be checked; the apply is tried again",
       );
     }
     return standing;
   }
 
+  /**
+   * Why an approval is refused before anything is decided, or null: a
+   * change set an OAuth grant proposed, while OAuth is off, stays pending
+   * for the operator to turn OAuth on or reject it. A lapsed credential is not
+   * refused here: its approval ends the change set `conflicted` (`apply`),
+   * and neither is one that cannot be checked, which the apply waits for.
+   * Only a grant's is looked at, so no other approval reads more.
+   */
+  async approvalRefusal(id: string): Promise<Failure | null> {
+    const row = this.row(id);
+    if (
+      row?.state !== "pending" ||
+      row.expires_at <= Date.now() ||
+      typeof row.credential !== "string" ||
+      parseRecordedCredential(row.credential).grantId === null
+    ) {
+      return null;
+    }
+    const standing = await credentialStanding(
+      this.env,
+      row.client,
+      row.credential,
+      false,
+      { kind: "changeset", id },
+    );
+    return standing === "oauth_off"
+      ? {
+          code: "forbidden",
+          reason:
+            "OAuth is off, and an OAuth grant proposed this change set: turn OAuth on first to apply its writes, or reject the change set",
+        }
+      : null;
+  }
+
+  /**
+   * An approved change set whose proposer is suspended, or whose
+   * credential does not stand (`lapse`): nothing is applied
+   * that was not decided before. Across slots, a commit still preparing is
+   * decided abort and its locks released; one decided commit is finished,
+   * since a part of it may be in already (atomicity, I8), and the change
+   * set is applied. In one slot, a commit already in (its record, which
+   * the shard settles for good: kv.ts settleCommitKey) is applied;
+   * otherwise nothing is, ever (the shard refuses the commit from then
+   * on), and
+   * the change set ends conflicted with the failure `client_suspended`
+   * or `forbidden` (terminal: resuming the client, or turning OAuth on,
+   * does not bring it back; the agent proposes again). An unknown outcome
+   * throws, and the alarm tries again.
+   */
   private async settleRefused(
     row: ChangesetRow,
     txnId: string,
@@ -1209,6 +1308,27 @@ export class ChangesetEngine {
       this.sql.exec("DELETE FROM changeset_writes WHERE changeset_id = ?", id);
     }
     return rowsWritten > 0;
+  }
+
+  /**
+   * Ends a change set whose commit may be in or not, with no record left
+   * that could tell: `applied`, every version null and the failure for an
+   * operator to check the keys.
+   */
+  private unconfirmed(
+    id: string,
+    writes: readonly StagedWrite[],
+    reason: string,
+    requestId: string,
+  ): void {
+    this.applied(
+      id,
+      {
+        versions: Object.fromEntries(writes.map((write) => [write.key, null])),
+        failure: { code: "transaction_not_prepared", reason },
+      },
+      requestId,
+    );
   }
 
   /** Ends a change set applied, and logs it: at warn when unconfirmed. */

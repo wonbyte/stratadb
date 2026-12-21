@@ -463,8 +463,8 @@ there answers 403 `changeset_required`.
    slowly; a decision can take hours.
    - `applied`: written as one commit. `versions` has each key's new
      version. Rarely it carries a `failure` (`transaction_not_prepared`):
-     the commit was decided but not confirmed, and a key whose version is
-     `null` may not have been written. Read those keys to check before
+     the commit was not confirmed, and a key whose version is `null` may
+     or may not have been written. Read those keys to check before
      acting on them.
    - `conflicted`: a key changed after you staged, and nothing was
      written. `changed` lists the keys that moved. It can be empty: a

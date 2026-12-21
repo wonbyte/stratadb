@@ -4,17 +4,17 @@
 % an exception thrown out of a stub loses its class and code, so the
 % Worker would take "insufficient funds" for an infrastructure failure,
 % retry it and answer 503 or 500 (THREAT-MODEL.md, G4; AGENTS.md, "And in
-% the code"). So a method of the Shard (any class of its chain in
-% src/shard/: shard.ts, base.ts, *-rpcs.ts), the Coordinator (any class
-% of its chain in src/coordinator/: coordinator.ts, transfers.ts,
-% approvals.ts) or the Directory (any class of its chain in
-% src/directory/: directory.ts, store.ts, moves.ts, promotions.ts) declared to return a
+% the code"). So a method of the Shard, the Coordinator or the Directory
+% (any class of their chains: any file of src/shard/, src/coordinator/ or
+% src/directory/, a class named Shard..., Coordinator... or Directory...,
+% as every class of the chains is) declared to return a
 % `Result` or a `Promise<Result>` has no `throw` statement of its own: it
 % returns `{ ok: false, error }`, or runs the work in `capture(...)`.
 % Throws in functions it calls or closures it writes are theirs (`capture`
 % turns a DomainError into a Result). A deliberate re-throw of an
 % infrastructure error, or of a broken invariant, carries an exception
-% comment saying so. CONTRIBUTING.md, "Security rules".
+% comment saying so. Not seen: a class of a chain under another name, and
+% a method with no declared return type. CONTRIBUTING.md, "Security rules".
 
 result_type(T) :- ts:type(T, reference, "Result", _, _).
 result_type(T) :-
@@ -24,7 +24,7 @@ result_type(T) :-
 
 rpc_method(M) :-
   ts:binding(M, _, method, _, File, _),
-  matchesRegex(File, "^src/(shard/(shard|base|[a-z]+-rpcs)|coordinator/(coordinator|transfers|approvals)|directory/(directory|store|moves|promotions))\.ts$"),
+  matchesRegex(File, "^src/(shard|coordinator|directory)/[a-z-]+\.ts$"),
   matchesRegex(M, "#(Shard[A-Za-z]*|Coordinator[A-Za-z]*|Directory[A-Za-z]*)\.\w+$"),
   ts:returns(M, T),
   result_type(T).

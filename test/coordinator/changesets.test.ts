@@ -15,10 +15,12 @@ import {
   type Coordinator,
 } from "../../src/coordinator/coordinator";
 import {
+  CHANGESET_RESEND_LIMIT_MS,
   ChangesetEngine,
   changesetCommitKey,
 } from "../../src/coordinator/changesets";
 import { slotOf } from "../../src/slots/partition";
+import { liveGrant } from "../support/client-records";
 import { shardStub } from "../support/cluster";
 import { call, callJson, initialOwner, unique } from "../support/helpers";
 import { runtimeNow } from "../support/clock";
@@ -45,6 +47,64 @@ async function valueOf(key: string): Promise<string | null> {
     return null;
   }
   return response.text();
+}
+
+/** One statement in the storage of the change set's coordinator. */
+async function sql(
+  id: string,
+  statement: string,
+  params: readonly (string | number | null)[],
+): Promise<void> {
+  await runInDurableObject(
+    coordinatorOfChangeset(env, id),
+    (_instance: Coordinator, state) => {
+      state.storage.sql.exec(statement, ...params);
+    },
+  );
+}
+
+/** Approves a change set; its commit does not run yet. */
+async function approveOnly(id: string): Promise<void> {
+  await runInDurableObject(
+    coordinatorOfChangeset(env, id),
+    (instance: Coordinator) => {
+      expect(instance["changesets"].decide(id, "approve", null)).toBe(true);
+    },
+  );
+}
+
+/** One run of the approved change set's apply, as the alarm makes it. */
+async function runApply(id: string): Promise<void> {
+  await runInDurableObject(
+    coordinatorOfChangeset(env, id),
+    (instance: Coordinator) => instance["changesets"].apply(id, "alarm"),
+  );
+}
+
+/** The one-key change set's commit made, its answer never seen. */
+async function commitUnseen(id: string, key: string): Promise<void> {
+  await runInDurableObject(
+    coordinatorOfChangeset(env, id),
+    async (instance: Coordinator) => {
+      const engine = instance["changesets"];
+      const row = engine["row"](id);
+      if (row === null) {
+        throw new Error("no such change set");
+      }
+      await engine["commit"](
+        row,
+        changesetCommitKey(id),
+        [{ key, version: null }],
+        [{ key, value: "v", expiresAt: null }],
+        "lost",
+      );
+    },
+  );
+  expect(await valueOf(key)).toBe("v");
+}
+
+function statusOf(id: string) {
+  return coordinatorOfChangeset(env, id).changesetStatus(id, "default");
 }
 
 describe("listing change sets", () => {
@@ -485,37 +545,165 @@ describe("a change set an OAuth grant proposed", () => {
     await oauth(false);
   });
 
-  it("is not applied while OAuth is off, and is checked once it is on", async () => {
+  /** The change set as one staged through `grantId` records it. */
+  async function throughGrant(id: string, grantId: string): Promise<void> {
+    await sql(id, "UPDATE changesets SET credential = ? WHERE id = ?", [
+      JSON.stringify({ grantId }),
+      id,
+    ]);
+  }
+
+  it("cannot be approved while OAuth is off, stays pending, and can once it is on", async () => {
     const key = `{${unique("oauth-off")}}:k`;
     const { id } = await stage([{ key, value: "v" }]);
     const stub = coordinatorOfChangeset(env, id);
-    // As one staged through an OAuth grant records it (a grant never made
-    // here, so not among the client's live grants).
-    await runInDurableObject(stub, (_instance: Coordinator, state) => {
-      state.storage.sql.exec(
-        "UPDATE changesets SET credential = ? WHERE id = ?",
-        JSON.stringify({ grantId: unique("grant-id") }),
-        id,
-      );
-    });
-    const decision = await callJson(
+    await throughGrant(id, await liveGrant("default"));
+    await oauth(false);
+    const refused = await callJson(
       "POST",
       `/admin/changesets/${id}/approve`,
       {},
     );
-    expect(decision.status, await decision.clone().text()).toBe(200);
-    await decision.body?.cancel();
-    // Held: approved, to be tried again, and nothing written.
-    expect((await stub.changesetStatus(id, "default"))?.state).toBe("approved");
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({
+      error: "forbidden",
+      reason: expect.stringContaining("turn OAuth on first"),
+    });
+    expect((await stub.changesetStatus(id, "default"))?.state).toBe("pending");
     expect(await valueOf(key)).toBeNull();
-    // On again: the grant is checked, and it does not stand.
     await oauth(true);
-    await runInDurableObject(stub, (instance: Coordinator) =>
-      instance["changesets"].apply(id, "alarm"),
+    const approved = await callJson(
+      "POST",
+      `/admin/changesets/${id}/approve`,
+      {},
     );
-    const ended = await stub.changesetStatus(id, "default");
-    expect(ended?.state).toBe("conflicted");
-    expect(ended?.failure?.reason).toContain("grant_revoked");
+    expect(await approved.json()).toMatchObject({
+      decided: true,
+      changeset: { state: "applied" },
+    });
+    expect(await valueOf(key)).toBe("v");
+  });
+
+  it("can be rejected while OAuth is off", async () => {
+    const { id } = await stage([{ key: `{${unique("rej")}}:k`, value: "v" }]);
+    await throughGrant(id, await liveGrant("default"));
+    await oauth(false);
+    const rejected = await callJson(
+      "POST",
+      `/admin/changesets/${id}/reject`,
+      {},
+    );
+    expect(await rejected.json()).toMatchObject({
+      decided: true,
+      changeset: { state: "rejected" },
+    });
+  });
+
+  it("ends conflicted, OAuth off or not, once its grant is revoked", async () => {
+    const key = `{${unique("oauth-gone")}}:k`;
+    const { id } = await stage([{ key, value: "v" }]);
+    await throughGrant(id, unique("never-made"));
+    await oauth(false);
+    const decided = await callJson(
+      "POST",
+      `/admin/changesets/${id}/approve`,
+      {},
+    );
+    expect(await decided.json()).toMatchObject({
+      decided: true,
+      changeset: {
+        state: "conflicted",
+        failure: { reason: expect.stringContaining("grant_revoked") },
+      },
+    });
     expect(await valueOf(key)).toBeNull();
+  });
+
+  it("is settled at once when OAuth went off after its approval", async () => {
+    // Approved while OAuth was on; the commit never sent, then sent and
+    // its answer lost.
+    for (const sent of [false, true]) {
+      const key = `{${unique("oauth-settle")}}:k`;
+      const { id } = await stage([{ key, value: "v" }]);
+      await throughGrant(id, await liveGrant("default"));
+      await approveOnly(id);
+      if (sent) {
+        await commitUnseen(id, key);
+      }
+      await oauth(false);
+      await runApply(id);
+      const ended = await statusOf(id);
+      if (sent) {
+        expect(ended?.state).toBe("applied");
+        expect(ended?.failure).toBeUndefined();
+        expect(ended?.versions?.[key]).toBeGreaterThan(0);
+        expect(await valueOf(key)).toBe("v");
+      } else {
+        expect(ended?.state).toBe("conflicted");
+        expect(ended?.failure).toMatchObject({
+          code: "forbidden",
+          reason: expect.stringContaining("OAuth is off"),
+        });
+        expect(await valueOf(key)).toBeNull();
+      }
+      await oauth(true);
+    }
+  });
+});
+
+describe("a change set whose commit's record may be gone", () => {
+  it("ends applied and unconfirmed, never conflicted, and is not sent again", async () => {
+    // Its credential standing, unreadable, lapsed: the same end.
+    for (const credential of [null, { grantId: unique("never-made") }]) {
+      const key = `{${unique("late")}}:k`;
+      const { id } = await stage([{ key, value: "v" }]);
+      await approveOnly(id);
+      await commitUnseen(id, key);
+      // A day later: the shard has forgotten the commit.
+      await runInDurableObject(
+        shardStub(initialOwner(key)),
+        (_instance, state) => {
+          state.storage.sql.exec(
+            "DELETE FROM kv_commits WHERE slot = ? AND idempotency_key = ?",
+            slotOf(key),
+            changesetCommitKey(id),
+          );
+        },
+      );
+      await sql(
+        id,
+        "UPDATE changesets SET decided_at = ?, credential = ? WHERE id = ?",
+        [
+          runtimeNow() - CHANGESET_RESEND_LIMIT_MS,
+          credential === null ? null : JSON.stringify(credential),
+          id,
+        ],
+      );
+      await runApply(id);
+      const ended = await statusOf(id);
+      expect(ended?.state).toBe("applied");
+      expect(ended?.failure?.code).toBe("transaction_not_prepared");
+      expect(ended?.versions).toEqual({ [key]: null });
+      expect(ended?.changed).toBeUndefined();
+    }
+  });
+
+  it("is still sent, and a real conflict is one, before that", async () => {
+    const key = `{${unique("in-time")}}:k`;
+    const { id } = await stage([{ key, value: "v" }]);
+    await approveOnly(id);
+    await sql(id, "UPDATE changesets SET decided_at = ? WHERE id = ?", [
+      runtimeNow() - CHANGESET_RESEND_LIMIT_MS + 60_000,
+      id,
+    ]);
+    const other = await call(`/kv/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: "other",
+    });
+    expect(other.ok).toBe(true);
+    await other.body?.cancel();
+    await runApply(id);
+    expect((await statusOf(id))?.state).toBe("conflicted");
+    expect(await valueOf(key)).toBe("other");
   });
 });

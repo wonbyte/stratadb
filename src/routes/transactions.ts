@@ -273,6 +273,17 @@ export interface CommitResult {
 }
 
 /**
+ * What a caller that uploaded large values for its commit needs to know
+ * before it deletes any (routes/undo.ts): whether some send of the commit
+ * ended without an answer. Such a send may have been applied, and then
+ * its versions reference the uploads, whatever a later send answered (a
+ * replay, or a refusal).
+ */
+export interface CommitSends {
+  outcomeUnknown: boolean;
+}
+
+/**
  * Runs a validated commit whose keys the caller may write (scope checked
  * before), stamped with the caller's client (attribution, from
  * authentication alone): one slot on its shard, several through the
@@ -282,12 +293,15 @@ export interface CommitResult {
  * two-phase commit, each a check of that slot as it is (not a
  * reservation: a later commit may still conflict). The commit of
  * `POST /transactions/commit` and of `POST /kv-undo` (routes/undo.ts).
+ * `sends` is told when a send's outcome is unknown (one slot only: a
+ * commit across slots carries no large values).
  */
 export async function runCommit(
   ctx: RequestContext,
   unstamped: KvCommit,
   dryRun: boolean,
   fence?: Fence,
+  sends: CommitSends = { outcomeUnknown: false },
 ): Promise<CommitResult> {
   const commit: KvCommit = { ...unstamped, by: ctx.client };
   const keys = keysOf(commit);
@@ -320,7 +334,14 @@ export async function runCommit(
     : await callOwner(
         ctx.env,
         [routingKey],
-        (shard) => shard.commitKeys(commit, ctx.requestId, fence),
+        async (shard) => {
+          try {
+            return await shard.commitKeys(commit, ctx.requestId, fence);
+          } catch (error) {
+            sends.outcomeUnknown = true;
+            throw error;
+          }
+        },
         together,
       );
   // Every written key's new version is the slot's commit sequence.

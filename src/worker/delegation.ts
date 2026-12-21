@@ -44,7 +44,9 @@ import { DomainError, isMissingMethod } from "../core/errors";
 import { isObject } from "../core/validation";
 import {
   clientByName,
+  fitsMetadata,
   LEDGER_ACCESS,
+  LIST_CONCURRENCY,
   KNOWN_CLIENT_WINDOW_MS,
   remember,
   validateBudget,
@@ -103,9 +105,11 @@ export interface ChildInfo {
 /**
  * A child's KV metadata: what its parent lists, and the parent record's
  * id and creation time (absent on tokens minted before each was kept
- * there).
+ * there). The scope is absent when it did not fit (clients.ts
+ * MAX_METADATA_BYTES): a listing then reads it from the record.
  */
-interface ChildMetadata extends ChildInfo {
+interface ChildMetadata extends Omit<ChildInfo, "scope"> {
+  readonly scope?: ClientScope;
   readonly parentClientId?: string;
   readonly parentCreatedAt?: number;
 }
@@ -377,10 +381,9 @@ export async function mintChild(
       "this client has no record to mint under",
     );
   }
-  const live = await listChildren(env, parent.name, {
-    id: parentClientId,
-    createdAt: parentCreatedAt,
-  });
+  const live = (await liveMetadata(env, parent.name)).filter((listed) =>
+    mayBeOf(listed, { id: parentClientId, createdAt: parentCreatedAt }),
+  );
   if (live.length >= MAX_CHILDREN) {
     throw new DomainError(
       "forbidden",
@@ -414,17 +417,47 @@ export async function mintChild(
     parentClientId,
     parentCreatedAt,
   };
-  await env.CONFIG.put(keyOf(parent.name, id), JSON.stringify(child), {
-    // KV deletes it a minute after it stops working; until then the
-    // expiry check refuses it.
-    expiration: Math.ceil(info.expiresAt / 1_000) + 60,
-    metadata: {
-      ...info,
-      parentClientId,
-      parentCreatedAt,
-    } satisfies ChildMetadata,
-  });
+  try {
+    await env.CONFIG.put(keyOf(parent.name, id), JSON.stringify(child), {
+      // KV deletes it a minute after it stops working; until then the
+      // expiry check refuses it.
+      expiration: Math.ceil(info.expiresAt / 1_000) + 60,
+      metadata: metadataOf({ ...info, parentClientId, parentCreatedAt }),
+    });
+  } catch (error) {
+    if (refusedByKv(error)) {
+      try {
+        await mintRelease(env, parent.name, id);
+      } catch {
+        // The place then ends with the token's time; the put's failure is
+        // the one to report.
+      }
+    }
+    throw error;
+  }
   return { ...info, token, delegatedFrom: parent.name };
+}
+
+/** A child's metadata: whole when it fits, else without its scope. */
+function metadataOf(
+  full: ChildMetadata & { readonly scope: ClientScope },
+): ChildMetadata {
+  const { scope: _inRecordOnly, ...short } = full;
+  return fitsMetadata(full) ? full : short;
+}
+
+/**
+ * Whether Workers KV refused a put outright, so nothing was stored: its
+ * error names the status ("KV PUT failed: 413 ..."). Any other failure
+ * (a 5xx, a lost connection, a timeout) may have stored the record: its
+ * place is kept, as the record then counts, listed and revocable; if it
+ * did not, the place ends when the token would have.
+ */
+function refusedByKv(error: unknown): boolean {
+  const status = /^KV PUT failed: (4\d\d)\b/.exec(
+    error instanceof Error ? error.message : "",
+  )?.[1];
+  return status !== undefined && status !== "408";
 }
 
 /**
@@ -494,15 +527,57 @@ async function liveMetadata(
 }
 
 /** What a parent is shown of a child: never its parent's id or time. */
-function infoOf(child: ChildMetadata): ChildInfo {
+function infoOf(child: ChildMetadata, scope: ClientScope): ChildInfo {
   return {
     id: child.id,
     label: child.label,
     createdAt: child.createdAt,
     expiresAt: child.expiresAt,
-    scope: child.scope,
+    scope,
     budget: child.budget,
   };
+}
+
+/** Whether a listed child is `record`'s, or its metadata does not say. */
+function mayBeOf(child: ChildMetadata, record: ParentRecord): boolean {
+  const bound = parentOf(child);
+  return !namesClient(bound) || sameClient(bound, record);
+}
+
+/**
+ * The records of the listed children that `needed` picks, by id: null
+ * for one gone since. A bounded batch at a time, at most MAX_CHILDREN.
+ */
+async function recordsOfListed(
+  env: Cloudflare.Env,
+  parent: string,
+  children: readonly ChildMetadata[],
+  needed: (child: ChildMetadata) => boolean,
+): Promise<Map<string, ChildRecord | null>> {
+  const missing = children.filter(needed);
+  const records = new Map<string, ChildRecord | null>();
+  for (let i = 0; i < missing.length; i += LIST_CONCURRENCY) {
+    const batch = missing.slice(i, i + LIST_CONCURRENCY);
+    // semguard: -typescript/no-await-in-loop -- one bounded batch of LIST_CONCURRENCY record reads at a time
+    const read = await Promise.all(
+      batch.map((child) =>
+        env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), { type: "json" }),
+      ),
+    );
+    batch.forEach((child, index) => {
+      records.set(child.id, read[index] ?? null);
+    });
+  }
+  return records;
+}
+
+/** A child as listed, its scope from the record when its key has none. */
+function listedInfo(
+  child: ChildMetadata,
+  records: ReadonlyMap<string, ChildRecord | null>,
+): readonly ChildInfo[] {
+  const scope = child.scope ?? records.get(child.id)?.scope;
+  return scope === undefined ? [] : [infoOf(child, scope)];
 }
 
 /**
@@ -510,21 +585,24 @@ function infoOf(child: ChildMetadata): ChildInfo {
  * the parent record (client-id.ts `sameClient`), a token an earlier
  * client of the same name minted is not listed (nor counted against
  * MAX_CHILDREN); one minted before the metadata kept its parent's id or
- * creation time is, as before.
+ * creation time is, as before. A scope too long for the metadata is read
+ * from its record; a token whose record is gone by then is left out.
  */
 export async function listChildren(
   env: Cloudflare.Env,
   parent: string,
   record: ParentRecord | null = null,
 ): Promise<ChildInfo[]> {
-  return (await liveMetadata(env, parent))
-    .filter((child) => {
-      const bound = parentOf(child);
-      return (
-        record === null || !namesClient(bound) || sameClient(bound, record)
-      );
-    })
-    .map(infoOf);
+  const children = (await liveMetadata(env, parent)).filter(
+    (child) => record === null || mayBeOf(child, record),
+  );
+  const records = await recordsOfListed(
+    env,
+    parent,
+    children,
+    (child) => child.scope === undefined,
+  );
+  return children.flatMap((child) => listedInfo(child, records));
 }
 
 /**
@@ -532,7 +610,8 @@ export async function listChildren(
  * (client-id.ts `sameClient`): a token an earlier client of the same name minted
  * (left behind if its revocation did not finish) is not this one's, and
  * does not work for it either (`clientOfChildToken`). Reads the record
- * of a child whose metadata does not say: at most MAX_CHILDREN KV reads.
+ * of a child whose metadata does not say, or has no scope: at most
+ * MAX_CHILDREN KV reads.
  * For the operator's view of a client.
  */
 export async function childrenOfRecord(
@@ -541,23 +620,20 @@ export async function childrenOfRecord(
   record: ParentRecord,
 ): Promise<ChildInfo[]> {
   const children = await liveMetadata(env, parent);
-  const records = await Promise.all(
-    children.map((child) =>
-      !namesClient(parentOf(child))
-        ? env.CONFIG.get<ChildRecord>(keyOf(parent, child.id), {
-            type: "json",
-          })
-        : null,
-    ),
+  const records = await recordsOfListed(
+    env,
+    parent,
+    children,
+    (child) => child.scope === undefined || !namesClient(parentOf(child)),
   );
   return children
-    .filter((child, index) => {
-      const read = records[index];
+    .filter((child) => {
+      const read = records.get(child.id);
       const listed = parentOf(child);
       const bound = namesClient(listed) || !read ? listed : parentOf(read);
       return sameClient(bound, record);
     })
-    .map(infoOf);
+    .flatMap((child) => listedInfo(child, records));
 }
 
 /** Revokes one child token. Idempotent. */
@@ -580,7 +656,7 @@ export async function revokeChildren(
   env: Cloudflare.Env,
   parent: string,
 ): Promise<number> {
-  const children = await listChildren(env, parent);
+  const children = await liveMetadata(env, parent);
   await Promise.all(
     children.map(async (child) => {
       await env.CONFIG.delete(keyOf(parent, child.id));

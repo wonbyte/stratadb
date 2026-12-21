@@ -266,7 +266,8 @@ export interface Caller {
   readonly clientId: string | null;
   /**
    * That record's creation time, null as `clientId` is: recorded beside
-   * the id for the release before ids, and compared by nothing.
+   * the id for the release before ids, and compared where either side
+   * recorded no id (`sameClient`, `rowStandsFor`, src/core/client-id.ts).
    */
   readonly clientCreatedAt: number | null;
   /**

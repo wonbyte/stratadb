@@ -361,7 +361,9 @@ or the slot's sequence when it returned all there was.
   floor to at least the sequence of every version it deletes (a version
   superseded at `s` raises it to `s`; a tombstone or a value past its
   time-to-live, which nothing superseded, to its own commit), in the same
-  transaction. A cursor below the floor, or above the slot's sequence,
+  transaction. Such a last version is never collected while an older one
+  of its key is left, whatever the clock says, so no older value comes
+  back. A cursor below the floor, or above the slot's sequence,
   answers `cursor_expired`.
 - **Across moves and promotions.** The sequence, the floor and every
   version move with the slot, and the target serves the slot only once it
@@ -759,7 +761,10 @@ state it needs already lives:
   idempotency key `@@changeset:<id>`: on one slot the shard's
   `commitKeys`, across slots the coordinator's own multi-slot engine.
   A key written since makes it `conflicted`; an unknown outcome leaves it
-  `approved` for the alarm, which repeats the same commit. Values are
+  `approved` for the alarm, which repeats the same commit, for 23 hours
+  at most: past that the shard may have forgotten a commit it applied,
+  and the change set ends `applied` with the failure
+  `transaction_not_prepared`, for the operator to check. Values are
   deleted once the outcome is known, records a day later. Modelled in
   `specs/changeset.spock`.
 - **Key schemas are configuration**, kept in Workers KV beside the

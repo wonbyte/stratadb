@@ -76,6 +76,8 @@
 
 import { MAX_SAGA_STEPS } from "../core/limits";
 import { DomainError, type Failure } from "../core/errors";
+import { bindingOf, type ClientBinding } from "../core/client-id";
+import { startedBy } from "../core/credentials";
 import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
 import { budgetStub } from "../cluster/residency";
@@ -189,15 +191,20 @@ export class SagaEngine extends SagaSends {
     return this.storage.transactionSync(() => {
       const existing =
         this.sql
-          .exec<{ id: string; fingerprint: string }>(
-            `SELECT id, fingerprint FROM sagas
+          .exec<{ id: string; fingerprint: string; credential: string }>(
+            `SELECT id, fingerprint, credential FROM sagas
              WHERE client = ? AND idempotency_key = ?`,
             submission.client,
             submission.idempotencyKey,
           )
           .toArray()[0] ?? null;
       if (existing !== null) {
-        if (existing.fingerprint !== submission.fingerprint) {
+        const { clientId, clientCreatedAt } = submission.credential;
+        if (
+          existing.fingerprint !== submission.fingerprint ||
+          // An earlier client of the name started it: not this one's.
+          !startedBy(existing.credential, bindingOf(clientId, clientCreatedAt))
+        ) {
           throw new DomainError(
             "idempotency_conflict",
             "that Idempotency-Key started a different saga",
@@ -266,12 +273,23 @@ export class SagaEngine extends SagaSends {
    * Asks a running saga to stop and compensate what it applied: at once
    * unless a step is in doubt or waits for an approval, which is resolved
    * first. Changes nothing for a saga compensating, stuck or ended.
-   * Repeating it answers the same. @returns whether this call asked it.
+   * Repeating it answers the same. With `caller`, a saga an earlier client
+   * of the name started is `not_found`, as another client's is.
+   * @returns whether this call asked it.
    */
-  cancel(id: string, client: string | null, by: SagaCancel): boolean {
+  cancel(
+    id: string,
+    client: string | null,
+    by: SagaCancel,
+    caller?: ClientBinding,
+  ): boolean {
     return this.storage.transactionSync(() => {
       const row = this.row(id);
-      if (row === null || (client !== null && row.client !== client)) {
+      if (
+        row === null ||
+        (client !== null && row.client !== client) ||
+        !startedBy(row.credential, caller)
+      ) {
         throw new DomainError("not_found", "no such saga");
       }
       if (row.state !== "running" || row.cancel !== null) {
@@ -1039,7 +1057,13 @@ export class SagaEngine extends SagaSends {
     row: SagaRow,
     clientOnly: boolean,
   ): Promise<CredentialStanding> {
-    return credentialStanding(this.env, row.client, row.credential, clientOnly);
+    return credentialStanding(
+      this.env,
+      row.client,
+      row.credential,
+      clientOnly,
+      { kind: "saga", id: row.id },
+    );
   }
 
   /**

@@ -2,7 +2,11 @@
  * POST /kv-undo (src/routes/undo.ts): keys back as they were at a point
  * of the change feed, as one conditional commit (THREAT-MODEL.md, I29).
  */
-import { createExecutionContext, runInDurableObject } from "cloudflare:test";
+import {
+  createExecutionContext,
+  runInDurableObject,
+  waitOnExecutionContext,
+} from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import worker from "../../src/index";
@@ -120,11 +124,17 @@ type ShardHooks = Record<
   (shard: DurableObjectStub<Shard>, ...args: never[]) => Promise<unknown>
 >;
 
-/** Sends an undo through the Worker, its shard calls going through `hooks`. */
-function undoThrough(
+/**
+ * Sends an undo through the Worker, its shard calls going through `hooks`,
+ * and waits for what it does after its answer.
+ */
+async function undoThrough(
   hooks: ShardHooks,
   body: object,
-  idempotencyKey = unique("undo"),
+  {
+    idempotencyKey = unique("undo"),
+    ...bindings
+  }: { idempotencyKey?: string; BACKUPS?: R2Bucket } = {},
 ): Promise<Response> {
   const shards = new Proxy(env.SHARD, {
     get(target, property) {
@@ -155,11 +165,14 @@ function undoThrough(
     },
     body: JSON.stringify(body),
   }) as WorkerRequest;
-  return worker.fetch(
+  const ctx = createExecutionContext();
+  const response = await worker.fetch(
     request,
-    envWith({ SHARD: shards }),
-    createExecutionContext(),
+    envWith({ SHARD: shards, ...bindings }),
+    ctx,
   );
+  await waitOnExecutionContext(ctx);
+  return response;
 }
 
 describe("POST /kv-undo", () => {
@@ -336,7 +349,7 @@ describe("POST /kv-undo", () => {
               }),
       },
       { cursors, keys: [a, b] },
-      key,
+      { idempotencyKey: key },
     );
     expect(late.status, await late.clone().text()).toBe(200);
     expect(late.headers.get("idempotent-replayed")).toBe("true");
@@ -495,5 +508,167 @@ describe("POST /kv-undo", () => {
     const body = await refused.json<UndoError>();
     expect(body.unrestorableKeys).toEqual([key]);
     expect(await values([key])).toEqual(["small again"]);
+  });
+
+  /** A large value overwritten since the point the answer names. */
+  async function overwrittenLarge(): Promise<{
+    prefix: string;
+    key: string;
+    large: string;
+    point: string;
+  }> {
+    const prefix = `{${unique("ul")}}:`;
+    const key = `${prefix}k`;
+    const large = "L".repeat(70 * 1024);
+    await put(key, large);
+    const point = await cursorOf(prefix);
+    await put(key, "small");
+    return { prefix, key, large, point };
+  }
+
+  const lostAnswer = (): Error =>
+    Object.assign(new Error("Network connection lost."), { retryable: true });
+
+  it("keeps the copies a commit whose answer was lost refers to", async () => {
+    const { prefix, key, large, point } = await overwrittenLarge();
+    let sends = 0;
+    const response = await undoThrough(
+      {
+        commitKeys: async (shard, ...args: Parameters<Shard["commitKeys"]>) => {
+          const answer = await shard.commitKeys(...args);
+          sends += 1;
+          if (sends === 1) {
+            throw lostAnswer();
+          }
+          return answer;
+        },
+      },
+      { cursors: [point], prefix },
+    );
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    expect(sends).toBe(2);
+    const read = await call(kvPath(key));
+    expect(read.status).toBe(200);
+    expect(await read.text()).toBe(large);
+  });
+
+  it("keeps the copies when a later send is refused after a lost answer", async () => {
+    const { prefix, key, large, point } = await overwrittenLarge();
+    let sends = 0;
+    const response = await undoThrough(
+      {
+        commitKeys: async (shard, ...args: Parameters<Shard["commitKeys"]>) => {
+          sends += 1;
+          if (sends > 1) {
+            return {
+              ok: false,
+              error: { code: "transaction_conflict", reason: "changed" },
+            };
+          }
+          await shard.commitKeys(...args);
+          throw lostAnswer();
+        },
+      },
+      { cursors: [point], prefix },
+    );
+    expect(response.status).toBe(409);
+    await response.body?.cancel();
+    const read = await call(kvPath(key));
+    expect(read.status).toBe(200);
+    expect(await read.text()).toBe(large);
+  });
+
+  it("deletes the copies of a commit that was refused at once", async () => {
+    const { prefix, point } = await overwrittenLarge();
+    const copies: string[] = [];
+    const BACKUPS = watched((name, args, done) => {
+      if (name === "put" && String(args[0]).startsWith("blobs/") && !done) {
+        copies.push(String(args[0]));
+      }
+    });
+    const response = await undoThrough(
+      {
+        commitKeys: async () => ({
+          ok: false,
+          error: { code: "transaction_conflict", reason: "changed" },
+        }),
+      },
+      { cursors: [point], prefix },
+      { BACKUPS },
+    );
+    expect(response.status).toBe(409);
+    await response.body?.cancel();
+    const [copy] = copies;
+    expect(copies).toHaveLength(1);
+    expect(await env.BACKUPS.head(copy ?? "")).toBeNull();
+  });
+
+  /** The bucket, telling `see` of each call as it starts and ends. */
+  function watched(
+    see: (name: string, args: unknown[], done: boolean) => void,
+  ): R2Bucket {
+    return new Proxy(env.BACKUPS, {
+      get(target, name) {
+        const method: unknown = Reflect.get(target, name);
+        if (typeof method !== "function") {
+          return method;
+        }
+        return async (...args: unknown[]) => {
+          see(String(name), args, false);
+          const answer: unknown = await Reflect.apply(method, target, args);
+          see(String(name), args, true);
+          return answer;
+        };
+      },
+    });
+  }
+
+  it("copies large values one at a time, as streams, each as it was", async () => {
+    const prefix = `{${unique("um")}}:`;
+    const texts = new Map(
+      ["a", "b", "c"].map((name) => [
+        `${prefix}${name}`,
+        name.repeat(70 * 1024),
+      ]),
+    );
+    for (const [key, text] of texts) {
+      await put(key, text);
+    }
+    // One that is not text, to come back as binary.
+    const binary = `${prefix}z`;
+    const bytes = new Uint8Array(1000).fill(0xff);
+    const stored = await call(kvPath(binary), { method: "PUT", body: bytes });
+    expect(stored.status).toBe(201);
+    await stored.body?.cancel();
+    const point = await cursorOf(prefix);
+    for (const key of [...texts.keys(), binary]) {
+      await put(key, "small");
+    }
+    const steps: string[] = [];
+    const BACKUPS = watched((name, args, done) => {
+      if (name === "get" && String(args[0]).startsWith("blobs/") && !done) {
+        steps.push("get");
+      }
+      if (name === "put" && String(args[0]).startsWith("blobs/") && done) {
+        steps.push(args[1] instanceof ReadableStream ? "streamed" : "buffered");
+      }
+    });
+    const response = await undoThrough(
+      {},
+      { cursors: [point], prefix },
+      { BACKUPS },
+    );
+    expect(response.status, await response.clone().text()).toBe(200);
+    await response.body?.cancel();
+    expect(steps).toEqual(
+      Array.from({ length: 4 }, () => ["get", "streamed"]).flat(),
+    );
+    for (const [key, text] of texts) {
+      expect(await (await call(kvPath(key))).text()).toBe(text);
+    }
+    const back = await call(kvPath(binary));
+    expect(back.headers.get("content-type")).toBe("application/octet-stream");
+    expect(new Uint8Array(await back.arrayBuffer())).toEqual(bytes);
   });
 });

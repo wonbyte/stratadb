@@ -12,21 +12,31 @@
 // version: committed, it is `applied`; refused because a key changed, it
 // is `conflicted`. A commit whose answer is lost (the call failed, the
 // object was evicted) leaves the change set approved, and the alarm runs
-// the same commit again: the shard's record of the key replays it.
+// the same commit again: the shard's record of the key replays it. An
+// apply refused once approved (the proposer suspended, its credential
+// lapsed, OAuth off for its grant) asks the shard for that record first,
+// and leaves a stand-in when there is none, so nothing is written later.
+//
+// The shard keeps the record for a day. Before it can be gone (an hour
+// before: CHANGESET_RESEND_LIMIT_MS, counted from the approval) the
+// commit stops being sent, and a change set still without an outcome
+// ends unconfirmed (`applied` with the failure
+// `transaction_not_prepared`): sent again without its record, a commit
+// that was applied would be refused by its own writes, and the change set
+// would say that nothing was written.
 //
 // What must hold: of approve, reject and expiry exactly one takes
 // effect; the writes are applied at most once, only on an approval given
 // before the expiry, and never over a write made by anyone else after the
 // staging; the outcome says what happened (applied means written once;
-// rejected, expired and conflicted mean nothing written).
+// rejected, expired and conflicted mean nothing written; unconfirmed
+// claims neither).
 //
 // Abstracted away: the keys (one flag stands for "some staged key was
 // written by someone else since the staging", one counter for the writes
 // applied together: the commit is atomic, kv.ts and specs/transfer.spock
-// for its two-phase form across slots); the commit's own record expiring
-// a day after it (modelled only once the change set has an outcome,
-// which happens within the alarm's retries, long before); and the clock
-// but for one step, the expiry passing.
+// for its two-phase form across slots); and the clock but for two steps,
+// the expiry passing and the time to send the commit running out.
 
 // Whether approve checks the expiry in the same step as the state.
 const EXPIRY_CHECKED: Bool;
@@ -34,6 +44,9 @@ const EXPIRY_CHECKED: Bool;
 const DECISIONS_CAS: Bool;
 // Whether the commit requires every key at its staged version.
 const VERSION_CONDITIONS: Bool;
+// Whether the commit is no longer sent, nor taken for not written, once
+// its record may be gone.
+const SEND_LIMIT: Bool;
 
 type Status =
     | Pending
@@ -42,10 +55,13 @@ type Status =
     | Rejected
     | Expired
     | Conflicted
+    | Unconfirmed
 
 struct State {
     status: Status,
     past_expiry: Bool,
+    // The shard may have forgotten the commit since the approval.
+    record_may_be_gone: Bool,
     // Someone else wrote a staged key after the staging.
     other_write: Bool,
     // The shard holds the record of the change set's commit key.
@@ -65,6 +81,7 @@ impl State {
         State {
             status: Pending,
             past_expiry: false,
+            record_may_be_gone: false,
             other_write: false,
             key_recorded: false,
             applied: 0,
@@ -85,6 +102,12 @@ impl State {
         || self.status == Rejected
         || self.status == Expired
         || self.status == Conflicted
+        || self.status == Unconfirmed
+    }
+
+    // Whether the commit may still be sent, or looked for.
+    fn in_time(self) -> Bool {
+        !SEND_LIMIT || !self.record_may_be_gone
     }
 
     // Whether the commit's conditions hold: no staged key moved, by
@@ -108,6 +131,7 @@ impl State {
             Self {
                 ..self,
                 status: Approved,
+                record_may_be_gone: false,
                 decisions: self.decisions + 1,
                 approved_late: self.approved_late || self.past_expiry,
             }
@@ -156,7 +180,7 @@ impl State {
     // The commit, with its answer: a replay of a recorded commit, a
     // conflict, or the writes applied.
     action apply(self) -> State {
-        require self.status == Approved;
+        require self.status == Approved && self.in_time();
         if self.key_recorded {
             Self {
                 ..self,
@@ -183,7 +207,7 @@ impl State {
     // The commit applied, but its answer lost: the change set stays
     // approved and the alarm runs the commit again (apply).
     action apply_lost(self) -> State {
-        require self.status == Approved && !self.key_recorded;
+        require self.status == Approved && self.in_time() && !self.key_recorded;
         // `applied < 2` bounds the counter in the bug models.
         require self.versions_hold() && self.applied < 2;
         Self {
@@ -194,9 +218,45 @@ impl State {
         }
     }
 
+    // The apply refused (suspended, a credential lapsed, OAuth off): the
+    // commit's record found, or else a stand-in left for it.
+    action refuse(self) -> State {
+        require self.status == Approved && self.in_time();
+        if self.key_recorded {
+            Self {
+                ..self,
+                status: Applied,
+            }
+        } else {
+            Self {
+                ..self,
+                status: Conflicted,
+            }
+        }
+    }
+
+    // A day less an hour since the approval, with or without an outcome.
+    action run_out(self) -> State {
+        require !self.record_may_be_gone;
+        require self.status == Approved || self.terminal();
+        Self {
+            ..self,
+            record_may_be_gone: true,
+        }
+    }
+
+    // Still no outcome then: the operator is told to check the keys.
+    action give_up(self) -> State {
+        require SEND_LIMIT && self.status == Approved && self.record_may_be_gone;
+        Self {
+            ..self,
+            status: Unconfirmed,
+        }
+    }
+
     // The shard forgets the commit's key, a day later.
     action forget_key(self) -> State {
-        require self.key_recorded && self.terminal();
+        require self.key_recorded && self.record_may_be_gone;
         Self {
             ..self,
             key_recorded: false,
@@ -212,6 +272,9 @@ impl State {
             self.write_elsewhere(),
             self.apply(),
             self.apply_lost(),
+            self.refuse(),
+            self.run_out(),
+            self.give_up(),
             self.forget_key(),
         }
     }
@@ -247,6 +310,7 @@ model fixed {
     const EXPIRY_CHECKED = true;
     const DECISIONS_CAS = true;
     const VERSION_CONDITIONS = true;
+    const SEND_LIMIT = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -296,4 +360,13 @@ model double_approve {
     // Two decisions are this model's premise; what it checks is the writes.
     invariants = [State::applied_at_most_once];
     expect = invariant(State::applied_at_most_once);
+}
+
+// The commit sent for as long as it has no outcome: applied, its answer
+// lost and its record forgotten, it is refused by its own writes, and the
+// change set ends conflicted, which says that nothing was written.
+model no_send_limit {
+    ..fixed;
+    const SEND_LIMIT = false;
+    expect = invariant(State::outcome_says_what_happened);
 }

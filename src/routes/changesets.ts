@@ -28,6 +28,7 @@
  * (`requireChangesets`, clients.ts) writes them only this way.
  */
 
+import { bindingOf } from "../core/client-id";
 import { sha256Hex } from "../core/digest";
 import {
   DomainError,
@@ -363,7 +364,11 @@ async function getChangeset(
   const changeset = await withRetry(
     async (): Promise<ChangesetView | null> =>
       // semguard: -scoped-data-routes -- the coordinator answers only the caller's own client's change set; its keys are checked against the token's scope below, before anything is answered
-      await coordinatorOfChangeset(ctx.env, id).changesetStatus(id, ctx.client),
+      await coordinatorOfChangeset(ctx.env, id).changesetStatus(
+        id,
+        ctx.client,
+        bindingOf(ctx.clientId, ctx.clientCreatedAt),
+      ),
   );
   if (changeset === null) {
     throw new DomainError("not_found", "no such change set");

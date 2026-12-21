@@ -36,7 +36,7 @@ scripts/spock.sh fmt specs                         # format the specs
 npm run compat             # this client against the oldest supported server
 node scripts/agent-eval.mjs  # the agent evaluation's scorecard, per error code
 scripts/semguard.sh check  # the security rules, the warning ratchet, the fixture
-scripts/semguard.sh baseline  # after fixing warnings: the ratchet asks for it
+scripts/semguard.sh baseline  # after fixing warnings: the ratchet asks for it; refused while a rule denies
 SEMGUARD=$(scripts/tool.sh semguard) node scripts/semguard-fixture.mjs --update
                            # rewrite .semguard/fixture/expected.txt after a rule change
 scripts/semguard.sh query '<datalog>'      # try a query

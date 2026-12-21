@@ -69,10 +69,10 @@ import {
   type KvWrite,
 } from "../kv/kv";
 import {
-  BINARY_TYPE,
   blobObjectKey,
+  blobSize,
+  copyBlob,
   discardBlob,
-  uploadBlob,
 } from "../kv/large-values";
 import { slotOf } from "../slots/partition";
 import { slotPartOf } from "../cluster/shard-map";
@@ -94,7 +94,7 @@ import {
 } from "../worker/scope";
 import { CHANGE_CURSOR_PATTERN, decodeChangeCursor, dryRunAnswer } from "./kv";
 import { REPLAYED_HEADER } from "./ledger";
-import { runCommit } from "./transactions";
+import { runCommit, type CommitSends } from "./transactions";
 
 /** Most cursors (slots) one undo names: one per key at most. */
 const MAX_UNDO_CURSORS = MAX_TXN_WRITES;
@@ -368,6 +368,21 @@ function fingerprintOf(undo: UndoRequest): Promise<string> {
   );
 }
 
+/** The refusal of an undo of large values whose objects are gone. */
+function unrestorable(keys: readonly string[]): DomainError {
+  return invalid(
+    "a large value to restore is no longer stored; leave its key out of the undo",
+    { unrestorableKeys: keys },
+  );
+}
+
+/** Deletes copies no version refers to, after the answer. */
+function discardUploads(ctx: RequestContext, uploads: Iterable<string>): void {
+  for (const upload of uploads) {
+    ctx.waitUntil(discardBlob(ctx.env.BACKUPS, upload));
+  }
+}
+
 /**
  * The writes of the plan. A large value is restored as a copy of its R2
  * object (references are one write's own, large-values.ts), uploaded
@@ -393,44 +408,34 @@ async function writesOf(
       { largeKeys: large.map(({ item }) => item.key) },
     );
   }
-  const objects = await Promise.all(
-    large.map(async ({ item, blob }) => {
-      const key = blobObjectKey(blob);
-      return dryRun
-        ? { item, object: await ctx.env.BACKUPS.head(key), bytes: null }
-        : await ctx.env.BACKUPS.get(key).then(async (object) => ({
-            item,
-            object,
-            bytes: object === null ? null : await object.arrayBuffer(),
-          }));
-    }),
+  // Looked for before anything is copied, all at once (no bytes are read).
+  const heads = await Promise.all(
+    large.map(async ({ item, blob }) => ({
+      item,
+      blob,
+      size: (await ctx.env.BACKUPS.head(blobObjectKey(blob)))?.size ?? null,
+    })),
   );
-  const gone = objects.filter((entry) => entry.object === null);
+  const gone = heads.filter(({ blob, size }) => size !== blobSize(blob));
   if (gone.length > 0) {
-    throw invalid(
-      "a large value to restore is no longer stored; leave its key out of the undo",
-      { unrestorableKeys: gone.map((entry) => entry.item.key) },
-    );
+    throw unrestorable(gone.map(({ item }) => item.key));
   }
   const copies = new Map<string, string>();
-  const uploads: string[] = [];
-  if (!dryRun) {
-    const bucket =
-      objects.length === 0
-        ? null
-        : await ownedBucket(ctx.env.BACKUPS, ctx.env.DEPLOYMENT);
-    for (const entry of objects) {
-      if (bucket === null || entry.bytes === null || entry.object === null) {
-        continue;
+  if (!dryRun && large.length > 0) {
+    const bucket = await ownedBucket(ctx.env.BACKUPS, ctx.env.DEPLOYMENT);
+    try {
+      for (const { item, blob } of large) {
+        // semguard: -typescript/no-await-in-loop -- one object at a time, streamed: up to 16 values of 25 MiB would not fit in memory
+        const copy = await copyBlob(bucket, blob);
+        if (copy === null) {
+          throw unrestorable([item.key]);
+        }
+        copies.set(item.key, copy);
       }
-      // semguard: -typescript/no-await-in-loop -- a few uploads at most (one slot's large values), each recorded for clean-up as it lands
-      const copy = await uploadBlob(
-        bucket,
-        entry.bytes,
-        entry.object.httpMetadata?.contentType === BINARY_TYPE,
-      );
-      uploads.push(copy.blob);
-      copies.set(entry.item.key, copy.blob);
+    } catch (error) {
+      // No commit was sent: nothing refers to the copies already made.
+      discardUploads(ctx, copies.values());
+      throw error;
     }
   }
   const writes = restored.map((item): KvWrite => {
@@ -446,7 +451,7 @@ async function writesOf(
       ...(blob === null ? {} : { blob: copies.get(item.key) ?? blob }),
     };
   });
-  return { writes, uploads };
+  return { writes, uploads: [...copies.values()] };
 }
 
 /** The keys that changed since the plan read them, for a conflict. */
@@ -668,6 +673,11 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
     key: item.key,
     version: item.now,
   }));
+  // A send whose answer was lost may have committed, and its versions
+  // then refer to these copies: whatever the next send answers (a replay
+  // of it, or a refusal), they stay, and if nothing refers to them the
+  // orphan sweep collects them (as in routes/kv.ts).
+  const sends: CommitSends = { outcomeUnknown: false };
   let result;
   try {
     result = await runCommit(
@@ -680,17 +690,17 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
         note: noteOf(summary),
       },
       dryRun,
+      undefined,
+      sends,
     );
   } catch (error) {
     if (
-      uploads.length > 0 &&
+      !sends.outcomeUnknown &&
       error instanceof DomainError &&
       error.code !== "unavailable"
     ) {
       // Refused: no version kept these copies.
-      for (const upload of uploads) {
-        ctx.waitUntil(discardBlob(ctx.env.BACKUPS, upload));
-      }
+      discardUploads(ctx, uploads);
     }
     if (error instanceof DomainError && error.code === "transaction_conflict") {
       throw new DomainError(
@@ -701,11 +711,9 @@ async function postUndo(ctx: RequestContext): Promise<Response> {
     }
     throw error;
   }
-  if (result.replayed) {
-    // The first attempt's commit, with its own copies: these are unused.
-    for (const upload of uploads) {
-      ctx.waitUntil(discardBlob(ctx.env.BACKUPS, upload));
-    }
+  if (result.replayed && !sends.outcomeUnknown) {
+    // An earlier request's commit, with its own copies: these are unused.
+    discardUploads(ctx, uploads);
   }
   const answer = {
     outcome: dryRun && result.replayed ? "would_replay" : "undone",

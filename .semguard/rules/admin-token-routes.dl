@@ -9,14 +9,10 @@
 % in the branch of `scope === "admin"`, `API_TOKEN` and its `_NEXT` only
 % in the other; in src/worker/auth.ts a per-client token (`clientOfToken`) or a Workers OIDC
 % token (`clientOfOidcToken`) is looked up only for `scope === "api"`; no
-% other module reads a token secret. The data
-% route modules (src/routes/kv.ts, routes/batch.ts,
-% routes/transactions.ts, routes/ledger.ts, routes/leases.ts,
-% routes/queues.ts, routes/tokens.ts, routes/undo.ts, routes/changesets.ts,
-% routes/schemas.ts, routes/search.ts, and routes/data.ts and
-% routes/mcp.ts, which route to them, with its routes/mcp-resources.ts and
-% routes/mcp-prompts.ts; and routes/oauth.ts, the OAuth endpoints, which
-% take no token at all) reach no operator action: not
+% other module reads a token secret. The data route modules (every file
+% of src/routes/ but the operator's, admin.ts and backup.ts, so a new one
+% by default; the OAuth endpoints and the console's page, which take no
+% token at all, among them) reach no operator action: not
 % the admin route modules, not the restore, audit, client, configuration,
 % OIDC settings and OAuth grant listing and revocation functions, not a
 % coordinator's approval decisions and listing (`decideApproval`,
@@ -119,7 +115,8 @@ found(File, Line, Name) :-
 % What a data route module must not reach.
 data_route_file(File) :-
   ts:file(File),
-  matchesRegex(File, "^src/routes/(kv|batch|transactions|ledger|leases|queues|data|mcp|mcp-tools|mcp-tool-kit|mcp-resources|mcp-prompts|oauth|tokens|activity|whoami|changesets|schemas|undo|search)\.ts$").
+  startsWith(File, "src/routes/"),
+  !admin_module(File).
 operator_function(T) :-
   ref(_, T, _, _, _),
   matchesRegex(T, "^src/(routes/admin|routes/backup|operator/cluster-restore|operator/restore-keys|operator/audit|shard/promotion)\.ts#").

@@ -330,7 +330,10 @@ and the docs site do not ship in the Worker.
     stands for its client as it did (whether or not that client's record has an id), and stops once the
     client is created again at another time. A shard asked by a Worker of the release before, which
     sends no id, compares by creation time too. This is never weaker than comparing creation times, and
-    every binding this release makes is checked by id. The id is internal: no answer shows it.
+    every binding this release makes is checked by id. The first one's change sets and sagas are not found,
+    listed, cancelled or replayed by the second (`startedBy` in `src/core/credentials.ts`; an
+    `Idempotency-Key` of theirs is refused `idempotency_conflict`); the operator sees them all. A key-value
+    `Idempotency-Key` stays the name's. The id is internal: no answer shows it.
     Enforced: `src/core/client-id.ts` (`clientIdOf`, `bindingOf`, `sameClient`, and `rowStandsFor` with
     `SAME_CLIENT_SQL` for a branch's rows), `src/worker/clients.ts`, `src/worker/delegation.ts`,
     `src/worker/oidc.ts`, `src/worker/oauth.ts`, `src/core/credentials.ts` `credentialLapse`,
@@ -338,7 +341,8 @@ and the docs site do not ship in the Worker.
     creation time is never compared outside `src/core/client-id.ts`), and by
     test/worker/client-identity.test.ts and the "same millisecond", "before ids" and "release before"
     tests of test/routes/branches.test.ts, test/routes/oauth.test.ts, test/routes/changesets.test.ts,
-    test/worker/oidc.test.ts and test/coordinator/sagas.test.ts.
+    test/worker/oidc.test.ts and test/coordinator/sagas.test.ts, and by
+    test/worker/client-created-again.test.ts.
 - sinks: every handler.
 
 ### S2 Key-value and batch routes
@@ -713,7 +717,8 @@ and the docs site do not ship in the Worker.
     spock model of its own; `specs/` model the commit it reuses. It reaches back only as far as versions
     are kept (five minutes; `cursor_expired` past that), at most 16 keys a request, never a ledger entry;
     a large value comes back as a fresh copy of its R2 object (a reference belongs to one version), or the
-    key is refused when the object is gone. Enforced: `src/routes/undo.ts`; checked by semguard
+    key is refused when the object is gone. The copies of a commit any send of which had an unknown outcome are
+    left to the orphan sweep (I16), as the commit may refer to them. Enforced: `src/routes/undo.ts`; checked by semguard
     `scoped-data-routes`, `data-routes-call-allowed-rpcs`, `idempotency-keys-client-scoped`, and by
     test/routes/undo.test.ts.
   - I85 An undo sent again with the same `Idempotency-Key` changes nothing and answers what the first
@@ -762,7 +767,7 @@ and the docs site do not ship in the Worker.
     for any client but the one that claimed the item, and a lease's release for any but the one that
     acquired it (kept since shard migration 41 as `<token>:<client>`; one written by older code binds
     nothing): tokens are sequence numbers, and a suspended client may still let go of its own claims and
-    leases, so not of another's. Items are handed out in the order of their ids (the
+    leases, so not of another's. Both move with their slot. Items are handed out in the order of their ids (the
     sequence), never of a clock. A queue lives in one slot, so it moves, is backed up and restored with
     it; a queue holds at most 10,000 items (`queue_full`). An enqueue under the client's idempotency key
     happens at most once while its record lasts (24 hours). Enforced: `src/kv/queues.ts`
@@ -812,7 +817,9 @@ and the docs site do not ship in the Worker.
     tokens' records), creating it again, revoking the token or its expiry (at most 24 hours) ends it, each
     within the KV and cache propagation a client token's revocation has. `API_TOKEN` has no policy and
     cannot mint; an OIDC token cannot mint either (`requireMintingCredential`), since a child would outlive
-    it and the issuer or key it was trusted by, and lists or revokes only when its client allows delegation. Enforced:
+    it and the issuer or key it was trusted by, and lists or revokes only when its client allows delegation.
+    A scope too long for the KV metadata a listing reads is read from the token's record instead. A mint
+    that KV refused gives its place under the cap back; one whose outcome is unknown keeps it. Enforced:
     `src/worker/delegation.ts` (`narrowScope`, `scopeWithin`, `budgetWithin`, `clientOfChildToken`),
     `src/worker/auth.ts`; tested by test/worker/delegation.test.ts and test/routes/guard-rails.test.ts.
   - I34 A client's budget fails closed and is checked before its request is routed. Each write (every
@@ -1128,9 +1135,15 @@ and the docs site do not ship in the Worker.
     `@@changeset:<id>` that no client can send (`idempotency-keys-client-scoped`). Otherwise the change set
     ends `conflicted` and nothing is written; so does one whose proposer's credential no longer stands
     when it is applied (`credentialStanding`, the check a saga's step makes, I75; kept since coordinator migration 14,
-    none for one staged before), and one an OAuth grant proposed is not applied while `oauthEnabled` is off
-    (left `approved` for the alarm, as when the credential cannot be checked). An unknown outcome leaves it `approved` for the alarm, which
-    repeats the same commit (replayed if it was applied). A commit across slots that the coordinator
+    none for one staged before). One an OAuth grant proposed is never held for OAuth to come back: while
+    `oauthEnabled` is off its approval is refused (403 `forbidden`) and decides nothing
+    (`approvalRefusal`), and one approved before is settled at once (`settleRefused`: applied if its commit is
+    in already, else `conflicted`). A lapse is looked for first, so a deleted client's or revoked grant's ends
+    `conflicted`, OAuth on or off. A credential that cannot be checked, or an unknown outcome, leaves it `approved` for the alarm, which
+    repeats the same commit (replayed if it was applied). Only for 23 hours from the approval
+    (`CHANGESET_RESEND_LIMIT_MS`, an hour less than a shard keeps the commit's record): after that a commit
+    applied and forgotten would be refused by its own writes and told as `conflicted`, so nothing is sent or
+    settled any more and the change set ends as one that cannot be confirmed, below, every version null. A commit across slots that the coordinator
     answers `transaction_not_prepared` (decided, but the record of some part gone: purged, or lost to a restored copy rolled back before its prepare) is not sent again: the
     change set ends `applied` with that `failure` and a null version for each key of a part whose record is gone (some parts or all), for the operator to check those keys; a resume that finds the stand-in record of a release while the client was suspended (I64) ends it `conflicted` with `client_suspended`. The writes are attributed to the proposing
     client (I28). A key staged absent is held on its shard from the snapshot it was read at (`readKeysHeld`;
@@ -1139,11 +1152,12 @@ and the docs site do not ship in the Worker.
     and refuses a key with a version above it. Without the hold (a slot moved since, or past it), the
     commit refuses once the slot's floor is above the snapshot, as such a version may have been collected
     (kv.ts `writtenSince`). Enforced: `ChangesetEngine.apply`, `commit`; modelled in `specs/changeset.spock` (writes
-    applied at most once and never over a later write; the bugs of a commit without version conditions
-    and of a double approval); tested by test/routes/changesets.test.ts ("conflicts ...", "keeps a
+    applied at most once and never over a later write; the bugs of a commit without version conditions,
+    of a double approval and of a commit sent after its record may be gone); tested by test/routes/changesets.test.ts ("conflicts ...", "keeps a
     staged-absent key's tombstone ...", "applies over a staged-absent key never written ..."),
     test/routes/branches.test.ts ("never applies over a base key written and deleted again ...") and
-    test/coordinator/changesets.test.ts ("applies it once", "ends applied, with the failure").
+    test/coordinator/changesets.test.ts ("applies it once", "ends applied, with the failure", "a change set
+    an OAuth grant proposed", "a change set whose commit's record may be gone").
   - I52 A client whose policy names `requireChangesets` writes under those prefixes only through a change
     set: `PUT` and `DELETE /kv/<key>`, `POST /transactions/commit` and `POST /kv-undo` (its prefix, keys and
     planned changes) refuse with `changeset_required` before any shard call, and MCP tool calls reach those
@@ -1389,7 +1403,8 @@ and the docs site do not ship in the Worker.
     over, and writing the key again keeps it: only a write whose `If-Match` names the base's version now
     moves it (a rebase). A key the base did not have is recorded by the slot sequence it was read absent
     at, and held from then on (`kv_absent_holds`, so garbage collection keeps every version written since;
-    a slot move holds it again on the target): a key created and deleted again on the base since is absent
+    a slot move or a placement's carve hands the hold on, and an open branch's reading is held again from a
+    sequence a standing hold covers, never from one below the floor that nothing proves): a key created and deleted again on the base since is absent
     again, but not the base the branch saw, and is refused like a new version (`baseWritten`), until the
     agent deletes it on the branch and writes it again under `If-None-Match: *`, which rebases it onto
     absent (checked by semguard `branch-keys-record-base-seq`: every row inserted names `base_seq`). A
@@ -1619,8 +1634,9 @@ and the docs site do not ship in the Worker.
     Before every forward step the credential that started it must still stand (the client record of its
     id, I87, the minted token unrevoked and unexpired, the OAuth grant, for `API_TOKEN` a value still set:
     a 64-bit fingerprint of the one presented is kept, `secretFingerprint`), or the saga compensates. While
-    `oauthEnabled` is off a saga started through a grant takes no step (`credentialStanding`,
-    `src/coordinator/gate.ts`, which a change set's apply uses too, I51). A
+    `oauthEnabled` is off a saga started through a grant that still stands takes no step, and compensates at
+    its deadline at the latest; one whose grant or client is gone compensates at once (`credentialStanding`,
+    `src/coordinator/gate.ts`, a lapse looked for first, which a change set's apply uses too, I51). A
     saga started with a minted token may not run past the token's expiry (400 at submission). A Workers
     OIDC binding is not checked (accepted above).
     Bounds: 16 steps, a body of 256 KiB, 16 sagas not yet ended per client (`rate_limited`), an ended

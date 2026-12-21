@@ -482,10 +482,17 @@ export abstract class ShardData extends ShardBase {
    * snapshot it was read at: a change set staging them (routes/
    * changesets.ts) commits on "still absent, and never written since"
    * (KvRead.since). Idempotent: a repeat reads again and holds again.
-   * `until` is cut to MAX_ABSENT_HOLD_MS from now.
+   * `until` is cut to MAX_ABSENT_HOLD_MS from now. `since` names, for
+   * keys that were deleted earlier, the sequence to hold them from (a
+   * saga's delete); such a key is not held at all when the slot's history
+   * no longer reaches back to it, as the hold would prove nothing.
    * @throws DomainError as readKeys; `invalid_request` for an `until` past.
    */
-  readKeysHeld(keys: readonly string[], until: number): Result<KvSnapshot> {
+  readKeysHeld(
+    keys: readonly string[],
+    until: number,
+    since: Readonly<Record<string, number>> = {},
+  ): Result<KvSnapshot> {
     return capture(() => {
       const now = Date.now();
       if (!Number.isSafeInteger(until) || until <= now) {
@@ -498,17 +505,24 @@ export abstract class ShardData extends ShardBase {
       const absent = view.items
         .filter((item) => item.version === null)
         .map((item) => item.key);
-      if (absent.length > 0) {
-        // At most the longest change set's time: the Worker's clock is not this
-        // object's.
-        holdAbsent(
-          this.sql,
-          slotOf(keys[0] as string),
-          absent,
-          view.snapshot,
-          Math.min(until, now + MAX_ABSENT_HOLD_MS),
-          now,
-        );
+      const slot = slotOf(keys[0] as string);
+      // At most the longest change set's time: the Worker's clock is not this
+      // object's.
+      const end = Math.min(until, now + MAX_ABSENT_HOLD_MS);
+      const hold = (held: readonly string[], from: number): void => {
+        if (held.length > 0) {
+          holdAbsent(this.sql, slot, held, from, end, now);
+        }
+      };
+      hold(
+        absent.filter((key) => !Object.hasOwn(since, key)),
+        view.snapshot,
+      );
+      for (const key of absent) {
+        const from = Object.hasOwn(since, key) ? since[key] : undefined;
+        if (from !== undefined) {
+          hold([key], Math.min(from, view.snapshot));
+        }
       }
       return view;
     });

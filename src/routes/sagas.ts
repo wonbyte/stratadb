@@ -39,6 +39,7 @@
  * records nothing. Branches have no sagas: a saga writes live keys.
  */
 
+import { bindingOf } from "../core/client-id";
 import { sha256Hex } from "../core/digest";
 import {
   DomainError,
@@ -755,7 +756,11 @@ async function ownSaga(ctx: RequestContext, id: string): Promise<SagaView> {
   const saga = await withRetry(
     async (): Promise<SagaView | null> =>
       // semguard: -scoped-data-routes -- which keys and accounts to check are the saga's own, known only once it is read; the coordinator answers only the caller's own client's saga, and the token's scope is checked below, before anything is answered
-      await coordinatorOfSaga(ctx.env, id).sagaStatus(id, ctx.client),
+      await coordinatorOfSaga(ctx.env, id).sagaStatus(
+        id,
+        ctx.client,
+        bindingOf(ctx.clientId, ctx.clientCreatedAt),
+      ),
   );
   if (saga === null || !inScope(ctx, saga)) {
     throw new DomainError("not_found", "no such saga");
@@ -781,6 +786,7 @@ async function listSagas(ctx: RequestContext): Promise<Response> {
       await sagaCoordinatorFor(ctx.env, ctx.client).listSagas(
         ctx.client,
         state,
+        bindingOf(ctx.clientId, ctx.clientCreatedAt),
       ),
   );
   return jsonResponse(200, {
@@ -804,6 +810,7 @@ async function cancelSaga(ctx: RequestContext, id: string): Promise<Response> {
           id,
           ctx.client,
           ctx.requestId,
+          bindingOf(ctx.clientId, ctx.clientCreatedAt),
         ),
     ),
   );

@@ -372,7 +372,8 @@ export const SHARD_MIGRATIONS: readonly Migration[] = [
   {
     version: 38,
     name: "holds on keys a change set staged as absent",
-    // Expand only: a new table, not logged and not moved, which code from
+    // Expand only: a new table, not logged, moved only for the keys of a
+    // slot's branches (kv/kv.ts importAbsentHold), which code from
     // before never reads; under it a hold keeps nothing, and a commit
     // that names one refuses once the slot's floor has passed it
     // (kv/kv.ts writtenSince). A rollback leaves the rows to this
