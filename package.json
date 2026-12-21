@@ -35,7 +35,7 @@
     "compat": "node scripts/compat-check.mjs"
   },
   "devDependencies": {
-    "@cloudflare/config": "1.2.0",
+    "@cloudflare/config": "1.3.0",
     "@cloudflare/vitest-plugin": "1.11.3",
     "@sourcegraph/scip-typescript": "0.6.2",
     "cf": "1.1.0",
