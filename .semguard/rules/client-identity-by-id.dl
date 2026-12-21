@@ -1,0 +1,89 @@
+% A client is told from another of its name by its id wherever one was
+% recorded, and in one place only.
+%
+% A client deleted and created again under the same name is another
+% client (THREAT-MODEL.md, I87): what was bound to the first (a minted
+% token, an OIDC binding, an OAuth grant, a saga's or a change set's
+% recorded credential, a branch) must not stand for the second. Two
+% versions can be created in the same millisecond, so their creation
+% times can be equal; their ids (src/core/client-id.ts: "c" and 128
+% random bits) never are. `sameClient` there compares by id when the
+% binding recorded one, and by creation time only when it did not (a
+% binding from before ids, or from the release before during a
+% rollback). A creation time compared anywhere else could skip the id.
+% So in src/, a client's creation time is never compared with `===`,
+% `!==`, `==` or `!=` outside src/core/client-id.ts. A client's creation
+% time is a name or member called clientCreatedAt, parentCreatedAt or
+% client_created_at; the `createdAt` member of a client (a name or member
+% called client, parent, caller, binding or clientRecord, or what
+% clientByName, clientOfToken or another `clientOf...` lookup answers,
+% directly, through `await`, or through a local name bound to one); or a
+% local name bound to one of these. A compare is seen through `??`, `||`,
+% `as`, `!` and `await`. Comparing one with null or undefined (is one
+% recorded at all) is fine. Other things' own creation times (a branch's,
+% a minted token's, a grant's `createdAt`) are not a client's and are not
+% caught.
+% CONTRIBUTING.md, "Security rules".
+
+client_time_name("clientCreatedAt").
+client_time_name("parentCreatedAt").
+client_time_name("client_created_at").
+
+% What stands for a client: by its name, or as a lookup's answer.
+client_value(E) :-
+  ts:expr(E, _, Kind, N, _, _),
+  matchesRegex(Kind, "^(name|member)$"),
+  matchesRegex(N, "^(client|parent|caller|binding|clientRecord)$").
+client_value(E) :-
+  ts:expr(E, _, call, N, _, _),
+  matchesRegex(N, "^(clientByName|clientOf[A-Za-z]*)$").
+client_value(E) :-
+  ts:expr(E, _, await, _, _, _),
+  ts:operand(E, 0, C),
+  client_value(C).
+client_value(E) :-
+  ts:expr(E, W, name, N, _, _),
+  ts:binding(B, W, _, N, _, _),
+  ts:binding_init(B, Init),
+  client_value(Init).
+
+% What a compare's operand comes down to.
+see_through(logical). see_through(as). see_through(await). see_through(non_null).
+side(E, E) :- ts:expr(E, _, _, _, _, _).
+side(E, X) :- side(E, Y), ts:expr(Y, _, K, _, _, _), see_through(K), ts:operand(Y, _, X).
+
+client_time(E) :-
+  ts:expr(E, _, Kind, N, _, _),
+  matchesRegex(Kind, "^(name|member)$"),
+  client_time_name(N).
+client_time(E) :-
+  ts:expr(E, _, member, "createdAt", _, _),
+  ts:operand(E, 0, O),
+  client_value(O).
+% A local name bound to one.
+client_time(E) :-
+  ts:expr(E, W, name, N, _, _),
+  ts:binding(B, W, _, N, _, _),
+  ts:binding_init(B, Init),
+  side(Init, S),
+  client_time(S).
+
+harmless(E) :- ts:expr(E, _, null, _, _, _).
+harmless(E) :- ts:expr(E, _, name, undefined, _, _).
+
+equality("==="). equality("!=="). equality("=="). equality("!=").
+
+found(File, Line, Name) :-
+  ts:expr(Cmp, _, binary, Op, File, Line),
+  equality(Op),
+  startsWith(File, "src/"),
+  File != "src/core/client-id.ts",
+  ts:operand(Cmp, I, A),
+  side(A, S),
+  client_time(S),
+  ts:expr(S, _, _, Name, _, _),
+  ts:operand(Cmp, J, B),
+  I != J,
+  !harmless(B).
+
+found(File, Line, What)

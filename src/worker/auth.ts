@@ -256,12 +256,17 @@ export interface Caller {
   /** An OAuth access token's grant id; null for any other credential. */
   readonly grantId: string | null;
   /**
-   * The creation time of the client record the credential was checked
-   * against; null for the shared tokens (and an OAuth grant of
-   * API_TOKEN). What a credential derived from this one (an OAuth grant,
-   * a minted token, a saga) is bound to: never a record read again by
-   * name, which may be a client created again since (found by the
-   * security audit).
+   * The id (src/core/client-id.ts) of the client record the credential
+   * was checked against; null for the shared tokens (and an OAuth grant
+   * of API_TOKEN). What a credential derived from this one (an OAuth
+   * grant, a minted token, a saga) is bound to: never a record read
+   * again by name, which may be a client created again since (found by
+   * the security audit).
+   */
+  readonly clientId: string | null;
+  /**
+   * That record's creation time, null as `clientId` is: recorded beside
+   * the id for the release before ids, and compared by nothing.
    */
   readonly clientCreatedAt: number | null;
   /**
@@ -365,6 +370,7 @@ async function authenticate(
       policy: NO_POLICY,
       delegation: null,
       grantId: null,
+      clientId: null,
       clientCreatedAt: null,
       secretFingerprint:
         scope === "api" && presented !== undefined
@@ -380,6 +386,7 @@ async function authenticate(
       policy: client.policy,
       delegation: null,
       grantId: "grantId" in client ? (client.grantId as string) : null,
+      clientId: client.id,
       clientCreatedAt: client.createdAt,
       secretFingerprint: null,
     };
@@ -392,6 +399,7 @@ async function authenticate(
       policy: child.policy,
       delegation: child.delegation,
       grantId: null,
+      clientId: child.id,
       clientCreatedAt: child.createdAt,
       secretFingerprint: null,
     };

@@ -31,6 +31,7 @@
  * are not secrets (they appear in logs and metrics); the secret is.
  */
 
+import { clientIdOf, newClientId } from "../core/client-id";
 import { CLIENT_RECORD_PREFIX } from "../core/credentials";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
@@ -515,6 +516,12 @@ export interface ClientInfo {
 
 interface ClientRecord {
   readonly hash: string;
+  /**
+   * The client's id (src/core/client-id.ts); absent in records from
+   * before ids, which read as one derived from `createdAt`.
+   */
+  readonly id?: string;
+  /** Still written, for the release before ids (expand-then-contract). */
   readonly createdAt: number;
   readonly scope?: Partial<ClientScope>;
   /** Absent in records from before policies: none. */
@@ -614,7 +621,9 @@ export async function clientOfToken(
   readonly name: string;
   readonly scope: ClientScope;
   readonly policy: ClientPolicy;
-  /** The record's creation time: the one whose hash matched the token. */
+  /** The record's id (client-id.ts): the one whose hash matched the token. */
+  readonly id: string;
+  /** The record's creation time. */
   readonly createdAt: number;
 } | null> {
   const match = TOKEN_PATTERN.exec(presented);
@@ -642,16 +651,17 @@ export async function clientOfToken(
         name,
         scope: storedScope(record.scope),
         policy: storedPolicy(record.policy),
+        id: clientIdOf(record),
         createdAt: record.createdAt,
       }
     : null;
 }
 
 /**
- * The client of that name, its scope and when it was created, or null
- * when it has no record. For a caller already proven to be that client
- * some other way (a Workers OIDC token, oidc.ts): the record's presence,
- * and its creation time, are what keep a revoked client out.
+ * The client of that name, its scope, its id and when it was created, or
+ * null when it has no record. For a caller already proven to be that
+ * client some other way (a Workers OIDC token, oidc.ts): the record's
+ * presence, and its id, are what keep a revoked client out.
  */
 export async function clientByName(
   env: Cloudflare.Env,
@@ -660,6 +670,7 @@ export async function clientByName(
 ): Promise<{
   readonly name: string;
   readonly scope: ClientScope;
+  readonly id: string;
   readonly createdAt: number;
   readonly policy: ClientPolicy;
 } | null> {
@@ -669,6 +680,7 @@ export async function clientByName(
     : {
         name,
         scope: storedScope(record.scope),
+        id: clientIdOf(record),
         createdAt: record.createdAt,
         policy: storedPolicy(record.policy),
       };
@@ -782,6 +794,9 @@ export async function createClient(
   const createdAt = Date.now();
   const record: ClientRecord = {
     hash: await sha256Hex(token),
+    // The identity: two versions of a name are never the same client,
+    // even when created in the same millisecond (client-id.ts).
+    id: newClientId(),
     createdAt,
     scope,
     policy,

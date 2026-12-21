@@ -36,6 +36,7 @@ import {
   type ErrorBody,
 } from "../support/helpers";
 import { shardStub } from "../support/cluster";
+import { createdAgainInSameMillisecond } from "../support/client-records";
 import { runtimeNow, startEarlyInBudgetWindow } from "../support/clock";
 
 afterEach(() => {
@@ -524,6 +525,27 @@ describe("deciding", () => {
       failure: {
         code: "forbidden",
         reason: expect.stringContaining("token_revoked"),
+      },
+    });
+    expect(await valueOf(key)).toBeNull();
+  });
+
+  it("applies nothing once its client is made again in the same millisecond", async () => {
+    const proposer = await createClient();
+    const key = `{${unique("same")}}:k`;
+    const changeset = await staged(
+      { writes: [{ key, value: "v" }] },
+      { token: proposer.token },
+    );
+    // Another client of the same name and creation time: only its id
+    // differs from the one that proposed it.
+    await createdAgainInSameMillisecond(proposer.name);
+    const decision = await decided(changeset.id, "approve");
+    expect(decision.changeset).toMatchObject({
+      state: "conflicted",
+      failure: {
+        code: "forbidden",
+        reason: expect.stringContaining("client_deleted"),
       },
     });
     expect(await valueOf(key)).toBeNull();

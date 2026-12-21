@@ -11,11 +11,21 @@
  * drift from them.
  *
  * A scope and a policy cannot change in place: a client is deleted and
- * created again (a new `createdAt`), and a minted token's scope is fixed
- * when it is minted. So "the same credential is still live" is also "its
- * scope is still the one checked when the request was made".
+ * created again (another client, with a new id: src/core/client-id.ts),
+ * and a minted token's scope is fixed when it is minted. So "the same
+ * credential is still live" is also "its scope is still the one checked
+ * when the request was made".
+ *
+ * A credential records its client's id (`clientId`) and, for the release
+ * before ids, its creation time (`clientCreatedAt`). It is compared with
+ * the client by id when it recorded one, else by creation time, as before
+ * ids (`sameClient`): one recorded before ids, or by the release before
+ * during a rollback, stands as it did. A later release can stop writing
+ * `clientCreatedAt` (the contract step) once no credential without an id
+ * can be live.
  */
 
+import { bindingOf, namesClient, sameClient } from "./client-id";
 import { sha256Hex } from "./digest";
 import { secretFor } from "./secrets";
 import { isObject } from "./validation";
@@ -28,11 +38,19 @@ export const CHILD_RECORD_PREFIX = "token:";
 
 /**
  * What a request's credential was, recorded so that it can be checked
- * again later: the client's creation time (null for API_TOKEN, which has
- * no record), and a minted token's id or an OAuth grant's id.
+ * again later: the client's id and creation time (null for API_TOKEN,
+ * which has no record), and a minted token's id or an OAuth grant's id.
  */
 export interface RecordedCredential {
-  /** The client record's `createdAt`; null for a client with no record. */
+  /**
+   * The client record's id (client-id.ts); null for a client with no
+   * record, null or absent in a credential recorded before ids.
+   */
+  readonly clientId?: string | null;
+  /**
+   * The client record's `createdAt`; null for a client with no record.
+   * Kept for the release before ids (expand-then-contract).
+   */
   readonly clientCreatedAt: number | null;
   /** A minted token's id; null for any other credential. */
   readonly tokenId: string | null;
@@ -59,6 +77,7 @@ export function parseRecordedCredential(text: string): RecordedCredential {
   const stringOr = (field: unknown): string | null =>
     typeof field === "string" ? field : null;
   return {
+    clientId: stringOr(record["clientId"]),
     clientCreatedAt: numberOr(record["clientCreatedAt"]),
     tokenId: stringOr(record["tokenId"]),
     grantId: stringOr(record["grantId"]),
@@ -90,7 +109,7 @@ export type CredentialLapse =
 
 /**
  * Whether `client`'s credential still stands: its client record is the
- * one it was (same `createdAt`), and, unless `clientOnly`, its minted
+ * one it was (the same id, client-id.ts), and, unless `clientOnly`, its minted
  * token's record is there and unexpired, or its OAuth grant is among the
  * client's live grants (`grants`, read only for an OAuth credential).
  * Reads Workers KV (cached at the edge for 60 seconds, as every
@@ -108,17 +127,25 @@ export async function credentialLapse(
   clientOnly: boolean,
   grants: () => Promise<readonly string[]>,
 ): Promise<CredentialLapse> {
-  if (credential.clientCreatedAt !== null) {
+  const bound = bindingOf(credential.clientId, credential.clientCreatedAt);
+  // The client record as it stands, once found to be the credential's;
+  // null for a credential of no record ("default").
+  let standing: { readonly id: unknown; readonly createdAt: number } | null =
+    null;
+  if (namesClient(bound)) {
     const record = await env.CONFIG.get<unknown>(
       `${CLIENT_RECORD_PREFIX}${client}`,
       { type: "json", cacheTtl: 60 },
     );
+    const createdAt = isObject(record) ? record["createdAt"] : undefined;
     if (
       !isObject(record) ||
-      record["createdAt"] !== credential.clientCreatedAt
+      typeof createdAt !== "number" ||
+      !sameClient(bound, { id: record["id"], createdAt })
     ) {
       return "client_deleted";
     }
+    standing = { id: record["id"], createdAt };
   }
   if (clientOnly) {
     return null;
@@ -147,7 +174,12 @@ export async function credentialLapse(
       !isObject(child) ||
       typeof child["expiresAt"] !== "number" ||
       child["expiresAt"] <= now ||
-      child["parentCreatedAt"] !== credential.clientCreatedAt
+      // Minted under the client as it stands (the credential's).
+      standing === null ||
+      !sameClient(
+        bindingOf(child["parentClientId"], child["parentCreatedAt"]),
+        standing,
+      )
     ) {
       return "token_revoked";
     }

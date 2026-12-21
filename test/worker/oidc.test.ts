@@ -25,6 +25,11 @@ import {
   type ErrorBody,
 } from "../support/helpers";
 import { runtimeNow } from "../support/clock";
+import {
+  asRecordBeforeIds,
+  createdAgainInSameMillisecond,
+  createdAgainLater,
+} from "../support/client-records";
 
 /** An account id: 32 hex digits. */
 const ACCOUNT = "0123456789abcdef0123456789abcdef";
@@ -596,5 +601,96 @@ describe("OIDC settings cache", () => {
       // Leaves no fake settings cached for the other tests.
       await deleteOidcSettings(fake);
     }
+  });
+});
+
+describe("a Workers OIDC binding and its client's id", () => {
+  let key: SigningKey;
+
+  beforeAll(async () => {
+    key = await signingKey("key-ids");
+  });
+
+  function settingsWith(subjects: readonly object[]): object {
+    return {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      keys: [{ ...key.jwk, alg: "ES256", use: "sig" }],
+      subjects,
+    };
+  }
+
+  async function stored(): Promise<Record<string, unknown>> {
+    const got = await call("/admin/oidc");
+    expect(got.status).toBe(200);
+    return (await got.json<{ oidc: Record<string, unknown> }>()).oidc;
+  }
+
+  it("does not stand for a client made again in the same millisecond", async () => {
+    const subject = "worker:dddd4444";
+    const name = clientName("oidcsame");
+    expect(
+      await status(await callJson("POST", "/admin/clients", { name })),
+    ).toBe(201);
+    const put = await callJson(
+      "PUT",
+      "/admin/oidc",
+      settingsWith([{ subject, client: name }]),
+    );
+    expect(put.status).toBe(200);
+    // The id is internal: the operator is shown the creation time only.
+    expect(await put.text()).not.toContain("clientId");
+    const current = await stored();
+    expect(JSON.stringify(current)).not.toContain("clientId");
+    const token = await sign(key, claimsFor(subject));
+    expect(await status(await withBearer("/", token))).toBe(200);
+    await createdAgainInSameMillisecond(name);
+    expect(await status(await withBearer("/", token))).toBe(401);
+    // The settings saved back as shown (the same createdAt) still name
+    // the old client: refused, as for one created at another time.
+    const resaved = await callJson("PUT", "/admin/oidc", {
+      ...current,
+      keys: [{ ...key.jwk, alg: "ES256", use: "sig" }],
+    });
+    expect(resaved.status).toBe(400);
+    expect((await resaved.json<ErrorBody>()).reason).toMatch(/created again/);
+    // Leaving createdAt out binds the new client.
+    const rebound = await callJson(
+      "PUT",
+      "/admin/oidc",
+      settingsWith([{ subject, client: name }]),
+    );
+    expect(await status(rebound)).toBe(200);
+    expect(
+      await status(await withBearer("/", await sign(key, claimsFor(subject)))),
+    ).toBe(200);
+  });
+
+  it("keeps a binding saved before ids for its client, until it is made again", async () => {
+    const subject = "worker:abcd7777";
+    const name = clientName("oidcpre");
+    expect(
+      await status(await callJson("POST", "/admin/clients", { name })),
+    ).toBe(201);
+    const createdAt = await asRecordBeforeIds(name);
+    // As the release before ids stored them: a creation time, no id.
+    await deleteOidcSettings(env);
+    await env.CONFIG.put(
+      "oidc",
+      JSON.stringify(settingsWith([{ subject, client: name, createdAt }])),
+    );
+    const token = await sign(key, claimsFor(subject));
+    expect(await status(await withBearer("/", token))).toBe(200);
+    // Saved back as shown, it still names this client.
+    const resaved = await callJson("PUT", "/admin/oidc", {
+      ...(await stored()),
+      keys: [{ ...key.jwk, alg: "ES256", use: "sig" }],
+    });
+    expect(await status(resaved)).toBe(200);
+    expect(await status(await withBearer("/", token))).toBe(200);
+    await createdAgainLater(name);
+    expect(
+      await status(await withBearer("/", await sign(key, claimsFor(subject)))),
+    ).toBe(401);
   });
 });

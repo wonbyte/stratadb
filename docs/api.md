@@ -184,7 +184,10 @@ A client can be limited with a **scope**:
   more. A Worker that authenticates with a Workers OIDC token is the
   client it is bound to, read-only or not. A scope cannot be changed in
   place: delete the client and create it again, which issues a new
-  token. Give an AI agent, or anything that only looks, a read-only
+  token. A client deleted and created again is a new client, even
+  within the same millisecond: nothing the old one held (its minted
+  tokens, OAuth grants, OIDC bindings, sagas, change sets and branches)
+  stands for it. Give an AI agent, or anything that only looks, a read-only
   client: a token that leaks or is misused then writes nothing.
 
 Without a scope a client may use every key and every account, and has
@@ -1522,12 +1525,13 @@ scope. It is accepted only when:
   (`...:preview:<id>`) or local development's (`...:dev`) token never
   matches;
 - the bound client exists and is the one bound: `PUT /admin/oidc` refuses
-  a binding to a client that does not exist, and records the client's
-  `createdAt` in it. Deleting the client revokes its Worker for good: a
-  client created again under the same name is not bound until the
-  binding is saved again without `createdAt`. A binding sent back with
-  the `createdAt` that `GET /admin/oidc` gave must still match the
-  client.
+  a binding to a client that does not exist, and records which client
+  it is in it (shown as the client's `createdAt`). Deleting the client
+  revokes its Worker for good: a client deleted and created again under
+  the same name is a new client, even within the same millisecond, and
+  is not bound until the binding is saved again without `createdAt`. A
+  binding sent back with the `createdAt` that `GET /admin/oidc` gave must
+  still name the client as it is.
 
 Anything else is `401 unauthorized`, as for a wrong token. Tokens signed by
 a key that is not pinned are logged, at most once a minute per isolate

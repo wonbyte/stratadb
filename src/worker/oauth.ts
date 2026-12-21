@@ -55,6 +55,7 @@
 
 import { budgetFor, budgetName, type Budget } from "../budget/budget";
 import type { OAuthRefusal, TokensToIssue } from "../budget/oauth-records";
+import { bindingOf, namesClient, sameClient } from "../core/client-id";
 import { digestsEqual, sha256Hex } from "../core/digest";
 import { DomainError } from "../core/errors";
 import { withRetry } from "../core/retry";
@@ -339,7 +340,16 @@ export interface Grant {
   readonly id: string;
   /** The stratadb client whose token authorized it ("default": API_TOKEN). */
   readonly client: string;
-  /** That client's creation time; null for "default", which has no record. */
+  /**
+   * That client's id (src/core/client-id.ts); null for "default", which
+   * has no record. Absent from a grant made before ids, which is bound by
+   * `clientCreatedAt`, as before ids.
+   */
+  readonly clientId?: string | null;
+  /**
+   * That client's creation time; null for "default". Kept for the
+   * release before ids (expand-then-contract).
+   */
   readonly clientCreatedAt: number | null;
   /** The registered OAuth client it was issued to. */
   readonly oauthClientId: string;
@@ -514,20 +524,31 @@ export interface TokenSet {
  * what an OAuth caller is held to (budgets, approvals): a grant stores
  * none, so the consent page cannot drop or loosen one. Delegation is
  * always off for an OAuth caller: an OAuth token mints no child token.
- * Null when it does not stand.
+ * With it, the record's id and creation time (null for "default"), which
+ * what the caller does binds itself to. Null when it does not stand.
  */
 async function standingPolicy(
   env: Cloudflare.Env,
-  client: string,
-  createdAt: number | null,
+  grant: Pick<Grant, "client" | "clientId" | "clientCreatedAt">,
   beforeLookup?: () => Promise<void>,
-): Promise<ClientPolicy | null> {
-  if (client === DEFAULT_CLIENT) {
-    return createdAt === null ? NO_POLICY : null;
+): Promise<{
+  readonly policy: ClientPolicy;
+  readonly id: string | null;
+  readonly createdAt: number | null;
+} | null> {
+  const bound = bindingOf(grant.clientId, grant.clientCreatedAt);
+  if (grant.client === DEFAULT_CLIENT) {
+    return namesClient(bound)
+      ? null
+      : { policy: NO_POLICY, id: null, createdAt: null };
   }
-  const record = await clientByName(env, client, beforeLookup);
-  return record !== null && record.createdAt === createdAt
-    ? { ...record.policy, delegation: false }
+  const record = await clientByName(env, grant.client, beforeLookup);
+  return record !== null && sameClient(bound, record)
+    ? {
+        policy: { ...record.policy, delegation: false },
+        id: record.id,
+        createdAt: record.createdAt,
+      }
     : null;
 }
 
@@ -643,9 +664,7 @@ async function checkIssued(
   grant: Grant,
   clientId: string,
 ): Promise<void> {
-  if (
-    (await standingPolicy(env, grant.client, grant.clientCreatedAt)) === null
-  ) {
+  if ((await standingPolicy(env, grant)) === null) {
     await revokeGrants(env, grant.client, grant.id);
     throw refusedGrant("the token that authorized this was revoked");
   }
@@ -930,7 +949,9 @@ export interface OAuthCaller {
   readonly policy: ClientPolicy;
   /** Its grant's id (not a secret), for the activity log. */
   readonly grantId: string;
-  /** The authorizing client's record's creation time; null for API_TOKEN. */
+  /** The authorizing client's record's id; null for API_TOKEN. */
+  readonly id: string | null;
+  /** That record's creation time; null for API_TOKEN. */
   readonly createdAt: number | null;
 }
 
@@ -970,17 +991,18 @@ export async function clientOfOAuthToken(
   ) {
     return null;
   }
-  const policy = await standingPolicy(env, grant.client, grant.clientCreatedAt);
-  if (policy === null) {
+  const standing = await standingPolicy(env, grant);
+  if (standing === null) {
     return null;
   }
   return {
     name: grant.client,
     // semguard: -scope-prefixes-validated -- a stored grant's, narrowed and checked by narrowScope when it was granted
     scope: grant.scope,
-    policy,
+    policy: standing.policy,
     grantId: grant.id,
-    createdAt: grant.clientCreatedAt,
+    id: standing.id,
+    createdAt: standing.createdAt,
   };
 }
 

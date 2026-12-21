@@ -32,6 +32,7 @@ import {
   newChaosStats,
 } from "../support/chaos";
 import { auditAll } from "../support/cluster";
+import { OTHER_CLIENT_ID } from "../support/client-records";
 import {
   call,
   callAnonymous,
@@ -948,15 +949,17 @@ describe("tokens for sub-agents", () => {
       return;
     }
     // A request that authenticated with a record since deleted and
-    // created again under the same name: the child must be bound to the
-    // record it presented, so it works under neither.
+    // created again under the same name, in the same millisecond: the
+    // child must be bound to the record it presented (its id), so it
+    // works under neither.
     const minted = await mintChild(
       env,
       {
         name: parent.name,
         scope: caller.scope,
         policy: caller.policy,
-        createdAt: caller.createdAt - 1,
+        id: OTHER_CLIENT_ID,
+        createdAt: caller.createdAt,
       },
       { ttlSeconds: 600 },
     );
@@ -969,6 +972,7 @@ describe("tokens for sub-agents", () => {
           name: parent.name,
           scope: caller.scope,
           policy: caller.policy,
+          id: null,
           createdAt: null,
         },
         { ttlSeconds: 600 },
@@ -984,14 +988,15 @@ describe("tokens for sub-agents", () => {
       return;
     }
     // Left behind by a client deleted under this name, its revocation
-    // unfinished: not this record's.
+    // unfinished, created in the same millisecond: not this record's.
     const stale = await mintChild(
       env,
       {
         name: parent.name,
         scope: caller.scope,
         policy: caller.policy,
-        createdAt: caller.createdAt - 1,
+        id: OTHER_CLIENT_ID,
+        createdAt: caller.createdAt,
       },
       { ttlSeconds: 600 },
     );
@@ -1002,13 +1007,21 @@ describe("tokens for sub-agents", () => {
     }>();
     expect(tokens.map((token) => token.id)).not.toContain(stale.id);
     expect(
-      (await listChildren(env, parent.name, caller.createdAt)).map(
-        (child) => child.id,
-      ),
+      (
+        await listChildren(env, parent.name, {
+          id: caller.id,
+          createdAt: caller.createdAt,
+        })
+      ).map((child) => child.id),
     ).not.toContain(stale.id);
     const all = await listChildren(env, parent.name);
     expect(all.map((child) => child.id)).toContain(stale.id);
-    expect(all.every((child) => !("parentCreatedAt" in child))).toBe(true);
+    expect(
+      all.every(
+        (child) =>
+          !("parentCreatedAt" in child) && !("parentClientId" in child),
+      ),
+    ).toBe(true);
   });
 
   it("refuses a scope or budget wider than its own", async () => {

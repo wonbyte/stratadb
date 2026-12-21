@@ -56,9 +56,14 @@ export interface RequestContext {
    */
   grantId?: string | null;
   /**
-   * The creation time of the client record the request's credential was
-   * checked against (auth.ts `Caller`); absent or null for the shared
-   * tokens and before authentication.
+   * The id of the client record the request's credential was checked
+   * against (auth.ts `Caller`, src/core/client-id.ts); absent or null for
+   * the shared tokens and before authentication.
+   */
+  clientId?: string | null;
+  /**
+   * That record's creation time, absent or null as `clientId` is: passed
+   * on beside the id for the release before ids.
    */
   clientCreatedAt?: number | null;
   /**

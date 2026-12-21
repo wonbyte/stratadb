@@ -7,6 +7,7 @@
  * keyed by the proposal's.
  */
 
+import { bindingOf } from "../core/client-id";
 import { sha256Hex } from "../core/digest";
 import { capture, type Result } from "../core/errors";
 import {
@@ -65,6 +66,8 @@ export abstract class ShardBranches extends ShardData {
     readonly ttlMs: number;
     readonly idempotencyKey?: string;
     readonly fingerprint?: string;
+    /** The client record's id (kv/branches.ts createBranch); absent from an older Worker. */
+    readonly clientId?: string | null;
     /** The client record's creation time (kv/branches.ts createBranch). */
     readonly clientCreatedAt?: number | null;
   }): Promise<Result<CreatedBranch>> {
@@ -91,6 +94,7 @@ export abstract class ShardBranches extends ShardData {
     client: string,
     keys: readonly string[],
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<{
     readonly snapshot: number;
     readonly items: readonly BranchItem[];
@@ -103,7 +107,7 @@ export abstract class ShardBranches extends ShardData {
         keys,
         this.branchReading(),
         MAX_BATCH_KEYS,
-        clientCreatedAt,
+        bindingOf(clientId, clientCreatedAt),
       ),
     );
   }
@@ -119,6 +123,7 @@ export abstract class ShardBranches extends ShardData {
       readonly withValues: boolean;
     },
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<BranchScanPage> {
     return capture(() =>
       scanBranch(
@@ -127,7 +132,7 @@ export abstract class ShardBranches extends ShardData {
         client,
         scan,
         this.branchReading(),
-        clientCreatedAt,
+        bindingOf(clientId, clientCreatedAt),
       ),
     );
   }
@@ -139,6 +144,7 @@ export abstract class ShardBranches extends ShardData {
     write: BranchWrite,
     idempotencyKey: string,
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Promise<Result<BranchWriteOutcome>> {
     const fingerprint = await sha256Hex(
       JSON.stringify([
@@ -161,7 +167,7 @@ export abstract class ShardBranches extends ShardData {
             idempotencyKey,
             fingerprint,
             this.branchReading(),
-            clientCreatedAt,
+            bindingOf(clientId, clientCreatedAt),
           ),
         // A suspended client may still learn what an earlier write did.
         (outcome) => outcome.replayed,
@@ -175,6 +181,7 @@ export abstract class ShardBranches extends ShardData {
     client: string,
     prefix: string,
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<BranchContents> {
     return capture(() =>
       branchContents(
@@ -183,7 +190,7 @@ export abstract class ShardBranches extends ShardData {
         client,
         prefix,
         this.branchReading(),
-        clientCreatedAt,
+        bindingOf(clientId, clientCreatedAt),
       ),
     );
   }
@@ -195,6 +202,7 @@ export abstract class ShardBranches extends ShardData {
     prefix: string,
     proposalKey: string,
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<BranchContents> {
     return capture(() =>
       this.writeAs(client, () =>
@@ -205,7 +213,7 @@ export abstract class ShardBranches extends ShardData {
           prefix,
           proposalKey,
           this.branchReading(),
-          clientCreatedAt,
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -218,6 +226,7 @@ export abstract class ShardBranches extends ShardData {
     prefix: string,
     proposalKey: string,
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<boolean> {
     return capture(() =>
       this.branchTxn(() =>
@@ -227,7 +236,7 @@ export abstract class ShardBranches extends ShardData {
           client,
           prefix,
           proposalKey,
-          clientCreatedAt,
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -241,6 +250,7 @@ export abstract class ShardBranches extends ShardData {
     proposalKey: string,
     changeset: string,
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<BranchView> {
     return capture(() =>
       this.branchTxn(() =>
@@ -252,7 +262,7 @@ export abstract class ShardBranches extends ShardData {
           proposalKey,
           changeset,
           Date.now(),
-          clientCreatedAt,
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -269,6 +279,7 @@ export abstract class ShardBranches extends ShardData {
     prefix: string,
     unstaged?: string,
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<boolean> {
     return capture(() =>
       this.branchTxn(() =>
@@ -279,7 +290,7 @@ export abstract class ShardBranches extends ShardData {
           prefix,
           Date.now(),
           unstaged,
-          clientCreatedAt,
+          bindingOf(clientId, clientCreatedAt),
         ),
       ),
     );
@@ -291,9 +302,17 @@ export abstract class ShardBranches extends ShardData {
     client: string,
     prefix: string,
     clientCreatedAt: number | null = null,
+    clientId: string | null = null,
   ): Result<string | null> {
     return capture(() =>
-      proposingKey(this.sql, id, client, prefix, Date.now(), clientCreatedAt),
+      proposingKey(
+        this.sql,
+        id,
+        client,
+        prefix,
+        Date.now(),
+        bindingOf(clientId, clientCreatedAt),
+      ),
     );
   }
 

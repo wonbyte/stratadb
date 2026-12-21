@@ -58,7 +58,7 @@
       "rule": "structure/wide-modules",
       "bindings": {
         "M": "src/core",
-        "N": 18
+        "N": 19
       }
     },
     {
@@ -814,36 +814,36 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/kv/branches.ts#createBranch~e213",
-        "T": "src/kv/branches.ts#createBranch~t19"
+        "E": "src/kv/branches.ts#createBranch~e226",
+        "T": "src/kv/branches.ts#createBranch~t22"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#freezeBranch~e24",
-        "T": "src/kv/branches.ts#freezeBranch~t10"
+        "T": "src/kv/branches.ts#freezeBranch~t8"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#markProposed~e41",
-        "T": "src/kv/branches.ts#markProposed~t11"
+        "T": "src/kv/branches.ts#markProposed~t9"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#scanBranch~e113",
-        "T": "src/kv/branches.ts#scanBranch~t17"
+        "T": "src/kv/branches.ts#scanBranch~t15"
       }
     },
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
         "E": "src/kv/branches.ts#writeBranch~e68",
-        "T": "src/kv/branches.ts#writeBranch~t11"
+        "T": "src/kv/branches.ts#writeBranch~t9"
       }
     },
     {
@@ -1024,7 +1024,7 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/worker/auth.ts#authenticate~e261",
+        "E": "src/worker/auth.ts#authenticate~e263",
         "T": "src/worker/auth.ts#authenticate~t16"
       }
     },
@@ -2774,8 +2774,8 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/routes/console.test.ts~f3~f0~e91",
-        "T": "test/routes/console.test.ts~f3~f0~t7"
+        "E": "test/routes/console.test.ts~f3~f0~e87",
+        "T": "test/routes/console.test.ts~f3~f0~t9"
       }
     },
     {
@@ -4243,37 +4243,37 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 2695
+        "N": 2700
       }
     },
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 2766
+        "N": 2771
       }
     },
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 2785
+        "N": 2790
       }
     },
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 2799
+        "N": 2804
       }
     },
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 2822
+        "N": 2827
       }
     },
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 2832
+        "N": 2837
       }
     },
     {
@@ -4315,7 +4315,7 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 5895
+        "N": 5906
       }
     },
     {
@@ -4369,13 +4369,13 @@
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 9258
+        "N": 10187
       }
     },
     {
       "rule": "typescript/no-non-null-assertion",
       "bindings": {
-        "N": 9263
+        "N": 10192
       }
     },
     {

@@ -261,6 +261,7 @@ async function postChangeset(ctx: RequestContext): Promise<Response> {
           proposedFrom: "direct",
           client: ctx.client,
           credential: {
+            clientId: ctx.clientId ?? null,
             clientCreatedAt: ctx.clientCreatedAt ?? null,
             tokenId: ctx.delegation?.id ?? null,
             grantId: ctx.grantId ?? null,

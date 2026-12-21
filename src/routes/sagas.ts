@@ -615,8 +615,9 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
   }
   // The record the request authenticated with: a saga is bound to that
   // client, not to one created again under its name since.
+  const clientId = ctx.clientId ?? null;
   const clientCreatedAt = ctx.clientCreatedAt ?? null;
-  if (ctx.client !== DEFAULT_CLIENT && clientCreatedAt === null) {
+  if (ctx.client !== DEFAULT_CLIENT && clientId === null) {
     throw new DomainError("forbidden", "this client no longer exists");
   }
   const fingerprint = await sha256Hex(
@@ -642,6 +643,7 @@ async function postSaga(ctx: RequestContext): Promise<Response> {
               ttlMs: parsed.ttlSeconds * MILLISECONDS_PER_SECOND,
               steps: parsed.steps,
               credential: {
+                clientId,
                 clientCreatedAt,
                 tokenId: ctx.delegation?.id ?? null,
                 grantId: ctx.grantId ?? null,

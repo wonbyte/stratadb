@@ -18,6 +18,11 @@ import {
 } from "../../src/worker/oauth";
 import { call, callAnonymous, callJson, unique } from "../support/helpers";
 import { runtimeNow, startEarlyInBudgetWindow } from "../support/clock";
+import {
+  asRecordBeforeIds,
+  createdAgainInSameMillisecond,
+  createdAgainLater,
+} from "../support/client-records";
 
 /**
  * OAuth 2.1 for the MCP endpoint (src/routes/oauth.ts, src/worker/oauth.ts):
@@ -1423,5 +1428,63 @@ describe("OAuth records in the authorizing client's object", () => {
     expect(
       (await call(first.access_token, "kv_put", { key, value: "4" })).isError,
     ).toBeUndefined();
+  });
+});
+
+describe("an OAuth grant and its client's id", () => {
+  it("does not stand for a client made again in the same millisecond", async () => {
+    const client = await scopedClient({ keys: [`{${unique("oid")}}:`] });
+    const grant = await authorized(client.token);
+    const tokens = await exchange(grant);
+    expect((await whoamiOver(tokens.access_token)).status).toBe(200);
+    // Only the record changes: the grant is still there.
+    await createdAgainInSameMillisecond(client.name);
+    clearGrantCache();
+    expect((await whoamiOver(tokens.access_token)).status).toBe(401);
+    const refresh = await token({
+      grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token,
+      client_id: grant.clientId,
+    });
+    expect(await oauthError(refresh)).toBe("invalid_grant");
+  });
+
+  it("keeps a grant made before ids for its client, until it is made again", async () => {
+    const client = await scopedClient({ keys: [`{${unique("opre")}}:`] });
+    const createdAt = await asRecordBeforeIds(client.name);
+    const clientId = await register();
+    const grantId = unique("g")
+      .replace(/[^A-Za-z0-9]/g, "")
+      .padEnd(22, "x")
+      .slice(0, 22);
+    // A legacy (KV) grant, as made before ids: a creation time, no id.
+    const grant: Grant = {
+      id: grantId,
+      client: client.name,
+      clientCreatedAt: createdAt,
+      oauthClientId: clientId,
+      oauthClientName: "Test agent",
+      scope: FULL_SCOPE,
+      resource: RESOURCE,
+      createdAt: runtimeNow(),
+    };
+    const access = `sdbo_${randomSecret()}`;
+    await env.CONFIG.put(
+      `oauth:grant:${client.name}:${grantId}`,
+      JSON.stringify(grant),
+    );
+    await env.CONFIG.put(
+      `oauth:access:${await sha256Hex(access)}`,
+      JSON.stringify({
+        client: client.name,
+        grantId,
+        oauthClientId: clientId,
+        expiresAt: runtimeNow() + 3_600_000,
+      }),
+    );
+    expect((await whoamiOver(access)).status).toBe(200);
+    await createdAgainLater(client.name);
+    clearGrantCache();
+    expect((await whoamiOver(access)).status).toBe(401);
   });
 });

@@ -815,9 +815,22 @@ state it needs already lives:
   that long); the codes and tokens carry the client's name
   so the Worker finds the object without a lookup.
 - **Minted tokens are records in Workers KV**, beside the client records:
-  a SHA-256 hash, the scope and budget, the expiry and the parent's
-  creation time. A minted token authenticates as its client, its scope
-  checked again against the client's on every request.
+  a SHA-256 hash, the scope and budget, the expiry and the parent's id
+  (and creation time). A minted token authenticates as its client, its
+  scope checked again against the client's on every request.
+- **A client is its id, not its name** (`src/core/client-id.ts`). A
+  client's scope and policy change only by deleting it and creating it
+  again, and the client created again is another one: each client record
+  has a random id ("c" and 128 bits), and everything bound to one version
+  of a client (minted tokens, Workers OIDC bindings, OAuth grants, the
+  credential a saga or a change set records, branches) records the id and
+  creation time of the record its request authenticated with. One
+  function compares them (`sameClient`; semguard `client-identity-by-id`):
+  by id when the binding recorded one, so two versions created in the same
+  millisecond are two clients, and else by creation time, as before ids,
+  so a binding made before this release or by the release before during
+  a rollback stands as it did. A branch's rows are compared the same way
+  in SQL (`SAME_CLIENT_SQL`). The id is never answered.
 
 ### Backup, restore and point-in-time recovery
 

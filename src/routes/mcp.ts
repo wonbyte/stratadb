@@ -267,6 +267,7 @@ async function callData(
     policy: ctx.policy,
     delegation: ctx.delegation,
     grantId: ctx.grantId ?? null,
+    clientId: ctx.clientId ?? null,
     clientCreatedAt: ctx.clientCreatedAt ?? null,
     secretFingerprint: ctx.secretFingerprint ?? null,
   });

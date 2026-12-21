@@ -40,6 +40,7 @@ async function postToken(ctx: RequestContext): Promise<Response> {
       name: ctx.client,
       scope: ctx.scope,
       policy: ctx.policy,
+      id: ctx.clientId ?? null,
       createdAt: ctx.clientCreatedAt ?? null,
     },
     body,
@@ -60,7 +61,12 @@ async function getTokens(ctx: RequestContext): Promise<Response> {
     tokens: await listChildren(
       ctx.env,
       ctx.client,
-      ctx.clientCreatedAt ?? null,
+      ctx.clientId === null ||
+        ctx.clientId === undefined ||
+        ctx.clientCreatedAt === null ||
+        ctx.clientCreatedAt === undefined
+        ? null
+        : { id: ctx.clientId, createdAt: ctx.clientCreatedAt },
     ),
   });
 }

@@ -222,6 +222,7 @@ async function postBranch(ctx: RequestContext): Promise<Response> {
       client: ctx.client,
       prefix,
       ttlMs: ttl * MILLISECONDS_PER_SECOND,
+      clientId: ctx.clientId ?? null,
       clientCreatedAt: ctx.clientCreatedAt ?? null,
       ...(idempotencyKey === null
         ? {}
@@ -271,7 +272,13 @@ async function getBranch(ctx: RequestContext, id: string): Promise<Response> {
   const prefix = prefixParam(ctx);
   requirePrefix(ctx, prefix);
   const contents = await callOwner(ctx.env, [prefix], (shard) =>
-    shard.branchDiff(id, ctx.client, prefix, ctx.clientCreatedAt ?? null),
+    shard.branchDiff(
+      id,
+      ctx.client,
+      prefix,
+      ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
+    ),
   );
   return jsonResponse(200, {
     ...branchJson(contents.branch),
@@ -295,6 +302,7 @@ async function deleteBranch(
         prefix,
         undefined,
         ctx.clientCreatedAt ?? null,
+        ctx.clientId ?? null,
       ),
     );
   } catch (error) {
@@ -328,6 +336,7 @@ async function discardUnstaged(
       ctx.client,
       prefix,
       ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
     ),
   );
   if (key === null) {
@@ -357,6 +366,7 @@ async function discardUnstaged(
       prefix,
       key,
       ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
     ),
   );
 }
@@ -396,6 +406,7 @@ async function proposeBranch(
       prefix,
       proposalKey,
       ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
     ),
   );
   const proposed = contents.branch.changeset;
@@ -419,6 +430,7 @@ async function proposeBranch(
           prefix,
           proposalKey,
           ctx.clientCreatedAt ?? null,
+          ctx.clientId ?? null,
         ),
       );
     }
@@ -447,6 +459,7 @@ async function proposeBranch(
           prefix,
           proposalKey,
           ctx.clientCreatedAt ?? null,
+          ctx.clientId ?? null,
         ),
       );
     }
@@ -462,6 +475,7 @@ async function proposeBranch(
         proposalKey,
         changeset.id,
         ctx.clientCreatedAt ?? null,
+        ctx.clientId ?? null,
       ),
     );
   } catch (error) {
@@ -591,6 +605,7 @@ async function submit(
           proposedFrom: `branch:${id}`,
           client: ctx.client,
           credential: {
+            clientId: ctx.clientId ?? null,
             clientCreatedAt: ctx.clientCreatedAt ?? null,
             tokenId: ctx.delegation?.id ?? null,
             grantId: ctx.grantId ?? null,
@@ -675,7 +690,13 @@ async function readOnBranch(
     throw invalid("a read on a branch is of now: it takes no snapshot");
   }
   const read = await callOwner(ctx.env, [key], (shard) =>
-    shard.branchRead(id, ctx.client, [key], ctx.clientCreatedAt ?? null),
+    shard.branchRead(
+      id,
+      ctx.client,
+      [key],
+      ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
+    ),
   );
   const item = read.items[0] as BranchItem;
   const branched = item.branched === true;
@@ -729,6 +750,7 @@ async function writeOnBranch(
       write,
       idempotencyKey,
       ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
     ),
   );
   return withSchemaWarnings(
@@ -802,6 +824,7 @@ async function listOnBranch(
         withValues: values,
       },
       ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
     ),
   );
   return jsonResponse(200, {
@@ -832,7 +855,13 @@ async function batchOnBranch(
   requireKeys(ctx, keys);
   const unique = [...new Set(keys)];
   const read = await callSharedOwner(ctx.env, unique, (shard) =>
-    shard.branchRead(id, ctx.client, unique, ctx.clientCreatedAt ?? null),
+    shard.branchRead(
+      id,
+      ctx.client,
+      unique,
+      ctx.clientCreatedAt ?? null,
+      ctx.clientId ?? null,
+    ),
   );
   if (read === NOT_COLOCATED) {
     throw invalid(

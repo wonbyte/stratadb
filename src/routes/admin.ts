@@ -126,6 +126,7 @@ import { log, logRef } from "../core/log";
 import {
   deleteOidcSettings,
   loadOidcSettings,
+  publicOidcSettings,
   MAX_OIDC_BODY_BYTES,
   saveOidcSettings,
   validateOidcSettings,
@@ -413,7 +414,9 @@ async function patchConfig(ctx: RequestContext): Promise<Response> {
 }
 
 async function getOidc(ctx: RequestContext): Promise<Response> {
-  return jsonResponse(200, { oidc: await loadOidcSettings(ctx.env) });
+  return jsonResponse(200, {
+    oidc: publicOidcSettings(await loadOidcSettings(ctx.env)),
+  });
 }
 
 /**
@@ -436,7 +439,7 @@ async function putOidc(ctx: RequestContext): Promise<Response> {
     pinnedKeys,
     subjects,
   });
-  return jsonResponse(200, { oidc: settings });
+  return jsonResponse(200, { oidc: publicOidcSettings(settings) });
 }
 
 async function deleteOidc(ctx: RequestContext): Promise<Response> {
@@ -508,7 +511,7 @@ async function getClientRoute(
   const [suspension, budget, children] = await Promise.all([
     suspensionOfProposer(ctx.env, client),
     budgetView(ctx.env, record.policy.budget, budgetName(client)),
-    childrenOfRecord(ctx.env, client, record.createdAt),
+    childrenOfRecord(ctx.env, client, record),
   ]);
   const tokens = await Promise.all(
     children.map(async (child) => ({
