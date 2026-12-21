@@ -62,7 +62,7 @@ migration, and every new RPC argument and slot page field is optional.
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so
   an edit that only shifts code needs no new baseline and a new warning
-  can no longer take an old one's place unseen. `admin-token-routes`
+  can no longer take the place of one fixed in another file. `admin-token-routes`
   covers every data route module, new ones by default;
   `domain-errors-not-thrown-over-rpc` every file of the Directory; and
   `client-identity-by-id` destructured creation times and SQL text.
