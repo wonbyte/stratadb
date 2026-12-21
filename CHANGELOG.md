@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- **Fixed: an approved change set an OAuth grant proposed was applied
+  while OAuth was off.** A saga started through a grant takes no step
+  while `oauthEnabled` is off; a change set's apply checked that the grant
+  stands, not that OAuth is on, and so applied while it was off. Both now ask one
+  check, `credentialStanding` (`src/coordinator/gate.ts`): the change set
+  stays `approved` and is tried again later, as when its credential
+  cannot be read.
 - **Budget tests no longer depend on the time of day.** The saga
   budget tests and the agent evaluation's `budget_exceeded` scenario
   spent a budget without the start-early wait the other budget tests use

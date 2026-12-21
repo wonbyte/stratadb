@@ -7,7 +7,8 @@
  */
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { clearConfigCache, DEFAULT_CONFIG } from "../../src/core/config";
 import {
   coordinatorFor,
   coordinatorOfChangeset,
@@ -465,5 +466,56 @@ describe("a branch discard's reservation", () => {
     });
     const staged = await stub.proposeChangeset(proposal("mine", key));
     expect(staged.ok).toBe(true);
+  });
+});
+
+describe("a change set an OAuth grant proposed", () => {
+  /** OAuth turned on or off, as an operator does. */
+  async function oauth(on: boolean): Promise<void> {
+    const response = await callJson("PUT", "/admin/config", {
+      ...DEFAULT_CONFIG,
+      oauthEnabled: on,
+    });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+    clearConfigCache();
+  }
+
+  afterEach(async () => {
+    await oauth(false);
+  });
+
+  it("is not applied while OAuth is off, and is checked once it is on", async () => {
+    const key = `{${unique("oauth-off")}}:k`;
+    const { id } = await stage([{ key, value: "v" }]);
+    const stub = coordinatorOfChangeset(env, id);
+    // As one staged through an OAuth grant records it (a grant never made
+    // here, so not among the client's live grants).
+    await runInDurableObject(stub, (_instance: Coordinator, state) => {
+      state.storage.sql.exec(
+        "UPDATE changesets SET credential = ? WHERE id = ?",
+        JSON.stringify({ grantId: unique("grant-id") }),
+        id,
+      );
+    });
+    const decision = await callJson(
+      "POST",
+      `/admin/changesets/${id}/approve`,
+      {},
+    );
+    expect(decision.status, await decision.clone().text()).toBe(200);
+    await decision.body?.cancel();
+    // Held: approved, to be tried again, and nothing written.
+    expect((await stub.changesetStatus(id, "default"))?.state).toBe("approved");
+    expect(await valueOf(key)).toBeNull();
+    // On again: the grant is checked, and it does not stand.
+    await oauth(true);
+    await runInDurableObject(stub, (instance: Coordinator) =>
+      instance["changesets"].apply(id, "alarm"),
+    );
+    const ended = await stub.changesetStatus(id, "default");
+    expect(ended?.state).toBe("conflicted");
+    expect(ended?.failure?.reason).toContain("grant_revoked");
+    expect(await valueOf(key)).toBeNull();
   });
 });

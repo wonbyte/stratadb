@@ -1107,8 +1107,9 @@ and the docs site do not ship in the Worker.
     multi-slot commit of the coordinator, I8), with a read condition per key, under the idempotency key
     `@@changeset:<id>` that no client can send (`idempotency-keys-client-scoped`). Otherwise the change set
     ends `conflicted` and nothing is written; so does one whose proposer's credential no longer stands
-    when it is applied (`credentialLapse`, as for a saga's step, I75; kept since coordinator migration 14,
-    none for one staged before). An unknown outcome leaves it `approved` for the alarm, which
+    when it is applied (`credentialStanding`, the check a saga's step makes, I75; kept since coordinator migration 14,
+    none for one staged before), and one an OAuth grant proposed is not applied while `oauthEnabled` is off
+    (left `approved` for the alarm, as when the credential cannot be checked). An unknown outcome leaves it `approved` for the alarm, which
     repeats the same commit (replayed if it was applied). A commit across slots that the coordinator
     answers `transaction_not_prepared` (decided, but the record of some part gone: purged, or lost to a restored copy rolled back before its prepare) is not sent again: the
     change set ends `applied` with that `failure` and a null version for each key of a part whose record is gone (some parts or all), for the operator to check those keys; a resume that finds the stand-in record of a release while the client was suspended (I64) ends it `conflicted` with `client_suspended`. The writes are attributed to the proposing
@@ -1595,7 +1596,8 @@ and the docs site do not ship in the Worker.
     Before every forward step the credential that started it must still stand (the client record of its
     creation, the minted token unrevoked and unexpired, the OAuth grant, for `API_TOKEN` a value still set:
     a 64-bit fingerprint of the one presented is kept, `secretFingerprint`), or the saga compensates. While
-    `oauthEnabled` is off a saga started through a grant takes no step. A
+    `oauthEnabled` is off a saga started through a grant takes no step (`credentialStanding`,
+    `src/coordinator/gate.ts`, which a change set's apply uses too, I51). A
     saga started with a minted token may not run past the token's expiry (400 at submission). A Workers
     OIDC binding is not checked (accepted above).
     Bounds: 16 steps, a body of 256 KiB, 16 sagas not yet ended per client (`rate_limited`), an ended

@@ -69,19 +69,14 @@
 
 import { MAX_SAGA_STEPS } from "../core/limits";
 import { newPooledId, pooledIdPattern, validatePooledId } from "../core/ids";
-import { loadConfig, storedConfig } from "../core/config";
+import { loadConfig } from "../core/config";
 import {
   DomainError,
   type ErrorCode,
   type Failure,
   type Result,
 } from "../core/errors";
-import {
-  credentialLapse,
-  parseRecordedCredential,
-  type CredentialLapse,
-  type RecordedCredential,
-} from "../core/credentials";
+import type { RecordedCredential } from "../core/credentials";
 import { sha256Hex } from "../core/digest";
 import { errorFields, log, logRef } from "../core/log";
 import { recoveryDueAt } from "../core/retry";
@@ -103,8 +98,9 @@ import {
 import type { TransferOutcome, TransferRequest } from "../ledger/ledger";
 import {
   admitAtGate,
+  credentialStanding,
   finishAtGate,
-  liveGrantIds,
+  type CredentialStanding,
   type GateFacts,
 } from "./gate";
 import {
@@ -1957,37 +1953,11 @@ export class SagaEngine {
    * not started on a credential that may have been revoked (I75), and is
    * tried again after a backoff, which reads them again.
    */
-  private async lapse(
+  private lapse(
     row: SagaRow,
     clientOnly: boolean,
-  ): Promise<CredentialLapse | "unknown" | "oauth_off"> {
-    const credential = parseRecordedCredential(row.credential);
-    try {
-      // An OAuth grant's requests are refused while OAuth is off, so its
-      // saga takes no step either. Read as stored, never the fallback a
-      // KV outage gives, which would read as off.
-      if (
-        !clientOnly &&
-        credential.grantId !== null &&
-        !(await storedConfig(this.env)).oauthEnabled
-      ) {
-        return "oauth_off";
-      }
-      return await credentialLapse(
-        this.env,
-        row.client,
-        credential,
-        Date.now(),
-        clientOnly,
-        () => liveGrantIds(this.env, row.client),
-      );
-    } catch (error) {
-      log("warn", "saga credential not checked", {
-        sagaRef: logRef(row.id),
-        ...errorFields(error),
-      });
-      return "unknown";
-    }
+  ): Promise<CredentialStanding> {
+    return credentialStanding(this.env, row.client, row.credential, clientOnly);
   }
 
   private waitFor(id: string, why: SagaWait): void {
