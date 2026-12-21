@@ -1,0 +1,244 @@
+{
+  "structure/duplicate-helpers": {
+    "client/src/index.ts": 1,
+    "scripts/load.mjs": 1,
+    "scripts/readme-tour.mjs": 1,
+    "scripts/restore-drill.mjs": 1,
+    "scripts/smoke.mjs": 1,
+    "src/coordinator/changesets.ts": 1,
+    "src/kv/branches.ts": 1,
+    "src/routes/transactions.ts": 1,
+    "src/worker/delegation.ts": 1,
+    "src/worker/gate.ts": 1
+  },
+  "structure/large-types": {
+    "src/shard/data-rpcs.ts#ShardData": 45,
+    "test/sim/run.ts#Sim": 100
+  },
+  "structure/long-files": {
+    "client/src/index.ts": 1,
+    "test/sim/run.ts": 1
+  },
+  "structure/utils-dumping-ground": {
+    "test/support/helpers.ts": 1
+  },
+  "structure/wide-modules": {
+    "scripts": 20,
+    "src/core": 19,
+    "src/routes": 26,
+    "src/shard": 16,
+    "test/routes": 20
+  },
+  "typescript/comment-banner": {
+    "scripts/agents-local.mjs": 2,
+    "test/sim/model.ts": 5,
+    "test/sim/run.ts": 14
+  },
+  "typescript/comment-change-narration": {
+    "src/core/migrations.ts": 1,
+    "src/kv/kv.ts": 1,
+    "test/kv/features.test.ts": 1,
+    "test/kv/mvcc.test.ts": 1
+  },
+  "typescript/comment-legacy": {
+    "src/core/migrations.ts": 1,
+    "src/worker/oauth.ts": 1
+  },
+  "typescript/comment-restates-code": {
+    "test/sim/model.ts": 1,
+    "test/sim/run.ts": 1
+  },
+  "typescript/fetch-without-timeout": {
+    "client/src/index.ts": 1
+  },
+  "typescript/nested-closures": {
+    "operator-console/console.js": 8,
+    "scripts/agents-local.mjs": 3,
+    "src/coordinator/changesets.ts": 1,
+    "src/directory/moves.ts": 3,
+    "src/directory/placements.ts": 6,
+    "src/shard/feed-rpcs.ts": 1
+  },
+  "typescript/no-as-cast": {
+    "client/src/index.ts": 2,
+    "src/backup/backup.ts": 3,
+    "src/backup/changelog.ts": 2,
+    "src/budget/gate.ts": 3,
+    "src/budget/oauth-records.ts": 1,
+    "src/cluster/shard-map.ts": 6,
+    "src/coordinator/changesets.ts": 2,
+    "src/coordinator/kv-commits.ts": 2,
+    "src/coordinator/saga-sends.ts": 1,
+    "src/coordinator/saga-store.ts": 8,
+    "src/coordinator/sagas.ts": 1,
+    "src/core/json-diff.ts": 5,
+    "src/core/json-schema.ts": 1,
+    "src/core/retry.ts": 1,
+    "src/directory/promotions.ts": 1,
+    "src/directory/store.ts": 7,
+    "src/kv/branches.ts": 5,
+    "src/kv/kv.ts": 2,
+    "src/operator/cluster-restore.ts": 1,
+    "src/operator/restore-keys.ts": 1,
+    "src/routes/admin.ts": 2,
+    "src/routes/branches.ts": 5,
+    "src/routes/kv.ts": 1,
+    "src/routes/transactions.ts": 1,
+    "src/routes/undo.ts": 1,
+    "src/shard/base.ts": 1,
+    "src/shard/data-rpcs.ts": 3,
+    "src/shard/slot-data.ts": 1,
+    "src/shard/slot-moves.ts": 3,
+    "src/shard/suspensions.ts": 2,
+    "src/slots/ownership.ts": 1,
+    "src/worker/auth.ts": 1,
+    "src/worker/clients.ts": 4,
+    "src/worker/http.ts": 1,
+    "src/worker/oauth.ts": 5,
+    "test/backup/backup.test.ts": 7,
+    "test/budget/gate.test.ts": 1,
+    "test/cluster/router.test.ts": 4,
+    "test/coordinator/coordinator.test.ts": 4,
+    "test/coordinator/saga-alarm.test.ts": 2,
+    "test/coordinator/sagas.test.ts": 4,
+    "test/core/bucket-owner.test.ts": 6,
+    "test/core/config.test.ts": 6,
+    "test/core/errors.test.ts": 2,
+    "test/core/json-schema.test.ts": 2,
+    "test/core/observability.test.ts": 9,
+    "test/core/properties.test.ts": 14,
+    "test/core/retry.test.ts": 2,
+    "test/core/validation.test.ts": 1,
+    "test/directory/directory.test.ts": 5,
+    "test/directory/feeds.test.ts": 3,
+    "test/directory/placement-parts.test.ts": 2,
+    "test/directory/placements.test.ts": 1,
+    "test/directory/suspensions.test.ts": 9,
+    "test/e2e/agent-eval.test.ts": 5,
+    "test/e2e/client.test.ts": 4,
+    "test/e2e/queue-consumer.test.ts": 5,
+    "test/e2e/verification.test.ts": 5,
+    "test/kv/features.test.ts": 2,
+    "test/kv/key-order.test.ts": 2,
+    "test/kv/mvcc.test.ts": 10,
+    "test/kv/read-cache.test.ts": 1,
+    "test/kv/txn.test.ts": 17,
+    "test/ledger/ledger.test.ts": 2,
+    "test/operator/cluster-restore.test.ts": 3,
+    "test/operator/restore-keys.test.ts": 4,
+    "test/repo/openapi.test.ts": 9,
+    "test/repo/repo-config.test.ts": 2,
+    "test/repo/server-version.test.ts": 3,
+    "test/rollback/cache.ts": 1,
+    "test/rollback/contract.test.ts": 1,
+    "test/rollback/mixed.phase.ts": 1,
+    "test/rollback/read.phase.ts": 1,
+    "test/rollback/rpc.ts": 20,
+    "test/rollback/snapshot.ts": 23,
+    "test/rollback/workload.ts": 17,
+    "test/routes/branches.test.ts": 8,
+    "test/routes/changesets.test.ts": 2,
+    "test/routes/console.test.ts": 10,
+    "test/routes/kill-switch-shards.test.ts": 1,
+    "test/routes/ledger.test.ts": 9,
+    "test/routes/mcp.test.ts": 25,
+    "test/routes/oauth.test.ts": 4,
+    "test/routes/placement-search.test.ts": 2,
+    "test/routes/read-path.test.ts": 1,
+    "test/routes/sagas.test.ts": 1,
+    "test/routes/schemas.test.ts": 1,
+    "test/routes/transactions.test.ts": 4,
+    "test/routes/undo.test.ts": 1,
+    "test/shard/promotion.test.ts": 8,
+    "test/sim/run.ts": 21,
+    "test/sim/world.ts": 22,
+    "test/slots/ownership.test.ts": 10,
+    "test/support/agent-eval.ts": 7,
+    "test/support/chaos.ts": 4,
+    "test/support/cost.ts": 13,
+    "test/support/fuzz.ts": 1,
+    "test/support/linearizability.ts": 1,
+    "test/worker/auth.test.ts": 17,
+    "test/worker/worker.test.ts": 1
+  },
+  "typescript/no-await-in-loop": {
+    "examples/queue-consumer/src/index.ts": 4,
+    "operator-console/console.js": 1,
+    "scripts/agents-local.mjs": 4,
+    "scripts/load.mjs": 12,
+    "scripts/restore-drill.mjs": 3,
+    "scripts/smoke.mjs": 7,
+    "src/core/retry.ts": 2
+  },
+  "typescript/no-console": {
+    "src/core/log.ts": 1
+  },
+  "typescript/no-deep-package-imports": {
+    "test/compat/client-compat.test.ts": 2,
+    "test/e2e/client.test.ts": 4
+  },
+  "typescript/no-hardcoded-urls": {
+    "client/src/index.ts": 1,
+    "scripts/build-docs.mjs": 2
+  },
+  "typescript/no-json-roundtrip-clone": {
+    "test/core/properties.test.ts": 2,
+    "test/slots/partition.test.ts": 1
+  },
+  "typescript/no-math-random-ids": {
+    "scripts/load.mjs": 1
+  },
+  "typescript/no-non-null-assertion": {
+    "test/backup/push.test.ts": 2,
+    "test/budget/gate.test.ts": 3,
+    "test/cluster/router.test.ts": 1,
+    "test/e2e/client.test.ts": 1,
+    "test/repo/openapi.test.ts": 10,
+    "test/routes/branches.test.ts": 2,
+    "test/routes/changesets.test.ts": 6,
+    "test/routes/kill-switch.test.ts": 6,
+    "test/routes/mcp.test.ts": 8,
+    "test/routes/oauth.test.ts": 1
+  },
+  "typescript/no-sleep-in-tests": {
+    "test/routes/kill-switch.test.ts": 1
+  },
+  "typescript/no-window-globals": {
+    "test/browser/console.mjs": 1
+  },
+  "typescript/sort-has-comparator": {
+    "scripts/load.mjs": 1,
+    "scripts/restore-drill.mjs": 1,
+    "scripts/semguard-fixture.mjs": 1,
+    "src/directory/promotions.ts": 2,
+    "src/operator/audit.ts": 2,
+    "src/operator/cluster-restore.ts": 1,
+    "test/backup/backup.test.ts": 3,
+    "test/backup/search.test.ts": 5,
+    "test/browser/console.mjs": 1,
+    "test/budget/gate.test.ts": 2,
+    "test/core/bucket-owner.test.ts": 1,
+    "test/directory/directory.test.ts": 3,
+    "test/directory/placement-parts.test.ts": 3,
+    "test/kv/mvcc.test.ts": 2,
+    "test/ledger/ledger.test.ts": 2,
+    "test/repo/repo-config.test.ts": 1,
+    "test/rollback/rpc.ts": 5,
+    "test/rollback/workload.ts": 4,
+    "test/routes/branches.test.ts": 2,
+    "test/routes/mcp.test.ts": 3,
+    "test/routes/oauth.test.ts": 1,
+    "test/routes/placement-search.test.ts": 2,
+    "test/routes/search.test.ts": 2,
+    "test/routes/transactions.test.ts": 1,
+    "test/slots/ownership.test.ts": 1,
+    "test/slots/partition.test.ts": 2,
+    "test/support/cost.ts": 1,
+    "test/worker/worker.test.ts": 1
+  },
+  "typescript/type-guards-say-is": {
+    "src/core/validation.ts": 2,
+    "src/kv/kv.ts": 1,
+    "src/operator/cluster-restore.ts": 1
+  }
+}

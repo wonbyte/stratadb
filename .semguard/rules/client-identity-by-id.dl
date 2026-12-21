@@ -18,11 +18,27 @@
 % called client, parent, caller, binding or clientRecord, or what
 % clientByName, clientOfToken or another `clientOf...` lookup answers,
 % directly, through `await`, or through a local name bound to one); or a
-% local name bound to one of these. A compare is seen through `??`, `||`,
+% local name bound to one of these, by `const x = ...` or by
+% destructuring: `const { createdAt } = client`, and
+% any property a client or a `credential` is destructured into under
+% another name (`const { createdAt: made } = client`), as the facts do not
+% say which property that is. A compare is seen through `??`, `||`,
 % `as`, `!` and `await`. Comparing one with null or undefined (is one
 % recorded at all) is fine. Other things' own creation times (a branch's,
 % a minted token's, a grant's `createdAt`) are not a client's and are not
 % caught.
+%
+% Nor does SQL outside src/core/client-id.ts compare the column
+% client_created_at (`SAME_CLIENT_SQL` there does): no string or template
+% of src/ has it on either side of `=`, `==`, `!=`, `<>`, `<`, `>`, `IN`,
+% `BETWEEN` or `IS` (but for `IS NULL` and `IS NOT NULL`). An assignment (`SET
+% client_created_at = ?`) reads the same and is caught too; none is
+% needed, as a row's client never changes.
+%
+% Not seen: a creation time destructured under another name in a
+% parameter, passed to a function under another name and compared there,
+% or compared by other means than an operator (`Object.is`, a Set); and SQL
+% whose column name or operator a substitution puts in.
 % CONTRIBUTING.md, "Security rules".
 
 client_time_name("clientCreatedAt").
@@ -68,6 +84,36 @@ client_time(E) :-
   side(Init, S),
   client_time(S).
 
+% One destructured out of a client: `createdAt`, or any property under
+% another name.
+destructured_time(B) :-
+  ts:destructures(B, Source),
+  side(Source, S), client_value(S),
+  ts:binding(B, _, _, "createdAt", _, _).
+destructured_time(B) :-
+  ts:destructures(B, Source),
+  side(Source, S), holds_time(S),
+  renamed(B).
+holds_time(S) :- client_value(S).
+holds_time(S) :-
+  ts:expr(S, _, Kind, "credential", _, _),
+  matchesRegex(Kind, "^(name|member)$").
+% `{ <property>: <B> }`: the bound name is not where the property's is.
+renamed(B) :-
+  ts:source_span("ts:binding", B, From, To),
+  ts:node_span(Name, From, To),
+  ts:node(Name, "BindingIdentifier", _, _, _),
+  ts:parent(Name, Property),
+  ts:node(Property, "BindingProperty", _, _, _),
+  ts:parent(Key, Property),
+  ts:node(Key, "IdentifierName", _, _, _),
+  ts:node_span(Key, KeyFrom, _),
+  KeyFrom != From.
+client_time(E) :-
+  ts:expr(E, _, name, _, _, _),
+  ts:names(E, B),
+  destructured_time(B).
+
 harmless(E) :- ts:expr(E, _, null, _, _, _).
 harmless(E) :- ts:expr(E, _, name, undefined, _, _).
 
@@ -85,5 +131,20 @@ found(File, Line, Name) :-
   ts:operand(Cmp, J, B),
   I != J,
   !harmless(B).
+
+compares_column(Text) :-
+  ts:expr(_, _, Kind, Text, _, _),
+  matchesRegex(Kind, "^(string|template)$"),
+  matchesRegex(Text, "(?is)\bclient_created_at\b[\x22\x60\]]?\s*(=|!=|<|>|(not\s+)?(in|between)\b|is\s+(not\s+)?([^\sn]|n[^\suo]))").
+compares_column(Text) :-
+  ts:expr(_, _, Kind, Text, _, _),
+  matchesRegex(Kind, "^(string|template)$"),
+  matchesRegex(Text, "(?is)(=|<|>|\bis|\bis\s+not|\bbetween|\bin\s*\()\s*([\w\x22\x60\[\]]+\.)?[\x22\x60\[]?client_created_at\b").
+found(File, Line, "client_created_at compared in SQL") :-
+  ts:expr(_, _, Kind, Text, File, Line),
+  matchesRegex(Kind, "^(string|template)$"),
+  startsWith(File, "src/"),
+  File != "src/core/client-id.ts",
+  compares_column(Text).
 
 found(File, Line, What)

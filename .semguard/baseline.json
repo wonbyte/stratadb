@@ -961,7 +961,7 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "src/shard/data-rpcs.ts#ShardData.readKeysHeld~f0~e45",
+        "E": "src/shard/data-rpcs.ts#ShardData.readKeysHeld~f0~e33",
         "T": "src/shard/data-rpcs.ts#ShardData.readKeysHeld~f0~t0"
       }
     },
@@ -3131,8 +3131,8 @@
     {
       "rule": "typescript/no-as-cast",
       "bindings": {
-        "E": "test/routes/undo.test.ts#undoThrough~e8",
-        "T": "test/routes/undo.test.ts#undoThrough~t4"
+        "E": "test/routes/undo.test.ts#undoThrough~e9",
+        "T": "test/routes/undo.test.ts#undoThrough~t7"
       }
     },
     {

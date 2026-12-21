@@ -116,6 +116,7 @@ src/directory/orphan-sweep.ts:6 r2-writers
 src/directory/orphan-sweep.ts:6 r2-writers-typed
 src/directory/orphan-sweep.ts:9 r2-writers
 src/directory/orphan-sweep.ts:9 r2-writers-typed
+src/directory/placements.ts:17 domain-errors-not-thrown-over-rpc
 src/directory/promotions.ts:16 promotion-activates-unmarked
 src/dynamic.ts:15 no-dynamic-code
 src/dynamic.ts:19 no-dynamic-code
@@ -361,6 +362,7 @@ src/retries.ts:26 idempotent-retries
 src/retries.ts:26 objects-in-jurisdiction
 src/routes/admin.ts:41 admin-decisions-refuse-read-only
 src/routes/admin.ts:41 approvals-decided-by-operators
+src/routes/branches.ts:16 admin-token-routes
 src/routes/console.ts:17 authenticated-routes
 src/routes/console.ts:5 authenticated-routes
 src/routes/data.ts:20 admin-token-routes
@@ -375,6 +377,7 @@ src/routes/extra.ts:29 data-routes-reach-objects-via-router
 src/routes/extra.ts:29 env-never-whole
 src/routes/extra.ts:35 data-routes-reach-objects-via-router
 src/routes/extra.ts:41 mcp-reaches-data-routes-only
+src/routes/extra.ts:48 admin-token-routes
 src/routes/gated.ts:10 gated-data-routes
 src/routes/gated.ts:12 gated-data-routes
 src/routes/kv.ts:13 env-never-whole
@@ -531,6 +534,13 @@ src/worker/client-identity.ts:30 client-identity-by-id
 src/worker/client-identity.ts:31 client-identity-by-id
 src/worker/client-identity.ts:32 client-identity-by-id
 src/worker/client-identity.ts:33 client-identity-by-id
+src/worker/client-identity.ts:66 client-identity-by-id
+src/worker/client-identity.ts:67 client-identity-by-id
+src/worker/client-identity.ts:68 client-identity-by-id
+src/worker/client-identity.ts:69 client-identity-by-id
+src/worker/client-identity.ts:81 client-identity-by-id
+src/worker/client-identity.ts:82 client-identity-by-id
+src/worker/client-identity.ts:84 client-identity-by-id
 test/clock-aliases.test.ts:13 tests-inject-time
 test/clock-aliases.test.ts:15 tests-inject-time
 test/clock-aliases.test.ts:17 tests-inject-time

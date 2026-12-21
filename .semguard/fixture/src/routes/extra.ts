@@ -40,3 +40,10 @@ import { handleData } from "./data";
 export function badDataElsewhere(ctx: object) {
   return handleData(ctx);
 }
+
+// admin-token-routes: a route module new to the project is a data route
+// (caught), like any but admin.ts and backup.ts.
+declare const directory: { promote(name: string): Promise<void> };
+export async function badOperatorCall(name: string) {
+  return directory.promote(name);
+}
