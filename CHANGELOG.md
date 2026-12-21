@@ -10,6 +10,13 @@ changes.
 
 ### Unreleased
 
+- **A warning ratchet for semguard.** The packs' warnings failed
+  nothing, so a new one (a cast, a nested closure) went unseen unless the
+  count was compared by hand. `scripts/semguard.sh check` now fails on a
+  warning `.semguard/baseline.json` does not accept, and on an accepted
+  one that is gone, until the baseline is rewritten
+  (`scripts/semguard.sh baseline`). The baseline takes in every warning
+  the code has today (CONTRIBUTING.md, "Security rules").
 - **Fixed (security audit): a transfer's budget given back after the
   server's own retry.** A transfer (or a saga's start) whose first send
   committed and lost its answer was retried inside the Worker, answered

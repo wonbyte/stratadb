@@ -179,8 +179,13 @@ parse would be read as one with no syntax, where no rule finds anything:
 The `typescript` and `structure` packs run too. Their errors deny (module
 cycles only warn: the Durable Objects' modules import each other), and
 their warnings are reported. `.semguard/baseline.json` accepts the
-warnings the code had when semguard came in, so a check shows only new
-ones; `scripts/semguard.sh baseline` rewrites it once some are fixed. An
+warnings the code has, and the warning ratchet
+(`scripts/semguard-ratchet.mjs`, run by `scripts/semguard.sh check`)
+fails the check on a warning it does not accept, and on an accepted one
+that is gone: then `scripts/semguard.sh baseline` rewrites it, so the
+count only goes down. A finding whose numbers alone changed (one more
+file in a folder `structure/wide-modules` already reports) is the same
+finding. An
 entry names a finding by its rule, file and the position of the
 expression in the file's syntax, not by its text, so a new finding of a
 baselined (warning-level pack) rule that takes the place of a baselined
