@@ -8,7 +8,7 @@ changes.
 
 ## Server
 
-### Unreleased
+### 0.2.0 (2026-12-20)
 
 - **A client is told apart by a random id, not by its creation time.**
   "The same client" was its name and its record's `createdAt`, so a
