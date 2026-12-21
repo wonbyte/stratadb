@@ -1439,6 +1439,9 @@ describe("client: retries", () => {
       },
     });
     const key = unique("client-stall");
+    // The Worker and the key's shard run first: a cold start takes longer
+    // than an attempt has here, and would be a second stalled one.
+    await client().kv.get(key);
     await db.kv.put(key, "v");
     expect(calls).toBe(2);
     expect((await db.kv.get(key))?.value).toBe("v");

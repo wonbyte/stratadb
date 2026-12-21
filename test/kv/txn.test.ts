@@ -250,7 +250,7 @@ describe("multi-slot key-value transactions", () => {
     await stub.beginKv(request(txnId, [a, b]), "r");
     await runInDurableObject(stub, async (_instance: Coordinator, state) => {
       state.storage.sql.exec(
-        "UPDATE kv_txns SET due_at = 0 WHERE txn_id = ?",
+        "UPDATE kv_txns SET due_at = 1 WHERE txn_id = ?",
         txnId,
       );
       await state.storage.setAlarm(runtimeNow());
@@ -672,7 +672,7 @@ describe("a promoted copy's prepared parts", () => {
     ).toBe(true);
     await runInDurableObject(stub, async (_instance: Coordinator, state) => {
       state.storage.sql.exec(
-        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
       await state.storage.setAlarm(runtimeNow());
@@ -760,7 +760,7 @@ describe("a promoted copy's prepared parts", () => {
     ).toBe(true);
     await runInDurableObject(stub, async (_instance: Coordinator, state) => {
       state.storage.sql.exec(
-        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
       await state.storage.setAlarm(runtimeNow());
@@ -848,7 +848,7 @@ describe("a promoted copy's prepared parts", () => {
     ).toBe(true);
     await runInDurableObject(stub, async (_instance: Coordinator, state) => {
       state.storage.sql.exec(
-        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        "UPDATE kv_txns SET state = 'committed', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
       await state.storage.setAlarm(runtimeNow());
@@ -887,7 +887,7 @@ describe("a promoted copy's prepared parts", () => {
     const attempt = (await stub.kvStatus(txnId))?.attempt ?? 0;
     await runInDurableObject(stub, async (_instance: Coordinator, state) => {
       state.storage.sql.exec(
-        "UPDATE kv_txns SET state = 'aborted', purge_at = 1, due_at = 0 WHERE txn_id = ?",
+        "UPDATE kv_txns SET state = 'aborted', purge_at = 1, due_at = 1 WHERE txn_id = ?",
         txnId,
       );
       await state.storage.setAlarm(runtimeNow());

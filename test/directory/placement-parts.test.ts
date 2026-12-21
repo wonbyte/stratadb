@@ -417,11 +417,17 @@ describe("a placement move aborted with its target unreachable", () => {
     const made = await createPlacement();
     await planMigration(made.id);
     await stepSlotZeroTo("frozen");
-    const abort = await call(`/admin/placements/${made.id}/migrate`, {
-      method: "DELETE",
-    });
-    expect(abort.status).toBe(202);
-    await abort.body?.cancel();
+    // Aborted without the alarm that would carry it out, which would take
+    // some of the steps counted here.
+    const aborted = await runInDurableObject(
+      directory(),
+      async (instance: Directory, state) => {
+        const answer = await instance.abortPlacementMigration(made.id);
+        await state.storage.deleteAlarm();
+        return answer.ok;
+      },
+    );
+    expect(aborted).toBe(true);
     const target = placementShardName(made.id, 1, 0);
     await runInDurableObject(directory(), (instance: Directory) => {
       const callShard: unknown = Reflect.get(instance, "callShard");
