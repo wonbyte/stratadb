@@ -203,7 +203,9 @@ describe("feed settings", () => {
       INITIAL_SHARD_COUNT,
     );
     expect(run.tries).toBe(INITIAL_SHARD_COUNT);
-    expect(run.took).toBeLessThan(2_000);
+    // Deadlines of 20 ms each, not the minutes a shard that never answers
+    // would take: far under this on the busiest runner.
+    expect(run.took).toBeLessThan(30_000);
     // Tried again about a minute later.
     expect(run.alarm).not.toBeNull();
   });

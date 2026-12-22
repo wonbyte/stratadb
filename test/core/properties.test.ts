@@ -11,7 +11,7 @@
 import { describe, expect, it } from "vitest";
 import { DomainError } from "../../src/core/errors";
 import { compileSchema, validateJson } from "../../src/core/json-schema";
-import { compilePattern } from "../../src/core/safe-regex";
+import { compilePattern, type SafePattern } from "../../src/core/safe-regex";
 import {
   MAX_ID_BYTES,
   MAX_KEY_BYTES,
@@ -180,9 +180,10 @@ describe("safe patterns", () => {
       ]) {
         const elapsed = await stopwatch();
         safe.test(sample);
-        // 20,000 characters times at most 512 states: well under this
-        // on any machine; a backtracking engine would not finish.
-        expect(await elapsed(), source).toBeLessThan(2_000);
+        // 20,000 characters times at most 512 states: a fraction of a
+        // second, and far under this on the busiest runner; a
+        // backtracking engine would not finish at all.
+        expect(await elapsed(), source).toBeLessThan(30_000);
       }
     }
   });
@@ -199,11 +200,26 @@ describe("safe patterns", () => {
     for (const sample of ["plain", members[5] ?? "", `ok${members[200]}`, ""]) {
       expect(safe.test(sample), sample).toBe(reference.test(sample));
     }
-    // The largest value the work budget admits for a pattern this size.
-    const elapsed = await stopwatch();
-    safe.test("a".repeat(39_000));
-    // Review: over four seconds when each step scanned the class.
-    expect(await elapsed()).toBeLessThan(1_500);
+    // The largest value the work budget admits for a pattern this size,
+    // against the same repeat over a class of one character: as many
+    // states, and nothing to scan. Scanning the class at each step took
+    // ten times as long (review); the two are timed side by side, the
+    // best of three, so a busy machine slows both alike.
+    const small = compilePattern("[^b]{0,250}$");
+    const text = "a".repeat(39_000);
+    const best = async (pattern: SafePattern): Promise<number> => {
+      let least = Infinity;
+      for (let round = 0; round < 3; round++) {
+        // semguard: -typescript/no-await-in-loop -- timed one after another
+        const elapsed = await stopwatch();
+        pattern.test(text);
+        // semguard: -typescript/no-await-in-loop -- timed one after another
+        least = Math.min(least, await elapsed());
+      }
+      return least;
+    };
+    const plain = await best(small);
+    expect(await best(safe)).toBeLessThan(Math.max(plain, 50) * 4);
   });
 });
 

@@ -24,7 +24,8 @@
  * keyword combines schemas, so each node of a value is checked against
  * at most one node of the schema; `enum` and `const` compare in step
  * with the (small) constant, and patterns share a budget of
- * MAX_PATTERN_WORK steps per value (code points times NFA states).
+ * MAX_PATTERN_WORK steps per value (code points times NFA states), and
+ * the values of one request a `PatternBudget` of MAX_REQUEST_PATTERN_WORK.
  * Violations are reported by JSON Pointer and keyword, never with the
  * value itself; at most MAX_VIOLATIONS of them.
  */
@@ -43,6 +44,18 @@ export const MAX_ENUM_ENTRIES = 256;
 export const MAX_VIOLATIONS = 20;
 /** Most pattern steps (code points times states) one value may take. */
 export const MAX_PATTERN_WORK = 20_000_000;
+/** Most pattern steps the values of one request may take together. */
+export const MAX_REQUEST_PATTERN_WORK = 4 * MAX_PATTERN_WORK;
+
+/** The pattern steps the values of one request have left. */
+export interface PatternBudget {
+  left: number;
+}
+
+/** A request's budget of pattern steps, unspent. */
+export function patternBudget(): PatternBudget {
+  return { left: MAX_REQUEST_PATTERN_WORK };
+}
 
 const TYPES = [
   "null",
@@ -400,6 +413,8 @@ function codePointLength(text: string): number {
 interface Check {
   readonly violations: Violation[];
   patternWork: number;
+  /** What the request's values share, when one checks several. */
+  readonly budget: PatternBudget | null;
 }
 
 function report(
@@ -415,12 +430,38 @@ function report(
 
 /**
  * Validates a parsed JSON value. Returns its violations, at most
- * MAX_VIOLATIONS, none when it is valid.
+ * MAX_VIOLATIONS, none when it is valid. Pattern steps are taken from
+ * `budget`, when given: a value it cannot pay for violates `pattern`.
  */
-export function validateJson(schema: SchemaNode, value: unknown): Violation[] {
-  const check: Check = { violations: [], patternWork: 0 };
+export function validateJson(
+  schema: SchemaNode,
+  value: unknown,
+  budget: PatternBudget | null = null,
+): Violation[] {
+  const check: Check = { violations: [], patternWork: 0, budget };
   validateNode(schema, value, "", check);
   return check.violations;
+}
+
+/**
+ * Takes a pattern's steps from the value's allowance and the request's.
+ * Returns why the pattern is not run, when either is spent.
+ */
+function patternRefusal(check: Check, work: number): string | null {
+  check.patternWork += work;
+  if (check.patternWork > MAX_PATTERN_WORK) {
+    return "the value has too much text under patterns to check; shorten it or relax the schema";
+  }
+  if (check.budget === null) {
+    return null;
+  }
+  if (work > check.budget.left) {
+    // Spent: no later pattern of the request is run either.
+    check.budget.left = 0;
+    return "the request has too much text under patterns to check; send fewer values at once";
+  }
+  check.budget.left -= work;
+  return null;
 }
 
 function validateNode(
@@ -533,14 +574,12 @@ function validateString(
     }
   }
   if (node.pattern !== null) {
-    check.patternWork += (value.length + 1) * node.pattern.size;
-    if (check.patternWork > MAX_PATTERN_WORK) {
-      report(
-        check,
-        path,
-        "pattern",
-        "the value has too much text under patterns to check; shorten it or relax the schema",
-      );
+    const refused = patternRefusal(
+      check,
+      (value.length + 1) * node.pattern.size,
+    );
+    if (refused !== null) {
+      report(check, path, "pattern", refused);
     } else if (!node.pattern.test(value)) {
       report(check, path, "pattern", "does not match the pattern");
     }

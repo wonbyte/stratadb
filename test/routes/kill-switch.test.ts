@@ -689,6 +689,39 @@ describe("suspending a client", () => {
     expect(stored).toBe(0);
   });
 
+  it("stays in force when a create under the client's name is refused", async () => {
+    // Review: creating a client cleared the name's suspension before the
+    // request was checked, so a refused create (the name is taken, or the
+    // scope is not valid) let a suspended agent write again.
+    for (const policy of [{ exactSuspension: true }, undefined]) {
+      // semguard: -typescript/no-await-in-loop -- one client after another
+      const agent = await createClient(policy);
+      // semguard: -typescript/no-await-in-loop -- as above
+      await suspend(agent.name, "runaway");
+      for (const [body, status] of [
+        [{ name: agent.name }, 409],
+        [{ name: agent.name, scope: { keys: [] } }, 400],
+      ] as const) {
+        // semguard: -typescript/no-await-in-loop -- as above
+        const refused = await callJson("POST", "/admin/clients", body);
+        expect(refused.status).toBe(status);
+        // semguard: -typescript/no-await-in-loop -- as above
+        await refused.body?.cancel();
+        clearSuspensionCache();
+        // semguard: -typescript/no-await-in-loop -- as above
+        const write = await as(
+          agent.token,
+          "PUT",
+          `/kv/${unique("ks/held")}`,
+          "v",
+        );
+        expect(write.status).toBe(403);
+        // semguard: -typescript/no-await-in-loop -- as above
+        expect((await errorOf(write)).error).toBe("client_suspended");
+      }
+    }
+  });
+
   it("takes exactSuspension as a boolean in a client's policy, and shows it", async () => {
     const bad = await callJson("POST", "/admin/clients", {
       name: unique("kill").toLowerCase().slice(0, 32),

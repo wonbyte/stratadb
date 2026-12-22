@@ -528,6 +528,11 @@ export function schemaProblem(
     }
   }
   if (typeof value === "string") {
+    // A lone surrogate has no UTF-8: no route takes one, and a path or a
+    // header could not even be built with it (encodeURIComponent throws).
+    if (!value.isWellFormed()) {
+      return `${at} must be well-formed Unicode (no lone surrogate)`;
+    }
     if (schema.minLength !== undefined && value.length < schema.minLength) {
       return `${at} must not be empty`;
     }

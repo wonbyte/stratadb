@@ -1208,6 +1208,30 @@ describe("MCP resources", () => {
     expect((await rpc("resources/read", { uri: 5 })).error?.code).toBe(-32602);
   });
 
+  it("refuses a lone surrogate in an argument or a URI, as the routes do", async () => {
+    // Review: a path or a header cannot be built with one, and the whole
+    // request answered 500 "retry" for what can never succeed.
+    const lone = "a\ud800";
+    for (const [name, args] of [
+      ["kv_get", { key: lone }],
+      ["kv_list", { prefix: lone }],
+      [
+        "kv_put",
+        { key: unique("sur"), value: "v", fence: { lease: lone, token: 1 } },
+      ],
+    ] as const) {
+      // semguard: -typescript/no-await-in-loop -- one call after another
+      const refused = await failed(name, args);
+      expect(refused, name).toMatchObject({ error: "invalid_request" });
+      expect(JSON.stringify(refused)).toContain("well-formed Unicode");
+    }
+    for (const uri of [`stratadb://kv/${lone}`, `stratadb://kv-list/${lone}`]) {
+      // semguard: -typescript/no-await-in-loop -- as above
+      const body = await rpc("resources/read", { uri });
+      expect(body.error?.code, uri).toBe(-32002);
+    }
+  });
+
   it("refuses a resource outside the token's scope, as the route does", async () => {
     const tag = unique("sc");
     const other = `{${unique("other")}}:k`;

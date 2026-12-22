@@ -286,7 +286,11 @@ export function acquireLease(
  * Moves the expiry of a lease held with `token` to `ttlMs` from now. A
  * retry under the same idempotency key answers the lease as it is, while
  * the token still holds it. Must run inside `transactionSync`.
- * @throws DomainError `lease_lost` unless the token holds the lease now.
+ * Only the client that acquired it renews it (`by`), as only it releases
+ * it: a token is a slot's sequence number, and another client that read
+ * or guessed it could keep the lease held after its holder stopped.
+ * @throws DomainError `lease_lost` unless the token holds the lease now,
+ *   `forbidden` when another client acquired it.
  */
 export function renewLease(
   sql: SqlStorage,
@@ -297,6 +301,7 @@ export function renewLease(
   },
   op: KeyedOp,
   now: number,
+  by: string | null = null,
 ): LeaseGrant {
   validateLease(lease);
   const { name, fencingToken } = lease;
@@ -310,6 +315,12 @@ export function renewLease(
     row.expires_at <= now
   ) {
     throw lost();
+  }
+  if (ownedByAnother(row.acquired_by ?? null, fencingToken, by)) {
+    throw new DomainError(
+      "forbidden",
+      "another client acquired this lease: only the client that acquired it may renew it",
+    );
   }
   if (replay !== null) {
     return {

@@ -9,6 +9,11 @@
  */
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  MAX_PATTERN_WORK,
+  MAX_REQUEST_PATTERN_WORK,
+} from "../../src/core/json-schema";
+import { compilePattern } from "../../src/core/safe-regex";
 import { clearClientCache } from "../../src/worker/clients";
 import {
   clearSchemaCache,
@@ -266,6 +271,45 @@ describe("enforcement", () => {
     const removed = await commit([{ key: `${prefix}a`, delete: true }]);
     expect(removed.status).toBe(200);
     await removed.body?.cancel();
+  });
+
+  it("checks the values of one commit against one budget of pattern work", async () => {
+    // A pattern of some 250 states: each value below is within a value's
+    // own allowance, four of them within a request's, six not. (Review:
+    // the allowance was per value only, so one commit of many long values
+    // could spend seconds of CPU before anything was written.)
+    const source = "[a-z]{0,250}$";
+    const { size } = compilePattern(source);
+    const length = Math.floor(MAX_REQUEST_PATTERN_WORK / 4.5 / size);
+    expect((length + 1) * size).toBeLessThan(MAX_PATTERN_WORK);
+    const prefix = `{${unique("work")}}/`;
+    await setSchema(prefix, { type: "string", pattern: source });
+    const value = JSON.stringify("a".repeat(length));
+    const commit = (count: number) =>
+      callJson(
+        "POST",
+        "/transactions/commit",
+        {
+          writes: Array.from({ length: count }, (_, index) => ({
+            key: `${prefix}${index}`,
+            value,
+          })),
+        },
+        { "idempotency-key": unique("c") },
+      );
+    const found = await violations(await commit(6));
+    expect(found).toEqual([
+      expect.objectContaining({ key: `${prefix}4`, keyword: "pattern" }),
+      expect.objectContaining({ key: `${prefix}5`, keyword: "pattern" }),
+    ]);
+    expect(found[0]?.message).toContain("send fewer values at once");
+    // Nothing of it was written, and a commit within the budget is.
+    const absent = await call(kvPath(`${prefix}0`));
+    expect(absent.status).toBe(404);
+    await absent.body?.cancel();
+    const fits = await commit(4);
+    expect(fits.status, await fits.clone().text()).toBe(200);
+    await fits.body?.cancel();
   });
 
   it("checks values when a change set is staged and again when it is approved", async () => {

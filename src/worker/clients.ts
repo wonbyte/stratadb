@@ -771,6 +771,8 @@ function metadataOf(
  * consistent) both succeed, the later write replacing the earlier token.
  * So this usually, not always, answers one token; listing the clients
  * afterwards shows the record that stands (docs/api.md).
+ * `beforeStored` runs once the request is valid and the name is free,
+ * before the record is written: what must not happen for a refused one.
  * @throws DomainError `client_exists` when the name is taken.
  */
 export async function createClient(
@@ -778,6 +780,7 @@ export async function createClient(
   rawName: unknown,
   rawScope?: unknown,
   rawPolicy?: unknown,
+  beforeStored: (name: string) => Promise<unknown> = async () => undefined,
 ): Promise<{
   readonly name: string;
   readonly token: string;
@@ -795,6 +798,8 @@ export async function createClient(
   if ((await env.CONFIG.get(`${KV_PREFIX}${name}`)) !== null) {
     throw taken();
   }
+  // Only now: a request refused above has changed nothing.
+  await beforeStored(name);
   const token = `sdb_${name}_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
   const createdAt = Date.now();
   const record: ClientRecord = {
