@@ -150,20 +150,23 @@ const BUDGETS: Readonly<Record<string, Cost>> = {
     "rpc Shard.getAccount": 1,
     "sql Shard": 2,
   },
+  // One statement more each (review): a lease or queue write looks for a
+  // transaction prepared in its slot under the same idempotency key,
+  // whose record it would otherwise take (kv/keyed.ts findKeyed).
   "POST /leases/<name>/acquire": {
     "objects Shard": 1,
     "rpc Shard.acquireLease": 1,
-    "sql Shard": 16,
+    "sql Shard": 17,
   },
   "POST /queues/<name>/items": {
     "objects Shard": 1,
     "rpc Shard.enqueueItem": 1,
-    "sql Shard": 15,
+    "sql Shard": 16,
   },
   "POST /queues/<name>/claim": {
     "objects Shard": 1,
     "rpc Shard.claimItems": 1,
-    "sql Shard": 16,
+    "sql Shard": 17,
   },
   "POST /search (no prefix indexed)": {
     "objects Shard": 4,
