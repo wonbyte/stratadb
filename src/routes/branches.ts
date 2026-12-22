@@ -439,8 +439,9 @@ async function proposeBranch(
     throw error;
   }
   let changeset: ChangesetView;
+  let replayed: boolean;
   try {
-    changeset = await submit(ctx, id, proposalKey, planned);
+    ({ changeset, replayed } = await submit(ctx, id, proposalKey, planned));
   } catch (error) {
     // A definite refusal by the coordinator (a limit, a malformed
     // proposal): it staged nothing, so the branch takes writes again
@@ -488,10 +489,16 @@ async function proposeBranch(
     // change set was staged all the same, and is what to follow.
     view = null;
   }
-  return jsonResponse(201, {
-    ...answerOf(changeset),
-    branch: view === null ? null : branchJson(view),
-  });
+  // Staged by an earlier attempt that did not get as far as marking the
+  // branch: answered as the replay it is (review: as 201, a new one).
+  return jsonResponse(
+    replayed ? 200 : 201,
+    {
+      ...answerOf(changeset),
+      branch: view === null ? null : branchJson(view),
+    },
+    replayed ? { [REPLAYED_HEADER]: "true" } : {},
+  );
 }
 
 /** A proposal, checked and ready for the coordinator. */
@@ -591,14 +598,14 @@ async function plan(
   return { writes, diff, fingerprint, ttlSeconds };
 }
 
-/** Stages a planned proposal as a change set. */
+/** Stages a planned proposal as a change set, or finds it staged. */
 async function submit(
   ctx: RequestContext,
   id: string,
   proposalKey: string,
   proposal: Proposal,
-): Promise<ChangesetView> {
-  const outcome = unwrap(
+): Promise<{ changeset: ChangesetView; replayed: boolean }> {
+  return unwrap(
     await withRetry(
       async (): Promise<
         Result<{ changeset: ChangesetView; replayed: boolean }>
@@ -621,7 +628,6 @@ async function submit(
         }),
     ),
   );
-  return outcome.changeset;
 }
 
 /** A proposal sent again once the branch was proposed: its change set. */

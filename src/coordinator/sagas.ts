@@ -367,7 +367,10 @@ export class SagaEngine extends SagaSends {
          WHERE id = ? AND state = 'stuck'`,
         now,
         now,
-        now + SAGA_RETENTION_MS,
+        // Due now, as any ended saga (`end`): the alarm gives back the
+        // budget its steps did not use, then keeps it for the retention.
+        // (Review: due a day later, the budget stayed counted till then.)
+        now,
         note,
         id,
       );

@@ -25,6 +25,7 @@ import {
   call,
   callJson,
   initialOwner,
+  keysInSlot,
   unique,
   type ErrorBody,
 } from "../support/helpers";
@@ -217,6 +218,126 @@ describe("promoting a restored copy", () => {
       "rebalance_in_progress",
     );
     await finishRebalance();
+  });
+
+  it("refuses a change of placements while it runs, and ends with its copy in the map", async () => {
+    // Review: a placement made or removed during a promotion took the
+    // map version the promotion had planned for its own commit, which
+    // then passed for done: the source purged, the copy outside the map,
+    // every key of its slots unavailable.
+    const made = await callJson("POST", "/admin/placements", {
+      prefix: "before/",
+      shards: 1,
+    });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const before = await made.json<{ id: number }>();
+    await restoreBeforeSecondRound();
+    // Held in fencing by a transaction's part being decided.
+    const part = unique("stuck-txn");
+    await runInDurableObject(shardStub(SOURCE), async (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at)
+         VALUES (?, ?, 1, 'stuck', ?)`,
+        part,
+        slotOf(KEY),
+        Number.MAX_SAFE_INTEGER,
+      );
+    });
+    const held = await promote(COPY);
+    expect(held.status).toBe(503);
+    await held.body?.cancel();
+    expect((await status()).promotion?.state).toBe("fencing");
+    const version = (await status()).map.version;
+    for (const change of [
+      callJson("POST", "/admin/placements", { prefix: "acme/", shards: 1 }),
+      call(`/admin/placements/${before.id}`, { method: "DELETE" }),
+    ]) {
+      // semguard: -typescript/no-await-in-loop -- one request after another
+      const refused = await change;
+      expect(refused.status).toBe(409);
+      // semguard: -typescript/no-await-in-loop -- as above
+      expect((await refused.json<ErrorBody>()).error).toBe(
+        "rebalance_in_progress",
+      );
+    }
+    expect((await status()).map.version).toBe(version);
+    await runInDurableObject(shardStub(SOURCE), async (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM kv_parts WHERE txn_id = ?", part);
+    });
+    const done = await promote(COPY);
+    expect(done.status, await done.clone().text()).toBe(200);
+    await done.body?.cancel();
+    const after = await status();
+    expect(after.promotion).toBeNull();
+    expect(after.map.slots).toContain(COPY);
+    expect(after.map.slots).not.toContain(SOURCE);
+    expect((await getKey(KEY)).value).toBe(`${KEY}-first`);
+  });
+
+  it("hands a move's target the suspensions and feed settings again when its name was a discarded copy's", async () => {
+    // Review: the Directory noted what it had handed the copy; discarded,
+    // the shard held nothing, and as a later rebalance's target it served
+    // without them.
+    const client = unique("sus");
+    await directory().setClientSuspension({
+      client,
+      version: 1,
+      since: 1,
+      until: null,
+      scope: "all",
+    });
+    const feed = await callJson("PUT", "/admin/search/docs%2F", { text: true });
+    expect(feed.status, await feed.clone().text()).toBeLessThan(300);
+    await feed.body?.cancel();
+    for (const key of KEYS.slice(0, 20)) {
+      // semguard: -typescript/no-await-in-loop -- one write after another
+      await putKey(key, `${key}-first`);
+    }
+    const target = "shard-4";
+    const { currentLsn } = await shardStub(SOURCE).flushLog();
+    valueOf(await shardStub(target).restoreFrom(SOURCE, { lsn: currentLsn }));
+    const part = unique("stuck-txn");
+    await runInDurableObject(shardStub(SOURCE), async (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO kv_parts (txn_id, slot, attempt, fingerprint, check_at)
+         VALUES (?, ?, 1, 'stuck', ?)`,
+        part,
+        slotOf(KEY),
+        Number.MAX_SAFE_INTEGER,
+      );
+    });
+    // Planned, its copy handed the settings; then abandoned at the deadline.
+    await (await promote(target)).body?.cancel();
+    await runInDurableObject(directory(), async (_instance, state) => {
+      state.storage.sql.exec(
+        "UPDATE promotion SET fencing_since = ?",
+        runtimeNow() - PROMOTION_FENCE_DEADLINE_MS - 1,
+      );
+    });
+    const abandoned = await promote(target);
+    expect(abandoned.status).toBe(409);
+    await abandoned.body?.cancel();
+    valueOf(await shardStub(target).discardCopy());
+    await runInDurableObject(shardStub(SOURCE), async (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM kv_parts WHERE txn_id = ?", part);
+    });
+    expect(valueOf(await shardStub(target).feedStatus()).version).toBe(0);
+
+    valueOf(await planRebalance(5));
+    await finishRebalance();
+    const map = await directory().getMap();
+    const [key = ""] = keysInSlot(map.slots.indexOf(target), 1, unique("k"));
+    expect(valueOf(await shardStub(target).feedStatus()).version).toBe(
+      valueOf(await shardStub(SOURCE).feedStatus()).version,
+    );
+    const write = await shardStub(target).putValue(
+      key,
+      "v",
+      { kind: "any" },
+      unique("idem"),
+      { by: client },
+    );
+    expect(write.ok ? "ok" : write.error.code).toBe("client_suspended");
   });
 
   it("never lets two shards serve a key, step by step", async () => {

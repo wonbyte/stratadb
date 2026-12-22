@@ -6,7 +6,7 @@
 import { FEEDS_MIGRATION_STATEMENTS } from "./feeds-store";
 import { SUSPENSIONS_MIGRATION_STATEMENTS } from "./suspensions-store";
 import { DurableObject } from "cloudflare:workers";
-import { unwrap, type Result } from "../core/errors";
+import { DomainError, unwrap, type Result } from "../core/errors";
 import { errorFields, log } from "../core/log";
 import { runMigrations, type Migration } from "../core/migrations";
 import { ORPHAN_SWEEP_MIGRATION_STATEMENTS } from "./orphan-sweep";
@@ -713,9 +713,19 @@ export abstract class DirectoryStore extends DurableObject<Cloudflare.Env> {
    * Writes the placements and a new map version, in the caller's
    * transaction: every change of a placement is a change of the map, so
    * that Workers' caches learn of it as of any other.
+   * Refused while a promotion runs: it planned the map version it will
+   * write, and a version taken here would pass for its own commit (review:
+   * the promotion then ended with its copies outside the map).
    * @returns the new map version.
+   * @throws DomainError `rebalance_in_progress` during a promotion.
    */
   protected writePlacements(placements: StoredPlacements): number {
+    if (this.readPromotion() !== null) {
+      throw new DomainError(
+        "rebalance_in_progress",
+        "a promotion of a restored copy is in progress: change placements once it has ended",
+      );
+    }
     const version = this.readMapRow().version + 1;
     this.sql.exec(
       "UPDATE shard_map SET version = ?, placements = ?",

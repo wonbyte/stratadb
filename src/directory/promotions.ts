@@ -802,10 +802,16 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
               promotion.version,
               JSON.stringify(slots),
             );
-          } else if (map.version !== promotion.version) {
-            // Unreachable: nothing else changes the map while this runs.
+          } else if (
+            map.version !== promotion.version ||
+            !givesCopiesTheirSlots(map.slots, promotion)
+          ) {
+            // Unreachable: nothing else changes the map while this runs
+            // (moves and placements are refused). Were it to, the step
+            // fails here, loudly and again, before any source is purged:
+            // a version alone does not say that this commit wrote it.
             throw new Error(
-              `shard map is at version ${map.version}, the promotion expected ${promotion.version - 1}`,
+              `shard map is at version ${map.version} without the promotion's copies; the promotion expected ${promotion.version - 1}`,
             );
           }
           this.sql.exec(
@@ -1151,4 +1157,19 @@ export abstract class DirectoryPromotions extends DirectoryMoves {
         .toArray()[0]?.abandon_round ?? 0
     );
   }
+}
+
+/** Whether the map names each of the promotion's copies for its slots. */
+function givesCopiesTheirSlots(
+  slots: readonly string[],
+  promotion: Promotion,
+): boolean {
+  for (const copy of promotion.copies) {
+    for (const slot of copy.slots) {
+      if (slots[slot] !== copy.shard) {
+        return false;
+      }
+    }
+  }
+  return true;
 }

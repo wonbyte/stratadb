@@ -2687,7 +2687,11 @@ export class BranchesApi {
     };
   }
 
-  /** Throws the branch away. False when it was already gone. */
+  /**
+   * Throws the branch away. False when it was already gone: expired,
+   * dropped, or discarded by an attempt of this same call whose answer was
+   * lost (a discard is sent again after a transient failure).
+   */
   async discard(
     branch: Pick<Branch, "id" | "prefix">,
     options: CallOptions = {},
@@ -3483,13 +3487,19 @@ function errorOf(response: Answer): StrataError {
   let hint: string | null = null;
   let details: Record<string, unknown> = {};
   try {
-    const body = json<{
-      error?: string;
-      reason?: string;
-      requestId?: string;
+    const parsed: unknown = json<unknown>(response);
+    // Only an object is the server's: a proxy's JSON (a string, a list)
+    // has no fields to take, and none to spread into `details`.
+    const body: {
+      error?: unknown;
+      reason?: unknown;
+      requestId?: unknown;
       retryable?: unknown;
       hint?: unknown;
-    }>(response);
+    } =
+      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? parsed
+        : {};
     const {
       error: _error,
       reason: _reason,
@@ -3499,9 +3509,12 @@ function errorOf(response: Answer): StrataError {
       ...rest
     } = body;
     details = rest;
-    code = body.error ?? code;
-    reason = body.reason ?? reason;
-    requestId = body.requestId ?? requestId;
+    // Each taken only when it is text: another service's error body
+    // (`{"error": {"code": 1102}}`) must not become a code that is no
+    // string, which no comparison would match.
+    code = typeof body.error === "string" ? body.error : code;
+    reason = typeof body.reason === "string" ? body.reason : reason;
+    requestId = typeof body.requestId === "string" ? body.requestId : requestId;
     // Taken only when well formed: an older server sends neither.
     retryable = typeof body.retryable === "boolean" ? body.retryable : null;
     hint = typeof body.hint === "string" ? body.hint : null;

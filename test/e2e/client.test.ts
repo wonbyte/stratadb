@@ -514,6 +514,40 @@ describe("client: more", () => {
     });
   });
 
+  it("takes an error's code and reason only from text, in an object", async () => {
+    // Review: another service's JSON error became a code that was an
+    // object or a number, which no comparison matches.
+    for (const body of [
+      '{"error":{"code":1102,"message":"worker exceeded"},"reason":7,"requestId":[1]}',
+      '{"error":1015}',
+      '"bad gateway"',
+      "[1,2]",
+      "null",
+    ]) {
+      const db = client({
+        retries: 0,
+        fetch: () =>
+          Promise.resolve(
+            new Response(body, {
+              status: 502,
+              statusText: "Bad Gateway",
+              headers: { "content-type": "application/json" },
+            }),
+          ),
+      });
+      // semguard: -typescript/no-await-in-loop -- one body after another
+      const error = asStrataError(
+        await db.kv.get("k").catch((e: unknown) => e),
+      );
+      expect(error.code, body).toBe("http_error");
+      expect(error.message, body).not.toContain("[object Object]");
+      expect(
+        typeof error.requestId === "string" || error.requestId === null,
+      ).toBe(true);
+      expect(Object.keys(error.details), body).not.toContain("0");
+    }
+  });
+
   it("reports a gateway's HTML error page as outcome unknown", async () => {
     const db = client({
       retries: 0,

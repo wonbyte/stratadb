@@ -743,8 +743,12 @@ describe("an abandoned saga's budget", () => {
     await abandoned.body?.cancel();
     // The recovery alarm gives back what an ended saga did not use. Kept:
     // the payment (applied) and its refund (sent, its outcome not known
-    // to be nothing). Given back: the big transfer, never applied.
-    await recover(saga.id);
+    // to be nothing). Given back: the big transfer, never applied. At the
+    // alarm as abandoning armed it, its due time not forced (review: it
+    // was due a day later, and the budget stayed counted until then).
+    expect(await runDurableObjectAlarm(coordinatorOfSaga(env, saga.id))).toBe(
+      true,
+    );
     const whoami = await (
       await as(agent.token, "GET", "/whoami")
     ).json<{ budget: { client: { transfer: { used: number } } } }>();

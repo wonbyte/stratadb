@@ -130,6 +130,11 @@ export class Directory extends DirectorySuspensions {
   /** Consecutive failed alarm runs, for capped exponential backoff. */
   private alarmFailures = 0;
 
+  /** Whether the map gives `shard` a slot, a placement's included. */
+  private holdsSlots(shard: string): boolean {
+    return allShards(this.readMap()).includes(shard);
+  }
+
   /**
    * Performs exactly one unit of pending work: one state transition of the
    * lowest-numbered moving slot, or one KV publish. The alarm calls this in
@@ -161,11 +166,15 @@ export class Directory extends DirectorySuspensions {
           // The target has the feed settings before it imports, so that
           // it indexes and pushes the slot from its first change there
           // (feeds.ts); no call until a feed is set.
-          await this.requireFeedsAt([move.to]);
+          // A target that holds no slot yet is asked what it has, whatever
+          // was noted: its name may have been a restored copy's, handed
+          // the settings and then discarded with its storage (review).
+          const ask = !this.holdsSlots(move.to);
+          await this.requireFeedsAt([move.to], ask);
           // And the clients' suspensions (suspensions.ts): the target, a
           // carve's placement shard included, refuses a suspended
           // client's writes from its first. No call until one is set.
-          await this.requireSuspensionsAt([move.to]);
+          await this.requireSuspensionsAt([move.to], ask);
           await this.advance(move);
           this.moveBackoffs.delete(move.slot);
         } catch (error) {
