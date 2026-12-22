@@ -136,6 +136,8 @@ describe("cluster simulation", () => {
       ).toBeNull();
       expect(again.history).toEqual(history);
       expect(again.historyDigest).toBe(first?.historyDigest);
+      // The faults and the calls between objects too, which no answer shows.
+      expect(again.stats).toEqual(first?.stats);
     },
     TEST_TIMEOUT_MS,
   );
