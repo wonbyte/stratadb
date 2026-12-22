@@ -58,6 +58,28 @@ migration, and every new RPC argument and slot page field is optional.
   409 `idempotency_conflict`.
 - The log line of a credential check that failed names its saga or
   change set (`sagaRef`, `changesetRef`).
+- **Fixed (review): a refused create lifted a client's suspension.**
+  `POST /admin/clients` cleared the name's suspension before it checked
+  the request, so one refused because the name was taken (409) or the
+  scope or policy was not valid (400) let the suspended client write
+  again, on every shard, with no "resumed" line logged. The suspension
+  is cleared only once the request is valid and the name is free.
+- **Fixed (review): a lone surrogate in an MCP argument answered 500.**
+  A tool argument or a resource URI with one could not be made into a
+  path or a header; the request answered `internal`, "retry", for what
+  can never succeed. A tool call answers `invalid_request`, a resource
+  read "not found".
+- **Changed (review): only the client that acquired a lease may renew
+  it** (403 `forbidden` otherwise), as only it may release it: a token
+  is a slot's sequence number, and `GET /leases/<name>` shows it.
+- **Changed (review): the values of one request share a budget of
+  pattern work.** The bound was per value, so a commit of many long
+  values under a large `pattern` could take seconds of CPU before
+  anything was written. Past four values' worth, the rest are refused
+  with a `pattern` violation: send fewer values at once.
+- **Tests no longer bound real time closely.** Four asserted that
+  something took under one or two seconds of real time, and one that a
+  real request finished within 50 ms; a busy runner could fail them.
 - **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so

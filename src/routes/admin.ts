@@ -457,16 +457,17 @@ async function getClients(ctx: RequestContext): Promise<Response> {
 async function postClient(ctx: RequestContext): Promise<Response> {
   const body = await readJsonObject(ctx.request, MAX_CREATE_CLIENT_BODY_BYTES);
   // A client created under the name of a deleted one starts free: the
-  // deleted one's suspension, kept past its deletion, is cleared first,
-  // so a failure here creates nothing (and shows no token it would lose).
-  if (typeof body["name"] === "string") {
-    await clearSuspension(ctx.env, validateName(body["name"]));
-  }
+  // deleted one's suspension, kept past its deletion, is cleared before
+  // the record is written, so a failure to clear creates nothing (and
+  // shows no token it would lose). Only once the request is valid and the
+  // name is free: a refused create must not lift the suspension of the
+  // client that holds the name (review: it did, undoing the kill switch).
   const created = await createClient(
     ctx.env,
     body["name"],
     body["scope"],
     body["policy"],
+    (name) => clearSuspension(ctx.env, name),
   );
   // Not the prefixes, which are key and account id prefixes (G1): how many
   // there are, 0 for every key or account (a scope's list is never empty).

@@ -448,7 +448,7 @@ describe("queues, time injected", () => {
     ).toBe("ok");
   });
 
-  it("lets only the client that acquired a lease release it", async () => {
+  it("lets only the client that acquired a lease renew or release it", async () => {
     const shard = await freshShard();
     const name = unique("{lease}:owned");
     const grant = await valueIn(shard, (sql) =>
@@ -461,6 +461,21 @@ describe("queues, time injected", () => {
       ),
     );
     const lease = { name, fencingToken: grant.token };
+    const renewal = { ...lease, ttlMs: 60_000 };
+    // Another client that read the token cannot keep the lease held.
+    expect(
+      await codeIn(shard, (sql) =>
+        renewLease(sql, renewal, op(), T + 1, "agent-b"),
+      ),
+    ).toBe("forbidden");
+    expect(
+      await valueIn(shard, (sql) => getLease(sql, name, T + 1)),
+    ).toMatchObject({ expiresAt: T + 10_000 });
+    expect(
+      await codeIn(shard, (sql) =>
+        renewLease(sql, renewal, op(), T + 1, "agent-a"),
+      ),
+    ).toBe("ok");
     expect(
       await codeIn(shard, (sql) =>
         releaseLease(sql, lease, op(), T + 1, "agent-b"),

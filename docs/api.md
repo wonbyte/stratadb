@@ -1291,8 +1291,11 @@ tool `schema_get` and the resource `stratadb://schema/{prefix}`.
 - **Unsupported keywords are refused.** Any other keyword (`$ref`,
   `anyOf`, `format`, ...) is refused when the schema is stored, never
   silently ignored.
-- **Patterns.** A `pattern` runs in time linear in the text, so a
-  pattern can never stall a write. Backreferences, lookaround, named
+- **Patterns.** A `pattern` runs in time linear in the text, and the
+  text checked is bounded: a value, or the values of one request
+  together, with too much text under patterns is refused with a
+  `pattern` violation (send fewer values at once), so a pattern can
+  never stall a write. Backreferences, lookaround, named
   groups, `\b` and `\p{...}` are refused when the schema is stored.
 - **Size limits.** At most 64 prefixes may have a schema. A schema may be
   at most 16 KiB of JSON, 1,000 nodes and 32 levels deep.
@@ -1977,7 +1980,7 @@ versions come from. `renew` moves the expiry to `ttlMs` from now and
 `release` ends the lease; both answer 409 `lease_lost` unless the token
 still holds it (an expired lease is lost; `release` of an expired lease
 still named by its token succeeds). Only the client that acquired a
-lease may release it (403 `forbidden` otherwise). `GET` answers `{ "name", "held",
+lease may renew or release it (403 `forbidden` otherwise). `GET` answers `{ "name", "held",
 "holder", "token", "expiresAt" }`, the last three null when free.
 
 Every POST takes an optional `Idempotency-Key`: a retry answers the same

@@ -161,9 +161,12 @@ export const RESOURCE_NOT_FOUND = -32002;
 const INVALID_PARAMS = -32602;
 const INTERNAL_ERROR = -32603;
 
+/** A part of a URI, decoded; null when it is not well-formed text. */
 function decode(part: string): string | null {
   try {
-    return decodeURIComponent(part);
+    const decoded = decodeURIComponent(part);
+    // A lone surrogate could not be encoded into a path again.
+    return decoded.isWellFormed() ? decoded : null;
   } catch {
     return null;
   }

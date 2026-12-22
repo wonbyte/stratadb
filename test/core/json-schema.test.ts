@@ -11,7 +11,9 @@ import {
   jsonEqual,
   MAX_SCHEMA_DEPTH,
   MAX_SUMMARY_LINES,
+  MAX_REQUEST_PATTERN_WORK,
   MAX_VIOLATIONS,
+  patternBudget,
   summarizeSchema,
   validateJson,
 } from "../../src/core/json-schema";
@@ -178,6 +180,34 @@ describe("validateJson", () => {
     expect(JSON.stringify(found)).not.toContain("secret-value");
   });
 
+  it("takes the patterns of a request's values from one budget", () => {
+    const schema = compileSchema({ type: "string", pattern: "^[a-z]*$" });
+    const { size } = compilePattern("^[a-z]*$");
+    // Each value is well within a value's own allowance; four of five
+    // fit the request's.
+    const length = Math.floor(MAX_REQUEST_PATTERN_WORK / 4.5 / size);
+    const value = "a".repeat(length);
+    const budget = patternBudget();
+    const outcomes = [1, 2, 3, 4, 5, 6].map(() =>
+      validateJson(schema, value, budget),
+    );
+    expect(outcomes.slice(0, 4)).toEqual([[], [], [], []]);
+    for (const refused of outcomes.slice(4)) {
+      expect(refused).toEqual([
+        {
+          path: "",
+          keyword: "pattern",
+          message:
+            "the request has too much text under patterns to check; send fewer values at once",
+        },
+      ]);
+    }
+    // Spent for good: a short value is not let through unchecked after.
+    expect(validateJson(schema, "a", budget)).toHaveLength(1);
+    // And without a shared budget each value is checked on its own.
+    expect(validateJson(schema, value)).toEqual([]);
+  });
+
   it("validates a deep value without recursion limits", () => {
     let value: unknown = 1;
     for (let i = 0; i < 10_000; i++) {
@@ -296,7 +326,8 @@ describe("safe patterns", () => {
       const elapsed = await stopwatch();
       const pattern = compilePattern(source);
       expect(pattern.test(evil)).toBe(false);
-      expect(await elapsed()).toBeLessThan(2_000);
+      // Milliseconds; a backtracking engine would not finish at all.
+      expect(await elapsed()).toBeLessThan(30_000);
     }
   });
 

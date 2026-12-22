@@ -41,7 +41,9 @@ import { DomainError } from "../core/errors";
 import {
   compileSchema,
   summarizeSchema,
+  patternBudget,
   validateJson,
+  type PatternBudget,
   MAX_VIOLATIONS,
   type SchemaNode,
   type Violation,
@@ -362,21 +364,24 @@ export interface KeyViolation extends Violation {
 export function violationsOf(
   set: SchemaSet,
   value: CheckedValue,
+  budget: PatternBudget | null = null,
 ): KeyViolation[] {
-  return checkAgainst(schemaFor(set, value.key), value);
+  return checkAgainst(schemaFor(set, value.key), value, budget);
 }
 
 /** The violations of one value against its key's candidate: warnings. */
 export function warningsOf(
   set: SchemaSet,
   value: CheckedValue,
+  budget: PatternBudget | null = null,
 ): KeyViolation[] {
-  return checkAgainst(candidateFor(set, value.key), value);
+  return checkAgainst(candidateFor(set, value.key), value, budget);
 }
 
 function checkAgainst(
   schema: SchemaNode | null,
   value: CheckedValue,
+  budget: PatternBudget | null,
 ): KeyViolation[] {
   if (schema === null) {
     return [];
@@ -403,7 +408,7 @@ function checkAgainst(
   } catch {
     return [at({ path: "", keyword: "json", message: "is not valid JSON" })];
   }
-  return validateJson(schema, parsed).map(at);
+  return validateJson(schema, parsed, budget).map(at);
 }
 
 /**
@@ -428,7 +433,9 @@ export async function requireValidValues(
 
 /**
  * Checks values against a set: throws on violations of the enforced
- * schemas, returns the candidates' (at most MAX_VIOLATIONS each).
+ * schemas, returns the candidates' (at most MAX_VIOLATIONS each). The
+ * values share one budget of pattern steps, so that a request of many
+ * long values costs no more than a few of them.
  * @throws DomainError `schema_violation`.
  */
 export function checkValues(
@@ -437,12 +444,16 @@ export function checkValues(
 ): KeyViolation[] {
   const violations: KeyViolation[] = [];
   const warnings: KeyViolation[] = [];
+  const budget = patternBudget();
+  // The enforced schemas first: a candidate never spends what they need.
   for (const value of values) {
     if (violations.length < MAX_VIOLATIONS) {
-      violations.push(...violationsOf(set, value));
+      violations.push(...violationsOf(set, value, budget));
     }
+  }
+  for (const value of values) {
     if (warnings.length < MAX_VIOLATIONS) {
-      warnings.push(...warningsOf(set, value));
+      warnings.push(...warningsOf(set, value, budget));
     }
   }
   throwViolations(violations.slice(0, MAX_VIOLATIONS));

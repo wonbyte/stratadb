@@ -98,7 +98,7 @@ export abstract class ShardCoordination extends ShardPromotion {
       lease.ttlMs,
     ]);
     return capture(() =>
-      this.writeAs(by, () => renewLease(this.sql, lease, op, Date.now())),
+      this.writeAs(by, () => renewLease(this.sql, lease, op, Date.now(), by)),
     );
   }
 

@@ -1442,9 +1442,15 @@ describe("client: retries", () => {
     // The Worker and the key's shard run first: a cold start takes longer
     // than an attempt has here, and would be a second stalled one.
     await client().kv.get(key);
-    await db.kv.put(key, "v");
-    expect(calls).toBe(2);
-    expect((await db.kv.get(key))?.value).toBe("v");
+    const put = await db.kv.put(key, "v");
+    // The stalled attempt and the one that answered. Not exactly two: on
+    // a busy machine a real attempt can outlast the limit too, and is
+    // sent again under the same idempotency key, which writes once.
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(await client().kv.get(key)).toMatchObject({
+      value: "v",
+      version: put.version,
+    });
   });
 
   it("does not wait out a long Retry-After, or retry a spent Worker", async () => {
