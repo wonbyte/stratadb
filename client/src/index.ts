@@ -1966,7 +1966,7 @@ export class KvApi {
     }
     let value: T;
     try {
-      value = JSON.parse(read.value) as T;
+      value = JSON.parse(read.value);
     } catch {
       // Not the parser's own error, whose message quotes the value.
       throw new StrataError(

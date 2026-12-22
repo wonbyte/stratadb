@@ -159,6 +159,7 @@ function prefixParam(ctx: RequestContext): string {
   if (raw === null) {
     throw invalid("prefix is required: the branch's key prefix");
   }
+  validatePrefix(raw);
   return branchPrefix(raw);
 }
 
