@@ -336,9 +336,7 @@ export abstract class SagaSends extends SagaStore {
         requestId,
       );
       result =
-        local === null
-          ? await this.transfers.run(transfer, requestId, row.client)
-          : { ok: true, value: local };
+        local ?? (await this.transfers.run(transfer, requestId, row.client));
     }
     if (result.ok) {
       return done;
@@ -362,28 +360,34 @@ export abstract class SagaSends extends SagaStore {
 
   /**
    * Both accounts on one shard: the transfer there, as the route runs it
-   * (routes/ledger.ts). Null when it must go through its coordinator.
+   * (routes/ledger.ts). Null when it must go through its coordinator. A
+   * refusal is answered, not thrown: the shard's "insufficient funds" is as
+   * definite as a coordinator's (review: thrown, it counted as an unknown
+   * outcome, and the saga retried it until it was stuck).
    */
   private async transferOnOneShard(
     client: string,
     transfer: TransferRequest,
     requestId: string,
-  ): Promise<TransferOutcome | null> {
+  ): Promise<Result<TransferOutcome> | null> {
     try {
       const outcome = await callSharedOwner(
         this.env,
         [transfer.fromAccount, transfer.toAccount],
         (shard) => shard.transfer(transfer, requestId, client),
       );
-      return outcome === NOT_COLOCATED ? null : outcome;
+      return outcome === NOT_COLOCATED ? null : { ok: true, value: outcome };
     } catch (error) {
-      if (
-        error instanceof DomainError &&
-        error.code === "transfer_in_progress"
-      ) {
+      if (!(error instanceof DomainError)) {
+        throw error;
+      }
+      if (error.code === "transfer_in_progress") {
         return null;
       }
-      throw error;
+      return {
+        ok: false,
+        error: { code: error.code, reason: error.message },
+      };
     }
   }
 

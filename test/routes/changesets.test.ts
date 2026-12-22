@@ -504,6 +504,28 @@ describe("deciding", () => {
     expect(await valueOf(b)).toBeNull();
   });
 
+  it("answers a change set outside a minted token's scope as one that does not exist", async () => {
+    // Review: 403 told the narrower token that the id is a change set.
+    const tag = unique("nar");
+    const parent = await createClient({ delegation: true });
+    const changeset = await staged(
+      { writes: [{ key: `{${tag}}:secret:k`, value: "v" }] },
+      { token: parent.token },
+    );
+    const minted = await as(parent.token, "POST", "/tokens", {
+      ttlSeconds: 600,
+      scope: { keys: [`{${tag}}:other:`] },
+    });
+    expect(minted.status, await minted.clone().text()).toBe(201);
+    const child = await minted.json<{ token: string }>();
+    const hidden = await as(child.token, "GET", `/changesets/${changeset.id}`);
+    expect(hidden.status).toBe(404);
+    expect((await hidden.json<ErrorBody>()).error).toBe("not_found");
+    const own = await as(parent.token, "GET", `/changesets/${changeset.id}`);
+    expect(own.status).toBe(200);
+    await own.body?.cancel();
+  });
+
   it("applies nothing once the credential that proposed it no longer stands", async () => {
     const parent = await createClient({ delegation: true });
     const minted = await as(parent.token, "POST", "/tokens", {

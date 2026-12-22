@@ -377,7 +377,15 @@ class Parser {
         throw refuse(`\\${char} needs ${length} hex digits`);
       }
       this.index += length;
-      return single(parseInt(hex, 16));
+      const code = parseInt(hex, 16);
+      // Text is matched by code point, so half a surrogate pair matches
+      // nothing: `\uD83D\uDE00` would refuse every value.
+      if (code >= 0xd800 && code <= 0xdfff) {
+        throw refuse(
+          "\\u names half of a surrogate pair: write the character itself",
+        );
+      }
+      return single(code);
     }
     if (char === "b" && inClassBody) {
       return single(0x08);

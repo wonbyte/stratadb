@@ -323,8 +323,18 @@ export abstract class ShardBase extends DurableObject<Cloudflare.Env> {
     if (candidates.length === 0) {
       return;
     }
-    this.alarmAt = Math.min(...candidates);
-    await this.ctx.storage.setAlarm(this.alarmAt);
+    const wanted = Math.min(...candidates);
+    // Never moved later (review: each prepare set it to its own second
+    // from now, so a shard prepared on more than once a second never ran
+    // its alarm: no shipping, no in-doubt checks, no sweeps). The run
+    // itself schedules the next: its own alarm is no longer pending.
+    const pending = await this.ctx.storage.getAlarm();
+    if (pending !== null && pending <= wanted) {
+      this.alarmAt = pending;
+      return;
+    }
+    this.alarmAt = wanted;
+    await this.ctx.storage.setAlarm(wanted);
   }
 
   /**

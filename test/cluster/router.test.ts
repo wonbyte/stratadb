@@ -289,7 +289,8 @@ describe("rebalance in progress", () => {
     } catch (error) {
       expect((error as DomainError).code).toBe("unavailable");
     }
-    expect(sleeps).toBe(MAX_ROUTING_ATTEMPTS);
+    // None after the last attempt: nothing follows that wait.
+    expect(sleeps).toBe(MAX_ROUTING_ATTEMPTS - 1);
   });
 
   it("keeps a frozen account's balance unreadable rather than stale", async () => {

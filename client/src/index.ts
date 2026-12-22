@@ -1961,7 +1961,23 @@ export class KvApi {
     options: GetOptions = {},
   ): Promise<(Omit<KvValue, "value"> & { value: T }) | null> {
     const read = await this.get(key, options);
-    return read === null ? null : { ...read, value: JSON.parse(read.value) };
+    if (read === null) {
+      return null;
+    }
+    let value: T;
+    try {
+      value = JSON.parse(read.value);
+    } catch {
+      // Not the parser's own error, whose message quotes the value.
+      throw new StrataError(
+        200,
+        "bad_response",
+        "the key's value is not JSON: read it with get()",
+        null,
+        null,
+      );
+    }
+    return { ...read, value };
   }
 
   /** Writes a key (text or bytes, up to 25 MiB). */

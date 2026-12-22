@@ -17,8 +17,9 @@
  * a dry run, which rehearse the write in a transaction they roll back
  * (src/shard/base.ts `rehearse`; semguard `dry-runs-write-nothing`): the
  * header picks the RPC, and the RPC, not the header, guarantees nothing
- * is written. A dry run reaches no coordinator, no R2 object and no
- * cache, and so may be sent by a read-only client and while the
+ * is written. A dry run writes to no coordinator, no R2 object and no
+ * cache (an undo's reads a coordinator's note of a commit and the sizes
+ * of R2 objects), and so may be sent by a read-only client and while the
  * deployment is read-only (routes/data.ts refuseWritesWhenReadOnly).
  */
 
@@ -57,8 +58,9 @@ const ACCOUNT_PATH = /^\/ledger\/accounts\/[^/]+$/;
 /**
  * Whether a route has a dry run: `PUT` and `DELETE /kv/<key>`, `POST
  * /transactions/commit`, `PUT /ledger/accounts/<id>`, `POST
- * /ledger/transfers`, `POST /kv-undo` and `POST /changesets` (which
- * validates and builds its diff, and stages nothing). `path` is the URL's path as
+ * /ledger/transfers`, `POST /kv-undo`, `POST /changesets` (which
+ * validates and builds its diff, and stages nothing) and `POST /sagas`
+ * (which checks the plan, and starts nothing). `path` is the URL's path as
  * sent (percent-encoded).
  */
 export function hasDryRun(method: string, path: string): boolean {

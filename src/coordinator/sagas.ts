@@ -440,7 +440,8 @@ export class SagaEngine extends SagaSends {
         }
       }
     } catch (error) {
-      // A storage failure: the alarm, due already, carries on.
+      // A storage failure, or a read of the plan's keys that failed: the
+      // alarm, due already, carries on (and counts no attempt for it).
       log("warn", "saga left to the recovery alarm", {
         requestId,
         sagaRef: logRef(id),
@@ -633,7 +634,7 @@ export class SagaEngine extends SagaSends {
     const now = Date.now();
     this.sql.exec(
       `UPDATE sagas SET phase = 'compensating', state = 'compensating',
-         position = ?, failure = COALESCE(?, failure), cancel = ?,
+         position = ?, failure = COALESCE(?, failure), cancel = COALESCE(?, cancel),
          attempts = 0, waiting = NULL, due_at = ?, updated_at = ?
        WHERE id = ? AND phase = 'forward' AND state = 'running'`,
       row.position - 1,

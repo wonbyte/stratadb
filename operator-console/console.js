@@ -193,6 +193,9 @@
     }
     if (
       !ADMIN_PATH.test(request.path) ||
+      // A "." or ".." segment would be resolved away by fetch, to a path
+      // this check did not see.
+      /\/\.{1,2}(\/|\?|$)/.test(request.path) ||
       request.path.startsWith("/admin/console")
     ) {
       throw new Error("not an /admin API path");

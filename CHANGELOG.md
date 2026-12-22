@@ -104,6 +104,32 @@ migration, and every new RPC argument and slot page field is optional.
 - **docs/openapi.json corrected for branches**: when a refused proposal
   reopens the branch, `branch: null` on a replay, and the `branch` and
   `branched` fields of reads on a branch.
+- **Fixed (review): a lease or queue call could break a transaction.**
+  Sent with the Idempotency-Key of a multi-slot transaction prepared in
+  its slot, it was recorded under that key; the transaction's commit
+  there then answered `idempotency_conflict` and it stayed applied in
+  its other slots only, this slot's keys locked for a day. The call is
+  refused (409 `idempotency_conflict`), as a key-value write already was.
+- **Fixed (review): a busy shard's alarm could be pushed back for ever.**
+  Every prepare of a transfer or a transaction set the alarm a second
+  from its own time, so a shard prepared on more than once a second
+  shipped no change log, checked no in-doubt hold and swept nothing. A
+  pending alarm is never moved later.
+- **Fixed (review):** a schema `pattern` that writes half a surrogate
+  pair as a `\u` escape is refused when stored (it matched nothing, so
+  it refused every value); the router no longer waits after its last
+  attempt on a moving slot.
+- **Fixed (review): a saga's transfer between two accounts of one shard,
+  refused for good, was retried until the saga was stuck.** The shard's
+  refusal (`insufficient_funds`, `account_not_found`, a balance limit)
+  counted as an unknown outcome. It fails the step, and the saga
+  compensates, as it did when the accounts were on two shards.
+- **Fixed (review), smaller:** the Directory's alarm no longer pushes
+  back a move planned while it was syncing settings; a saga's `cancel`
+  is kept when its step fails while the cancel is recorded; a transfer
+  being aborted before its approval no longer answers that it waits for
+  one; the export reports a gap as soon as nothing is left above its
+  cursor.
 - **Docs, OpenAPI and MCP schemas brought in line with the routes
   (review).** The runbook said deleting a client ends its suspension (it
   is kept; a client created again starts free). `docs/openapi.json`:
@@ -120,6 +146,12 @@ migration, and every new RPC argument and slot page field is optional.
 - **A saga plan refuses a read at version 0** (400), which before failed
   the step at its commit. `POST /admin/clients/<name>/suspend` takes
   `forSeconds: null` as it takes `until: null`.
+- **Changed (review): `GET /changesets/<id>` answers 404, not 403, to a
+  minted token whose scope does not cover the change set's keys**, as
+  the docs say of any other id and as a saga already did: the 403 told
+  the token that the id exists.
+- **Operator console (review):** a path with a `.` or `..` segment is
+  refused before the token is sent (none is built today).
 - **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so
@@ -2440,6 +2472,9 @@ structured logs, tracing and metrics. See the git history for details.
   `reason` and `requestId` are taken only when they are text, and
   `details` only from an object. Otherwise the error is `http_error`,
   as for a body that is not JSON.
+- **Fixed: `kv.getJson` threw a raw `SyntaxError`** for a value that is
+  not JSON, its message quoting the value. It is a `StrataError`,
+  `bad_response`.
 - `branches.discard` documents that it answers `false` when an attempt of
   the same call discarded the branch and its answer was lost.
 
