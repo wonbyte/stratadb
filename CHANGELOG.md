@@ -146,6 +146,12 @@ migration, and every new RPC argument and slot page field is optional.
 - **A saga plan refuses a read at version 0** (400), which before failed
   the step at its commit. `POST /admin/clients/<name>/suspend` takes
   `forSeconds: null` as it takes `until: null`.
+- **Changed (review): `GET /changesets/<id>` answers 404, not 403, to a
+  minted token whose scope does not cover the change set's keys**, as
+  the docs say of any other id and as a saga already did: the 403 told
+  the token that the id exists.
+- **Operator console (review):** a path with a `.` or `..` segment is
+  refused before the token is sent (none is built today).
 - **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so
@@ -2466,6 +2472,9 @@ structured logs, tracing and metrics. See the git history for details.
   `reason` and `requestId` are taken only when they are text, and
   `details` only from an object. Otherwise the error is `http_error`,
   as for a body that is not JSON.
+- **Fixed: `kv.getJson` threw a raw `SyntaxError`** for a value that is
+  not JSON, its message quoting the value. It is a `StrataError`,
+  `bad_response`.
 - `branches.discard` documents that it answers `false` when an attempt of
   the same call discarded the branch and its answer was lost.
 

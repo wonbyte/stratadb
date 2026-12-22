@@ -548,6 +548,17 @@ describe("client: more", () => {
     }
   });
 
+  it("reports a value that is not JSON as a StrataError from getJson", async () => {
+    const db = client();
+    const key = unique("notjson");
+    await db.kv.put(key, "plain <secret> text");
+    const error = asStrataError(
+      await db.kv.getJson(key).catch((e: unknown) => e),
+    );
+    expect(error.code).toBe("bad_response");
+    expect(error.message).not.toContain("secret");
+  });
+
   it("reports a gateway's HTML error page as outcome unknown", async () => {
     const db = client({
       retries: 0,

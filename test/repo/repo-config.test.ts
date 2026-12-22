@@ -261,7 +261,7 @@ describe("workflows", () => {
     expect(publish !== undefined && hasIdToken(publish.text)).toBe(true);
   });
 
-  // The npm cache is written by ci.yml's jobs, which run install scripts;
+  // The npm cache is written by ci.yml's jobs, which run pull requests' code;
   // restored in a job that holds id-token, a poisoned entry would reach
   // the publish (found by the security audit).
   it("restores no cache in a job that holds id-token", () => {

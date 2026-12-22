@@ -373,11 +373,20 @@ async function getChangeset(
   if (changeset === null) {
     throw new DomainError("not_found", "no such change set");
   }
-  // A minted token of the same client may have a narrower scope.
-  requireKeys(
-    ctx,
-    changeset.diff.map((entry) => entry.key),
-  );
+  // A minted token of the same client may have a narrower scope: one
+  // outside it is answered as one that does not exist, as a saga is
+  // (review: 403 told the token that the id is a change set).
+  try {
+    requireKeys(
+      ctx,
+      changeset.diff.map((entry) => entry.key),
+    );
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "forbidden") {
+      throw new DomainError("not_found", "no such change set");
+    }
+    throw error;
+  }
   return jsonResponse(200, answerOf(changeset));
 }
 
