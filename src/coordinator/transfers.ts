@@ -434,6 +434,17 @@ export abstract class CoordinatorTransfers extends DurableObject<Cloudflare.Env>
       return { ok: false, error: refusedFailure(begun.value) };
     }
     if (begun.value.approval?.state === "pending") {
+      if (begun.value.state === "aborting") {
+        // Given up on before it was decided: it waits for nobody.
+        return {
+          ok: false,
+          error: {
+            code: "transfer_in_progress",
+            reason:
+              "the transfer is being aborted; retry with the same idempotency key to see how it ended",
+          },
+        };
+      }
       // Proposed by a client whose transfers wait for approval: whoever
       // sends the id now joins the wait, and moves nothing meanwhile.
       return { ok: false, error: awaitingFailure() };

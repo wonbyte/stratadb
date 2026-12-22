@@ -862,19 +862,25 @@ export async function exportBatch(
   const first = batch[0];
   const last = batch.at(-1);
   if (first === undefined || last === undefined) {
+    // Nothing left above the cursor, though records were written there
+    // (a release from before the export truncated them): a gap, reported
+    // now as the push reports it, not at the next write.
+    const top = currentLsn(sql);
+    const gap = top > from ? { fromLsn: from + 1, toLsn: top } : null;
+    const to = Math.max(from, top);
     // Markers at or below the cursor: their records are all sent.
-    const markers = markersUpTo(sql, shard, from);
+    const markers = markersUpTo(sql, shard, to);
     if (markers.ids.length > 0) {
       await sink.send(markers.records.map((marker) => marker.record));
     }
-    if (passed > 0 || markers.ids.length > 0) {
+    if (passed > 0 || markers.ids.length > 0 || gap !== null) {
       commit(() => {
-        advanceExport(sql, from);
+        advanceExport(sql, to);
         forgetMarkers(sql, markers.ids);
         truncateLog(sql);
       });
     }
-    return { changes: passed, sent: markers.ids.length, gap: null };
+    return { changes: passed, sent: markers.ids.length, gap };
   }
   const gap =
     first.lsn > from + 1 ? { fromLsn: from + 1, toLsn: first.lsn - 1 } : null;

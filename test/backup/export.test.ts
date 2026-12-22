@@ -320,6 +320,26 @@ describe("export to a pipeline stream", () => {
     expect((await copy.backupStatus()).exportActive).toBe(false);
   });
 
+  it("reports a gap at once when nothing is left above its cursor", async () => {
+    // Review: records truncated above the cursor (a release from before
+    // the export does that) were noticed only at the next write.
+    const shard = await freshShard();
+    const sink = new FakeSink();
+    await bind(shard, sink);
+    await writeSome(shard, "gone");
+    const top = await runInDurableObject(shard, (_instance: Shard, state) => {
+      state.storage.sql.exec("DELETE FROM changelog");
+      return currentLsn(state.storage.sql);
+    });
+    expect(top).toBeGreaterThan(0);
+    await runDurableObjectAlarm(shard);
+    const after = await runInDurableObject(shard, (_instance: Shard, state) =>
+      readExportState(state.storage.sql),
+    );
+    expect(after.exportedLsn).toBe(top);
+    expect(sink.records).toEqual([]);
+  });
+
   it("skips ahead past a backlog the stream does not take", async () => {
     const shard = await freshShard();
     const sink = new FakeSink();

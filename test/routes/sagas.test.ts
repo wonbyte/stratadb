@@ -321,6 +321,34 @@ describe("the worked example of docs/agents.md", () => {
 });
 
 describe("a saga that fails", () => {
+  it("fails a transfer step its one shard refuses, as two shards' coordinator would", async () => {
+    // Review: both accounts on one shard, the shard's refusal was thrown
+    // and counted as an unknown outcome: retried eight times, then stuck.
+    const { user } = await funded(10, ["shard-0", "shard-1"]);
+    const shop = await account("shop", "shard-1");
+    const key = `{${unique("one")}}:k`;
+    const saga = await started({
+      steps: [
+        { kv: { writes: [{ key, value: "reserved" }] } },
+        {
+          transfer: {
+            transferId: unique("pay"),
+            fromAccount: user,
+            toAccount: shop,
+            amount: 60,
+          },
+          compensation: "none",
+        },
+      ],
+    });
+    expect(saga).toMatchObject({
+      status: "compensated",
+      failure: { step: 1, code: "insufficient_funds" },
+    });
+    expect(await valueOf(key)).toBeNull();
+    expect(await balanceOf(user)).toBe(10);
+  });
+
   it("undoes the applied steps newest first when a step is refused for good", async () => {
     const { user } = await funded(100);
     const shop = await account("shop", "shard-2");

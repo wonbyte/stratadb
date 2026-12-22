@@ -119,6 +119,17 @@ migration, and every new RPC argument and slot page field is optional.
   pair as a `\u` escape is refused when stored (it matched nothing, so
   it refused every value); the router no longer waits after its last
   attempt on a moving slot.
+- **Fixed (review): a saga's transfer between two accounts of one shard,
+  refused for good, was retried until the saga was stuck.** The shard's
+  refusal (`insufficient_funds`, `account_not_found`, a balance limit)
+  counted as an unknown outcome. It fails the step, and the saga
+  compensates, as it did when the accounts were on two shards.
+- **Fixed (review), smaller:** the Directory's alarm no longer pushes
+  back a move planned while it was syncing settings; a saga's `cancel`
+  is kept when its step fails while the cancel is recorded; a transfer
+  being aborted before its approval no longer answers that it waits for
+  one; the export reports a gap as soon as nothing is left above its
+  cursor.
 - **Stricter repository checks.** `scripts/semguard.sh baseline` refuses
   while a denying rule is violated, and the check refuses a baseline that
   accepts one. The warning ratchet compares counts per rule and file, so

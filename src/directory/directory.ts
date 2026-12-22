@@ -243,6 +243,12 @@ export class Directory extends DirectorySuspensions {
       sync.pending > 0 ? Date.now() + FEED_SYNC_RETRY_MS : null,
       suspensions.pending > 0 ? Date.now() + SUSPENSION_SYNC_RETRY_MS : null,
     ].filter((time): time is number => time !== null);
+    // With what a call set meanwhile (a move planned during the syncs
+    // above wants its alarm now): never later than that.
+    const pending = await this.ctx.storage.getAlarm();
+    if (pending !== null) {
+      at.push(pending);
+    }
     if (at.length > 0) {
       await this.ctx.storage.setAlarm(Math.min(...at));
     }
